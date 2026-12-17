@@ -1,0 +1,1093 @@
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub id: String,
+    pub title: String,
+    pub workspace_id: String,
+    pub privacy_class: String, // local_only | fleet | self_hosted | api_ok
+    pub model_id: String,
+    pub provider: String,
+    pub efficiency_mode: String, // Low | Medium | High | Max | Auto
+    pub explanation_level: String, // Simple | Standard | Technical | Expert
+    pub runtime_adapter: String, // native | langgraph | pi_hermes
+    pub status: String, // idle | running | compacted | error
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub id: String,
+    pub session_id: String,
+    pub seq: i64,
+    pub ts: String,
+    pub actor_kind: String, // user | assistant | agent | system | tool
+    pub actor_id: String,
+    pub event_type: String,
+    pub payload: serde_json::Value,
+    pub pinned: bool,
+    pub compacted: bool,
+    pub hash: String,
+    pub prev_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageRecord {
+    pub id: String,
+    pub session_id: String,
+    pub provider: String,
+    pub model_id: String,
+    pub residency: String, // Local | Fleet | Self-hosted | Third-party API
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub ttft_ms: f64,
+    pub cold_load_ms: f64,
+    pub tok_per_sec: f64,
+    pub cache_hit_rate: f64,
+    pub context_used: i64,
+    pub context_limit: i64,
+    pub est_cost_usd: f64,
+    pub cost_source: String, // estimated | reported
+    pub created_at: String,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create db directory {:?}", parent))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite DB at {:?}", path))?;
+
+        // WAL mode for durability, concurrent reads, and crash resilience
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace_id TEXT NOT NULL DEFAULT 'default',
+                privacy_class TEXT NOT NULL DEFAULT 'local_only',
+                model_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                efficiency_mode TEXT NOT NULL DEFAULT 'Auto',
+                explanation_level TEXT NOT NULL DEFAULT 'Simple',
+                runtime_adapter TEXT NOT NULL DEFAULT 'native',
+                status TEXT NOT NULL DEFAULT 'idle',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                ts TEXT NOT NULL,
+                actor_kind TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                compacted INTEGER NOT NULL DEFAULT 0,
+                hash TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                UNIQUE(session_id, seq)
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
+
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                os TEXT NOT NULL,
+                arch TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'host',
+                scopes_json TEXT NOT NULL DEFAULT '["chat","approve"]',
+                public_key TEXT,
+                last_seen TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS approvals (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                action_summary TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                code TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                decided_by TEXT,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS routines (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                schedule_cron TEXT NOT NULL,
+                playbook_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                notify_mode TEXT NOT NULL DEFAULT 'on_finish',
+                last_run_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS services (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                url_lan TEXT,
+                url_tailnet TEXT,
+                status TEXT NOT NULL DEFAULT 'unknown',
+                latency_ms REAL,
+                last_checked TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS notifications (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                channel TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS outbox (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                operation TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_ledger (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                residency TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                ttft_ms REAL NOT NULL DEFAULT 0,
+                cold_load_ms REAL NOT NULL DEFAULT 0,
+                tok_per_sec REAL NOT NULL DEFAULT 0,
+                cache_hit_rate REAL NOT NULL DEFAULT 0,
+                context_used INTEGER NOT NULL DEFAULT 0,
+                context_limit INTEGER NOT NULL DEFAULT 16384,
+                est_cost_usd REAL NOT NULL DEFAULT 0,
+                cost_source TEXT NOT NULL DEFAULT 'estimated',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_ledger(session_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS compaction_snapshots (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                through_seq INTEGER NOT NULL,
+                summary_json TEXT NOT NULL,
+                undone INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hardware_cache (
+                fingerprint TEXT PRIMARY KEY,
+                report_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS route_decisions (
+                id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                privacy_class TEXT NOT NULL,
+                chosen_provider TEXT NOT NULL,
+                chosen_model TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                est_cost_usd REAL NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS team_runs (
+                id TEXT PRIMARY KEY,
+                task TEXT NOT NULL,
+                privacy_class TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS benchmark_runs (
+                id TEXT PRIMARY KEY,
+                suite TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                command_or_args TEXT NOT NULL,
+                sandbox_mode TEXT NOT NULL,
+                approval_id TEXT,
+                approver TEXT,
+                outcome TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS egress_log (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                agent_or_model TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                bytes_sent INTEGER NOT NULL DEFAULT 0,
+                allowed INTEGER NOT NULL DEFAULT 0,
+                first_seen_alert INTEGER NOT NULL DEFAULT 0,
+                canary_hit INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_egress_created ON egress_log(created_at DESC);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn create_session(
+        &self,
+        title: &str,
+        privacy_class: &str,
+        model_id: &str,
+        provider: &str,
+        efficiency_mode: &str,
+        explanation_level: &str,
+        runtime_adapter: &str,
+    ) -> Result<SessionRecord> {
+        let now = Utc::now().to_rfc3339();
+        let rec = SessionRecord {
+            id: Uuid::new_v4().to_string(),
+            title: title.to_string(),
+            workspace_id: "default".to_string(),
+            privacy_class: privacy_class.to_string(),
+            model_id: model_id.to_string(),
+            provider: provider.to_string(),
+            efficiency_mode: efficiency_mode.to_string(),
+            explanation_level: explanation_level.to_string(),
+            runtime_adapter: runtime_adapter.to_string(),
+            status: "idle".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, workspace_id, privacy_class, model_id, provider, efficiency_mode, explanation_level, runtime_adapter, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                rec.id,
+                rec.title,
+                rec.workspace_id,
+                rec.privacy_class,
+                rec.model_id,
+                rec.provider,
+                rec.efficiency_mode,
+                rec.explanation_level,
+                rec.runtime_adapter,
+                rec.status,
+                rec.created_at,
+                rec.updated_at
+            ],
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, workspace_id, privacy_class, model_id, provider, efficiency_mode, explanation_level, runtime_adapter, status, created_at, updated_at
+             FROM sessions ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SessionRecord {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    workspace_id: row.get(2)?,
+                    privacy_class: row.get(3)?,
+                    model_id: row.get(4)?,
+                    provider: row.get(5)?,
+                    efficiency_mode: row.get(6)?,
+                    explanation_level: row.get(7)?,
+                    runtime_adapter: row.get(8)?,
+                    status: row.get(9)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, workspace_id, privacy_class, model_id, provider, efficiency_mode, explanation_level, runtime_adapter, status, created_at, updated_at
+             FROM sessions WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![session_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(SessionRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                workspace_id: row.get(2)?,
+                privacy_class: row.get(3)?,
+                model_id: row.get(4)?,
+                provider: row.get(5)?,
+                efficiency_mode: row.get(6)?,
+                explanation_level: row.get(7)?,
+                runtime_adapter: row.get(8)?,
+                status: row.get(9)?,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn update_session_status(&self, session_id: &str, status: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_event(
+        &self,
+        session_id: &str,
+        actor_kind: &str,
+        actor_id: &str,
+        event_type: &str,
+        payload: serde_json::Value,
+        pinned: bool,
+    ) -> Result<EventRecord> {
+        let conn = self.conn.lock().unwrap();
+        let (last_seq, prev_hash): (i64, String) = conn
+            .query_row(
+                "SELECT seq, hash FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or((0, "GENESIS".to_string()));
+
+        let seq = last_seq + 1;
+        let id = Uuid::new_v4().to_string();
+        let ts = Utc::now().to_rfc3339();
+        let payload_json = serde_json::to_string(&payload)?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hash.as_bytes());
+        hasher.update(session_id.as_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(event_type.as_bytes());
+        hasher.update(payload_json.as_bytes());
+        let hash = format!("{:x}", hasher.finalize());
+
+        conn.execute(
+            "INSERT INTO events (id, session_id, seq, ts, actor_kind, actor_id, event_type, payload_json, pinned, compacted, hash, prev_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
+            params![
+                id,
+                session_id,
+                seq,
+                ts,
+                actor_kind,
+                actor_id,
+                event_type,
+                payload_json,
+                if pinned { 1 } else { 0 },
+                hash,
+                prev_hash
+            ],
+        )?;
+
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![ts, session_id],
+        )?;
+
+        Ok(EventRecord {
+            id,
+            session_id: session_id.to_string(),
+            seq,
+            ts,
+            actor_kind: actor_kind.to_string(),
+            actor_id: actor_id.to_string(),
+            event_type: event_type.to_string(),
+            payload,
+            pinned,
+            compacted: false,
+            hash,
+            prev_hash,
+        })
+    }
+
+    pub fn list_events_since(&self, session_id: &str, after_seq: i64) -> Result<Vec<EventRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, seq, ts, actor_kind, actor_id, event_type, payload_json, pinned, compacted, hash, prev_hash
+             FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, after_seq], |row| {
+                let payload_str: String = row.get(7)?;
+                let payload = serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+                Ok(EventRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    ts: row.get(3)?,
+                    actor_kind: row.get(4)?,
+                    actor_id: row.get(5)?,
+                    event_type: row.get(6)?,
+                    payload,
+                    pinned: row.get::<_, i64>(8)? != 0,
+                    compacted: row.get::<_, i64>(9)? != 0,
+                    hash: row.get(10)?,
+                    prev_hash: row.get(11)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_event_pinned(&self, event_id: &str, pinned: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE events SET pinned = ?1 WHERE id = ?2",
+            params![if pinned { 1 } else { 0 }, event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_events_compacted(&self, session_id: &str, through_seq: i64, compacted: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        // Never compact pinned events (approvals, citations, high-stakes records, user-pinned facts)
+        conn.execute(
+            "UPDATE events SET compacted = ?1 WHERE session_id = ?2 AND seq <= ?3 AND pinned = 0",
+            params![if compacted { 1 } else { 0 }, session_id, through_seq],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_compaction_snapshot(
+        &self,
+        session_id: &str,
+        through_seq: i64,
+        summary: &serde_json::Value,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO compaction_snapshots (id, session_id, through_seq, summary_json, undone, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![id, session_id, through_seq, serde_json::to_string(summary)?, now],
+        )?;
+        Ok(id)
+    }
+
+    pub fn undo_compaction_snapshot(&self, snapshot_id: &str) -> Result<Option<(String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT session_id, through_seq FROM compaction_snapshots WHERE id = ?1",
+                params![snapshot_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((session_id, through_seq)) = found {
+            conn.execute(
+                "UPDATE compaction_snapshots SET undone = 1 WHERE id = ?1",
+                params![snapshot_id],
+            )?;
+            conn.execute(
+                "UPDATE events SET compacted = 0 WHERE session_id = ?1 AND seq <= ?2",
+                params![session_id, through_seq],
+            )?;
+            return Ok(Some((session_id, through_seq)));
+        }
+        Ok(None)
+    }
+
+    pub fn record_usage(&self, rec: &UsageRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                rec.id,
+                rec.session_id,
+                rec.provider,
+                rec.model_id,
+                rec.residency,
+                rec.input_tokens,
+                rec.output_tokens,
+                rec.cached_tokens,
+                rec.ttft_ms,
+                rec.cold_load_ms,
+                rec.tok_per_sec,
+                rec.cache_hit_rate,
+                rec.context_used,
+                rec.context_limit,
+                rec.est_cost_usd,
+                rec.cost_source,
+                rec.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn sum_provider_spend(&self, provider: &str) -> Result<f64> {
+        let conn = self.conn.lock().unwrap();
+        let total: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(est_cost_usd), 0.0) FROM usage_ledger WHERE provider = ?1",
+            params![provider],
+            |row| row.get(0),
+        )?;
+        Ok(total)
+    }
+
+    pub fn list_usage(&self, session_id: Option<&str>) -> Result<Vec<UsageRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let (sql, param_val): (&str, Option<&str>) = match session_id {
+            Some(sid) => (
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                 FROM usage_ledger WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200",
+                Some(sid),
+            ),
+            None => (
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                 FROM usage_ledger ORDER BY created_at DESC LIMIT 200",
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |row: &rusqlite::Row| {
+            Ok(UsageRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                provider: row.get(2)?,
+                model_id: row.get(3)?,
+                residency: row.get(4)?,
+                input_tokens: row.get(5)?,
+                output_tokens: row.get(6)?,
+                cached_tokens: row.get(7)?,
+                ttft_ms: row.get(8)?,
+                cold_load_ms: row.get(9)?,
+                tok_per_sec: row.get(10)?,
+                cache_hit_rate: row.get(11)?,
+                context_used: row.get(12)?,
+                context_limit: row.get(13)?,
+                est_cost_usd: row.get(14)?,
+                cost_source: row.get(15)?,
+                created_at: row.get(16)?,
+            })
+        };
+        let rows = if let Some(sid) = param_val {
+            stmt.query_map(params![sid], map_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], map_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &serde_json::Value, pinned: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO settings (key, value_json, pinned, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, pinned = excluded.pinned, updated_at = excluded.updated_at",
+            params![key, serde_json::to_string(value)?, if pinned { 1 } else { 0 }, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<(serde_json::Value, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT value_json, pinned FROM settings WHERE key = ?1",
+                params![key],
+                |row| {
+                    let s: String = row.get(0)?;
+                    let p: i64 = row.get(1)?;
+                    Ok((
+                        serde_json::from_str(&s).unwrap_or(serde_json::Value::Null),
+                        p != 0,
+                    ))
+                },
+            )
+            .ok();
+        Ok(res)
+    }
+
+    pub fn save_route_decision(
+        &self,
+        id: &str,
+        task_type: &str,
+        mode: &str,
+        privacy_class: &str,
+        chosen_provider: &str,
+        chosen_model: &str,
+        tier: &str,
+        strategy: &str,
+        est_cost_usd: f64,
+        reason: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO route_decisions (id, task_type, mode, privacy_class, chosen_provider, chosen_model, tier, strategy, est_cost_usd, reason, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                task_type,
+                mode,
+                privacy_class,
+                chosen_provider,
+                chosen_model,
+                tier,
+                strategy,
+                est_cost_usd,
+                reason,
+                serde_json::to_string(payload)?,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_route_decisions(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM route_decisions ORDER BY created_at DESC LIMIT 50",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let s: String = row.get(0)?;
+                Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_team_run(
+        &self,
+        id: &str,
+        task: &str,
+        privacy_class: &str,
+        status: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO team_runs (id, task, privacy_class, status, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, payload_json = excluded.payload_json",
+            params![
+                id,
+                task,
+                privacy_class,
+                status,
+                serde_json::to_string(payload)?,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_team_runs(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM team_runs ORDER BY created_at DESC LIMIT 30")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let s: String = row.get(0)?;
+                Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_benchmark_run(
+        &self,
+        id: &str,
+        suite: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO benchmark_runs (id, suite, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, suite, serde_json::to_string(payload)?, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_benchmark_runs(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM benchmark_runs ORDER BY created_at DESC LIMIT 20")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let s: String = row.get(0)?;
+                Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        risk_level: &str,
+        code: &str,
+        expires_at: &str,
+    ) -> Result<serde_json::Value> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7)",
+            params![id, session_id, action_summary, risk_level, code, expires_at, now],
+        )?;
+        Ok(serde_json::json!({
+            "id": id,
+            "session_id": session_id,
+            "action_summary": action_summary,
+            "risk_level": risk_level,
+            "code": code,
+            "status": "pending",
+            "decided_by": null,
+            "expires_at": expires_at,
+            "created_at": now
+        }))
+    }
+
+    pub fn decide_approval(
+        &self,
+        approval_id_or_code: &str,
+        decision: &str,
+        decided_by: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<(String, String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT id, session_id, action_summary, risk_level, code, expires_at FROM approvals WHERE (id = ?1 OR code = ?1) AND status = 'pending'",
+                params![approval_id_or_code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        if let Some((id, session_id, action_summary, risk_level, code, expires_at)) = found {
+            // Single-use + expiry: an expired code can never be redeemed.
+            if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&expires_at) {
+                if Utc::now() > exp.with_timezone(&Utc) {
+                    let _ = conn.execute(
+                        "UPDATE approvals SET status = 'expired' WHERE id = ?1",
+                        params![id],
+                    );
+                    return Ok(None);
+                }
+            }
+            conn.execute(
+                "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3",
+                params![decision, decided_by, id],
+            )?;
+            return Ok(Some(serde_json::json!({
+                "id": id,
+                "session_id": session_id,
+                "action_summary": action_summary,
+                "risk_level": risk_level,
+                "code": code,
+                "status": decision,
+                "decided_by": decided_by
+            })));
+        }
+        Ok(None)
+    }
+
+    pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at
+             FROM approvals ORDER BY created_at DESC LIMIT 50",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "session_id": r.get::<_, String>(1)?,
+                    "action_summary": r.get::<_, String>(2)?,
+                    "risk_level": r.get::<_, String>(3)?,
+                    "code": r.get::<_, String>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "decided_by": r.get::<_, Option<String>>(6)?,
+                    "expires_at": r.get::<_, String>(7)?,
+                    "created_at": r.get::<_, String>(8)?
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn record_audit(
+        &self,
+        session_id: &str,
+        actor: &str,
+        tool_name: &str,
+        command_or_args: &str,
+        sandbox_mode: &str,
+        approval_id: Option<&str>,
+        approver: Option<&str>,
+        outcome: &str,
+        reason: &str,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audit_log (id, session_id, actor, tool_name, command_or_args, sandbox_mode, approval_id, approver, outcome, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                session_id,
+                actor,
+                tool_name,
+                command_or_args,
+                sandbox_mode,
+                approval_id,
+                approver,
+                outcome,
+                reason,
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_audit_log(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, actor, tool_name, command_or_args, sandbox_mode, approval_id, approver, outcome, reason, created_at
+             FROM audit_log ORDER BY created_at DESC LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "session_id": r.get::<_, String>(1)?,
+                    "actor": r.get::<_, String>(2)?,
+                    "tool_name": r.get::<_, String>(3)?,
+                    "command_or_args": r.get::<_, String>(4)?,
+                    "sandbox_mode": r.get::<_, String>(5)?,
+                    "approval_id": r.get::<_, Option<String>>(6)?,
+                    "approver": r.get::<_, Option<String>>(7)?,
+                    "outcome": r.get::<_, String>(8)?,
+                    "reason": r.get::<_, String>(9)?,
+                    "created_at": r.get::<_, String>(10)?
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn record_egress(
+        &self,
+        session_id: &str,
+        agent_or_model: &str,
+        destination: &str,
+        bytes_sent: i64,
+        allowed: bool,
+        first_seen_alert: bool,
+        canary_hit: bool,
+        reason: &str,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO egress_log (id, session_id, agent_or_model, destination, bytes_sent, allowed, first_seen_alert, canary_hit, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                session_id,
+                agent_or_model,
+                destination,
+                bytes_sent,
+                if allowed { 1 } else { 0 },
+                if first_seen_alert { 1 } else { 0 },
+                if canary_hit { 1 } else { 0 },
+                reason,
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn has_seen_egress_destination(&self, destination: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM egress_log WHERE destination = ?1 LIMIT 1",
+            params![destination],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn list_egress_log(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, agent_or_model, destination, bytes_sent, allowed, first_seen_alert, canary_hit, reason, created_at
+             FROM egress_log ORDER BY created_at DESC LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "session_id": r.get::<_, String>(1)?,
+                    "agent_or_model": r.get::<_, String>(2)?,
+                    "destination": r.get::<_, String>(3)?,
+                    "bytes_sent": r.get::<_, i64>(4)?,
+                    "allowed": r.get::<_, i64>(5)? != 0,
+                    "first_seen_alert": r.get::<_, i64>(6)? != 0,
+                    "canary_hit": r.get::<_, i64>(7)? != 0,
+                    "reason": r.get::<_, String>(8)?,
+                    "created_at": r.get::<_, String>(9)?
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn check_health(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Phase 0 Acceptance Test: SQLite survives restart with monotonic event log intact and hash-chained.
+    #[test]
+    fn phase0_survives_restart_with_data_intact() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("harness.db");
+
+        let session_id = {
+            let db = Database::open(&db_path).unwrap();
+            let s = db
+                .create_session(
+                    "Phase 0 Restart Test",
+                    "local_only",
+                    "qwen3-8b-q4",
+                    "local_llama",
+                    "Auto",
+                    "Simple",
+                    "native",
+                )
+                .unwrap();
+            let e1 = db
+                .append_event(
+                    &s.id,
+                    "user",
+                    "owner",
+                    "message",
+                    serde_json::json!({"text": "hello"}),
+                    false,
+                )
+                .unwrap();
+            let e2 = db
+                .append_event(
+                    &s.id,
+                    "assistant",
+                    "qwen3-8b-q4",
+                    "message",
+                    serde_json::json!({"text": "hi there"}),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(e1.seq, 1);
+            assert_eq!(e2.seq, 2);
+            assert_eq!(e2.prev_hash, e1.hash);
+            s.id
+        };
+
+        // Reopen after simulated daemon restart
+        let db2 = Database::open(&db_path).unwrap();
+        db2.check_health().unwrap();
+        let restored = db2.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(restored.title, "Phase 0 Restart Test");
+        let events = db2.list_events_since(&session_id, 0).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[1].seq, 2);
+        assert!(events[1].pinned);
+    }
+}
