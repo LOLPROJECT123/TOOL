@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HarnessToolPackageManifest",
+  "type": "object",
+  "required": ["id", "version", "license_spdx", "entry", "permissions", "sha256"],
+  "properties": {
+    "id": { "type": "string", "description": "Reverse-DNS package identifier" },
+    "version": { "type": "string", "description": "SemVer version" },
+    "license_spdx": { "type": "string", "description": "Code SPDX license identifier" },
+    "weights_license_spdx": { "type": "string", "description": "Separate license for bundled model weights/voices" },
+    "entry": { "type": "string" },
+    "sha256": { "type": "string" },
+    "signature": { "type": "string" },
+    "permissions": {
+      "type": "object",
+      "properties": {
+        "network": { "type": "array", "items": { "type": "string" } },
+        "fs": { "type": "array", "items": { "type": "string" } },
+        "secrets": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}
