@@ -1,0 +1,65 @@
+name: Release Desktop (Win/macOS/Linux) & Mobile (Android/iOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+          - platform: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux WebKitGTK deps
+        if: matrix.platform == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Build harnessd daemon release binary
+        working-directory: gateway
+        run: cargo build --release
+      - name: Build Tauri 2 desktop installers
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: web
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Harness ${{ github.ref_name }}'
+          releaseDraft: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Build Android APK / AAB (Tauri 2 Mobile)
+        working-directory: web
+        run: |
+          npm ci
+          npx @tauri-apps/cli@2 android init --ci
+          npx @tauri-apps/cli@2 android build --apk
