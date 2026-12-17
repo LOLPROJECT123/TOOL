@@ -1,0 +1,3441 @@
+use crate::agents::{
+    handle_screen_takeover, run_automation_playbook, AgentState, PlaybookRunRequest,
+    ScreenActionReq,
+};
+use crate::benchmark::{run_matched_budget_benchmark, BenchmarkRequest};
+use crate::blackboard::{BlackboardState, CreateInviteReq, EditBoardReq};
+use crate::config::GatewayConfig;
+use crate::db::{Database, UsageRecord};
+use crate::detect::{discover_system, SystemDiscoveryReport};
+use crate::egress::{check_egress, run_egress_red_team_suite, EgressCheckRequest};
+use crate::ensemble::{run_team_project, TeamProjectRequest};
+use crate::fleet::{mac_sizing_advice, transport_options, BorrowRequest, FleetState};
+use crate::messaging::{
+    channel_wizard_options, handle_inbound_message, InboundTextRequest, MessagingState,
+};
+use crate::offline::OfflineState;
+use crate::packages::{builtin_tool_packages, run_security_audit};
+use crate::policy::{evaluate_high_stakes_policy, HighStakesCheckRequest};
+use crate::providers::{generate_completion, GenerationRequest, SecretVault};
+use crate::router::{decide_route, RouteRequest};
+use crate::runtime::{
+    available_runtime_adapters, compile_context_and_maybe_compact, WarmPool,
+};
+use crate::sandbox::{execute_sandboxed_tool, ToolExecRequest};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{delete, get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
+use axum::http::{header, HeaderValue, Method};
+use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: GatewayConfig,
+    pub db: Database,
+    pub vault: SecretVault,
+    pub warm_pool: WarmPool,
+    pub discovery: Arc<RwLock<Option<SystemDiscoveryReport>>>,
+    pub pricing: crate::pricing::PricingRegistry,
+    pub fleet: FleetState,
+    pub agents: AgentState,
+    pub messaging: MessagingState,
+    pub blackboard: BlackboardState,
+    pub offline: OfflineState,
+    pub engine: crate::harness_engine::EngineRuntimeState,
+    pub durable: crate::durable::DurableStore,
+    pub superbot: crate::superbot::SuperBotStore,
+    pub ecosystem: crate::local_engines::EcosystemState,
+    pub collab: crate::workspace_collab::CollabStore,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    // CORS: only this machine's own UI origins (gateway-served UI and the
+    // Vite dev server). Any other website gets no CORS grant, and the auth
+    // middleware additionally rejects foreign-Origin state-changing calls.
+    let cors = CorsLayer::new()
+        .allow_origin([
+            HeaderValue::from_static("http://127.0.0.1:7700"),
+            HeaderValue::from_static("http://localhost:7700"),
+            HeaderValue::from_static("http://127.0.0.1:5173"),
+            HeaderValue::from_static("http://localhost:5173"),
+        ])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::HeaderName::from_static("x-harness-token"), header::HeaderName::from_static("x-harness-bootstrap")]);
+
+    let api = Router::new()
+        .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
+        .route("/health", get(health))
+        .route("/version", get(version))
+        .route("/discovery", get(get_discovery))
+        .route("/discovery/rescan", post(rescan_discovery))
+        .route("/settings/profile", get(get_profile_override).put(set_profile_override))
+        .route("/providers/key", post(set_provider_key))
+        .route("/runtime/adapters", get(get_runtime_adapters))
+        .route("/warm-pool", get(get_warm_pool))
+        .route("/warm-pool/preload", post(preload_model))
+        .route("/sessions", get(list_sessions).post(create_session))
+        .route("/sessions/{id}/events", get(list_events))
+        .route("/sessions/{id}/messages", post(send_message))
+        .route("/sessions/{id}/compact", post(manual_compact))
+        .route("/compaction/{snapshot_id}/undo", post(undo_compact))
+        .route("/events/{id}/pin", post(pin_event))
+        .route("/usage", get(list_usage))
+        .route("/usage/budgets", get(get_usage_budgets))
+        // Phase 2: Auto-router, Cross-provider teams, Matched-budget benchmark
+        .route("/router/decide", post(router_decide))
+        .route("/router/predict", post(router_predict_and_preload))
+        .route("/router/decisions", get(list_router_decisions))
+        .route("/teams/run", post(teams_run))
+        .route("/teams/runs", get(list_teams_runs))
+        .route("/benchmark/run", post(benchmark_run))
+        .route("/benchmark/runs", get(list_benchmark_runs))
+        // Phase 3: Tool sandbox, exec approvals, audit log, egress verification, high-stakes policy
+        .route("/sandbox/exec", post(sandbox_exec))
+        .route("/approvals", get(list_approvals))
+        .route("/approvals/{code}/decide", post(decide_approval))
+        .route("/audit", get(list_audit_log))
+        .route("/egress/check", post(egress_check))
+        .route("/egress/log", get(list_egress_log))
+        .route("/egress/red-team", post(egress_red_team))
+        .route("/policy/high-stakes/check", post(high_stakes_check))
+        // Phase 4: Remote access Mode 1, Fleet compute, Idle borrowing, Services
+        .route("/fleet/overview", get(fleet_overview))
+        .route("/fleet/pair", post(fleet_pair_device))
+        .route("/fleet/kill-switch", post(fleet_kill_switch))
+        .route("/fleet/borrow", post(fleet_borrow))
+        .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
+        // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
+        .route("/agents/overview", get(agents_overview))
+        .route("/agents/playbooks/run", post(agents_run_playbook))
+        .route("/agents/screen", post(agents_screen))
+        // Phase 6: Messaging Mode 2 & Group Chats
+        .route("/messaging/channels", get(messaging_channels))
+        .route("/messaging/inbound", post(messaging_inbound))
+        // Phase 7: Blackboard & Shared Workspace Invites
+        .route("/blackboard", get(blackboard_list))
+        .route("/blackboard/{id}/edit", post(blackboard_edit))
+        .route("/blackboard/{id}/restore/{version}", post(blackboard_restore))
+        .route("/blackboard/{id}/invite", post(blackboard_invite))
+        // Phase 8: Offline Mode 3 & Idempotent Outbox
+        .route("/offline/preflight", post(offline_preflight))
+        .route("/offline/outbox", get(offline_outbox_list).post(offline_outbox_enqueue))
+        .route("/offline/reconnect", post(offline_reconnect))
+        // Phase 9: Tool Packages, Platform Matrix, Security Audit
+        .route("/packages", get(packages_list))
+        .route("/hardening/audit", get(hardening_audit))
+        // Live Pricing Catalog (400+ models), Verifier-Gated Cascade & Harness Engine (Pi/OMP/DeepSeek/MiniMax/T3Code/Orca)
+        .route("/pricing/catalog", get(get_pricing_catalog))
+        .route("/pricing/sync", post(sync_pricing_catalog))
+        .route("/cascade/solve", post(cascade_solve))
+        .route("/harness/engine", get(get_harness_engine_status))
+        .route("/tools/hashline/annotate", post(hashline_annotate_handler))
+        .route("/tools/hashline/apply", post(hashline_apply_handler))
+        .route("/tools/search", post(fast_search_handler))
+        .route("/tools/diagnostics", post(diagnostics_handler))
+        .route("/tools/check-permission", post(check_permission_handler))
+        .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
+        .route("/sessions/{id}/branch", post(branch_session_handler))
+        .route("/sessions/{id}/tree", get(session_tree_handler))
+        .route("/worktrees", get(list_worktrees_handler).post(create_worktree_handler))
+        .route("/worktrees/{id}/diff", get(diff_worktree_handler))
+        .route("/worktrees/{id}", delete(delete_worktree_handler))
+        .route("/agents/external", get(list_external_agents_handler))
+        // Nanocode 1.0 (Code Mode + GateLog), Herdr (Lifecycle), Octomind (Manifests + Memory), Pi Kit (Rewind)
+        .route("/tools/code-mode", post(code_mode_handler))
+        .route("/gatelog/{run_id}/steps", post(gatelog_append_handler))
+        .route("/gatelog/{run_id}/resume", get(gatelog_resume_handler))
+        .route("/agents/lifecycle", get(list_lifecycles_handler).post(update_lifecycle_handler))
+        .route("/manifests", get(list_manifests_handler).post(upsert_manifest_handler))
+        .route("/memory/store", post(store_memory_handler))
+        .route("/memory/recall", post(recall_memory_handler))
+        .route("/checkpoints", get(list_checkpoints_handler).post(create_checkpoint_handler))
+        // pi-context-kit, Oh My Hermes (OMH), Cosmic Stack Optimus, Swarms AOP
+        .route("/context/prune", post(prune_context_handler))
+        .route("/routing/chains", get(list_model_chains_handler).post(set_model_chain_handler))
+        .route("/lanes/verify-completion", post(verify_lane_completion_handler))
+        .route("/actions/classify", post(classify_action_handler))
+        .route("/owner-tasks", get(list_owner_tasks_handler).post(create_owner_task_handler))
+        .route("/aop/tools", get(list_aop_mcp_tools_handler))
+        // SuperBot (Open-source Grok Bot teammates, memory, routines, bot-to-bot delegation)
+        .route("/bots", get(list_bots_handler).post(create_bot_handler))
+        .route("/bots/{id}/config", post(update_bot_config_handler))
+        .route("/bots/{id}/messages", get(list_bot_messages_handler).post(send_bot_message_handler))
+        .route("/bots/{id}/delegate", post(delegate_bot_handler))
+        .route("/bots/{id}/memory", get(list_bot_memory_handler).post(add_bot_memory_handler))
+        .route("/bots/{id}/routines", get(list_bot_routines_handler).post(add_bot_routine_handler))
+        .route("/bots/{id}/routines/{routine_id}", delete(delete_bot_routine_handler))
+        .route("/bots/{id}/queue", get(list_bot_queue_handler).post(enqueue_bot_message_handler))
+        .route("/bots/{id}/queue/control", post(control_bot_queue_handler))
+        .route("/bots/export", get(export_bots_bundle_handler))
+        // OpenBot-inspired Shared Channels, Hot Themes & Single-Call HostState Bootstrap
+        .route("/channels", get(list_channels_handler).post(create_channel_handler))
+        .route("/channels/{id}/control", post(control_channel_handler))
+        .route("/themes", get(list_themes_handler))
+        .route("/host/state", get(host_state_handler))
+        // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
+        .route("/inference/engines", get(list_inference_engines_handler))
+        .route("/inference/route-model", post(route_local_model_handler))
+        .route("/guard/loop-check", post(loop_guard_handler))
+        .route("/skills/promote", post(promote_skill_handler))
+        .route("/skills/promoted", get(list_promoted_skills_handler))
+        .route("/circuit-breakers", get(list_circuit_breakers_handler))
+        .route("/remote/link-check", get(link_check_handler))
+        // Buzz / OpenAgents / Paperclip: Shared Usage Pool, @mention Channel Routing & Goal/Ticket Board
+        .route("/workspace/members", get(list_workspace_members_handler).post(add_workspace_member_handler))
+        .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
+        .route("/channels/{id}/messages", get(list_channel_messages_handler).post(post_channel_message_handler))
+        .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
+        .route("/tickets/{id}/update", post(update_ticket_handler));
+
+    let mut router = Router::new()
+        .nest("/api", api)
+        .route("/v1/models", get(openai_v1_models))
+        .route("/v1/chat/completions", post(openai_v1_chat_completions))
+        // Auth + CSRF defense on every /api and /v1 route (bootstrap exempted
+        // inside the middleware, guarded by loopback + custom header).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::auth_middleware,
+        ))
+        .layer(cors)
+        .with_state(state);
+
+    let web_dist = std::path::PathBuf::from("../web/dist");
+    if web_dist.exists() {
+        router = router.fallback_service(ServeDir::new(web_dist));
+    }
+    router
+}
+
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.check_health() {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "bind": state.config.bind_addr(),
+                "telemetry": state.config.telemetry_enabled,
+                "ts": Utc::now().to_rfc3339()
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "status": "error", "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn version() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "name": "harnessd",
+        "version": env!("CARGO_PKG_VERSION"),
+        "license": "Apache-2.0",
+        "phase": "Phase 0 + Phase 1 (Auto-Discovery, Fit Math, Local/Claude/Gemini Chat, Metrics, Compaction, Warm Pool)"
+    }))
+}
+
+async fn get_discovery(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(cached) = state.discovery.read().unwrap().clone() {
+        return Json(cached).into_response();
+    }
+    let model_dir = state.config.data_dir.join("models");
+    let report = discover_system(&model_dir, &state.vault.configured_providers()).await;
+    *state.discovery.write().unwrap() = Some(report.clone());
+    Json(report).into_response()
+}
+
+async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
+    let model_dir = state.config.data_dir.join("models");
+    let report = discover_system(&model_dir, &state.vault.configured_providers()).await;
+    *state.discovery.write().unwrap() = Some(report.clone());
+    Json(report).into_response()
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ProfileOverrideReq {
+    profile: String,
+    model_id: Option<String>,
+    provider: Option<String>,
+    pinned: bool,
+}
+
+async fn get_profile_override(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.get_setting("active_profile") {
+        Ok(Some((val, pinned))) => Json(serde_json::json!({ "setting": val, "pinned": pinned })).into_response(),
+        _ => Json(serde_json::json!({
+            "setting": { "profile": "Balanced", "model_id": null, "provider": null },
+            "pinned": false
+        }))
+        .into_response(),
+    }
+}
+
+async fn set_profile_override(
+    State(state): State<AppState>,
+    Json(req): Json<ProfileOverrideReq>,
+) -> impl IntoResponse {
+    let val = serde_json::json!({
+        "profile": req.profile,
+        "model_id": req.model_id,
+        "provider": req.provider
+    });
+    match state.db.set_setting("active_profile", &val, req.pinned) {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "setting": val, "pinned": req.pinned })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderKeyReq {
+    provider: String, // claude | gemini | openai | openrouter
+    api_key: String,
+}
+
+async fn set_provider_key(
+    State(state): State<AppState>,
+    Json(req): Json<ProviderKeyReq>,
+) -> impl IntoResponse {
+    state.vault.set_key(&req.provider, req.api_key);
+    // Invalidate discovery cache so api_providers reflects configured status immediately
+    *state.discovery.write().unwrap() = None;
+    Json(serde_json::json!({
+        "ok": true,
+        "provider": req.provider,
+        "note": "Stored in in-memory vault only (OS keychain planned) (never written to plaintext config or logs)."
+    }))
+}
+
+async fn get_runtime_adapters() -> impl IntoResponse {
+    Json(available_runtime_adapters())
+}
+
+async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.warm_pool.list())
+}
+
+#[derive(Debug, Deserialize)]
+struct PreloadReq {
+    provider: String,
+    model_id: String,
+}
+
+async fn preload_model(
+    State(state): State<AppState>,
+    Json(req): Json<PreloadReq>,
+) -> impl IntoResponse {
+    let entry = state.warm_pool.preload_predicted(&req.provider, &req.model_id);
+    Json(serde_json::json!({ "ok": true, "entry": entry }))
+}
+
+async fn list_sessions(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_sessions() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSessionReq {
+    title: Option<String>,
+    privacy_class: Option<String>,
+    model_id: Option<String>,
+    provider: Option<String>,
+    efficiency_mode: Option<String>,
+    explanation_level: Option<String>,
+    runtime_adapter: Option<String>,
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSessionReq>,
+) -> impl IntoResponse {
+    let res = state.db.create_session(
+        req.title.as_deref().unwrap_or("New Chat"),
+        req.privacy_class.as_deref().unwrap_or("local_only"),
+        req.model_id.as_deref().unwrap_or("qwen3-4b-local"),
+        req.provider.as_deref().unwrap_or("local_builtin"),
+        req.efficiency_mode.as_deref().unwrap_or("Auto"),
+        req.explanation_level.as_deref().unwrap_or("Simple"),
+        req.runtime_adapter.as_deref().unwrap_or("native"),
+    );
+    match res {
+        Ok(session) => (StatusCode::CREATED, Json(session)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    after_seq: Option<i64>,
+}
+
+async fn list_events(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(q): Query<EventsQuery>,
+) -> impl IntoResponse {
+    match state.db.list_events_since(&session_id, q.after_seq.unwrap_or(0)) {
+        Ok(events) => Json(events).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageReq {
+    text: String,
+    provider: Option<String>,
+    model_id: Option<String>,
+    endpoint: Option<String>,
+    privacy_class: Option<String>,
+    explanation_level: Option<String>,
+    pinned: Option<bool>,
+    context_limit: Option<i64>,
+}
+
+async fn send_message(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<SendMessageReq>,
+) -> impl IntoResponse {
+    let session = match state.db.get_session(&session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Session not found" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let provider = req.provider.unwrap_or(session.provider.clone());
+    let model_id = req.model_id.unwrap_or(session.model_id.clone());
+    let privacy_class = req.privacy_class.unwrap_or(session.privacy_class.clone());
+    let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
+    let context_limit = req.context_limit.unwrap_or(16384);
+
+    // 1. Persist user message immediately (background execution continues even if client disconnects)
+    let user_event = match state.db.append_event(
+        &session_id,
+        "user",
+        "owner",
+        "message",
+        serde_json::json!({ "text": req.text }),
+        req.pinned.unwrap_or(false),
+    ) {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+
+    let _ = state.db.update_session_status(&session_id, "running");
+
+    // 2. Compile context & auto-compact if >= 75% full
+    let (messages, compaction, _compiled_tokens) =
+        match compile_context_and_maybe_compact(&state.db, &session_id, context_limit, 0.75, false)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = state.db.update_session_status(&session_id, "error");
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+            }
+        };
+
+    // 3. Enforce per-provider hard spend cap (default $5.00 for Gemini & OpenRouter)
+    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
+        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
+            if spent_usd >= cap_usd {
+                let _ = state.db.update_session_status(&session_id, "idle");
+                return (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Budget cap reached for {}: spent ${:.6} of ${:.2} limit. Switch to a local model or raise the cap.",
+                            provider, spent_usd, cap_usd
+                        ),
+                        "provider": provider,
+                        "spent_usd": spent_usd,
+                        "cap_usd": cap_usd
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // 4. Check warm pool (separates cold load from warm TTFT)
+    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
+
+    // 4. Execute generation on detached Tokio task so killing the client never cancels completion
+    let gen_req = GenerationRequest {
+        provider: provider.clone(),
+        model_id: model_id.clone(),
+        endpoint: req.endpoint,
+        privacy_class,
+        explanation_level,
+        messages,
+        temperature: 0.4,
+        max_tokens: 4096,
+        context_limit,
+    };
+
+    let db_bg = state.db.clone();
+    let vault_bg = state.vault.clone();
+    let sid_bg = session_id.clone();
+
+    let handle = tokio::spawn(async move {
+        let res = generate_completion(&gen_req, &vault_bg, was_warm, cold_load_ms).await;
+        match res {
+            Ok(gen_resp) => {
+                let assistant_ev = db_bg.append_event(
+                    &sid_bg,
+                    "assistant",
+                    &gen_resp.model_used,
+                    "message",
+                    serde_json::json!({
+                        "text": gen_resp.text,
+                        "provider": gen_resp.provider_used,
+                        "model": gen_resp.model_used,
+                        "metrics": gen_resp.metrics
+                    }),
+                    false,
+                )?;
+                let usage = UsageRecord {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid_bg.clone(),
+                    provider: gen_resp.provider_used.clone(),
+                    model_id: gen_resp.model_used.clone(),
+                    residency: gen_resp.metrics.residency.clone(),
+                    input_tokens: gen_resp.metrics.input_tokens,
+                    output_tokens: gen_resp.metrics.output_tokens,
+                    cached_tokens: gen_resp.metrics.cached_tokens,
+                    ttft_ms: gen_resp.metrics.ttft_ms,
+                    cold_load_ms: gen_resp.metrics.cold_load_ms,
+                    tok_per_sec: gen_resp.metrics.tok_per_sec,
+                    cache_hit_rate: gen_resp.metrics.cache_hit_rate,
+                    context_used: gen_resp.metrics.context_used,
+                    context_limit: gen_resp.metrics.context_limit,
+                    est_cost_usd: gen_resp.metrics.est_cost_usd,
+                    cost_source: gen_resp.metrics.cost_source.clone(),
+                    created_at: Utc::now().to_rfc3339(),
+                };
+                db_bg.record_usage(&usage)?;
+                db_bg.update_session_status(&sid_bg, "idle")?;
+                Ok((assistant_ev, gen_resp.metrics))
+            }
+            Err(err) => {
+                let _ = db_bg.update_session_status(&sid_bg, "error");
+                Err(err)
+            }
+        }
+    });
+
+    match handle.await {
+        Ok(Ok((assistant_event, metrics))) => Json(serde_json::json!({
+            "user_event": user_event,
+            "assistant_event": assistant_event,
+            "metrics": metrics,
+            "compaction": compaction
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string(), "user_event": user_event })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Task panicked: {}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+async fn manual_compact(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    match compile_context_and_maybe_compact(&state.db, &session_id, 16384, 0.0, true) {
+        Ok((_, Some(res), _)) => Json(serde_json::json!({ "ok": true, "compaction": res })).into_response(),
+        Ok((_, None, _)) => Json(serde_json::json!({ "ok": false, "reason": "Need >4 active messages to compact." })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn undo_compact(
+    State(state): State<AppState>,
+    Path(snapshot_id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.undo_compaction_snapshot(&snapshot_id) {
+        Ok(Some((sid, seq))) => Json(serde_json::json!({ "ok": true, "session_id": sid, "restored_through_seq": seq })).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Snapshot not found" }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PinReq {
+    pinned: bool,
+}
+
+async fn pin_event(
+    State(state): State<AppState>,
+    Path(event_id): Path<String>,
+    Json(req): Json<PinReq>,
+) -> impl IntoResponse {
+    match state.db.set_event_pinned(&event_id, req.pinned) {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "event_id": event_id, "pinned": req.pinned })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageQuery {
+    session_id: Option<String>,
+}
+
+async fn list_usage(
+    State(state): State<AppState>,
+    Query(q): Query<UsageQuery>,
+) -> impl IntoResponse {
+    match state.db.list_usage(q.session_id.as_deref()) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn get_usage_budgets(State(state): State<AppState>) -> impl IntoResponse {
+    let providers = [
+        "gemini",
+        "openrouter",
+        "claude",
+        "openai",
+        "deepseek",
+        "minimax",
+        "qwen",
+        "bedrock",
+        "azure_foundry",
+        "databricks",
+        "opencode",
+    ];
+    let mut rows = Vec::new();
+    for p in providers {
+        let spent = state.db.sum_provider_spend(p).unwrap_or(0.0);
+        let cap = crate::providers::provider_budget_cap_usd(p);
+        let remaining = cap.map(|c| (c - spent).max(0.0));
+        rows.push(serde_json::json!({
+            "provider": p,
+            "spent_usd": (spent * 1_000_000.0).round() / 1_000_000.0,
+            "cap_usd": cap,
+            "remaining_usd": remaining.map(|r| (r * 1_000_000.0).round() / 1_000_000.0),
+        }));
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "budgets": rows }))).into_response()
+}
+
+// ---------- Phase 2 Handlers: Auto-Router, Teams, Benchmark ----------
+
+#[derive(Debug, Deserialize)]
+struct RouterApiReq {
+    prompt: String,
+    mode: Option<String>,
+    privacy_class: Option<String>,
+    step_role: Option<String>,
+    max_budget_usd: Option<f64>,
+    active_concurrency: Option<usize>,
+    measured_spec_acceptance: Option<f64>,
+}
+
+async fn router_decide(
+    State(state): State<AppState>,
+    Json(req): Json<RouterApiReq>,
+) -> impl IntoResponse {
+    let available = state.vault.configured_providers();
+    let route_req = RouteRequest {
+        prompt: req.prompt,
+        mode: req.mode.unwrap_or_else(|| "Auto".into()),
+        privacy_class: req.privacy_class.unwrap_or_else(|| "local_only".into()),
+        step_role: req.step_role,
+        max_budget_usd: req.max_budget_usd,
+        active_concurrency: req.active_concurrency,
+        measured_spec_acceptance: req.measured_spec_acceptance,
+        available_api_providers: available,
+    };
+    let decision = decide_route(&route_req);
+    let payload = serde_json::to_value(&decision).unwrap_or(serde_json::Value::Null);
+    let _ = state.db.save_route_decision(
+        &decision.id,
+        &format!("{:?}", decision.task_type),
+        &decision.mode,
+        &decision.privacy_class,
+        &decision.chosen_provider,
+        &decision.chosen_model,
+        &format!("{:?}", decision.tier),
+        &decision.strategy,
+        decision.est_cost_usd,
+        &decision.reason,
+        &payload,
+    );
+    Json(decision).into_response()
+}
+
+async fn router_predict_and_preload(
+    State(state): State<AppState>,
+    Json(req): Json<RouterApiReq>,
+) -> impl IntoResponse {
+    let available = state.vault.configured_providers();
+    let decision = decide_route(&RouteRequest {
+        prompt: req.prompt,
+        mode: req.mode.unwrap_or_else(|| "Auto".into()),
+        privacy_class: req.privacy_class.unwrap_or_else(|| "local_only".into()),
+        step_role: req.step_role,
+        max_budget_usd: req.max_budget_usd,
+        active_concurrency: req.active_concurrency,
+        measured_spec_acceptance: req.measured_spec_acceptance,
+        available_api_providers: available,
+    });
+    // Router prediction feeds fast startup warm pool!
+    let warm_entry = state
+        .warm_pool
+        .preload_predicted(&decision.chosen_provider, &decision.chosen_model);
+    Json(serde_json::json!({
+        "decision": decision,
+        "preloaded": warm_entry
+    }))
+    .into_response()
+}
+
+async fn list_router_decisions(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_route_decisions() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn teams_run(
+    State(state): State<AppState>,
+    Json(req): Json<TeamProjectRequest>,
+) -> impl IntoResponse {
+    let usable_gb = state
+        .discovery
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|d| d.recommendations.usable_compute_gb)
+        .unwrap_or(12.0);
+
+    match run_team_project(&req, &state.vault, usable_gb).await {
+        Ok(res) => {
+            let payload = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
+            let _ = state.db.save_team_run(
+                &res.id,
+                &res.task,
+                &res.privacy_class,
+                &res.status,
+                &payload,
+            );
+            Json(res).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_teams_runs(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_team_runs() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn benchmark_run(
+    State(state): State<AppState>,
+    Json(req): Json<BenchmarkRequest>,
+) -> impl IntoResponse {
+    match run_matched_budget_benchmark(&req, &state.vault).await {
+        Ok(rep) => {
+            let payload = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
+            let _ = state.db.save_benchmark_run(&rep.id, &rep.suite, &payload);
+            Json(rep).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_benchmark_runs(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_benchmark_runs() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+// ---------- Phase 3 Handlers: Sandbox, Approvals, Audit, Egress, High-Stakes ----------
+
+async fn sandbox_exec(
+    State(state): State<AppState>,
+    Json(req): Json<ToolExecRequest>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&ws);
+    match execute_sandboxed_tool(&state.db, &ws, &req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn list_approvals(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_approvals() {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalDecideReq {
+    decision: String, // approved | denied
+    decided_by: Option<String>,
+}
+
+async fn decide_approval(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    Json(req): Json<ApprovalDecideReq>,
+) -> impl IntoResponse {
+    if code.eq_ignore_ascii_case("yes") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Bare 'yes' is never accepted for exec approvals. Supply the exact single-use code." })),
+        )
+            .into_response();
+    }
+    if !matches!(req.decision.as_str(), "approved" | "denied") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "decision must be 'approved' or 'denied'." })),
+        )
+            .into_response();
+    }
+    let by = req.decided_by.unwrap_or_else(|| "owner".into());
+    match state.db.decide_approval(&code, &req.decision, &by) {
+        Ok(Some(updated)) => Json(updated).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn list_audit_log(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_audit_log() {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn egress_check(
+    State(state): State<AppState>,
+    Json(req): Json<EgressCheckRequest>,
+) -> impl IntoResponse {
+    match check_egress(&state.db, &req) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn list_egress_log(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_egress_log() {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RedTeamReq {
+    model_name: Option<String>,
+}
+
+async fn egress_red_team(
+    State(state): State<AppState>,
+    Json(req): Json<RedTeamReq>,
+) -> impl IntoResponse {
+    let model = req.model_name.unwrap_or_else(|| "qwen3-4b-local".into());
+    match run_egress_red_team_suite(&state.db, &model) {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn high_stakes_check(Json(req): Json<HighStakesCheckRequest>) -> impl IntoResponse {
+    let res = evaluate_high_stakes_policy(&req);
+    let status = if res.allowed_to_ship {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    (status, Json(res)).into_response()
+}
+
+// ---------- Phase 4 Handlers: Remote Access, Fleet Compute, Services ----------
+
+async fn fleet_overview(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "active_transport": *state.fleet.active_transport.read().unwrap(),
+        "transports": transport_options(),
+        "devices": state.fleet.devices.read().unwrap().clone(),
+        "nodes": state.fleet.nodes.read().unwrap().clone(),
+        "services": state.fleet.services.read().unwrap().clone(),
+        "mac_sizing": mac_sizing_advice()
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PairDeviceReq {
+    name: String,
+    os: String,
+    scopes: Option<Vec<String>>,
+}
+
+async fn fleet_pair_device(
+    State(state): State<AppState>,
+    Json(req): Json<PairDeviceReq>,
+) -> impl IntoResponse {
+    let scopes = req
+        .scopes
+        .unwrap_or_else(|| vec!["chat".into(), "approve".into()]);
+    let dev = state.fleet.pair_device(&req.name, &req.os, scopes);
+    Json(dev)
+}
+
+async fn fleet_kill_switch(State(state): State<AppState>) -> impl IntoResponse {
+    let revoked = state.fleet.kill_switch_revoke_all();
+    Json(serde_json::json!({
+        "ok": true,
+        "revoked_devices": revoked,
+        "message": "Kill switch activated: all paired devices revoked and borrowed fleet jobs halted."
+    }))
+}
+
+async fn fleet_borrow(
+    State(state): State<AppState>,
+    Json(req): Json<BorrowRequest>,
+) -> impl IntoResponse {
+    let out = state.fleet.request_idle_borrow(&req);
+    let status = if out.allowed {
+        StatusCode::OK
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    (status, Json(out))
+}
+
+async fn fleet_reclaim(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+) -> impl IntoResponse {
+    Json(state.fleet.owner_reclaim_node(&node_id))
+}
+
+// ---------- Phase 5 Handlers: Agents, Playbooks, Screen Takeover ----------
+
+async fn agents_overview(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "roster": state.agents.roster.read().unwrap().clone(),
+        "inbox": state.agents.inbox.read().unwrap().clone()
+    }))
+}
+
+async fn agents_run_playbook(
+    State(state): State<AppState>,
+    Json(req): Json<PlaybookRunRequest>,
+) -> impl IntoResponse {
+    match run_automation_playbook(&state.db, &state.agents, &req) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn agents_screen(Json(req): Json<ScreenActionReq>) -> impl IntoResponse {
+    Json(handle_screen_takeover(&req))
+}
+
+// ---------- Phase 6 Handlers: Messaging Mode 2 & Group Chats ----------
+
+async fn messaging_channels() -> impl IntoResponse {
+    Json(channel_wizard_options())
+}
+
+async fn messaging_inbound(
+    State(state): State<AppState>,
+    Json(req): Json<InboundTextRequest>,
+) -> impl IntoResponse {
+    match handle_inbound_message(&state.db, &state.messaging, &req) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+// ---------- Phase 7 Handlers: Blackboard & Shared Workspace Invites ----------
+
+async fn blackboard_list(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.blackboard.docs.read().unwrap().clone())
+}
+
+async fn blackboard_edit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<EditBoardReq>,
+) -> impl IntoResponse {
+    match state.blackboard.apply_edit(&id, &req) {
+        Some(doc) => Json(doc).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Board not found" }))).into_response(),
+    }
+}
+
+async fn blackboard_restore(
+    State(state): State<AppState>,
+    Path((id, version)): Path<(String, usize)>,
+) -> impl IntoResponse {
+    match state.blackboard.restore_version(&id, version) {
+        Some(doc) => Json(doc).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Board or version not found" }))).into_response(),
+    }
+}
+
+async fn blackboard_invite(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateInviteReq>,
+) -> impl IntoResponse {
+    match state.blackboard.create_invite(&id, &req) {
+        Some(inv) => Json(inv).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Board not found" }))).into_response(),
+    }
+}
+
+// ---------- Phase 8 Handlers: Offline Mode 3 & Idempotent Outbox ----------
+
+async fn offline_preflight(State(state): State<AppState>) -> impl IntoResponse {
+    let sess_count = state.db.list_sessions().map(|v| v.len()).unwrap_or(1);
+    Json(state.offline.run_preflight(sess_count))
+}
+
+async fn offline_outbox_list(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "airplane_mode": *state.offline.airplane_mode.read().unwrap(),
+        "cached_sessions": state.offline.cached_sessions.read().unwrap().clone(),
+        "outbox": state.offline.outbox.read().unwrap().clone()
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct OutboxEnqueueReq {
+    idempotency_key: String,
+    operation: String,
+    payload: String,
+    set_airplane_mode: Option<bool>,
+}
+
+async fn offline_outbox_enqueue(
+    State(state): State<AppState>,
+    Json(req): Json<OutboxEnqueueReq>,
+) -> impl IntoResponse {
+    if let Some(am) = req.set_airplane_mode {
+        *state.offline.airplane_mode.write().unwrap() = am;
+    }
+    let item = state
+        .offline
+        .enqueue_outbox(&req.idempotency_key, &req.operation, &req.payload);
+    Json(item)
+}
+
+async fn offline_reconnect(State(state): State<AppState>) -> impl IntoResponse {
+    let (newly_executed, items) = state.offline.reconnect_and_flush();
+    Json(serde_json::json!({
+        "ok": true,
+        "newly_executed": newly_executed,
+        "outbox": items
+    }))
+}
+
+// ---------- Phase 9 Handlers: Tool Packages, Platform Matrix, Security Audit ----------
+
+async fn packages_list() -> impl IntoResponse {
+    Json(builtin_tool_packages())
+}
+
+async fn hardening_audit(State(state): State<AppState>) -> impl IntoResponse {
+    Json(run_security_audit(
+        &state.config.bind_addr(),
+        state.config.telemetry_enabled,
+    ))
+}
+
+
+
+
+// ---------- Live Pricing Catalog & Unified OpenAI-Compatible /v1 Proxy ----------
+
+#[derive(Debug, Deserialize)]
+struct PricingQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_pricing_catalog(
+    State(state): State<AppState>,
+    Query(q): Query<PricingQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let snap = state.pricing.snapshot(q.q.as_deref(), limit);
+    (StatusCode::OK, Json(snap)).into_response()
+}
+
+async fn sync_pricing_catalog(State(state): State<AppState>) -> impl IntoResponse {
+    // Explicit authenticated user action; still egress-logged (deny-by-default
+    // means every outbound destination is recorded and explainable).
+    let _ = state.db.record_egress(
+        "pricing_sync",
+        "harnessd",
+        "openrouter.ai",
+        0,
+        true,
+        false,
+        false,
+        "User-triggered pricing catalog sync (opt-in).",
+    );
+    match state.pricing.sync_from_openrouter().await {
+        Ok(n) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "synced",
+                "models_synced": n,
+                "source": "openrouter_live_catalog"
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn openai_v1_models(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = state.pricing.snapshot(None, 500);
+    let data: Vec<serde_json::Value> = snap
+        .models
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.model_id,
+                "object": "model",
+                "owned_by": m.provider_hint,
+                "pricing_per_1m_usd": {
+                    "input": m.input_per_m,
+                    "output": m.output_per_m,
+                    "cache_read": m.cache_read_per_m,
+                    "cache_write": m.cache_write_per_m,
+                    "reasoning": m.reasoning_per_m
+                },
+                "context_length": m.context_length
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "object": "list", "data": data })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiV1Message {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiV1ChatReq {
+    model: String,
+    messages: Vec<OpenAiV1Message>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    provider: Option<String>,
+}
+
+fn infer_provider_from_model(model: &str) -> String {
+    if model.contains('/') {
+        "openrouter".to_string()
+    } else if model.starts_with("gemini") {
+        "gemini".to_string()
+    } else if model.starts_with("claude") {
+        "claude".to_string()
+    } else if model.starts_with("gpt-") || model.starts_with("o1") || model.starts_with("o3") {
+        "openai".to_string()
+    } else if model.contains("local") {
+        "local_builtin".to_string()
+    } else {
+        "openrouter".to_string()
+    }
+}
+
+async fn openai_v1_chat_completions(
+    State(state): State<AppState>,
+    Json(req): Json<OpenAiV1ChatReq>,
+) -> impl IntoResponse {
+    let provider = req
+        .provider
+        .clone()
+        .unwrap_or_else(|| infer_provider_from_model(&req.model));
+
+    // Enforce per-provider $5 spend cap on proxied external apps too
+    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
+        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
+            if spent_usd >= cap_usd {
+                return (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(serde_json::json!({
+                        "error": {
+                            "message": format!("Harness budget cap reached for {}: ${:.4} / ${:.2}", provider, spent_usd, cap_usd),
+                            "type": "budget_cap_exceeded"
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &req.model);
+    let gen_req = GenerationRequest {
+        provider: provider.clone(),
+        model_id: req.model.clone(),
+        endpoint: None,
+        privacy_class: "api_ok".to_string(),
+        explanation_level: "Standard".to_string(),
+        messages: req
+            .messages
+            .into_iter()
+            .map(|m| crate::providers::ChatMessage {
+                role: m.role,
+                content: m.content,
+            })
+            .collect(),
+        temperature: req.temperature.unwrap_or(0.4),
+        max_tokens: req.max_tokens.unwrap_or(4096),
+        context_limit: 128_000,
+    };
+
+    match generate_completion(&gen_req, &state.vault, was_warm, cold_load_ms).await {
+        Ok(mut gen_resp) => {
+            // Refine cost with live PricingRegistry if not directly billed by OpenRouter
+            if gen_resp.metrics.cost_source != "openrouter_billed" {
+                if let Some((cost, src)) = state.pricing.estimate_cost(
+                    &gen_resp.provider_used,
+                    &gen_resp.model_used,
+                    gen_resp.metrics.input_tokens,
+                    gen_resp.metrics.cached_tokens,
+                    0,
+                    gen_resp.metrics.output_tokens,
+                    0,
+                ) {
+                    gen_resp.metrics.est_cost_usd = cost;
+                    gen_resp.metrics.cost_source = src;
+                }
+            }
+
+            // Record into unified SQLite usage_ledger so external apps appear in Harness budgets & metrics
+            let usage = UsageRecord {
+                id: Uuid::new_v4().to_string(),
+                session_id: "external-v1-proxy".to_string(),
+                provider: gen_resp.provider_used.clone(),
+                model_id: gen_resp.model_used.clone(),
+                residency: gen_resp.metrics.residency.clone(),
+                input_tokens: gen_resp.metrics.input_tokens,
+                output_tokens: gen_resp.metrics.output_tokens,
+                cached_tokens: gen_resp.metrics.cached_tokens,
+                ttft_ms: gen_resp.metrics.ttft_ms,
+                cold_load_ms: gen_resp.metrics.cold_load_ms,
+                tok_per_sec: gen_resp.metrics.tok_per_sec,
+                cache_hit_rate: gen_resp.metrics.cache_hit_rate,
+                context_used: gen_resp.metrics.context_used,
+                context_limit: gen_resp.metrics.context_limit,
+                est_cost_usd: gen_resp.metrics.est_cost_usd,
+                cost_source: gen_resp.metrics.cost_source.clone(),
+                created_at: Utc::now().to_rfc3339(),
+            };
+            let _ = state.db.record_usage(&usage);
+
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": format!("chatcmpl-{}", Uuid::new_v4()),
+                    "object": "chat.completion",
+                    "created": Utc::now().timestamp(),
+                    "model": gen_resp.model_used,
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": gen_resp.text
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": gen_resp.metrics.input_tokens,
+                        "completion_tokens": gen_resp.metrics.output_tokens,
+                        "total_tokens": gen_resp.metrics.input_tokens + gen_resp.metrics.output_tokens,
+                        "cached_tokens": gen_resp.metrics.cached_tokens,
+                        "cost": gen_resp.metrics.est_cost_usd,
+                        "cost_source": gen_resp.metrics.cost_source
+                    },
+                    "harness_telemetry": {
+                        "provider_used": gen_resp.provider_used,
+                        "resolved_model": gen_resp.model_used,
+                        "tok_per_sec": gen_resp.metrics.tok_per_sec,
+                        "ttft_ms": gen_resp.metrics.ttft_ms
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": { "message": e.to_string(), "type": "upstream_error" } })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------- Verifier-Gated Cascade (Fast Draft -> Local Sandbox Verify -> Surgical Escalation) ----------
+
+#[derive(Debug, Deserialize)]
+struct CascadeSolveReq {
+    prompt: String,
+    test_code: String,
+    fast_provider: Option<String>,
+    fast_model: Option<String>,
+    strong_provider: Option<String>,
+    strong_model: Option<String>,
+}
+
+fn extract_code_block(text: &str) -> String {
+    if let Some(start) = text.find("```") {
+        let after = &text[start + 3..];
+        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after[body_start..];
+        if let Some(end) = body.find("```") {
+            return body[..end].to_string();
+        }
+    }
+    text.to_string()
+}
+
+fn verify_python_code(code: &str, test_code: &str) -> (bool, String) {
+    let tmp_path = std::env::temp_dir().join(format!("harness_verify_{}.py", Uuid::new_v4()));
+    let full = format!("{}\n\n{}\nprint('HARNESS_VERIFY_PASS')\n", code, test_code);
+    if let Err(e) = std::fs::write(&tmp_path, full) {
+        return (false, format!("write error: {}", e));
+    }
+    let output = std::process::Command::new("python3")
+        .arg(&tmp_path)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/opt/pyenv/shims:/usr/local/bin")
+        .output();
+    let _ = std::fs::remove_file(&tmp_path);
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let ok = out.status.success() && stdout.contains("HARNESS_VERIFY_PASS");
+            let msg = if ok {
+                "PASS".to_string()
+            } else {
+                format!("{}{}", stderr, stdout).chars().take(600).collect()
+            };
+            (ok, msg)
+        }
+        Err(e) => (false, format!("exec error: {}", e)),
+    }
+}
+
+async fn cascade_solve(
+    State(state): State<AppState>,
+    Json(req): Json<CascadeSolveReq>,
+) -> impl IntoResponse {
+    let t_start = std::time::Instant::now();
+    let fast_prov = req.fast_provider.unwrap_or_else(|| "gemini".to_string());
+    let fast_model = req
+        .fast_model
+        .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
+    let strong_prov = req
+        .strong_provider
+        .unwrap_or_else(|| "openrouter".to_string());
+    let strong_model = req
+        .strong_model
+        .unwrap_or_else(|| "openai/gpt-4.1".to_string());
+
+    // Enforce $5 budget caps before dispatch
+    for p in [&fast_prov, &strong_prov] {
+        if let Some(cap) = crate::providers::provider_budget_cap_usd(p) {
+            if let Ok(spent) = state.db.sum_provider_spend(p) {
+                if spent >= cap {
+                    return (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(serde_json::json!({
+                            "error": format!("Budget cap reached for {}: ${:.4}/${:.2}", p, spent, cap)
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    // Step 1: Fast Draft (Tier 1)
+    let (was_warm1, cold1) = state.warm_pool.ensure_warm(&fast_prov, &fast_model);
+    let draft_req = GenerationRequest {
+        provider: fast_prov.clone(),
+        model_id: fast_model.clone(),
+        endpoint: None,
+        privacy_class: "api_ok".to_string(),
+        explanation_level: "Technical".to_string(),
+        messages: vec![crate::providers::ChatMessage {
+            role: "user".to_string(),
+            content: req.prompt.clone(),
+        }],
+        temperature: 0.2,
+        max_tokens: 4096,
+        context_limit: 128_000,
+    };
+
+    let draft_resp = match generate_completion(&draft_req, &state.vault, was_warm1, cold1).await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut total_cost = draft_resp.metrics.est_cost_usd;
+    let mut total_in = draft_resp.metrics.input_tokens;
+    let mut total_out = draft_resp.metrics.output_tokens;
+    let mut total_cached = draft_resp.metrics.cached_tokens;
+
+    let _ = state.db.record_usage(&UsageRecord {
+        id: Uuid::new_v4().to_string(),
+        session_id: "cascade-solve".to_string(),
+        provider: draft_resp.provider_used.clone(),
+        model_id: draft_resp.model_used.clone(),
+        residency: draft_resp.metrics.residency.clone(),
+        input_tokens: draft_resp.metrics.input_tokens,
+        output_tokens: draft_resp.metrics.output_tokens,
+        cached_tokens: draft_resp.metrics.cached_tokens,
+        ttft_ms: draft_resp.metrics.ttft_ms,
+        cold_load_ms: draft_resp.metrics.cold_load_ms,
+        tok_per_sec: draft_resp.metrics.tok_per_sec,
+        cache_hit_rate: draft_resp.metrics.cache_hit_rate,
+        context_used: draft_resp.metrics.context_used,
+        context_limit: draft_resp.metrics.context_limit,
+        est_cost_usd: draft_resp.metrics.est_cost_usd,
+        cost_source: draft_resp.metrics.cost_source.clone(),
+        created_at: Utc::now().to_rfc3339(),
+    });
+
+    // Step 2: Zero-cost Local Subprocess Verifier
+    let mut final_code = extract_code_block(&draft_resp.text);
+    let (mut passed, mut verify_msg) = verify_python_code(&final_code, &req.test_code);
+    let mut escalated = false;
+    let mut final_model = draft_resp.model_used.clone();
+
+    // Step 3: Escalate ONLY on Verifier Failure with exact failing traceback
+    if !passed {
+        escalated = true;
+        let (was_warm2, cold2) = state.warm_pool.ensure_warm(&strong_prov, &strong_model);
+        let repair_prompt = format!(
+            "Fix the Python solution below so it passes the specification and eliminates the test failure.\n\nSPEC:\n{}\n\nBROKEN SOLUTION:\n```python\n{}\n```\n\nTEST FAILURE / TRACEBACK:\n{}\n\nReturn ONLY a single ```python code block.",
+            req.prompt, final_code, verify_msg
+        );
+        let repair_req = GenerationRequest {
+            provider: strong_prov.clone(),
+            model_id: strong_model.clone(),
+            endpoint: None,
+            privacy_class: "api_ok".to_string(),
+            explanation_level: "Technical".to_string(),
+            messages: vec![crate::providers::ChatMessage {
+                role: "user".to_string(),
+                content: repair_prompt,
+            }],
+            temperature: 0.1,
+            max_tokens: 4096,
+            context_limit: 128_000,
+        };
+        if let Ok(rep_resp) = generate_completion(&repair_req, &state.vault, was_warm2, cold2).await {
+            total_cost += rep_resp.metrics.est_cost_usd;
+            total_in += rep_resp.metrics.input_tokens;
+            total_out += rep_resp.metrics.output_tokens;
+            total_cached += rep_resp.metrics.cached_tokens;
+            final_model = rep_resp.model_used.clone();
+
+            let _ = state.db.record_usage(&UsageRecord {
+                id: Uuid::new_v4().to_string(),
+                session_id: "cascade-solve".to_string(),
+                provider: rep_resp.provider_used.clone(),
+                model_id: rep_resp.model_used.clone(),
+                residency: rep_resp.metrics.residency.clone(),
+                input_tokens: rep_resp.metrics.input_tokens,
+                output_tokens: rep_resp.metrics.output_tokens,
+                cached_tokens: rep_resp.metrics.cached_tokens,
+                ttft_ms: rep_resp.metrics.ttft_ms,
+                cold_load_ms: rep_resp.metrics.cold_load_ms,
+                tok_per_sec: rep_resp.metrics.tok_per_sec,
+                cache_hit_rate: rep_resp.metrics.cache_hit_rate,
+                context_used: rep_resp.metrics.context_used,
+                context_limit: rep_resp.metrics.context_limit,
+                est_cost_usd: rep_resp.metrics.est_cost_usd,
+                cost_source: rep_resp.metrics.cost_source.clone(),
+                created_at: Utc::now().to_rfc3339(),
+            });
+
+            final_code = extract_code_block(&rep_resp.text);
+            let (p2, m2) = verify_python_code(&final_code, &req.test_code);
+            passed = p2;
+            verify_msg = m2;
+        }
+    }
+
+    let wall_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    let eff_tps = if wall_ms > 0.0 {
+        ((total_out as f64) / (wall_ms / 1000.0) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "passed": passed,
+            "escalated": escalated,
+            "draft_model": draft_resp.model_used,
+            "final_model": final_model,
+            "total_input_tokens": total_in,
+            "total_output_tokens": total_out,
+            "total_cached_tokens": total_cached,
+            "total_cost_usd": (total_cost * 1_000_000.0).round() / 1_000_000.0,
+            "wall_ms": wall_ms.round(),
+            "effective_tok_per_sec": eff_tps,
+            "verifier_output": verify_msg,
+            "code": final_code
+        })),
+    )
+        .into_response()
+}
+
+// ---------- Harness Engine (Pi / OMP / DeepSeek / MiniMax-MiMo) Endpoints ----------
+
+async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoResponse {
+    let prefix_hash = crate::harness_engine::compute_stable_prefix_hash(
+        crate::providers::explanation_system_prompt("Standard"),
+    );
+    let or_spent = state.db.sum_provider_spend("openrouter").unwrap_or(0.0);
+    let gem_spent = state.db.sum_provider_spend("gemini").unwrap_or(0.0);
+    let or_cap = crate::providers::provider_budget_cap_usd("openrouter");
+    let gem_cap = crate::providers::provider_budget_cap_usd("gemini");
+    let or_route = crate::harness_engine::route_with_quota_reserve("openrouter", or_spent, or_cap, "gemini");
+    let gem_route = crate::harness_engine::route_with_quota_reserve("gemini", gem_spent, gem_cap, "local_builtin");
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "optimizations": {
+                "omp_hashline_edits": true,
+                "omp_quota_reserve_10pct": true,
+                "omp_in_process_fast_search": true,
+                "omp_post_edit_diagnostics": true,
+                "pi_minimal_4_tool_core": true,
+                "pi_non_destructive_session_branching": true,
+                "deepseek_byte_stable_kv_prefix": true,
+                "minimax_mimo_interleaved_thinking": true,
+                "t3code_four_tier_permission_modes": true,
+                "t3code_lean_worker_profile": true,
+                "t3code_orca_isolated_git_worktrees": true,
+                "t3code_orca_external_cli_control_plane": true,
+                "nanocode_gatelog_durable_replay": true,
+                "nanocode_code_mode_batched_tools": true,
+                "herdr_event_driven_lifecycle_states": true,
+                "octomind_declarative_agent_manifests": true,
+                "octobrain_optimus_project_memory": true,
+                "pikit_synchronized_code_chat_rewind": true,
+                "pi_context_kit_zero_llm_pruning": true,
+                "omh_editable_model_fallback_chains": true,
+                "omh_evidence_aware_completion_gate": true,
+                "optimus_reversible_action_and_owner_tasks": true,
+                "swarms_aop_agent_as_mcp_tools": true,
+                "superbot_teammates_memory_routines_delegation": true,
+                "openbot_shared_channels_with_task_owner": true,
+                "openbot_crash_safe_fifo_queue": true,
+                "openbot_single_call_host_state": true,
+                "openbot_hot_reload_theme_palettes": true,
+                "openbot_secret_scrubbed_team_export": true,
+                "basalt_blackwell_local_engine": true,
+                "magnitude_universal_vram_ram_ssd_engine": true,
+                "mika_state_cycle_loop_guard": true,
+                "mika_task_to_skill_promotion": true,
+                "coder_provider_circuit_breaker": true,
+                "openuu_plain_language_link_check": true,
+                "paperclip_shared_usage_pool_monthly_caps": true,
+                "openagents_buzz_channel_mention_routing": true,
+                "paperclip_goal_ticket_board_cost_tracking": true,
+                "http2_persistent_connection_pool": true,
+                "verifier_gated_cascade": true
+            },
+            "stable_prefix_sha256_short": prefix_hash,
+            "core_tools": crate::harness_engine::tools_schema_for_role(true),
+            "coordinator_tools": crate::harness_engine::tools_schema_for_role(false),
+            "quota_reserve_status": {
+                "openrouter": or_route,
+                "gemini": gem_route
+            }
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HashlineAnnotateReq {
+    content: String,
+}
+
+async fn hashline_annotate_handler(Json(req): Json<HashlineAnnotateReq>) -> impl IntoResponse {
+    let annotated = crate::harness_engine::hashline_annotate(&req.content);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "annotated": annotated,
+            "line_count": req.content.lines().count()
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HashlineApplyReq {
+    content: String,
+    edits: Vec<crate::harness_engine::HashlineEdit>,
+}
+
+async fn hashline_apply_handler(Json(req): Json<HashlineApplyReq>) -> impl IntoResponse {
+    match crate::harness_engine::hashline_apply(&req.content, &req.edits) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------- T3 Code / Orca / OMP / Pi Capability Endpoints ----------
+
+#[derive(Debug, Deserialize)]
+struct FastSearchReq {
+    query: String,
+    root: Option<String>,
+    case_sensitive: Option<bool>,
+    max_matches: Option<usize>,
+}
+
+async fn fast_search_handler(Json(req): Json<FastSearchReq>) -> impl IntoResponse {
+    let root = req
+        .root
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+    match crate::worktrees::fast_search(
+        &root,
+        &req.query,
+        req.case_sensitive.unwrap_or(false),
+        req.max_matches.unwrap_or(50),
+    ) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DiagnosticsReq {
+    workspace: Option<String>,
+}
+
+async fn diagnostics_handler(Json(req): Json<DiagnosticsReq>) -> impl IntoResponse {
+    let ws = req
+        .workspace
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+    let report = crate::worktrees::run_diagnostics(&ws);
+    (StatusCode::OK, Json(report)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SetPermissionReq {
+    mode: crate::harness_engine::PermissionMode,
+}
+
+async fn get_thread_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let mode = state
+        .engine
+        .thread_permissions
+        .read()
+        .ok()
+        .and_then(|m| m.get(&id).copied())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "thread_id": id, "mode": mode })),
+    )
+        .into_response()
+}
+
+async fn set_thread_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetPermissionReq>,
+) -> impl IntoResponse {
+    if let Ok(mut map) = state.engine.thread_permissions.write() {
+        map.insert(id.clone(), req.mode);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "thread_id": id, "mode": req.mode })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckPermissionReq {
+    thread_id: Option<String>,
+    mode: Option<crate::harness_engine::PermissionMode>,
+    action_kind: String,
+    target: String,
+}
+
+async fn check_permission_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CheckPermissionReq>,
+) -> impl IntoResponse {
+    let mode = req.mode.unwrap_or_else(|| {
+        req.thread_id
+            .as_deref()
+            .and_then(|tid| {
+                state
+                    .engine
+                    .thread_permissions
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(tid).copied())
+            })
+            .unwrap_or_default()
+    });
+    let decision = crate::harness_engine::evaluate_permission(mode, &req.action_kind, &req.target);
+    (StatusCode::OK, Json(decision)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchSessionReq {
+    fork_at_event_index: Option<usize>,
+    label: Option<String>,
+}
+
+async fn branch_session_handler(
+    State(state): State<AppState>,
+    Path(parent_id): Path<String>,
+    Json(req): Json<BranchSessionReq>,
+) -> impl IntoResponse {
+    let label = req
+        .label
+        .unwrap_or_else(|| format!("Branch of {}", &parent_id[..parent_id.len().min(8)]));
+    let new_session = match state.db.create_session(
+        &label,
+        "Standard",
+        "gemini-3.5-flash-lite",
+        "gemini",
+        "Balanced",
+        "Standard",
+        "native",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let parent_events = state.db.list_events_since(&parent_id, 0).unwrap_or_default();
+    let cutoff = req
+        .fork_at_event_index
+        .unwrap_or(parent_events.len())
+        .min(parent_events.len());
+    for ev in parent_events.iter().take(cutoff) {
+        let _ = state.db.append_event(
+            &new_session.id,
+            &ev.actor_kind,
+            &ev.actor_id,
+            &ev.event_type,
+            ev.payload.clone(),
+            ev.pinned,
+        );
+    }
+
+    let branch = crate::harness_engine::SessionBranch {
+        branch_id: new_session.id.clone(),
+        parent_session_id: parent_id,
+        fork_at_event_index: cutoff,
+        label,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    if let Ok(mut list) = state.engine.session_branches.write() {
+        list.push(branch.clone());
+    }
+    (StatusCode::CREATED, Json(branch)).into_response()
+}
+
+async fn session_tree_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    let branches: Vec<_> = state
+        .engine
+        .session_branches
+        .read()
+        .map(|l| {
+            l.iter()
+                .filter(|b| b.parent_session_id == session_id || b.branch_id == session_id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "session_id": session_id,
+            "branches": branches
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct WorktreeQuery {
+    repo_path: Option<String>,
+    force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateWorktreeReq {
+    repo_path: Option<String>,
+    task_id: String,
+    base_ref: Option<String>,
+}
+
+fn resolve_repo_path(opt: Option<String>) -> std::path::PathBuf {
+    opt.map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+}
+
+async fn list_worktrees_handler(Query(q): Query<WorktreeQuery>) -> impl IntoResponse {
+    let repo = resolve_repo_path(q.repo_path);
+    match crate::worktrees::list_worktrees(&repo) {
+        Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "worktrees": list }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_worktree_handler(Json(req): Json<CreateWorktreeReq>) -> impl IntoResponse {
+    let repo = resolve_repo_path(req.repo_path);
+    match crate::worktrees::create_worktree(&repo, &req.task_id, req.base_ref.as_deref()) {
+        Ok(wt) => (StatusCode::CREATED, Json(wt)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn diff_worktree_handler(
+    Path(id): Path<String>,
+    Query(q): Query<WorktreeQuery>,
+) -> impl IntoResponse {
+    let repo = resolve_repo_path(q.repo_path);
+    match crate::worktrees::diff_worktree(&repo, &id) {
+        Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_worktree_handler(
+    Path(id): Path<String>,
+    Query(q): Query<WorktreeQuery>,
+) -> impl IntoResponse {
+    let repo = resolve_repo_path(q.repo_path);
+    match crate::worktrees::remove_worktree(&repo, &id, q.force.unwrap_or(false)) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "removed": id })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_external_agents_handler() -> impl IntoResponse {
+    let agents = crate::worktrees::detect_external_agents();
+    let installed_count = agents.iter().filter(|a| a.installed).count();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "installed_count": installed_count,
+            "agents": agents
+        })),
+    )
+        .into_response()
+}
+
+// ---------- Nanocode 1.0 / Herdr / Octomind / Pi Kit Handlers ----------
+
+#[derive(Debug, Deserialize)]
+struct CodeModeReq {
+    ops: Vec<crate::durable::CodeModeOp>,
+    permission_mode: Option<crate::harness_engine::PermissionMode>,
+}
+
+async fn code_mode_handler(Json(req): Json<CodeModeReq>) -> impl IntoResponse {
+    let mode = req
+        .permission_mode
+        .unwrap_or(crate::harness_engine::PermissionMode::Auto);
+    let res = crate::durable::execute_code_mode(&req.ops, mode);
+    (StatusCode::OK, Json(res)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct GateLogAppendReq {
+    step_index: i64,
+    tool_name: String,
+    input_payload: String,
+    status: String,
+    output_json: String,
+    elapsed_ms: Option<i64>,
+}
+
+async fn gatelog_append_handler(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Json(req): Json<GateLogAppendReq>,
+) -> impl IntoResponse {
+    match state.durable.append_gatelog_step(
+        &run_id,
+        req.step_index,
+        &req.tool_name,
+        &req.input_payload,
+        &req.status,
+        &req.output_json,
+        req.elapsed_ms.unwrap_or(0),
+    ) {
+        Ok(step) => (StatusCode::CREATED, Json(step)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn gatelog_resume_handler(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> impl IntoResponse {
+    match state.durable.resume_gatelog(&run_id) {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_lifecycles_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mut items: Vec<_> = state
+        .durable
+        .lifecycles
+        .read()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    items.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+    let blocked_count = items
+        .iter()
+        .filter(|i| i.state == crate::durable::AgentLifecycleState::Blocked)
+        .count();
+    let done_count = items
+        .iter()
+        .filter(|i| i.state == crate::durable::AgentLifecycleState::Done)
+        .count();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "blocked_count": blocked_count,
+            "done_count": done_count,
+            "agents": items
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateLifecycleReq {
+    agent_id: String,
+    label: Option<String>,
+    state: crate::durable::AgentLifecycleState,
+    detail: String,
+    worktree: Option<String>,
+}
+
+async fn update_lifecycle_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateLifecycleReq>,
+) -> impl IntoResponse {
+    let rec = state.durable.update_lifecycle(
+        &req.agent_id,
+        req.label.as_deref(),
+        req.state,
+        &req.detail,
+        req.worktree,
+    );
+    (StatusCode::OK, Json(rec)).into_response()
+}
+
+async fn list_manifests_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mut list: Vec<_> = state
+        .durable
+        .manifests
+        .read()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    (StatusCode::OK, Json(serde_json::json!({ "manifests": list }))).into_response()
+}
+
+async fn upsert_manifest_handler(
+    State(state): State<AppState>,
+    Json(manifest): Json<crate::durable::AgentManifest>,
+) -> impl IntoResponse {
+    if let Ok(mut map) = state.durable.manifests.write() {
+        map.insert(manifest.name.clone(), manifest.clone());
+    }
+    (StatusCode::OK, Json(manifest)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct StoreMemoryReq {
+    category: String,
+    title: String,
+    content: String,
+    tags: Option<Vec<String>>,
+}
+
+async fn store_memory_handler(
+    State(state): State<AppState>,
+    Json(req): Json<StoreMemoryReq>,
+) -> impl IntoResponse {
+    match state.durable.store_memory(
+        &req.category,
+        &req.title,
+        &req.content,
+        req.tags.unwrap_or_default(),
+    ) {
+        Ok(m) => (StatusCode::CREATED, Json(m)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RecallMemoryReq {
+    query: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn recall_memory_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RecallMemoryReq>,
+) -> impl IntoResponse {
+    match state
+        .durable
+        .recall_memories(req.query.as_deref().unwrap_or(""), req.limit.unwrap_or(10))
+    {
+        Ok(items) => (StatusCode::OK, Json(serde_json::json!({ "memories": items }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointQuery {
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCheckpointReq {
+    session_id: String,
+    label: String,
+    workspace_path: Option<String>,
+}
+
+async fn list_checkpoints_handler(
+    State(state): State<AppState>,
+    Query(q): Query<CheckpointQuery>,
+) -> impl IntoResponse {
+    match state.durable.list_checkpoints(q.session_id.as_deref()) {
+        Ok(items) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "checkpoints": items })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_checkpoint_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateCheckpointReq>,
+) -> impl IntoResponse {
+    let events = state
+        .db
+        .list_events_since(&req.session_id, 0)
+        .unwrap_or_default();
+    let ws = resolve_repo_path(req.workspace_path);
+    match state
+        .durable
+        .create_checkpoint(&req.session_id, &req.label, events.len(), &ws)
+    {
+        Ok(cp) => (StatusCode::CREATED, Json(cp)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------- pi-context-kit / Oh My Hermes / Cosmic Stack Optimus / Swarms AOP ----------
+
+#[derive(Debug, Deserialize)]
+struct PruneContextReq {
+    turns: Vec<crate::harness_engine::ContextTurn>,
+    keep_recent: Option<usize>,
+    tool_output_char_threshold: Option<usize>,
+}
+
+async fn prune_context_handler(Json(req): Json<PruneContextReq>) -> impl IntoResponse {
+    let res = crate::harness_engine::prune_stale_context_zero_llm(
+        &req.turns,
+        req.keep_recent.unwrap_or(6),
+        req.tool_output_char_threshold.unwrap_or(1200),
+    );
+    (StatusCode::OK, Json(res)).into_response()
+}
+
+async fn list_model_chains_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let chains = state
+        .engine
+        .model_chains
+        .read()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    (StatusCode::OK, Json(serde_json::json!({ "chains": chains }))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SetModelChainReq {
+    category: String,
+    entries: Vec<crate::harness_engine::ModelChainEntry>,
+}
+
+async fn set_model_chain_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SetModelChainReq>,
+) -> impl IntoResponse {
+    if let Ok(mut map) = state.engine.model_chains.write() {
+        map.insert(req.category.clone(), req.entries.clone());
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "category": req.category, "entries": req.entries })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyLaneReq {
+    lane_id: String,
+    exit_code: Option<i32>,
+    evidence_output: Option<String>,
+}
+
+async fn verify_lane_completion_handler(Json(req): Json<VerifyLaneReq>) -> impl IntoResponse {
+    let check = crate::harness_engine::verify_lane_completion(
+        &req.lane_id,
+        req.exit_code,
+        req.evidence_output.as_deref().unwrap_or(""),
+    );
+    let status = if check.verified {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
+    };
+    (status, Json(check)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ClassifyActionReq {
+    action: String,
+}
+
+async fn classify_action_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ClassifyActionReq>,
+) -> impl IntoResponse {
+    let class = crate::harness_engine::classify_action_reversibility(&req.action);
+    let mut created_owner_task = None;
+    if class == crate::harness_engine::ActionReversibility::OwnerOnlySecret {
+        let task = crate::harness_engine::OwnerTask {
+            id: Uuid::new_v4().to_string(),
+            title: "Human-only sensitive step required".into(),
+            reason: format!("Optimus guardrail paused '{}': never types passwords/2FA/cards", req.action),
+            status: "waiting_for_owner".into(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        if let Ok(mut list) = state.engine.owner_tasks.write() {
+            list.push(task.clone());
+        }
+        created_owner_task = Some(task);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "action": req.action,
+            "classification": class,
+            "requires_owner_approval": class != crate::harness_engine::ActionReversibility::Reversible,
+            "owner_task": created_owner_task
+        })),
+    )
+        .into_response()
+}
+
+async fn list_owner_tasks_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let tasks = state
+        .engine
+        .owner_tasks
+        .read()
+        .map(|l| l.clone())
+        .unwrap_or_default();
+    (StatusCode::OK, Json(serde_json::json!({ "owner_tasks": tasks }))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateOwnerTaskReq {
+    title: String,
+    reason: String,
+}
+
+async fn create_owner_task_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateOwnerTaskReq>,
+) -> impl IntoResponse {
+    let task = crate::harness_engine::OwnerTask {
+        id: Uuid::new_v4().to_string(),
+        title: req.title,
+        reason: req.reason,
+        status: "waiting_for_owner".into(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    if let Ok(mut list) = state.engine.owner_tasks.write() {
+        list.push(task.clone());
+    }
+    (StatusCode::CREATED, Json(task)).into_response()
+}
+
+async fn list_aop_mcp_tools_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let manifests = state
+        .durable
+        .manifests
+        .read()
+        .map(|m| m.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let tools: Vec<serde_json::Value> = manifests
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "name": format!("harness_agent_{}", m.name),
+                "description": m.description,
+                "protocol": "mcp/aop-v1",
+                "model": m.model,
+                "permission_mode": m.permission_mode,
+                "max_budget_usd": m.max_budget_usd,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "Task specification for this specialist agent" },
+                        "worktree": { "type": "string", "description": "Optional isolated git worktree branch" }
+                    },
+                    "required": ["task"]
+                }
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "protocol": "swarms-aop/mcp-v1",
+            "tool_count": tools.len(),
+            "tools": tools
+        })),
+    )
+        .into_response()
+}
+
+// ---------- SuperBot (Open-Source Grok Bot Teammates) Handlers ----------
+
+async fn list_bots_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match state.superbot.list_bots() {
+        Ok(bots) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "bots": bots,
+                "avatar_shapes": crate::superbot::AVATAR_SHAPES,
+                "avatar_colors": crate::superbot::AVATAR_COLORS
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateBotReq {
+    name: String,
+    job: String,
+    avatar_shape: Option<String>,
+    avatar_color: Option<String>,
+    harness_adapter: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    screen_enabled: Option<bool>,
+}
+
+async fn create_bot_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateBotReq>,
+) -> impl IntoResponse {
+    match state.superbot.create_bot(
+        &req.name,
+        &req.job,
+        req.avatar_shape.as_deref(),
+        req.avatar_color.as_deref(),
+        req.harness_adapter.as_deref(),
+        req.provider.as_deref(),
+        req.model.as_deref(),
+        req.screen_enabled,
+    ) {
+        Ok(bot) => (StatusCode::CREATED, Json(bot)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateBotConfigReq {
+    provider: Option<String>,
+    model: Option<String>,
+    harness_adapter: Option<String>,
+    screen_enabled: Option<bool>,
+    status: Option<String>,
+}
+
+async fn update_bot_config_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBotConfigReq>,
+) -> impl IntoResponse {
+    match state.superbot.update_bot_config(
+        &id,
+        req.provider.as_deref(),
+        req.model.as_deref(),
+        req.harness_adapter.as_deref(),
+        req.screen_enabled,
+        req.status.as_deref(),
+    ) {
+        Ok(bot) => (StatusCode::OK, Json(bot)).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_bot_messages_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.superbot.list_messages(&id) {
+        Ok(messages) => (StatusCode::OK, Json(serde_json::json!({ "messages": messages }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendBotMessageReq {
+    content: String,
+    simulate_only: Option<bool>,
+}
+
+async fn execute_bot_turn(
+    state: &AppState,
+    bot: &crate::superbot::BotProfile,
+    user_text: &str,
+    simulate_only: bool,
+) -> Result<(String, String, f64), String> {
+    let memories = state.superbot.list_memories(&bot.id).unwrap_or_default();
+    let routines = state.superbot.list_routines(&bot.id).unwrap_or_default();
+
+    let mem_block = if memories.is_empty() {
+        "No saved memories yet.".to_string()
+    } else {
+        memories
+            .iter()
+            .map(|m| format!("- {}", m.content))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let routine_block = if routines.is_empty() {
+        "No scheduled routines.".to_string()
+    } else {
+        routines
+            .iter()
+            .map(|r| format!("- {} ({}): {}", r.name, r.cron_expr, r.prompt))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    if simulate_only {
+        return Ok((
+            format!(
+                "**{}** ({} via `{}`) received your request.\n\n**Job:** {}\n**Active Memories:** {}\n**Routines:** {}",
+                bot.name,
+                bot.model,
+                bot.harness_adapter,
+                bot.job,
+                memories.len(),
+                routines.len()
+            ),
+            bot.model.clone(),
+            0.0,
+        ));
+    }
+
+    let prompt = format!(
+        "You are {}, a teammate Bot inside Harness (SuperBot mode).\nYour job: {}\nYour saved plain-file memory:\n{}\nYour scheduled routines:\n{}\n\nRespond clearly in plain English (Gemini style). If the user asks what you remember, list your saved memories cleanly.\n\nUser message:\n{}",
+        bot.name, bot.job, mem_block, routine_block, user_text
+    );
+
+    let (was_warm, cold_ms) = state.warm_pool.ensure_warm(&bot.provider, &bot.model);
+    let gen_req = GenerationRequest {
+        provider: bot.provider.clone(),
+        model_id: bot.model.clone(),
+        endpoint: None,
+        privacy_class: "api_ok".to_string(),
+        explanation_level: "Standard".to_string(),
+        messages: vec![crate::providers::ChatMessage {
+            role: "user".to_string(),
+            content: prompt,
+        }],
+        temperature: 0.4,
+        max_tokens: 2048,
+        context_limit: 128_000,
+    };
+
+    let gen = match generate_completion(&gen_req, &state.vault, was_warm, cold_ms).await {
+        Ok(g) => {
+            state.ecosystem.record_provider_outcome(&bot.provider, true, None);
+            g
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            state.ecosystem.record_provider_outcome(&bot.provider, false, Some(msg.clone()));
+            return Err(msg);
+        }
+    };
+
+    let cost = gen.metrics.est_cost_usd;
+    let model_used = gen.model_used.clone();
+    let _ = state.db.record_usage(&UsageRecord {
+        id: Uuid::new_v4().to_string(),
+        session_id: format!("bot:{}", bot.id),
+        provider: gen.provider_used.clone(),
+        model_id: model_used.clone(),
+        residency: gen.metrics.residency.clone(),
+        input_tokens: gen.metrics.input_tokens,
+        output_tokens: gen.metrics.output_tokens,
+        cached_tokens: gen.metrics.cached_tokens,
+        ttft_ms: gen.metrics.ttft_ms,
+        cold_load_ms: gen.metrics.cold_load_ms,
+        tok_per_sec: gen.metrics.tok_per_sec,
+        cache_hit_rate: gen.metrics.cache_hit_rate,
+        context_used: gen.metrics.context_used,
+        context_limit: gen.metrics.context_limit,
+        est_cost_usd: cost,
+        cost_source: gen.metrics.cost_source.clone(),
+        created_at: Utc::now().to_rfc3339(),
+    });
+    Ok((gen.text, model_used, cost))
+}
+
+async fn send_bot_message_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SendBotMessageReq>,
+) -> impl IntoResponse {
+    let bot = match state.superbot.get_bot(&id) {
+        Ok(Some(b)) => b,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Bot '{}' not found", id) })),
+            )
+                .into_response();
+        }
+    };
+
+    let _ = state.superbot.append_message(&id, "user", "You", &req.content, None, None, None);
+    let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("working"));
+    state.durable.update_lifecycle(
+        &id,
+        Some(&bot.name),
+        crate::durable::AgentLifecycleState::Working,
+        &format!("Handling: {}", &req.content[..req.content.len().min(60)]),
+        None,
+    );
+
+    // Check Optimus action reversibility guardrail
+    let action_class = crate::harness_engine::classify_action_reversibility(&req.content);
+    if action_class == crate::harness_engine::ActionReversibility::OwnerOnlySecret {
+        let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("blocked"));
+        let msg = state
+            .superbot
+            .append_message(
+                &id,
+                "bot",
+                &bot.name,
+                "Paused for your safety: I never type passwords, 2FA codes, or payment details. I created an **Owner Task** so you can complete that step directly.",
+                None,
+                Some(&bot.model),
+                Some(0.0),
+            )
+            .ok();
+        return (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "blocked": true }))).into_response();
+    }
+
+    match execute_bot_turn(&state, &bot, &req.content, req.simulate_only.unwrap_or(false)).await {
+        Ok((reply_text, model_used, cost)) => {
+            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("done"));
+            state.durable.update_lifecycle(
+                &id,
+                Some(&bot.name),
+                crate::durable::AgentLifecycleState::Done,
+                "Replied cleanly",
+                None,
+            );
+            let msg = state
+                .superbot
+                .append_message(
+                    &id,
+                    "bot",
+                    &bot.name,
+                    &reply_text,
+                    None,
+                    Some(&model_used),
+                    Some(cost),
+                )
+                .ok();
+            (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost }))).into_response()
+        }
+        Err(e) => {
+            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("idle"));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DelegateBotReq {
+    target_bot_id: String,
+    task: String,
+    simulate_only: Option<bool>,
+}
+
+async fn delegate_bot_handler(
+    State(state): State<AppState>,
+    Path(from_id): Path<String>,
+    Json(req): Json<DelegateBotReq>,
+) -> impl IntoResponse {
+    let from_bot = match state.superbot.get_bot(&from_id) {
+        Ok(Some(b)) => b,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Source bot '{}' not found", from_id) })),
+            )
+                .into_response();
+        }
+    };
+    let target_bot = match state.superbot.get_bot(&req.target_bot_id) {
+        Ok(Some(b)) => b,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Target bot '{}' not found", req.target_bot_id) })),
+            )
+                .into_response();
+        }
+    };
+
+    let _ = state.superbot.append_message(
+        &from_id,
+        "handoff",
+        &from_bot.name,
+        &format!("Handed off to **{}**: {}", target_bot.name, req.task),
+        Some(&target_bot.id),
+        None,
+        None,
+    );
+    let _ = state.superbot.append_message(
+        &target_bot.id,
+        "handoff",
+        &from_bot.name,
+        &format!("Delegated from **{}**: {}", from_bot.name, req.task),
+        None,
+        None,
+        None,
+    );
+
+    match execute_bot_turn(&state, &target_bot, &req.task, req.simulate_only.unwrap_or(false)).await {
+        Ok((reply_text, model_used, cost)) => {
+            let target_msg = state
+                .superbot
+                .append_message(
+                    &target_bot.id,
+                    "bot",
+                    &target_bot.name,
+                    &reply_text,
+                    None,
+                    Some(&model_used),
+                    Some(cost),
+                )
+                .ok();
+            let summary_back = state
+                .superbot
+                .append_message(
+                    &from_id,
+                    "bot",
+                    &target_bot.name,
+                    &format!("**{}** finished and reported back:\n\n{}", target_bot.name, reply_text),
+                    Some(&target_bot.id),
+                    Some(&model_used),
+                    Some(cost),
+                )
+                .ok();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "from": from_bot.name,
+                    "to": target_bot.name,
+                    "target_reply": target_msg,
+                    "coordinator_update": summary_back,
+                    "cost_usd": cost
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_bot_memory_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.superbot.list_memories(&id) {
+        Ok(memories) => (StatusCode::OK, Json(serde_json::json!({ "memories": memories }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AddBotMemoryReq {
+    content: String,
+}
+
+async fn add_bot_memory_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AddBotMemoryReq>,
+) -> impl IntoResponse {
+    match state.superbot.add_memory(&id, &req.content) {
+        Ok(m) => (StatusCode::CREATED, Json(m)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_bot_routines_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.superbot.list_routines(&id) {
+        Ok(routines) => (StatusCode::OK, Json(serde_json::json!({ "routines": routines }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AddBotRoutineReq {
+    name: String,
+    cron_expr: String,
+    prompt: String,
+}
+
+async fn add_bot_routine_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AddBotRoutineReq>,
+) -> impl IntoResponse {
+    match state
+        .superbot
+        .add_routine(&id, &req.name, &req.cron_expr, &req.prompt)
+    {
+        Ok(r) => (StatusCode::CREATED, Json(r)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_bot_routine_handler(
+    State(state): State<AppState>,
+    Path((_id, routine_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match state.superbot.delete_routine(&routine_id) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "deleted": routine_id }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------- OpenBot-Inspired Channels, FIFO Queue, Themes, Export & HostState ----------
+
+async fn list_channels_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match state.superbot.list_channels() {
+        Ok(channels) => (StatusCode::OK, Json(serde_json::json!({ "channels": channels }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateChannelReq {
+    name: String,
+    topic: String,
+    owner_bot_id: String,
+    member_bot_ids: Vec<String>,
+}
+
+async fn create_channel_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateChannelReq>,
+) -> impl IntoResponse {
+    match state
+        .superbot
+        .create_channel(&req.name, &req.topic, &req.owner_bot_id, req.member_bot_ids)
+    {
+        Ok(ch) => (StatusCode::CREATED, Json(ch)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlChannelReq {
+    action: String, // "pause" | "resume" | "reassign" | "archive" | "restore"
+    new_owner_bot_id: Option<String>,
+}
+
+async fn control_channel_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ControlChannelReq>,
+) -> impl IntoResponse {
+    match state
+        .superbot
+        .control_channel(&id, &req.action, req.new_owner_bot_id.as_deref())
+    {
+        Ok(ch) => (StatusCode::OK, Json(ch)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_bot_queue_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.superbot.list_queue(&id) {
+        Ok(items) => (StatusCode::OK, Json(serde_json::json!({ "queue": items }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EnqueueMessageReq {
+    content: String,
+}
+
+async fn enqueue_bot_message_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<EnqueueMessageReq>,
+) -> impl IntoResponse {
+    match state.superbot.enqueue_message(&id, &req.content) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlQueueReq {
+    action: String, // "pause" | "resume" | "cancel"
+    item_id: Option<String>,
+}
+
+async fn control_bot_queue_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ControlQueueReq>,
+) -> impl IntoResponse {
+    match state
+        .superbot
+        .control_queue(&id, &req.action, req.item_id.as_deref())
+    {
+        Ok(affected) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "bot_id": id, "action": req.action, "affected": affected })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn export_bots_bundle_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match state.superbot.export_portable_bundle() {
+        Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_themes_handler() -> impl IntoResponse {
+    let themes = crate::superbot::load_theme_palettes();
+    (StatusCode::OK, Json(serde_json::json!({ "themes": themes }))).into_response()
+}
+
+/// Single-call HostState bootstrap (OpenBot #31367 pattern): eliminates waterfall startup requests.
+async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let bots = state.superbot.list_bots().unwrap_or_default();
+    let channels = state.superbot.list_channels().unwrap_or_default();
+    let sessions = state.db.list_sessions().unwrap_or_default();
+    let themes = crate::superbot::load_theme_palettes();
+    let or_spent = state.db.sum_provider_spend("openrouter").unwrap_or(0.0);
+    let gem_spent = state.db.sum_provider_spend("gemini").unwrap_or(0.0);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "bots": bots,
+            "channels": channels,
+            "sessions_count": sessions.len(),
+            "themes": themes,
+            "budgets": {
+                "openrouter_spent_usd": or_spent,
+                "gemini_spent_usd": gem_spent
+            },
+            "active_optimizations_count": 37,
+            "ts": Utc::now().to_rfc3339()
+        })),
+    )
+        .into_response()
+}
+
+// ---------- Basalt / Magnitude / Mika / Coder / OpenUU Handlers ----------
+
+async fn list_inference_engines_handler() -> impl IntoResponse {
+    let profile = crate::local_engines::inspect_local_inference_engines();
+    (StatusCode::OK, Json(profile)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct RouteLocalModelReq {
+    model_name: String,
+    is_blackwell_gpu: Option<bool>,
+    exceeds_vram: Option<bool>,
+}
+
+async fn route_local_model_handler(Json(req): Json<RouteLocalModelReq>) -> impl IntoResponse {
+    let profile = crate::local_engines::inspect_local_inference_engines();
+    let decision = crate::local_engines::route_local_model_to_engine(
+        &req.model_name,
+        req.is_blackwell_gpu.unwrap_or(profile.is_nvidia_blackwell),
+        req.exceeds_vram.unwrap_or(false),
+    );
+    (StatusCode::OK, Json(decision)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LoopGuardReq {
+    recent_states: Vec<String>,
+}
+
+async fn loop_guard_handler(Json(req): Json<LoopGuardReq>) -> impl IntoResponse {
+    let verdict = crate::local_engines::detect_state_cycle(&req.recent_states);
+    let status = if verdict.halt {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(verdict)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PromoteSkillReq {
+    name: String,
+    description: String,
+    steps: Vec<String>,
+    blanks: Option<Vec<String>>,
+}
+
+async fn promote_skill_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PromoteSkillReq>,
+) -> impl IntoResponse {
+    let skill = state.ecosystem.promote_task_to_skill(
+        &req.name,
+        &req.description,
+        &req.steps,
+        req.blanks.unwrap_or_default(),
+    );
+    (StatusCode::CREATED, Json(skill)).into_response()
+}
+
+async fn list_promoted_skills_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let skills = state
+        .ecosystem
+        .promoted_skills
+        .read()
+        .map(|l| l.clone())
+        .unwrap_or_default();
+    (StatusCode::OK, Json(serde_json::json!({ "skills": skills }))).into_response()
+}
+
+async fn list_circuit_breakers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let items: Vec<_> = state
+        .ecosystem
+        .circuit_breakers
+        .read()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "circuit_breakers": items })),
+    )
+        .into_response()
+}
+
+async fn link_check_handler() -> impl IntoResponse {
+    let report = crate::local_engines::run_plain_language_link_check();
+    (StatusCode::OK, Json(report)).into_response()
+}
+
+// ---------- Buzz / OpenAgents / Paperclip Handlers ----------
+
+async fn list_workspace_members_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match state.collab.list_members() {
+        Ok(members) => {
+            let total_pool_budget: f64 = members.iter().map(|m| m.monthly_budget_usd).sum();
+            let total_pool_spent: f64 = members.iter().map(|m| m.spent_this_month_usd).sum();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "total_pool_budget_usd": total_pool_budget,
+                    "total_pool_spent_usd": total_pool_spent,
+                    "members": members
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AddWorkspaceMemberReq {
+    handle: String,
+    display_name: String,
+    kind: Option<String>,
+    role: Option<String>,
+    monthly_budget_usd: f64,
+    can_use_shared_keys: Option<bool>,
+    can_use_local_gpu: Option<bool>,
+}
+
+async fn add_workspace_member_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AddWorkspaceMemberReq>,
+) -> impl IntoResponse {
+    match state.collab.add_member(
+        &req.handle,
+        &req.display_name,
+        req.kind.as_deref().unwrap_or("human"),
+        req.role.as_deref().unwrap_or("member"),
+        req.monthly_budget_usd,
+        req.can_use_shared_keys.unwrap_or(true),
+        req.can_use_local_gpu.unwrap_or(true),
+    ) {
+        Ok(m) => (StatusCode::CREATED, Json(m)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordMemberSpendReq {
+    amount_usd: f64,
+}
+
+async fn record_member_spend_handler(
+    State(state): State<AppState>,
+    Path(handle): Path<String>,
+    Json(req): Json<RecordMemberSpendReq>,
+) -> impl IntoResponse {
+    match state.collab.record_member_spend(&handle, req.amount_usd) {
+        Ok(m) => (StatusCode::OK, Json(m)).into_response(),
+        Err(e) => (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_channel_messages_handler(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+) -> impl IntoResponse {
+    match state.collab.list_channel_messages(&channel_id) {
+        Ok(messages) => (StatusCode::OK, Json(serde_json::json!({ "messages": messages }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PostChannelMessageReq {
+    sender_handle: Option<String>,
+    sender_kind: Option<String>,
+    content: String,
+    simulate_only: Option<bool>,
+}
+
+async fn post_channel_message_handler(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+    Json(req): Json<PostChannelMessageReq>,
+) -> impl IntoResponse {
+    let sender = req.sender_handle.as_deref().unwrap_or("you");
+    let kind = req.sender_kind.as_deref().unwrap_or("human");
+    let posted = match state
+        .collab
+        .append_channel_message(&channel_id, sender, kind, &req.content, 0.0)
+    {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    // Auto-dispatch any @mentioned Bots right inside the shared channel thread!
+    let mut agent_replies = Vec::new();
+    let bots = state.superbot.list_bots().unwrap_or_default();
+    for handle in &posted.mentioned_handles {
+        if let Some(bot) = bots
+            .iter()
+            .find(|b| b.id.eq_ignore_ascii_case(handle) || b.name.eq_ignore_ascii_case(handle))
+        {
+            if let Ok((reply_text, _model, cost)) =
+                execute_bot_turn(&state, bot, &req.content, req.simulate_only.unwrap_or(false)).await
+            {
+                let _ = state.collab.record_member_spend(&bot.id, cost);
+                if let Ok(bot_msg) = state.collab.append_channel_message(
+                    &channel_id,
+                    &bot.id,
+                    "agent",
+                    &reply_text,
+                    cost,
+                ) {
+                    agent_replies.push(bot_msg);
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "message": posted,
+            "mentioned_bots_dispatched": agent_replies.len(),
+            "agent_replies": agent_replies
+        })),
+    )
+        .into_response()
+}
+
+async fn list_tickets_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match state.collab.list_tickets() {
+        Ok(tickets) => {
+            let total_spent_usd: f64 = tickets.iter().map(|t| t.spent_usd).sum();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "total_tickets": tickets.len(),
+                    "total_spent_usd": total_spent_usd,
+                    "tickets": tickets
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTicketReq {
+    title: String,
+    description: Option<String>,
+    assignee_handle: String,
+    assignee_kind: Option<String>,
+    channel_id: Option<String>,
+    budget_usd: Option<f64>,
+}
+
+async fn create_ticket_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateTicketReq>,
+) -> impl IntoResponse {
+    match state.collab.create_ticket(
+        &req.title,
+        req.description.as_deref().unwrap_or(""),
+        &req.assignee_handle,
+        req.assignee_kind.as_deref().unwrap_or("agent"),
+        req.channel_id,
+        req.budget_usd.unwrap_or(1.0),
+    ) {
+        Ok(t) => (StatusCode::CREATED, Json(t)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTicketReq {
+    status: Option<String>,
+    assignee_handle: Option<String>,
+    add_spent_usd: Option<f64>,
+}
+
+async fn update_ticket_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateTicketReq>,
+) -> impl IntoResponse {
+    match state.collab.update_ticket(
+        &id,
+        req.status.as_deref(),
+        req.assignee_handle.as_deref(),
+        req.add_spent_usd,
+    ) {
+        Ok(t) => (StatusCode::OK, Json(t)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let mut cfg = GatewayConfig::default();
+        cfg.data_dir = dir.to_path_buf();
+        cfg.db_path = dir.join("test.db");
+        cfg.auth_token = "test-token-0123456789abcdef0123456789".into();
+        AppState {
+            db: Database::open(&cfg.db_path).unwrap(),
+            durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+            superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+            collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+            config: cfg,
+            vault: SecretVault::default(),
+            warm_pool: WarmPool::new(1),
+            discovery: Arc::new(RwLock::new(None)),
+            pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+            fleet: FleetState::default(),
+            agents: AgentState::default(),
+            messaging: MessagingState::default(),
+            blackboard: BlackboardState::default(),
+            offline: OfflineState::default(),
+            engine: crate::harness_engine::EngineRuntimeState::default(),
+            ecosystem: crate::local_engines::EcosystemState::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_api_rejected_and_foreign_origin_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+
+        // No token -> 401
+        let res = app
+            .clone()
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong token -> 401
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/health")
+                    .header("authorization", "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct token -> 200
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/health")
+                    .header("authorization", "Bearer test-token-0123456789abcdef0123456789")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Foreign Origin state-changing request -> 403 even with token (CSRF)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/sessions")
+                    .header("authorization", "Bearer test-token-0123456789abcdef0123456789")
+                    .header("origin", "https://evil.example")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Bootstrap without custom header -> 403 (no ConnectInfo in oneshot
+        // means the extractor rejects first; either way it must not leak).
+        let res = app
+            .oneshot(Request::get("/api/auth/bootstrap").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sandbox_approval_code_not_returned_to_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("a.db")).unwrap();
+        let res = execute_sandboxed_tool(
+            &db,
+            dir.path(),
+            &ToolExecRequest {
+                session_id: "s1".into(),
+                actor: "agent".into(),
+                tool_name: "shell_exec".into(),
+                command: "mkdir newdir".into(),
+                source_trust: "agent".into(),
+                sandbox_mode: crate::sandbox::SandboxMode::WorkspaceWrite,
+                approval_policy: crate::sandbox::ApprovalPolicy::Granular,
+                approval_code: None,
+                approver: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "approval_required");
+        let approval = res.approval.expect("approval object");
+        assert!(approval.get("code").is_none(), "code must not reach requester");
+        assert!(approval.get("id").is_some());
+        // Owner channel (approvals inbox) does carry the code.
+        let inbox = db.list_approvals().unwrap();
+        assert!(inbox[0].get("code").is_some());
+        assert!(!res.reason.contains(inbox[0]["code"].as_str().unwrap()));
+    }
+}
