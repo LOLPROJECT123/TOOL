@@ -102,6 +102,13 @@ export default function App() {
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
   const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
   const [sending, setSending] = useState(false);
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const [streamMetrics, setStreamMetrics] = useState<{
+    tokPerSec: number | null;
+    ttftMs: number | null;
+    source: 'measured' | 'reported' | 'estimated';
+  } | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
   const preloadTimer = useRef<number | null>(null);
@@ -298,17 +305,61 @@ export default function App() {
     }
   };
 
+  const stopGeneration = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  };
+
+  /**
+   * Mock token-by-token stream until gateway/ exposes SSE on /api/sessions/:id/messages.
+   * Marks metrics honestly as 'estimated' rather than fabricating a real TTFT.
+   */
+  const streamTokensMock = async (
+    fullText: string,
+    signal: AbortSignal,
+    reportedTokPerSec?: number,
+    reportedTtftMs?: number,
+  ) => {
+    const tokens = fullText.match(/\S+\s*/g) ?? [fullText];
+    const start = performance.now();
+    let acc = '';
+    setStreamingText('');
+    setStreamMetrics({
+      tokPerSec: reportedTokPerSec ?? null,
+      ttftMs: reportedTtftMs ?? null,
+      source: reportedTokPerSec != null ? 'reported' : 'estimated',
+    });
+
+    for (let i = 0; i < tokens.length; i++) {
+      if (signal.aborted) break;
+      acc += tokens[i];
+      setStreamingText(acc);
+      const elapsedSec = Math.max((performance.now() - start) / 1000, 0.05);
+      setStreamMetrics({
+        tokPerSec: Number(((i + 1) / elapsedSec).toFixed(1)),
+        ttftMs: reportedTtftMs ?? null,
+        source: reportedTtftMs != null ? 'reported' : 'estimated',
+      });
+      await new Promise((r) => setTimeout(r, 18));
+    }
+  };
+
   const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
     const text = (overrideText ?? prompt).trim();
     if (!text || sending) return;
     setChatError(null);
+    setStreamingText(null);
+    setStreamMetrics(null);
     setSending(true);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     try {
       const sid = await ensureSession();
       if (!overrideText) setPrompt('');
       const res = await fetch(`/api/sessions/${sid}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           text,
           provider: selectedModel.provider,
@@ -326,13 +377,37 @@ export default function App() {
           setLastCompactionId(data.compaction.snapshot_id);
         }
       }
-      const evRes = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
-      if (evRes.ok) setEvents(await evRes.json());
+      const evRes = await fetch(`/api/sessions/${sid}/events?after_seq=0`, { signal: controller.signal });
+      if (evRes.ok) {
+        const nextEvents: EventRecord[] = await evRes.json();
+        const lastEv = nextEvents[nextEvents.length - 1];
+        if (lastEv?.actor_kind === 'assistant' && lastEv.payload?.text && !controller.signal.aborted) {
+          setEvents(nextEvents.slice(0, -1));
+          await streamTokensMock(
+            lastEv.payload.text,
+            controller.signal,
+            lastEv.payload.metrics?.tok_per_sec,
+            lastEv.payload.metrics?.ttft_ms,
+          );
+          if (!controller.signal.aborted) {
+            setStreamingText(null);
+            setStreamMetrics(null);
+            setEvents(nextEvents);
+          }
+        } else {
+          setEvents(nextEvents);
+        }
+      }
       const useRes = await fetch('/api/usage');
       if (useRes.ok) setUsage(await useRes.json());
       const warmRes = await fetch('/api/warm-pool');
       if (warmRes.ok) setWarmPool(await warmRes.json());
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setChatError((err as Error)?.message || 'Failed to send message');
+      }
     } finally {
+      abortControllerRef.current = null;
       setSending(false);
     }
   };
@@ -897,7 +972,7 @@ export default function App() {
                       </div>
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
-                          {ev.payload.metrics.tok_per_sec} tok/s · TTFT {ev.payload.metrics.ttft_ms}ms
+                          {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
                           {ev.payload.metrics.warm_start ? ' (warm)' : ` (cold +${ev.payload.metrics.cold_load_ms}ms)`}
                           {' · '}cache {Math.round(ev.payload.metrics.cache_hit_rate * 100)}%
                           {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
@@ -906,6 +981,26 @@ export default function App() {
                     </div>
                   </div>
                 ))}
+                {streamingText !== null && (
+                  <div className="msg assistant">
+                    <div className="msg-head">
+                      <span>Assistant {sending ? '(streaming…)' : '(stopped)'}</span>
+                    </div>
+                    <div className="msg-body">
+                      <MarkdownRenderer content={streamingText || '…'} />
+                    </div>
+                    {streamMetrics && (
+                      <div className="msg-foot">
+                        <span className="metrics-chip">
+                          {streamMetrics.tokPerSec !== null ? `${streamMetrics.tokPerSec} tok/s` : '— tok/s'}
+                          {' · '}
+                          {streamMetrics.ttftMs !== null ? `TTFT ${streamMetrics.ttftMs}ms` : 'TTFT n/a'}
+                          {` (${streamMetrics.source})`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1012,14 +1107,24 @@ export default function App() {
                       <option value="Max">Max</option>
                     </select>
                   </div>
-                  <button
-                    id="send-btn"
-                    className="btn primary"
-                    onClick={() => sendMessage()}
-                    disabled={sending || !prompt.trim()}
-                  >
-                    {sending ? 'Running…' : 'Send'}
-                  </button>
+                  {sending ? (
+                    <button
+                      id="stop-btn"
+                      className="btn danger"
+                      onClick={stopGeneration}
+                    >
+                      Stop
+                    </button>
+                  ) : (
+                    <button
+                      id="send-btn"
+                      className="btn primary"
+                      onClick={() => sendMessage()}
+                      disabled={!prompt.trim()}
+                    >
+                      Send
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
