@@ -1,0 +1,1226 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  EventRecord,
+  RuntimeAdapterInfo,
+  SessionRecord,
+  SystemDiscoveryReport,
+  UsageRecord,
+  WarmModelEntry,
+} from './types';
+
+import { MarkdownRenderer } from './components/MarkdownRenderer';
+import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
+import { CodexWorkspaceView } from './components/CodexWorkspaceView';
+import { AgentHubView } from './components/AgentHubView';
+import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
+import { EvalArenaView, TeamsAndRouterView } from './components/Phase2Views';
+import { TerminalAndSecurityView } from './components/Phase3Views';
+import {
+  BlackboardAndOfflineView,
+  FleetAndServicesView,
+  PackagesAndAuditView,
+} from './components/Phases4to9Views';
+
+type Tab =
+  | 'chat'
+  | 'codex'
+  | 'terminal'
+  | 'agents'
+  | 'discovery'
+  | 'metrics'
+  | 'teams'
+  | 'benchmark'
+  | 'fleet'
+  | 'blackboard'
+  | 'packages'
+  | 'providers'
+  | 'settings';
+
+const BUILTIN_MODELS = [
+  { provider: 'gemini', model_id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (320+ tok/s · BYOK)', residency: 'Third-party API' },
+  { provider: 'gemini', model_id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (BYOK)', residency: 'Third-party API' },
+  { provider: 'openrouter', model_id: 'openai/gpt-4.1', label: 'OpenRouter — GPT-4.1 (BYOK)', residency: 'Third-party API' },
+  { provider: 'openrouter', model_id: 'openai/gpt-4.1-mini', label: 'OpenRouter — GPT-4.1 Mini (BYOK)', residency: 'Third-party API' },
+  { provider: 'openrouter', model_id: 'anthropic/claude-sonnet-5', label: 'OpenRouter — Claude Sonnet 5 (BYOK)', residency: 'Third-party API' },
+  { provider: 'openrouter', model_id: 'deepseek/deepseek-v4.1-flash-1214', label: 'OpenRouter — DeepSeek V4.1 Flash (BYOK)', residency: 'Third-party API' },
+  { provider: 'openrouter', model_id: 'qwen/qwen3.8-max-prime', label: 'OpenRouter — Qwen 3.8 Max Prime (BYOK)', residency: 'Third-party API' },
+  { provider: 'openrouter', model_id: 'minimax/minimax-m3', label: 'OpenRouter — MiniMax M3 (BYOK)', residency: 'Third-party API' },
+  { provider: 'openrouter', model_id: 'xiaomi/mimo-7b-rl', label: 'OpenRouter — Xiaomi MiMo-7B-RL (BYOK)', residency: 'Third-party API' },
+  { provider: 'basalt', model_id: 'qwen4', label: 'Basalt Local — Qwen4-35B-A3B NVFP4 (NVIDIA Blackwell)', residency: 'Local' },
+  { provider: 'magnitude', model_id: 'Qwen4-35B-A3B-Q4_K_M.gguf', label: 'Magnitude Local — Universal GPU+RAM+SSD GGUF', residency: 'Local' },
+  { provider: 'local_builtin', model_id: 'qwen3-4b-local', label: 'Local Built-in (Qwen3-4B diagnostic)', residency: 'Local' },
+  { provider: 'claude', model_id: 'claude-sonnet-4-20250514', label: 'Anthropic Direct — Claude Sonnet (BYOK)', residency: 'Third-party API' },
+  { provider: 'openai', model_id: 'gpt-4.1', label: 'OpenAI Direct — GPT-4.1 (BYOK)', residency: 'Third-party API' },
+  { provider: 'deepseek', model_id: 'deepseek-chat', label: 'DeepSeek Direct API (BYOK)', residency: 'Third-party API' },
+  { provider: 'minimax', model_id: 'MiniMax-M3', label: 'MiniMax Direct API (BYOK)', residency: 'Third-party API' },
+  { provider: 'qwen', model_id: 'qwen-max', label: 'Qwen DashScope Direct (BYOK)', residency: 'Third-party API' },
+  { provider: 'bedrock', model_id: 'anthropic.claude-sonnet-5-v1:0', label: 'AWS Bedrock — Claude Sonnet 5 (BYOK)', residency: 'Third-party API' },
+  { provider: 'azure_foundry', model_id: 'gpt-4.1', label: 'Azure AI Foundry — GPT-4.1 (BYOK)', residency: 'Third-party API' },
+  { provider: 'databricks', model_id: 'databricks-llama-3-3-70b-instruct', label: 'Databricks Mosaic AI — Llama 3.3 70B (BYOK)', residency: 'Third-party API' },
+  { provider: 'opencode', model_id: 'deepseek-v4.1-flash-free', label: 'OpenCode Zen — DeepSeek V4.1 Flash (BYOK)', residency: 'Third-party API' },
+];
+
+export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [tab, setTab] = useState<Tab>('chat');
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [chatSearch, setChatSearch] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === '`') {
+        e.preventDefault();
+        setTerminalOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const [discovery, setDiscovery] = useState<SystemDiscoveryReport | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [activeProfile, setActiveProfile] = useState('Balanced');
+  const [profilePinned, setProfilePinned] = useState(false);
+
+  const [keyProvider, setKeyProvider] = useState<string>('openrouter');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [keyStatus, setKeyStatus] = useState<string | null>(null);
+
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [events, setEvents] = useState<EventRecord[]>([]);
+  const [usage, setUsage] = useState<UsageRecord[]>([]);
+  const [adapters, setAdapters] = useState<RuntimeAdapterInfo[]>([]);
+  const [warmPool, setWarmPool] = useState<WarmModelEntry[]>([]);
+
+  // Composer controls
+  const [prompt, setPrompt] = useState('');
+  const [selectedModelKey, setSelectedModelKey] = useState('gemini::gemini-3.5-flash-lite');
+  const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('api_ok');
+  const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
+  const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
+  const [sending, setSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
+  const preloadTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try { localStorage.setItem('harness-theme', theme); } catch { /* private mode */ }
+  }, [theme]);
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('harness-theme');
+      if (saved === 'dark' || saved === 'light') setTheme(saved);
+    } catch { /* ignore */ }
+  }, []);
+
+  const loadInitial = async () => {
+    try {
+      const [discRes, profRes, sessRes, adaptRes, warmRes, useRes] = await Promise.all([
+        fetch('/api/discovery'),
+        fetch('/api/settings/profile'),
+        fetch('/api/sessions'),
+        fetch('/api/runtime/adapters'),
+        fetch('/api/warm-pool'),
+        fetch('/api/usage'),
+      ]);
+      if (discRes.ok) {
+        const d: SystemDiscoveryReport = await discRes.json();
+        setDiscovery(d);
+        if (d.local_models && d.local_models.length > 0) {
+          const m = d.local_models[0];
+          const rt = m.source_runtime === 'basalt' ? 'basalt' : m.source_runtime === 'ollama' ? 'ollama' : 'magnitude';
+          setSelectedModelKey(`${rt}::${m.path_or_ref || m.name}`);
+          setPrivacyClass('local_only');
+        } else if (d.api_providers?.some((p) => p.provider === 'gemini' && p.configured)) {
+          setSelectedModelKey('gemini::gemini-3.5-flash-lite');
+          setPrivacyClass('api_ok');
+        } else if (d.api_providers?.some((p) => p.provider === 'openrouter' && p.configured)) {
+          setSelectedModelKey('openrouter::openai/gpt-4.1-mini');
+          setPrivacyClass('api_ok');
+        } else {
+          setSelectedModelKey('local_builtin::qwen3-4b-local');
+          setPrivacyClass('local_only');
+        }
+      }
+      if (profRes.ok) {
+        const p = await profRes.json();
+        if (p?.setting?.profile) setActiveProfile(p.setting.profile);
+        setProfilePinned(Boolean(p?.pinned));
+      }
+      if (sessRes.ok) {
+        const list: SessionRecord[] = await sessRes.json();
+        setSessions(list);
+        if (list.length > 0 && !activeSessionId) {
+          setActiveSessionId(list[0].id);
+        }
+      }
+      if (adaptRes.ok) setAdapters(await adaptRes.json());
+      if (warmRes.ok) setWarmPool(await warmRes.json());
+      if (useRes.ok) setUsage(await useRes.json());
+    } catch {
+      // Gateway may still be booting
+    }
+  };
+
+  useEffect(() => {
+    loadInitial();
+  }, []);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`)
+      .then((r) => r.json())
+      .then((data) => setEvents(Array.isArray(data) ? data : []))
+      .catch(() => {});
+  }, [activeSessionId]);
+
+  const modelOptions = useMemo(() => {
+    const detected = (discovery?.local_models ?? []).map((m) => ({
+      provider: m.source_runtime === 'ollama' ? 'ollama' : m.source_runtime === 'lmstudio' ? 'lmstudio' : 'llamacpp',
+      model_id: m.path_or_ref || m.name,
+      label: `${m.name} (${m.source_runtime}, ${m.quant})`,
+      residency: 'Local',
+      endpoint: m.endpoint ?? undefined,
+    }));
+    return [
+      ...detected,
+      ...BUILTIN_MODELS.map((b) => ({ ...b, endpoint: undefined as string | undefined })),
+    ];
+  }, [discovery]);
+
+  const selectedModel = useMemo(() => {
+    const [prov, mid] = selectedModelKey.split('::');
+    return (
+      modelOptions.find((m) => m.provider === prov && m.model_id === mid) ??
+      modelOptions[0]
+    );
+  }, [modelOptions, selectedModelKey]);
+
+  const handleRescan = async () => {
+    setScanning(true);
+    try {
+      const res = await fetch('/api/discovery/rescan', { method: 'POST' });
+      if (res.ok) setDiscovery(await res.json());
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleSelectProfile = async (profileName: string, pinned: boolean) => {
+    setActiveProfile(profileName);
+    setProfilePinned(pinned);
+    await fetch('/api/settings/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile: profileName, pinned }),
+    });
+  };
+
+  const handleSaveKey = async () => {
+    setKeyStatus(null);
+    const res = await fetch('/api/providers/key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: keyProvider, api_key: apiKeyInput }),
+    });
+    if (res.ok) {
+      setKeyStatus(`Saved ${keyProvider} key in in-memory vault (never stored plaintext; re-enter after restart).`);
+      setApiKeyInput('');
+      handleRescan();
+    }
+  };
+
+  const ensureSession = async (): Promise<string> => {
+    if (activeSessionId) return activeSessionId;
+    const res = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: prompt.trim().slice(0, 42) || 'New Local Session',
+        privacy_class: privacyClass,
+        provider: selectedModel.provider,
+        model_id: selectedModel.model_id,
+        efficiency_mode: efficiencyMode,
+        explanation_level: explanationLevel,
+        runtime_adapter: 'native',
+      }),
+    });
+    const created: SessionRecord = await res.json();
+    setSessions((prev) => [created, ...prev]);
+    setActiveSessionId(created.id);
+    return created.id;
+  };
+
+  const handleNewChat = async () => {
+    const res = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Session ${sessions.length + 1}`,
+        privacy_class: privacyClass,
+        provider: selectedModel.provider,
+        model_id: selectedModel.model_id,
+        efficiency_mode: efficiencyMode,
+        explanation_level: explanationLevel,
+        runtime_adapter: 'native',
+      }),
+    });
+    if (res.ok) {
+      const created: SessionRecord = await res.json();
+      setSessions((prev) => [created, ...prev]);
+      setActiveSessionId(created.id);
+      setEvents([]);
+      setTab('chat');
+    }
+  };
+
+  // Predictive preload while typing (debounced)
+  const handlePromptChange = (val: string) => {
+    setPrompt(val);
+    if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
+    if (val.trim().length > 8 && selectedModel) {
+      preloadTimer.current = window.setTimeout(() => {
+        fetch('/api/warm-pool/preload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: selectedModel.provider,
+            model_id: selectedModel.model_id,
+          }),
+        })
+          .then(() => fetch('/api/warm-pool').then((r) => r.json()).then(setWarmPool))
+          .catch(() => {});
+      }, 450);
+    }
+  };
+
+  const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
+    const text = (overrideText ?? prompt).trim();
+    if (!text || sending) return;
+    setChatError(null);
+    setSending(true);
+    try {
+      const sid = await ensureSession();
+      if (!overrideText) setPrompt('');
+      const res = await fetch(`/api/sessions/${sid}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          provider: selectedModel.provider,
+          model_id: selectedModel.model_id,
+          endpoint: selectedModel.endpoint,
+          privacy_class: privacyClass,
+          explanation_level: overrideLevel ?? explanationLevel,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setChatError(data.error || 'Failed to send message');
+      } else {
+        if (data.compaction?.snapshot_id) {
+          setLastCompactionId(data.compaction.snapshot_id);
+        }
+      }
+      const evRes = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
+      if (evRes.ok) setEvents(await evRes.json());
+      const useRes = await fetch('/api/usage');
+      if (useRes.ok) setUsage(await useRes.json());
+      const warmRes = await fetch('/api/warm-pool');
+      if (warmRes.ok) setWarmPool(await warmRes.json());
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleTogglePin = async (ev: EventRecord) => {
+    await fetch(`/api/events/${ev.id}/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: !ev.pinned }),
+    });
+    if (activeSessionId) {
+      const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
+      if (r.ok) setEvents(await r.json());
+    }
+  };
+
+  const handleManualCompact = async () => {
+    if (!activeSessionId) return;
+    const res = await fetch(`/api/sessions/${activeSessionId}/compact`, { method: 'POST' });
+    const data = await res.json();
+    if (data.ok && data.compaction?.snapshot_id) {
+      setLastCompactionId(data.compaction.snapshot_id);
+      const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
+      if (r.ok) setEvents(await r.json());
+    }
+  };
+
+  const handleUndoCompact = async (snapshotId: string) => {
+    const res = await fetch(`/api/compaction/${snapshotId}/undo`, { method: 'POST' });
+    if (res.ok && activeSessionId) {
+      setLastCompactionId(null);
+      const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
+      if (r.ok) setEvents(await r.json());
+    }
+  };
+
+  const latestMetrics = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i].payload?.metrics) return events[i].payload.metrics;
+    }
+    return null;
+  }, [events]);
+
+  const contextPct = latestMetrics
+    ? Math.min(100, Math.round((latestMetrics.context_used / Math.max(1, latestMetrics.context_limit)) * 100))
+    : 0;
+
+  return (
+    <div className={`app-shell ${sidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`}>
+      <aside className="sidebar" aria-label="Main navigation">
+        <div className="brand-row">
+          <div className="brand-title">
+            <span className="brand-dot" />
+            <span>Harness</span>
+          </div>
+          <button
+            id="theme-toggle"
+            className="btn sm"
+            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+            aria-label="Toggle color theme"
+          >
+            {theme === 'light' ? 'Dark' : 'Light'}
+          </button>
+        </div>
+
+        <button id="new-chat-btn" className="btn new-chat-btn" onClick={handleNewChat}>
+          + New chat
+        </button>
+
+        <div className="sidebar-search">
+          <input aria-label="Search chats" placeholder="Search chats" value={chatSearch} onChange={(e) => setChatSearch(e.target.value)} />
+        </div>
+        <nav className="nav-group" aria-label="Primary surfaces">
+          <div className="nav-section">Main</div>
+          {([
+            ['chat','◐','Chat', String(sessions.length)],
+            ['agents','◎','Agents · SuperBot','Bots'],
+            ['teams','⬡','Teams & Channels','Router'],
+            ['blackboard','▦','Blackboard','Doc·IDE'],
+          ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
+            <button key={id} id={`nav-${id}`} className={`nav-btn ${tab===id?'active':''}`} onClick={() => { setTab(id); if (window.innerWidth<=840) setSidebarOpen(false); }}>
+              <span className="nav-label"><span className="nav-icon" aria-hidden>{icon}</span>{label}</span><span className="mono">{pill}</span>
+            </button>
+          ))}
+          <div className="nav-section">Build</div>
+          {([
+            ['codex','⌘','IDE · Codex','Worktrees'],
+            ['terminal','>_','Terminal','Sandbox'],
+            ['benchmark','◈','Benchmark · Eval','Arena'],
+            ['packages','▤','Packages','Audit'],
+          ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
+            <button key={id} id={`nav-${id}`} className={`nav-btn ${tab===id?'active':''}`} onClick={() => { setTab(id); if (window.innerWidth<=840) setSidebarOpen(false); }}>
+              <span className="nav-label"><span className="nav-icon" aria-hidden>{icon}</span>{label}</span><span className="mono">{pill}</span>
+            </button>
+          ))}
+          <div className="nav-section">System</div>
+          {([
+            ['discovery','⬢','Hardware & Models', discovery ? String(discovery.local_models.length) : '…'],
+            ['providers','⬣','Providers · BYOK Vault','12+'],
+            ['fleet','⬔','Fleet & Remote','Mesh'],
+            ['metrics','◍','Metrics & Usage', String(usage.length)],
+            ['settings','⚙','Settings','Local'],
+          ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
+            <button key={id} id={`nav-${id}`} className={`nav-btn ${tab===id?'active':''}`} onClick={() => { setTab(id); if (window.innerWidth<=840) setSidebarOpen(false); }}>
+              <span className="nav-label"><span className="nav-icon" aria-hidden>{icon}</span>{label}</span><span className="mono">{pill}</span>
+            </button>
+          ))}
+        </nav>
+        <label className="local-only-toggle">
+          <span><strong>Local Only</strong><small>Block paid API calls · free local path</small></span>
+          <input type="checkbox" checked={privacyClass==='local_only'} onChange={(e)=>setPrivacyClass(e.target.checked?'local_only':'api_ok')} aria-label="Local Only mode" />
+        </label>
+
+        <div className="section-label">Recent</div>
+        <div className="session-list">
+          {sessions.length === 0 ? (
+            <div style={{ padding: '6px 10px', fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Start a chat to create a local session.
+            </div>
+          ) : (
+            sessions.filter((s)=>s.title.toLowerCase().includes(chatSearch.toLowerCase())).map((s) => (
+              <button
+                key={s.id}
+                className={`session-item ${activeSessionId === s.id && tab === 'chat' ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveSessionId(s.id);
+                  setTab('chat');
+                }}
+              >
+                <span className="session-title">{s.title}</span>
+                <span className="session-meta">
+                  {s.model_id} · {s.privacy_class === 'local_only' ? 'Local' : 'API OK'}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      </aside>
+
+      <main className="main-pane">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              className="btn sm"
+              onClick={() => setSidebarOpen((o) => !o)}
+              aria-label="Toggle sidebar"
+              title="Toggle sidebar"
+            >
+              ☰
+            </button>
+            <h1>
+              {tab === 'discovery' && 'Hardware & Local Models'}
+              {tab === 'chat' && 'Harness'}
+              {tab === 'codex' && 'Codex Workspace'}
+              {tab === 'teams' && 'Teams & Auto-Router'}
+              {tab === 'benchmark' && 'Eval Arena'}
+              {tab === 'terminal' && 'Terminal & Sandbox'}
+              {tab === 'fleet' && 'Fleet & Remote'}
+              {tab === 'agents' && 'Agents · SuperBot Teammates'}
+              {tab === 'blackboard' && 'Blackboard & Offline'}
+              {tab === 'packages' && 'Packages & Audit'}
+              {tab === 'metrics' && 'Metrics, Usage & Pricing'}
+              {tab === 'providers' && 'Providers & BYOK Vault'}
+              {tab === 'settings' && 'Settings'}
+            </h1>
+            <span className={`badge ${privacyClass === 'local_only' ? 'local' : 'api'}`}>
+              {privacyClass === 'local_only' ? 'Local Only' : 'Local + BYOK API'}
+            </span>
+          </div>
+          <div className="control-group">
+            <button
+              id="toggle-terminal-btn"
+              className={`btn sm ${terminalOpen ? 'primary' : ''}`}
+              onClick={() => setTerminalOpen((o) => !o)}
+              title="Toggle Codex Terminal (Ctrl+`)"
+            >
+              {terminalOpen ? '>_ Codex Split On' : '>_ Codex Terminal'}
+            </button>
+            <button id="rescan-btn" className="btn sm" onClick={handleRescan} disabled={scanning}>
+              {scanning ? 'Probing…' : 'Rescan'}
+            </button>
+          </div>
+        </header>
+
+        <div className={`workspace-body ${terminalOpen ? 'codex-split' : ''}`}>
+          <div className="workspace-main">
+
+        {tab === 'discovery' && (
+          <div className="content-scroll">
+            <div className="container-wide">
+              {!discovery ? (
+                <div className="card">Probing OS, CPU, memory, GPUs, storage, and local model runtimes…</div>
+              ) : (
+                <>
+                  <section className="summary-banner">
+                    <div>
+                      <h2>First-Launch Auto-Configuration ({discovery.probe_duration_ms} ms)</h2>
+                      <p>{discovery.recommendations.summary_plain_language}</p>
+                    </div>
+                    <button className="btn primary" onClick={() => setTab('chat')}>
+                      Open Chat
+                    </button>
+                  </section>
+
+                  <div className="grid-2">
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title">Operating System &amp; Topology</h3>
+                        <span className="badge local">{discovery.os.confidence}</span>
+                      </div>
+                      <div className="kv-list">
+                        <div className="kv-row">
+                          <span className="kv-key">OS</span>
+                          <span className="kv-val">{discovery.os.value.name}</span>
+                        </div>
+                        <div className="kv-row">
+                          <span className="kv-key">Family / Arch</span>
+                          <span className="kv-val">{discovery.os.value.family} / {discovery.os.value.arch}</span>
+                        </div>
+                        <div className="kv-row">
+                          <span className="kv-key">Kernel</span>
+                          <span className="kv-val">{discovery.os.value.kernel}</span>
+                        </div>
+                        <div className="kv-row">
+                          <span className="kv-key">Recommended channel</span>
+                          <span className="kv-val">{discovery.os.value.recommended_channel}</span>
+                        </div>
+                      </div>
+                      <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 10, marginBottom: 0 }}>
+                        {discovery.os.value.topology_note}
+                      </p>
+                    </div>
+
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title">Compute: CPU, Memory &amp; Storage</h3>
+                        <span className="badge local">{discovery.cpu.source}</span>
+                      </div>
+                      <div className="kv-list">
+                        <div className="kv-row">
+                          <span className="kv-key">CPU</span>
+                          <span className="kv-val">{discovery.cpu.value.brand}</span>
+                        </div>
+                        <div className="kv-row">
+                          <span className="kv-key">Cores (Decode / Prefill)</span>
+                          <span className="kv-val">
+                            {discovery.cpu.value.physical_cores}P / {discovery.cpu.value.logical_cores}L (
+                            {discovery.cpu.value.recommended_decode_threads}t / {discovery.cpu.value.recommended_prefill_threads}t)
+                          </span>
+                        </div>
+                        <div className="kv-row">
+                          <span className="kv-key">SIMD</span>
+                          <span className="kv-val">{discovery.cpu.value.simd_features.join(', ') || 'baseline'}</span>
+                        </div>
+                        <div className="kv-row">
+                          <span className="kv-key">RAM (Usable for models)</span>
+                          <span className="kv-val">
+                            {discovery.memory.value.available_gb} / {discovery.memory.value.total_gb} GB (usable {discovery.memory.value.usable_for_models_gb} GB)
+                          </span>
+                        </div>
+                        <div className="kv-row">
+                          <span className="kv-key">Storage ({discovery.storage.value.disk_kind})</span>
+                          <span className="kv-val">
+                            {discovery.storage.value.free_gb} / {discovery.storage.value.total_gb} GB free
+                          </span>
+                        </div>
+                      </div>
+                      {discovery.storage.value.warning && (
+                        <div className="badge warn" style={{ marginTop: 10 }}>
+                          {discovery.storage.value.warning}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="card" style={{ marginBottom: 20 }}>
+                    <div className="card-header">
+                      <h3 className="card-title">Detected GPUs &amp; Accelerators</h3>
+                      <span className="badge">{discovery.gpus.source}</span>
+                    </div>
+                    {discovery.gpus.value.length === 0 ? (
+                      <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
+                        No discrete GPU detected in this environment — automatically configured for CPU inference ({discovery.recommendations.selected_backend}) with smaller Q4_K_M models and zero swap thrash.
+                      </p>
+                    ) : (
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Vendor</th>
+                            <th>Device</th>
+                            <th>VRAM (Free / Total)</th>
+                            <th>Primary / Fallback</th>
+                            <th>Est. BW</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {discovery.gpus.value.map((g, i) => (
+                            <tr key={i}>
+                              <td>{g.vendor}</td>
+                              <td className="mono">{g.name}</td>
+                              <td className="mono">{g.vram_free_gb} / {g.vram_total_gb} GB</td>
+                              <td>{g.primary_backend} / {g.fallback_backend}</td>
+                              <td className="mono">{g.est_bandwidth_gbps} GB/s</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+
+                  <h3 style={{ margin: '0 0 12px', fontSize: 15 }}>Recommended Local Models (Deterministic Fit Math)</h3>
+                  <div className="grid-3">
+                    {discovery.recommendations.picks.map((pick) => (
+                      <div className="card" key={`${pick.label}-${pick.model_id}`}>
+                        <div className="card-header">
+                          <span className="badge local">{pick.label}</span>
+                          <span className="mono">{pick.license_spdx}</span>
+                        </div>
+                        <h4 style={{ margin: '4px 0 8px', fontSize: 15 }}>
+                          {pick.display_name} ({pick.quant})
+                        </h4>
+                        <div className="kv-list">
+                          <div className="kv-row">
+                            <span className="kv-key">Memory (Weights + KV)</span>
+                            <span className="kv-val">{pick.weights_gb} + {pick.kv_gb} GB</span>
+                          </div>
+                          <div className="kv-row">
+                            <span className="kv-key">Context / KV Type</span>
+                            <span className="kv-val">{Math.round(pick.context_tokens / 1024)}K · {pick.kv_cache_type}</span>
+                          </div>
+                          <div className="kv-row">
+                            <span className="kv-key">Placement / Est. Speed</span>
+                            <span className="kv-val">{pick.placement} · ~{pick.est_decode_tok_s} tok/s</span>
+                          </div>
+                        </div>
+                        <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 10, marginBottom: 0 }}>
+                          {pick.plain_language_why}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <h3 style={{ margin: '0 0 12px', fontSize: 15 }}>Performance Profiles (Pin Override Supported)</h3>
+                  <div className="grid-2">
+                    {discovery.recommendations.profiles.map((p) => {
+                      const isActive = activeProfile === p.name;
+                      return (
+                        <div className="card" key={p.name}>
+                          <div className="card-header">
+                            <h4 className="card-title">{p.name}</h4>
+                            <div className="control-group">
+                              <button
+                                className={`btn sm ${isActive ? 'primary' : ''}`}
+                                onClick={() => handleSelectProfile(p.name, true)}
+                              >
+                                {isActive && profilePinned ? 'Pinned' : isActive ? 'Active (Pin)' : 'Select & Pin'}
+                              </button>
+                            </div>
+                          </div>
+                          <p style={{ margin: '0 0 8px', fontSize: 13, color: 'var(--text-secondary)' }}>{p.description}</p>
+                          <div className="mono" style={{ color: 'var(--text-muted)' }}>
+                            Quant: {p.quant_preference} · KV: {p.kv_cache_type} · Warm pool: {p.warm_pool_size} · SSD wear cap: {p.wear_budget_gb_per_day} GB/day
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid-2">
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title">Detected Local Runtimes &amp; Models</h3>
+                        <span className="badge">{discovery.local_models.length} model(s)</span>
+                      </div>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Runtime</th>
+                            <th>Status</th>
+                            <th>License</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {discovery.runtimes.map((rt) => (
+                            <tr key={rt.id}>
+                              <td>{rt.name}</td>
+                              <td>
+                                <span className={`badge ${rt.status === 'running' ? 'local' : ''}`}>
+                                  {rt.status}
+                                </span>
+                              </td>
+                              <td className="mono">{rt.license}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {discovery.local_models.length > 0 && (
+                        <div style={{ marginTop: 12 }}>
+                          <div className="section-label" style={{ paddingLeft: 0 }}>Discovered Local Models</div>
+                          {discovery.local_models.map((m) => (
+                            <div className="kv-row" key={m.id}>
+                              <span>{m.name} ({m.source_runtime})</span>
+                              <span className="kv-val">{m.quant} · {m.size_gb} GB</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="card">
+                      <div className="card-header">
+                        <h3 className="card-title">BYOK API Providers (All Wired)</h3>
+                        <span className="badge api">Third-party API</span>
+                      </div>
+                      <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
+                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys stay in memory only (OS keychain planned) and are hard-blocked on Local Only sessions.
+                      </p>
+                      <div className="kv-list" style={{ marginBottom: 10 }}>
+                        {discovery.api_providers.map((ap) => (
+                          <div className="kv-row" key={ap.provider}>
+                            <span>{ap.display_name}</span>
+                            <span className={`badge ${ap.configured ? 'local' : ''}`}>
+                              {ap.configured ? `Ready (${ap.auth_source})` : 'Not configured'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="input-row">
+                        <select
+                          id="provider-key-select"
+                          className="select-pill"
+                          aria-label="Choose API provider"
+                          value={keyProvider}
+                          onChange={(e) => setKeyProvider(e.target.value)}
+                        >
+                          <option value="gemini">Google Gemini</option>
+                          <option value="openrouter">OpenRouter (470+ Models)</option>
+                          <option value="claude">Anthropic Claude</option>
+                          <option value="openai">OpenAI</option>
+                          <option value="deepseek">DeepSeek</option>
+                          <option value="minimax">MiniMax</option>
+                          <option value="qwen">Alibaba Qwen</option>
+                          <option value="bedrock">Amazon Bedrock</option>
+                          <option value="azure_foundry">Azure AI Foundry</option>
+                          <option value="databricks">Databricks Mosaic AI</option>
+                          <option value="opencode">OpenCode (Zen / Go)</option>
+                          <option value="openai_compat">Custom OpenAI-Compat (MiMo/LiteLLM)</option>
+                        </select>
+                        <input
+                          id="api-key-input"
+                          type="password"
+                          className="text-input"
+                          placeholder={`Paste ${keyProvider} API key…`}
+                          value={apiKeyInput}
+                          onChange={(e) => setApiKeyInput(e.target.value)}
+                        />
+                        <button className="btn sm primary" onClick={handleSaveKey}>
+                          Save Key
+                        </button>
+                      </div>
+                      {keyStatus && (
+                        <p style={{ margin: '8px 0 0', fontSize: 12.5, color: 'var(--accent-text)' }}>{keyStatus}</p>
+                      )}
+                      <div style={{ marginTop: 14, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+                        <strong style={{ fontSize: 12.5 }}>Safety guarantee — never auto-changed:</strong>
+                        <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--text-muted)' }}>
+                          {discovery.never_auto_changed.join(' · ')}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'chat' && (
+          <div className="chat-wrap">
+            <div className="chat-messages">
+              <div className="message-list">
+                {events.length === 0 && (
+                  <div className="gemini-welcome">
+                    <h2 className="gemini-greeting">What can we build or figure out today?</h2>
+                    <p className="gemini-sub">
+                      Clear, plain-English answers with formatted code, live speed &amp; cost metrics, and a built-in sandboxed terminal.
+                    </p>
+                    <div className="gemini-chips">
+                      <button
+                        className="gemini-chip"
+                        onClick={() => sendMessage('Code a depth-first search (DFS) in Python and explain how it works in plain English.')}
+                      >
+                        Code a DFS in Python &amp; explain simply
+                      </button>
+                      <button
+                        className="gemini-chip"
+                        onClick={() => sendMessage('Explain what AI models fit best on my computer in simple terms.')}
+                      >
+                        What AI models fit my computer?
+                      </button>
+                      <button className="gemini-chip" onClick={() => sendMessage('Compare two local models and a paid model on this task, with cost and speed.')}>Compare local vs paid models</button>
+                      <button className="gemini-chip" onClick={() => setTab('agents')}>Ask my SuperBot teammates</button>
+                      <button
+                        className="gemini-chip"
+                        onClick={() => setTerminalOpen(true)}
+                      >
+                        Open terminal &gt;_
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {events.map((ev) => (
+                  <div key={ev.id} className={`msg ${ev.actor_kind}`}>
+                    <div className="msg-bubble">
+                      {ev.actor_kind === 'assistant' ? (
+                        <MarkdownRenderer content={ev.payload?.text ?? ''} />
+                      ) : (
+                        ev.payload?.text ?? ''
+                      )}
+                      {ev.event_type === 'compaction_summary' && ev.payload?.snapshot_id && (
+                        <div style={{ marginTop: 8 }}>
+                          <button
+                            className="btn sm"
+                            onClick={() => handleUndoCompact(ev.payload.snapshot_id!)}
+                          >
+                            Undo Compaction
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="msg-footer">
+                      <div className="msg-actions">
+                        <span className="mono">#{ev.seq}</span>
+                        {ev.pinned && <span className="badge local">Pinned</span>}
+                        {ev.compacted && <span className="badge">Compacted</span>}
+                        <button className="btn sm" onClick={() => handleTogglePin(ev)}>
+                          {ev.pinned ? 'Unpin' : 'Pin fact'}
+                        </button>
+                        <button className="btn sm" onClick={async () => { try { await navigator.clipboard.writeText(ev.payload?.text ?? ''); setCopiedId(ev.id); } catch { /* clipboard unavailable */ } }}>
+                          {copiedId === ev.id ? 'Copied' : 'Copy'}
+                        </button>
+                        {ev.actor_kind === 'user' && (
+                          <button className="btn sm" onClick={() => sendMessage(ev.payload?.text ?? '')}>Retry</button>
+                        )}
+                        {ev.actor_kind === 'assistant' && (
+                          <>
+                            <button
+                              className="btn sm"
+                              onClick={() => sendMessage('Explain your previous answer more simply with an everyday analogy.', 'Simple')}
+                            >
+                              Explain simpler
+                            </button>
+                            <button
+                              className="btn sm"
+                              onClick={() => sendMessage('Go deeper technically on your previous answer.', 'Technical')}
+                            >
+                              Go deeper
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      {ev.payload?.metrics && (
+                        <span className="metrics-chip">
+                          {ev.payload.metrics.tok_per_sec} tok/s · TTFT {ev.payload.metrics.ttft_ms}ms
+                          {ev.payload.metrics.warm_start ? ' (warm)' : ` (cold +${ev.payload.metrics.cold_load_ms}ms)`}
+                          {' · '}cache {Math.round(ev.payload.metrics.cache_hit_rate * 100)}%
+                          {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="composer-dock">
+              {chatError && (
+                <div className="context-meter" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
+                  <span>{chatError}</span>
+                </div>
+              )}
+              <div className="context-meter">
+                <div className="control-group">
+                  <span>
+                    Context: {latestMetrics ? `${latestMetrics.context_used} / ${latestMetrics.context_limit} tok (${contextPct}%)` : '0 / 16384 tok'}
+                  </span>
+                  <div className="meter-bar" aria-label="Context usage meter">
+                    <div className="meter-fill" style={{ width: `${contextPct}%` }} />
+                  </div>
+                </div>
+                <div className="control-group">
+                  <button className="btn sm" onClick={handleManualCompact} disabled={!activeSessionId}>
+                    Compact Now
+                  </button>
+                  {lastCompactionId && (
+                    <button className="btn sm" onClick={() => handleUndoCompact(lastCompactionId)}>
+                      Undo Last Compaction
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="composer-box">
+                <textarea
+                  id="chat-composer"
+                  placeholder="Ask anything… (typing preloads your selected model in the warm pool)"
+                  value={prompt}
+                  onChange={(e) => handlePromptChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      sendMessage();
+                    }
+                  }}
+                />
+                <div className="composer-controls">
+                  <div className="control-group">
+                    <label className="btn sm attach-btn" title="Attach a text file into the prompt">
+                      + Attach
+                      <input type="file" accept=".txt,.md,.json,.csv,.rs,.ts,.tsx,.py" hidden onChange={async (e) => { const f=e.target.files?.[0]; if(f){ const t=await f.text(); handlePromptChange((prompt?prompt+'\n\n':'')+'File: '+f.name+'\n'+t.slice(0,20000)); } e.target.value=''; }} />
+                    </label>
+                    <select
+                      id="model-picker"
+                      className="select-pill"
+                      aria-label="Select model"
+                      value={selectedModelKey}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSelectedModelKey(val);
+                        const [prov] = val.split('::');
+                        const found = modelOptions.find((m) => `${m.provider}::${m.model_id}` === val);
+                        if (found && found.residency !== 'Local' && prov !== 'local_builtin') {
+                          setPrivacyClass('api_ok');
+                        }
+                      }}
+                    >
+                      {modelOptions.map((m) => (
+                        <option key={`${m.provider}::${m.model_id}`} value={`${m.provider}::${m.model_id}`}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      id="privacy-picker"
+                      className="select-pill"
+                      aria-label="Privacy residency policy"
+                      value={privacyClass}
+                      onChange={(e) => setPrivacyClass(e.target.value as 'local_only' | 'api_ok')}
+                    >
+                      <option value="local_only">Local Only</option>
+                      <option value="api_ok">API Allowed (BYOK)</option>
+                    </select>
+                    <select
+                      id="depth-picker"
+                      className="select-pill"
+                      aria-label="Explanation depth"
+                      value={explanationLevel}
+                      onChange={(e) => setExplanationLevel(e.target.value as typeof explanationLevel)}
+                    >
+                      <option value="Simple">Simple (Plain)</option>
+                      <option value="Standard">Standard</option>
+                      <option value="Technical">Technical</option>
+                      <option value="Expert">Expert</option>
+                    </select>
+                    <select
+                      id="efficiency-picker"
+                      className="select-pill"
+                      aria-label="Efficiency mode"
+                      value={efficiencyMode}
+                      onChange={(e) => setEfficiencyMode(e.target.value as typeof efficiencyMode)}
+                    >
+                      <option value="Auto">Auto</option>
+                      <option value="Low">Low</option>
+                      <option value="Medium">Medium</option>
+                      <option value="High">High</option>
+                      <option value="Max">Max</option>
+                    </select>
+                  </div>
+                  <button
+                    id="send-btn"
+                    className="btn primary"
+                    onClick={() => sendMessage()}
+                    disabled={sending || !prompt.trim()}
+                  >
+                    {sending ? 'Running…' : 'Send'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'metrics' && (
+          <div className="content-scroll">
+            <div className="container-wide">
+              <PricingAndEnginePanel />
+              <div className="grid-2">
+                <div className="card">
+                  <div className="card-header">
+                    <h3 className="card-title">Pluggable Agent Runtime Adapters (All 3)</h3>
+                    <span className="badge local">Unified Event Log</span>
+                  </div>
+                  {adapters.map((a) => (
+                    <div key={a.id} style={{ padding: '10px 0', borderBottom: '1px solid var(--border)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong style={{ fontSize: 14 }}>{a.name}</strong>
+                        <span className={`badge ${a.status === 'active_default' ? 'local' : ''}`}>
+                          {a.status} · {a.license}
+                        </span>
+                      </div>
+                      <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                        {a.description}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="card">
+                  <div className="card-header">
+                    <h3 className="card-title">Warm Pool (Fast Model Startup)</h3>
+                    <span className="badge">{warmPool.length} warm</span>
+                  </div>
+                  {warmPool.length === 0 ? (
+                    <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+                      No models warmed yet. Start typing in Chat to trigger predictive preload.
+                    </p>
+                  ) : (
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Provider</th>
+                          <th>Model</th>
+                          <th>Cold Load</th>
+                          <th>Prefix KV</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {warmPool.map((w, idx) => (
+                          <tr key={idx}>
+                            <td>{w.provider}</td>
+                            <td className="mono">{w.model_id}</td>
+                            <td className="mono">{w.cold_load_ms} ms</td>
+                            <td>{w.prefix_kv_warm ? 'Warm' : 'Cold'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <h3 className="card-title">Usage &amp; Performance Ledger</h3>
+                  <span className="badge">{usage.length} recorded run(s)</span>
+                </div>
+                {usage.length === 0 ? (
+                  <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
+                    Send a message in Chat to populate tok/s, TTFT, cold-load, cache hit rate, and cost telemetry.
+                  </p>
+                ) : (
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Model</th>
+                        <th>Residency</th>
+                        <th>In / Out / Cached</th>
+                        <th>Speed</th>
+                        <th>TTFT / Cold</th>
+                        <th>Cost</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {usage.map((u) => (
+                        <tr key={u.id}>
+                          <td className="mono">{u.provider}:{u.model_id}</td>
+                          <td>
+                            <span className={`badge ${u.residency === 'Local' ? 'local' : 'api'}`}>
+                              {u.residency}
+                            </span>
+                          </td>
+                          <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cached_tokens}</td>
+                          <td className="mono">{u.tok_per_sec} tok/s</td>
+                          <td className="mono">{u.ttft_ms}ms / {u.cold_load_ms}ms</td>
+                          <td className="mono">${u.est_cost_usd.toFixed(5)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+
+        {tab === 'providers' && (
+          <div className="content-scroll"><div className="container-wide">
+            <section className="summary-banner"><div>
+              <h2>Providers &amp; BYOK Vault</h2>
+              <p>Local models are free and stay on your devices. Paid providers are optional, use your own key, and are blocked in Local Only mode. Keys go to the gateway vault — never stored as plaintext in the browser.</p>
+            </div><span className={`badge ${privacyClass==='local_only'?'local':'api'}`}>{privacyClass==='local_only'?'Local Only ON':'API allowed (BYOK)'}</span></section>
+            <div className="grid-2">
+              <div className="card"><div className="card-header"><h3 className="card-title">Universal local inference routing</h3><span className="badge local">$0 local</span></div>
+                <div className="kv-list">
+                  {[['Basalt — Blackwell NVFP4/STQ','127.0.0.1:8080/v1'],['Magnitude — VRAM + RAM + NVMe GGUF','127.0.0.1:11435/v1'],['Ollama / llama.cpp / LM Studio','auto-probed'],['vLLM / MLX','auto-probed']].map(([a,b])=>(
+                    <div className="kv-row" key={a}><span>{a}</span><span className="kv-val">{b}</span></div>))}
+                </div>
+                <p className="muted-sm">Auto-detected on this machine: {discovery ? `${discovery.local_models.length} local model(s), ${discovery.runtimes.filter(r=>r.status==='running').length} runtime(s) running` : 'scanning…'}</p>
+                <button className="btn sm" onClick={()=>setTab('discovery')}>Open Hardware &amp; Models</button>
+              </div>
+              <div className="card"><div className="card-header"><h3 className="card-title">Paid &amp; enterprise providers</h3><span className="badge api">Optional BYOK</span></div>
+                <div className="chip-wrap">{['Gemini','Claude','OpenAI','OpenRouter','DeepSeek','MiniMax','Xiaomi MiMo','Qwen','AWS Bedrock','Azure Foundry','Databricks','OpenCode','Custom OpenAI-compatible'].map(n=><span className="chip" key={n}>{n}</span>)}</div>
+                <div className="kv-list" style={{marginTop:12}}>
+                  {(discovery?.api_providers ?? []).map(ap=>(
+                    <div className="kv-row" key={ap.provider}><span>{ap.display_name}</span><span className={`badge ${ap.configured?'local':''}`}>{ap.configured?`Ready (${ap.auth_source})`:'Not configured'}</span></div>))}
+                </div>
+                <div className="input-row">
+                  <select className="select-pill" aria-label="Choose API provider" value={keyProvider} onChange={(e)=>setKeyProvider(e.target.value)}>
+                    <option value="gemini">Google Gemini</option><option value="openrouter">OpenRouter</option><option value="claude">Anthropic Claude</option><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="minimax">MiniMax</option><option value="qwen">Alibaba Qwen</option><option value="bedrock">Amazon Bedrock</option><option value="azure_foundry">Azure AI Foundry</option><option value="databricks">Databricks Mosaic AI</option><option value="opencode">OpenCode</option><option value="openai_compat">Custom OpenAI-compat</option>
+                  </select>
+                  <input type="password" className="text-input" placeholder={`Paste ${keyProvider} API key…`} value={apiKeyInput} onChange={(e)=>setApiKeyInput(e.target.value)} />
+                  <button className="btn sm primary" onClick={handleSaveKey}>Save key</button>
+                </div>
+                {keyStatus && <p className="muted-sm">{keyStatus}</p>}
+              </div>
+            </div>
+            <div className="card"><div className="card-header"><h3 className="card-title">Active harness engine optimizations</h3><button className="btn sm" onClick={()=>setTab('metrics')}>See metrics &amp; pricing</button></div>
+              <div className="chip-wrap">{['hashline edits','verifier cascade','KV prefix guard','thinking preservation','quota reserve','context pruning','warm pool','Mika loop guard','coder breaker','secret scrub','context compaction','cost-per-ticket'].map(n=><span className="chip" key={n}>✓ {n}</span>)}</div>
+              <p className="muted-sm">Live status and pricing come from the gateway Metrics tab; chips here are the feature map from the combined workspace.</p>
+            </div>
+          </div></div>
+        )}
+
+        {tab === 'settings' && (
+          <div className="content-scroll"><div className="container-narrow">
+            <section className="summary-banner"><div><h2>Settings</h2><p>Plain controls for privacy, explanations, speed and appearance. Everything runs locally by default; paid models are optional.</p></div></section>
+            <div className="card"><div className="kv-list">
+              <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
+              <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} onChange={(e)=>setPrivacyClass(e.target.value as 'local_only'|'api_ok')}><option value="local_only">Local Only</option><option value="api_ok">API allowed (BYOK)</option></select></div>
+              <div className="kv-row"><span>Explanation depth</span><select className="select-pill" value={explanationLevel} onChange={(e)=>setExplanationLevel(e.target.value as typeof explanationLevel)}><option>Simple</option><option>Standard</option><option>Technical</option><option>Expert</option></select></div>
+              <div className="kv-row"><span>Efficiency mode</span><select className="select-pill" value={efficiencyMode} onChange={(e)=>setEfficiencyMode(e.target.value as typeof efficiencyMode)}><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Max</option></select></div>
+              <div className="kv-row"><span>Performance profile</span><span className="kv-val">{activeProfile}{profilePinned?' (pinned)':''}</span></div>
+              <div className="kv-row"><span>Model</span><span className="kv-val">{selectedModel?.label}</span></div>
+              <div className="kv-row"><span>Cost rule</span><span className="kv-val">Free · internet + electricity + optional paid models</span></div>
+            </div>
+            <div className="control-group" style={{marginTop:14}}>
+              <button className="btn sm" onClick={handleRescan} disabled={scanning}>{scanning?'Probing…':'Rescan hardware & models'}</button>
+              <button className="btn sm" onClick={()=>setTab('providers')}>Providers & BYOK Vault</button>
+              <button className="btn sm" onClick={()=>setTab('packages')}>Packages & audit</button>
+            </div></div>
+          </div></div>
+        )}
+
+        {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} />}
+        {tab === 'teams' && <TeamsAndRouterView />}
+        {tab === 'benchmark' && <EvalArenaView />}
+        {tab === 'terminal' && (
+          <div className="content-scroll">
+            <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div style={{ borderRadius: 14, overflow: 'hidden', border: '1px solid var(--border)' }}>
+                <CodexTerminalDrawer open={true} onClose={() => setTab('chat')} sessionId={activeSessionId} />
+              </div>
+              <TerminalAndSecurityView activeSessionId={activeSessionId} />
+            </div>
+          </div>
+        )}
+        {tab === 'fleet' && <FleetAndServicesView />}
+        {tab === 'agents' && <AgentHubView />}
+        {tab === 'blackboard' && <BlackboardAndOfflineView />}
+        {tab === 'packages' && <PackagesAndAuditView />}
+          </div>
+
+          <CodexTerminalDrawer
+            open={terminalOpen}
+            onClose={() => setTerminalOpen(false)}
+            sessionId={activeSessionId}
+          />
+        </div>
+
+        <nav className="mobile-nav" aria-label="Mobile navigation">
+          {([['chat','Chat'],['agents','Agents'],['codex','IDE'],['metrics','Metrics']] as [Tab,string][]).map(([id,label])=>(
+            <button key={id} className={tab===id?'active':''} onClick={()=>setTab(id)}>{label}</button>
+          ))}
+          <button className={sidebarOpen?'active':''} onClick={()=>setSidebarOpen(o=>!o)}>More</button>
+        </nav>
+      </main>
+    </div>
+  );
+}
