@@ -1,0 +1,372 @@
+import React, { useEffect, useState } from 'react';
+import { MarkdownRenderer } from './MarkdownRenderer';
+
+interface Member {
+  id: string;
+  handle: string;
+  display_name: string;
+  kind: string;
+  role: string;
+  monthly_budget_usd: number;
+  spent_this_month_usd: number;
+  can_use_shared_keys: boolean;
+  can_use_local_gpu: boolean;
+}
+
+interface Channel {
+  id: string;
+  name: string;
+  topic: string;
+  owner_bot_id: string;
+  member_bot_ids: string[];
+  status: string;
+}
+
+interface ChannelMsg {
+  id: string;
+  sender_handle: string;
+  sender_kind: string;
+  content: string;
+  mentioned_handles: string[];
+  cost_usd: number;
+  created_at: string;
+}
+
+interface Ticket {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  assignee_handle: string;
+  assignee_kind: string;
+  budget_usd: number;
+  spent_usd: number;
+}
+
+export const TeamWorkspacePanel: React.FC = () => {
+  const [members, setMembers] = useState<Member[]>([]);
+  const [poolBudget, setPoolBudget] = useState(0);
+  const [poolSpent, setPoolSpent] = useState(0);
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [activeChannelId, setActiveChannelId] = useState<string>('');
+  const [messages, setMessages] = useState<ChannelMsg[]>([]);
+  const [msgInput, setMsgInput] = useState('Hey @developer and @researcher, summarize our release readiness.');
+  const [sending, setSending] = useState(false);
+
+  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const [newTicketTitle, setNewTicketTitle] = useState('');
+  const [newTicketAssignee, setNewTicketAssignee] = useState('developer');
+
+  const [newMemberHandle, setNewMemberHandle] = useState('');
+  const [newMemberName, setNewMemberName] = useState('');
+  const [newMemberCap, setNewMemberCap] = useState('5.00');
+
+  const loadAll = async () => {
+    try {
+      const [mRes, cRes, tRes] = await Promise.all([
+        fetch('/api/workspace/members'),
+        fetch('/api/channels'),
+        fetch('/api/tickets'),
+      ]);
+      if (mRes.ok) {
+        const md = await mRes.json();
+        setMembers(md.members || []);
+        setPoolBudget(md.total_pool_budget_usd || 0);
+        setPoolSpent(md.total_pool_spent_usd || 0);
+      }
+      if (cRes.ok) {
+        const cd = await cRes.json();
+        const list: Channel[] = cd.channels || [];
+        setChannels(list);
+        if (list.length > 0 && !activeChannelId) {
+          setActiveChannelId(list[0].id);
+        }
+      }
+      if (tRes.ok) {
+        const td = await tRes.json();
+        setTickets(td.tickets || []);
+      }
+    } catch {
+      // ignore offline
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  useEffect(() => {
+    if (!activeChannelId) return;
+    fetch(`/api/channels/${encodeURIComponent(activeChannelId)}/messages`)
+      .then((r) => r.json())
+      .then((d) => setMessages(d.messages || []))
+      .catch(() => {});
+  }, [activeChannelId]);
+
+  const ensureDefaultChannel = async (): Promise<string> => {
+    if (activeChannelId) return activeChannelId;
+    const res = await fetch('/api/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'general-team',
+        topic: 'Humans + Bots collaborating with @mentions',
+        owner_bot_id: 'superbot',
+        member_bot_ids: ['superbot', 'developer', 'researcher', 'inbox'],
+      }),
+    });
+    const created: Channel = await res.json();
+    await loadAll();
+    setActiveChannelId(created.id);
+    return created.id;
+  };
+
+  const postChannelMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!msgInput.trim() || sending) return;
+    setSending(true);
+    try {
+      const cid = await ensureDefaultChannel();
+      await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sender_handle: 'you',
+          sender_kind: 'human',
+          content: msgInput,
+        }),
+      });
+      setMsgInput('');
+      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
+      if (r.ok) setMessages((await r.json()).messages || []);
+      await loadAll();
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const createTicket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTicketTitle.trim()) return;
+    await fetch('/api/tickets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: newTicketTitle,
+        assignee_handle: newTicketAssignee,
+        assignee_kind: newTicketAssignee === 'you' ? 'human' : 'agent',
+        budget_usd: 1.0,
+      }),
+    });
+    setNewTicketTitle('');
+    await loadAll();
+  };
+
+  const advanceTicket = async (t: Ticket) => {
+    const order = ['todo', 'in_progress', 'review', 'done'];
+    const next = order[(order.indexOf(t.status) + 1) % order.length];
+    await fetch(`/api/tickets/${encodeURIComponent(t.id)}/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: next }),
+    });
+    await loadAll();
+  };
+
+  const addMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newMemberHandle.trim() || !newMemberName.trim()) return;
+    await fetch('/api/workspace/members', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        handle: newMemberHandle,
+        display_name: newMemberName,
+        kind: 'human',
+        role: 'member',
+        monthly_budget_usd: parseFloat(newMemberCap) || 5.0,
+      }),
+    });
+    setNewMemberHandle('');
+    setNewMemberName('');
+    await loadAll();
+  };
+
+  return (
+    <div style={{ flex: 1, overflowY: 'auto', padding: 20 }}>
+      <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {/* Shared Channel with @mention Bot routing */}
+        <div className="card">
+          <div className="card-header">
+            <div>
+              <h3 className="card-title">Shared Human + Agent Channel (@mention Routing)</h3>
+              <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                Mention <code>@superbot</code>, <code>@developer</code>, <code>@researcher</code>, or <code>@inbox</code> in a group message to wake those Bots directly inside the thread.
+              </p>
+            </div>
+            {channels.length > 0 && (
+              <select
+                value={activeChannelId}
+                onChange={(e) => setActiveChannelId(e.target.value)}
+                className="select-pill"
+              >
+                {channels.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    #{c.name} (owner: @{c.owner_bot_id})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+            {messages.length === 0 ? (
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                No channel messages yet — send an <code>@developer</code> mention below to kick off a team thread.
+              </div>
+            ) : (
+              messages.map((m) => (
+                <div
+                  key={m.id}
+                  style={{
+                    padding: '10px 14px',
+                    borderRadius: 12,
+                    background: m.sender_kind === 'agent' ? 'var(--bg-surface)' : 'var(--bg-surface-subtle)',
+                    border: '1px solid var(--border)',
+                    fontSize: 13.5,
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 4 }}>
+                    @{m.sender_handle} ({m.sender_kind}) {m.cost_usd > 0 ? `· $${m.cost_usd.toFixed(5)}` : ''}
+                  </div>
+                  <MarkdownRenderer content={m.content} />
+                </div>
+              ))
+            )}
+          </div>
+
+          <form onSubmit={postChannelMessage} style={{ display: 'flex', gap: 8 }}>
+            <input
+              type="text"
+              className="text-input"
+              value={msgInput}
+              onChange={(e) => setMsgInput(e.target.value)}
+              placeholder="Message team channel with @developer or @researcher..."
+              style={{ flex: 1 }}
+            />
+            <button type="submit" className="btn primary" disabled={sending}>
+              {sending ? 'Dispatching…' : 'Post to Channel'}
+            </button>
+          </form>
+        </div>
+
+        <div className="grid-2">
+          {/* Shared Usage Pool & Monthly Caps (Paperclip + Buzz) */}
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Shared Usage Pool &amp; Monthly Caps</h3>
+              <span className="badge local">
+                ${poolSpent.toFixed(4)} / ${poolBudget.toFixed(2)}
+              </span>
+            </div>
+            <div className="kv-list" style={{ marginBottom: 12 }}>
+              {members.map((m) => (
+                <div className="kv-row" key={m.id}>
+                  <span>
+                    <strong>@{m.handle}</strong> ({m.display_name} · {m.role})
+                  </span>
+                  <span className="mono">
+                    ${m.spent_this_month_usd.toFixed(4)} / ${m.monthly_budget_usd.toFixed(2)}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={addMember} style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                placeholder="@handle"
+                value={newMemberHandle}
+                onChange={(e) => setNewMemberHandle(e.target.value)}
+                className="text-input"
+                style={{ width: 95 }}
+              />
+              <input
+                type="text"
+                placeholder="Teammate name"
+                value={newMemberName}
+                onChange={(e) => setNewMemberName(e.target.value)}
+                className="text-input"
+                style={{ flex: 1 }}
+              />
+              <input
+                type="number"
+                step="0.5"
+                placeholder="Cap $"
+                value={newMemberCap}
+                onChange={(e) => setNewMemberCap(e.target.value)}
+                className="text-input"
+                style={{ width: 75 }}
+              />
+              <button type="submit" className="btn sm primary">Invite</button>
+            </form>
+          </div>
+
+          {/* Goal & Ticket Board with Cost-Per-Ticket */}
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Team Goal &amp; Ticket Board</h3>
+              <span className="badge">{tickets.length} ticket(s)</span>
+            </div>
+            <form onSubmit={createTicket} style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
+              <input
+                type="text"
+                placeholder="New ticket goal..."
+                value={newTicketTitle}
+                onChange={(e) => setNewTicketTitle(e.target.value)}
+                className="text-input"
+                style={{ flex: 1 }}
+              />
+              <select
+                value={newTicketAssignee}
+                onChange={(e) => setNewTicketAssignee(e.target.value)}
+                className="select-pill"
+              >
+                {members.map((m) => (
+                  <option key={m.handle} value={m.handle}>@{m.handle}</option>
+                ))}
+              </select>
+              <button type="submit" className="btn sm primary">Add</button>
+            </form>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {tickets.map((t) => (
+                <div
+                  key={t.id}
+                  style={{
+                    padding: '9px 12px',
+                    borderRadius: 10,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg-surface-subtle)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div>
+                    <strong>{t.id}</strong> · {t.title}
+                    <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      Assignee: @{t.assignee_handle} · Cost: ${t.spent_usd.toFixed(4)} / ${t.budget_usd.toFixed(2)}
+                    </div>
+                  </div>
+                  <button type="button" className="btn sm" onClick={() => advanceTicket(t)}>
+                    {t.status} →
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
