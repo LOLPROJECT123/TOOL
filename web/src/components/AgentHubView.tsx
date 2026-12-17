@@ -1,0 +1,991 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { MarkdownRenderer } from './MarkdownRenderer';
+import { TeamWorkspacePanel } from './TeamWorkspacePanel';
+
+interface BotProfile {
+  id: string;
+  name: string;
+  job: string;
+  avatar_shape: string;
+  avatar_color: string;
+  harness_adapter: string;
+  provider: string;
+  model: string;
+  status: string;
+  is_main: boolean;
+  screen_enabled: boolean;
+  created_at: string;
+}
+
+interface BotMessage {
+  id: string;
+  bot_id: string;
+  sender: string; // "user" | "bot" | "handoff"
+  sender_label: string;
+  content: string;
+  delegated_to?: string | null;
+  model_used?: string | null;
+  cost_usd?: number | null;
+  created_at: string;
+}
+
+interface BotMemoryEntry {
+  id: string;
+  bot_id: string;
+  content: string;
+  created_at: string;
+}
+
+interface BotRoutine {
+  id: string;
+  bot_id: string;
+  name: string;
+  cron_expr: string;
+  prompt: string;
+  enabled: boolean;
+}
+
+const AVATAR_SHAPES = [
+  'orb', 'cube', 'owl', 'cloud', 'waddle', 'drop',
+  'bean', 'onigiri', 'sprout', 'dome', 'hex', 'pixel',
+];
+
+const AVATAR_COLORS = [
+  '#1a73e8', '#10a37f', '#8e44ad', '#e67e22', '#e74c3c',
+  '#00acc1', '#f39c12', '#2ecc71', '#ec407a', '#5c6bc0', '#455a64',
+];
+
+const MODEL_OPTIONS = [
+  { provider: 'gemini', model: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (320 tok/s)' },
+  { provider: 'openrouter', model: 'openai/gpt-4.1', label: 'GPT-4.1 (OpenRouter)' },
+  { provider: 'openrouter', model: 'openai/gpt-4.1-mini', label: 'GPT-4.1 Mini (OpenRouter)' },
+  { provider: 'openrouter', model: 'anthropic/claude-sonnet-5', label: 'Claude Sonnet 5 (OpenRouter)' },
+  { provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash-1214', label: 'DeepSeek V4.1 Flash' },
+  { provider: 'openrouter', model: 'qwen/qwen3.8-max-prime', label: 'Qwen 3.8 Max Prime' },
+];
+
+const HARNESS_ADAPTERS = [
+  { id: 'native_gateway', label: 'Harness Native (Rust)' },
+  { id: 'claude_code', label: 'Claude Code CLI' },
+  { id: 'codex_cli', label: 'Codex CLI' },
+  { id: 'pi_agent', label: 'Pi Agent' },
+  { id: 'hermes_agent', label: 'Hermes / OMH' },
+  { id: 'grok_build', label: 'Grok Build' },
+];
+
+/** Squish-style cute robot SVG avatar (12 shapes x 11 colors) inspired by SuperBot */
+const RobotAvatar: React.FC<{ shape: string; color: string; size?: number }> = ({
+  shape,
+  color,
+  size = 34,
+}) => {
+  const body = () => {
+    switch (shape) {
+      case 'cube':
+        return <rect x="6" y="8" width="24" height="22" rx="6" fill={color} />;
+      case 'cloud':
+        return <path d="M10 28h16a6 6 0 0 0 1-11.9A7 7 0 0 0 13.5 13 5.5 5.5 0 0 0 10 28Z" fill={color} />;
+      case 'onigiri':
+        return <path d="M18 7 L30 28 Q31 30 28 30 L8 30 Q5 30 6 28 Z" fill={color} />;
+      case 'hex':
+        return <polygon points="18,6 29,12 29,24 18,30 7,24 7,12" fill={color} />;
+      case 'drop':
+        return <path d="M18 6 C25 14 29 19 29 23 A11 11 0 0 1 7 23 C7 19 11 14 18 6 Z" fill={color} />;
+      case 'dome':
+        return <path d="M7 28 V18 A11 11 0 0 1 29 18 V28 Z" fill={color} />;
+      case 'owl':
+        return (
+          <>
+            <polygon points="8,12 12,6 15,12" fill={color} />
+            <polygon points="28,12 24,6 21,12" fill={color} />
+            <rect x="7" y="10" width="22" height="20" rx="10" fill={color} />
+          </>
+        );
+      case 'sprout':
+        return (
+          <>
+            <path d="M18 10 C18 6 23 5 24 8 C22 10 19 10 18 10Z" fill="#2ecc71" />
+            <circle cx="18" cy="20" r="11" fill={color} />
+          </>
+        );
+      case 'bean':
+        return <rect x="8" y="6" width="20" height="24" rx="10" fill={color} />;
+      case 'pixel':
+        return <rect x="7" y="9" width="22" height="20" rx="2" fill={color} />;
+      case 'waddle':
+        return <ellipse cx="18" cy="20" rx="12" ry="10" fill={color} />;
+      default:
+        return <circle cx="18" cy="18" r="12" fill={color} />;
+    }
+  };
+
+  return (
+    <svg width={size} height={size} viewBox="0 0 36 36" aria-hidden="true" style={{ flexShrink: 0 }}>
+      {body()}
+      <circle cx="13.5" cy="18" r="2.2" fill="#ffffff" />
+      <circle cx="22.5" cy="18" r="2.2" fill="#ffffff" />
+      <circle cx="13.9" cy="18" r="1.0" fill="#131314" />
+      <circle cx="22.9" cy="18" r="1.0" fill="#131314" />
+      <path d="M15 22.8 Q18 25 21 22.8" stroke="#ffffff" strokeWidth="1.6" strokeLinecap="round" fill="none" />
+    </svg>
+  );
+};
+
+export const AgentHubView: React.FC = () => {
+  const [viewMode, setViewMode] = useState<'bots' | 'team'>('bots');
+  const [bots, setBots] = useState<BotProfile[]>([]);
+  const [activeBotId, setActiveBotId] = useState<string>('superbot');
+  const [messages, setMessages] = useState<BotMessage[]>([]);
+  const [memories, setMemories] = useState<BotMemoryEntry[]>([]);
+  const [routines, setRoutines] = useState<BotRoutine[]>([]);
+  const [composer, setComposer] = useState('');
+  const [sending, setSending] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(true);
+  const [detailsTab, setDetailsTab] = useState<'overview' | 'memory' | 'routines' | 'screen'>('overview');
+
+  // New Bot modal (Grok Bot / SuperBot style)
+  const [showNewBotModal, setShowNewBotModal] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newJob, setNewJob] = useState('');
+  const [newShape, setNewShape] = useState('waddle');
+  const [newColor, setNewColor] = useState('#1a73e8');
+  const [newHarness, setNewHarness] = useState('native_gateway');
+  const [newModelIdx, setNewModelIdx] = useState(0);
+
+  // Memory & Routine inputs
+  const [newMemory, setNewMemory] = useState('');
+  const [newRoutineName, setNewRoutineName] = useState('');
+  const [newRoutineCron, setNewRoutineCron] = useState('0 9 * * 1-5');
+  const [newRoutinePrompt, setNewRoutinePrompt] = useState('');
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const loadBots = async () => {
+    try {
+      const res = await fetch('/api/bots');
+      if (res.ok) {
+        const data = await res.json();
+        const list: BotProfile[] = data.bots || [];
+        setBots(list);
+        if (list.length > 0 && !list.some((b) => b.id === activeBotId)) {
+          setActiveBotId(list[0].id);
+        }
+      }
+    } catch {
+      // ignore offline
+    }
+  };
+
+  const loadActiveBotData = async (botId: string) => {
+    try {
+      const [mRes, memRes, rtRes] = await Promise.all([
+        fetch(`/api/bots/${encodeURIComponent(botId)}/messages`),
+        fetch(`/api/bots/${encodeURIComponent(botId)}/memory`),
+        fetch(`/api/bots/${encodeURIComponent(botId)}/routines`),
+      ]);
+      if (mRes.ok) setMessages((await mRes.json()).messages || []);
+      if (memRes.ok) setMemories((await memRes.json()).memories || []);
+      if (rtRes.ok) setRoutines((await rtRes.json()).routines || []);
+    } catch {
+      // ignore offline
+    }
+  };
+
+  useEffect(() => {
+    loadBots();
+  }, []);
+
+  useEffect(() => {
+    if (activeBotId) loadActiveBotData(activeBotId);
+  }, [activeBotId]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length]);
+
+  const activeBot = bots.find((b) => b.id === activeBotId) || bots[0];
+
+  const sendMessage = async (e?: React.FormEvent, overrideText?: string) => {
+    if (e) e.preventDefault();
+    const text = (overrideText ?? composer).trim();
+    if (!text || !activeBot || sending) return;
+    setComposer('');
+    setSending(true);
+    try {
+      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text }),
+      });
+      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const delegateToBot = async (targetBotId: string, task: string) => {
+    if (!activeBot || sending) return;
+    setSending(true);
+    try {
+      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/delegate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_bot_id: targetBotId, task }),
+      });
+      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleCreateBot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim()) return;
+    const chosen = MODEL_OPTIONS[newModelIdx] || MODEL_OPTIONS[0];
+    const res = await fetch('/api/bots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: newName,
+        job: newJob || 'General purpose teammate Bot',
+        avatar_shape: newShape,
+        avatar_color: newColor,
+        harness_adapter: newHarness,
+        provider: chosen.provider,
+        model: chosen.model,
+        screen_enabled: true,
+      }),
+    });
+    if (res.ok) {
+      const created: BotProfile = await res.json();
+      setShowNewBotModal(false);
+      setNewName('');
+      setNewJob('');
+      await loadBots();
+      setActiveBotId(created.id);
+    }
+  };
+
+  const updateBotConfig = async (patch: Partial<BotProfile>) => {
+    if (!activeBot) return;
+    await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    await loadBots();
+  };
+
+  const handleAddMemory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeBot || !newMemory.trim()) return;
+    await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/memory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: newMemory }),
+    });
+    setNewMemory('');
+    await loadActiveBotData(activeBot.id);
+  };
+
+  const handleAddRoutine = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeBot || !newRoutineName.trim() || !newRoutinePrompt.trim()) return;
+    await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/routines`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: newRoutineName,
+        cron_expr: newRoutineCron,
+        prompt: newRoutinePrompt,
+      }),
+    });
+    setNewRoutineName('');
+    setNewRoutinePrompt('');
+    await loadActiveBotData(activeBot.id);
+  };
+
+  const handleDeleteRoutine = async (routineId: string) => {
+    if (!activeBot) return;
+    await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/routines/${encodeURIComponent(routineId)}`, {
+      method: 'DELETE',
+    });
+    await loadActiveBotData(activeBot.id);
+  };
+
+  const statusColor = (st: string) => {
+    if (st === 'working') return '#1a73e8';
+    if (st === 'blocked') return '#d93025';
+    if (st === 'done') return '#188038';
+    return '#80868b';
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden', background: 'var(--bg-canvas)' }}>
+      <div
+        style={{
+          padding: '8px 16px',
+          borderBottom: '1px solid var(--border)',
+          background: 'var(--bg-surface)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            type="button"
+            className={`btn sm ${viewMode === 'bots' ? 'primary' : ''}`}
+            onClick={() => setViewMode('bots')}
+            style={{ borderRadius: 999 }}
+          >
+            Teammate Bots (SuperBot / Grok)
+          </button>
+          <button
+            type="button"
+            className={`btn sm ${viewMode === 'team' ? 'primary' : ''}`}
+            onClick={() => setViewMode('team')}
+            style={{ borderRadius: 999 }}
+          >
+            Team Channels, @Mentions &amp; Tickets (Shared Usage)
+          </button>
+        </div>
+        <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+          {bots.length} Bots · Shared Workspace &amp; Monthly Pool Caps
+        </span>
+      </div>
+
+      {viewMode === 'team' ? (
+        <TeamWorkspacePanel />
+      ) : (
+      <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
+      {/* LEFT RAIL: SuperBot Teammate Roster */}
+      <aside
+        style={{
+          width: 248,
+          borderRight: '1px solid var(--border)',
+          background: 'var(--bg-surface-subtle)',
+          display: 'flex',
+          flexDirection: 'column',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ padding: '14px 12px 10px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>Your Bots</span>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => setShowNewBotModal(true)}
+            style={{ padding: '5px 11px', fontSize: 12, borderRadius: 999 }}
+          >
+            + New Bot
+          </button>
+        </div>
+
+        <div style={{ flex: 1, overflowY: 'auto', padding: '0 8px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {bots.map((b) => {
+            const selected = activeBot?.id === b.id;
+            return (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => setActiveBotId(b.id)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: '9px 10px',
+                  borderRadius: 12,
+                  border: selected ? '1px solid var(--accent-soft-border, var(--border))' : '1px solid transparent',
+                  background: selected ? 'var(--bg-surface)' : 'transparent',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  width: '100%',
+                }}
+              >
+                <div style={{ position: 'relative' }}>
+                  <RobotAvatar shape={b.avatar_shape} color={b.avatar_color} size={34} />
+                  <span
+                    title={b.status}
+                    style={{
+                      position: 'absolute',
+                      right: -1,
+                      bottom: -1,
+                      width: 10,
+                      height: 10,
+                      borderRadius: '50%',
+                      background: statusColor(b.status),
+                      border: '2px solid var(--bg-surface-subtle)',
+                    }}
+                  />
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {b.name}
+                    </span>
+                    {b.is_main && (
+                      <span style={{ fontSize: 10, padding: '1px 6px', borderRadius: 999, background: 'rgba(26,115,232,0.12)', color: '#1a73e8', fontWeight: 600 }}>
+                        Main
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {b.model}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ padding: 10, borderTop: '1px solid var(--border)', fontSize: 11.5, color: 'var(--text-secondary)' }}>
+          Shared workspace · Files &amp; memory persist across Bots
+        </div>
+      </aside>
+
+      {/* CENTER: Teammate Chat Stream */}
+      <section style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+        {activeBot && (
+          <>
+            <header
+              style={{
+                padding: '12px 20px',
+                borderBottom: '1px solid var(--border)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                background: 'var(--bg-surface)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setDetailsOpen((v) => !v)}
+                title="Click to toggle Bot Details drawer"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  background: 'none',
+                  border: 'none',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  padding: 0,
+                }}
+              >
+                <RobotAvatar shape={activeBot.avatar_shape} color={activeBot.avatar_color} size={36} />
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 15.5, fontWeight: 600, color: 'var(--text-primary)' }}>{activeBot.name}</span>
+                    <span className="badge local" style={{ fontSize: 11 }}>{activeBot.status}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{activeBot.job}</div>
+                </div>
+              </button>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className="pill-subtle" style={{ fontSize: 11.5 }}>{activeBot.model}</span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setDetailsOpen(true);
+                    setDetailsTab('screen');
+                  }}
+                  style={{ fontSize: 12, padding: '6px 12px', borderRadius: 999 }}
+                >
+                  {activeBot.screen_enabled ? 'Watch Screen' : 'Screen Off'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setDetailsOpen((v) => !v)}
+                  style={{ fontSize: 12, padding: '6px 12px', borderRadius: 999 }}
+                >
+                  {detailsOpen ? 'Hide Details' : 'Bot Details'}
+                </button>
+              </div>
+            </header>
+
+            <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ maxWidth: 780, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {messages.map((m) => {
+                  if (m.sender === 'handoff') {
+                    return (
+                      <div
+                        key={m.id}
+                        style={{
+                          alignSelf: 'center',
+                          fontSize: 12,
+                          padding: '6px 14px',
+                          borderRadius: 999,
+                          background: 'rgba(26,115,232,0.08)',
+                          border: '1px solid rgba(26,115,232,0.2)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <MarkdownRenderer content={m.content} />
+                      </div>
+                    );
+                  }
+                  const isUser = m.sender === 'user';
+                  return (
+                    <div
+                      key={m.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: isUser ? 'flex-end' : 'flex-start',
+                        gap: 10,
+                      }}
+                    >
+                      {!isUser && (
+                        <RobotAvatar shape={activeBot.avatar_shape} color={activeBot.avatar_color} size={28} />
+                      )}
+                      <div
+                        style={{
+                          maxWidth: '82%',
+                          padding: isUser ? '11px 16px' : '12px 16px',
+                          borderRadius: isUser ? '20px 20px 6px 20px' : '18px',
+                          background: isUser ? 'var(--bg-surface-subtle)' : 'var(--bg-surface)',
+                          border: '1px solid var(--border)',
+                          fontSize: 14,
+                          lineHeight: 1.55,
+                        }}
+                      >
+                        {!isUser && (
+                          <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 4, display: 'flex', gap: 8 }}>
+                            <span>{m.sender_label}</span>
+                            {m.model_used && <span>· {m.model_used}</span>}
+                            {typeof m.cost_usd === 'number' && m.cost_usd > 0 && <span>· ${m.cost_usd.toFixed(5)}</span>}
+                          </div>
+                        )}
+                        <MarkdownRenderer content={m.content} />
+                      </div>
+                    </div>
+                  );
+                })}
+                <div ref={messagesEndRef} />
+              </div>
+            </div>
+
+            {/* Bottom SuperBot Floating Pill Composer + Quick Handoff Chips */}
+            <div style={{ padding: '10px 24px 14px', borderTop: '1px solid var(--border)', background: 'var(--bg-canvas)' }}>
+              <div style={{ maxWidth: 780, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => sendMessage(undefined, 'What do you remember about me?')}
+                    style={{ fontSize: 11.5, padding: '4px 10px', borderRadius: 999 }}
+                  >
+                    What do you remember?
+                  </button>
+                  {bots
+                    .filter((b) => b.id !== activeBot.id)
+                    .slice(0, 2)
+                    .map((peer) => (
+                      <button
+                        key={peer.id}
+                        type="button"
+                        className="btn"
+                        disabled={sending}
+                        onClick={() =>
+                          delegateToBot(
+                            peer.id,
+                            composer.trim() || `Give a 2-sentence status update on your specialty (${peer.job}).`
+                          )
+                        }
+                        style={{ fontSize: 11.5, padding: '4px 10px', borderRadius: 999 }}
+                      >
+                        Hand off to {peer.name}
+                      </button>
+                    ))}
+                </div>
+
+                <form
+                  onSubmit={(e) => sendMessage(e)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '6px 8px 6px 16px',
+                    borderRadius: 28,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg-surface)',
+                    boxShadow: '0 2px 10px rgba(0,0,0,0.04)',
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={composer}
+                    onChange={(e) => setComposer(e.target.value)}
+                    placeholder={`Message ${activeBot.name} like a teammate...`}
+                    style={{
+                      flex: 1,
+                      border: 'none',
+                      outline: 'none',
+                      background: 'transparent',
+                      fontSize: 14,
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="btn primary"
+                    disabled={sending || !composer.trim()}
+                    style={{ borderRadius: 999, padding: '8px 16px', fontSize: 13 }}
+                  >
+                    {sending ? 'Working…' : 'Send'}
+                  </button>
+                </form>
+
+                <div style={{ textAlign: 'center', fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                  SuperBot coordinates your Bots on one shared workspace · Draft-before-send &amp; Optimus secret guardrails active
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* RIGHT DRAWER: SuperBot Details (Overview, Memory, Routines, Live Screen) */}
+      {detailsOpen && activeBot && (
+        <aside
+          style={{
+            width: 310,
+            borderLeft: '1px solid var(--border)',
+            background: 'var(--bg-surface)',
+            display: 'flex',
+            flexDirection: 'column',
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--border)', display: 'flex', gap: 6 }}>
+            {(['overview', 'memory', 'routines', 'screen'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setDetailsTab(tab)}
+                style={{
+                  flex: 1,
+                  padding: '6px 4px',
+                  fontSize: 12,
+                  fontWeight: detailsTab === tab ? 600 : 500,
+                  borderRadius: 8,
+                  border: 'none',
+                  cursor: 'pointer',
+                  background: detailsTab === tab ? 'var(--bg-surface-subtle)' : 'transparent',
+                  color: detailsTab === tab ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  textTransform: 'capitalize',
+                }}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            {detailsTab === 'overview' && (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <RobotAvatar shape={activeBot.avatar_shape} color={activeBot.avatar_color} size={44} />
+                  <div>
+                    <div style={{ fontSize: 15, fontWeight: 600 }}>{activeBot.name}</div>
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Shape: {activeBot.avatar_shape}</div>
+                  </div>
+                </div>
+                <label style={{ fontSize: 12, fontWeight: 600, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  Exact Model
+                  <select
+                    value={activeBot.model}
+                    onChange={(e) => {
+                      const opt = MODEL_OPTIONS.find((o) => o.model === e.target.value);
+                      if (opt) updateBotConfig({ model: opt.model, provider: opt.provider });
+                    }}
+                    style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-surface-subtle)', fontSize: 12.5 }}
+                  >
+                    {MODEL_OPTIONS.map((o) => (
+                      <option key={o.model} value={o.model}>{o.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label style={{ fontSize: 12, fontWeight: 600, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  Harness Adapter
+                  <select
+                    value={activeBot.harness_adapter}
+                    onChange={(e) => updateBotConfig({ harness_adapter: e.target.value })}
+                    style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-surface-subtle)', fontSize: 12.5 }}
+                  >
+                    {HARNESS_ADAPTERS.map((h) => (
+                      <option key={h.id} value={h.id}>{h.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                  <strong>Role:</strong> {activeBot.job}
+                </div>
+              </>
+            )}
+
+            {detailsTab === 'memory' && (
+              <>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                  Plain-text rules &amp; preferences remembered by <strong>{activeBot.name}</strong> across tasks:
+                </div>
+                <form onSubmit={handleAddMemory} style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    type="text"
+                    value={newMemory}
+                    onChange={(e) => setNewMemory(e.target.value)}
+                    placeholder="Add a rule or preference..."
+                    style={{ flex: 1, padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
+                  />
+                  <button type="submit" className="btn primary" style={{ fontSize: 12, padding: '6px 10px' }}>Save</button>
+                </form>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {memories.map((mem) => (
+                    <div key={mem.id} style={{ padding: 10, borderRadius: 10, background: 'var(--bg-surface-subtle)', fontSize: 12.5, border: '1px solid var(--border)' }}>
+                      {mem.content}
+                    </div>
+                  ))}
+                  {memories.length === 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>No saved memories yet.</div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {detailsTab === 'routines' && (
+              <>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                  Scheduled cron routines owned by <strong>{activeBot.name}</strong>:
+                </div>
+                <form onSubmit={handleAddRoutine} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <input
+                    type="text"
+                    value={newRoutineName}
+                    onChange={(e) => setNewRoutineName(e.target.value)}
+                    placeholder="Routine name (e.g. Daily Digest)"
+                    style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
+                  />
+                  <input
+                    type="text"
+                    value={newRoutineCron}
+                    onChange={(e) => setNewRoutineCron(e.target.value)}
+                    placeholder="Cron (e.g. 0 9 * * 1-5)"
+                    className="mono"
+                    style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12 }}
+                  />
+                  <input
+                    type="text"
+                    value={newRoutinePrompt}
+                    onChange={(e) => setNewRoutinePrompt(e.target.value)}
+                    placeholder="What should the Bot do?"
+                    style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
+                  />
+                  <button type="submit" className="btn primary" style={{ fontSize: 12 }}>Add Routine</button>
+                </form>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {routines.map((rt) => (
+                    <div key={rt.id} style={{ padding: 10, borderRadius: 10, background: 'var(--bg-surface-subtle)', border: '1px solid var(--border)', fontSize: 12.5 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong>{rt.name}</strong>
+                        <button type="button" onClick={() => handleDeleteRoutine(rt.id)} style={{ border: 'none', background: 'none', color: '#d93025', cursor: 'pointer', fontSize: 11.5 }}>
+                          Remove
+                        </button>
+                      </div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', margin: '2px 0 4px' }}>{rt.cron_expr}</div>
+                      <div>{rt.prompt}</div>
+                    </div>
+                  ))}
+                  {routines.length === 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>No routines scheduled yet.</div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {detailsTab === 'screen' && (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: 13 }}>Bot Computer Screen</strong>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => updateBotConfig({ screen_enabled: !activeBot.screen_enabled })}
+                    style={{ fontSize: 11.5, padding: '4px 10px' }}
+                  >
+                    {activeBot.screen_enabled ? 'Disable' : 'Enable'}
+                  </button>
+                </div>
+                <div
+                  style={{
+                    borderRadius: 12,
+                    border: '1px solid var(--border)',
+                    background: '#131314',
+                    color: '#e3e3e3',
+                    padding: 14,
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 11.5,
+                    minHeight: 160,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                  }}
+                >
+                  <div>
+                    <div style={{ color: '#8ab4f8', marginBottom: 6 }}>
+                      ● {activeBot.name} Virtual Screen ({activeBot.screen_enabled ? 'ACTIVE' : 'PAUSED'})
+                    </div>
+                    <div>Harness: {activeBot.harness_adapter}</div>
+                    <div>State: {activeBot.status}</div>
+                    <div>Safety Rail: Optimus Reversible Split ON</div>
+                  </div>
+                  <div style={{ fontSize: 10.5, color: '#9aa0a6', marginTop: 12 }}>
+                    Move mouse or press Pause to take back control instantly. Passwords &amp; 2FA always route to Owner Tasks.
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* GROK BOT / SUPERBOT NEW BOT MODAL */}
+      {showNewBotModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.45)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: 16,
+          }}
+        >
+          <form
+            onSubmit={handleCreateBot}
+            style={{
+              width: '100%',
+              maxWidth: 460,
+              background: 'var(--bg-surface)',
+              borderRadius: 20,
+              border: '1px solid var(--border)',
+              padding: 20,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+              boxShadow: '0 16px 40px rgba(0,0,0,0.2)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <RobotAvatar shape={newShape} color={newColor} size={40} />
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 16 }}>Create New Bot</h3>
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>12 robot shapes · 11 colors · any harness</span>
+                </div>
+              </div>
+              <button type="button" onClick={() => setShowNewBotModal(false)} style={{ border: 'none', background: 'none', fontSize: 18, cursor: 'pointer', color: 'var(--text-secondary)' }}>
+                ×
+              </button>
+            </div>
+
+            <input
+              type="text"
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Bot Name (e.g. QA Scout, Finance Analyst)"
+              style={{ padding: '9px 12px', borderRadius: 10, border: '1px solid var(--border)', fontSize: 13.5 }}
+            />
+            <input
+              type="text"
+              value={newJob}
+              onChange={(e) => setNewJob(e.target.value)}
+              placeholder="Job description (one sentence)"
+              style={{ padding: '9px 12px', borderRadius: 10, border: '1px solid var(--border)', fontSize: 13.5 }}
+            />
+
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Avatar Shape</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {AVATAR_SHAPES.map((sh) => (
+                  <button
+                    key={sh}
+                    type="button"
+                    onClick={() => setNewShape(sh)}
+                    style={{
+                      padding: 4,
+                      borderRadius: 10,
+                      border: newShape === sh ? `2px solid ${newColor}` : '1px solid var(--border)',
+                      background: 'var(--bg-surface-subtle)',
+                      cursor: 'pointer',
+                    }}
+                    title={sh}
+                  >
+                    <RobotAvatar shape={sh} color={newColor} size={26} />
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Avatar Color</div>
+              <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
+                {AVATAR_COLORS.map((col) => (
+                  <button
+                    key={col}
+                    type="button"
+                    onClick={() => setNewColor(col)}
+                    style={{
+                      width: 24,
+                      height: 24,
+                      borderRadius: '50%',
+                      background: col,
+                      border: newColor === col ? '3px solid var(--text-primary)' : '2px solid transparent',
+                      cursor: 'pointer',
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <select
+                value={newHarness}
+                onChange={(e) => setNewHarness(e.target.value)}
+                style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
+              >
+                {HARNESS_ADAPTERS.map((h) => (
+                  <option key={h.id} value={h.id}>{h.label}</option>
+                ))}
+              </select>
+              <select
+                value={newModelIdx}
+                onChange={(e) => setNewModelIdx(Number(e.target.value))}
+                style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
+              >
+                {MODEL_OPTIONS.map((o, idx) => (
+                  <option key={o.model} value={idx}>{o.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setShowNewBotModal(false)}>Cancel</button>
+              <button type="submit" className="btn primary">Create Bot</button>
+            </div>
+          </form>
+        </div>
+      )}
+      </div>
+      )}
+    </div>
+  );
+};
