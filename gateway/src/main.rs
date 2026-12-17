@@ -1,0 +1,116 @@
+mod agents;
+mod auth;
+mod api;
+mod benchmark;
+mod blackboard;
+mod config;
+mod db;
+mod detect;
+mod durable;
+mod egress;
+mod ensemble;
+mod fleet;
+mod harness_engine;
+mod local_engines;
+mod messaging;
+mod offline;
+mod packages;
+mod policy;
+mod pricing;
+mod providers;
+mod router;
+mod runtime;
+mod sandbox;
+mod superbot;
+mod workspace_collab;
+mod worktrees;
+
+use crate::agents::AgentState;
+use crate::api::{build_router, AppState};
+use crate::blackboard::BlackboardState;
+use crate::config::GatewayConfig;
+use crate::db::Database;
+use crate::durable::DurableStore;
+use crate::fleet::FleetState;
+use crate::harness_engine::EngineRuntimeState;
+use crate::local_engines::EcosystemState;
+use crate::messaging::MessagingState;
+use crate::offline::OfflineState;
+use crate::pricing::PricingRegistry;
+use crate::providers::SecretVault;
+use crate::runtime::WarmPool;
+use crate::superbot::SuperBotStore;
+use crate::workspace_collab::CollabStore;
+use std::sync::{Arc, RwLock};
+use tracing_subscriber::{fmt, EnvFilter};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .json()
+        .init();
+
+    let cfg = GatewayConfig::default();
+    let db = Database::open(&cfg.db_path)?;
+    let durable = DurableStore::open(&cfg.db_path)?;
+    let superbot = SuperBotStore::open(&cfg.db_path)?;
+    let collab = CollabStore::open(&cfg.db_path)?;
+    let pricing = PricingRegistry::new_with_defaults();
+    // Pricing sync is opt-in (HARNESS_PRICING_SYNC=1): no phone-home on
+    // startup by default. The builtin offline catalog is the fallback, and
+    // POST /api/pricing/sync remains an explicit, authenticated user action.
+    if cfg.pricing_sync_enabled {
+        let pricing_bg = pricing.clone();
+        tokio::spawn(async move {
+            tracing::info!(destination = "openrouter.ai", "Pricing sync enabled by operator; fetching live catalog (egress)");
+            match pricing_bg.sync_from_openrouter().await {
+                Ok(n) => tracing::info!(models = n, "Synced live model pricing catalog from OpenRouter"),
+                Err(e) => tracing::warn!(error = %e, "Live pricing catalog sync skipped (offline fallback active)"),
+            }
+        });
+    }
+
+    let state = AppState {
+        config: cfg.clone(),
+        db,
+        vault: SecretVault::default(),
+        warm_pool: WarmPool::new(2),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing,
+        fleet: FleetState::default(),
+        agents: AgentState::default(),
+        messaging: MessagingState::default(),
+        blackboard: BlackboardState::default(),
+        offline: OfflineState::default(),
+        engine: EngineRuntimeState::default(),
+        durable,
+        superbot,
+        ecosystem: EcosystemState::default(),
+        collab,
+    };
+
+    let app = build_router(state);
+    let addr = cfg.bind_addr();
+    if cfg.auth_token_source == "generated" {
+        // Printed once on first run so the operator can script against the
+        // API; afterwards it lives in <data_dir>/auth-token (0600).
+        eprintln!(
+            "harnessd: generated per-install auth token (stored in {}): {}",
+            cfg.data_dir.join("auth-token").display(),
+            cfg.auth_token
+        );
+    }
+    tracing::info!(
+        bind = %addr,
+        db = %cfg.db_path.display(),
+        telemetry = cfg.telemetry_enabled,
+        "harnessd gateway started (loopback-only, Phases 0-9 ready)"
+    );
+
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    Ok(())
+}
