@@ -1,0 +1,73 @@
+# Harness — Local-First, Model-Agnostic AI Workspace & Coding Harness
+
+**License:** Apache-2.0 (Rust gateway + TypeScript/React web UI; Tauri desktop/Android packaging is planned — no `src-tauri/` project or installers are included in this archive)
+
+Harness unifies a **Gemini-style plain-English Chat workspace**, a **Codex-style Coding & Sandboxed Terminal IDE**, and a **SuperBot / Grok Bot-style Teammate Agents Hub** on top of a single Rust gateway daemon (`harnessd` on `127.0.0.1:7700`).
+
+---
+
+## Key Capabilities (see audit notes for real-vs-stubbed status)
+
+1. **Auto-Detection of OS, Hardware & Local Inference Engines (`GET /api/discovery`, `GET /api/inference/engines`)**
+   - Detects OS/kernel/WSL2, CPU SIMD & core topology, RAM/swap, GPUs (NVIDIA, Apple Silicon, AMD, Intel), and NVMe/SSD headroom.
+   - **Universal Local Engine Routing:** Automatically routes **Basalt** (`127.0.0.1:8080/v1`, NVFP4/STQ + speculative drafters on NVIDIA Blackwell GPUs) + **Magnitude** (`127.0.0.1:11435/v1`, GPU VRAM + System RAM + read-only NVMe SSD streaming for *any* GGUF model on *any* Mac/PC/CPU) + **Ollama / llama.cpp / LM Studio / vLLM / MLX**.
+
+2. **All Major Cloud & Enterprise BYOK Providers Wired (`POST /api/providers/key`, `/v1/chat/completions`)**
+   - Google Gemini, OpenRouter (470+ models), Anthropic Claude, OpenAI, DeepSeek, MiniMax, Xiaomi MiMo, Alibaba Qwen, Amazon Bedrock, Azure AI Foundry, Databricks Mosaic AI, OpenCode Zen, and custom OpenAI-compatible endpoints.
+   - Hard `Local Only` privacy enforcement blocks outbound third-party calls when enabled.
+
+3. **Pricing Catalog & Telemetry (`GET /api/pricing/catalog`, `GET /api/usage/budgets`)**
+   - Builtin offline rate catalog by default — **no phone-home on startup**. Live OpenRouter catalog sync is opt-in (`HARNESS_PRICING_SYNC=1` or authenticated `POST /api/pricing/sync`, egress-logged). Tracks Input, Output, Cache Read, Cache Write, and Reasoning tokens (`tok/s`, TTFT labeled measured vs upper-bound, cold-load ms, cache hit %, estimated USD cost from catalog rates; not invoice-verified).
+   - Configurable hard per-provider budget caps (`HARNESS_BUDGET_CAP_GEMINI`, `HARNESS_BUDGET_CAP_OPENROUTER`) + **OMP 10% quota-reserve fallback**.
+
+4. **37 Harness Engine Optimizations (per `active_optimizations_count`) (`GET /api/harness/engine`)**
+   - **Verifier-Gated Cascade (`POST /api/cascade/solve`):** Fast tier-1 draft + zero-cost local sandbox test + escalation only on test failure (local test-gated escalation; benchmark on your hardware).
+   - **OMP & Pi:** 2-char Hashline content-hash edits (`/api/tools/hashline/*`), in-process 4 ms Rust code search (`/api/tools/search`), post-edit compiler diagnostics (`/api/tools/diagnostics`), minimal 4-tool leaf worker profile, `pi-context-kit` zero-LLM context pruning (`/api/context/prune`), and non-destructive session branching.
+   - **DeepSeek & MiniMax/MiMo:** Byte-stable KV prefix fingerprint guard + interleaved `<think>` / `reasoning_content` history preservation + shared HTTP/2 connection pool.
+   - **T3 Code & Orca:** Isolated git worktrees (`/api/worktrees`), 4-tier per-thread permission modes (`supervised`, `auto_accept_edits`, `auto`, `full_access`), and external CLI discovery (`claude`, `codex`, `opencode`, `pi`, `omp`, `gemini`, `aider`, `goose`, `cursor-agent`).
+   - **Nanocode 1.0, Octomind & Herdr:** Batched **Code Mode** (`/api/tools/code-mode`), SQLite **GateLog** crash-recovery replay (`/api/gatelog/*`), event-driven agent states (`working`, `idle`, `done`, `blocked`), portable agent manifests, and persistent project memory.
+   - **SuperBot, OpenBot, Oh My Hermes, Optimus, Mika, Coder & OpenUU:** Named teammate Bots with 12×11 Squish robot avatars, per-Bot memory & cron routines, Bot-to-Bot delegation, Optimus secret/2FA Owner Tasks, OMH model fallback chains & evidence-aware completion gate, Mika `same_state`/`state_cycle` loop guard & task-to-skill promotion, Coder circuit breakers, OpenUU plain-language Link Check, and secret-scrubbed team export.
+   - **Buzz, OpenAgents & Paperclip Team Sharing:** Shared usage pool with per-member & per-agent monthly USD caps (`/api/workspace/members`), `@mention` Bot routing inside shared channels (`/api/channels/{id}/messages`), and Goal/Ticket board with cost-per-ticket (`/api/tickets`).
+
+---
+
+## Quick Start (Run on Your Laptop — Windows, macOS, or Linux)
+
+### Option A: Run from Source (All Platforms)
+Prerequisites: **Rust 1.80+** (`cargo`) and **Node.js 20+** (`npm`).
+
+```bash
+# 1. Build the React frontend (already prebuilt in web/dist!)
+cd web && npm install && npm run build && cd ..
+
+# 2. Start the Rust gateway daemon (serves UI + API + /v1 proxy on http://127.0.0.1:7700)
+cd gateway
+# Optional: set your API keys in environment (or paste them inside the app under Hardware & Models -> BYOK API Providers)
+# export GEMINI_API_KEY="your-key"
+# export OPENROUTER_API_KEY="sk-or-v1-..."
+cargo run --release
+```
+Then open **http://127.0.0.1:7700** in your browser.
+
+### Authentication (per-install token)
+Every `/api` and `/v1` route requires a per-install bearer token — loopback alone is not authentication, since any website could otherwise POST to `127.0.0.1:7700`. On first run the gateway generates a token, stores it in `<data_dir>/auth-token` (mode 0600), and prints it once. The local web UI fetches it automatically via loopback-only `GET /api/auth/bootstrap`. For scripts/CLI:
+
+```bash
+export HARNESS_TOKEN="$(cat ~/.local/share/harness/auth-token)"   # path varies by OS/data dir
+curl -H "Authorization: Bearer $HARNESS_TOKEN" http://127.0.0.1:7700/api/health
+# or pin your own token:  HARNESS_TOKEN=... cargo run --release
+```
+
+State-changing requests with a foreign `Origin`/`Referer` are rejected (CSRF defense), and CORS is limited to the gateway UI and Vite dev origins.
+
+### Option B: Prebuilt Native Installers
+Not included in this archive (the AppImage/.deb/APK binaries were omitted to keep it lightweight, and no Tauri project is present yet). Build from source (Option A) or see `docs/PACKAGING.md` for the packaging plan.
+
+---
+
+## Running the Automated Test Suite
+
+```bash
+cd gateway && cargo test
+```
+Rust unit & integration tests across Phases 0–9, including security regression tests (auth rejection, foreign-Origin CSRF block, approval-code separation, endpoint validation, Local Only hard block).
