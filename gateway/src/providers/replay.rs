@@ -203,14 +203,49 @@ pub fn select_replay(messages: &[ChatMessage], history: &ReplayHistory, target: 
     out
 }
 
-/// Streaming-safe `<think>…</think>` filter. Tags split across chunks are
-/// handled; whitespace right after a closed block is not shown.
+/// True when an Anthropic request carried replayed blocks (any assistant
+/// turn sent as a content array).
+pub fn body_has_replay(body: &Value) -> bool {
+    body["messages"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|x| x["role"] == "assistant" && x["content"].is_array()))
+}
+
+/// One retry without replayed thinking: only for a 400 that names thinking
+/// blocks (e.g. "bound to a different conversation"), and only if this
+/// request replayed something.
+pub fn should_retry_without_thinking(status: u16, message: &str, body: &Value) -> bool {
+    let m = message.to_ascii_lowercase();
+    status == 400
+        && body_has_replay(body)
+        && (m.contains("thinking") || m.contains("bound to a different conversation") || m.contains("signature"))
+}
+
+/// Streaming-safe `<think>…</think>` filter.
+///
+/// A think block counts as reasoning **only at the very start of the reply**
+/// (after optional whitespace). Anywhere else — prose, code blocks, a reply
+/// that explains the tags — `<think>` and `</think>` are ordinary answer text
+/// and pass through unchanged. Tags split across chunks are handled; the
+/// whitespace right after a leading block is not shown. A leading block that
+/// never closes (reply cut off while thinking) stays reasoning.
 #[derive(Debug, Default)]
 pub struct ThinkFilter {
-    in_think: bool,
+    phase: Phase,
     pending: String,
     reasoning: String,
     skip_ws: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum Phase {
+    /// Nothing but whitespace (or a partial `<think>`) seen so far.
+    #[default]
+    Start,
+    /// Inside the leading think block.
+    Think,
+    /// Everything from here on is answer text.
+    Visible,
 }
 
 const OPEN: &str = "<think>";
@@ -221,15 +256,14 @@ impl ThinkFilter {
         Self::default()
     }
 
-    fn route(&mut self, s: &str, out: &mut String) {
-        if self.in_think {
-            self.reasoning.push_str(s);
-        } else if self.skip_ws {
+    fn show(&mut self, s: &str, out: &mut String) {
+        if self.skip_ws {
             let t = s.trim_start();
-            if !t.is_empty() {
-                self.skip_ws = false;
-                out.push_str(t);
+            if t.is_empty() {
+                return;
             }
+            self.skip_ws = false;
+            out.push_str(t);
         } else {
             out.push_str(s);
         }
@@ -240,33 +274,53 @@ impl ThinkFilter {
         self.pending.push_str(chunk);
         let mut out = String::new();
         loop {
-            let tag = if self.in_think { CLOSE } else { OPEN };
-            if let Some(pos) = self.pending.find(tag) {
-                let before: String = self.pending[..pos].to_string();
-                self.route(&before, &mut out);
-                self.pending.drain(..pos + tag.len());
-                self.in_think = !self.in_think;
-                if !self.in_think {
-                    self.skip_ws = true;
+            match self.phase {
+                Phase::Start => {
+                    let t = self.pending.trim_start();
+                    if let Some(rest) = t.strip_prefix(OPEN) {
+                        self.pending = rest.to_string();
+                        self.phase = Phase::Think;
+                        continue;
+                    }
+                    if t.is_empty() || OPEN.starts_with(t) {
+                        return out; // still undecided: hold back
+                    }
+                    self.phase = Phase::Visible;
                 }
-                continue;
+                Phase::Think => {
+                    if let Some(pos) = self.pending.find(CLOSE) {
+                        self.reasoning.push_str(&self.pending[..pos]);
+                        self.pending = self.pending[pos + CLOSE.len()..].to_string();
+                        self.phase = Phase::Visible;
+                        self.skip_ws = true;
+                        continue;
+                    }
+                    // Hold back a suffix that could start `</think>` (ASCII,
+                    // so the cut is on a char boundary).
+                    let keep = (1..CLOSE.len()).rev().find(|&k| self.pending.ends_with(&CLOSE[..k])).unwrap_or(0);
+                    let cut = self.pending.len() - keep;
+                    self.reasoning.push_str(&self.pending[..cut]);
+                    self.pending.drain(..cut);
+                    return out;
+                }
+                Phase::Visible => {
+                    let rest = std::mem::take(&mut self.pending);
+                    self.show(&rest, &mut out);
+                    return out;
+                }
             }
-            // Hold back a suffix that could be the start of the tag (ASCII,
-            // so the cut is always on a char boundary).
-            let keep = (1..tag.len()).rev().find(|&k| self.pending.ends_with(&tag[..k])).unwrap_or(0);
-            let cut = self.pending.len() - keep;
-            let flush: String = self.pending[..cut].to_string();
-            self.route(&flush, &mut out);
-            self.pending.drain(..cut);
-            return out;
         }
     }
 
-    /// End of stream: flush held-back text (an unclosed block stays reasoning).
+    /// End of stream: flush held-back text.
     pub fn finish(&mut self) -> String {
         let rest = std::mem::take(&mut self.pending);
         let mut out = String::new();
-        self.route(&rest, &mut out);
+        match self.phase {
+            Phase::Think => self.reasoning.push_str(&rest),
+            _ => self.show(&rest, &mut out),
+        }
+        self.phase = Phase::Visible;
         out
     }
 
@@ -276,24 +330,54 @@ impl ThinkFilter {
     }
 }
 
-/// Non-streaming strip: (visible text, reasoning). Also handles output that
-/// starts mid-reasoning and only has a closing `</think>` (templates that
-/// pre-fill the opening tag).
+/// Non-streaming strip with exactly the streaming rules, so what was shown
+/// live and what is stored always agree.
 pub fn strip_think(raw: &str) -> (String, Option<String>) {
     let mut f = ThinkFilter::new();
-    let close = raw.find(CLOSE);
-    let open = raw.find(OPEN);
-    let body = match (close, open) {
-        (Some(c), o) if o.map_or(true, |o| c < o) => {
-            f.reasoning.push_str(&raw[..c]);
-            f.skip_ws = true;
-            &raw[c + CLOSE.len()..]
-        }
-        _ => raw,
-    };
-    let mut visible = f.push(body);
+    let mut visible = f.push(raw);
     visible.push_str(&f.finish());
     (visible, f.reasoning())
+}
+
+/// Remote OpenAI-compatible `choices[0].message`: (visible text, reasoning).
+/// `reasoning_content` / `reasoning` fields and a leading think block are
+/// reasoning; tags anywhere else are answer text.
+pub fn parse_openai_compat_message(message: &Value) -> (String, Option<String>) {
+    let raw = message["content"].as_str().unwrap_or("");
+    let api = message["reasoning_content"]
+        .as_str()
+        .or_else(|| message["reasoning"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    let (visible, inline) = strip_think(raw);
+    let parts: Vec<String> = api.into_iter().chain(inline).collect();
+    (visible, (!parts.is_empty()).then(|| parts.join("\n\n")))
+}
+
+/// Local engines only (non-streaming): also handle chat templates that
+/// pre-fill `<think>`, so the reply starts mid-reasoning and only the closing
+/// tag arrives. Tight rule: `</think>` must sit alone on its own line, before
+/// any code fence, with some text before it. Otherwise same as `strip_think`.
+pub fn strip_think_local(raw: &str) -> (String, Option<String>) {
+    if raw.trim_start().starts_with(OPEN) {
+        return strip_think(raw);
+    }
+    let mut offset = 0usize;
+    for line in raw.split_inclusive('\n') {
+        if line.trim() == CLOSE {
+            let before = &raw[..offset];
+            if before.trim().is_empty() || before.contains("```") {
+                break;
+            }
+            let after = raw[offset + line.len()..].trim_start();
+            return (after.to_string(), Some(before.trim().to_string()));
+        }
+        if line.contains("```") {
+            break;
+        }
+        offset += line.len();
+    }
+    (raw.to_string(), None)
 }
 
 pub fn target_for(req: &super::GenerationRequest, system: &str) -> ReplayTarget {

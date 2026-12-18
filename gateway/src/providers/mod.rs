@@ -533,25 +533,36 @@ async fn call_anthropic_claude(
 
     let start = Instant::now();
     let client = shared_http_client();
-    let (body, target) = anthropic_body(req, history);
+    let (mut body, target) = anthropic_body(req, history);
 
-    let resp = client
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .json(&body)
-        .send()
-        .await?;
-
-    let status = resp.status();
-    let json: serde_json::Value = resp.json().await?;
-    if !status.is_success() {
+    // At most one retry: if Claude rejects replayed thinking (400), resend the
+    // same turn once with no replayed blocks at all.
+    let mut retried = false;
+    let json: serde_json::Value = loop {
+        let resp = client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", &api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().await?;
+        if status.is_success() {
+            break json;
+        }
         let msg = json["error"]["message"]
             .as_str()
-            .unwrap_or("Anthropic API request failed");
+            .unwrap_or("Anthropic API request failed")
+            .to_string();
+        if !retried && replay::should_retry_without_thinking(status.as_u16(), &msg, &body) {
+            retried = true;
+            body = anthropic_body(req, &replay::ReplayHistory::default()).0;
+            continue;
+        }
         return Err(anyhow!("Claude API error ({}): {}", status, msg));
-    }
+    };
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let (text, native) = replay::parse_anthropic(&json);
@@ -833,27 +844,14 @@ async fn call_remote_openai_compat(
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let raw_content = json["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("");
-    let api_reasoning = json["choices"][0]["message"]["reasoning_content"]
-        .as_str()
-        .or_else(|| json["choices"][0]["message"]["reasoning"].as_str());
-    // Separate API reasoning fields and inline <think> text from the reply.
-    // Stored locally; never replayed (per-provider replay rules unverified).
-    let (visible, inline) = replay::strip_think(raw_content);
-    let reasoning_text = api_reasoning
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .into_iter()
-        .chain(inline)
-        .collect::<Vec<_>>();
-    let text = if api_reasoning.is_some() { visible.trim().to_string() } else { visible };
-    let reasoning = (!reasoning_text.is_empty()).then(|| {
+    // Separate API reasoning fields and a leading <think> block from the
+    // reply. Stored locally; never replayed (per-provider rules unverified).
+    let (text, reasoning_text) = replay::parse_openai_compat_message(&json["choices"][0]["message"]);
+    let reasoning = reasoning_text.map(|r| {
         replay::record(
             &replay::target_for(req, explanation_system_prompt(&req.explanation_level)),
             replay::FORMAT_OPENAI_REASONING,
-            serde_json::json!({ "text": reasoning_text.join("\n\n") }),
+            serde_json::json!({ "text": r }),
         )
     });
 
@@ -978,7 +976,7 @@ async fn call_local_openai_compat(
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     // Inline <think> is never visible text; it is stored, not replayed.
-    let (text, think) = replay::strip_think(json["choices"][0]["message"]["content"].as_str().unwrap_or(""));
+    let (text, think) = replay::strip_think_local(json["choices"][0]["message"]["content"].as_str().unwrap_or(""));
     let think = think.or_else(|| {
         json["choices"][0]["message"]["reasoning_content"]
             .as_str()

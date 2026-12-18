@@ -1331,14 +1331,11 @@ async fn send_message_stream(
                         if let Some(err_msg) = stream_err {
                             Some(Err(anyhow::anyhow!(err_msg)))
                         } else {
-                            // A template that pre-fills <think> sends only the
-                            // closing tag; that text was already shown live, but
-                            // it is not stored as the reply or sent again.
-                            let (stored_text, orphan) = crate::providers::replay::strip_think(&full_text);
-                            let reasoning_text = match (orphan, think.reasoning()) {
-                                (Some(a), Some(b)) => Some(format!("{}\n\n{}", a, b)),
-                                (a, b) => a.or(b),
-                            };
+                            // Stored text is exactly what was streamed. Only a
+                            // leading think block is reasoning; a pre-filled
+                            // template (lone </think>) is not split here.
+                            let stored_text = full_text.clone();
+                            let reasoning_text = think.reasoning();
                             let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
                             let est_out = ((full_text.len() as f64) / 4.0)
                                 .ceil()
@@ -3003,6 +3000,15 @@ async fn branch_session_handler(
     // Keep the parent's compaction (#64): a compacted parent's branch sends
     // the summary, not the summary plus the originals. Reasoning is never
     // copied, so a branch replays none.
+    // Only events covered by a summary that is itself inside the cutoff stay
+    // compacted; forking before the summary keeps those turns as originals.
+    let covered_through = parent_events
+        .iter()
+        .take(cutoff)
+        .filter(|e| e.event_type == "compaction_summary")
+        .filter_map(|e| e.payload["through_seq"].as_i64())
+        .max()
+        .unwrap_or(0);
     for ev in parent_events.iter().take(cutoff) {
         if let Ok(copy) = state.db.append_event(
             &new_session.id,
@@ -3012,7 +3018,7 @@ async fn branch_session_handler(
             ev.payload.clone(),
             ev.pinned,
         ) {
-            if ev.compacted {
+            if ev.compacted && ev.seq <= covered_through {
                 let _ = state.db.set_event_compacted(&copy.id, true);
             }
         }

@@ -74,33 +74,94 @@ fn gemini_thought_parts_hidden_and_all_text_parts_kept() {
     assert_eq!(parse_gemini(&plain), ("hi".to_string(), None));
 }
 
+/// Answers that talk about the tags, in prose and in code. They must come
+/// through unchanged on every path.
+const ABOUT_TAGS: &[&str] = &[
+    "Models wrap reasoning in <think> and </think> tags.",
+    "Use `<think>` to open a block. Nothing closes it here",
+    "Close it with </think> on its own.\nThat's all.",
+    "Example:\n```xml\n<think>\nstep one\n</think>\nanswer\n```\nDone.",
+    "Answer first.\n</think>\nstill answer",
+    "A<think>x</think>B",
+    "First line.\nThen write </think> inline.\nEnd.",
+];
+
 #[test]
-fn strip_think_handles_blocks_unclosed_and_prefilled() {
+fn strip_think_only_takes_a_leading_block() {
     assert_eq!(strip_think("<think>plan</think>\n\nAnswer"), ("Answer".into(), Some("plan".into())));
-    assert_eq!(strip_think("A<think>x</think>B"), ("AB".into(), Some("x".into())));
-    assert_eq!(strip_think("Hi <think>never closed"), ("Hi ".into(), Some("never closed".into())));
-    assert_eq!(strip_think("prefilled plan</think>\nAnswer"), ("Answer".into(), Some("prefilled plan".into())));
+    assert_eq!(strip_think("  \n<think>plan</think>Answer"), ("Answer".into(), Some("plan".into())));
+    assert_eq!(strip_think("<think>cut off while thinking"), ("".into(), Some("cut off while thinking".into())));
     assert_eq!(strip_think("no tags"), ("no tags".into(), None));
     assert_eq!(strip_think("a < b and c<thinker"), ("a < b and c<thinker".into(), None));
+    assert_eq!(strip_think("<thinker> is a word"), ("<thinker> is a word".into(), None));
+    // Only the first leading block; later tags are answer text.
+    assert_eq!(
+        strip_think("<think>p</think>Then write <think>x</think> literally."),
+        ("Then write <think>x</think> literally.".into(), Some("p".into()))
+    );
+    for a in ABOUT_TAGS {
+        assert_eq!(strip_think(a), (a.to_string(), None), "answer text was removed: {:?}", a);
+    }
+}
+
+#[test]
+fn local_prefilled_rule_is_tight() {
+    assert_eq!(strip_think_local("plan\n</think>\n\nAnswer"), ("Answer".into(), Some("plan".into())));
+    assert_eq!(strip_think_local("<think>p</think>A"), ("A".into(), Some("p".into())));
+    for a in ABOUT_TAGS.iter().filter(|a| !a.starts_with("Answer first")) {
+        assert_eq!(strip_think_local(a), (a.to_string(), None), "local strip removed answer text: {:?}", a);
+    }
+    // A lone </think> after an empty prefix is not reasoning.
+    assert_eq!(strip_think_local("</think>\nAnswer"), ("</think>\nAnswer".into(), None));
+}
+
+fn feed_split(raw: &str, a: usize, b: usize) -> (String, Option<String>) {
+    let mut f = ThinkFilter::new();
+    let mut shown = f.push(&raw[..a]);
+    shown += &f.push(&raw[a..b]);
+    shown += &f.push(&raw[b..]);
+    shown += &f.finish();
+    (shown, f.reasoning())
 }
 
 #[test]
 fn think_filter_split_at_every_byte_matches_whole_strip() {
-    let raw = "<think>step one; ünïcode</think>\n\nThe answer is 4 <think>more</think> done.";
-    let (want, want_r) = strip_think(raw);
-    let idx: Vec<usize> = (0..=raw.len()).filter(|i| raw.is_char_boundary(*i)).collect();
-    for &a in &idx {
-        for &b in idx.iter().filter(|&&b| b >= a) {
-            let mut f = ThinkFilter::new();
-            let mut shown = f.push(&raw[..a]);
-            shown += &f.push(&raw[a..b]);
-            shown += &f.push(&raw[b..]);
-            shown += &f.finish();
-            assert_eq!(shown, want, "split at {} / {}", a, b);
-            assert!(!shown.contains("think") && !shown.contains("step one"));
-            assert_eq!(f.reasoning(), want_r);
+    let mut inputs = vec!["  <think>step one; ünïcode</think>\n\nThe answer is 4 <think>kept</think> done."];
+    inputs.extend_from_slice(ABOUT_TAGS);
+    for raw in inputs {
+        let want = strip_think(raw);
+        let idx: Vec<usize> = (0..=raw.len()).filter(|i| raw.is_char_boundary(*i)).collect();
+        for &a in &idx {
+            for &b in idx.iter().filter(|&&b| b >= a) {
+                assert_eq!(feed_split(raw, a, b), want, "{:?} split at {} / {}", raw, a, b);
+            }
         }
     }
+    assert_eq!(strip_think(ABOUT_TAGS[0]).0, ABOUT_TAGS[0]);
+}
+
+#[test]
+fn remote_message_keeps_answers_about_tags() {
+    for a in ABOUT_TAGS {
+        let (text, r) = parse_openai_compat_message(&json!({ "content": a }));
+        assert_eq!((text.as_str(), r), (*a, None));
+    }
+    let (text, r) = parse_openai_compat_message(&json!({ "content": "Hi <think>x</think>", "reasoning_content": "plan" }));
+    assert_eq!(text, "Hi <think>x</think>");
+    assert_eq!(r.as_deref(), Some("plan"));
+    let (text, r) = parse_openai_compat_message(&json!({ "content": "<think>a</think>B" }));
+    assert_eq!((text.as_str(), r.as_deref()), ("B", Some("a")));
+}
+
+#[test]
+fn claude_retry_only_for_thinking_400_with_replay() {
+    let with = json!({ "messages": [ { "role": "user", "content": "q" }, { "role": "assistant", "content": [ { "type": "text", "text": "a" } ] } ] });
+    let without = json!({ "messages": [ { "role": "user", "content": "q" }, { "role": "assistant", "content": "a" } ] });
+    let msg = "messages.1.content.0: The block is bound to a different conversation";
+    assert!(should_retry_without_thinking(400, msg, &with));
+    assert!(!should_retry_without_thinking(400, msg, &without), "nothing replayed: nothing to drop");
+    assert!(!should_retry_without_thinking(401, msg, &with));
+    assert!(!should_retry_without_thinking(400, "max_tokens too large", &with));
 }
 
 // ---------- replay: positive ----------
@@ -250,18 +311,16 @@ async fn local_only_still_blocks_claude_with_replay_history() {
     assert!(err.to_string().contains("Local Only"));
 }
 
-/// Loopback: a local engine that answers with inline <think>. The visible
-/// reply (what /v1, bots and non-stream chat return) must not contain it.
-#[tokio::test]
-async fn local_non_stream_reply_hides_think_and_returns_record() {
+/// One non-streaming reply from a loopback "local engine".
+async fn local_once(content: &str) -> crate::providers::CompletionOutcome {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let body = json!({ "choices": [ { "message": { "content": content } } ] }).to_string();
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
         let mut buf = vec![0u8; 16384];
         let _ = sock.read(&mut buf).await;
-        let body = json!({ "choices": [ { "message": { "content": "<think>hidden chain</think>\n\nVisible answer" } } ] }).to_string();
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -283,12 +342,32 @@ async fn local_non_stream_reply_hides_think_and_returns_record() {
     let vault = crate::providers::SecretVault::with_backend(std::sync::Arc::new(
         crate::providers::keychain::MemoryFallbackKeychain::default(),
     ));
-    let out = crate::providers::generate_completion_with_replay(&req, &ReplayHistory::default(), &vault, true, 0.0)
+    crate::providers::generate_completion_with_replay(&req, &ReplayHistory::default(), &vault, true, 0.0)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Loopback: a local engine that answers with inline <think>. The visible
+/// reply (what /v1, bots and non-stream chat return) must not contain it.
+#[tokio::test]
+async fn local_non_stream_reply_hides_think_and_returns_record() {
+    let out = local_once("<think>hidden chain</think>\n\nVisible answer").await;
     assert_eq!(out.response.text, "Visible answer");
     let rec = out.reasoning.unwrap();
     assert_eq!(rec.format, FORMAT_THINK_TAGS);
     assert!(rec.local_only);
     assert_eq!(rec.native["text"], "hidden chain");
+
+    let out = local_once("pre-filled plan\n</think>\n\nVisible").await;
+    assert_eq!(out.response.text, "Visible");
+    assert_eq!(out.reasoning.unwrap().native["text"], "pre-filled plan");
+}
+
+#[tokio::test]
+async fn local_non_stream_keeps_answers_about_tags() {
+    for a in ABOUT_TAGS.iter().filter(|a| !a.starts_with("Answer first")) {
+        let out = local_once(a).await;
+        assert_eq!(out.response.text, *a);
+        assert!(out.reasoning.is_none());
+    }
 }

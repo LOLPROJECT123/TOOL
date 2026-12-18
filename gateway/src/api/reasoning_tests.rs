@@ -138,7 +138,7 @@ async fn local_stream_think_hidden_stored_apart_and_not_resent() {
     let (addr, seen) = fake_engine(vec![
         vec!["<thi", "nk>SECRET-PLAN-42 ", "and more</th", "ink>\n\nHel", "lo"],
         vec!["second"],
-        vec!["PREFILLED-PLAN</th", "ink>\nVisible"],
+        vec!["Use `<thi", "nk>` to open and `</th", "ink>` to close.\n```\n", "<think>\nstep\n</think>\n```"],
         vec!["fourth"],
     ])
     .await;
@@ -178,9 +178,11 @@ async fn local_stream_think_hidden_stored_apart_and_not_resent() {
     assert!(reqs[1].contains("Hello") && reqs[1].contains("second question"));
     assert!(!reqs[1].contains("SECRET-PLAN-42") && !reqs[1].contains("think>"), "second turn resent reasoning");
 
-    // Pre-filled <think>: only the closing tag arrives. The live deltas show
-    // it (known limit), but it is not stored as the reply nor sent again.
-    let _ = stream_turn(&app, &sid, addr, "third").await;
+    // An answer that talks about the tags (prose + code), split mid-tag:
+    // shown, stored and resent exactly, nothing treated as reasoning.
+    let about = "Use `<think>` to open and `</think>` to close.\n```\n<think>\nstep\n</think>\n```";
+    let sse3 = stream_turn(&app, &sid, addr, "third").await;
+    assert_eq!(sse_deltas(&sse3), about, "stream dropped answer text");
     let texts: Vec<String> = db
         .list_events_since(&sid, 0)
         .unwrap()
@@ -188,10 +190,10 @@ async fn local_stream_think_hidden_stored_apart_and_not_resent() {
         .filter(|e| e.actor_kind == "assistant")
         .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
         .collect();
-    assert_eq!(texts.last().unwrap(), "Visible");
+    assert_eq!(texts.last().unwrap(), about, "stored text differs from what was streamed");
     let _ = stream_turn(&app, &sid, addr, "fourth").await;
     let reqs = seen.lock().unwrap().clone();
-    assert!(!reqs[3].contains("PREFILLED-PLAN"), "pre-filled reasoning resent");
+    assert!(reqs[3].contains("step") && reqs[3].contains("to close."), "answer text not resent");
 
     // Session tree / branch payloads never carry it either.
     let (_, branch) = call(&app, authed("POST", &format!("/api/sessions/{}/branch", sid), Some(serde_json::json!({})))).await;
@@ -319,6 +321,34 @@ async fn branch_of_compacted_chat_keeps_compaction() {
     assert_eq!(texts(&branch_msgs), texts(&parent_msgs), "branch must resend exactly what the parent would");
     assert!(!texts(&branch_msgs).contains(&"ORIGINAL-0".to_string()));
     assert!(history.history_rewritten);
+}
+
+/// Forking a compacted chat before its summary: the summary is not copied,
+/// so the copied turns must stay as originals (not silently compacted away).
+#[tokio::test]
+async fn early_fork_of_compacted_chat_keeps_original_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let db = state.db.clone();
+    let app = build_router(state);
+    let sess = db.create_session("c", "api_ok", "m", "local_builtin", "Auto", "Standard", "native").unwrap();
+    for i in 0..8 {
+        let kind = if i % 2 == 0 { "user" } else { "assistant" };
+        db.append_event(&sess.id, kind, "x", "message", serde_json::json!({ "text": format!("ORIGINAL-{}", i) }), false).unwrap();
+    }
+    let (st, _) = call(&app, authed("POST", &format!("/api/sessions/{}/compact", sess.id), None)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(db.list_events_since(&sess.id, 0).unwrap()[0].compacted, "precondition: parent turns compacted");
+
+    let (_, b) = call(
+        &app,
+        authed("POST", &format!("/api/sessions/{}/branch", sess.id), Some(serde_json::json!({ "fork_at_event_index": 3 }))),
+    )
+    .await;
+    let bid = serde_json::from_str::<serde_json::Value>(&b).unwrap()["branch_id"].as_str().unwrap().to_string();
+    let (msgs, ..) = crate::runtime::compile_context_for_replay(&db, &bid, 16384, 0.75, false).unwrap();
+    let texts: Vec<String> = msgs.iter().map(|m| m.content.clone()).collect();
+    assert_eq!(texts, vec!["ORIGINAL-0", "ORIGINAL-1", "ORIGINAL-2"], "early fork lost history");
 }
 
 #[tokio::test]
