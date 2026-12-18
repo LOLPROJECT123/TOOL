@@ -667,9 +667,12 @@ pub async fn execute_sandboxed_tool(
             if let ApprovalOutcome::BoundElsewhere(approved) = outcome {
                 // The code stays pending for the action it was issued for.
                 {
+                    // The code is still live (not consumed), so it must not
+                    // appear in the reason: that string goes to the audit log
+                    // and back to the requester. Name the public approval id.
                     let reason = format!(
-                        "Approval code '{}' is bound to a different command/session and cannot authorize '{}'. It was not used up.",
-                        code,
+                        "The approval code given belongs to approval {} for a different command/session and cannot authorize '{}'. It was not used up.",
+                        approved["id"].as_str().unwrap_or("?"),
                         req.command.chars().take(80).collect::<String>()
                     );
                     let audit_id = db.record_audit(

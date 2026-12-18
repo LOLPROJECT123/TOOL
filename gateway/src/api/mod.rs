@@ -3748,6 +3748,12 @@ mod security_tests {
         assert_eq!(wrong.status, "blocked_approval_mismatch");
         assert!(!ws.join("otherdir").exists());
         assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending", "mismatch must not burn the code");
+        // The still-live code must not leak into the requester's reply or
+        // the audit log.
+        assert!(!wrong.reason.contains(&code), "reason leaks live code: {}", wrong.reason);
+        assert!(!serde_json::to_string(&wrong).unwrap().contains(&code));
+        let audit = serde_json::to_string(&db.list_audit_log().unwrap()).unwrap();
+        assert!(!audit.contains(&code), "audit log leaks live code: {}", audit);
 
         let right = execute_sandboxed_tool(&db, &ws, &exec("mkdir gooddir", Some(code))).await.unwrap();
         assert_ne!(right.status, "approval_required", "{}", right.reason);

@@ -937,8 +937,14 @@ impl Database {
     /// redemption (approve AND deny, correct code or not) is refused until
     /// the window slides past them. The counter is global, not per caller:
     /// the gateway cannot tell owner from requester (they share one bearer
-    /// token), so a requester can deliberately lock the owner out for one
-    /// window. That is a denial of service, never an approval.
+    /// token), so a requester can deliberately lock the owner out. The lock
+    /// is NOT bounded to one window: attempts made while locked are refused
+    /// without being counted, but as soon as the oldest failure ages out the
+    /// count drops below the threshold and a single junk guess re-locks it.
+    /// A requester that keeps guessing can therefore keep the owner locked
+    /// out indefinitely (the owner only gets in if they redeem in the gap
+    /// before the next junk guess). That is a denial of service, never an
+    /// approval.
     ///
     /// With `binding`, a correct code issued for a different session/action
     /// is reported as `BoundElsewhere` and left pending (not burned).
