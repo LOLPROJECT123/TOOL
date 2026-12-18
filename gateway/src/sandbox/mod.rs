@@ -63,7 +63,7 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
             filesystem_confined: true,
             network_isolated: true,
             verified_on_platform: true,
-            notes: "Windows AppContainer with no capabilities, inside a kill-on-close Job Object, tested on Windows 11. Commands can read only the workspace plus places Windows opens to all apps (such as C:\\Windows and C:\\Program Files); they cannot read your user folder. They can write only inside the workspace (nothing in read-only mode) and have no network access, including localhost. If the AppContainer cannot be set up, the command is refused, never run unconfined. The built-in file read/write tools run in the gateway itself and are confined by path checks instead.".into(),
+            notes: "Windows AppContainer with no capabilities, inside a kill-on-close Job Object, tested on Windows 11. Commands can read only the workspace plus places Windows opens to all apps (such as C:\\Windows and C:\\Program Files); they cannot read your user folder. They can write only inside the workspace (nothing there in read-only mode), apart from the sandbox's own private app folder that Windows gives every AppContainer, and have no network access, including localhost. Programs are found in System32, the Windows folder and your PATH (never the workspace); programs installed only for your user (under your user folder, such as a per-user Git or Python) usually cannot run in the sandbox because it cannot read their files. If the AppContainer cannot be set up, the command is refused, never run unconfined. The built-in file read/write tools run in the gateway itself and are confined by path checks instead.".into(),
         }
     }
 
@@ -505,6 +505,49 @@ fn appcontainer_profile_name(mode: &SandboxMode) -> (String, bool) {
     }
 }
 
+/// Directories a bare program name is looked up in, in order: System32, the
+/// Windows folder, then the absolute entries of the gateway's own PATH.
+///
+/// Never included: relative PATH entries (they resolve against the
+/// gateway's working directory), the gateway's working directory itself,
+/// and the workspace or anything inside it. Nothing here changes any ACL;
+/// a program found in a folder the AppContainer cannot read simply fails to
+/// start (see the user-folder note in `launch_in_appcontainer`).
+#[cfg(target_os = "windows")]
+fn sandbox_search_dirs(sys_root: &str, ws: &Path) -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
+    search_dirs_from(sys_root, ws, &path, cwd.as_deref())
+}
+
+#[cfg(target_os = "windows")]
+fn search_dirs_from(sys_root: &str, ws: &Path, path: &std::ffi::OsStr, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let canon = |p: &Path| std::fs::canonicalize(p).ok().map(|c| strip_verbatim_prefix(&c));
+    let cwd = cwd.and_then(|c| canon(c));
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from(sys_root).join("System32"), PathBuf::from(sys_root)];
+    for d in std::env::split_paths(path) {
+        if !d.is_absolute() {
+            continue;
+        }
+        let Some(c) = canon(&d) else { continue };
+        let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+        let inside_ws = c.starts_with(ws) || same(&c, ws);
+        let is_cwd = cwd.as_deref().map(|w| same(&c, w)).unwrap_or(false);
+        if inside_ws || is_cwd || dirs.iter().any(|e| same(e, &c)) {
+            continue;
+        }
+        dirs.push(c);
+    }
+    dirs
+}
+
+/// The user's profile folder (C:\Users\<name>), canonicalized.
+#[cfg(target_os = "windows")]
+fn user_profile_dir() -> Option<PathBuf> {
+    let p = std::env::var_os("USERPROFILE")?;
+    std::fs::canonicalize(p).ok().map(|c| strip_verbatim_prefix(&c))
+}
+
 /// Blocking Windows launcher: run `parts` in the AppContainer `profile`,
 /// with the workspace granted read (ReadOnly) or read/write (other modes).
 /// Fails closed: any setup error returns `Err` and nothing runs.
@@ -547,6 +590,7 @@ pub(crate) fn launch_in_appcontainer(
 
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let system32 = PathBuf::from(&sys_root).join("System32");
+    let search_dirs = sandbox_search_dirs(&sys_root, &ws);
     // `echo` and `mkdir` are cmd.exe builtins rather than programs.
     let (program, command_line) = if matches!(parts[0], "echo" | "mkdir") {
         if let Some(bad) = parts[1..].iter().find(|a| !cmd_builtin_safe(a)) {
@@ -556,8 +600,9 @@ pub(crate) fn launch_in_appcontainer(
         let line = format!("cmd.exe /D /Q /C {}", parts.join(" "));
         (cmd_exe, line)
     } else {
-        let Some(program) = resolve_program(parts[0], &[system32.clone(), PathBuf::from(&sys_root)]) else {
-            return refuse(format!("program '{}' not found in the sandbox PATH", parts[0]));
+        let program = match resolve_program(parts[0], &search_dirs) {
+            Ok(p) => p,
+            Err(e) => return refuse(e),
         };
         let line = std::iter::once(quote_arg(&program.to_string_lossy()))
             .chain(parts[1..].iter().map(|a| quote_arg(a)))
@@ -568,7 +613,12 @@ pub(crate) fn launch_in_appcontainer(
     let ws_s = ws.to_string_lossy().to_string();
     let env: Vec<(String, String)> = vec![
         ("SystemRoot".into(), sys_root.clone()),
-        ("PATH".into(), format!(r"{}\System32;{}", sys_root, sys_root)),
+        (
+            "PATH".into(),
+            std::env::join_paths(&search_dirs)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| format!(r"{}\System32;{}", sys_root, sys_root)),
+        ),
         ("HOME".into(), ws_s.clone()),
         ("USERPROFILE".into(), ws_s.clone()),
         ("TEMP".into(), ws_s.clone()),
@@ -584,7 +634,26 @@ pub(crate) fn launch_in_appcontainer(
     if let Ok(v) = std::env::var("LOCALAPPDATA") {
         env.push(("LOCALAPPDATA".into(), v));
     }
-    let out = container.run(&program, &command_line, &ws, &env, timeout)?;
+    let in_user_profile = user_profile_dir().map(|u| program.starts_with(&u)).unwrap_or(false);
+    let user_folder_note = || {
+        format!(
+            "'{}' is installed under your user folder ({}). Sandboxed commands cannot read user folders: Windows can start the program file itself, but the program cannot load its own DLLs, helper programs or data from there, so programs installed per-user (such as a per-user Git, Python or Rust install) usually fail in the sandbox. Install it for all users (for example under C:\\Program Files) to use it here.",
+            parts[0],
+            program.display()
+        )
+    };
+    let mut out = match container.run(&program, &command_line, &ws, &env, timeout) {
+        Ok(o) => o,
+        Err(e) if in_user_profile => return Err(format!("{} {}", e, user_folder_note())),
+        Err(e) => return Err(e),
+    };
+    // Process creation succeeds (the gateway opens the image), but the
+    // program then fails to load DLLs or helpers from the user folder
+    // (e.g. 0xC0000135 STATUS_DLL_NOT_FOUND, or a launcher reporting
+    // "Access is denied"). Explain the likely cause on any failure.
+    if in_user_profile && out.exit_code != Some(0) {
+        out.stderr.extend_from_slice(format!("\n{}", user_folder_note()).as_bytes());
+    }
     Ok(LaunchOutput {
         exit_code: out.exit_code,
         stdout: out.stdout,

@@ -291,6 +291,17 @@ impl AppContainer {
             if rc != 0 {
                 return Err(format!("Could not read workspace permissions for {} (error {}).", dir.display(), rc));
             }
+            if old_dacl.is_null() {
+                // A null DACL lets every process, including every
+                // AppContainer, do anything there. Adding our entry would
+                // silently replace it with a restrictive ACL instead, so
+                // refuse and let the owner fix the folder.
+                LocalFree(sd);
+                return Err(format!(
+                    "The workspace {} has no access-control list (a \"null DACL\"), which lets every program read and write it. Refusing to use it as a sandbox workspace; give it normal permissions first.",
+                    dir.display()
+                ));
+            }
             let ea = ExplicitAccessW {
                 grf_access_permissions: mask,
                 grf_access_mode: GRANT_ACCESS,
@@ -605,25 +616,47 @@ pub fn cmd_builtin_safe(arg: &str) -> bool {
     !arg.contains(['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\n', '\r'])
 }
 
-/// Find `name` (with or without `.exe`) in `dirs`. Names containing a path
-/// separator or drive prefix are used as-is if they exist.
-pub fn resolve_program(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+fn is_exe(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
+        .unwrap_or(false)
+}
+
+/// Find the program to run.
+///
+/// * A bare name (`git`, `python.exe`) is looked up only in `dirs` (built by
+///   the caller from System32, the Windows folder and the absolute entries
+///   of the gateway's PATH, never the workspace or the gateway's working
+///   directory). `.exe`/`.com` only: `.bat`/`.cmd` scripts would need
+///   cmd.exe to re-parse their arguments.
+/// * An explicit path must be absolute; a relative one would be resolved
+///   against the gateway's working directory, so it is refused.
+pub fn resolve_program(name: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
     let looks_like_path = name.contains('\\') || name.contains('/') || name.contains(':');
     if looks_like_path {
         let p = PathBuf::from(name);
-        return if p.is_file() { Some(p) } else { None };
+        if !p.is_absolute() {
+            return Err(format!("program path '{}' is relative; give a full path or a program name", name));
+        }
+        if !p.is_file() || !is_exe(&p) {
+            return Err(format!("program '{}' is not an existing .exe file", name));
+        }
+        return Ok(p);
     }
     for d in dirs {
         let direct = d.join(name);
-        if direct.extension().is_some() && direct.is_file() {
-            return Some(direct);
+        if is_exe(&direct) && direct.is_file() {
+            return Ok(direct);
         }
-        let exe = d.join(format!("{}.exe", name));
-        if exe.is_file() {
-            return Some(exe);
+        for ext in ["exe", "com"] {
+            let p = d.join(format!("{}.{}", name, ext));
+            if p.is_file() {
+                return Ok(p);
+            }
         }
     }
-    None
+    Err(format!("program '{}' was not found on PATH (System32, the Windows folder, then your PATH; the workspace is never searched)", name))
 }
 
 #[cfg(test)]
@@ -802,6 +835,118 @@ mod tests {
         .expect("launch");
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+        assert!(!profile_exists(&p));
+    }
+
+    /// git (on the auto-approved read-only list) must keep working on
+    /// Windows: resolved from PATH and actually run inside the container.
+    #[test]
+    fn git_runs_inside_appcontainer() {
+        let f = fixture();
+        let ws = std::fs::canonicalize(&f.ws).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let dirs = super::super::sandbox_search_dirs(&root, &ws);
+        let git = match resolve_program("git", &dirs) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIPPED: git is not installed on this machine ({})", e);
+                return;
+            }
+        };
+        // Control: set up a repo with an ordinary git.
+        let init = std::process::Command::new(&git).args(["init", "-q"]).current_dir(&f.ws).output().unwrap();
+        assert!(init.status.success(), "control git init failed: {}", text(&init.stderr));
+
+        let p = new_profile();
+        let ver = run(&p, SandboxMode::ReadOnly, &f.ws, &["git", "--version"]);
+        let profile_dir = super::super::user_profile_dir().unwrap();
+        if git.starts_with(&profile_dir) {
+            // Per-user Git install (as on the machine this was written on):
+            // the container cannot load Git's own helpers/DLLs from the user
+            // folder. This must fail visibly with the plain-language reason,
+            // never fall back to an unconfined run.
+            eprintln!("NOTE: git at {} is a per-user install; it cannot run inside the AppContainer", git.display());
+            assert_ne!(ver.exit_code, Some(0), "per-user git unexpectedly ran: {}", text(&ver.stdout));
+            assert!(text(&ver.stderr).contains("user folder"), "{}", text(&ver.stderr));
+            return;
+        }
+        assert_eq!(ver.exit_code, Some(0), "git --version in container: {} {}", text(&ver.stdout), text(&ver.stderr));
+        assert!(text(&ver.stdout).contains("git version"));
+
+        let p = new_profile();
+        let st = run(&p, SandboxMode::ReadOnly, &f.ws, &["git", "status", "--porcelain"]);
+        assert_eq!(st.exit_code, Some(0), "git status in container: {} {}", text(&st.stdout), text(&st.stderr));
+        assert!(text(&st.stdout).contains("inside.txt"), "{}", text(&st.stdout));
+    }
+
+    /// Bare names are never resolved from the workspace or the gateway's
+    /// working directory, and relative program paths are refused.
+    #[test]
+    fn program_lookup_never_uses_workspace_or_cwd() {
+        let f = fixture();
+        let ws = std::fs::canonicalize(&f.ws).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let sys32 = PathBuf::from(&root).join("System32");
+        std::fs::copy(sys32.join("whoami.exe"), ws.join("planted.exe")).unwrap();
+        let cwd_dir = f.outside.clone();
+        std::fs::copy(sys32.join("whoami.exe"), cwd_dir.join("cwdplanted.exe")).unwrap();
+
+        // PATH that (wrongly) lists the workspace, a subfolder of it, ".",
+        // and the working directory.
+        let sub = ws.join("bin");
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = std::env::join_paths([ws.clone(), sub, PathBuf::from("."), cwd_dir.clone()]).unwrap();
+        let dirs = super::super::search_dirs_from(&root, &ws, &path, Some(&cwd_dir));
+        assert!(dirs.iter().all(|d| !d.starts_with(&ws)), "{:?}", dirs);
+        assert!(dirs.iter().all(|d| d != &std::fs::canonicalize(&cwd_dir).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap()));
+        assert!(resolve_program("planted", &dirs).is_err());
+        assert!(resolve_program("cwdplanted", &dirs).is_err());
+        assert!(resolve_program(r".\planted.exe", &dirs).is_err(), "relative paths must be refused");
+        // A relative path that DOES exist relative to the gateway's working
+        // directory (climbing to System32 on the same drive) is refused too.
+        let cwd = std::env::current_dir().unwrap();
+        let depth = cwd.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+        let rel = format!("{}{}", r"..\".repeat(depth), r"Windows\System32\whoami.exe");
+        if cwd.join(&rel).is_file() {
+            assert!(resolve_program(&rel, &dirs).is_err(), "relative path {} was accepted", rel);
+        }
+        assert!(resolve_program("whoami", &dirs).is_ok());
+
+        let p = new_profile();
+        let res = launch_in_appcontainer(&p, true, &SandboxMode::ReadOnly, &f.ws, &["planted"], T);
+        assert!(res.is_err(), "bare name resolved from the workspace");
+        assert!(!profile_exists(&p));
+    }
+
+    /// A program started from the user folder that fails gets the
+    /// plain-language user-folder explanation appended to its error output.
+    #[test]
+    fn user_folder_program_failure_says_why() {
+        let f = fixture(); // lives under %TEMP%, inside the user profile
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let exe = f.outside.join("tool.exe");
+        std::fs::copy(PathBuf::from(&root).join(r"System32\whoami.exe"), &exe).unwrap();
+        let exe_s = std::fs::canonicalize(&exe).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap().to_string_lossy().to_string();
+
+        let p = new_profile();
+        let out = launch_in_appcontainer(&p, true, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], T).expect("launch");
+        assert_ne!(out.exit_code, Some(0));
+        assert!(text(&out.stderr).contains("user folder"), "{}", text(&out.stderr));
+        assert!(!profile_exists(&p));
+    }
+    #[test]
+    fn null_dacl_workspace_is_refused() {
+        let f = fixture();
+        let ws_w = wide(f.ws.as_os_str());
+        let rc = unsafe {
+            SetNamedSecurityInfoW(ws_w.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+        };
+        assert_eq!(rc, 0, "could not set a null DACL on the temp workspace");
+        let p = new_profile();
+        let res = launch_in_appcontainer(&p, true, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "x"], T);
+        let err = res.expect_err("null-DACL workspace must be refused");
+        assert!(err.contains("null DACL"), "{}", err);
+        assert!(!f.ws.join("x").exists());
         assert!(!profile_exists(&p));
     }
 
