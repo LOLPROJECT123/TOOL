@@ -21,6 +21,9 @@ pub struct GatewayConfig {
     /// Live pricing-catalog sync is opt-in (HARNESS_PRICING_SYNC=1).
     /// Default off: no phone-home on startup.
     pub pricing_sync_enabled: bool,
+    /// Honest label of the active OS keychain backend for BYOK provider keys
+    /// (e.g. "windows_credential_manager", "macos_keychain", "linux_secret_service", or "memory_only_fallback").
+    pub keychain_backend: String,
 }
 
 impl Default for GatewayConfig {
@@ -52,6 +55,9 @@ impl Default for GatewayConfig {
             auth_token,
             auth_token_source: auth_token_source.to_string(),
             pricing_sync_enabled,
+            keychain_backend: crate::providers::keychain::default_keychain_backend()
+                .label()
+                .to_string(),
         }
     }
 }
@@ -59,5 +65,19 @@ impl Default for GatewayConfig {
 impl GatewayConfig {
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialized_config_never_contains_auth_token_or_secrets() {
+        let mut cfg = GatewayConfig::default();
+        cfg.auth_token = "super-secret-auth-token-12345".into();
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("super-secret-auth-token-12345"));
+        assert!(json.contains("keychain_backend"));
     }
 }

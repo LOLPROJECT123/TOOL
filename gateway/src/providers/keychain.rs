@@ -1,0 +1,391 @@
+use anyhow::{anyhow, Result};
+use std::collections::HashMap;
+use std::process::Command;
+#[cfg(not(target_os = "windows"))]
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
+
+pub const KEYCHAIN_SERVICE_NAME: &str = "harness-byok";
+
+/// Build a sanitized `std::process::Command` with `env_clear()` applied so provider API keys
+/// and other sensitive environment variables can NEVER leak into spawned child processes.
+pub fn sanitized_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let safe_path = format!(r"{}\System32;{}", sys_root, sys_root);
+        cmd.env("SystemRoot", sys_root);
+        cmd.env("PATH", safe_path);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    cmd
+}
+
+/// Pluggable OS keychain backend for BYOK provider API keys.
+pub trait KeychainBackend: Send + Sync {
+    /// Honest human-readable label of the active storage backend.
+    fn label(&self) -> &'static str;
+    /// True if secrets persist across process restarts in a real OS keychain.
+    fn is_persistent(&self) -> bool;
+    fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()>;
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>>;
+    fn delete_secret(&self, service: &str, account: &str) -> Result<()>;
+}
+
+/// Clearly-labeled in-memory fallback when no OS keychain is available.
+#[derive(Default)]
+pub struct MemoryFallbackKeychain {
+    store: RwLock<HashMap<(String, String), String>>,
+}
+
+impl KeychainBackend for MemoryFallbackKeychain {
+    fn label(&self) -> &'static str {
+        "memory_only_fallback"
+    }
+
+    fn is_persistent(&self) -> bool {
+        false
+    }
+
+    fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+        self.store
+            .write()
+            .unwrap()
+            .insert((service.to_string(), account.to_string()), secret.to_string());
+        Ok(())
+    }
+
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+        Ok(self
+            .store
+            .read()
+            .unwrap()
+            .get(&(service.to_string(), account.to_string()))
+            .cloned())
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
+        self.store
+            .write()
+            .unwrap()
+            .remove(&(service.to_string(), account.to_string()));
+        Ok(())
+    }
+}
+
+/// Windows Credential Manager backend via direct `advapi32.dll` FFI (zero external crates).
+#[cfg(target_os = "windows")]
+pub struct WindowsCredentialManager;
+
+#[cfg(target_os = "windows")]
+mod win_cred {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    const ERROR_NOT_FOUND: u32 = 1168;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        type_: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: FileTime,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
+        fn CredReadW(
+            target_name: *const u16,
+            type_: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
+        fn CredFree(buffer: *mut c_void);
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn target_name(service: &str, account: &str) -> Vec<u16> {
+        to_wide(&format!("{}:{}", service, account))
+    }
+
+    impl KeychainBackend for WindowsCredentialManager {
+        fn label(&self) -> &'static str {
+            "windows_credential_manager"
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+
+        fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+            let mut target = target_name(service, account);
+            let mut user = to_wide(account);
+            let mut blob = secret.as_bytes().to_vec();
+            let cred = CredentialW {
+                flags: 0,
+                type_: CRED_TYPE_GENERIC,
+                target_name: target.as_mut_ptr(),
+                comment: ptr::null_mut(),
+                last_written: FileTime {
+                    dw_low_date_time: 0,
+                    dw_high_date_time: 0,
+                },
+                credential_blob_size: blob.len() as u32,
+                credential_blob: blob.as_mut_ptr(),
+                persist: CRED_PERSIST_LOCAL_MACHINE,
+                attribute_count: 0,
+                attributes: ptr::null_mut(),
+                target_alias: ptr::null_mut(),
+                user_name: user.as_mut_ptr(),
+            };
+            let ok = unsafe { CredWriteW(&cred, 0) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(anyhow!("CredWriteW failed with Win32 error {}", err));
+            }
+            Ok(())
+        }
+
+        fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+            let target = target_name(service, account);
+            let mut pcred: *mut CredentialW = ptr::null_mut();
+            let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut pcred) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NOT_FOUND {
+                    return Ok(None);
+                }
+                return Err(anyhow!("CredReadW failed with Win32 error {}", err));
+            }
+            let secret = unsafe {
+                let c = &*pcred;
+                let slice = if c.credential_blob.is_null() || c.credential_blob_size == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(c.credential_blob, c.credential_blob_size as usize)
+                };
+                let s = String::from_utf8_lossy(slice).to_string();
+                CredFree(pcred as *mut c_void);
+                s
+            };
+            Ok(Some(secret))
+        }
+
+        fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
+            let target = target_name(service, account);
+            let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NOT_FOUND {
+                    return Ok(());
+                }
+                return Err(anyhow!("CredDeleteW failed with Win32 error {}", err));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// macOS Keychain backend using `/usr/bin/security` with `env_clear()`.
+#[cfg(target_os = "macos")]
+pub struct MacosKeychain;
+
+#[cfg(target_os = "macos")]
+impl KeychainBackend for MacosKeychain {
+    fn label(&self) -> &'static str {
+        "macos_keychain"
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
+
+    fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+        let status = sanitized_command("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                service,
+                "-a",
+                account,
+                "-w",
+                secret,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(anyhow!("macOS security add-generic-password failed"));
+        }
+        Ok(())
+    }
+
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+        let out = sanitized_command("/usr/bin/security")
+            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(s))
+        }
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
+        let _ = sanitized_command("/usr/bin/security")
+            .args(["delete-generic-password", "-s", service, "-a", account])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+}
+
+/// Linux Secret Service backend using `secret-tool` with `env_clear()`.
+#[cfg(target_os = "linux")]
+pub struct LinuxSecretService;
+
+#[cfg(target_os = "linux")]
+impl KeychainBackend for LinuxSecretService {
+    fn label(&self) -> &'static str {
+        "linux_secret_service"
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
+
+    fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+        use std::io::Write;
+        let mut child = sanitized_command("secret-tool")
+            .args([
+                "store",
+                "--label",
+                &format!("{} ({})", service, account),
+                "service",
+                service,
+                "account",
+                account,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(secret.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(anyhow!("secret-tool store failed"));
+        }
+        Ok(())
+    }
+
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+        let out = sanitized_command("secret-tool")
+            .args(["lookup", "service", service, "account", account])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(s))
+        }
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
+        let _ = sanitized_command("secret-tool")
+            .args(["clear", "service", service, "account", account])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+}
+
+/// Select the best available OS keychain backend, falling back cleanly to a clearly-labeled
+/// in-memory store when no OS keychain is reachable.
+pub fn default_keychain_backend() -> Arc<dyn KeychainBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(WindowsCredentialManager)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if std::path::Path::new("/usr/bin/security").exists() {
+            Arc::new(MacosKeychain)
+        } else {
+            Arc::new(MemoryFallbackKeychain::default())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_secret_tool = sanitized_command("secret-tool")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_secret_tool {
+            Arc::new(LinuxSecretService)
+        } else {
+            Arc::new(MemoryFallbackKeychain::default())
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Arc::new(MemoryFallbackKeychain::default())
+    }
+}
