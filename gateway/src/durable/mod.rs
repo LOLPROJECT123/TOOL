@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
@@ -625,7 +624,7 @@ impl DurableStore {
         event_count: usize,
         workspace_path: &Path,
     ) -> Result<RewindCheckpoint> {
-        let git_head = Command::new("git")
+        let git_head = crate::sandbox::scrubbed_host_command("git")
             .arg("-C")
             .arg(workspace_path)
             .args(["rev-parse", "--short", "HEAD"])
@@ -635,7 +634,7 @@ impl DurableStore {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
         // `git stash create` captures dirty working tree state non-destructively without touching HEAD/stash list!
-        let git_tree_ref = Command::new("git")
+        let git_tree_ref = crate::sandbox::scrubbed_host_command("git")
             .arg("-C")
             .arg(workspace_path)
             .args(["stash", "create", label])
