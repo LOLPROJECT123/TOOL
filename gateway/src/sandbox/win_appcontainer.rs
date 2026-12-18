@@ -44,6 +44,8 @@ const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const SDDL_REVISION_1: u32 = 1;
+const ACL_REVISION_DS: u32 = 4;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 3;
 const TRUSTEE_IS_SID: u32 = 0;
 const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
@@ -176,6 +178,8 @@ extern "system" {
         sacl: *mut c_void,
     ) -> u32;
     fn GetAclInformation(acl: *mut c_void, info: *mut c_void, len: u32, class: u32) -> Bool;
+    fn InitializeAcl(acl: *mut c_void, len: u32, revision: u32) -> Bool;
+    fn AddAce(acl: *mut c_void, revision: u32, start_index: u32, ace_list: *const c_void, len: u32) -> Bool;
     fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> Bool;
     fn EqualSid(a: Psid, b: Psid) -> Bool;
     fn ConvertSidToStringSidW(sid: Psid, out: *mut *mut u16) -> Bool;
@@ -222,6 +226,8 @@ extern "system" {
     fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> Bool;
     fn CloseHandle(handle: Handle) -> Bool;
     fn GetLastError() -> u32;
+    fn CreateMutexW(attrs: *const c_void, initial_owner: Bool, name: *const u16) -> Handle;
+    fn ReleaseMutex(mutex: Handle) -> Bool;
 }
 
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -260,16 +266,47 @@ pub const RUN_PREFIX: &str = "harnessd.run.";
 /// Removed at startup by `cleanup_legacy_profiles`.
 pub const LEGACY_NAMES: [&str; 2] = ["harnessd.sandbox.readonly", "harnessd.sandbox.workspace"];
 
-/// Serializes every DACL read-modify-write this process does. Without it,
-/// two concurrent runs can both read the same old DACL and then each write
-/// it back with only their own change, dropping the other run's grant or
-/// restoring an entry the other run had just removed.
-static ACL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Name of the session-wide mutex that serializes every DACL
+/// read-modify-write done by any harnessd process of this user session.
+/// Without it, two runs (in one gateway, or in two gateways sharing a data
+/// folder) can both read the same old DACL and then each write it back with
+/// only their own change, dropping the other run's grant or restoring an
+/// entry the other run had just removed. A Windows mutex is owned per
+/// thread, so it serializes threads of one process as well, and Windows
+/// releases it (as "abandoned") if the owning process dies.
+const ACL_MUTEX_NAME: &str = "Local\\harnessd.sandbox.acl.v1";
+const WAIT_ABANDONED: u32 = 0x0000_0080;
+const ACL_LOCK_WAIT_MS: u32 = 120_000;
 
-fn acl_lock() -> std::sync::MutexGuard<'static, ()> {
-    // A panic while holding the lock cannot leave a half-written DACL (each
-    // change is one SetNamedSecurityInfoW call), so poisoning is ignored.
-    ACL_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+pub(crate) struct AclLock(Handle);
+
+impl Drop for AclLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn acl_lock() -> Result<AclLock, String> {
+    let name = wide_str(ACL_MUTEX_NAME);
+    let h = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+    if h.is_null() {
+        return Err(format!("Could not open the sandbox permission lock (error {}).", unsafe { GetLastError() }));
+    }
+    match unsafe { WaitForSingleObject(h, ACL_LOCK_WAIT_MS) } {
+        // Abandoned: a previous owner died. Each change is a single
+        // SetNamedSecurityInfoW call, and crash recovery re-checks the
+        // whole tree, so taking the lock over is safe.
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(AclLock(h)),
+        other => {
+            unsafe {
+                CloseHandle(h);
+            }
+            Err(format!("Timed out waiting for the sandbox permission lock (wait result {}).", other))
+        }
+    }
 }
 
 /// A fresh, unpredictable profile name: `harnessd.run.` + a random v4 UUID
@@ -332,6 +369,17 @@ fn read_dacl(dir: &Path) -> Result<Dacl, u32> {
         return Err(rc);
     }
     Ok(d)
+}
+
+/// For a tree walk: None if `p` is gone or is a reparse point (junction,
+/// symbolic link), which is never followed or changed; else Some(is_dir).
+fn plain_item(p: &Path) -> Option<bool> {
+    use std::os::windows::fs::MetadataExt;
+    let md = std::fs::symlink_metadata(p).ok()?;
+    if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    Some(md.is_dir())
 }
 
 /// True if `dacl` has an access-allowed or access-denied ACE (explicit or
@@ -486,7 +534,7 @@ impl AppContainer {
         if write {
             mask |= FILE_GENERIC_WRITE | DELETE;
         }
-        let _lock = acl_lock();
+        let _lock = acl_lock()?;
         let d = read_dacl(dir).map_err(|rc| format!("Could not read workspace permissions for {} (error {}).", dir.display(), rc))?;
         if d.dacl.is_null() {
             // A null DACL lets every process, including every AppContainer,
@@ -505,7 +553,7 @@ impl AppContainer {
     /// inheritance, the copies below it). Nothing else in the DACL changes.
     /// Returns Ok(false) if there was nothing to remove or `dir` is gone.
     pub fn revoke_dir(&self, dir: &Path) -> Result<bool, String> {
-        let _lock = acl_lock();
+        let _lock = acl_lock()?;
         let d = match read_dacl(dir) {
             Ok(d) => d,
             Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_PATH_NOT_FOUND) => return Ok(false),
@@ -516,6 +564,129 @@ impl AppContainer {
         }
         self.modify_dacl(dir, REVOKE_ACCESS, 0, &d)?;
         Ok(true)
+    }
+
+    /// Remove every ACE for this SID from `root` and from every item below
+    /// it, then check that none is left. Unlike `revoke_dir`, this does not
+    /// rely on the root still carrying the entry or on inheritance
+    /// propagation having finished: if a gateway died (or propagation
+    /// failed) part-way, inherited copies can be left on child items while
+    /// the root has none. Items are visited top-down, and each item's DACL is
+    /// read just before it is changed, so an item already fixed by its
+    /// parent's propagation is not written again.
+    ///
+    /// Reparse points (junctions, symbolic links) are neither followed nor
+    /// changed, so this never reaches outside `root`.
+    ///
+    /// Ok(n): n items were changed and nothing for this SID remains.
+    /// Err: something could not be read or changed, or an entry remains.
+    pub fn remove_from_tree(&self, root: &Path) -> Result<usize, String> {
+        let _lock = acl_lock()?;
+        let mut changed = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
+        while let Some(p) = queue.pop_front() {
+            let Some(is_dir) = plain_item(&p) else { continue };
+            match read_dacl(&p) {
+                Ok(d) => {
+                    if unsafe { dacl_has_sid(d.dacl, self.sid) } {
+                        match self.write_without_sid(&p, &d) {
+                            Ok(()) => changed += 1,
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                }
+                Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_PATH_NOT_FOUND) => continue,
+                Err(rc) => errors.push(format!("Could not read permissions of {} (error {}).", p.display(), rc)),
+            }
+            if is_dir {
+                match std::fs::read_dir(&p) {
+                    Ok(rd) => queue.extend(rd.flatten().map(|e| e.path())),
+                    Err(e) => errors.push(format!("Could not list {}: {}", p.display(), e)),
+                }
+            }
+        }
+        let left = self.items_with_sid(root);
+        if !left.is_empty() {
+            errors.push(format!(
+                "{} item(s) still carry an entry for this sandbox run, first: {}",
+                left.len(),
+                left[0].display()
+            ));
+        }
+        if errors.is_empty() {
+            Ok(changed)
+        } else {
+            Err(errors.join(" "))
+        }
+    }
+
+    /// Every item under `root` (root included, reparse points skipped) whose
+    /// DACL has an ACE for this SID, or that could not be checked.
+    pub fn items_with_sid(&self, root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            let Some(is_dir) = plain_item(&p) else { continue };
+            match read_dacl(&p) {
+                Ok(d) if unsafe { dacl_has_sid(d.dacl, self.sid) } => out.push(p.clone()),
+                Ok(_) | Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_PATH_NOT_FOUND) => {}
+                Err(_) => out.push(p.clone()),
+            }
+            if is_dir {
+                match std::fs::read_dir(&p) {
+                    Ok(rd) => stack.extend(rd.flatten().map(|e| e.path())),
+                    Err(_) => out.push(p.clone()),
+                }
+            }
+        }
+        out
+    }
+
+    /// Rewrite `path`'s DACL with every ACE for this SID left out (explicit
+    /// and inherited). SetNamedSecurityInfoW recomputes the inherited part
+    /// from the parent and propagates to children.
+    fn write_without_sid(&self, path: &Path, d: &Dacl) -> Result<(), String> {
+        unsafe {
+            let mut info = [0u32; 3];
+            if GetAclInformation(d.dacl, info.as_mut_ptr() as *mut c_void, 12, ACL_SIZE_INFORMATION_CLASS) == 0 {
+                return Err(format!("Could not inspect the permissions of {}.", path.display()));
+            }
+            let size = info[1].max(8);
+            // u32 storage keeps the ACL 4-byte aligned.
+            let mut buf = vec![0u32; (size as usize + 3) / 4];
+            let acl = buf.as_mut_ptr() as *mut c_void;
+            if InitializeAcl(acl, size, ACL_REVISION_DS) == 0 {
+                return Err(format!("Could not build an ACL for {} (error {}).", path.display(), GetLastError()));
+            }
+            for i in 0..info[0] {
+                let mut ace: *mut c_void = ptr::null_mut();
+                if GetAce(d.dacl, i, &mut ace) == 0 || ace.is_null() {
+                    return Err(format!("Could not read entry {} of {}.", i, path.display()));
+                }
+                let ace_type = *(ace as *const u8);
+                let ace_size = *((ace as *const u8).add(2) as *const u16) as u32;
+                let ours = (ace_type == ACCESS_ALLOWED_ACE_TYPE || ace_type == ACCESS_DENIED_ACE_TYPE)
+                    && EqualSid((ace as *mut u8).add(8) as Psid, self.sid) != 0;
+                if !ours && AddAce(acl, ACL_REVISION_DS, u32::MAX, ace, ace_size) == 0 {
+                    return Err(format!("Could not copy entry {} of {} (error {}).", i, path.display(), GetLastError()));
+                }
+            }
+            let wpath = wide(path.as_os_str());
+            let rc = SetNamedSecurityInfoW(
+                wpath.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl,
+                ptr::null_mut(),
+            );
+            if rc != 0 {
+                return Err(format!("Could not change the permissions of {} (error {}).", path.display(), rc));
+            }
+        }
+        Ok(())
     }
 
     /// True if `dir`'s DACL currently has an ACE for this SID.
@@ -742,45 +913,65 @@ pub fn delete_profile(name: &str) -> bool {
 
 const JOURNAL_HEADER: &str = "harnessd-sandbox-run v1";
 
+/// Share mode for journal entries: other processes may delete the file but
+/// not open it for reading or writing. So an open handle on an entry is a
+/// liveness lock: while the owning gateway holds it, `recover_stale_runs`
+/// in any other process gets a sharing violation and leaves the run alone.
+/// Windows closes the handle when the process exits or is killed, which
+/// releases the lock.
+const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
 /// One sandboxed run's AppContainer identity, from creation to cleanup.
 ///
 /// Before the profile is created, a journal entry `<name>.run` recording
-/// the workspace is written to `journal_dir`. When the scope ends (normal
+/// the workspace is written to `journal_dir`, and the handle to it stays
+/// open (and locked) until cleanup is over. When the scope ends (normal
 /// exit, error, timeout or panic) the workspace ACE is removed, the profile
 /// is deleted, and only then the journal entry is removed. If the gateway
-/// dies before that, `recover_stale_runs` finishes the cleanup at the next
-/// start from the journal entry.
+/// dies before that, the lock is released by Windows, and
+/// `recover_stale_runs` finishes the cleanup at the next start.
 pub struct RunScope {
     container: AppContainer,
     ws: PathBuf,
     journal_entry: PathBuf,
+    journal_lock: Option<std::fs::File>,
     granted: bool,
     done: bool,
 }
 
 impl RunScope {
-    /// Journal the run, then create its profile. Fails closed.
+    /// Journal the run (and lock the entry), then create its profile.
+    /// Fails closed.
     pub fn begin(journal_dir: &Path, name: &str, ws: &Path) -> Result<Self, String> {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
         if !is_run_name(name) {
             return Err(format!("'{}' is not a sandbox run name", name));
         }
         std::fs::create_dir_all(journal_dir)
             .map_err(|e| format!("Could not create the sandbox run journal {}: {}", journal_dir.display(), e))?;
         let entry = journal_dir.join(format!("{}.run", name));
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&entry)
-                .map_err(|e| format!("Could not record the sandbox run in {}: {}", entry.display(), e))?;
-            let body = format!("{}\n{}\n", JOURNAL_HEADER, ws.display());
-            f.write_all(body.as_bytes())
-                .and_then(|_| f.sync_all())
-                .map_err(|e| format!("Could not record the sandbox run in {}: {}", entry.display(), e))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(&entry)
+            .map_err(|e| format!("Could not record the sandbox run in {}: {}", entry.display(), e))?;
+        let body = format!("{}\n{}\n", JOURNAL_HEADER, ws.display());
+        if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&entry);
+            return Err(format!("Could not record the sandbox run in {}: {}", entry.display(), e));
         }
         match AppContainer::create_new(name) {
-            Ok(container) => Ok(Self { container, ws: ws.to_path_buf(), journal_entry: entry, granted: false, done: false }),
+            Ok(container) => Ok(Self {
+                container,
+                ws: ws.to_path_buf(),
+                journal_entry: entry,
+                journal_lock: Some(f),
+                granted: false,
+                done: false,
+            }),
             Err(e) => {
                 // Nothing of ours exists yet (an existing profile is not ours).
                 let _ = std::fs::remove_file(&entry);
@@ -802,15 +993,28 @@ impl RunScope {
     }
 
     /// Remove the ACE, delete the profile, then drop the journal entry.
-    /// Idempotent. On error the journal entry is kept for the next start.
+    /// Idempotent. On error the journal entry is kept (and unlocked when
+    /// the scope is dropped) for the next start's recovery.
     pub fn finish(&mut self) -> Result<(), String> {
         if self.done {
             return Ok(());
         }
         let mut errors = Vec::new();
         if self.granted {
-            if let Err(e) = self.container.revoke_dir(&self.ws) {
-                errors.push(e);
+            // Remove the root entry; inheritance propagation removes the
+            // copies below. Propagation was observed to skip children it
+            // cannot change WITHOUT reporting an error (see
+            // `incomplete_removal_keeps_journal_entry`), so the result is
+            // always verified by reading the tree, and anything left is
+            // removed item by item.
+            let fast = self.container.revoke_dir(&self.ws);
+            if fast.is_err() || !self.container.items_with_sid(&self.ws).is_empty() {
+                if let Err(e) = self.container.remove_from_tree(&self.ws) {
+                    errors.push(match fast {
+                        Err(f) => format!("{} Tree cleanup: {}", f, e),
+                        Ok(_) => e,
+                    });
+                }
             }
         }
         if !delete_profile(&self.container.name) {
@@ -819,9 +1023,21 @@ impl RunScope {
         if !errors.is_empty() {
             return Err(errors.join(" "));
         }
+        // Removed while still locked, so no other process can see the entry
+        // in an unlocked state before it is gone.
         let _ = std::fs::remove_file(&self.journal_entry);
+        self.journal_lock = None;
         self.done = true;
         Ok(())
+    }
+
+    /// Test hook: behave as if the gateway process died right now. The
+    /// journal lock is released (as Windows does on process exit) and no
+    /// cleanup code runs.
+    #[cfg(test)]
+    pub fn simulate_crash(mut self) {
+        self.journal_lock = None;
+        std::mem::forget(self);
     }
 }
 
@@ -833,16 +1049,21 @@ impl Drop for RunScope {
     }
 }
 
-/// Finish cleanup for runs a previous gateway process did not complete
-/// (crash, kill, power loss). Only journal entries named
-/// `harnessd.run.<32 hex>.run` with the expected header are acted on; for
-/// each, the ACEs for that exact SID are removed from the recorded folder,
-/// the profile is deleted, and the entry is removed. Anything else in the
-/// journal folder, other ACEs, and other profiles are left alone.
+/// Finish cleanup for runs whose gateway process is gone (crash, kill,
+/// power loss). Only journal entries named `harnessd.run.<32 hex>.run` with
+/// the expected header are considered, and only when no live process holds
+/// the entry's lock: a run of another gateway that is still running is left
+/// alone. For each stale run, every ACE for that exact SID is removed from
+/// the recorded folder and everything below it (not relying on the root
+/// still having one), the result is verified, the profile is deleted, and
+/// only then the entry is removed. If anything is left, the entry stays for
+/// the next attempt. Anything else in the journal folder, other ACEs, and
+/// other profiles are left alone.
 ///
-/// Must be called before this process starts any run that uses
-/// `journal_dir`. Returns one line per action, for the log.
+/// Returns one line per entry looked at, for the log.
 pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
     let mut log = Vec::new();
     let Ok(rd) = std::fs::read_dir(journal_dir) else { return log };
     for entry in rd.flatten() {
@@ -852,13 +1073,24 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
         if !is_run_name(name) || !path.is_file() {
             continue;
         }
-        let body = match std::fs::read_to_string(&path) {
-            Ok(b) => b,
+        // Taking the same lock a live run holds; kept until this entry is
+        // dealt with, so two recovering gateways cannot work on it at once.
+        let mut lock = match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                log.push(format!("{}: in use by a running gateway, left alone", name));
+                continue;
+            }
             Err(e) => {
                 log.push(format!("{}: unreadable journal entry, left in place ({})", name, e));
                 continue;
             }
         };
+        let mut body = String::new();
+        if let Err(e) = lock.read_to_string(&mut body) {
+            log.push(format!("{}: unreadable journal entry, left in place ({})", name, e));
+            continue;
+        }
         let mut lines = body.lines();
         let (Some(JOURNAL_HEADER), Some(ws)) = (lines.next(), lines.next()) else {
             log.push(format!("{}: journal entry not in the expected format, left in place", name));
@@ -872,25 +1104,26 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
                 continue;
             }
         };
-        let revoked = container.revoke_dir(&ws);
+        let removed = container.remove_from_tree(&ws);
         let deleted = delete_profile(name);
-        match (&revoked, deleted) {
-            (Ok(r), true) => {
+        match (&removed, deleted) {
+            (Ok(n), true) => {
                 let _ = std::fs::remove_file(&path);
-                log.push(format!("{}: cleaned up (workspace entry {})", name, if *r { "removed" } else { "already gone" }));
+                log.push(format!("{}: cleaned up ({} item(s) changed)", name, n));
             }
             _ => log.push(format!(
-                "{}: cleanup incomplete, will retry next start (ACL: {:?}, profile deleted: {})",
-                name, revoked, deleted
+                "{}: cleanup incomplete, entry kept, will retry next start (ACL: {:?}, profile deleted: {})",
+                name, removed, deleted
             )),
         }
+        drop(lock);
     }
     log
 }
 
-/// Remove what the old fixed-name profiles left: their ACEs on `ws` (only
-/// ACEs for exactly those SIDs) and the profiles themselves. Profiles are
-/// deleted only after their ACE is confirmed gone from `ws`.
+/// Remove what the old fixed-name profiles left: their ACEs on `ws` and
+/// everything below it (only ACEs for exactly those SIDs) and the profiles
+/// themselves.
 pub fn cleanup_legacy_profiles(names: &[&str], ws: &Path) -> Vec<String> {
     let mut log = Vec::new();
     for name in names {
@@ -901,10 +1134,10 @@ pub fn cleanup_legacy_profiles(names: &[&str], ws: &Path) -> Vec<String> {
                 continue;
             }
         };
-        match container.revoke_dir(ws) {
-            Ok(removed) => {
-                if removed {
-                    log.push(format!("{}: removed its entry from {}", name, ws.display()));
+        match container.remove_from_tree(ws) {
+            Ok(changed) => {
+                if changed > 0 {
+                    log.push(format!("{}: removed its entry from {} ({} item(s))", name, ws.display(), changed));
                 }
                 if !delete_profile(name) {
                     log.push(format!("{}: could not delete the old profile", name));
@@ -1380,7 +1613,7 @@ mod tests {
         let mut scope = RunScope::begin(journal.path(), &p, &f.ws).unwrap();
         scope.grant(true).unwrap();
         let sid = scope.container().sid_string();
-        std::mem::forget(scope);
+        scope.simulate_crash();
         assert!(profile_exists(&p));
         assert!(tree_sddl(&f.ws).values().any(|s| s.contains(&sid)));
 
@@ -1436,6 +1669,375 @@ mod tests {
         assert!(delete_profile(&keep_name));
         assert_eq!(tree_sddl(&f.ws), original);
         assert!(LEGACY_NAMES.iter().all(|n| !is_run_name(n)));
+    }
+
+    // ---- Cross-process and partial-cleanup tests ----------------------
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            len: *mut u32,
+        ) -> Bool;
+        fn SetFileSecurityW(path: *const u16, info: u32, sd: *mut c_void) -> Bool;
+    }
+
+    /// Set `path`'s DACL to exactly `sddl` with the low-level call that does
+    /// NOT propagate anything to children (to build partial states).
+    fn set_dacl_raw(path: &Path, sddl: &str) {
+        let w = wide_str(sddl);
+        let wp = wide(path.as_os_str());
+        unsafe {
+            let mut sd: *mut c_void = ptr::null_mut();
+            assert!(ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut()) != 0, "bad SDDL {}", sddl);
+            let ok = SetFileSecurityW(wp.as_ptr(), DACL_SECURITY_INFORMATION, sd);
+            LocalFree(sd);
+            assert!(ok != 0, "SetFileSecurityW({}) failed: {}", path.display(), GetLastError());
+        }
+    }
+
+    /// Drop `sid`'s ACEs from `path` only, leaving inherited copies below
+    /// it in place: the state a crash or a failed propagation can leave.
+    fn strip_sid_from_item_only(path: &Path, sid: &str) {
+        let full = dacl_sddl(path).unwrap();
+        let mut out = String::new();
+        let mut rest = full.as_str();
+        while let Some(i) = rest.find('(') {
+            out.push_str(&rest[..i]);
+            let j = rest[i..].find(')').unwrap() + i;
+            let ace = &rest[i..=j];
+            if !ace.ends_with(&format!(";{})", sid)) {
+                out.push_str(ace);
+            }
+            rest = &rest[j + 1..];
+        }
+        out.push_str(rest);
+        set_dacl_raw(path, &out);
+    }
+
+    const CHILD_ENV: &str = "HARNESSD_TEST_CHILD";
+
+    /// Not a test by itself: other tests start the test binary again with
+    /// this test selected and HARNESSD_TEST_CHILD set, to act as a second
+    /// gateway process.
+    #[test]
+    #[ignore = "helper; only run as a child process by other tests"]
+    fn child_process_helper() {
+        use std::io::Write;
+        let Ok(role) = std::env::var(CHILD_ENV) else { return };
+        let journal = PathBuf::from(std::env::var("HARNESSD_TEST_JOURNAL").unwrap_or_default());
+        let ws = PathBuf::from(std::env::var("HARNESSD_TEST_WS").unwrap_or_default());
+        match role.as_str() {
+            "recover" => {
+                for l in recover_stale_runs(&journal) {
+                    println!("LOG {}", l);
+                }
+            }
+            "hold_run" => {
+                let name = new_run_name();
+                let mut s = RunScope::begin(&journal, &name, &ws).unwrap();
+                s.grant(true).unwrap();
+                println!("READY {}", name);
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_secs(120));
+                drop(s);
+            }
+            "hammer" => {
+                let go = PathBuf::from(std::env::var("HARNESSD_TEST_GO").unwrap());
+                while !go.exists() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let deadline = Instant::now() + Duration::from_millis(2000);
+                let (mut anomalies, mut iters) = (0, 0);
+                while Instant::now() < deadline {
+                    let n = new_run_name();
+                    let c = AppContainer::create_new(&n).unwrap();
+                    c.grant_dir(&ws, true).unwrap();
+                    if !c.is_granted_on(&ws) {
+                        anomalies += 1;
+                    }
+                    c.revoke_dir(&ws).unwrap();
+                    if c.is_granted_on(&ws) {
+                        anomalies += 1;
+                    }
+                    delete_profile(&n);
+                    iters += 1;
+                }
+                println!("RESULT {} {}", anomalies, iters);
+            }
+            other => panic!("unknown child role {}", other),
+        }
+    }
+
+    fn child(role: &str, journal: &Path, ws: &Path, extra: &[(&str, &Path)]) -> std::process::Command {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "sandbox::win_appcontainer::tests::child_process_helper", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, role)
+            .env("HARNESSD_TEST_JOURNAL", journal)
+            .env("HARNESSD_TEST_WS", ws)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        c
+    }
+
+    fn child_output(role: &str, journal: &Path, ws: &Path) -> String {
+        let out = child(role, journal, ws, &[]).output().unwrap();
+        assert!(out.status.success(), "child {} failed", role);
+        text(&out.stdout)
+    }
+
+    /// A second gateway process starting up (its recovery runs before it
+    /// binds the port) must not touch a run that a live gateway owns, both
+    /// before the grant and while the run is active.
+    #[test]
+    fn second_gateway_recovery_leaves_live_runs_alone() {
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let original = tree_sddl(&f.ws);
+        let p = new_run_name();
+        let mut scope = RunScope::begin(&journal, &p, &f.ws).unwrap();
+        let entry = journal.join(format!("{}.run", p));
+
+        // Window between journaling and granting.
+        let out = child_output("recover", &journal, &f.ws);
+        assert!(out.contains(&format!("LOG {}: in use", p)), "{}", out);
+        assert!(entry.exists(), "second gateway removed a live run's journal entry before its grant");
+
+        scope.grant(true).unwrap();
+        let out = child_output("recover", &journal, &f.ws);
+        assert!(out.contains(&format!("LOG {}: in use", p)), "{}", out);
+        assert!(entry.exists());
+        assert!(profile_exists(&p), "second gateway deleted a live run's profile");
+        assert!(scope.container().is_granted_on(&f.ws), "second gateway removed a live run's workspace entry");
+
+        scope.finish().unwrap();
+        drop(scope);
+        assert_cleaned(&p, &f.ws);
+        assert_eq!(tree_sddl(&f.ws), original);
+    }
+
+    /// Kills the child process (and cleans up after it) even if the test
+    /// panics, so a failing test leaves no run behind.
+    struct KillOnDrop(std::process::Child, PathBuf);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = recover_stale_runs(&self.1);
+        }
+    }
+
+    /// A gateway process that is killed mid-run: while it is alive its run
+    /// is left alone; once it is gone (Windows released its lock) recovery
+    /// cleans the run up. Uses a real second process and TerminateProcess.
+    #[test]
+    fn killed_gateway_process_run_is_recovered() {
+        use std::io::BufRead;
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let original = tree_sddl(&f.ws);
+        let mut proc_ = KillOnDrop(child("hold_run", &journal, &f.ws, &[]).spawn().unwrap(), journal.clone());
+        let mut name = None;
+        for line in std::io::BufReader::new(proc_.0.stdout.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if let Some(n) = line.split("READY ").nth(1) {
+                name = Some(n.trim().to_string());
+                break;
+            }
+        }
+        let name = name.expect("child did not start a run");
+        let c = AppContainer::derive(&name).unwrap();
+        assert!(c.is_granted_on(&f.ws) && profile_exists(&name));
+
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: in use", name))), "{:?}", log);
+        assert!(c.is_granted_on(&f.ws), "recovery touched a run whose process is alive");
+
+        proc_.0.kill().unwrap();
+        proc_.0.wait().unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+        assert!(!profile_exists(&name));
+        assert!(!journal.join(format!("{}.run", name)).exists());
+        assert!(c.items_with_sid(&f.ws).is_empty());
+        assert_eq!(tree_sddl(&f.ws), original);
+    }
+
+    /// Several processes granting and revoking on one workspace at the same
+    /// time: no process ever loses its own grant or sees its revoked entry
+    /// come back, and the ACL ends where it started.
+    #[test]
+    fn concurrent_processes_do_not_lose_acl_updates() {
+        let f = lifecycle_fixture();
+        for i in 0..40 {
+            std::fs::write(f.ws.join(format!("f{}.txt", i)), "x").unwrap();
+        }
+        let journal = journal_of(&f.ws);
+        let original = acl_sddl(&f.ws);
+        let go = f.outside.join("go");
+        let kids: Vec<_> = (0..4)
+            .map(|_| child("hammer", &journal, &f.ws, &[("HARNESSD_TEST_GO", go.as_path())]).spawn().unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&go, "").unwrap();
+        let mut total_iters = 0;
+        for k in kids {
+            let out = k.wait_with_output().unwrap();
+            let s = text(&out.stdout);
+            let line = s.lines().find_map(|l| l.split("RESULT ").nth(1)).unwrap_or_else(|| panic!("child output: {}", s));
+            let nums: Vec<u32> = line.split_whitespace().take(2).map(|n| n.parse().unwrap()).collect();
+            assert_eq!(nums[0], 0, "a process lost or resurrected ACL entries ({} anomalies in {} iterations)", nums[0], nums[1]);
+            total_iters += nums[1];
+        }
+        assert!(total_iters >= 8, "too few iterations to overlap: {}", total_iters);
+        assert_eq!(acl_sddl(&f.ws), original, "ACL not restored after concurrent processes");
+    }
+
+    /// Crash after the root lost its entry but before the children did (or
+    /// propagation failed part-way): the root has no ACE, children still
+    /// have inherited copies. Recovery must still clean the whole tree.
+    #[test]
+    fn recovery_repairs_children_when_root_has_no_entry() {
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let original = tree_sddl(&f.ws);
+        let p = new_run_name();
+        let mut scope = RunScope::begin(&journal, &p, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let sid = scope.container().sid_string();
+        scope.simulate_crash();
+
+        strip_sid_from_item_only(&f.ws, &sid);
+        let c = AppContainer::derive(&p).unwrap();
+        assert!(!c.is_granted_on(&f.ws), "setup: root still has the entry");
+        let note = f.ws.join("sub").join("deeper").join("note.txt");
+        assert!(c.is_granted_on(&note) && c.is_granted_on(&f.ws.join("sub")), "setup: children lost the entry");
+
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", p))), "{:?}", log);
+        assert!(c.items_with_sid(&f.ws).is_empty(), "left: {:?}", c.items_with_sid(&f.ws));
+        assert!(!journal.join(format!("{}.run", p)).exists());
+        assert!(!profile_exists(&p));
+        let now = tree_sddl(&f.ws);
+        for (path, sddl) in &original {
+            assert_eq!(now.get(path), Some(sddl), "ACL of {} changed", path.display());
+        }
+    }
+
+    /// Ordering check, observed rather than assumed: when propagation hits
+    /// a child whose permissions cannot be changed, what does
+    /// SetNamedSecurityInfoW report, and is the root already changed? Then:
+    /// if removal cannot complete, recovery keeps the journal entry, and a
+    /// later attempt finishes once the obstacle is gone.
+    #[test]
+    fn incomplete_removal_keeps_journal_entry() {
+        // Part A: observe propagation order and error reporting.
+        let f = lifecycle_fixture();
+        let locked = f.ws.join("locked.txt");
+        std::fs::write(&locked, "x").unwrap();
+        // Nobody may change this file's permissions (deny WRITE_DAC to
+        // Everyone, owner rights limited to read), and it is not protected,
+        // so propagation would have to change it.
+        set_dacl_raw(&locked, "D:(D;;WD;;;WD)(A;;FR;;;OW)");
+        let probe_name = new_run_name();
+        let probe = AppContainer::create_new(&probe_name).unwrap();
+        let res = probe.grant_dir(&f.ws, false);
+        let root_has = probe.is_granted_on(&f.ws);
+        let sibling_has = probe.is_granted_on(&f.ws.join("sub").join("deeper").join("note.txt"));
+        let locked_has = probe.is_granted_on(&locked);
+        eprintln!(
+            "OBSERVED: grant with an unchangeable child -> result {:?}; root has entry: {}; other child has entry: {}; locked child has entry: {}",
+            res, root_has, sibling_has, locked_has
+        );
+        assert!(!locked_has, "a child that denies WRITE_DAC was changed");
+        std::fs::remove_file(&locked).unwrap();
+        probe.remove_from_tree(&f.ws).unwrap();
+        assert!(delete_profile(&probe_name));
+
+        // Part B: an entry that cannot be removed keeps the journal entry.
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let p = new_run_name();
+        let mut scope = RunScope::begin(&journal, &p, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let sid = scope.container().sid_string();
+        let stuck = f.ws.join("stuck.txt");
+        std::fs::write(&stuck, "x").unwrap();
+        set_dacl_raw(&stuck, &format!("D:P(D;;WD;;;WD)(A;;FR;;;OW)(A;;FA;;;{})", sid));
+        scope.simulate_crash();
+
+        let entry = journal.join(format!("{}.run", p));
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))), "{:?}", log);
+        assert!(entry.exists(), "journal entry removed although an entry for the SID remains");
+        let c = AppContainer::derive(&p).unwrap();
+        assert_eq!(c.items_with_sid(&f.ws), vec![stuck.clone()]);
+
+        std::fs::remove_file(&stuck).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", p))), "{:?}", log);
+        assert!(!entry.exists());
+        assert!(!profile_exists(&p));
+        assert!(c.items_with_sid(&f.ws).is_empty());
+
+        // Part C: the same obstacle during a live run's own cleanup: the
+        // run reports the failure and keeps its journal entry (unlocked once
+        // the scope is gone) instead of trusting propagation.
+        let p = new_run_name();
+        let mut scope = RunScope::begin(&journal, &p, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let sid = scope.container().sid_string();
+        set_dacl_raw(&stuck_file(&f.ws), &format!("D:P(D;;WD;;;WD)(A;;FR;;;OW)(A;;FA;;;{})", sid));
+        let err = scope.finish().expect_err("cleanup must report the entry it could not remove");
+        assert!(err.contains("still carry"), "{}", err);
+        drop(scope);
+        let entry = journal.join(format!("{}.run", p));
+        assert!(entry.exists(), "journal entry removed although cleanup did not finish");
+        std::fs::remove_file(stuck_file(&f.ws)).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", p))), "{:?}", log);
+        assert!(!entry.exists() && !profile_exists(&p));
+    }
+
+    fn stuck_file(ws: &Path) -> PathBuf {
+        let p = ws.join("stuck2.txt");
+        if !p.exists() {
+            std::fs::write(&p, "x").unwrap();
+        }
+        p
+    }
+
+    /// A junction inside the workspace (which a sandboxed command with
+    /// write access could create) must not carry the grant, or the cleanup,
+    /// to the folder it points at.
+    #[test]
+    fn junction_in_workspace_is_not_followed() {
+        let f = lifecycle_fixture();
+        let target = f.outside.join("target_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("t.txt"), "t").unwrap();
+        let link = f.ws.join("link");
+        let mk = std::process::Command::new(cmd_exe())
+            .args(["/D", "/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed: {}", text(&mk.stderr));
+        let before = tree_sddl(&target);
+        let name = new_run_name();
+        let c = AppContainer::create_new(&name).unwrap();
+        c.grant_dir(&f.ws, true).unwrap();
+        let after_grant = tree_sddl(&target);
+        c.remove_from_tree(&f.ws).unwrap();
+        assert!(delete_profile(&name));
+        assert_eq!(after_grant, before, "the grant reached through the junction");
+        assert_eq!(tree_sddl(&target), before, "cleanup changed the junction's target");
+        std::fs::remove_dir(&link).unwrap();
     }
 
     #[test]
