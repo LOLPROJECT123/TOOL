@@ -133,6 +133,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fleet/kill-switch", post(fleet_kill_switch))
         .route("/fleet/borrow", post(fleet_borrow))
         .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
+        .route("/fleet/phone/devices", get(list_phone_devices_handler))
+        .route("/fleet/phone/register", post(register_phone_device_handler))
+        .route("/fleet/phone/{device_id}/revoke", post(revoke_phone_device_handler))
+        .route("/fleet/phone/flight-approval", post(submit_flight_approval_handler))
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
         .route("/agents/playbooks/run", post(agents_run_playbook))
@@ -472,6 +476,65 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterPhoneReq {
+    display_name: String,
+    headscale_node_ip: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    ttl_secs: Option<i64>,
+}
+
+async fn list_phone_devices_handler() -> impl IntoResponse {
+    let reg = crate::fleet::phone_sessions::global_phone_registry();
+    Json(serde_json::json!({ "devices": reg.list_devices() }))
+}
+
+async fn register_phone_device_handler(Json(req): Json<RegisterPhoneReq>) -> impl IntoResponse {
+    let reg = crate::fleet::phone_sessions::global_phone_registry();
+    match reg.register_device(
+        &req.display_name,
+        &req.headscale_node_ip,
+        req.scopes,
+        req.ttl_secs.unwrap_or(86_400 * 7),
+        Utc::now().timestamp(),
+    ) {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn revoke_phone_device_handler(Path(device_id): Path<String>) -> impl IntoResponse {
+    let reg = crate::fleet::phone_sessions::global_phone_registry();
+    match reg.revoke_device(&device_id, Utc::now().timestamp()) {
+        Ok(dev) => (StatusCode::OK, Json(serde_json::json!(dev))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn submit_flight_approval_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::fleet::phone_sessions::FlightApprovalSubmission>,
+) -> impl IntoResponse {
+    let reg = crate::fleet::phone_sessions::global_phone_registry();
+    match reg.submit_flight_approval(&state.db, &req, Utc::now().timestamp()) {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
