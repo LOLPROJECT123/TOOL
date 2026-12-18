@@ -35,21 +35,46 @@ interface CatalogV2Entry {
   fit: CatalogFitEstimate;
 }
 
+interface AutotunePlanSummary {
+  recommended_engine: string;
+  recommended_model_id: string;
+  quant: string;
+  kv_cache_type: string;
+  context_tokens: number;
+  engine_flags: string[];
+  est_decode_tok_s: number;
+  speed_label: 'vendor_reported' | 'measured' | 'estimated';
+  plain_language_summary: string;
+  placement: {
+    mode: string;
+    oom_safe: boolean;
+    vram_budget_gb: number;
+  };
+}
+
 export const CatalogV2Panel: React.FC = () => {
   const [entries, setEntries] = useState<CatalogV2Entry[]>([]);
   const [usableVram, setUsableVram] = useState<number>(0);
   const [showBlocked, setShowBlocked] = useState(false);
   const [quant, setQuant] = useState('Q4_K_M');
+  const [autotune, setAutotune] = useState<AutotunePlanSummary | null>(null);
 
   const load = async (incBlocked = showBlocked, q = quant) => {
     try {
-      const res = await fetch(
-        `/api/catalog/v2?include_blocked=${incBlocked ? 'true' : 'false'}&quant=${encodeURIComponent(q)}`,
-      );
+      const [res, tuneRes] = await Promise.all([
+        fetch(
+          `/api/catalog/v2?include_blocked=${incBlocked ? 'true' : 'false'}&quant=${encodeURIComponent(q)}`,
+        ),
+        fetch('/api/autotune'),
+      ]);
       if (res.ok) {
         const d = await res.json();
         setUsableVram(d.usable_vram_gb ?? 0);
         setEntries(d.entries ?? []);
+      }
+      if (tuneRes.ok) {
+        const t = await tuneRes.json();
+        setAutotune(t.plan ?? null);
       }
     } catch {
       // gateway offline
@@ -106,6 +131,28 @@ export const CatalogV2Panel: React.FC = () => {
           </label>
         </div>
       </div>
+
+      {autotune && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: '10px 12px',
+            borderRadius: 8,
+            border: '1px solid var(--border, #2a2f3a)',
+            background: autotune.placement.oom_safe ? 'rgba(34,197,94,0.08)' : 'rgba(239,68,68,0.12)',
+            fontSize: 12,
+          }}
+        >
+          <div>
+            <strong>Autotuner ({autotune.speed_label}):</strong> {autotune.plain_language_summary}
+          </div>
+          {autotune.engine_flags.length > 0 && (
+            <div className="muted" style={{ marginTop: 4, fontFamily: 'monospace' }}>
+              Flags: {autotune.engine_flags.join(' ')}
+            </div>
+          )}
+        </div>
+      )}
 
       <div style={{ overflowX: 'auto' }}>
         <table className="data-table">
