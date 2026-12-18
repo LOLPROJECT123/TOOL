@@ -1,3 +1,5 @@
+pub mod lifecycle;
+
 use crate::db::{ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
 use anyhow::Result;
