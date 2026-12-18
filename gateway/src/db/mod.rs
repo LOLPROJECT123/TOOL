@@ -65,6 +65,59 @@ pub struct UsageRecord {
     pub created_at: String,
 }
 
+/// Length of a single-use approval code, in hex characters (32 bits).
+pub const APPROVAL_CODE_LEN: usize = 8;
+/// Wrong/expired/used codes allowed inside one lockout window before all
+/// redemption is refused.
+pub const APPROVAL_MAX_FAILED_ATTEMPTS: i64 = 5;
+/// Length of the sliding window that failed attempts are counted over, and
+/// therefore the longest a lockout lasts after the last failure.
+pub const APPROVAL_LOCKOUT_WINDOW_SECS: i64 = 15 * 60;
+
+/// Result of trying to redeem an approval code.
+///
+/// The value inside `Decided` / `BoundElsewhere` is the approval record
+/// WITHOUT its secret code, safe to hand back to whoever submitted it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApprovalOutcome {
+    /// The code matched a pending approval, which is now decided (consumed).
+    Decided(serde_json::Value),
+    /// No pending, unexpired approval has this code. Counted as a failed
+    /// attempt toward the lockout.
+    NotFound,
+    /// The code is valid but was issued for a different session/action. It
+    /// is NOT consumed, so the owner can still use it for the real action.
+    BoundElsewhere(serde_json::Value),
+    /// Too many failed attempts recently; nothing is redeemed, not even a
+    /// correct code, until the window passes.
+    LockedOut { retry_after_secs: i64 },
+}
+
+/// What an approval must have been issued for, for a redemption to count.
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovalBinding<'a> {
+    pub session_id: &'a str,
+    pub action_summary: &'a str,
+}
+
+/// Fresh random approval code: `APPROVAL_CODE_LEN` uppercase hex chars.
+///
+/// Taken from the leading characters of a v4 UUID (OS CSPRNG via getrandom);
+/// the first 12 hex characters of a v4 UUID are fully random.
+pub fn new_approval_code() -> String {
+    Uuid::new_v4()
+        .simple()
+        .to_string()
+        .to_uppercase()
+        .chars()
+        .take(APPROVAL_CODE_LEN)
+        .collect()
+}
+
+fn normalize_approval_code(code: &str) -> String {
+    code.trim().to_uppercase()
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -145,6 +198,16 @@ impl Database {
                 expires_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            -- Failed approval-code redemptions (wrong, expired, or used
+            -- codes). Persisted so a daemon restart does not reset the
+            -- brute-force lockout.
+            CREATE TABLE IF NOT EXISTS approval_failures (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at_unix INTEGER NOT NULL,
+                attempted_by TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_approval_failures_at ON approval_failures(at_unix);
 
             CREATE TABLE IF NOT EXISTS routines (
                 id TEXT PRIMARY KEY,
@@ -814,17 +877,51 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7)",
             params![id, session_id, action_summary, risk_level, code, expires_at, now],
         )?;
+        // The secret code is deliberately NOT in the returned value: callers
+        // hand this record back to requesters. The owner reads codes only
+        // from the approvals inbox (`list_approvals`).
         Ok(serde_json::json!({
             "id": id,
             "session_id": session_id,
             "action_summary": action_summary,
             "risk_level": risk_level,
-            "code": code,
             "status": "pending",
             "decided_by": null,
             "expires_at": expires_at,
             "created_at": now
         }))
+    }
+
+    /// Create a pending approval with a freshly generated secret code.
+    ///
+    /// This is the single place approval codes are generated. Returns the
+    /// public record (no code) and the code separately, so the caller must
+    /// make a deliberate choice to route the code to the owner channel.
+    pub fn create_pending_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        risk_level: &str,
+        expires_at: &str,
+    ) -> Result<(serde_json::Value, String)> {
+        let code = {
+            let conn = self.conn.lock().unwrap();
+            let mut code = new_approval_code();
+            // Avoid ambiguity with another still-pending approval.
+            while conn
+                .query_row(
+                    "SELECT 1 FROM approvals WHERE code = ?1 AND status = 'pending'",
+                    params![code],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            {
+                code = new_approval_code();
+            }
+            code
+        };
+        let public = self.create_approval(session_id, action_summary, risk_level, &code, expires_at)?;
+        Ok((public, code))
     }
 
     /// Redeem a pending approval by its secret single-use code.
@@ -833,50 +930,120 @@ impl Database {
     /// the requesting agent/tool caller in the `approval_required`
     /// response), so accepting it here would let a requester approve its
     /// own action.
+    ///
+    /// Brute-force protection: every attempt that does not match a pending,
+    /// unexpired code is recorded. Once `APPROVAL_MAX_FAILED_ATTEMPTS`
+    /// failures fall inside the last `APPROVAL_LOCKOUT_WINDOW_SECS`, all
+    /// redemption (approve AND deny, correct code or not) is refused until
+    /// the window slides past them. The counter is global, not per caller:
+    /// the gateway cannot tell owner from requester (they share one bearer
+    /// token), so a requester can deliberately lock the owner out. The lock
+    /// is NOT bounded to one window: attempts made while locked are refused
+    /// without being counted, but as soon as the oldest failure ages out the
+    /// count drops below the threshold and a single junk guess re-locks it.
+    /// A requester that keeps guessing can therefore keep the owner locked
+    /// out indefinitely (the owner only gets in if they redeem in the gap
+    /// before the next junk guess). That is a denial of service, never an
+    /// approval.
+    ///
+    /// With `binding`, a correct code issued for a different session/action
+    /// is reported as `BoundElsewhere` and left pending (not burned).
     pub fn decide_approval(
         &self,
         code: &str,
         decision: &str,
         decided_by: &str,
-    ) -> Result<Option<serde_json::Value>> {
-        let code = code.trim();
-        if code.is_empty() {
-            return Ok(None);
-        }
+        binding: Option<ApprovalBinding<'_>>,
+    ) -> Result<ApprovalOutcome> {
+        let code = normalize_approval_code(code);
         let conn = self.conn.lock().unwrap();
-        let found: Option<(String, String, String, String, String, String)> = conn
-            .query_row(
-                "SELECT id, session_id, action_summary, risk_level, code, expires_at FROM approvals WHERE code = ?1 AND status = 'pending'",
-                params![code],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .ok();
-        if let Some((id, session_id, action_summary, risk_level, code, expires_at)) = found {
-            // Single-use + expiry: an expired code can never be redeemed.
-            if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&expires_at) {
-                if Utc::now() > exp.with_timezone(&Utc) {
-                    let _ = conn.execute(
-                        "UPDATE approvals SET status = 'expired' WHERE id = ?1",
-                        params![id],
-                    );
-                    return Ok(None);
-                }
-            }
-            conn.execute(
-                "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3",
-                params![decision, decided_by, id],
-            )?;
-            return Ok(Some(serde_json::json!({
-                "id": id,
-                "session_id": session_id,
-                "action_summary": action_summary,
-                "risk_level": risk_level,
-                "code": code,
-                "status": decision,
-                "decided_by": decided_by
-            })));
+        let now = Utc::now();
+        let now_unix = now.timestamp();
+        let window_start = now_unix - APPROVAL_LOCKOUT_WINDOW_SECS;
+
+        conn.execute(
+            "DELETE FROM approval_failures WHERE at_unix <= ?1",
+            params![window_start],
+        )?;
+        let (failures, oldest): (i64, Option<i64>) = conn.query_row(
+            "SELECT COUNT(*), MIN(at_unix) FROM approval_failures WHERE at_unix > ?1",
+            params![window_start],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if failures >= APPROVAL_MAX_FAILED_ATTEMPTS {
+            // Unlocks once enough of the counted failures age out; with the
+            // oldest gone the count drops below the threshold.
+            let retry_after_secs =
+                (oldest.unwrap_or(now_unix) + APPROVAL_LOCKOUT_WINDOW_SECS - now_unix).max(1);
+            return Ok(ApprovalOutcome::LockedOut { retry_after_secs });
         }
-        Ok(None)
+
+        let found: Option<(String, String, String, String, String)> = if code.is_empty() {
+            None
+        } else {
+            conn.query_row(
+                "SELECT id, session_id, action_summary, risk_level, expires_at FROM approvals WHERE code = ?1 AND status = 'pending'",
+                params![code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok()
+        };
+
+        let record_failure = |conn: &Connection| -> Result<ApprovalOutcome> {
+            conn.execute(
+                "INSERT INTO approval_failures (at_unix, attempted_by) VALUES (?1, ?2)",
+                params![now_unix, decided_by],
+            )?;
+            Ok(ApprovalOutcome::NotFound)
+        };
+
+        let Some((id, session_id, action_summary, risk_level, expires_at)) = found else {
+            return record_failure(&conn);
+        };
+
+        // Single-use + expiry: an expired code can never be redeemed.
+        // An unparseable expiry is treated as expired (fail closed).
+        let expired = match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+            Ok(exp) => now > exp.with_timezone(&Utc),
+            Err(_) => true,
+        };
+        if expired {
+            conn.execute(
+                "UPDATE approvals SET status = 'expired' WHERE id = ?1",
+                params![id],
+            )?;
+            return record_failure(&conn);
+        }
+
+        if let Some(b) = binding {
+            if b.session_id != session_id || b.action_summary != action_summary {
+                return Ok(ApprovalOutcome::BoundElsewhere(serde_json::json!({
+                    "id": id,
+                    "session_id": session_id,
+                    "action_summary": action_summary,
+                    "risk_level": risk_level,
+                    "status": "pending"
+                })));
+            }
+        }
+
+        // `status = 'pending'` in the WHERE keeps this single-use even if
+        // two redemptions race.
+        let changed = conn.execute(
+            "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3 AND status = 'pending'",
+            params![decision, decided_by, id],
+        )?;
+        if changed == 0 {
+            return record_failure(&conn);
+        }
+        Ok(ApprovalOutcome::Decided(serde_json::json!({
+            "id": id,
+            "session_id": session_id,
+            "action_summary": action_summary,
+            "risk_level": risk_level,
+            "status": decision,
+            "decided_by": decided_by
+        })))
     }
 
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
@@ -1054,15 +1221,116 @@ mod tests {
         let a = db.create_approval("s1", "shell_exec: mkdir x", "medium", "C0DE", &exp).unwrap();
         let id = a["id"].as_str().unwrap().to_string();
 
-        assert!(db.decide_approval(&id, "approved", "requester").unwrap().is_none());
-        assert!(db.decide_approval("", "approved", "requester").unwrap().is_none());
+        assert_eq!(db.decide_approval(&id, "approved", "requester", None).unwrap(), ApprovalOutcome::NotFound);
+        assert_eq!(db.decide_approval("", "approved", "requester", None).unwrap(), ApprovalOutcome::NotFound);
         assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending");
 
-        let ok = db.decide_approval("C0DE", "approved", "owner").unwrap().expect("code redeems");
+        let ApprovalOutcome::Decided(ok) = db.decide_approval("C0DE", "approved", "owner", None).unwrap() else {
+            panic!("code redeems");
+        };
         assert_eq!(ok["id"], id.as_str());
         assert_eq!(ok["status"], "approved");
         // Single use.
-        assert!(db.decide_approval("C0DE", "approved", "owner").unwrap().is_none());
+        assert_eq!(db.decide_approval("C0DE", "approved", "owner", None).unwrap(), ApprovalOutcome::NotFound);
+    }
+
+    /// Generated codes are 8 uppercase hex chars, and neither creating nor
+    /// redeeming an approval hands the secret code back to the caller.
+    #[test]
+    fn generated_codes_are_long_and_never_returned() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("gen.db")).unwrap();
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..50 {
+            let (public, code) = db
+                .create_pending_approval("s1", &format!("shell_exec: mkdir d{}", i), "medium", &exp)
+                .unwrap();
+            assert_eq!(code.len(), APPROVAL_CODE_LEN);
+            assert!(APPROVAL_CODE_LEN >= 8);
+            assert!(code.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()), "{}", code);
+            assert!(public.get("code").is_none(), "create must not return the code");
+            assert!(!public.to_string().contains(&code));
+            seen.insert(code);
+        }
+        assert_eq!(seen.len(), 50, "pending codes are unique");
+
+        let code = db.list_approvals().unwrap()[0]["code"].as_str().unwrap().to_string();
+        // Lower-case input is accepted (messaging/phone keyboards).
+        let ApprovalOutcome::Decided(v) = db
+            .decide_approval(&code.to_lowercase(), "denied", "owner", None)
+            .unwrap()
+        else {
+            panic!("owner code redeems");
+        };
+        assert!(v.get("code").is_none(), "decide must not return the code");
+        assert!(!v.to_string().contains(&code));
+    }
+
+    /// After APPROVAL_MAX_FAILED_ATTEMPTS wrong codes, even the correct code
+    /// is refused, and the lockout survives a daemon restart.
+    #[test]
+    fn wrong_code_attempts_lock_out_redemption_persistently() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lock.db");
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let code = {
+            let db = Database::open(&path).unwrap();
+            let (_, code) = db.create_pending_approval("s1", "shell_exec: rm x", "high", &exp).unwrap();
+            for i in 0..APPROVAL_MAX_FAILED_ATTEMPTS {
+                let guess = format!("{:08X}", i);
+                assert_ne!(guess, code);
+                assert_eq!(
+                    db.decide_approval(&guess, "approved", "requester", None).unwrap(),
+                    ApprovalOutcome::NotFound
+                );
+            }
+            code
+        };
+
+        // Restart: the lockout is persisted, and the right code is refused.
+        let db = Database::open(&path).unwrap();
+        match db.decide_approval(&code, "approved", "requester", None).unwrap() {
+            ApprovalOutcome::LockedOut { retry_after_secs } => {
+                assert!(retry_after_secs > 0 && retry_after_secs <= APPROVAL_LOCKOUT_WINDOW_SECS);
+            }
+            other => panic!("expected lockout, got {:?}", other),
+        }
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending", "lockout must not consume");
+
+        // Once the failures age out of the window, the owner's code works.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE approval_failures SET at_unix = at_unix - ?1",
+                params![APPROVAL_LOCKOUT_WINDOW_SECS + 1],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            db.decide_approval(&code, "approved", "owner", None).unwrap(),
+            ApprovalOutcome::Decided(_)
+        ));
+    }
+
+    /// A valid code presented for a different action is reported, not burned.
+    #[test]
+    fn bound_code_for_other_action_is_not_consumed() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("bind.db")).unwrap();
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let (_, code) = db.create_pending_approval("s1", "shell_exec: mkdir a", "medium", &exp).unwrap();
+        let other = ApprovalBinding { session_id: "s1", action_summary: "shell_exec: rm -rf a" };
+        assert!(matches!(
+            db.decide_approval(&code, "approved", "agent", Some(other)).unwrap(),
+            ApprovalOutcome::BoundElsewhere(_)
+        ));
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending");
+        let right = ApprovalBinding { session_id: "s1", action_summary: "shell_exec: mkdir a" };
+        assert!(matches!(
+            db.decide_approval(&code, "approved", "owner", Some(right)).unwrap(),
+            ApprovalOutcome::Decided(_)
+        ));
     }
 
     /// Phase 0 Acceptance Test: SQLite survives restart with monotonic event log intact and hash-chained.

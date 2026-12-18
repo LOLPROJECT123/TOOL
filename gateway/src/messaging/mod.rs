@@ -1,4 +1,4 @@
-use crate::db::Database;
+use crate::db::{ApprovalOutcome, Database};
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ pub fn handle_inbound_message(
             deduped: false,
             routed_agent: routed_agent.into(),
             ack_text: String::new(),
-            reply_text: "Rejected: bare 'yes' is never accepted for approvals. Reply 'approve <4-char-code>' (e.g. 'approve A3F9').".into(),
+            reply_text: "Rejected: bare 'yes' is never accepted for approvals. Reply 'approve <8-character code>' (e.g. 'approve 3FA9C21B').".into(),
             approval_result: None,
             group_arbiter_paused: false,
         });
@@ -184,11 +184,22 @@ pub fn handle_inbound_message(
             "denied"
         };
         let code_up = code.trim().to_uppercase();
-        let res = db.decide_approval(&code_up, decision, &req.sender_id)?;
-        let reply = if res.is_some() {
-            format!("✅ Approval {} {} by {} (synced across all channels).", code_up, decision, req.sender_id)
-        } else {
-            format!("❌ Approval code {} not found, expired, or already used.", code_up)
+        let (res, reply) = match db.decide_approval(&code_up, decision, &req.sender_id, None)? {
+            ApprovalOutcome::Decided(v) => (
+                Some(v),
+                format!("✅ Approval {} {} by {} (synced across all channels).", code_up, decision, req.sender_id),
+            ),
+            ApprovalOutcome::LockedOut { retry_after_secs } => (
+                None,
+                format!(
+                    "🔒 Too many wrong approval codes. Approvals are locked for about {} minute(s); nothing was approved or denied.",
+                    (retry_after_secs + 59) / 60
+                ),
+            ),
+            ApprovalOutcome::NotFound | ApprovalOutcome::BoundElsewhere(_) => (
+                None,
+                format!("❌ Approval code {} not found, expired, or already used.", code_up),
+            ),
         };
         return Ok(InboundTextResponse {
             accepted: true,
@@ -332,5 +343,52 @@ mod tests {
         )
         .unwrap();
         assert!(r_loop.group_arbiter_paused);
+    }
+
+    /// Issue #13: the 8-character generated codes still fit the
+    /// `approve <code>` / `deny <code>` text grammar (any case), the reply
+    /// never needs the code from the gateway, and repeated wrong codes get a
+    /// plain-language lockout reply.
+    #[test]
+    fn messaging_grammar_accepts_generated_codes_and_reports_lockout() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("msg13.db")).unwrap();
+        let state = MessagingState::default();
+        let exp = (Utc::now() + ChronoDuration::minutes(30)).to_rfc3339();
+        let (_, code_a) = db.create_pending_approval("s1", "Deploy A", "high", &exp).unwrap();
+        let (_, code_b) = db.create_pending_approval("s1", "Deploy B", "high", &exp).unwrap();
+        let mut n = 0;
+        let mut text = |t: String| {
+            n += 1;
+            handle_inbound_message(
+                &db,
+                &state,
+                &InboundTextRequest {
+                    channel: "imessage".into(),
+                    message_id: format!("g{}", n),
+                    sender_id: "owner_phone".into(),
+                    is_group: false,
+                    text: t,
+                    consecutive_agent_turns: None,
+                },
+            )
+            .unwrap()
+        };
+
+        let ok = text(format!("approve {}", code_a.to_lowercase()));
+        let v = ok.approval_result.expect("lower-case 8-char code approves");
+        assert_eq!(v["status"], "approved");
+        assert!(v.get("code").is_none());
+        let denied = text(format!("deny {}", code_b));
+        assert_eq!(denied.approval_result.expect("deny works")["status"], "denied");
+
+        let (_, code_c) = db.create_pending_approval("s1", "Deploy C", "high", &exp).unwrap();
+        for i in 0..crate::db::APPROVAL_MAX_FAILED_ATTEMPTS {
+            let r = text(format!("approve {:08X}", i));
+            assert!(r.approval_result.is_none());
+        }
+        let locked = text(format!("approve {}", code_c));
+        assert!(locked.approval_result.is_none(), "correct code refused while locked");
+        assert!(locked.reply_text.contains("locked"), "{}", locked.reply_text);
     }
 }
