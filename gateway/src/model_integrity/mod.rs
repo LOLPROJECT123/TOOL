@@ -24,6 +24,8 @@
 //! rescan or the verify endpoint). The engine may also load files the
 //! gateway never saw. There is no signature checking.
 
+pub mod scanner;
+
 use crate::db::model_files::ModelFileRecord;
 use crate::db::Database;
 use anyhow::{anyhow, Result};
@@ -37,10 +39,14 @@ pub const STATUS_VERIFIED: &str = "verified";
 pub const STATUS_CHANGED: &str = "changed";
 pub const STATUS_MISMATCH: &str = "mismatch";
 pub const STATUS_NOT_GGUF: &str = "not_gguf";
+pub const STATUS_QUARANTINED: &str = "quarantined";
 
 /// Statuses that block chat requests naming the file.
 pub fn is_blocking(status: &str) -> bool {
-    matches!(status, STATUS_CHANGED | STATUS_MISMATCH | STATUS_NOT_GGUF)
+    matches!(
+        status,
+        STATUS_CHANGED | STATUS_MISMATCH | STATUS_NOT_GGUF | STATUS_QUARANTINED
+    )
 }
 
 /// Facts read from a file on disk right now.
@@ -154,7 +160,7 @@ pub fn observe(db: &Database, path: &Path) -> Result<ModelFileRecord> {
     let now = Utc::now().to_rfc3339();
     let existing = db.get_model_file(&key)?;
 
-    let rec = match existing {
+    let mut rec = match existing {
         None => {
             let (status, detail) = baseline_status(&facts, None);
             let rec = ModelFileRecord {
@@ -204,6 +210,28 @@ pub fn observe(db: &Database, path: &Path) -> Result<ModelFileRecord> {
             rec
         }
     };
+
+    // Static pre-load GGUF scan (chat_template SSTI + trailing-bytes polyglot):
+    // quarantine any poisoned model so chat/API requests refuse it.
+    if facts.gguf_version.is_some() {
+        if let Ok(scan) = scanner::scan_gguf_file(path) {
+            if !scan.clean {
+                let summary = scan
+                    .findings
+                    .iter()
+                    .map(|f| f.detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                rec.status = STATUS_QUARANTINED.into();
+                rec.detail = format!(
+                    "Quarantined by GGUF pre-load scanner: {} Requests naming this model are refused.",
+                    summary
+                );
+                audit(db, "model_quarantined", &key, &rec.detail);
+            }
+        }
+    }
+
     db.upsert_model_file(&rec)?;
     Ok(rec)
 }
@@ -436,5 +464,34 @@ mod tests {
         assert_eq!(rec.gguf_version, None);
         assert!(gate_chat_request(&db, "s", &["fake"]).is_err());
         assert!(observe(&db, &dir.path().join("notes.txt")).is_err(), "only .gguf is tracked");
+    }
+
+    #[test]
+    fn poisoned_gguf_fixtures_are_quarantined_and_refused_by_gate() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("mi.db")).unwrap();
+
+        // 1. Poisoned chat template (Jinja SSTI)
+        let ssti_path = dir.path().join("poisoned_tpl.gguf");
+        let ssti_bytes = scanner::build_test_gguf(
+            Some("{{ ''.__class__.__mro__[1].__subclasses__() }}"),
+            &[],
+        );
+        std::fs::write(&ssti_path, &ssti_bytes).unwrap();
+        let rec = observe(&db, &ssti_path).unwrap();
+        assert_eq!(rec.status, STATUS_QUARANTINED);
+        assert!(is_blocking(&rec.status));
+        assert!(gate_chat_request(&db, "s", &["poisoned_tpl.gguf"]).is_err());
+
+        // 2. Poisoned trailing bytes (appended ZIP polyglot)
+        let poly_path = dir.path().join("poisoned_tail.gguf");
+        let poly_bytes = scanner::build_test_gguf(
+            Some("{% for m in messages %}{{ m.content }}{% endfor %}"),
+            b"PK\x03\x04\x14\x00hidden-payload",
+        );
+        std::fs::write(&poly_path, &poly_bytes).unwrap();
+        let rec2 = observe(&db, &poly_path).unwrap();
+        assert_eq!(rec2.status, STATUS_QUARANTINED);
+        assert!(gate_chat_request(&db, "s", &["poisoned_tail"]).is_err());
     }
 }
