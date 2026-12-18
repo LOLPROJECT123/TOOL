@@ -17,6 +17,7 @@ mod offline;
 mod packages;
 mod policy;
 mod pricing;
+mod privacy;
 mod providers;
 mod router;
 mod runtime;
