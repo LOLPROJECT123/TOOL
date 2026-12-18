@@ -99,6 +99,7 @@ export default function App() {
   const [prompt, setPrompt] = useState('');
   const [selectedModelKey, setSelectedModelKey] = useState('gemini::gemini-3.5-flash-lite');
   const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('api_ok');
+  const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
   const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
   const [sending, setSending] = useState(false);
@@ -124,16 +125,55 @@ export default function App() {
     } catch { /* ignore */ }
   }, []);
 
+  const updatePrivacyPolicy = async (next: 'local_only' | 'api_ok') => {
+    setChatError(null);
+    try {
+      const res = await fetch('/api/settings/local-only', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next === 'local_only' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        setPrivacyClass('local_only');
+        setLocalOnlyLockSource(data.source ?? 'env');
+        setChatError(
+          data.error ||
+            'Local Only is locked on by the gateway environment (HARNESS_LOCAL_ONLY=1) and cannot be disabled from the UI.',
+        );
+        return;
+      }
+      if (!res.ok) {
+        setChatError(data.error || 'Failed to update gateway Local Only lock');
+        return;
+      }
+      setPrivacyClass(data.enabled ? 'local_only' : 'api_ok');
+      setLocalOnlyLockSource(data.source ?? null);
+    } catch {
+      setChatError('Failed to reach gateway to update Local Only lock');
+    }
+  };
+
   const loadInitial = async () => {
     try {
-      const [discRes, profRes, sessRes, adaptRes, warmRes, useRes] = await Promise.all([
+      const [discRes, profRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
         fetch('/api/discovery'),
         fetch('/api/settings/profile'),
         fetch('/api/sessions'),
         fetch('/api/runtime/adapters'),
         fetch('/api/warm-pool'),
         fetch('/api/usage'),
+        fetch('/api/settings/local-only'),
       ]);
+      let gatewayLocked = false;
+      if (lockRes.ok) {
+        const lockData = await lockRes.json();
+        gatewayLocked = Boolean(lockData?.enabled);
+        setLocalOnlyLockSource(lockData?.source ?? null);
+        if (gatewayLocked) {
+          setPrivacyClass('local_only');
+        }
+      }
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
@@ -142,10 +182,10 @@ export default function App() {
           const rt = m.source_runtime === 'basalt' ? 'basalt' : m.source_runtime === 'ollama' ? 'ollama' : 'magnitude';
           setSelectedModelKey(`${rt}::${m.path_or_ref || m.name}`);
           setPrivacyClass('local_only');
-        } else if (d.api_providers?.some((p) => p.provider === 'gemini' && p.configured)) {
+        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'gemini' && p.configured)) {
           setSelectedModelKey('gemini::gemini-3.5-flash-lite');
           setPrivacyClass('api_ok');
-        } else if (d.api_providers?.some((p) => p.provider === 'openrouter' && p.configured)) {
+        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'openrouter' && p.configured)) {
           setSelectedModelKey('openrouter::openai/gpt-4.1-mini');
           setPrivacyClass('api_ok');
         } else {
@@ -1058,11 +1098,6 @@ export default function App() {
                       onChange={(e) => {
                         const val = e.target.value;
                         setSelectedModelKey(val);
-                        const [prov] = val.split('::');
-                        const found = modelOptions.find((m) => `${m.provider}::${m.model_id}` === val);
-                        if (found && found.residency !== 'Local' && prov !== 'local_builtin') {
-                          setPrivacyClass('api_ok');
-                        }
                       }}
                     >
                       {modelOptions.map((m) => (
@@ -1076,9 +1111,17 @@ export default function App() {
                       className="select-pill"
                       aria-label="Privacy residency policy"
                       value={privacyClass}
-                      onChange={(e) => setPrivacyClass(e.target.value as 'local_only' | 'api_ok')}
+                      disabled={localOnlyLockSource === 'env'}
+                      title={
+                        localOnlyLockSource === 'env'
+                          ? 'Locked to Local Only by HARNESS_LOCAL_ONLY environment variable'
+                          : 'Sets the gateway-wide Local Only lock for all clients and bots'
+                      }
+                      onChange={(e) => updatePrivacyPolicy(e.target.value as 'local_only' | 'api_ok')}
                     >
-                      <option value="local_only">Local Only</option>
+                      <option value="local_only">
+                        {localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}
+                      </option>
                       <option value="api_ok">API Allowed (BYOK)</option>
                     </select>
                     <select
@@ -1278,7 +1321,7 @@ export default function App() {
             <section className="summary-banner"><div><h2>Settings</h2><p>Plain controls for privacy, explanations, speed and appearance. Everything runs locally by default; paid models are optional.</p></div></section>
             <div className="card"><div className="kv-list">
               <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
-              <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} onChange={(e)=>setPrivacyClass(e.target.value as 'local_only'|'api_ok')}><option value="local_only">Local Only</option><option value="api_ok">API allowed (BYOK)</option></select></div>
+              <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
               <div className="kv-row"><span>Explanation depth</span><select className="select-pill" value={explanationLevel} onChange={(e)=>setExplanationLevel(e.target.value as typeof explanationLevel)}><option>Simple</option><option>Standard</option><option>Technical</option><option>Expert</option></select></div>
               <div className="kv-row"><span>Efficiency mode</span><select className="select-pill" value={efficiencyMode} onChange={(e)=>setEfficiencyMode(e.target.value as typeof efficiencyMode)}><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Max</option></select></div>
               <div className="kv-row"><span>Performance profile</span><span className="kv-val">{activeProfile}{profilePinned?' (pinned)':''}</span></div>
