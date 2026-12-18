@@ -353,6 +353,7 @@ mod tests {
             offline: crate::offline::OfflineState::default(),
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
+            inbox: crate::inbox::InboxState::new(),
         };
         crate::api::build_router(state)
     }

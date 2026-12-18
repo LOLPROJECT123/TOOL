@@ -11,6 +11,7 @@ mod egress;
 mod ensemble;
 mod fleet;
 mod harness_engine;
+mod inbox;
 mod local_engines;
 mod memory;
 mod messaging;
@@ -95,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
         blackboard: BlackboardState::default(),
         offline: OfflineState::default(),
         engine: EngineRuntimeState::default(),
+        inbox: crate::inbox::InboxState::new(),
         durable,
         superbot,
         ecosystem: EcosystemState::default(),
