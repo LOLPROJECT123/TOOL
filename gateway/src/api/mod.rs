@@ -223,7 +223,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
         .route("/channels/{id}/messages", get(list_channel_messages_handler).post(post_channel_message_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
-        .route("/tickets/{id}/update", post(update_ticket_handler));
+        .route("/tickets/{id}/update", post(update_ticket_handler))
+        .route("/openspec/changes", get(list_openspec_changes_handler).post(create_openspec_change_handler))
+        .route("/openspec/changes/{id}/approve", post(approve_openspec_change_handler))
+        .route("/openspec/changes/{id}/apply", post(apply_openspec_change_handler))
+        .route("/openspec/changes/{id}/archive", post(archive_openspec_change_handler));
 
     let mut router = Router::new()
         .nest("/api", api)
@@ -534,6 +538,94 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateOpenSpecReq {
+    change_id: String,
+    title: String,
+    proposal_md: String,
+    #[serde(default)]
+    tasks: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveOpenSpecReq {
+    approver: String,
+}
+
+async fn list_openspec_changes_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    Json(serde_json::json!({
+        "changes": crate::workspace_collab::openspec::list_changes(&ws)
+    }))
+}
+
+async fn create_openspec_change_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateOpenSpecReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    match crate::workspace_collab::openspec::create_change(
+        &ws,
+        &req.change_id,
+        &req.title,
+        &req.proposal_md,
+        &req.tasks,
+    ) {
+        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn approve_openspec_change_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveOpenSpecReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    match crate::workspace_collab::openspec::approve_change(&ws, &id, &req.approver) {
+        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn apply_openspec_change_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    match crate::workspace_collab::openspec::apply_change(&ws, &id) {
+        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn archive_openspec_change_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    match crate::workspace_collab::openspec::archive_change(&ws, &id) {
+        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
