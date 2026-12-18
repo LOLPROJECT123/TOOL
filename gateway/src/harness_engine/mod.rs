@@ -44,17 +44,163 @@ pub struct HashlineEdit {
     pub replacement: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffTruncationContract {
+    pub max_lines: usize,
+    pub max_bytes: usize,
+    pub context_lines: usize,
+}
+
+impl Default for DiffTruncationContract {
+    fn default() -> Self {
+        Self {
+            max_lines: 120,
+            max_bytes: 8192,
+            context_lines: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditDiffFeedback {
+    pub unified_diff: String,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    pub truncated: bool,
+    pub omitted_lines: usize,
+    pub total_diff_lines: usize,
+    pub total_diff_bytes: usize,
+}
+
+/// Build unified diff feedback between `before_lines` and `after_lines` under an explicit
+/// line/byte truncation contract (Oppi-inspired edit feedback pattern).
+pub fn build_edit_diff_feedback(
+    before_lines: &[String],
+    after_lines: &[String],
+    contract: DiffTruncationContract,
+) -> EditDiffFeedback {
+    // Trim common prefix and common suffix to isolate the changed region cleanly.
+    let mut prefix = 0usize;
+    let min_len = before_lines.len().min(after_lines.len());
+    while prefix < min_len && before_lines[prefix] == after_lines[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < (before_lines.len() - prefix)
+        && suffix < (after_lines.len() - prefix)
+        && before_lines[before_lines.len() - 1 - suffix]
+            == after_lines[after_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid_end = before_lines.len() - suffix;
+    let new_mid_end = after_lines.len() - suffix;
+    let lines_removed = old_mid_end - prefix;
+    let lines_added = new_mid_end - prefix;
+
+    if lines_removed == 0 && lines_added == 0 {
+        return EditDiffFeedback {
+            unified_diff: String::new(),
+            lines_added: 0,
+            lines_removed: 0,
+            truncated: false,
+            omitted_lines: 0,
+            total_diff_lines: 0,
+            total_diff_bytes: 0,
+        };
+    }
+
+    let ctx = contract.context_lines;
+    let ctx_before_start = prefix.saturating_sub(ctx);
+    let ctx_after_end_old = (old_mid_end + ctx).min(before_lines.len());
+    let ctx_after_end_new = (new_mid_end + ctx).min(after_lines.len());
+
+    let old_count = ctx_after_end_old - ctx_before_start;
+    let new_count = ctx_after_end_new - ctx_before_start;
+
+    let mut diff_lines: Vec<String> = Vec::new();
+    diff_lines.push(format!(
+        "@@ -{},{} +{},{} @@",
+        ctx_before_start + 1,
+        old_count,
+        ctx_before_start + 1,
+        new_count
+    ));
+    for line in &before_lines[ctx_before_start..prefix] {
+        diff_lines.push(format!(" {}", line));
+    }
+    for line in &before_lines[prefix..old_mid_end] {
+        diff_lines.push(format!("-{}", line));
+    }
+    for line in &after_lines[prefix..new_mid_end] {
+        diff_lines.push(format!("+{}", line));
+    }
+    for line in &before_lines[old_mid_end..ctx_after_end_old] {
+        diff_lines.push(format!(" {}", line));
+    }
+
+    let total_diff_lines = diff_lines.len();
+    let total_diff_bytes: usize = diff_lines.iter().map(|l| l.len() + 1).sum();
+
+    let max_lines = contract.max_lines.max(1);
+    let max_bytes = contract.max_bytes.max(64);
+    let mut kept: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut truncated = false;
+
+    for (idx, line) in diff_lines.iter().enumerate() {
+        let line_bytes = line.len() + 1;
+        if idx >= max_lines || (used_bytes + line_bytes > max_bytes && !kept.is_empty()) {
+            truncated = true;
+            break;
+        }
+        kept.push(line.clone());
+        used_bytes += line_bytes;
+    }
+
+    let omitted_lines = total_diff_lines.saturating_sub(kept.len());
+    if truncated {
+        kept.push(format!(
+            "... [truncated: {} more diff lines omitted under {}/{}B contract]",
+            omitted_lines, max_lines, max_bytes
+        ));
+    }
+
+    EditDiffFeedback {
+        unified_diff: kept.join("\n"),
+        lines_added,
+        lines_removed,
+        truncated,
+        omitted_lines,
+        total_diff_lines,
+        total_diff_bytes,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HashlineApplyResult {
     pub updated_content: String,
     pub edits_applied: usize,
     pub lines_before: usize,
     pub lines_after: usize,
+    pub diff: EditDiffFeedback,
 }
 
 /// Apply hash-anchored edits bottom-up so line numbers remain stable; fails cleanly on any hash mismatch.
 pub fn hashline_apply(content: &str, edits: &[HashlineEdit]) -> Result<HashlineApplyResult> {
-    let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    hashline_apply_with_diff_budget(content, edits, DiffTruncationContract::default())
+}
+
+/// Apply hash-anchored edits and return unified diff feedback bounded by `contract`.
+pub fn hashline_apply_with_diff_budget(
+    content: &str,
+    edits: &[HashlineEdit],
+    contract: DiffTruncationContract,
+) -> Result<HashlineApplyResult> {
+    let original_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    let mut lines = original_lines.clone();
     let lines_before = lines.len();
 
     // Validate all anchors up-front (atomic: either all match or zero edits apply)
@@ -116,11 +262,13 @@ pub fn hashline_apply(content: &str, edits: &[HashlineEdit]) -> Result<HashlineA
     }
 
     let lines_after = lines.len();
+    let diff = build_edit_diff_feedback(&original_lines, &lines, contract);
     Ok(HashlineApplyResult {
         updated_content: lines.join("\n"),
         edits_applied: sorted.len(),
         lines_before,
         lines_after,
+        diff,
     })
 }
 
@@ -619,6 +767,74 @@ mod tests {
             }],
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn edit_diff_feedback_returns_unified_hunk_and_truncation_contract() {
+        let src = "line1\nold_line\nline3\n";
+        let h2 = line_hash("old_line");
+        let res = hashline_apply(
+            src,
+            &[HashlineEdit {
+                start_line: 2,
+                start_hash: h2.clone(),
+                end_line: None,
+                end_hash: None,
+                replacement: "new_line_a\nnew_line_b".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(res.diff.lines_removed, 1);
+        assert_eq!(res.diff.lines_added, 2);
+        assert!(!res.diff.truncated);
+        assert_eq!(res.diff.omitted_lines, 0);
+        assert!(res.diff.unified_diff.contains("@@ -1,3 +1,4 @@"));
+        assert!(res.diff.unified_diff.contains("-old_line"));
+        assert!(res.diff.unified_diff.contains("+new_line_a"));
+        assert!(res.diff.unified_diff.contains("+new_line_b"));
+
+        // No-op edit produces empty diff
+        let noop = hashline_apply(
+            src,
+            &[HashlineEdit {
+                start_line: 2,
+                start_hash: h2.clone(),
+                end_line: None,
+                end_hash: None,
+                replacement: "old_line".into(),
+            }],
+        )
+        .unwrap();
+        assert!(noop.diff.unified_diff.is_empty());
+        assert_eq!(noop.diff.lines_added, 0);
+        assert_eq!(noop.diff.lines_removed, 0);
+        assert!(!noop.diff.truncated);
+
+        // Large edit respects line + byte truncation contract deterministically
+        let big_replacement = (0..50)
+            .map(|i| format!("generated_line_{:03}_with_padding_payload", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let trunc = hashline_apply_with_diff_budget(
+            src,
+            &[HashlineEdit {
+                start_line: 2,
+                start_hash: h2,
+                end_line: None,
+                end_hash: None,
+                replacement: big_replacement,
+            }],
+            DiffTruncationContract {
+                max_lines: 10,
+                max_bytes: 512,
+                context_lines: 1,
+            },
+        )
+        .unwrap();
+        assert!(trunc.diff.truncated);
+        assert!(trunc.diff.omitted_lines > 0);
+        assert!(trunc.diff.unified_diff.contains("[truncated:"));
+        assert!(trunc.diff.total_diff_lines > 10);
     }
 
     #[test]
