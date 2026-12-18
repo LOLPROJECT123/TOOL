@@ -213,6 +213,8 @@ pub fn build_router(state: AppState) -> Router {
         // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
         .route("/inference/route-model", post(route_local_model_handler))
+        .route("/inference/spec-pairs", get(list_spec_pairs_handler))
+        .route("/inference/spec-pairs/validate", post(validate_spec_pair_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -534,6 +536,38 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateSpecPairReq {
+    pair: crate::local_engines::spec_decoding::SpeculativeDrafterPair,
+    baseline_tokens: Option<Vec<u32>>,
+    speculative_tokens: Option<Vec<u32>>,
+}
+
+async fn list_spec_pairs_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "pairs": crate::local_engines::spec_decoding::curated_spec_pairs()
+    }))
+}
+
+async fn validate_spec_pair_handler(Json(req): Json<ValidateSpecPairReq>) -> impl IntoResponse {
+    if let Err(e) = crate::local_engines::spec_decoding::validate_drafter_pair(&req.pair) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let greedy = match (req.baseline_tokens.as_deref(), req.speculative_tokens.as_deref()) {
+        (Some(b), Some(s)) => Some(crate::local_engines::spec_decoding::verify_greedy_equality(b, s)),
+        _ => None,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "valid": true, "greedy_equality": greedy })),
+    )
+        .into_response()
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
