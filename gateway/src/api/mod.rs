@@ -563,10 +563,6 @@ async fn send_message(
     );
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
-    // Enforce GGUF integrity gate (#25) on streaming path too.
-    if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
-        return refusal;
-    }
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
         return refusal;
     }
@@ -943,18 +939,23 @@ async fn send_message_stream(
             ) {
                 Some(Err(e))
             } else {
-                // Route outbound messages through the same egress secret/PII redaction as generate_completion
-                let redacted_messages: Vec<crate::providers::ChatMessage> = gen_req
-                    .messages
-                    .iter()
-                    .map(|m| {
-                        let (redacted, _) = crate::egress::redact_secrets_and_pii(&m.content);
-                        crate::providers::ChatMessage {
-                            role: m.role.clone(),
-                            content: redacted,
-                        }
-                    })
-                    .collect();
+                // Route outbound messages through the same egress secret/PII redaction and
+                // explanation system prompt as generate_completion.
+                let mut redacted_messages: Vec<crate::providers::ChatMessage> = Vec::with_capacity(gen_req.messages.len() + 1);
+                let has_system = gen_req.messages.first().is_some_and(|m| m.role == "system");
+                if !has_system {
+                    redacted_messages.push(crate::providers::ChatMessage {
+                        role: "system".into(),
+                        content: crate::providers::explanation_system_prompt(&gen_req.explanation_level).into(),
+                    });
+                }
+                for m in &gen_req.messages {
+                    let (redacted, _) = crate::egress::redact_secrets_and_pii(&m.content);
+                    redacted_messages.push(crate::providers::ChatMessage {
+                        role: m.role.clone(),
+                        content: redacted,
+                    });
+                }
 
                 let base = ep.trim_end_matches('/');
                 let url = if base.ends_with("/v1") {
@@ -963,7 +964,10 @@ async fn send_message_stream(
                     format!("{}/v1/chat/completions", base)
                 };
                 let start = std::time::Instant::now();
-                let client = reqwest::Client::new();
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(90))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
                 let resp = client
                     .post(&url)
                     .json(&serde_json::json!({
@@ -979,7 +983,7 @@ async fn send_message_stream(
                 match resp {
                     Ok(r) if r.status().is_success() => {
                         let mut byte_stream = r.bytes_stream();
-                        let mut buf = String::new();
+                        let mut raw_buf: Vec<u8> = Vec::new();
                         let mut full_text = String::new();
                         let mut ttft_ms: Option<f64> = None;
                         let mut chunk_count: i64 = 0;
@@ -993,10 +997,10 @@ async fn send_message_stream(
                                     break;
                                 }
                             };
-                            buf.push_str(&String::from_utf8_lossy(&bytes));
-                            while let Some(pos) = buf.find('\n') {
-                                let line = buf[..pos].trim().to_string();
-                                buf = buf[pos + 1..].to_string();
+                            raw_buf.extend_from_slice(&bytes);
+                            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
                                 if let Some(payload) = line.strip_prefix("data:") {
                                     let data = payload.trim();
                                     if data == "[DONE]" {
