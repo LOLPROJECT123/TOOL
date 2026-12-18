@@ -124,6 +124,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/cards/{id}/decide", post(decide_inbox_approval))
         .route("/audit", get(list_audit_log))
         .route("/egress/check", post(egress_check))
+        .route("/egress/manifest", get(list_egress_manifest_handler).post(register_egress_manifest_handler))
+        .route("/egress/proxy", post(egress_cred_proxy_handler))
         .route("/egress/log", get(list_egress_log))
         .route("/egress/red-team", post(egress_red_team))
         .route("/policy/high-stakes/check", post(high_stakes_check))
@@ -472,6 +474,47 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+async fn list_egress_manifest_handler() -> impl IntoResponse {
+    let reg = crate::egress::cred_proxy::global_egress_manifest();
+    Json(serde_json::json!({ "entries": reg.list() }))
+}
+
+async fn register_egress_manifest_handler(
+    Json(entry): Json<crate::egress::cred_proxy::EgressManifestEntry>,
+) -> impl IntoResponse {
+    let reg = crate::egress::cred_proxy::global_egress_manifest();
+    match reg.register(entry) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn egress_cred_proxy_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::egress::cred_proxy::EgressProxyRequest>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let reg = crate::egress::cred_proxy::global_egress_manifest();
+    match crate::egress::cred_proxy::execute_egress_with_injection(reg, &req, local_only, |ref_id| {
+        state.vault.get_key(ref_id)
+    })
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
