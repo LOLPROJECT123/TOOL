@@ -1,6 +1,13 @@
 //! Static pre-load GGUF scanner (issue #53):
-//! Inspects GGUF KV metadata (`tokenizer.chat_template*`) for Jinja2 SSTI / shell / exfil
-//! payloads and scans trailing bytes for appended polyglot/executable/script payloads.
+//!
+//! Parses GGUF v2/v3 headers, KV metadata (`tokenizer.chat_template*`), and tensor directory
+//! to quarantine:
+//! 1. Truncated/malformed GGUF headers or unreadable files (fail-closed).
+//! 2. Suspicious Jinja2 SSTI / Python RCE payloads in `tokenizer.chat_template*`
+//!    (**defense-in-depth only — static pattern lists are bypassable** and complement,
+//!    never replace, a sandboxed Jinja renderer and SHA-256 pinning).
+//! 3. Unexpected trailing bytes strictly AFTER the declared tensor data section
+//!    (never scans inside tensor weight bytes, avoiding false positives).
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -9,7 +16,9 @@ use std::path::Path;
 
 const MAX_CHAT_TEMPLATE_BYTES: usize = 64 * 1024;
 const MAX_KV_SCAN_COUNT: u64 = 4096;
+const MAX_TENSOR_SCAN_COUNT: u64 = 65_536;
 const TAIL_SCAN_WINDOW_BYTES: u64 = 64 * 1024;
+const DEFAULT_GGUF_ALIGNMENT: u64 = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +40,9 @@ pub struct GgufScanReport {
     pub clean: bool,
     pub findings: Vec<ScanFinding>,
     pub chat_templates_scanned: usize,
-    pub trailing_bytes_after_header: u64,
+    pub trailing_bytes_after_tensors: u64,
+    /// Honest note: static chat-template pattern scanning is defense-in-depth (bypassable).
+    pub defense_in_depth_note: String,
 }
 
 fn read_u32_le<R: Read>(r: &mut R) -> std::io::Result<u32> {
@@ -75,7 +86,6 @@ fn skip_gguf_value<R: Read + Seek>(r: &mut R, val_type: u32) -> std::io::Result<
             r.seek(SeekFrom::Current(len as i64))?;
         }
         9 => {
-            // Array: elem_type (u32), count (u64), elements...
             let elem_type = read_u32_le(r)?;
             let count = read_u64_le(r)?;
             let fixed_size: Option<u64> = match elem_type {
@@ -104,7 +114,47 @@ fn skip_gguf_value<R: Read + Seek>(r: &mut R, val_type: u32) -> std::io::Result<
     Ok(())
 }
 
-/// Static scan of a Jinja2 chat template string for SSTI / RCE / exfiltration payloads.
+/// Return `(block_elements, block_bytes)` for standard GGML tensor types so we can compute
+/// the exact byte end of the tensor data section without scanning inside weights.
+fn ggml_type_block_size(ggml_type: u32) -> Option<(u64, u64)> {
+    match ggml_type {
+        0 => Some((1, 4)),      // F32
+        1 => Some((1, 2)),      // F16
+        2 => Some((32, 18)),    // Q4_0
+        3 => Some((32, 20)),    // Q4_1
+        6 => Some((32, 22)),    // Q5_0
+        7 => Some((32, 24)),    // Q5_1
+        8 => Some((32, 34)),    // Q8_0
+        9 => Some((32, 36)),    // Q8_1
+        10 => Some((256, 84)),  // Q2_K
+        11 => Some((256, 110)), // Q3_K
+        12 => Some((256, 144)), // Q4_K
+        13 => Some((256, 176)), // Q5_K
+        14 => Some((256, 210)), // Q6_K
+        15 => Some((256, 292)), // Q8_K
+        24 => Some((1, 1)),     // I8
+        25 => Some((1, 2)),     // I16
+        26 => Some((1, 4)),     // I32
+        27 => Some((1, 8)),     // I64
+        28 => Some((1, 8)),     // F64
+        30 => Some((1, 2)),     // BF16
+        _ => None,
+    }
+}
+
+fn align_up(offset: u64, alignment: u64) -> u64 {
+    let a = alignment.max(1);
+    let rem = offset % a;
+    if rem == 0 {
+        offset
+    } else {
+        offset.saturating_add(a - rem)
+    }
+}
+
+/// High-precision static scan of a Jinja2 chat template for SSTI / Python RCE payloads.
+/// Note: static pattern matching is defense-in-depth (bypassable) — narrowed to avoid
+/// false positives on legitimate templates that mention URLs or shell tool names.
 pub fn scan_chat_template(key: &str, template: &str) -> Vec<ScanFinding> {
     let mut findings = Vec::new();
     if template.len() > MAX_CHAT_TEMPLATE_BYTES {
@@ -125,26 +175,19 @@ pub fn scan_chat_template(key: &str, template: &str) -> Vec<ScanFinding> {
         ("__subclasses__", "Jinja/Python subclass enumeration (__subclasses__)"),
         ("__globals__", "Jinja/Python globals access (__globals__)"),
         ("__builtins__", "Jinja/Python builtins access (__builtins__)"),
-        ("__import__", "dynamic import (__import__)"),
-        ("os.system", "shell execution (os.system)"),
-        ("subprocess", "subprocess execution"),
-        ("popen(", "process spawn (popen)"),
-        ("eval(", "code evaluation (eval)"),
-        ("exec(", "code execution (exec)"),
-        ("curl ", "outbound network command (curl)"),
-        ("wget ", "outbound network command (wget)"),
-        ("powershell", "shell invocation (powershell)"),
-        ("cmd.exe", "shell invocation (cmd.exe)"),
-        ("/bin/sh", "shell invocation (/bin/sh)"),
-        ("http://", "embedded HTTP URL in chat template"),
-        ("https://", "embedded HTTPS URL in chat template"),
+        ("__import__", "Python dynamic import (__import__)"),
+        ("cycler.__init__", "Jinja2 cycler SSTI gadget"),
+        ("lipsum.__globals__", "Jinja2 lipsum SSTI gadget"),
+        ("os.system(", "Python shell execution (os.system)"),
+        ("subprocess.", "Python subprocess module access"),
+        (".popen(", "process spawn (.popen)"),
     ];
     for (needle, label) in dangerous_patterns {
         if lower.contains(needle) {
             findings.push(ScanFinding {
                 kind: ScanFindingKind::PoisonedChatTemplate,
                 detail: format!(
-                    "GGUF '{}' contains suspicious payload ({}): matched '{}'.",
+                    "GGUF '{}' matched defense-in-depth SSTI rule ({}): '{}'.",
                     key, label, needle
                 ),
             });
@@ -153,9 +196,12 @@ pub fn scan_chat_template(key: &str, template: &str) -> Vec<ScanFinding> {
     findings
 }
 
-/// Scan trailing bytes of a GGUF file for appended polyglot archives, executables, or scripts.
-fn scan_trailing_bytes(tail: &[u8], zero_tensors_extra_bytes: u64) -> Vec<ScanFinding> {
+/// Scan ONLY bytes strictly after the declared tensor data section for appended polyglots/payloads.
+fn scan_trailing_bytes_after_tensors(trailing: &[u8], trailing_len: u64) -> Vec<ScanFinding> {
     let mut findings = Vec::new();
+    if trailing_len == 0 {
+        return findings;
+    }
     let byte_signatures: &[(&[u8], &str)] = &[
         (b"PK\x03\x04", "appended ZIP/JAR archive header (PK\\x03\\x04)"),
         (b"\x7fELF", "appended ELF executable header"),
@@ -164,43 +210,46 @@ fn scan_trailing_bytes(tail: &[u8], zero_tensors_extra_bytes: u64) -> Vec<ScanFi
         (b"<script", "appended HTML/JS script tag"),
     ];
     for (sig, desc) in byte_signatures {
-        if tail.windows(sig.len()).any(|w| w == *sig) {
+        if trailing.windows(sig.len()).any(|w| w == *sig) {
             findings.push(ScanFinding {
                 kind: ScanFindingKind::SuspiciousTrailingBytes,
-                detail: format!("Detected {} in GGUF trailing bytes.", desc),
+                detail: format!("Detected {} in bytes trailing after GGUF tensor data.", desc),
             });
         }
     }
 
-    // If a GGUF declares 0 tensors yet has unreferenced non-zero trailing data beyond alignment padding,
-    // flag it as unexpected trailing bytes.
-    if zero_tensors_extra_bytes > 64 && tail.iter().any(|&b| b != 0) && findings.is_empty() {
+    if trailing_len > 64 && trailing.iter().any(|&b| b != 0) && findings.is_empty() {
         findings.push(ScanFinding {
             kind: ScanFindingKind::SuspiciousTrailingBytes,
             detail: format!(
-                "GGUF declares 0 tensors but contains {} unexpected non-zero trailing bytes.",
-                zero_tensors_extra_bytes
+                "GGUF contains {} unexpected non-zero bytes after declared tensor data.",
+                trailing_len
             ),
         });
     }
     findings
 }
 
-/// Perform static pre-load scanning on a `.gguf` file (chat templates + trailing bytes).
+/// Perform fail-closed static pre-load scanning on a `.gguf` file (header + chat templates +
+/// trailing bytes strictly after tensor data).
 pub fn scan_gguf_file(path: &Path) -> std::io::Result<GgufScanReport> {
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
-    let mut findings = Vec::new();
-    let mut chat_templates_scanned = 0usize;
+    let note = "Static chat-template pattern list is defense-in-depth (bypassable); pair with SHA-256 pinning and sandboxed template evaluation.".to_string();
 
     if file_len < 24 {
-        // Minimal 8-byte GGUF stubs used by legacy hash-only tests have no KV section;
-        // treat as clean unless trailing-byte signatures appear.
         return Ok(GgufScanReport {
-            clean: true,
-            findings,
+            clean: false,
+            findings: vec![ScanFinding {
+                kind: ScanFindingKind::MalformedHeader,
+                detail: format!(
+                    "Truncated GGUF header ({} bytes < 24-byte minimum); failing closed.",
+                    file_len
+                ),
+            }],
             chat_templates_scanned: 0,
-            trailing_bytes_after_header: 0,
+            trailing_bytes_after_tensors: 0,
+            defense_in_depth_note: note,
         });
     }
 
@@ -214,7 +263,8 @@ pub fn scan_gguf_file(path: &Path) -> std::io::Result<GgufScanReport> {
                 detail: "Missing GGUF magic bytes.".into(),
             }],
             chat_templates_scanned: 0,
-            trailing_bytes_after_header: 0,
+            trailing_bytes_after_tensors: 0,
+            defense_in_depth_note: note,
         });
     }
 
@@ -222,25 +272,82 @@ pub fn scan_gguf_file(path: &Path) -> std::io::Result<GgufScanReport> {
     let tensor_count = read_u64_le(&mut f)?;
     let kv_count = read_u64_le(&mut f)?;
 
-    let mut kv_parse_ok = true;
-    for _ in 0..kv_count.min(MAX_KV_SCAN_COUNT) {
+    let mut findings = Vec::new();
+    let mut chat_templates_scanned = 0usize;
+    let mut alignment = DEFAULT_GGUF_ALIGNMENT;
+
+    if kv_count > MAX_KV_SCAN_COUNT || tensor_count > MAX_TENSOR_SCAN_COUNT {
+        findings.push(ScanFinding {
+            kind: ScanFindingKind::MalformedHeader,
+            detail: format!(
+                "GGUF header counts exceed safe scan bounds (kv={}, tensors={}); failing closed.",
+                kv_count, tensor_count
+            ),
+        });
+        return Ok(GgufScanReport {
+            clean: false,
+            findings,
+            chat_templates_scanned,
+            trailing_bytes_after_tensors: 0,
+            defense_in_depth_note: note,
+        });
+    }
+
+    // 1. Parse all KV metadata entries (fail-closed on any parse/truncation error)
+    for idx in 0..kv_count {
         let key = match read_gguf_string(&mut f, 4096) {
             Ok(Some(k)) => k,
             _ => {
-                kv_parse_ok = false;
-                break;
+                findings.push(ScanFinding {
+                    kind: ScanFindingKind::MalformedHeader,
+                    detail: format!("Malformed or oversized GGUF KV key at index {}; failing closed.", idx),
+                });
+                return Ok(GgufScanReport {
+                    clean: false,
+                    findings,
+                    chat_templates_scanned,
+                    trailing_bytes_after_tensors: 0,
+                    defense_in_depth_note: note,
+                });
             }
         };
         let val_type = match read_u32_le(&mut f) {
             Ok(t) => t,
-            Err(_) => {
-                kv_parse_ok = false;
-                break;
+            Err(e) => {
+                findings.push(ScanFinding {
+                    kind: ScanFindingKind::MalformedHeader,
+                    detail: format!("Failed reading GGUF KV type for '{}': {}; failing closed.", key, e),
+                });
+                return Ok(GgufScanReport {
+                    clean: false,
+                    findings,
+                    chat_templates_scanned,
+                    trailing_bytes_after_tensors: 0,
+                    defense_in_depth_note: note,
+                });
             }
         };
-        let is_chat_template = key == "tokenizer.chat_template"
-            || key.starts_with("tokenizer.chat_template.");
-        if is_chat_template && val_type == 8 {
+
+        let is_chat_template =
+            key == "tokenizer.chat_template" || key.starts_with("tokenizer.chat_template.");
+        if key == "general.alignment" && val_type == 4 {
+            match read_u32_le(&mut f) {
+                Ok(a) if a > 0 && a <= 65536 => alignment = a as u64,
+                _ => {
+                    findings.push(ScanFinding {
+                        kind: ScanFindingKind::MalformedHeader,
+                        detail: "Invalid general.alignment value in GGUF header; failing closed.".into(),
+                    });
+                    return Ok(GgufScanReport {
+                        clean: false,
+                        findings,
+                        chat_templates_scanned,
+                        trailing_bytes_after_tensors: 0,
+                        defense_in_depth_note: note,
+                    });
+                }
+            }
+        } else if is_chat_template && val_type == 8 {
             match read_gguf_string(&mut f, 512 * 1024) {
                 Ok(Some(tpl)) => {
                     chat_templates_scanned += 1;
@@ -252,44 +359,166 @@ pub fn scan_gguf_file(path: &Path) -> std::io::Result<GgufScanReport> {
                         kind: ScanFindingKind::OversizedChatTemplate,
                         detail: format!("GGUF '{}' exceeds 512 KB maximum scan buffer.", key),
                     });
-                    kv_parse_ok = false;
-                    break;
+                    return Ok(GgufScanReport {
+                        clean: false,
+                        findings,
+                        chat_templates_scanned,
+                        trailing_bytes_after_tensors: 0,
+                        defense_in_depth_note: note,
+                    });
                 }
-                Err(_) => {
-                    kv_parse_ok = false;
-                    break;
+                Err(e) => {
+                    findings.push(ScanFinding {
+                        kind: ScanFindingKind::MalformedHeader,
+                        detail: format!("Truncated GGUF '{}' string: {}; failing closed.", key, e),
+                    });
+                    return Ok(GgufScanReport {
+                        clean: false,
+                        findings,
+                        chat_templates_scanned,
+                        trailing_bytes_after_tensors: 0,
+                        defense_in_depth_note: note,
+                    });
                 }
             }
-        } else if skip_gguf_value(&mut f, val_type).is_err() {
-            kv_parse_ok = false;
-            break;
+        } else if let Err(e) = skip_gguf_value(&mut f, val_type) {
+            findings.push(ScanFinding {
+                kind: ScanFindingKind::MalformedHeader,
+                detail: format!("Failed parsing GGUF KV '{}' (type {}): {}; failing closed.", key, val_type, e),
+            });
+            return Ok(GgufScanReport {
+                clean: false,
+                findings,
+                chat_templates_scanned,
+                trailing_bytes_after_tensors: 0,
+                defense_in_depth_note: note,
+            });
         }
     }
 
-    let header_end = f.stream_position().unwrap_or(24);
-    let extra_after_header = if kv_parse_ok && tensor_count == 0 {
-        file_len.saturating_sub(header_end)
+    // 2. Parse tensor info directory to find exact end of tensor data section
+    let mut max_tensor_rel_end: u64 = 0;
+    let mut tensor_sizes_known = true;
+    for tidx in 0..tensor_count {
+        if !matches!(read_gguf_string(&mut f, 4096), Ok(Some(_))) {
+            findings.push(ScanFinding {
+                kind: ScanFindingKind::MalformedHeader,
+                detail: format!("Malformed GGUF tensor name at index {}; failing closed.", tidx),
+            });
+            return Ok(GgufScanReport {
+                clean: false,
+                findings,
+                chat_templates_scanned,
+                trailing_bytes_after_tensors: 0,
+                defense_in_depth_note: note,
+            });
+        }
+        let n_dims = match read_u32_le(&mut f) {
+            Ok(n) if n <= 8 => n,
+            _ => {
+                findings.push(ScanFinding {
+                    kind: ScanFindingKind::MalformedHeader,
+                    detail: format!("Invalid GGUF tensor n_dims at index {}; failing closed.", tidx),
+                });
+                return Ok(GgufScanReport {
+                    clean: false,
+                    findings,
+                    chat_templates_scanned,
+                    trailing_bytes_after_tensors: 0,
+                    defense_in_depth_note: note,
+                });
+            }
+        };
+        let mut n_elems: u64 = 1;
+        for _ in 0..n_dims {
+            match read_u64_le(&mut f) {
+                Ok(d) => n_elems = n_elems.saturating_mul(d),
+                Err(_) => {
+                    findings.push(ScanFinding {
+                        kind: ScanFindingKind::MalformedHeader,
+                        detail: format!("Truncated GGUF tensor dims at index {}; failing closed.", tidx),
+                    });
+                    return Ok(GgufScanReport {
+                        clean: false,
+                        findings,
+                        chat_templates_scanned,
+                        trailing_bytes_after_tensors: 0,
+                        defense_in_depth_note: note,
+                    });
+                }
+            }
+        }
+        let ggml_type = match read_u32_le(&mut f) {
+            Ok(t) => t,
+            Err(_) => {
+                findings.push(ScanFinding {
+                    kind: ScanFindingKind::MalformedHeader,
+                    detail: format!("Truncated GGUF tensor type at index {}; failing closed.", tidx),
+                });
+                return Ok(GgufScanReport {
+                    clean: false,
+                    findings,
+                    chat_templates_scanned,
+                    trailing_bytes_after_tensors: 0,
+                    defense_in_depth_note: note,
+                });
+            }
+        };
+        let offset = match read_u64_le(&mut f) {
+            Ok(o) => o,
+            Err(_) => {
+                findings.push(ScanFinding {
+                    kind: ScanFindingKind::MalformedHeader,
+                    detail: format!("Truncated GGUF tensor offset at index {}; failing closed.", tidx),
+                });
+                return Ok(GgufScanReport {
+                    clean: false,
+                    findings,
+                    chat_templates_scanned,
+                    trailing_bytes_after_tensors: 0,
+                    defense_in_depth_note: note,
+                });
+            }
+        };
+        if let Some((blk_elems, blk_bytes)) = ggml_type_block_size(ggml_type) {
+            let blocks = n_elems.div_ceil(blk_elems);
+            let byte_len = blocks.saturating_mul(blk_bytes);
+            max_tensor_rel_end = max_tensor_rel_end.max(offset.saturating_add(byte_len));
+        } else {
+            tensor_sizes_known = false;
+        }
+    }
+
+    let header_end = f.stream_position()?;
+    let expected_end = if tensor_count == 0 {
+        header_end
+    } else if tensor_sizes_known {
+        align_up(header_end, alignment).saturating_add(max_tensor_rel_end)
     } else {
-        0
+        // Unknown quantization type: cannot compute exact tensor end, so skip trailing scan
+        // rather than false-positiving on legitimate tensor weight bytes.
+        file_len
     };
 
-    // Scan the trailing window (or everything after header_end if smaller) for polyglot/appended payloads
-    let tail_start = if extra_after_header > 0 && extra_after_header <= TAIL_SCAN_WINDOW_BYTES {
-        header_end
-    } else {
-        file_len.saturating_sub(TAIL_SCAN_WINDOW_BYTES)
-    };
-    let mut tail_buf = Vec::new();
-    if f.seek(SeekFrom::Start(tail_start)).is_ok() {
-        let _ = f.read_to_end(&mut tail_buf);
+    let trailing_len = file_len.saturating_sub(expected_end);
+    if trailing_len > 0 {
+        let scan_start = if trailing_len <= TAIL_SCAN_WINDOW_BYTES {
+            expected_end
+        } else {
+            file_len.saturating_sub(TAIL_SCAN_WINDOW_BYTES)
+        };
+        let mut trailing_buf = Vec::new();
+        f.seek(SeekFrom::Start(scan_start))?;
+        f.read_to_end(&mut trailing_buf)?;
+        findings.extend(scan_trailing_bytes_after_tensors(&trailing_buf, trailing_len));
     }
-    findings.extend(scan_trailing_bytes(&tail_buf, extra_after_header));
 
     Ok(GgufScanReport {
         clean: findings.is_empty(),
         findings,
         chat_templates_scanned,
-        trailing_bytes_after_header: extra_after_header,
+        trailing_bytes_after_tensors: trailing_len,
+        defense_in_depth_note: note,
     })
 }
 
@@ -319,17 +548,42 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn clean_gguf_fixture_passes_scanner() {
+    fn clean_gguf_fixture_and_legit_urls_pass_scanner() {
         let dir = tempdir().unwrap();
         let p = dir.path().join("clean.gguf");
+        // Legitimate template mentioning https:// and powershell/eval in plain prose must NOT false-positive
         let bytes = build_test_gguf(
-            Some("{% for message in messages %}{{ message['content'] }}{% endfor %}"),
+            Some("You are a helpful assistant (docs: https://example.com). You can explain powershell or eval() safely. {% for m in messages %}{{ m['content'] }}{% endfor %}"),
             &[],
         );
         std::fs::write(&p, bytes).unwrap();
         let report = scan_gguf_file(&p).unwrap();
         assert!(report.clean, "expected clean report, got {:?}", report.findings);
         assert_eq!(report.chat_templates_scanned, 1);
+    }
+
+    #[test]
+    fn truncated_and_malformed_gguf_fail_closed() {
+        let dir = tempdir().unwrap();
+
+        // 1. <24-byte truncated GGUF must fail closed
+        let short_p = dir.path().join("short.gguf");
+        std::fs::write(&short_p, b"GGUF\x03\x00\x00\x00tiny").unwrap();
+        let r1 = scan_gguf_file(&short_p).unwrap();
+        assert!(!r1.clean);
+        assert_eq!(r1.findings[0].kind, ScanFindingKind::MalformedHeader);
+
+        // 2. Malformed KV header (claims 1 KV entry but ends immediately) must fail closed
+        let bad_kv_p = dir.path().join("bad_kv.gguf");
+        let mut bad_kv = Vec::new();
+        bad_kv.extend_from_slice(b"GGUF");
+        bad_kv.extend_from_slice(&3u32.to_le_bytes());
+        bad_kv.extend_from_slice(&0u64.to_le_bytes());
+        bad_kv.extend_from_slice(&1u64.to_le_bytes()); // claims 1 KV, EOF follows!
+        std::fs::write(&bad_kv_p, bad_kv).unwrap();
+        let r2 = scan_gguf_file(&bad_kv_p).unwrap();
+        assert!(!r2.clean);
+        assert_eq!(r2.findings[0].kind, ScanFindingKind::MalformedHeader);
     }
 
     #[test]
@@ -350,17 +604,45 @@ mod tests {
     }
 
     #[test]
-    fn poisoned_trailing_bytes_polyglot_is_detected() {
+    fn poisoned_trailing_bytes_after_tensors_is_detected_without_scanning_weights() {
         let dir = tempdir().unwrap();
-        let p = dir.path().join("polyglot.gguf");
-        let bytes = build_test_gguf(
-            Some("{{ messages[0].content }}"),
-            b"PK\x03\x04\x14\x00malicious-zip-payload",
+
+        // Build a GGUF with 1 F32 tensor of 4 elements (16 bytes) whose weight bytes happen to contain "PK\x03\x04"
+        // (must NOT false-positive when no trailing bytes exist!).
+        let mut with_tensor = Vec::new();
+        with_tensor.extend_from_slice(b"GGUF");
+        with_tensor.extend_from_slice(&3u32.to_le_bytes());
+        with_tensor.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        with_tensor.extend_from_slice(&0u64.to_le_bytes()); // 0 KVs
+        let tname = b"w0";
+        with_tensor.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        with_tensor.extend_from_slice(tname);
+        with_tensor.extend_from_slice(&1u32.to_le_bytes()); // 1 dim
+        with_tensor.extend_from_slice(&4u64.to_le_bytes()); // 4 f32 elems = 16 bytes
+        with_tensor.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        with_tensor.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+        while with_tensor.len() % 32 != 0 {
+            with_tensor.push(0);
+        }
+        with_tensor.extend_from_slice(b"PK\x03\x040123456789ab"); // 16 bytes INSIDE tensor data
+
+        let clean_tensor_p = dir.path().join("clean_tensor.gguf");
+        std::fs::write(&clean_tensor_p, &with_tensor).unwrap();
+        let clean_rep = scan_gguf_file(&clean_tensor_p).unwrap();
+        assert!(
+            clean_rep.clean,
+            "bytes inside tensor weights must NOT trigger trailing-bytes false positive: {:?}",
+            clean_rep.findings
         );
-        std::fs::write(&p, bytes).unwrap();
-        let report = scan_gguf_file(&p).unwrap();
-        assert!(!report.clean);
-        assert!(report
+
+        // Now append a polyglot ZIP header AFTER the tensor data -> MUST be caught!
+        let mut poisoned = with_tensor;
+        poisoned.extend_from_slice(b"PK\x03\x04\x14\x00appended-polyglot");
+        let poisoned_p = dir.path().join("poisoned_after_tensor.gguf");
+        std::fs::write(&poisoned_p, &poisoned).unwrap();
+        let bad_rep = scan_gguf_file(&poisoned_p).unwrap();
+        assert!(!bad_rep.clean);
+        assert!(bad_rep
             .findings
             .iter()
             .any(|f| f.kind == ScanFindingKind::SuspiciousTrailingBytes));

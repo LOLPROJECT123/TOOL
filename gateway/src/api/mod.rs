@@ -4454,8 +4454,13 @@ mod security_tests {
         std::fs::create_dir_all(&models).unwrap();
         let good = models.join("good-q4.gguf");
         let bad = models.join("tampered-q4.gguf");
-        std::fs::write(&good, b"GGUF\x03\x00\x00\x00good-weights").unwrap();
-        std::fs::write(&bad, b"GGUF\x03\x00\x00\x00orig-weights").unwrap();
+        let mut good_hdr = Vec::new();
+        good_hdr.extend_from_slice(b"GGUF");
+        good_hdr.extend_from_slice(&3u32.to_le_bytes());
+        good_hdr.extend_from_slice(&0u64.to_le_bytes());
+        good_hdr.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&good, &good_hdr).unwrap();
+        std::fs::write(&bad, &good_hdr).unwrap();
 
         // Recorded through the owner endpoint (discovery does the same in the background).
         for p in [&good, &bad] {

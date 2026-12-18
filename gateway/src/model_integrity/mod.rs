@@ -211,11 +211,11 @@ pub fn observe(db: &Database, path: &Path) -> Result<ModelFileRecord> {
         }
     };
 
-    // Static pre-load GGUF scan (chat_template SSTI + trailing-bytes polyglot):
-    // quarantine any poisoned model so chat/API requests refuse it.
-    if facts.gguf_version.is_some() {
-        if let Ok(scan) = scanner::scan_gguf_file(path) {
-            if !scan.clean {
+    // Static pre-load GGUF scan (chat_template SSTI + trailing-bytes after tensors):
+    // fail-closed — both findings AND scanner I/O/parse errors quarantine the model.
+    if facts.gguf_version.is_some() && !is_blocking(&rec.status) {
+        match scanner::scan_gguf_file(path) {
+            Ok(scan) if !scan.clean => {
                 let summary = scan
                     .findings
                     .iter()
@@ -229,6 +229,15 @@ pub fn observe(db: &Database, path: &Path) -> Result<ModelFileRecord> {
                 );
                 audit(db, "model_quarantined", &key, &rec.detail);
             }
+            Err(e) => {
+                rec.status = STATUS_QUARANTINED.into();
+                rec.detail = format!(
+                    "Quarantined by GGUF pre-load scanner (fail-closed on scan error: {}). Requests naming this model are refused.",
+                    e
+                );
+                audit(db, "model_quarantined", &key, &rec.detail);
+            }
+            Ok(_) => {}
         }
     }
 
@@ -362,10 +371,10 @@ mod tests {
     use tempfile::tempdir;
 
     fn gguf_bytes(payload: &[u8]) -> Vec<u8> {
-        let mut v = b"GGUF".to_vec();
-        v.extend_from_slice(&3u32.to_le_bytes());
-        v.extend_from_slice(payload);
-        v
+        // Build a valid GGUF v3 header with 0 tensors and 1 KV string carrying `payload`
+        // so hash/tamper tests exercise real valid GGUF structure under fail-closed scanning.
+        let text = String::from_utf8_lossy(payload);
+        scanner::build_test_gguf(Some(&text), &[])
     }
 
     fn sha(bytes: &[u8]) -> String {
