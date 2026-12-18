@@ -563,6 +563,10 @@ async fn send_message(
     );
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
+    // Enforce GGUF integrity gate (#25) on streaming path too.
+    if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
+        return refusal;
+    }
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
         return refusal;
     }
@@ -758,6 +762,10 @@ async fn send_message_stream(
     );
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
+    // Enforce GGUF integrity gate (#25) on streaming path too.
+    if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
+        return refusal;
+    }
 
     let user_event = match state.db.append_event(
         &session_id,
@@ -904,111 +912,180 @@ async fn send_message_stream(
             }
         }
 
-        let is_local_oai_streamable = matches!(
-            gen_req.provider.as_str(),
-            "ollama" | "llamacpp" | "lmstudio" | "vllm"
-        ) && gen_req.endpoint.as_deref().is_some_and(|e| !e.trim().is_empty());
+        // Resolve default local endpoints for local OpenAI-compatible providers (matches providers/mod.rs)
+        let local_stream_endpoint: Option<String> = match gen_req.provider.as_str() {
+            "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
+                let resolved = gen_req
+                    .endpoint
+                    .clone()
+                    .filter(|e| !e.trim().is_empty())
+                    .unwrap_or_else(|| match gen_req.provider.as_str() {
+                        "ollama" => "http://127.0.0.1:11434/v1".into(),
+                        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
+                        "vllm" => "http://127.0.0.1:8000/v1".into(),
+                        "basalt" => std::env::var("BASALT_ENDPOINT")
+                            .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
+                        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT")
+                            .unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
+                        _ => "http://127.0.0.1:8080/v1".into(),
+                    });
+                Some(resolved)
+            }
+            _ => None,
+        };
 
-        let streamed_result = if is_local_oai_streamable {
+        let streamed_result = if let Some(ep) = local_stream_endpoint {
             use futures_util::StreamExt;
-            let ep = gen_req.endpoint.clone().unwrap_or_default();
-            let base = ep.trim_end_matches('/');
-            let url = if base.ends_with("/v1") {
-                format!("{}/chat/completions", base)
+            if let Err(e) = crate::providers::validate_endpoint(
+                &gen_req.provider,
+                &ep,
+                gen_req.privacy_class == "local_only",
+            ) {
+                Some(Err(e))
             } else {
-                format!("{}/v1/chat/completions", base)
-            };
-            let start = std::time::Instant::now();
-            let client = reqwest::Client::new();
-            let resp = client
-                .post(&url)
-                .json(&serde_json::json!({
-                    "model": gen_req.model_id,
-                    "messages": gen_req.messages,
-                    "temperature": gen_req.temperature,
-                    "max_tokens": gen_req.max_tokens,
-                    "stream": true
-                }))
-                .send()
-                .await;
+                // Route outbound messages through the same egress secret/PII redaction as generate_completion
+                let redacted_messages: Vec<crate::providers::ChatMessage> = gen_req
+                    .messages
+                    .iter()
+                    .map(|m| {
+                        let (redacted, _) = crate::egress::redact_secrets_and_pii(&m.content);
+                        crate::providers::ChatMessage {
+                            role: m.role.clone(),
+                            content: redacted,
+                        }
+                    })
+                    .collect();
 
-            match resp {
-                Ok(r) if r.status().is_success() => {
-                    let mut byte_stream = r.bytes_stream();
-                    let mut buf = String::new();
-                    let mut full_text = String::new();
-                    let mut ttft_ms: Option<f64> = None;
-                    let mut chunk_count: i64 = 0;
+                let base = ep.trim_end_matches('/');
+                let url = if base.ends_with("/v1") {
+                    format!("{}/chat/completions", base)
+                } else {
+                    format!("{}/v1/chat/completions", base)
+                };
+                let start = std::time::Instant::now();
+                let client = reqwest::Client::new();
+                let resp = client
+                    .post(&url)
+                    .json(&serde_json::json!({
+                        "model": gen_req.model_id,
+                        "messages": redacted_messages,
+                        "temperature": gen_req.temperature,
+                        "max_tokens": gen_req.max_tokens,
+                        "stream": true
+                    }))
+                    .send()
+                    .await;
 
-                    while let Some(chunk_res) = byte_stream.next().await {
-                        let Ok(bytes) = chunk_res else { break };
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(pos) = buf.find('\n') {
-                            let line = buf[..pos].trim().to_string();
-                            buf = buf[pos + 1..].to_string();
-                            if let Some(payload) = line.strip_prefix("data:") {
-                                let data = payload.trim();
-                                if data == "[DONE]" {
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        let mut byte_stream = r.bytes_stream();
+                        let mut buf = String::new();
+                        let mut full_text = String::new();
+                        let mut ttft_ms: Option<f64> = None;
+                        let mut chunk_count: i64 = 0;
+                        let mut stream_err: Option<String> = None;
+
+                        while let Some(chunk_res) = byte_stream.next().await {
+                            let bytes = match chunk_res {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    stream_err = Some(format!("Upstream stream interrupted: {}", e));
                                     break;
                                 }
-                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                                    if let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
-                                    {
-                                        if !delta.is_empty() {
-                                            if ttft_ms.is_none() {
-                                                ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-                                            }
-                                            chunk_count += 1;
-                                            full_text.push_str(delta);
-                                            if tx
-                                                .send(Ok(SseEvent::default().event("delta").data(
-                                                    serde_json::json!({
-                                                        "delta": delta,
-                                                        "ttft_ms": ttft_ms,
-                                                        "ttft_source": "measured",
-                                                    })
-                                                    .to_string(),
-                                                )))
-                                                .await
-                                                .is_err()
-                                            {
-                                                return;
+                            };
+                            buf.push_str(&String::from_utf8_lossy(&bytes));
+                            while let Some(pos) = buf.find('\n') {
+                                let line = buf[..pos].trim().to_string();
+                                buf = buf[pos + 1..].to_string();
+                                if let Some(payload) = line.strip_prefix("data:") {
+                                    let data = payload.trim();
+                                    if data == "[DONE]" {
+                                        break;
+                                    }
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                                        if let Some(delta) =
+                                            v["choices"][0]["delta"]["content"].as_str()
+                                        {
+                                            if !delta.is_empty() {
+                                                if ttft_ms.is_none() {
+                                                    ttft_ms =
+                                                        Some(start.elapsed().as_secs_f64() * 1000.0);
+                                                }
+                                                chunk_count += 1;
+                                                full_text.push_str(delta);
+                                                if tx
+                                                    .send(Ok(SseEvent::default().event("delta").data(
+                                                        serde_json::json!({
+                                                            "delta": delta,
+                                                            "ttft_ms": ttft_ms,
+                                                            "ttft_source": "measured",
+                                                            "tok_per_sec_source": "estimated",
+                                                        })
+                                                        .to_string(),
+                                                    )))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
-                    let est_out = ((full_text.len() as f64) / 4.0).ceil().max(chunk_count as f64) as i64;
-                    let tok_per_sec = ((est_out as f64) / elapsed_sec * 10.0).round() / 10.0;
-                    let measured_ttft = ttft_ms.unwrap_or(elapsed_sec * 1000.0);
-                    let metrics = crate::providers::GenerationMetrics {
-                        input_tokens: gen_req.messages.iter().map(|m| (m.content.len() as i64 / 4).max(1)).sum(),
-                        output_tokens: est_out,
-                        cached_tokens: 0,
-                        ttft_ms: (measured_ttft * 10.0).round() / 10.0,
-                        ttft_source: "measured".into(),
-                        cold_load_ms,
-                        tok_per_sec,
-                        cache_hit_rate: 0.0,
-                        context_used: est_out,
-                        context_limit: gen_req.context_limit,
-                        est_cost_usd: 0.0,
-                        cost_source: "estimated".into(),
-                        residency: "Local".into(),
-                        warm_start: was_warm,
-                    };
-                    Some(Ok(crate::providers::GenerationResponse {
-                        text: full_text,
-                        metrics,
-                        model_used: gen_req.model_id.clone(),
-                        provider_used: gen_req.provider.clone(),
-                    }))
+                        // Never fall back to generate_completion after any delta was emitted
+                        // (prevents double-generation and duplicated UI text).
+                        if let Some(err_msg) = stream_err {
+                            Some(Err(anyhow::anyhow!(err_msg)))
+                        } else {
+                            let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
+                            let est_out = ((full_text.len() as f64) / 4.0)
+                                .ceil()
+                                .max(chunk_count as f64) as i64;
+                            let tok_per_sec =
+                                ((est_out as f64) / elapsed_sec * 10.0).round() / 10.0;
+                            let measured_ttft = ttft_ms.unwrap_or(elapsed_sec * 1000.0);
+                            let metrics = crate::providers::GenerationMetrics {
+                                input_tokens: redacted_messages
+                                    .iter()
+                                    .map(|m| (m.content.len() as i64 / 4).max(1))
+                                    .sum(),
+                                output_tokens: est_out,
+                                cached_tokens: 0,
+                                ttft_ms: (measured_ttft * 10.0).round() / 10.0,
+                                ttft_source: "measured".into(),
+                                cold_load_ms,
+                                tok_per_sec,
+                                cache_hit_rate: 0.0,
+                                context_used: est_out,
+                                context_limit: gen_req.context_limit,
+                                est_cost_usd: 0.0,
+                                cost_source: "estimated".into(),
+                                residency: "Local".into(),
+                                warm_start: was_warm,
+                            };
+                            Some(Ok(crate::providers::GenerationResponse {
+                                text: full_text,
+                                metrics,
+                                model_used: gen_req.model_id.clone(),
+                                provider_used: gen_req.provider.clone(),
+                            }))
+                        }
+                    }
+                    // Connection failed BEFORE any delta was sent: return error (no silent double-generation).
+                    Ok(r) => Some(Err(anyhow::anyhow!(
+                        "Local streaming endpoint '{}' returned HTTP {}",
+                        url,
+                        r.status()
+                    ))),
+                    Err(e) => Some(Err(anyhow::anyhow!(
+                        "Local streaming endpoint '{}' unreachable: {}",
+                        url,
+                        e
+                    ))),
                 }
-                _ => None,
             }
         } else {
             None
@@ -1037,6 +1114,7 @@ async fn send_message_stream(
                                     "delta": piece,
                                     "ttft_ms": gen_resp.metrics.ttft_ms,
                                     "ttft_source": ttft_src,
+                                    "tok_per_sec_source": "estimated",
                                 })
                                 .to_string(),
                             )))
@@ -4740,6 +4818,40 @@ mod security_tests {
 
     #[tokio::test]
     async fn sse_stream_drop_cancels_server_generation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a slow local mock OpenAI-compatible streaming server that emits one token
+        // and then hangs, so dropping the SSE client deterministically proves server-side abort.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream_aborted_bg = upstream_aborted.clone();
+        let received_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let received_body_bg = received_body.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *received_body_bg.lock().unwrap() =
+                    String::from_utf8_lossy(&buf[..n]).to_string();
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                let _ = sock.write_all(chunk.as_bytes()).await;
+                let _ = sock.flush().await;
+                // Wait for client disconnect (server-side abort drops the TCP socket)
+                let mut probe = [0u8; 16];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    sock.read(&mut probe),
+                )
+                .await;
+                upstream_aborted_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
         let db = state.db.clone();
@@ -4752,8 +4864,8 @@ mod security_tests {
                 "/api/sessions",
                 serde_json::json!({
                     "title": "sse-cancel",
-                    "provider": "local_builtin",
-                    "model_id": "local-echo",
+                    "provider": "ollama",
+                    "model_id": "llama3",
                     "privacy_class": "local_only"
                 }),
             ),
@@ -4766,21 +4878,33 @@ mod security_tests {
                 "POST",
                 &format!("/api/sessions/{}/messages/stream", sid),
                 serde_json::json!({
-                    "text": "cancel me",
-                    "provider": "local_builtin",
-                    "model_id": "local-echo",
+                    "text": "my key is sk-ant-api03-1234567890abcdef1234567890abcdef please cancel",
+                    "provider": "ollama",
+                    "model_id": "llama3",
+                    "endpoint": format!("http://{}", addr),
                     "privacy_class": "local_only"
                 }),
             ))
             .await
             .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Allow the upstream request to start and stream first frame, then drop SSE response.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         drop(resp);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // Strictly assert session status is "cancelled" (never "idle") — proves server abort!
         let updated = db.get_session(&sid).unwrap().unwrap();
+        assert_eq!(updated.status, "cancelled");
         assert!(
-            matches!(updated.status.as_str(), "cancelled" | "idle"),
-            "unexpected session status after drop: {}",
-            updated.status
+            upstream_aborted.load(std::sync::atomic::Ordering::SeqCst),
+            "upstream TCP connection should have closed when SSE stream was dropped"
+        );
+        // Also prove secret redaction ran on outbound local streaming payload!
+        let req_text = received_body.lock().unwrap().clone();
+        assert!(
+            !req_text.contains("sk-ant-api03-1234567890abcdef1234567890abcdef"),
+            "outbound local stream leaked raw API key!"
         );
     }
 }

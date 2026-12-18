@@ -106,8 +106,9 @@ export default function App() {
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [streamMetrics, setStreamMetrics] = useState<{
     tokPerSec: number | null;
+    tokSource: 'measured' | 'reported' | 'estimated';
     ttftMs: number | null;
-    source: 'measured' | 'reported' | 'estimated';
+    ttftSource: 'measured' | 'reported' | 'estimated';
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -419,22 +420,29 @@ export default function App() {
                 accText += delta;
                 setStreamingText(accText);
                 const elapsedSec = Math.max((performance.now() - reqStart) / 1000, 0.05);
-                const source: 'measured' | 'reported' | 'estimated' =
+                const ttftSource: 'measured' | 'reported' | 'estimated' =
                   payload.ttft_source === 'measured'
                     ? 'measured'
                     : payload.ttft_source === 'upper_bound_full_response'
                       ? 'reported'
                       : 'estimated';
+                const tokSource: 'measured' | 'reported' | 'estimated' =
+                  payload.tok_per_sec_source === 'measured'
+                    ? 'measured'
+                    : payload.tok_per_sec_source === 'reported'
+                      ? 'reported'
+                      : 'estimated';
                 const ttftVal =
                   typeof payload.ttft_ms === 'number'
                     ? Math.round(payload.ttft_ms)
-                    : source === 'measured' && firstTokenAt !== null
+                    : ttftSource === 'measured' && firstTokenAt !== null
                       ? Math.round(firstTokenAt - reqStart)
                       : null;
                 setStreamMetrics({
                   tokPerSec: Number((chunkCount / elapsedSec).toFixed(1)),
+                  tokSource,
                   ttftMs: ttftVal,
-                  source,
+                  ttftSource,
                 });
               }
             } else if (currentEvent === 'error') {
@@ -1064,10 +1072,13 @@ export default function App() {
                     {streamMetrics && (
                       <div className="msg-foot">
                         <span className="metrics-chip">
-                          {streamMetrics.tokPerSec !== null ? `${streamMetrics.tokPerSec} tok/s` : '— tok/s'}
+                          {streamMetrics.tokPerSec !== null
+                            ? `${streamMetrics.tokPerSec} tok/s (${streamMetrics.tokSource})`
+                            : '— tok/s'}
                           {' · '}
-                          {streamMetrics.ttftMs !== null ? `TTFT ${streamMetrics.ttftMs}ms` : 'TTFT n/a'}
-                          {` (${streamMetrics.source})`}
+                          {streamMetrics.ttftMs !== null
+                            ? `TTFT ${streamMetrics.ttftMs}ms (${streamMetrics.ttftSource})`
+                            : 'TTFT n/a'}
                         </span>
                       </div>
                     )}
