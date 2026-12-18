@@ -14,8 +14,10 @@
 //!   snippets or neighbouring turns.
 //! * Every write (title, category, content, tags) goes through
 //!   `sandbox::redact_persisted`. Rows from the legacy `project_memories` and
-//!   `superbot_memories` tables are copied in redacted, and the legacy rows
-//!   themselves are redacted in place (not deleted); the count is logged.
+//!   `superbot_memories` tables are copied in redacted. The legacy rows are
+//!   never updated or deleted: secrets already in them stay on disk as before
+//!   (cleanup would be a separate opt-in step with backup and preview), and
+//!   redaction of the copies can over-redact, so the originals are kept.
 //!
 //! Limitation: the HTTP API has a single shared bearer token, so these scopes
 //! separate *model contexts the gateway assembles* (one bot's prompt does not
@@ -200,7 +202,6 @@ pub struct ScoredMemory {
 pub struct BackfillReport {
     pub copied: usize,
     pub already_present: usize,
-    pub legacy_rows_redacted: usize,
     pub skipped_invalid_scope: usize,
 }
 
@@ -283,9 +284,6 @@ impl MemoryStore {
     pub fn open(db_path: &Path) -> Result<Self> {
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        // Overwritten or deleted cells are zeroed, so redacting a legacy row
-        // in place does not leave the old secret bytes in free pages.
-        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS memory_items (
                 rid INTEGER PRIMARY KEY,
@@ -487,9 +485,9 @@ impl MemoryStore {
         self.backfill(LegacyTable::SuperbotMemories)
     }
 
-    /// Copy legacy rows into the scoped store (redacted), then redact the
-    /// legacy rows in place. Idempotent: copies are keyed by (table, row id)
-    /// and rows that are already clean are not rewritten.
+    /// Copy legacy rows into the scoped store (redacted). Read-only on the
+    /// legacy tables: originals are never updated or deleted. Idempotent:
+    /// copies are keyed by (table, row id).
     fn backfill(&self, table: LegacyTable) -> Result<BackfillReport> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -546,38 +544,13 @@ impl MemoryStore {
                 }
                 None => report.skipped_invalid_scope += 1,
             }
-
-            // Redact the legacy row in place; it is no longer read, but it
-            // must not keep a secret at rest.
-            let r_content = redact_persisted(&content);
-            let r_title = redact_persisted(&title);
-            let r_category = redact_persisted(&category);
-            let r_tags: Vec<String> = tags.iter().map(|t| redact_persisted(t)).collect();
-            let changed = r_content != content
-                || r_title != title
-                || r_category != category
-                || r_tags != tags;
-            if changed {
-                match table {
-                    LegacyTable::ProjectMemories => tx.execute(
-                        "UPDATE project_memories SET category = ?1, title = ?2, content = ?3, tags_json = ?4 WHERE id = ?5",
-                        params![r_category, r_title, r_content, serde_json::to_string(&r_tags)?, id],
-                    )?,
-                    LegacyTable::SuperbotMemories => tx.execute(
-                        "UPDATE superbot_memories SET content = ?1 WHERE id = ?2",
-                        params![r_content, id],
-                    )?,
-                };
-                report.legacy_rows_redacted += 1;
-            }
         }
         tx.commit()?;
-        if report.legacy_rows_redacted > 0 || report.skipped_invalid_scope > 0 {
+        if report.skipped_invalid_scope > 0 {
             tracing::warn!(
                 table = source,
-                redacted_in_place = report.legacy_rows_redacted,
                 skipped_invalid_scope = report.skipped_invalid_scope,
-                "memory backfill redacted secrets in legacy rows (rows kept, secret text replaced)"
+                "memory backfill skipped legacy rows with an invalid scope id; they remain unchanged in the legacy table"
             );
         }
         Ok(report)

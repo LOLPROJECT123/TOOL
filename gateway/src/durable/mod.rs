@@ -353,7 +353,8 @@ pub struct RewindCheckpoint {
 pub struct DurableStore {
     conn: Arc<Mutex<Connection>>,
     /// Scoped, redacted memory (#52). `project_memories` is legacy: it is
-    /// backfilled (and redacted in place) on open, and no longer written.
+    /// copied (redacted) into the new store on open, never modified, and no
+    /// longer written.
     memory: crate::memory::MemoryStore,
     pub lifecycles: Arc<RwLock<HashMap<String, AgentLifecycleRecord>>>,
     pub manifests: Arc<RwLock<HashMap<String, AgentManifest>>>,

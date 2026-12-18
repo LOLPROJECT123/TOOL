@@ -219,8 +219,6 @@ fn dump_db(path: &Path) -> String {
     for sql in [
         "SELECT category || title || content || tags_json FROM memory_items",
         "SELECT toks FROM memory_fts",
-        "SELECT category || title || content || tags_json FROM project_memories",
-        "SELECT content FROM superbot_memories",
     ] {
         if let Ok(mut stmt) = conn.prepare(sql) {
             let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
@@ -261,12 +259,41 @@ fn secrets_and_canary_redacted_on_write() {
     }
 }
 
+/// Every column of every legacy row, in a fixed order, for byte-for-byte
+/// comparison.
+fn legacy_snapshot(path: &Path) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT 'p', hex(id), hex(category), hex(title), hex(content), hex(tags_json), hex(created_at) \
+         FROM project_memories ORDER BY id",
+        "SELECT 'b', hex(id), hex(bot_id), '', hex(content), '', hex(created_at) \
+         FROM superbot_memories ORDER BY id",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                (0..7).map(|i| r.get::<_, String>(i)).collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        for r in rows {
+            out.push(r.unwrap().join("|"));
+        }
+    }
+    out
+}
+
 #[test]
-fn backfill_redacts_legacy_rows_and_is_idempotent_on_existing_db() {
+fn backfill_redacts_copies_leaves_legacy_rows_untouched_and_is_idempotent() {
     crate::sandbox::register_secret_value(REGISTERED);
     let dir = tempdir().unwrap();
     let path = dir.path().join("harness.db");
-    // An existing database written by the old code: raw secrets at rest.
+    // Legitimate text that the redactor over-matches: a shell variable
+    // reference, an icon name and a local dev password.
+    let over = format!(
+        "legacyovermatch Bearer $OPENROUTER_API_KEY icon sk-circle-fading-dot DB_PASSWORD={REGISTERED}"
+    );
+    // An existing database written by the old code.
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -291,6 +318,11 @@ fn backfill_redacts_legacy_rows_and_is_idempotent_on_existing_db() {
         )
         .unwrap();
         conn.execute(
+            "INSERT INTO project_memories VALUES ('p3', 'setup', 'dev env', ?1, '[]', '2026-01-02T12:00:00+00:00')",
+            params![over],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO superbot_memories VALUES ('b1', 'bot_a', ?1, '2026-01-03T00:00:00+00:00')",
             params![format!("legacybot keep {FAKE_KEY}")],
         )
@@ -301,28 +333,38 @@ fn backfill_redacts_legacy_rows_and_is_idempotent_on_existing_db() {
         )
         .unwrap();
     }
+    let original = legacy_snapshot(&path);
+    assert_eq!(original.len(), 5);
 
     let durable = crate::durable::DurableStore::open(&path).unwrap();
     let superbot = crate::superbot::SuperBotStore::open(&path).unwrap();
-    let dump = dump_db(&path);
-    assert_clean(&dump);
-    // Non-secret user text survives in both the legacy and the new rows.
+
+    // Originals are byte-for-byte unchanged, secrets and over-matched text included.
+    assert_eq!(legacy_snapshot(&path), original);
     let one = |sql: &str| -> String {
         Connection::open(&path).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
     };
-    let p_legacy = one("SELECT content FROM project_memories WHERE id = 'p1'");
-    let p_new = one("SELECT content FROM memory_items WHERE source_id = 'p1'");
-    assert!(p_legacy.starts_with("legacyproject keep [REDACTED_SECRET]"), "{p_legacy}");
-    assert_eq!(p_legacy, p_new);
-    assert_eq!(one("SELECT content FROM project_memories WHERE id = 'p2'"), "legacyclean note");
-    let b_legacy = one("SELECT content FROM superbot_memories WHERE id = 'b1'");
-    assert_eq!(b_legacy, "legacybot keep [REDACTED_SECRET]");
-    assert_eq!(b_legacy, one("SELECT content FROM memory_items WHERE source_id = 'b1'"));
-    // Invalid legacy bot id: not copied (no scope to put it in), still redacted.
+    assert_eq!(one("SELECT content FROM project_memories WHERE id = 'p3'"), over);
+    assert!(one("SELECT content FROM project_memories WHERE id = 'p1'").contains(FAKE_KEY));
+
+    // The copies (rows and FTS tokens) are redacted.
+    assert_clean(&dump_db(&path));
+    assert!(one("SELECT content FROM memory_items WHERE source_id = 'p1'")
+        .starts_with("legacyproject keep [REDACTED_SECRET]"));
     assert_eq!(
-        one("SELECT content FROM superbot_memories WHERE id = 'b2'"),
-        "legacyorphan [REDACTED_CANARY]"
+        one("SELECT content FROM memory_items WHERE source_id = 'b1'"),
+        "legacybot keep [REDACTED_SECRET]"
     );
+    // Over-redaction lands only in the copy; the original above keeps it.
+    let p3_copy = one("SELECT content FROM memory_items WHERE source_id = 'p3'");
+    assert!(!p3_copy.contains("sk-circle-fading-dot"), "{p3_copy}");
+    assert!(!p3_copy.contains("$OPENROUTER_API_KEY"), "{p3_copy}");
+    // Invalid legacy bot id: not copied (no scope to put it in), left as is.
+    let b2_copies: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM memory_items WHERE source_id = 'b2'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(b2_copies, 0);
 
     let hits = durable.recall_memories("legacyproject", 5).unwrap();
     assert_eq!(hits.len(), 1);
@@ -341,7 +383,7 @@ fn backfill_redacts_legacy_rows_and_is_idempotent_on_existing_db() {
             )
             .unwrap()
     };
-    assert_eq!(count(), 3);
+    assert_eq!(count(), 4);
     let fts_rows = || -> i64 {
         Connection::open(&path).unwrap().query_row("SELECT COUNT(*) FROM memory_fts", [], |r| r.get(0)).unwrap()
     };
@@ -350,17 +392,18 @@ fn backfill_redacts_legacy_rows_and_is_idempotent_on_existing_db() {
     // Re-running (and reopening the stores) changes nothing.
     assert_eq!(
         mem.backfill_project_memories().unwrap(),
-        BackfillReport { copied: 0, already_present: 2, legacy_rows_redacted: 0, skipped_invalid_scope: 0 }
+        BackfillReport { copied: 0, already_present: 3, skipped_invalid_scope: 0 }
     );
     assert_eq!(
-        mem.backfill_bot_memories().unwrap().legacy_rows_redacted,
-        0
+        mem.backfill_bot_memories().unwrap(),
+        BackfillReport { copied: 0, already_present: 1, skipped_invalid_scope: 1 }
     );
     drop((durable, superbot));
     crate::durable::DurableStore::open(&path).unwrap();
     crate::superbot::SuperBotStore::open(&path).unwrap();
-    assert_eq!(count(), 3);
+    assert_eq!(count(), 4);
     assert_eq!(fts_rows(), fts_before);
+    assert_eq!(legacy_snapshot(&path), original);
 }
 
 #[test]

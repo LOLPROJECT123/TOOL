@@ -69,7 +69,8 @@ pub struct BotRoutine {
 pub struct SuperBotStore {
     conn: Arc<Mutex<Connection>>,
     /// Scoped, redacted memory (#52). `superbot_memories` is legacy: it is
-    /// backfilled (and redacted in place) on open, and no longer written.
+    /// copied (redacted) into the new store on open, never modified, and no
+    /// longer written.
     memory: crate::memory::MemoryStore,
 }
 
