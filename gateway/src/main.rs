@@ -3,6 +3,7 @@ mod auth;
 mod api;
 mod benchmark;
 mod blackboard;
+mod catalog;
 mod config;
 mod db;
 mod detect;

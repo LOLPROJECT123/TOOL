@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { CatalogV2Panel } from './CatalogV2Panel';
 
 interface PricingModel {
   model_id: string;
@@ -172,6 +173,7 @@ export const PricingAndEnginePanel: React.FC = () => {
           </table>
         </div>
       </div>
+      <CatalogV2Panel />
     </div>
   );
 };
