@@ -895,9 +895,22 @@ async fn decide_approval(
             .into_response();
     }
     let by = req.decided_by.unwrap_or_else(|| "owner".into());
-    match state.db.decide_approval(&code, &req.decision, &by) {
-        Ok(Some(updated)) => Json(updated).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
+    match state.db.decide_approval(&code, &req.decision, &by, None) {
+        Ok(crate::db::ApprovalOutcome::Decided(updated)) => Json(updated).into_response(),
+        // Not reachable without a binding; kept so the match stays exhaustive.
+        Ok(crate::db::ApprovalOutcome::NotFound) | Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
+        Ok(crate::db::ApprovalOutcome::LockedOut { retry_after_secs }) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, retry_after_secs.to_string())],
+            Json(serde_json::json!({
+                "error": format!(
+                    "Too many wrong approval codes. Approvals are locked for about {} minute(s). Nothing was approved.",
+                    (retry_after_secs + 59) / 60
+                ),
+                "retry_after_secs": retry_after_secs
+            })),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
@@ -3623,6 +3636,123 @@ mod security_tests {
         let inbox = db.list_approvals().unwrap();
         assert!(inbox[0].get("code").is_some());
         assert!(!res.reason.contains(inbox[0]["code"].as_str().unwrap()));
+    }
+
+    // ---------- Issue #13: approval code hardening ----------
+
+    /// Playbook runs must not hand the approval code to the caller, neither in
+    /// the run result nor in the agents inbox; the owner's approvals inbox
+    /// still has it, and the decide route's reply does not echo it.
+    #[tokio::test]
+    async fn playbook_code_only_in_owner_inbox_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        let (st, run) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/api/agents/playbooks/run",
+                serde_json::json!({ "playbook_id": "job_apply", "target": "Rust role" }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", run);
+        let (_, owner) = send(&app, authed_json("GET", "/api/approvals", serde_json::Value::Null)).await;
+        let code = owner[0]["code"].as_str().expect("owner inbox has code").to_string();
+        assert_eq!(code.len(), crate::db::APPROVAL_CODE_LEN);
+        assert!(!run.to_string().contains(&code), "run result leaks code: {}", run);
+        let (_, overview) = send(&app, authed_json("GET", "/api/agents/overview", serde_json::Value::Null)).await;
+        assert!(!overview.to_string().contains(&code), "agents inbox leaks code: {}", overview);
+
+        let (st, decided) = send(
+            &app,
+            authed_json("POST", &format!("/api/approvals/{}/decide", code), serde_json::json!({ "decision": "approved" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(decided["status"], "approved");
+        assert!(!decided.to_string().contains(&code), "decide reply echoes code: {}", decided);
+    }
+
+    /// Brute force through the decide route is locked out (429) after
+    /// APPROVAL_MAX_FAILED_ATTEMPTS wrong codes, and the lockout also stops
+    /// the sandbox path from redeeming the right code.
+    #[tokio::test]
+    async fn approval_brute_force_is_locked_out_across_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let exec = |code: Option<String>| ToolExecRequest {
+            session_id: "s1".into(),
+            actor: "agent".into(),
+            tool_name: "shell_exec".into(),
+            command: "mkdir newdir".into(),
+            source_trust: "agent".into(),
+            sandbox_mode: crate::sandbox::SandboxMode::WorkspaceWrite,
+            approval_policy: crate::sandbox::ApprovalPolicy::Granular,
+            approval_code: code,
+            approver: None,
+        };
+        let first = execute_sandboxed_tool(&db, &ws, &exec(None)).await.unwrap();
+        assert_eq!(first.status, "approval_required");
+        let code = db.list_approvals().unwrap()[0]["code"].as_str().unwrap().to_string();
+
+        for i in 0..crate::db::APPROVAL_MAX_FAILED_ATTEMPTS {
+            let (st, _) = send(
+                &app,
+                authed_json("POST", &format!("/api/approvals/{:08X}/decide", i), serde_json::json!({ "decision": "approved" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+        }
+        let (st, body) = send(
+            &app,
+            authed_json("POST", "/api/approvals/FFFFFFFF/decide", serde_json::json!({ "decision": "approved" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{}", body);
+
+        let locked = execute_sandboxed_tool(&db, &ws, &exec(Some(code.clone()))).await.unwrap();
+        assert_eq!(locked.status, "approval_required", "{}", locked.reason);
+        assert!(locked.reason.contains("locked"), "{}", locked.reason);
+        assert!(!ws.join("newdir").exists());
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending");
+    }
+
+    /// A correct code submitted with a different command is refused without
+    /// being burned, so the owner can still approve the real action.
+    #[tokio::test]
+    async fn mismatched_command_does_not_burn_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("m.db")).unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let exec = |cmd: &str, code: Option<String>| ToolExecRequest {
+            session_id: "s1".into(),
+            actor: "agent".into(),
+            tool_name: "shell_exec".into(),
+            command: cmd.into(),
+            source_trust: "agent".into(),
+            sandbox_mode: crate::sandbox::SandboxMode::WorkspaceWrite,
+            approval_policy: crate::sandbox::ApprovalPolicy::Granular,
+            approval_code: code,
+            approver: None,
+        };
+        execute_sandboxed_tool(&db, &ws, &exec("mkdir gooddir", None)).await.unwrap();
+        let code = db.list_approvals().unwrap()[0]["code"].as_str().unwrap().to_string();
+
+        let wrong = execute_sandboxed_tool(&db, &ws, &exec("mkdir otherdir", Some(code.clone()))).await.unwrap();
+        assert_eq!(wrong.status, "blocked_approval_mismatch");
+        assert!(!ws.join("otherdir").exists());
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending", "mismatch must not burn the code");
+
+        let right = execute_sandboxed_tool(&db, &ws, &exec("mkdir gooddir", Some(code))).await.unwrap();
+        assert_ne!(right.status, "approval_required", "{}", right.reason);
+        assert_ne!(right.status, "blocked_approval_mismatch", "{}", right.reason);
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "approved");
     }
 
     // ---------- Local Only leak regression tests ----------

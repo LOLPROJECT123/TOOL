@@ -85,7 +85,7 @@ export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
             id,
             command: cmd,
             status: 'approval_required',
-            stdout: data.reason || 'This command needs your one-time 4-character approval code before running.',
+            stdout: data.reason || 'This command needs your one-time 8-character approval code before running.',
             approvalId: data.approval?.id,
             summary: 'Waiting for owner approval code (see approvals inbox / daemon log)', 
             ts: new Date().toLocaleTimeString(),

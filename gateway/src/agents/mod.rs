@@ -106,13 +106,6 @@ pub fn run_automation_playbook(
     req: &PlaybookRunRequest,
 ) -> Result<PlaybookRunResult> {
     let run_id = Uuid::new_v4().to_string();
-    let code: String = Uuid::new_v4()
-        .simple()
-        .to_string()
-        .to_uppercase()
-        .chars()
-        .take(4)
-        .collect();
     let expires = (Utc::now() + ChronoDuration::hours(2)).to_rfc3339();
 
     let (status, draft_artifact, guardrails, needs_approval, summary) = match req.playbook_id.as_str() {
@@ -190,14 +183,25 @@ pub fn run_automation_playbook(
     };
 
     let approval = if needs_approval {
-        let app = db.create_approval("agents_inbox", &summary, "high", &code, &expires)?;
+        // Approval separation (same as sandbox approvals): the secret code goes
+        // only to the owner channel (approvals inbox at GET /api/approvals,
+        // and the daemon log). Neither the run result nor the agents inbox
+        // (GET /api/agents/overview) carries it; both get the public id.
+        let (app, code) = db.create_pending_approval("agents_inbox", &summary, "high", &expires)?;
+        let approval_id = app["id"].as_str().unwrap_or("").to_string();
+        tracing::warn!(
+            approval_id = %approval_id,
+            approval_code = %code,
+            action = %summary,
+            "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
+        );
         state.inbox.write().unwrap().insert(
             0,
             serde_json::json!({
                 "run_id": run_id,
                 "playbook_id": req.playbook_id,
                 "summary": summary,
-                "approval_code": code,
+                "approval_id": approval_id,
                 "status": "awaiting_approval",
                 "created_at": Utc::now().to_rfc3339()
             }),
@@ -282,5 +286,39 @@ mod tests {
         assert_eq!(msg.status, "draft_awaiting_approval");
         assert!(!msg.external_action_executed);
         assert!(msg.draft_artifact.contains("NOT SENT"));
+    }
+
+    /// Issue #13: the playbook caller (requester) must not learn the approval
+    /// code from the run result or from the agents inbox; only the owner's
+    /// approvals inbox carries it.
+    #[test]
+    fn playbook_approval_code_not_returned_to_requester() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("agents.db")).unwrap();
+        let state = AgentState::default();
+        let res = run_automation_playbook(
+            &db,
+            &state,
+            &PlaybookRunRequest {
+                playbook_id: "message_respond".into(),
+                target: "Recruiter Alex".into(),
+                verified_profile_facts: None,
+                auto_submit_requested: None,
+            },
+        )
+        .unwrap();
+
+        let owner_inbox = db.list_approvals().unwrap();
+        let code = owner_inbox[0]["code"].as_str().expect("owner channel has the code").to_string();
+        assert!(code.len() >= 8);
+
+        let result_json = serde_json::to_string(&res).unwrap();
+        assert!(!result_json.contains(&code), "run result leaks code: {}", result_json);
+        let approval = res.approval.expect("approval");
+        assert!(approval.get("code").is_none());
+
+        let agents_inbox = serde_json::to_string(&*state.inbox.read().unwrap()).unwrap();
+        assert!(!agents_inbox.contains(&code), "agents inbox leaks code: {}", agents_inbox);
+        assert!(agents_inbox.contains(approval["id"].as_str().unwrap()));
     }
 }

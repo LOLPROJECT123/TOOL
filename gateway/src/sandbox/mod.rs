@@ -1,4 +1,4 @@
-use crate::db::Database;
+use crate::db::{ApprovalBinding, ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -7,7 +7,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -299,11 +298,6 @@ fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::
         }
     }
     Ok(())
-}
-
-fn generate_short_code() -> String {
-    let raw = Uuid::new_v4().simple().to_string().to_uppercase();
-    raw.chars().take(4).collect()
 }
 
 /// Windows Win32 Job Object guard: ensures spawned child processes are killed if the job handle
@@ -638,12 +632,43 @@ pub async fn execute_sandboxed_tool(
     if needs_approval {
         if let Some(code) = &req.approval_code {
             let who = approver_name.clone().unwrap_or_else(|| "owner".into());
-            if let Some(approved) = db.decide_approval(code, "approved", &who)? {
-                let approved_summary = approved["action_summary"].as_str().unwrap_or("");
-                let approved_session = approved["session_id"].as_str().unwrap_or("");
-                if approved_summary != expected_summary || approved_session != req.session_id {
+            let binding = ApprovalBinding {
+                session_id: &req.session_id,
+                action_summary: &expected_summary,
+            };
+            let outcome = db.decide_approval(code, "approved", &who, Some(binding))?;
+            if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
+                let reason = format!(
+                    "Approvals are locked for about {} minute(s) after too many wrong codes. Nothing was approved or run.",
+                    (retry_after_secs + 59) / 60
+                );
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &req.command,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_approval_lockout",
+                    &reason,
+                )?;
+                return Ok(ToolExecResult {
+                    status: "approval_required".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                });
+            }
+            if let ApprovalOutcome::BoundElsewhere(approved) = outcome {
+                // The code stays pending for the action it was issued for.
+                {
                     let reason = format!(
-                        "Approval code '{}' is bound to a different command/session and cannot authorize '{}'.",
+                        "Approval code '{}' is bound to a different command/session and cannot authorize '{}'. It was not used up.",
                         code,
                         req.command.chars().take(80).collect::<String>()
                     );
@@ -669,6 +694,7 @@ pub async fn execute_sandboxed_tool(
                         sandbox_tier: tier_info,
                     });
                 }
+            } else if let ApprovalOutcome::Decided(approved) = outcome {
                 approved_id = approved["id"].as_str().map(|s| s.to_string());
                 approver_name = Some(who);
             } else {
@@ -696,18 +722,16 @@ pub async fn execute_sandboxed_tool(
                 });
             }
         } else {
-            let code = generate_short_code();
             let expires = (Utc::now() + ChronoDuration::minutes(15)).to_rfc3339();
             let risk = if is_dangerous_or_network_command(&req.command) {
                 "high"
             } else {
                 "medium"
             };
-            let approval = db.create_approval(
+            let (approval, code) = db.create_pending_approval(
                 &req.session_id,
                 &expected_summary,
                 risk,
-                &code,
                 &expires,
             )?;
             // Approval separation: the code goes ONLY to the owner channel
