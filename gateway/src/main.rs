@@ -28,6 +28,7 @@ mod runtime;
 mod sandbox;
 mod superbot;
 mod tools;
+mod voice;
 mod workspace_collab;
 mod worktrees;
 

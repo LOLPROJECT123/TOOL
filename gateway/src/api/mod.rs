@@ -88,6 +88,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
+        .route("/voice/providers", get(list_voice_providers_handler))
+        .route("/voice/settings", get(get_voice_settings_handler).put(update_voice_settings_handler))
+        .route("/voice/demo", post(run_voice_demo_handler))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/warm-pool", get(get_warm_pool))
@@ -472,6 +475,48 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceDemoReq {
+    text: String,
+    sample_rate_hz: Option<u32>,
+}
+
+async fn list_voice_providers_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "providers": crate::voice::list_voice_providers(),
+        "settings": crate::voice::get_voice_settings(),
+    }))
+}
+
+async fn get_voice_settings_handler() -> impl IntoResponse {
+    Json(crate::voice::get_voice_settings())
+}
+
+async fn update_voice_settings_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::voice::VoiceSettings>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    match crate::voice::update_voice_settings(req, local_only) {
+        Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn run_voice_demo_handler(Json(req): Json<VoiceDemoReq>) -> impl IntoResponse {
+    let res = crate::voice::synthesize_offline_demo_wav(
+        &req.text,
+        req.sample_rate_hz.unwrap_or(16000).clamp(8000, 48000),
+    );
+    Json(res)
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
