@@ -1,3 +1,4 @@
+pub mod desktop_driver;
 pub mod sessions;
 
 use crate::db::Database;

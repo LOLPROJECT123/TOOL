@@ -135,6 +135,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
+        .route("/desktop/drivers", get(list_desktop_drivers_handler))
+        .route("/desktop/action", post(desktop_action_handler))
         .route("/agents/playbooks/run", post(agents_run_playbook))
         .route("/agents/screen", post(agents_screen))
         // Phase 6: Messaging Mode 2 & Group Chats
@@ -472,6 +474,33 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+async fn list_desktop_drivers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    Json(serde_json::json!({
+        "local_only": local_only,
+        "drivers": crate::agents::desktop_driver::list_desktop_drivers(),
+    }))
+}
+
+async fn desktop_action_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::agents::desktop_driver::DesktopActionRequest>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let res = crate::agents::desktop_driver::execute_desktop_action(&state.db, &req, local_only);
+    let code = match res.status.as_str() {
+        "executed" => StatusCode::OK,
+        "approval_required" => StatusCode::ACCEPTED,
+        "driver_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    };
+    (code, Json(res)).into_response()
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
