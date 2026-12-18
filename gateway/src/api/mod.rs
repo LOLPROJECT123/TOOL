@@ -78,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
+        .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/warm-pool", get(get_warm_pool))
@@ -294,6 +295,55 @@ async fn set_profile_override(
     }
 }
 
+fn local_only_lock_status(state: &AppState) -> serde_json::Value {
+    let source = crate::privacy::lock_source(&state.db);
+    serde_json::json!({
+        "enabled": source.is_some(),
+        "source": source,
+        "env_var": crate::privacy::LOCK_ENV_VAR,
+        "note": "When on, nothing is sent to paid/third-party APIs from any path: chat, bots, delegation, channel @mentions, cascade solve, router, teams, benchmark and the /v1 proxy."
+    })
+}
+
+async fn get_local_only_lock(State(state): State<AppState>) -> impl IntoResponse {
+    Json(local_only_lock_status(&state))
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalOnlyLockReq {
+    enabled: bool,
+}
+
+async fn set_local_only_lock(
+    State(state): State<AppState>,
+    Json(req): Json<LocalOnlyLockReq>,
+) -> impl IntoResponse {
+    if !req.enabled && crate::privacy::env_lock_on() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Local Only is locked on by the {} environment variable. Unset it and restart the gateway to allow API calls.",
+                    crate::privacy::LOCK_ENV_VAR
+                )
+            })),
+        )
+            .into_response();
+    }
+    match state.db.set_setting(
+        crate::privacy::LOCK_SETTING_KEY,
+        &serde_json::json!({ "enabled": req.enabled }),
+        true,
+    ) {
+        Ok(()) => Json(local_only_lock_status(&state)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ProviderKeyReq {
     provider: String, // claude | gemini | openai | openrouter
@@ -414,7 +464,15 @@ async fn send_message(
 
     let provider = req.provider.unwrap_or(session.provider.clone());
     let model_id = req.model_id.unwrap_or(session.model_id.clone());
-    let privacy_class = req.privacy_class.unwrap_or(session.privacy_class.clone());
+    // Stricter wins: a request (the UI always sends its global toggle,
+    // default api_ok) can tighten but never loosen the session's class.
+    let privacy_class = crate::privacy::effective(
+        &state.db,
+        &[
+            &session.privacy_class,
+            req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
+        ],
+    );
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
 
@@ -657,7 +715,10 @@ async fn router_decide(
     let route_req = RouteRequest {
         prompt: req.prompt,
         mode: req.mode.unwrap_or_else(|| "Auto".into()),
-        privacy_class: req.privacy_class.unwrap_or_else(|| "local_only".into()),
+        privacy_class: crate::privacy::effective(
+            &state.db,
+            &[req.privacy_class.as_deref().unwrap_or("local_only")],
+        ),
         step_role: req.step_role,
         max_budget_usd: req.max_budget_usd,
         active_concurrency: req.active_concurrency,
@@ -690,7 +751,10 @@ async fn router_predict_and_preload(
     let decision = decide_route(&RouteRequest {
         prompt: req.prompt,
         mode: req.mode.unwrap_or_else(|| "Auto".into()),
-        privacy_class: req.privacy_class.unwrap_or_else(|| "local_only".into()),
+        privacy_class: crate::privacy::effective(
+            &state.db,
+            &[req.privacy_class.as_deref().unwrap_or("local_only")],
+        ),
         step_role: req.step_role,
         max_budget_usd: req.max_budget_usd,
         active_concurrency: req.active_concurrency,
@@ -717,8 +781,9 @@ async fn list_router_decisions(State(state): State<AppState>) -> impl IntoRespon
 
 async fn teams_run(
     State(state): State<AppState>,
-    Json(req): Json<TeamProjectRequest>,
+    Json(mut req): Json<TeamProjectRequest>,
 ) -> impl IntoResponse {
+    req.privacy_class = crate::privacy::effective(&state.db, &[&req.privacy_class]);
     let usable_gb = state
         .discovery
         .read()
@@ -756,8 +821,12 @@ async fn list_teams_runs(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn benchmark_run(
     State(state): State<AppState>,
-    Json(req): Json<BenchmarkRequest>,
+    Json(mut req): Json<BenchmarkRequest>,
 ) -> impl IntoResponse {
+    req.privacy_class = Some(crate::privacy::effective(
+        &state.db,
+        &[req.privacy_class.as_deref().unwrap_or("local_only")],
+    ));
     match run_matched_budget_benchmark(&req, &state.vault).await {
         Ok(rep) => {
             let payload = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
@@ -1170,6 +1239,9 @@ struct OpenAiV1ChatReq {
     temperature: Option<f32>,
     max_tokens: Option<u32>,
     provider: Option<String>,
+    /// Harness extension: external apps may tighten privacy per request
+    /// (e.g. `"local_only"`). The gateway-wide Local Only lock always wins.
+    privacy_class: Option<String>,
 }
 
 fn infer_provider_from_model(model: &str) -> String {
@@ -1215,12 +1287,16 @@ async fn openai_v1_chat_completions(
         }
     }
 
+    let privacy_class = crate::privacy::effective(
+        &state.db,
+        &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
+    );
     let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &req.model);
     let gen_req = GenerationRequest {
         provider: provider.clone(),
         model_id: req.model.clone(),
         endpoint: None,
-        privacy_class: "api_ok".to_string(),
+        privacy_class,
         explanation_level: "Standard".to_string(),
         messages: req
             .messages
@@ -1326,6 +1402,8 @@ struct CascadeSolveReq {
     fast_model: Option<String>,
     strong_provider: Option<String>,
     strong_model: Option<String>,
+    /// Optional tightening; the gateway-wide Local Only lock always wins.
+    privacy_class: Option<String>,
 }
 
 fn extract_code_block(text: &str) -> String {
@@ -1383,6 +1461,10 @@ async fn cascade_solve(
     let strong_model = req
         .strong_model
         .unwrap_or_else(|| "openai/gpt-4.1".to_string());
+    let privacy_class = crate::privacy::effective(
+        &state.db,
+        &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
+    );
 
     // Enforce $5 budget caps before dispatch
     for p in [&fast_prov, &strong_prov] {
@@ -1407,7 +1489,7 @@ async fn cascade_solve(
         provider: fast_prov.clone(),
         model_id: fast_model.clone(),
         endpoint: None,
-        privacy_class: "api_ok".to_string(),
+        privacy_class: privacy_class.clone(),
         explanation_level: "Technical".to_string(),
         messages: vec![crate::providers::ChatMessage {
             role: "user".to_string(),
@@ -1472,7 +1554,7 @@ async fn cascade_solve(
             provider: strong_prov.clone(),
             model_id: strong_model.clone(),
             endpoint: None,
-            privacy_class: "api_ok".to_string(),
+            privacy_class: privacy_class.clone(),
             explanation_level: "Technical".to_string(),
             messages: vec![crate::providers::ChatMessage {
                 role: "user".to_string(),
@@ -1769,17 +1851,36 @@ async fn branch_session_handler(
     Path(parent_id): Path<String>,
     Json(req): Json<BranchSessionReq>,
 ) -> impl IntoResponse {
-    let label = req
-        .label
-        .unwrap_or_else(|| format!("Branch of {}", &parent_id[..parent_id.len().min(8)]));
+    // A branch inherits the parent's privacy class, provider and model, so
+    // branching can never turn a Local Only conversation into an API one.
+    let parent = match state.db.get_session(&parent_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Parent session not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let label = req.label.unwrap_or_else(|| {
+        format!("Branch of {}", parent_id.chars().take(8).collect::<String>())
+    });
     let new_session = match state.db.create_session(
         &label,
-        "Standard",
-        "gemini-3.5-flash-lite",
-        "gemini",
-        "Balanced",
-        "Standard",
-        "native",
+        crate::privacy::normalize(&parent.privacy_class),
+        &parent.model_id,
+        &parent.provider,
+        &parent.efficiency_mode,
+        &parent.explanation_level,
+        &parent.runtime_adapter,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -2508,7 +2609,9 @@ async fn execute_bot_turn(
         provider: bot.provider.clone(),
         model_id: bot.model.clone(),
         endpoint: None,
-        privacy_class: "api_ok".to_string(),
+        // Bots, delegation and channel @mentions carry no per-request privacy
+        // flag from the UI, so the gateway-wide Local Only lock decides.
+        privacy_class: crate::privacy::effective(&state.db, &[]),
         explanation_level: "Standard".to_string(),
         messages: vec![crate::providers::ChatMessage {
             role: "user".to_string(),
@@ -3199,25 +3302,29 @@ async fn post_channel_message_handler(
 
     // Auto-dispatch any @mentioned Bots right inside the shared channel thread!
     let mut agent_replies = Vec::new();
+    let mut agent_errors = Vec::new();
     let bots = state.superbot.list_bots().unwrap_or_default();
     for handle in &posted.mentioned_handles {
         if let Some(bot) = bots
             .iter()
             .find(|b| b.id.eq_ignore_ascii_case(handle) || b.name.eq_ignore_ascii_case(handle))
         {
-            if let Ok((reply_text, _model, cost)) =
-                execute_bot_turn(&state, bot, &req.content, req.simulate_only.unwrap_or(false)).await
-            {
-                let _ = state.collab.record_member_spend(&bot.id, cost);
-                if let Ok(bot_msg) = state.collab.append_channel_message(
-                    &channel_id,
-                    &bot.id,
-                    "agent",
-                    &reply_text,
-                    cost,
-                ) {
-                    agent_replies.push(bot_msg);
+            match execute_bot_turn(&state, bot, &req.content, req.simulate_only.unwrap_or(false)).await {
+                Ok((reply_text, _model, cost)) => {
+                    let _ = state.collab.record_member_spend(&bot.id, cost);
+                    if let Ok(bot_msg) = state.collab.append_channel_message(
+                        &channel_id,
+                        &bot.id,
+                        "agent",
+                        &reply_text,
+                        cost,
+                    ) {
+                        agent_replies.push(bot_msg);
+                    }
                 }
+                // Surface why a bot stayed silent (e.g. blocked by Local Only)
+                // instead of dropping the error.
+                Err(e) => agent_errors.push(serde_json::json!({ "bot": bot.id, "error": e })),
             }
         }
     }
@@ -3227,7 +3334,8 @@ async fn post_channel_message_handler(
         Json(serde_json::json!({
             "message": posted,
             "mentioned_bots_dispatched": agent_replies.len(),
-            "agent_replies": agent_replies
+            "agent_replies": agent_replies,
+            "agent_errors": agent_errors
         })),
     )
         .into_response()
@@ -3437,5 +3545,188 @@ mod security_tests {
         let inbox = db.list_approvals().unwrap();
         assert!(inbox[0].get("code").is_some());
         assert!(!res.reason.contains(inbox[0]["code"].as_str().unwrap()));
+    }
+
+    // ---------- Local Only leak regression tests ----------
+
+    const TOKEN: &str = "test-token-0123456789abcdef0123456789";
+
+    fn authed_json(method: &str, uri: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {}", TOKEN))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn is_local_only_block(v: &serde_json::Value) -> bool {
+        v.to_string().contains("Blocked by privacy policy")
+    }
+
+    #[tokio::test]
+    async fn branch_inherits_parent_privacy_and_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let parent = db
+            .create_session("p", "local_only", "qwen3-4b-local", "local_builtin", "Auto", "Simple", "native")
+            .unwrap();
+
+        let (status, body) = send(
+            &app,
+            authed_json("POST", &format!("/api/sessions/{}/branch", parent.id), serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let branch = db
+            .get_session(body["branch_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.privacy_class, "local_only");
+        assert_eq!(branch.provider, "local_builtin");
+        assert_eq!(branch.model_id, "qwen3-4b-local");
+
+        // Unknown parent -> 404, not a fresh API-enabled session.
+        let (status, _) = send(
+            &app,
+            authed_json("POST", "/api/sessions/does-not-exist/branch", serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn chat_request_cannot_loosen_local_only_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let s = db
+            .create_session("s", "local_only", "gemini-3.5-flash-lite", "gemini", "Auto", "Simple", "native")
+            .unwrap();
+        // The UI always sends its global toggle (default api_ok).
+        let (status, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages", s.id),
+                serde_json::json!({ "text": "hello", "privacy_class": "api_ok" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(is_local_only_block(&body), "expected Local Only block, got {}", body);
+    }
+
+    #[tokio::test]
+    async fn local_only_lock_covers_bots_delegate_channels_cascade_and_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let superbot = state.superbot.clone();
+        let app = build_router(state);
+
+        let (status, body) = send(
+            &app,
+            authed_json("PUT", "/api/settings/local-only", serde_json::json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["enabled"], true);
+
+        let bot = superbot
+            .create_bot("Scout", "research", None, None, None, Some("gemini"), Some("gemini-3.5-flash-lite"), None)
+            .unwrap();
+        let helper = superbot
+            .create_bot("Helper", "help", None, None, None, Some("claude"), Some("claude-sonnet-5-5"), None)
+            .unwrap();
+
+        // Bot chat
+        let (_, body) = send(
+            &app,
+            authed_json("POST", &format!("/api/bots/{}/messages", bot.id), serde_json::json!({ "content": "hi" })),
+        )
+        .await;
+        assert!(is_local_only_block(&body), "bot chat: {}", body);
+
+        // Delegation
+        let (_, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                &format!("/api/bots/{}/delegate", bot.id),
+                serde_json::json!({ "target_bot_id": helper.id, "task": "summarize" }),
+            ),
+        )
+        .await;
+        assert!(is_local_only_block(&body), "delegate: {}", body);
+
+        // Channel @mention: the bot must not run, and the reason is surfaced.
+        let (status, body) = send(
+            &app,
+            authed_json("POST", "/api/channels/general/messages", serde_json::json!({ "content": "@Scout hello" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["mentioned_bots_dispatched"], 0);
+        assert!(is_local_only_block(&body["agent_errors"]), "channel: {}", body);
+
+        // Cascade solve
+        let (_, body) = send(
+            &app,
+            authed_json("POST", "/api/cascade/solve", serde_json::json!({ "prompt": "p", "test_code": "" })),
+        )
+        .await;
+        assert!(is_local_only_block(&body), "cascade: {}", body);
+
+        // /v1 proxy
+        let (_, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/v1/chat/completions",
+                serde_json::json!({ "model": "gemini-3.5-flash-lite", "messages": [{ "role": "user", "content": "hi" }] }),
+            ),
+        )
+        .await;
+        assert!(is_local_only_block(&body), "v1: {}", body);
+
+        // Router decisions respect the lock too.
+        let (_, body) = send(
+            &app,
+            authed_json("POST", "/api/router/decide", serde_json::json!({ "prompt": "plan a migration", "privacy_class": "api_ok" })),
+        )
+        .await;
+        assert_eq!(body["privacy_class"], "local_only", "router: {}", body);
+    }
+
+    #[tokio::test]
+    async fn v1_proxy_honours_per_request_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        let (_, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "gemini-3.5-flash-lite",
+                    "privacy_class": "local_only",
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }),
+            ),
+        )
+        .await;
+        assert!(is_local_only_block(&body), "v1: {}", body);
     }
 }
