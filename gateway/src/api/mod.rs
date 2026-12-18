@@ -135,6 +135,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
+        .route("/agents/team", get(list_team_handler))
+        .route("/agents/team/spawn", post(spawn_team_subagent_handler))
+        .route("/agents/team/message", post(send_team_message_handler))
+        .route("/agents/team/heartbeat", post(team_heartbeat_handler))
+        .route("/agents/team/claim-file", post(claim_team_file_handler))
+        .route("/agents/team/verify-write", post(verify_team_write_handler))
+        .route("/agents/team/ask-user", post(team_ask_user_handler))
         .route("/agents/playbooks/run", post(agents_run_playbook))
         .route("/agents/screen", post(agents_screen))
         // Phase 6: Messaging Mode 2 & Group Chats
@@ -472,6 +479,156 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct SpawnTeamSubagentReq {
+    agent_id: String,
+    parent_id: Option<String>,
+    role: String,
+    takt_slots: Option<u32>,
+    heartbeat_timeout_secs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeamMessageReq {
+    from: String,
+    to: String,
+    body: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeamHeartbeatReq {
+    agent_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeamClaimFileReq {
+    agent_id: String,
+    path: String,
+    ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeamVerifyWriteReq {
+    agent_id: String,
+    path: String,
+    current_content: String,
+    new_content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeamAskUserReq {
+    from_agent_id: String,
+    question: String,
+    #[serde(default)]
+    options: Vec<String>,
+}
+
+async fn list_team_handler() -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    let now = Utc::now().timestamp();
+    let reaped = hub.reap_stale_heartbeats(now);
+    Json(serde_json::json!({
+        "members": hub.list_team(),
+        "file_claims": hub.list_claims(now),
+        "reaped_stalled": reaped,
+    }))
+}
+
+async fn spawn_team_subagent_handler(Json(req): Json<SpawnTeamSubagentReq>) -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    let now = Utc::now().timestamp();
+    match hub.spawn_subagent(
+        &req.agent_id,
+        req.parent_id.as_deref(),
+        &req.role,
+        req.takt_slots.unwrap_or(1),
+        req.heartbeat_timeout_secs.unwrap_or(60),
+        now,
+    ) {
+        Ok(m) => (StatusCode::OK, Json(serde_json::json!(m))).into_response(),
+        Err(e) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn send_team_message_handler(Json(req): Json<TeamMessageReq>) -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    let now = Utc::now().timestamp();
+    match hub.send_message(&req.from, &req.to, &req.body, now) {
+        Ok(msg) => (StatusCode::OK, Json(serde_json::json!(msg))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn team_heartbeat_handler(Json(req): Json<TeamHeartbeatReq>) -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    match hub.heartbeat(&req.agent_id, Utc::now().timestamp()) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn claim_team_file_handler(Json(req): Json<TeamClaimFileReq>) -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    match hub.claim_file(
+        &req.agent_id,
+        &req.path,
+        req.ttl_secs.unwrap_or(300),
+        Utc::now().timestamp(),
+    ) {
+        Ok(c) => (StatusCode::OK, Json(serde_json::json!(c))).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn verify_team_write_handler(Json(req): Json<TeamVerifyWriteReq>) -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    match hub.verify_write_against_read_set(
+        &req.agent_id,
+        &req.path,
+        &req.current_content,
+        &req.new_content,
+        Utc::now().timestamp(),
+    ) {
+        Ok(new_hash) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "new_hash": new_hash })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn team_ask_user_handler(Json(req): Json<TeamAskUserReq>) -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    let q = hub.ask_user(
+        &req.from_agent_id,
+        &req.question,
+        req.options,
+        Utc::now().timestamp(),
+    );
+    (StatusCode::OK, Json(serde_json::json!(q))).into_response()
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {

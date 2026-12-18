@@ -1,3 +1,4 @@
+pub mod async_team;
 pub mod sessions;
 
 use crate::db::Database;
