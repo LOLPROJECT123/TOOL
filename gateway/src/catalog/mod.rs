@@ -53,6 +53,8 @@ pub struct CatalogArtifact {
     pub pinned_revision: String,
     pub sha256_checksum: Option<String>,
     pub checksum_verified: bool,
+    /// Honest provenance label for catalog metadata ("illustrative_unverified" | "verified_upstream").
+    pub metadata_status: String,
     pub benchmark_source: BenchmarkSource,
     pub claimed_tok_s: Option<f64>,
     pub notes: String,
@@ -134,7 +136,9 @@ pub fn estimate_catalog_fit(
     }
 }
 
-/// Seeded Catalog v2 with license tiers, pinning metadata, and vendor-reported labels.
+/// Seeded Catalog v2 with license tiers and honest provenance labels.
+/// All seeded entries are explicitly labeled `illustrative_unverified` with `sha256_checksum: None`
+/// and `checksum_verified: false` until real upstream GGUF hashes and licenses are pinned/verified.
 pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
     let raw = vec![
         (
@@ -148,13 +152,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             8,
             128,
             131072,
-            "Apache-2.0",
+            "Apache-2.0 (unverified seed)",
             LicenseTier::Permissive,
             None,
-            "rev-qwen38-27b-pinned",
-            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-            Some(42.0),
-            "Vendor-reported dense 27B Apache-2.0 weights; pin exact GGUF SHA-256 before load.",
+            "Illustrative/unverified seed entry; verify upstream license and pin real GGUF SHA-256 before load.",
         ),
         (
             "qwen4-32b-a3b",
@@ -167,13 +168,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             4,
             128,
             131072,
-            "Apache-2.0",
+            "Apache-2.0 (unverified seed)",
             LicenseTier::Permissive,
             None,
-            "rev-qwen4-moe-pinned",
-            Some("a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"),
-            Some(95.0),
-            "Vendor-reported sparse MoE (3.2B active); weights fit scales with total params, speed with active params.",
+            "Illustrative/unverified sparse MoE seed (3.2B active); verify upstream license & pin real SHA-256.",
         ),
         (
             "ornith-1.5",
@@ -186,13 +184,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             8,
             128,
             65536,
-            "Apache-2.0",
+            "Apache-2.0 (unverified seed)",
             LicenseTier::Permissive,
             None,
-            "rev-ornith-1.5-pinned",
-            Some("111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000"),
-            Some(58.0),
-            "Vendor-reported local coding model under Apache-2.0.",
+            "Illustrative/unverified local coding seed; verify upstream license & pin real SHA-256.",
         ),
         (
             "flint-7b",
@@ -205,13 +200,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             8,
             128,
             32768,
-            "MIT",
+            "MIT (unverified seed)",
             LicenseTier::Permissive,
             None,
-            "rev-flint-7b-pinned",
-            Some("22223333444455556666777788889999aaaabbbbccccddddeeeeffff00001111"),
-            Some(88.0),
-            "Vendor-reported lightweight MIT local assistant.",
+            "Illustrative/unverified lightweight assistant seed; verify upstream license & pin real SHA-256.",
         ),
         (
             "nanbeige-4.1-3b",
@@ -224,13 +216,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             4,
             128,
             32768,
-            "Apache-2.0",
+            "Apache-2.0 (unverified seed)",
             LicenseTier::Permissive,
             None,
-            "rev-nanbeige-3b-pinned",
-            Some("3333444455556666777788889999aaaabbbbccccddddeeeeffff000011112222"),
-            Some(140.0),
-            "Vendor-reported compact 3B Apache-2.0 model for edge/laptop GPUs.",
+            "Illustrative/unverified compact 3B seed; verify upstream license & pin real SHA-256.",
         ),
         (
             "nemotron-decision",
@@ -243,13 +232,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             8,
             128,
             65536,
-            "NVIDIA-Open-Model-Custom",
+            "NVIDIA-Open-Model-Custom (unverified seed)",
             LicenseTier::Custom,
             Some("Blocked by default: custom vendor license requires explicit opt-in."),
-            "rev-nemotron-decision-pinned",
-            None,
-            Some(64.0),
-            "Vendor-reported; blocked by default under Custom license tier.",
+            "Illustrative/unverified seed; blocked by default under Custom license tier.",
         ),
         (
             "nemotron-bolt",
@@ -262,13 +248,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             8,
             128,
             65536,
-            "NVIDIA-Open-Model-Custom",
+            "NVIDIA-Open-Model-Custom (unverified seed)",
             LicenseTier::Custom,
             Some("Blocked by default: custom vendor license requires explicit opt-in."),
-            "rev-nemotron-bolt-pinned",
-            None,
-            Some(110.0),
-            "Vendor-reported; blocked by default under Custom license tier.",
+            "Illustrative/unverified seed; blocked by default under Custom license tier.",
         ),
         (
             "embedding-gemma-2",
@@ -281,13 +264,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             4,
             128,
             8192,
-            "Gemma-Community-Terms",
+            "Gemma-Community-Terms (unverified seed)",
             LicenseTier::Community,
             None,
-            "rev-embeddinggemma-2-pinned",
-            Some("444455556666777788889999aaaabbbbccccddddeeeeffff0000111122223333"),
-            Some(320.0),
-            "Vendor-reported compact local embedding model under Community terms.",
+            "Illustrative/unverified embedding seed under Community terms; verify upstream license & pin real SHA-256.",
         ),
         (
             "research-nc-14b",
@@ -300,13 +280,10 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             8,
             128,
             32768,
-            "CC-BY-NC-4.0",
+            "CC-BY-NC-4.0 (illustrative fixture)",
             LicenseTier::NonCommercial,
             Some("Blocked by default: Non-Commercial (NC) license is excluded unless opted in."),
-            "rev-research-nc-14b",
-            None,
-            Some(50.0),
-            "Vendor-reported; blocked by default under NonCommercial (NC) tier.",
+            "Illustrative fixture; blocked by default under NonCommercial (NC) tier.",
         ),
         (
             "loyal-flagged",
@@ -322,10 +299,7 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
             "UNKNOWN-LEAK-FLAGGED",
             LicenseTier::LeakBlocked,
             Some("Hard-blocked: provenance/leak-flagged weights are disallowed by policy."),
-            "unpinned",
-            None,
-            None,
-            "Flagged for unverified/leaked provenance; blocked by default.",
+            "Flagged for unverified/leaked provenance; hard-blocked by default.",
         ),
     ];
 
@@ -345,9 +319,6 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
                 license_spdx,
                 license_tier,
                 block_reason,
-                pinned_revision,
-                sha256_checksum,
-                claimed_tok_s,
                 notes,
             )| {
                 let blocked = license_tier.is_blocked_by_default();
@@ -366,11 +337,12 @@ pub fn seeded_catalog_v2() -> Vec<CatalogArtifact> {
                     license_tier,
                     blocked_by_default: blocked,
                     block_reason: block_reason.map(|s| s.to_string()),
-                    pinned_revision: pinned_revision.into(),
-                    sha256_checksum: sha256_checksum.map(|s| s.to_string()),
-                    checksum_verified: sha256_checksum.is_some(),
+                    pinned_revision: "unpinned".into(),
+                    sha256_checksum: None,
+                    checksum_verified: false,
+                    metadata_status: "illustrative_unverified".into(),
                     benchmark_source: BenchmarkSource::VendorReported,
-                    claimed_tok_s,
+                    claimed_tok_s: None,
                     notes: notes.into(),
                 }
             },
@@ -484,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn vendor_claims_are_never_labeled_measured() {
+    fn vendor_claims_are_never_labeled_measured_and_no_fake_checksums() {
         for a in seeded_catalog_v2() {
             assert_eq!(
                 a.benchmark_source,
@@ -492,6 +464,14 @@ mod tests {
                 "seeded catalog entry '{}' must be labeled vendor_reported",
                 a.id
             );
+            assert!(
+                a.sha256_checksum.is_none() && !a.checksum_verified,
+                "seeded catalog entry '{}' must not carry fake/placeholder SHA-256 checksums",
+                a.id
+            );
+            assert_eq!(a.pinned_revision, "unpinned");
+            assert!(a.claimed_tok_s.is_none());
+            assert_eq!(a.metadata_status, "illustrative_unverified");
         }
     }
 }

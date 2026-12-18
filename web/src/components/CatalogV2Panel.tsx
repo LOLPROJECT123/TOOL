@@ -28,6 +28,7 @@ interface CatalogV2Entry {
   block_reason: string | null;
   pinned_revision: string;
   checksum_verified: boolean;
+  metadata_status: string;
   benchmark_source: 'vendor_reported' | 'measured' | 'estimated';
   claimed_tok_s: number | null;
   notes: string;
@@ -133,7 +134,8 @@ export const CatalogV2Panel: React.FC = () => {
                   <div className="muted" style={{ fontSize: 11 }}>{e.license_spdx}</div>
                 </td>
                 <td className="mono" style={{ fontSize: 11 }}>
-                  {e.checksum_verified ? 'pinned + SHA-256' : 'unverified'}
+                  {e.checksum_verified ? 'pinned + SHA-256' : 'unpinned (no SHA-256)'}
+                  <div className="muted" style={{ fontSize: 10 }}>{e.metadata_status}</div>
                 </td>
                 <td className="mono" style={{ fontSize: 12 }}>
                   {e.fit.weights_gb} + {e.fit.kv_gb} + {e.fit.overhead_gb} ={' '}
