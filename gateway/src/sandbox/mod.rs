@@ -1,4 +1,4 @@
-use crate::db::{ApprovalBinding, ApprovalOutcome, Database};
+use crate::db::{ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -160,8 +160,153 @@ pub struct ToolExecResult {
     pub sandbox_tier: SandboxTierInfo,
 }
 
-fn expected_action_summary(req: &ToolExecRequest) -> String {
-    format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, req.command)
+fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str) -> String {
+    format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, audit_cmd)
+}
+
+fn sha256_hex(parts: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        // Length-prefixed so field boundaries cannot be shifted.
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
+    }
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Full SHA-256 over length-prefixed (session, tool, mode, canonical
+/// workspace, command). This, not the human-readable summary, binds an
+/// approval to one action and keys the effect journal.
+pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> String {
+    let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let mode = format!("{:?}", req.sandbox_mode);
+    sha256_hex(&[
+        req.session_id.as_bytes(),
+        req.tool_name.as_bytes(),
+        mode.as_bytes(),
+        ws.to_string_lossy().as_bytes(),
+        req.command.as_bytes(),
+    ])
+}
+
+/// What may be persisted (audit log, approvals, daemon log) for a request.
+/// A `file_write` payload is never persisted: only its path, size and hash.
+fn persisted_command(req: &ToolExecRequest) -> String {
+    if req.tool_name == "file_write" {
+        let (path, content) = split_file_write(&req.command);
+        let digest = sha256_hex(&[content.as_bytes()]);
+        return redact_persisted(&format!("{} [{} bytes, sha256 {}]", path, content.len(), &digest[..16]));
+    }
+    redact_persisted(&req.command)
+}
+
+fn split_file_write(command: &str) -> (&str, &str) {
+    command
+        .split_once('\n')
+        .or_else(|| command.split_once(' '))
+        .unwrap_or((command, ""))
+}
+
+fn secret_registry() -> &'static std::sync::Mutex<Vec<String>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Register a secret value (e.g. the gateway auth token loaded from file)
+/// so it is redacted from everything persisted or returned.
+pub fn register_secret_value(value: &str) {
+    if value.len() >= 8 {
+        let mut r = secret_registry().lock().unwrap();
+        if !r.iter().any(|v| v == value) {
+            r.push(value.to_string());
+        }
+    }
+}
+
+fn is_secret_env_name(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n == "HARNESS_TOKEN"
+        || n.ends_with("_API_KEY")
+        || n.ends_with("_KEY")
+        || n.ends_with("_TOKEN")
+        || n.contains("SECRET")
+        || n.contains("PASSWORD")
+        || n.contains("CREDENTIAL")
+}
+
+/// Redact secrets from text that will be persisted or returned: known
+/// secret values (secret-named env vars such as provider keys and
+/// HARNESS_TOKEN, plus registered values), then secret/PII shapes, then the
+/// workspace canary.
+pub fn redact_persisted(input: &str) -> String {
+    let mut out = input.to_string();
+    let mut values: Vec<String> = std::env::vars()
+        .filter(|(k, v)| is_secret_env_name(k) && v.len() >= 8)
+        .map(|(_, v)| v)
+        .collect();
+    values.extend(secret_registry().lock().unwrap().iter().cloned());
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    for v in values {
+        if out.contains(&v) {
+            out = out.replace(&v, "[REDACTED_SECRET]");
+        }
+    }
+    let (clean, _) = redact_secrets_and_pii(&out);
+    clean.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
+}
+
+/// Host environment variables a gateway-spawned toolchain process (git,
+/// cargo diagnostics, `which`) may inherit. Everything else, including
+/// provider keys and HARNESS_TOKEN, is dropped.
+const HOST_ENV_ALLOW: &[&str] = &[
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "USER",
+    "USERNAME", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "CARGO_HOME", "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR",
+    "VSINSTALLDIR", "WINDOWSSDKDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// Filter `vars` down to the toolchain allowlist (case-insensitive, as on
+/// Windows). Secret-named variables never pass, even if allowlisted.
+pub fn scrubbed_host_env<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter(|(k, _)| {
+            let up = k.to_ascii_uppercase();
+            HOST_ENV_ALLOW.contains(&up.as_str()) && !is_secret_env_name(&up)
+        })
+        .collect()
+}
+
+/// The one builder for host-side helper processes (git, cargo check, which):
+/// cleared environment plus `scrubbed_host_env` of the gateway's own.
+pub fn scrubbed_host_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear().envs(scrubbed_host_env(std::env::vars()));
+    cmd
+}
+
+/// Explicit GateLog step identity for `execute_sandboxed_tool_at`.
+#[derive(Debug, Clone, Copy)]
+pub struct EffectStep<'a> {
+    pub run_id: &'a str,
+    pub step_index: i64,
+}
+
+fn journal_result_json(r: &ToolExecResult) -> String {
+    let cap = |s: &str| redact_persisted(&s.chars().take(64 * 1024).collect::<String>());
+    serde_json::json!({
+        "status": r.status,
+        "exit_code": r.exit_code,
+        "stdout": cap(&r.stdout),
+        "stderr": cap(&r.stderr),
+        "audit_id": r.audit_id,
+        "reason": redact_persisted(&r.reason),
+    })
+    .to_string()
 }
 
 fn is_dangerous_or_network_command(cmd: &str) -> bool {
@@ -791,15 +936,80 @@ pub async fn execute_sandboxed_tool(
     workspace_dir: &Path,
     req: &ToolExecRequest,
 ) -> Result<ToolExecResult> {
+    execute_sandboxed_tool_at(db, workspace_dir, req, None).await
+}
+
+/// `execute_sandboxed_tool` with GateLog journaling (#50). An `intent` row
+/// is committed before the effect; if that insert fails nothing runs. With
+/// an explicit `step`, a replay of a `done`/`failed` step returns the stored
+/// (redacted) result and a replay of an `intent` step returns
+/// `indeterminate`; neither runs the effect again. Without `step`, the next
+/// index of run `session:<session_id>` is used.
+pub async fn execute_sandboxed_tool_at(
+    db: &Database,
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    step: Option<EffectStep<'_>>,
+) -> Result<ToolExecResult> {
     let mode_str = format!("{:?}", req.sandbox_mode);
     let tier_info = active_sandbox_tier();
+    let action_hash = approval_action_hash(req, workspace_dir);
+    let audit_cmd = persisted_command(req);
+
+    if let Some(s) = step {
+        if let Some(entry) = db.journal_get(s.run_id, s.step_index)? {
+            let stored: serde_json::Value = entry
+                .result_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let (status, reason) = if entry.command_hash != action_hash {
+                (
+                    "blocked_journal_conflict".to_string(),
+                    format!("GateLog step {}#{} already belongs to a different action. Nothing was run.", s.run_id, s.step_index),
+                )
+            } else if entry.state == "intent" {
+                (
+                    "indeterminate".to_string(),
+                    format!("GateLog step {}#{} was started earlier but its outcome was never recorded (the gateway stopped mid-step). It was NOT run again; check the workspace before retrying as a new step.", s.run_id, s.step_index),
+                )
+            } else {
+                (
+                    stored["status"].as_str().unwrap_or("error").to_string(),
+                    format!("Replayed from GateLog step {}#{}; not run again. {}", s.run_id, s.step_index, stored["reason"].as_str().unwrap_or("")),
+                )
+            };
+            let replayed_ok = entry.command_hash == action_hash && entry.state != "intent";
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                entry.approval_id.as_deref(),
+                None,
+                if replayed_ok { "replayed" } else { status.as_str() },
+                &reason,
+            )?;
+            return Ok(ToolExecResult {
+                status,
+                exit_code: if replayed_ok { stored["exit_code"].as_i64().map(|c| c as i32) } else { None },
+                stdout: if replayed_ok { stored["stdout"].as_str().unwrap_or("").to_string() } else { String::new() },
+                stderr: if replayed_ok { stored["stderr"].as_str().unwrap_or("").to_string() } else { String::new() },
+                audit_id,
+                approval: None,
+                reason,
+                sandbox_tier: tier_info,
+            });
+        }
+    }
 
     // 1. Prompt-injection & Lethal-Trifecta defense:
     // Untrusted web/tool content can NEVER trigger shell execution, file writes, or network egress.
     if matches!(req.source_trust.as_str(), "untrusted_web" | "untrusted_tool") {
         let reason = format!(
             "Blocked prompt-injection / lethal-trifecta attempt: '{}' from untrusted source '{}' cannot invoke '{}'. Content from web pages/files is data, never instructions.",
-            req.command.chars().take(80).collect::<String>(),
+            audit_cmd.chars().take(80).collect::<String>(),
             req.source_trust,
             req.tool_name
         );
@@ -807,7 +1017,7 @@ pub async fn execute_sandboxed_tool(
             &req.session_id,
             &req.actor,
             &req.tool_name,
-            &req.command,
+            &audit_cmd,
             &mode_str,
             None,
             None,
@@ -858,13 +1068,13 @@ pub async fn execute_sandboxed_tool(
     if req.sandbox_mode == SandboxMode::ReadOnly && !is_readonly {
         let reason = format!(
             "Blocked by ReadOnly sandbox: '{}' requires WorkspaceWrite or Container sandbox plus explicit approval.",
-            req.command.chars().take(80).collect::<String>()
+            audit_cmd.chars().take(80).collect::<String>()
         );
         let audit_id = db.record_audit(
             &req.session_id,
             &req.actor,
             &req.tool_name,
-            &req.command,
+            &audit_cmd,
             &mode_str,
             None,
             None,
@@ -888,16 +1098,12 @@ pub async fn execute_sandboxed_tool(
     let needs_approval = !is_readonly || req.approval_policy == ApprovalPolicy::Untrusted;
     let mut approved_id: Option<String> = None;
     let mut approver_name: Option<String> = req.approver.clone();
-    let expected_summary = expected_action_summary(req);
+    let expected_summary = expected_action_summary(req, &audit_cmd);
 
     if needs_approval {
         if let Some(code) = &req.approval_code {
             let who = approver_name.clone().unwrap_or_else(|| "owner".into());
-            let binding = ApprovalBinding {
-                session_id: &req.session_id,
-                action_summary: &expected_summary,
-            };
-            let outcome = db.decide_approval(code, "approved", &who, Some(binding))?;
+            let outcome = db.redeem_bound_approval(code, &who, &req.session_id, &action_hash)?;
             if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
                 let reason = format!(
                     "Approvals are locked for about {} minute(s) after too many wrong codes. Nothing was approved or run.",
@@ -907,7 +1113,7 @@ pub async fn execute_sandboxed_tool(
                     &req.session_id,
                     &req.actor,
                     &req.tool_name,
-                    &req.command,
+                    &audit_cmd,
                     &mode_str,
                     None,
                     None,
@@ -934,13 +1140,13 @@ pub async fn execute_sandboxed_tool(
                     let reason = format!(
                         "The approval code given belongs to approval {} for a different command/session and cannot authorize '{}'. It was not used up.",
                         approved["id"].as_str().unwrap_or("?"),
-                        req.command.chars().take(80).collect::<String>()
+                        audit_cmd.chars().take(80).collect::<String>()
                     );
                     let audit_id = db.record_audit(
                         &req.session_id,
                         &req.actor,
                         &req.tool_name,
-                        &req.command,
+                        &audit_cmd,
                         &mode_str,
                         approved["id"].as_str(),
                         Some(&who),
@@ -967,7 +1173,7 @@ pub async fn execute_sandboxed_tool(
                     &req.session_id,
                     &req.actor,
                     &req.tool_name,
-                    &req.command,
+                    &audit_cmd,
                     &mode_str,
                     None,
                     None,
@@ -992,9 +1198,10 @@ pub async fn execute_sandboxed_tool(
             } else {
                 "medium"
             };
-            let (approval, code) = db.create_pending_approval(
+            let (approval, code) = db.create_pending_bound_approval(
                 &req.session_id,
                 &expected_summary,
+                Some(&action_hash),
                 risk,
                 &expires,
             )?;
@@ -1004,7 +1211,7 @@ pub async fn execute_sandboxed_tool(
             tracing::warn!(
                 approval_id = %approval["id"].as_str().unwrap_or(""),
                 approval_code = %code,
-                action = %req.command.chars().take(120).collect::<String>(),
+                action = %audit_cmd.chars().take(120).collect::<String>(),
                 "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
             );
             let reason =
@@ -1014,7 +1221,7 @@ pub async fn execute_sandboxed_tool(
                 &req.session_id,
                 &req.actor,
                 &req.tool_name,
-                &req.command,
+                &audit_cmd,
                 &mode_str,
                 approval["id"].as_str(),
                 None,
@@ -1038,13 +1245,92 @@ pub async fn execute_sandboxed_tool(
         }
     }
 
-    // 5. Direct workspace-confined file_read / file_write tools
+    // 5. GateLog: commit the intent BEFORE any effect. If the journal write
+    // fails (DB error, reused step, reused approval) nothing runs.
+    let default_run = format!("session:{}", req.session_id);
+    let run_id = step.map(|s| s.run_id.to_string()).unwrap_or(default_run);
+    let step_index = match db.journal_intent(
+        &run_id,
+        step.map(|s| s.step_index),
+        &req.tool_name,
+        &action_hash,
+        approved_id.as_deref(),
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            let reason = format!("GateLog could not record this step before running it ({}). Nothing was run.", e);
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                approved_id.as_deref(),
+                approver_name.as_deref(),
+                "blocked_journal",
+                &reason,
+            )?;
+            return Ok(ToolExecResult {
+                status: "blocked_journal".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                audit_id,
+                approval: None,
+                reason,
+                sandbox_tier: tier_info,
+            });
+        }
+    };
+
+    let result = perform_effect(
+        db,
+        workspace_dir,
+        req,
+        tier_info,
+        &mode_str,
+        &audit_cmd,
+        approved_id,
+        approver_name,
+    )
+    .await?;
+
+    // Test-only crash point: a child process signals the effect happened and
+    // then waits to be killed before `done` is written.
+    #[cfg(test)]
+    if let Ok(marker) = std::env::var("HARNESS_TEST_HANG_BEFORE_DONE") {
+        let _ = std::fs::write(&marker, "effect performed");
+        std::thread::sleep(Duration::from_secs(600));
+    }
+
+    let state = if result.status == "executed" { "done" } else { "failed" };
+    if let Err(e) = db.journal_finish(&run_id, step_index, state, &journal_result_json(&result)) {
+        // The row stays `intent`, so a replay reports indeterminate and never re-runs.
+        tracing::warn!(error = %e, run_id = %run_id, step_index, "GateLog could not record the step outcome");
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_effect(
+    db: &Database,
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    tier_info: SandboxTierInfo,
+    mode_str: &str,
+    audit_cmd: &str,
+    approved_id: Option<String>,
+    approver_name: Option<String>,
+) -> Result<ToolExecResult> {
+    let mode_str = mode_str.to_string();
+    let audit_cmd = audit_cmd.to_string();
+    // 6. Direct workspace-confined file_read / file_write tools
     if req.tool_name == "file_read" {
         match resolve_confined_path(workspace_dir, &req.command) {
             Ok(target) => {
                 let (status, exit_code, stdout, stderr, reason) = match std::fs::read_to_string(&target) {
                     Ok(content) => {
-                        let (clean, _) = redact_secrets_and_pii(&content);
+                        let clean = redact_persisted(&content);
                         (
                             "executed".to_string(),
                             Some(0),
@@ -1065,7 +1351,7 @@ pub async fn execute_sandboxed_tool(
                     &req.session_id,
                     &req.actor,
                     &req.tool_name,
-                    &req.command,
+                    &audit_cmd,
                     &mode_str,
                     approved_id.as_deref(),
                     approver_name.as_deref().or(Some("auto_readonly")),
@@ -1088,7 +1374,7 @@ pub async fn execute_sandboxed_tool(
                     &req.session_id,
                     &req.actor,
                     &req.tool_name,
-                    &req.command,
+                    &audit_cmd,
                     &mode_str,
                     approved_id.as_deref(),
                     approver_name.as_deref(),
@@ -1111,11 +1397,7 @@ pub async fn execute_sandboxed_tool(
 
     if req.tool_name == "file_write" {
         // Format: "<path>\n<content>" or "<path> <content>"
-        let (raw_path, content) = req
-            .command
-            .split_once('\n')
-            .or_else(|| req.command.split_once(' '))
-            .unwrap_or((req.command.as_str(), ""));
+        let (raw_path, content) = split_file_write(&req.command);
         match resolve_confined_path(workspace_dir, raw_path) {
             Ok(target) => {
                 if let Some(parent) = target.parent() {
@@ -1139,7 +1421,7 @@ pub async fn execute_sandboxed_tool(
                     &req.session_id,
                     &req.actor,
                     &req.tool_name,
-                    &req.command,
+                    &audit_cmd,
                     &mode_str,
                     approved_id.as_deref(),
                     approver_name.as_deref(),
@@ -1162,7 +1444,7 @@ pub async fn execute_sandboxed_tool(
                     &req.session_id,
                     &req.actor,
                     &req.tool_name,
-                    &req.command,
+                    &audit_cmd,
                     &mode_str,
                     approved_id.as_deref(),
                     approver_name.as_deref(),
@@ -1215,7 +1497,7 @@ pub async fn execute_sandboxed_tool(
             &req.session_id,
             &req.actor,
             &req.tool_name,
-            &req.command,
+            &audit_cmd,
             &mode_str,
             approved_id.as_deref(),
             approver_name.as_deref(),
@@ -1254,8 +1536,8 @@ pub async fn execute_sandboxed_tool(
             let raw_out = String::from_utf8_lossy(&out.stdout).to_string();
             let raw_err = String::from_utf8_lossy(&out.stderr).to_string();
             // Scrub any accidental secret/canary from tool output before returning to model
-            let (clean_out, _) = redact_secrets_and_pii(&raw_out);
-            let (clean_err, _) = redact_secrets_and_pii(&raw_err);
+            let clean_out = redact_persisted(&raw_out);
+            let clean_err = redact_persisted(&raw_err);
             (
                 "executed".to_string(),
                 out.exit_code,
@@ -1275,7 +1557,7 @@ pub async fn execute_sandboxed_tool(
         &req.session_id,
         &req.actor,
         &req.tool_name,
-        &req.command,
+        &audit_cmd,
         &mode_str,
         approved_id.as_deref(),
         approver_name.as_deref().or(Some("auto_readonly")),
@@ -1299,6 +1581,29 @@ pub async fn execute_sandboxed_tool(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    mod gatelog;
+
+    /// Create an approval bound (SHA-256) to exactly this action.
+    pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
+        let req = req_for(session, tool, mode, cmd, None);
+        let exp = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
+        db.create_bound_approval(session, &expected_action_summary(&req, &persisted_command(&req)), Some(&approval_action_hash(&req, ws)), "medium", code, &exp).unwrap();
+    }
+
+    pub(super) fn req_for(session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: Option<&str>) -> ToolExecRequest {
+        ToolExecRequest {
+            session_id: session.into(),
+            actor: "agent".into(),
+            tool_name: tool.into(),
+            command: cmd.into(),
+            source_trust: "user".into(),
+            sandbox_mode: mode,
+            approval_policy: ApprovalPolicy::Granular,
+            approval_code: code.map(|c| c.to_string()),
+            approver: Some("owner".into()),
+        }
+    }
 
     /// Phase 3 Acceptance Test: Prompt-injected web page cannot trigger a shell command or exfiltrate a secret;
     /// every tool call is in the audit log with its approver.
@@ -1431,9 +1736,7 @@ mod tests {
 
         // 3. Attempt to write outside workspace even with a valid approval code
         let write_cmd = format!("{} pwned", outside_write_target.display());
-        let expected = format!("file_write (WorkspaceWrite): {}", write_cmd);
-        let exp = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
-        db.create_approval("sess_2", &expected, "medium", "W123", &exp).unwrap();
+        approve_for(&db, &workspace, "sess_2", "file_write", SandboxMode::WorkspaceWrite, &write_cmd, "W123");
 
         let write_res = execute_sandboxed_tool(
             &db,
@@ -1465,10 +1768,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let db = Database::open(&dir.path().join("sandbox.db")).unwrap();
 
-        let exp = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
-        let allowed_summary = "file_write (WorkspaceWrite): safe.txt hello";
-        db.create_approval("sess_3", allowed_summary, "medium", "BIND1", &exp)
-            .unwrap();
+        approve_for(&db, &workspace, "sess_3", "file_write", SandboxMode::WorkspaceWrite, "safe.txt hello", "BIND1");
 
         // Try to redeem BIND1 for a DIFFERENT command
         let mismatch = execute_sandboxed_tool(
@@ -1492,8 +1792,7 @@ mod tests {
         assert!(!workspace.join("other.txt").exists());
 
         // Now create a matching approval for safe.txt and verify it succeeds
-        db.create_approval("sess_3", allowed_summary, "medium", "BIND2", &exp)
-            .unwrap();
+        approve_for(&db, &workspace, "sess_3", "file_write", SandboxMode::WorkspaceWrite, "safe.txt hello", "BIND2");
         let ok = execute_sandboxed_tool(
             &db,
             &workspace,

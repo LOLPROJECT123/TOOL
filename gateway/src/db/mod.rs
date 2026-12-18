@@ -102,6 +102,17 @@ pub struct ApprovalBinding<'a> {
     pub action_summary: &'a str,
 }
 
+/// One row of the GateLog effect journal.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct JournalEntry {
+    pub tool: String,
+    pub command_hash: String,
+    pub approval_id: Option<String>,
+    pub state: String,
+    pub result_json: Option<String>,
+}
+
 /// Fresh random approval code: `APPROVAL_CODE_LEN` uppercase hex chars.
 ///
 /// Taken from the leading characters of a v4 UUID (OS CSPRNG via getrandom);
@@ -356,10 +367,124 @@ impl Database {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_egress_created ON egress_log(created_at DESC);
+
+            -- GateLog effect journal (#50): an `intent` row is committed
+            -- BEFORE every tool effect and moved to `done`/`failed` after.
+            -- A replayed step whose row is still `intent` is indeterminate
+            -- (the effect may or may not have happened) and is never re-run.
+            CREATE TABLE IF NOT EXISTS effect_journal (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                tool TEXT NOT NULL,
+                command_hash TEXT NOT NULL,
+                approval_id TEXT,
+                state TEXT NOT NULL CHECK (state IN ('intent', 'done', 'failed')),
+                result_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(run_id, step_index),
+                UNIQUE(approval_id)
+            );
             "#,
         )?;
+        // Approvals created by the sandbox are bound by a SHA-256 action hash
+        // (session, tool, mode, canonical workspace, command). Older rows
+        // have NULL here and can never redeem a sandboxed effect.
+        let has_hash: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'action_hash'")?
+            .exists([])?;
+        if !has_hash {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN action_hash TEXT;")?;
+        }
         model_files::migrate(&conn)?;
         Ok(())
+    }
+
+    /// Commit a journal `intent` row before an effect. With `step_index`
+    /// `None` the next index for `run_id` is allocated. Fails (and the caller
+    /// must not run the effect) on any insert error, including a reused
+    /// `(run_id, step_index)` or a reused `approval_id`.
+    pub fn journal_intent(
+        &self,
+        run_id: &str,
+        step_index: Option<i64>,
+        tool: &str,
+        command_hash: &str,
+        approval_id: Option<&str>,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let step = match step_index {
+            Some(s) => s,
+            None => conn.query_row(
+                "SELECT COALESCE(MAX(step_index), -1) + 1 FROM effect_journal WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?,
+        };
+        conn.execute(
+            "INSERT INTO effect_journal (run_id, step_index, tool, command_hash, approval_id, state, result_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'intent', NULL, ?6, ?6)",
+            params![run_id, step, tool, command_hash, approval_id, now],
+        )?;
+        Ok(step)
+    }
+
+    /// Move an `intent` row to `done` or `failed` with its (already
+    /// redacted) result. Only an `intent` row can be finished.
+    pub fn journal_finish(&self, run_id: &str, step_index: i64, state: &str, result_json: &str) -> Result<()> {
+        anyhow::ensure!(matches!(state, "done" | "failed"), "invalid journal state {}", state);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE effect_journal SET state = ?1, result_json = ?2, updated_at = ?3
+             WHERE run_id = ?4 AND step_index = ?5 AND state = 'intent'",
+            params![state, result_json, now, run_id, step_index],
+        )?;
+        anyhow::ensure!(n == 1, "no open journal intent for {}#{}", run_id, step_index);
+        Ok(())
+    }
+
+    /// Journal row for a step: (tool, command_hash, approval_id, state, result_json).
+    pub fn journal_get(&self, run_id: &str, step_index: i64) -> Result<Option<JournalEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT tool, command_hash, approval_id, state, result_json FROM effect_journal WHERE run_id = ?1 AND step_index = ?2",
+        )?;
+        let mut rows = stmt.query(params![run_id, step_index])?;
+        Ok(match rows.next()? {
+            Some(r) => Some(JournalEntry {
+                tool: r.get(0)?,
+                command_hash: r.get(1)?,
+                approval_id: r.get(2)?,
+                state: r.get(3)?,
+                result_json: r.get(4)?,
+            }),
+            None => None,
+        })
+    }
+
+    /// Every journal row as JSON (tests / diagnostics).
+    pub fn list_journal(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, step_index, tool, command_hash, approval_id, state, result_json FROM effect_journal ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "run_id": r.get::<_, String>(0)?,
+                    "step_index": r.get::<_, i64>(1)?,
+                    "tool": r.get::<_, String>(2)?,
+                    "command_hash": r.get::<_, String>(3)?,
+                    "approval_id": r.get::<_, Option<String>>(4)?,
+                    "state": r.get::<_, String>(5)?,
+                    "result_json": r.get::<_, Option<String>>(6)?,
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn create_session(
@@ -872,13 +997,30 @@ impl Database {
         code: &str,
         expires_at: &str,
     ) -> Result<serde_json::Value> {
+        self.create_bound_approval(session_id, action_summary, None, risk_level, code, expires_at)
+    }
+
+    /// Create an approval bound to `action_hash` (see
+    /// `sandbox::approval_action_hash`). The stored and returned summary is
+    /// redacted; the hash, not the summary, is what a redemption must match.
+    pub fn create_bound_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        code: &str,
+        expires_at: &str,
+    ) -> Result<serde_json::Value> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        let action_summary = crate::sandbox::redact_persisted(action_summary);
+        let action_summary = action_summary.as_str();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7)",
-            params![id, session_id, action_summary, risk_level, code, expires_at, now],
+            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8)",
+            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash],
         )?;
         // The secret code is deliberately NOT in the returned value: callers
         // hand this record back to requesters. The owner reads codes only
@@ -907,6 +1049,18 @@ impl Database {
         risk_level: &str,
         expires_at: &str,
     ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_bound_approval(session_id, action_summary, None, risk_level, expires_at)
+    }
+
+    /// `create_pending_approval` with a SHA-256 action binding.
+    pub fn create_pending_bound_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+    ) -> Result<(serde_json::Value, String)> {
         let code = {
             let conn = self.conn.lock().unwrap();
             let mut code = new_approval_code();
@@ -923,7 +1077,8 @@ impl Database {
             }
             code
         };
-        let public = self.create_approval(session_id, action_summary, risk_level, &code, expires_at)?;
+        let public =
+            self.create_bound_approval(session_id, action_summary, action_hash, risk_level, &code, expires_at)?;
         Ok((public, code))
     }
 
@@ -958,6 +1113,30 @@ impl Database {
         decided_by: &str,
         binding: Option<ApprovalBinding<'_>>,
     ) -> Result<ApprovalOutcome> {
+        self.decide_inner(code, decision, decided_by, binding, None)
+    }
+
+    /// Approve by code only if the approval was issued for exactly this
+    /// session and SHA-256 action hash. Approvals without a stored hash
+    /// (legacy / non-sandbox) never match: fail closed, left pending.
+    pub fn redeem_bound_approval(
+        &self,
+        code: &str,
+        decided_by: &str,
+        session_id: &str,
+        action_hash: &str,
+    ) -> Result<ApprovalOutcome> {
+        self.decide_inner(code, "approved", decided_by, None, Some((session_id, action_hash)))
+    }
+
+    fn decide_inner(
+        &self,
+        code: &str,
+        decision: &str,
+        decided_by: &str,
+        binding: Option<ApprovalBinding<'_>>,
+        hash_binding: Option<(&str, &str)>,
+    ) -> Result<ApprovalOutcome> {
         let code = normalize_approval_code(code);
         let conn = self.conn.lock().unwrap();
         let now = Utc::now();
@@ -981,13 +1160,13 @@ impl Database {
             return Ok(ApprovalOutcome::LockedOut { retry_after_secs });
         }
 
-        let found: Option<(String, String, String, String, String)> = if code.is_empty() {
+        let found: Option<(String, String, String, String, String, Option<String>)> = if code.is_empty() {
             None
         } else {
             conn.query_row(
-                "SELECT id, session_id, action_summary, risk_level, expires_at FROM approvals WHERE code = ?1 AND status = 'pending'",
+                "SELECT id, session_id, action_summary, risk_level, expires_at, action_hash FROM approvals WHERE code = ?1 AND status = 'pending'",
                 params![code],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .ok()
         };
@@ -1000,7 +1179,7 @@ impl Database {
             Ok(ApprovalOutcome::NotFound)
         };
 
-        let Some((id, session_id, action_summary, risk_level, expires_at)) = found else {
+        let Some((id, session_id, action_summary, risk_level, expires_at, stored_hash)) = found else {
             return record_failure(&conn);
         };
 
@@ -1018,8 +1197,13 @@ impl Database {
             return record_failure(&conn);
         }
 
-        if let Some(b) = binding {
-            if b.session_id != session_id || b.action_summary != action_summary {
+        let bound_elsewhere = match (binding, hash_binding) {
+            (_, Some((s, h))) => s != session_id || stored_hash.as_deref() != Some(h),
+            (Some(b), None) => b.session_id != session_id || b.action_summary != action_summary,
+            (None, None) => false,
+        };
+        {
+            if bound_elsewhere {
                 return Ok(ApprovalOutcome::BoundElsewhere(serde_json::json!({
                     "id": id,
                     "session_id": session_id,
@@ -1087,6 +1271,10 @@ impl Database {
     ) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        // Never persist secrets verbatim (#50): commands and reasons are
+        // redacted here, the single write path into audit_log.
+        let command_or_args = crate::sandbox::redact_persisted(command_or_args);
+        let reason = crate::sandbox::redact_persisted(reason);
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO audit_log (id, session_id, actor, tool_name, command_or_args, sandbox_mode, approval_id, approver, outcome, reason, created_at)

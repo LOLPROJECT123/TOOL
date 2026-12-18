@@ -57,6 +57,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = GatewayConfig::default();
+    // The auth token may come from <data_dir>/auth-token rather than the
+    // environment; register it so it is redacted from everything persisted.
+    sandbox::register_secret_value(&cfg.auth_token);
     // Before any tool can run: undo sandbox permissions left by a previous
     // gateway process that did not shut down cleanly.
     sandbox::init_sandbox_cleanup(&cfg.data_dir);

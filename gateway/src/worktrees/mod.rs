@@ -68,7 +68,7 @@ pub fn create_worktree(
     let branch = format!("harness/{}", safe_id);
     let base = base_ref.unwrap_or("HEAD");
 
-    let out = Command::new("git")
+    let out = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(repo_path)
         .args(["worktree", "add", "-b", &branch])
@@ -94,7 +94,7 @@ pub fn create_worktree(
 }
 
 fn git_rev_parse_head(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--short", "HEAD"])
@@ -108,7 +108,7 @@ fn git_rev_parse_head(dir: &Path) -> Option<String> {
 }
 
 fn git_dirty_count(dir: &Path) -> usize {
-    let out = Command::new("git")
+    let out = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(dir)
         .args(["status", "--porcelain"])
@@ -124,7 +124,7 @@ fn git_dirty_count(dir: &Path) -> usize {
 
 /// List all active git worktrees for `repo_path`.
 pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
-    let out = Command::new("git")
+    let out = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(repo_path)
         .args(["worktree", "list", "--porcelain"])
@@ -193,21 +193,21 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
         return Err(anyhow!("Worktree '{}' not found", safe_id));
     }
 
-    let stat_out = Command::new("git")
+    let stat_out = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(&wt_path)
         .args(["diff", "--stat", "HEAD"])
         .output()
         .context("git diff --stat failed")?;
 
-    let diff_out = Command::new("git")
+    let diff_out = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(&wt_path)
         .args(["diff", "HEAD"])
         .output()
         .context("git diff failed")?;
 
-    let status_out = Command::new("git")
+    let status_out = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(&wt_path)
         .args(["status", "--porcelain"])
@@ -233,7 +233,7 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
 pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<()> {
     let safe_id = sanitize_task_id(task_id)?;
     let wt_path = worktrees_root(repo_path).join(&safe_id);
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::sandbox::scrubbed_host_command("git");
     cmd.arg("-C").arg(repo_path).args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
@@ -248,14 +248,14 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
         ));
     }
 
-    let _ = Command::new("git")
+    let _ = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(repo_path)
         .args(["worktree", "prune"])
         .output();
 
     let branch = format!("harness/{}", safe_id);
-    let _ = Command::new("git")
+    let _ = crate::sandbox::scrubbed_host_command("git")
         .arg("-C")
         .arg(repo_path)
         .args(["branch", if force { "-D" } else { "-d" }, &branch])
@@ -437,7 +437,7 @@ pub fn run_diagnostics(workspace: &Path) -> DiagnosticsReport {
         };
     };
 
-    let output = Command::new(cmd_args[0])
+    let output = crate::sandbox::scrubbed_host_command(cmd_args[0])
         .args(&cmd_args[1..])
         .current_dir(workspace)
         .output();
@@ -514,7 +514,7 @@ pub fn detect_external_agents() -> Vec<ExternalAgentCli> {
     candidates
         .iter()
         .map(|(id, name, bin, proto)| {
-            let resolved = Command::new("which")
+            let resolved = crate::sandbox::scrubbed_host_command("which")
                 .arg(bin)
                 .output()
                 .ok()
