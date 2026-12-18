@@ -106,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
         offline: OfflineState::default(),
         engine: EngineRuntimeState::default(),
         inbox: crate::inbox::InboxState::open(&cfg.db_path, &cfg.auth_token)?,
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         durable,
         superbot,
         ecosystem: EcosystemState::default(),

@@ -354,6 +354,7 @@ mod tests {
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
             inbox: crate::inbox::InboxState::open(&dir.join("a.db"), TOKEN).unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         };
         crate::api::build_router(state)
     }

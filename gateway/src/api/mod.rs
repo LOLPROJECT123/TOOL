@@ -63,6 +63,7 @@ pub struct AppState {
     pub ecosystem: crate::local_engines::EcosystemState,
     pub collab: crate::workspace_collab::CollabStore,
     pub inbox: crate::inbox::InboxState,
+    pub bg_procs: crate::sandbox::lifecycle::BgProcessManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -114,6 +115,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/benchmark/runs", get(list_benchmark_runs))
         // Phase 3: Tool sandbox, exec approvals, audit log, egress verification, high-stakes policy
         .route("/sandbox/exec", post(sandbox_exec))
+        .route("/sandbox/bg", get(list_bg_procs))
+        .route("/sandbox/bg/spawn", post(spawn_bg_proc))
+        .route("/sandbox/bg/{id}/stop", post(stop_bg_proc))
         .route("/approvals", get(list_approvals))
         .route("/approvals/{code}/decide", post(decide_approval))
         .route("/inbox", get(get_inbox_snapshot))
@@ -1775,6 +1779,35 @@ async fn tool_call_handler(
 
 async fn tool_metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(crate::tools::metrics_report(&state.db))
+}
+
+async fn list_bg_procs(State(state): State<AppState>) -> impl IntoResponse {
+    match state.bg_procs.reap_expired(&state.db) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn spawn_bg_proc(
+    State(state): State<AppState>,
+    Json(req): Json<crate::sandbox::lifecycle::BgSpawnRequest>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&ws);
+    match state.bg_procs.spawn_background(&state.db, &ws, &req) {
+        Ok(snap) => (StatusCode::CREATED, Json(snap)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn stop_bg_proc(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.bg_procs.stop(&state.db, &id) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
 }
 
 async fn list_approvals(State(state): State<AppState>) -> impl IntoResponse {
@@ -4592,6 +4625,7 @@ mod security_tests {
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
             inbox: crate::inbox::InboxState::open(&dir.join("test.db"), "test-token-0123456789abcdef0123456789").unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         }
     }
 
