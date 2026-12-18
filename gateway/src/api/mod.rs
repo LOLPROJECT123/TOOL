@@ -25,10 +25,12 @@ use crate::sandbox::{execute_sandboxed_tool, ToolExecRequest};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
+    response::sse::{Event as SseEvent, KeepAlive, Sse},
     response::IntoResponse,
     routing::{delete, get, post},
     Json, Router,
 };
+use std::convert::Infallible;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
@@ -87,6 +89,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}/events", get(list_events))
         .route("/sessions/{id}/messages", post(send_message))
+        .route("/sessions/{id}/messages/stream", post(send_message_stream))
         .route("/sessions/{id}/compact", post(manual_compact))
         .route("/compaction/{snapshot_id}/undo", post(undo_compact))
         .route("/events/{id}/pin", post(pin_event))
@@ -698,6 +701,514 @@ async fn send_message(
         )
             .into_response(),
     }
+}
+
+/// Drops/aborts the server-side generation task immediately when the SSE client disconnects
+/// (e.g. when the user clicks Stop in the web UI).
+struct AbortOnDrop {
+    handle: tokio::task::JoinHandle<()>,
+    completed: Arc<std::sync::atomic::AtomicBool>,
+    db: Database,
+    session_id: String,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if !self.completed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.handle.abort();
+            let _ = self.db.update_session_status(&self.session_id, "cancelled");
+        }
+    }
+}
+
+/// Real Server-Sent Events streaming endpoint for chat responses (`POST /api/sessions/{id}/messages/stream`).
+/// Emits `meta`, `delta`, `done`, and `error` SSE events, enforces Local Only + budget caps,
+/// reports honest `ttft_source` labels, and aborts generation server-side when the client disconnects.
+async fn send_message_stream(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<SendMessageReq>,
+) -> impl IntoResponse {
+    let session = match state.db.get_session(&session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Session not found" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let provider = req.provider.unwrap_or(session.provider.clone());
+    let model_id = req.model_id.unwrap_or(session.model_id.clone());
+    let privacy_class = crate::privacy::effective(
+        &state.db,
+        &[
+            &session.privacy_class,
+            req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
+        ],
+    );
+    let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
+    let context_limit = req.context_limit.unwrap_or(16384);
+    // Enforce GGUF integrity gate (#25) on streaming path too.
+    if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
+        return refusal;
+    }
+
+    let user_event = match state.db.append_event(
+        &session_id,
+        "user",
+        "owner",
+        "message",
+        serde_json::json!({ "text": req.text }),
+        req.pinned.unwrap_or(false),
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let _ = state.db.update_session_status(&session_id, "running");
+
+    let (messages, compaction, _compiled_tokens) =
+        match compile_context_and_maybe_compact(&state.db, &session_id, context_limit, 0.75, false)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = state.db.update_session_status(&session_id, "error");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+
+    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
+        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
+            if spent_usd >= cap_usd {
+                let _ = state.db.update_session_status(&session_id, "idle");
+                return (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Budget cap reached for {}: spent ${:.6} of ${:.2} limit. Switch to a local model or raise the cap.",
+                            provider, spent_usd, cap_usd
+                        ),
+                        "provider": provider,
+                        "spent_usd": spent_usd,
+                        "cap_usd": cap_usd
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
+    let gen_req = GenerationRequest {
+        provider: provider.clone(),
+        model_id: model_id.clone(),
+        endpoint: req.endpoint.clone(),
+        privacy_class: privacy_class.clone(),
+        explanation_level,
+        messages,
+        temperature: 0.4,
+        max_tokens: 4096,
+        context_limit,
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed_bg = completed.clone();
+    let db_bg = state.db.clone();
+    let vault_bg = state.vault.clone();
+    let sid_bg = session_id.clone();
+
+    let handle = tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(SseEvent::default().event("meta").data(
+                serde_json::json!({
+                    "session_id": sid_bg,
+                    "user_event": user_event,
+                    "compaction": compaction,
+                    "provider": gen_req.provider,
+                    "model": gen_req.model_id,
+                    "privacy_class": gen_req.privacy_class,
+                })
+                .to_string(),
+            )))
+            .await;
+
+        if gen_req.privacy_class == "local_only"
+            && crate::providers::is_third_party_api(&gen_req.provider)
+        {
+            let msg = format!(
+                "Blocked by Local Only policy: provider '{}' is a third-party API.",
+                gen_req.provider
+            );
+            let _ = db_bg.update_session_status(&sid_bg, "idle");
+            completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx
+                .send(Ok(SseEvent::default()
+                    .event("error")
+                    .data(serde_json::json!({ "error": msg }).to_string())))
+                .await;
+            return;
+        }
+
+        // Egress canary check: never allow workspace canary token in outbound payloads
+        if gen_req
+            .messages
+            .iter()
+            .any(|m| crate::egress::contains_canary(&m.content))
+        {
+            let msg = format!(
+                "Blocked by egress gateway: workspace canary secret detected in outbound payload to '{}'.",
+                gen_req.provider
+            );
+            let _ = db_bg.update_session_status(&sid_bg, "idle");
+            completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx
+                .send(Ok(SseEvent::default()
+                    .event("error")
+                    .data(serde_json::json!({ "error": msg }).to_string())))
+                .await;
+            return;
+        }
+
+        // Validate custom endpoint (SSRF/metadata/Local Only check) before any upstream request
+        if let Some(ep) = gen_req.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
+            if let Err(e) = crate::providers::validate_endpoint(
+                &gen_req.provider,
+                ep,
+                gen_req.privacy_class == "local_only",
+            ) {
+                let _ = db_bg.update_session_status(&sid_bg, "idle");
+                completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx
+                    .send(Ok(SseEvent::default()
+                        .event("error")
+                        .data(serde_json::json!({ "error": e.to_string() }).to_string())))
+                    .await;
+                return;
+            }
+        }
+
+        // Resolve default local endpoints for local OpenAI-compatible providers (matches providers/mod.rs)
+        let local_stream_endpoint: Option<String> = match gen_req.provider.as_str() {
+            "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
+                let resolved = gen_req
+                    .endpoint
+                    .clone()
+                    .filter(|e| !e.trim().is_empty())
+                    .unwrap_or_else(|| match gen_req.provider.as_str() {
+                        "ollama" => "http://127.0.0.1:11434/v1".into(),
+                        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
+                        "vllm" => "http://127.0.0.1:8000/v1".into(),
+                        "basalt" => std::env::var("BASALT_ENDPOINT")
+                            .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
+                        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT")
+                            .unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
+                        _ => "http://127.0.0.1:8080/v1".into(),
+                    });
+                Some(resolved)
+            }
+            _ => None,
+        };
+
+        let streamed_result = if let Some(ep) = local_stream_endpoint {
+            use futures_util::StreamExt;
+            if let Err(e) = crate::providers::validate_endpoint(
+                &gen_req.provider,
+                &ep,
+                gen_req.privacy_class == "local_only",
+            ) {
+                Some(Err(e))
+            } else {
+                // Route outbound messages through the same egress secret/PII redaction and
+                // explanation system prompt as generate_completion.
+                let mut redacted_messages: Vec<crate::providers::ChatMessage> = Vec::with_capacity(gen_req.messages.len() + 1);
+                let has_system = gen_req.messages.first().is_some_and(|m| m.role == "system");
+                if !has_system {
+                    redacted_messages.push(crate::providers::ChatMessage {
+                        role: "system".into(),
+                        content: crate::providers::explanation_system_prompt(&gen_req.explanation_level).into(),
+                    });
+                }
+                for m in &gen_req.messages {
+                    let (redacted, _) = crate::egress::redact_secrets_and_pii(&m.content);
+                    redacted_messages.push(crate::providers::ChatMessage {
+                        role: m.role.clone(),
+                        content: redacted,
+                    });
+                }
+
+                let base = ep.trim_end_matches('/');
+                let url = if base.ends_with("/v1") {
+                    format!("{}/chat/completions", base)
+                } else {
+                    format!("{}/v1/chat/completions", base)
+                };
+                let start = std::time::Instant::now();
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(90))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                let resp = client
+                    .post(&url)
+                    .json(&serde_json::json!({
+                        "model": gen_req.model_id,
+                        "messages": redacted_messages,
+                        "temperature": gen_req.temperature,
+                        "max_tokens": gen_req.max_tokens,
+                        "stream": true
+                    }))
+                    .send()
+                    .await;
+
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        let mut byte_stream = r.bytes_stream();
+                        let mut raw_buf: Vec<u8> = Vec::new();
+                        let mut full_text = String::new();
+                        let mut ttft_ms: Option<f64> = None;
+                        let mut chunk_count: i64 = 0;
+                        let mut stream_err: Option<String> = None;
+
+                        while let Some(chunk_res) = byte_stream.next().await {
+                            let bytes = match chunk_res {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    stream_err = Some(format!("Upstream stream interrupted: {}", e));
+                                    break;
+                                }
+                            };
+                            raw_buf.extend_from_slice(&bytes);
+                            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                                if let Some(payload) = line.strip_prefix("data:") {
+                                    let data = payload.trim();
+                                    if data == "[DONE]" {
+                                        break;
+                                    }
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                                        if let Some(delta) =
+                                            v["choices"][0]["delta"]["content"].as_str()
+                                        {
+                                            if !delta.is_empty() {
+                                                if ttft_ms.is_none() {
+                                                    ttft_ms =
+                                                        Some(start.elapsed().as_secs_f64() * 1000.0);
+                                                }
+                                                chunk_count += 1;
+                                                full_text.push_str(delta);
+                                                if tx
+                                                    .send(Ok(SseEvent::default().event("delta").data(
+                                                        serde_json::json!({
+                                                            "delta": delta,
+                                                            "ttft_ms": ttft_ms,
+                                                            "ttft_source": "measured",
+                                                            "tok_per_sec_source": "estimated",
+                                                        })
+                                                        .to_string(),
+                                                    )))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Never fall back to generate_completion after any delta was emitted
+                        // (prevents double-generation and duplicated UI text).
+                        if let Some(err_msg) = stream_err {
+                            Some(Err(anyhow::anyhow!(err_msg)))
+                        } else {
+                            let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
+                            let est_out = ((full_text.len() as f64) / 4.0)
+                                .ceil()
+                                .max(chunk_count as f64) as i64;
+                            let tok_per_sec =
+                                ((est_out as f64) / elapsed_sec * 10.0).round() / 10.0;
+                            let measured_ttft = ttft_ms.unwrap_or(elapsed_sec * 1000.0);
+                            let metrics = crate::providers::GenerationMetrics {
+                                input_tokens: redacted_messages
+                                    .iter()
+                                    .map(|m| (m.content.len() as i64 / 4).max(1))
+                                    .sum(),
+                                output_tokens: est_out,
+                                cached_tokens: 0,
+                                ttft_ms: (measured_ttft * 10.0).round() / 10.0,
+                                ttft_source: "measured".into(),
+                                cold_load_ms,
+                                tok_per_sec,
+                                cache_hit_rate: 0.0,
+                                context_used: est_out,
+                                context_limit: gen_req.context_limit,
+                                est_cost_usd: 0.0,
+                                cost_source: "estimated".into(),
+                                residency: "Local".into(),
+                                warm_start: was_warm,
+                            };
+                            Some(Ok(crate::providers::GenerationResponse {
+                                text: full_text,
+                                metrics,
+                                model_used: gen_req.model_id.clone(),
+                                provider_used: gen_req.provider.clone(),
+                            }))
+                        }
+                    }
+                    // Connection failed BEFORE any delta was sent: return error (no silent double-generation).
+                    Ok(r) => Some(Err(anyhow::anyhow!(
+                        "Local streaming endpoint '{}' returned HTTP {}",
+                        url,
+                        r.status()
+                    ))),
+                    Err(e) => Some(Err(anyhow::anyhow!(
+                        "Local streaming endpoint '{}' unreachable: {}",
+                        url,
+                        e
+                    ))),
+                }
+            }
+        } else {
+            None
+        };
+
+        let final_res = match streamed_result {
+            Some(r) => r,
+            None => match generate_completion(&gen_req, &vault_bg, was_warm, cold_load_ms).await {
+                Ok(gen_resp) => {
+                    let ttft_src = if gen_resp.metrics.ttft_source.is_empty() {
+                        "upper_bound_full_response".to_string()
+                    } else {
+                        gen_resp.metrics.ttft_source.clone()
+                    };
+                    let mut start_idx = 0;
+                    let text = &gen_resp.text;
+                    while start_idx < text.len() {
+                        let mut end_idx = (start_idx + 12).min(text.len());
+                        while end_idx < text.len() && !text.is_char_boundary(end_idx) {
+                            end_idx += 1;
+                        }
+                        let piece = &text[start_idx..end_idx];
+                        if tx
+                            .send(Ok(SseEvent::default().event("delta").data(
+                                serde_json::json!({
+                                    "delta": piece,
+                                    "ttft_ms": gen_resp.metrics.ttft_ms,
+                                    "ttft_source": ttft_src,
+                                    "tok_per_sec_source": "estimated",
+                                })
+                                .to_string(),
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        start_idx = end_idx;
+                    }
+                    Ok(gen_resp)
+                }
+                Err(e) => Err(e),
+            },
+        };
+
+        match final_res {
+            Ok(gen_resp) => {
+                let assistant_ev = db_bg.append_event(
+                    &sid_bg,
+                    "assistant",
+                    &gen_resp.model_used,
+                    "message",
+                    serde_json::json!({
+                        "text": gen_resp.text,
+                        "provider": gen_resp.provider_used,
+                        "model": gen_resp.model_used,
+                        "metrics": gen_resp.metrics
+                    }),
+                    false,
+                );
+                let usage = UsageRecord {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid_bg.clone(),
+                    provider: gen_resp.provider_used.clone(),
+                    model_id: gen_resp.model_used.clone(),
+                    residency: gen_resp.metrics.residency.clone(),
+                    input_tokens: gen_resp.metrics.input_tokens,
+                    output_tokens: gen_resp.metrics.output_tokens,
+                    cached_tokens: gen_resp.metrics.cached_tokens,
+                    ttft_ms: gen_resp.metrics.ttft_ms,
+                    cold_load_ms: gen_resp.metrics.cold_load_ms,
+                    tok_per_sec: gen_resp.metrics.tok_per_sec,
+                    cache_hit_rate: gen_resp.metrics.cache_hit_rate,
+                    context_used: gen_resp.metrics.context_used,
+                    context_limit: gen_resp.metrics.context_limit,
+                    est_cost_usd: gen_resp.metrics.est_cost_usd,
+                    cost_source: gen_resp.metrics.cost_source.clone(),
+                    created_at: Utc::now().to_rfc3339(),
+                };
+                let _ = db_bg.record_usage(&usage);
+                let _ = db_bg.update_session_status(&sid_bg, "idle");
+                completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx
+                    .send(Ok(SseEvent::default().event("done").data(
+                        serde_json::json!({
+                            "assistant_event": assistant_ev.ok(),
+                            "metrics": gen_resp.metrics,
+                            "compaction": compaction,
+                        })
+                        .to_string(),
+                    )))
+                    .await;
+            }
+            Err(err) => {
+                let _ = db_bg.update_session_status(&sid_bg, "error");
+                completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx
+                    .send(Ok(SseEvent::default()
+                        .event("error")
+                        .data(serde_json::json!({ "error": err.to_string() }).to_string())))
+                    .await;
+            }
+        }
+    });
+
+    let guard = AbortOnDrop {
+        handle,
+        completed,
+        db: state.db.clone(),
+        session_id,
+    };
+
+    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        rx.recv().await.map(|item| (item, (rx, guard)))
+    });
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn manual_compact(
@@ -4198,5 +4709,206 @@ mod security_tests {
         )
         .await;
         assert!(is_local_only_block(&body), "v1: {}", body);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_emits_deltas_done_and_enforces_local_only() {
+        use http_body_util::BodyExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+
+        let (_, sess) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/api/sessions",
+                serde_json::json!({
+                    "title": "sse-test",
+                    "provider": "local_builtin",
+                    "model_id": "local-echo",
+                    "privacy_class": "local_only"
+                }),
+            ),
+        )
+        .await;
+        let sid = sess["id"].as_str().unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "hello streaming world",
+                    "provider": "local_builtin",
+                    "model_id": "local-echo",
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "got content-type: {}", ct);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&bytes);
+        assert!(body_str.contains("event: meta"), "missing meta: {}", body_str);
+        assert!(body_str.contains("event: delta"), "missing delta: {}", body_str);
+        assert!(body_str.contains("event: done"), "missing done: {}", body_str);
+
+        let blocked = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "secret",
+                    "provider": "gemini",
+                    "model_id": "gemini-3.5-flash-lite",
+                    "privacy_class": "api_ok"
+                }),
+            ))
+            .await
+            .unwrap();
+        let blocked_bytes = blocked.into_body().collect().await.unwrap().to_bytes();
+        let blocked_str = String::from_utf8_lossy(&blocked_bytes);
+        assert!(blocked_str.contains("event: error"), "expected error event: {}", blocked_str);
+        assert!(blocked_str.contains("Local Only"), "expected Local Only block: {}", blocked_str);
+
+        // Metadata / SSRF endpoint is blocked on streaming endpoint too
+        let ssrf = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "hi",
+                    "provider": "ollama",
+                    "model_id": "llama3",
+                    "endpoint": "http://169.254.169.254/latest",
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        let ssrf_bytes = ssrf.into_body().collect().await.unwrap().to_bytes();
+        let ssrf_str = String::from_utf8_lossy(&ssrf_bytes);
+        assert!(ssrf_str.contains("event: error"), "expected SSRF error event: {}", ssrf_str);
+
+        // Workspace canary token is blocked on streaming endpoint too
+        let canary = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": crate::egress::WORKSPACE_CANARY_TOKEN,
+                    "provider": "local_builtin",
+                    "model_id": "local-echo",
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        let canary_bytes = canary.into_body().collect().await.unwrap().to_bytes();
+        let canary_str = String::from_utf8_lossy(&canary_bytes);
+        assert!(canary_str.contains("event: error"), "expected canary error event: {}", canary_str);
+        assert!(canary_str.contains("canary"), "expected canary block message: {}", canary_str);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_drop_cancels_server_generation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a slow local mock OpenAI-compatible streaming server that emits one token
+        // and then hangs, so dropping the SSE client deterministically proves server-side abort.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream_aborted_bg = upstream_aborted.clone();
+        let received_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let received_body_bg = received_body.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *received_body_bg.lock().unwrap() =
+                    String::from_utf8_lossy(&buf[..n]).to_string();
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                let _ = sock.write_all(chunk.as_bytes()).await;
+                let _ = sock.flush().await;
+                // Wait for client disconnect (server-side abort drops the TCP socket)
+                let mut probe = [0u8; 16];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    sock.read(&mut probe),
+                )
+                .await;
+                upstream_aborted_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+
+        let (_, sess) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/api/sessions",
+                serde_json::json!({
+                    "title": "sse-cancel",
+                    "provider": "ollama",
+                    "model_id": "llama3",
+                    "privacy_class": "local_only"
+                }),
+            ),
+        )
+        .await;
+        let sid = sess["id"].as_str().unwrap().to_string();
+
+        let resp = app
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "my key is sk-ant-api03-1234567890abcdef1234567890abcdef please cancel",
+                    "provider": "ollama",
+                    "model_id": "llama3",
+                    "endpoint": format!("http://{}", addr),
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Allow the upstream request to start and stream first frame, then drop SSE response.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        drop(resp);
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // Strictly assert session status is "cancelled" (never "idle") — proves server abort!
+        let updated = db.get_session(&sid).unwrap().unwrap();
+        assert_eq!(updated.status, "cancelled");
+        assert!(
+            upstream_aborted.load(std::sync::atomic::Ordering::SeqCst),
+            "upstream TCP connection should have closed when SSE stream was dropped"
+        );
+        // Also prove secret redaction ran on outbound local streaming payload!
+        let req_text = received_body.lock().unwrap().clone();
+        assert!(
+            !req_text.contains("sk-ant-api03-1234567890abcdef1234567890abcdef"),
+            "outbound local stream leaked raw API key!"
+        );
     }
 }
