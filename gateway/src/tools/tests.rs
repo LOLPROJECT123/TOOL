@@ -421,6 +421,36 @@ async fn metrics_count_aliases_rejections_repairs_and_recovery_without_values() 
     }
 }
 
+/// A line that is only a key must be redacted in search results, in the
+/// response and in GateLog, for canonical search and Code Mode search.
+#[tokio::test]
+async fn search_redacts_each_matching_line_before_serializing() {
+    let e = env();
+    let ant = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEf";
+    let ghp = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    let canary = crate::egress::WORKSPACE_CANARY_TOKEN;
+    std::fs::write(e.ws.join("keys.txt"), format!("{ant}\n{ghp}\n{canary}\n")).unwrap();
+    let bodies = ["AbCdEfGhIjKlMnOp", "ant-api03", "ghp_", "CANARY"];
+    for q in bodies {
+        let (_, v) = call(&e, &body("search", json!({"query": q}), "s", "read_only")).await;
+        assert_eq!(v["status"], "executed", "{v}");
+        let s = v.to_string();
+        assert!(!s.contains("QrStUvWxYz0123456789") && !s.contains(canary), "{q}: {s}");
+        // Still well-formed JSON with the match present (only its text redacted).
+        let out: Value = serde_json::from_str(v["stdout"].as_str().unwrap()).unwrap();
+        assert!(!out["matches"].as_array().unwrap().is_empty(), "{q}: {out}");
+    }
+    let journal = serde_json::to_string(&e.db.list_journal().unwrap()).unwrap();
+    assert!(!journal.contains("QrStUvWxYz0123456789") && !journal.contains(canary), "{journal}");
+
+    for q in bodies {
+        let (_, v) = code_mode_call(&e, json!({"ops": [{"op": "search", "query": q}]}), None);
+        assert!(!v["results"][0]["data"]["matches"].as_array().unwrap().is_empty(), "{v}");
+        let s = v.to_string();
+        assert!(!s.contains("QrStUvWxYz0123456789") && !s.contains(canary), "{q}: {s}");
+    }
+}
+
 // ---------- /tools/code-mode confinement ----------
 
 fn code_mode_call(e: &Env, v: Value, thread_mode: Option<PermissionMode>) -> Reply {

@@ -143,10 +143,11 @@ pub fn execute_code_mode(
                     }
                 };
                 match fast_search_no_links(&root_path, query, false, max_matches.unwrap_or(20)) {
-                    Ok(res) => {
+                    Ok(mut res) => {
+                        crate::sandbox::redact_search_result(&mut res);
                         let summary = format!(
                             "search '{}' -> {} matches across {} files ({}ms)",
-                            query,
+                            res.query,
                             res.matches.len(),
                             res.files_scanned,
                             res.elapsed_ms

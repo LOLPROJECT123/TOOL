@@ -290,6 +290,23 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
     }
 }
 
+fn redact_text(s: &str) -> String {
+    redact_persisted(s).replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
+}
+
+/// Redact each match's own text before the result is serialized. Redacting
+/// only the compact JSON is not enough: a line that is just a key gets glued
+/// to JSON punctuation (`"text":"sk-ant-…"`) and slips past word-prefix
+/// detectors, and would then be returned and written to GateLog.
+pub fn redact_search_result(res: &mut crate::worktrees::FastSearchResult) {
+    res.query = redact_text(&res.query);
+    for m in &mut res.matches {
+        m.file = redact_text(&m.file);
+        m.text = redact_text(&m.text);
+        m.hashline_ref = redact_text(&m.hashline_ref);
+    }
+}
+
 fn file_search_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> EffectOut {
     let Ok(s) = serde_json::from_str::<SearchCommand>(command) else {
         return effect_err("error", "Malformed search request.".into());
@@ -300,11 +317,13 @@ fn file_search_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -
     };
     let max = s.max_matches.unwrap_or(50).min(500) as usize;
     match crate::worktrees::fast_search_no_links(&root, &s.query, s.case_sensitive, max) {
-        Ok(res) => {
+        Ok(mut res) => {
+            redact_search_result(&mut res);
             let out = serde_json::to_string(&res).unwrap_or_default();
             (
                 "executed".into(),
                 Some(0),
+                // Second pass over the serialized form as a backstop only.
                 redact_persisted(&out).replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]"),
                 String::new(),
                 format!("Searched confined workspace (links not followed) under tier {:?}.", tier),
