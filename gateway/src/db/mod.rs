@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+pub mod model_files;
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -293,6 +295,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_egress_created ON egress_log(created_at DESC);
             "#,
         )?;
+        model_files::migrate(&conn)?;
         Ok(())
     }
 

@@ -13,6 +13,7 @@ mod fleet;
 mod harness_engine;
 mod local_engines;
 mod messaging;
+mod model_integrity;
 mod offline;
 mod packages;
 mod policy;
