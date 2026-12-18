@@ -12,6 +12,7 @@ mod ensemble;
 mod fleet;
 mod harness_engine;
 mod local_engines;
+mod memory;
 mod messaging;
 mod model_integrity;
 mod offline;
