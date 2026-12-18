@@ -30,9 +30,13 @@ pub enum ApprovalPolicy {
 pub enum SandboxTier {
     LinuxBubblewrap,
     MacosSeatbelt,
-    WindowsJobObjectWorkspaceConfinement,
+    /// AppContainer (no capabilities) inside a kill-on-close Job Object.
+    WindowsAppContainer,
     PolicyOnlyFallback,
 }
+
+#[cfg(target_os = "windows")]
+mod win_appcontainer;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SandboxTierInfo {
@@ -50,13 +54,16 @@ pub struct SandboxTierInfo {
 pub fn active_sandbox_tier() -> SandboxTierInfo {
     #[cfg(target_os = "windows")]
     {
+        // Every shell command runs inside the AppContainer or is refused (see
+        // `run_isolated`), so these labels describe what is enforced, not
+        // what is attempted.
         SandboxTierInfo {
-            tier: SandboxTier::WindowsJobObjectWorkspaceConfinement,
+            tier: SandboxTier::WindowsAppContainer,
             platform: "windows".into(),
             filesystem_confined: true,
-            network_isolated: false,
+            network_isolated: true,
             verified_on_platform: true,
-            notes: "Windows Win32 Job Object (KILL_ON_JOB_CLOSE) + strict canonical workspace path confinement + env_clear. AppContainer network isolation not yet enabled.".into(),
+            notes: "Windows AppContainer with no capabilities, inside a kill-on-close Job Object, tested on Windows 11. Commands can read only the workspace plus places Windows opens to all apps (such as C:\\Windows and C:\\Program Files); they cannot read your user folder. They can write only inside the workspace (nothing there in read-only mode), apart from the sandbox's own private app folder that Windows gives every AppContainer, and have no network access, including localhost. Programs are found in System32, the Windows folder and your PATH (never the workspace); programs installed only for your user (under your user folder, such as a per-user Git or Python) usually cannot run in the sandbox because it cannot read their files. If the AppContainer cannot be set up, the command is refused, never run unconfined. The built-in file read/write tools run in the gateway itself and are confined by path checks instead.".into(),
         }
     }
 
@@ -76,17 +83,17 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
                 platform: "linux".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested on Linux CI/host in this PR
-                notes: "Linux bubblewrap (bwrap --unshare-all) workspace confinement (untested on Linux in this PR).".into(),
+                verified_on_platform: false, // Untested: no Linux host was available
+                notes: "UNTESTED: Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible. This profile has not been run on Linux yet.".into(),
             }
         } else {
             SandboxTierInfo {
                 tier: SandboxTier::PolicyOnlyFallback,
                 platform: "linux".into(),
-                filesystem_confined: true,
+                filesystem_confined: false,
                 network_isolated: false,
                 verified_on_platform: false,
-                notes: "bwrap not found in PATH; falling back to policy + canonical workspace path confinement.".into(),
+                notes: "bwrap not found in PATH: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
             }
         }
     }
@@ -100,17 +107,17 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
                 platform: "macos".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested on macOS CI/host in this PR
-                notes: "macOS Seatbelt (sandbox-exec) workspace confinement (untested on macOS in this PR).".into(),
+                verified_on_platform: false, // Untested: no macOS host was available
+                notes: "UNTESTED: macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. This profile has not been run on macOS yet.".into(),
             }
         } else {
             SandboxTierInfo {
                 tier: SandboxTier::PolicyOnlyFallback,
                 platform: "macos".into(),
-                filesystem_confined: true,
+                filesystem_confined: false,
                 network_isolated: false,
                 verified_on_platform: false,
-                notes: "sandbox-exec not found; falling back to policy + canonical workspace path confinement.".into(),
+                notes: "sandbox-exec not found: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
             }
         }
     }
@@ -120,10 +127,10 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
         SandboxTierInfo {
             tier: SandboxTier::PolicyOnlyFallback,
             platform: std::env::consts::OS.into(),
-            filesystem_confined: true,
+            filesystem_confined: false,
             network_isolated: false,
             verified_on_platform: false,
-            notes: "Unsupported OS for native sandbox; policy + canonical workspace path confinement only.".into(),
+            notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
         }
     }
 }
@@ -422,18 +429,292 @@ mod win_job {
     }
 }
 
-/// Build an OS-isolated `Command` according to the active `SandboxTier`.
+/// Output of a command run by `run_isolated`.
+#[derive(Debug)]
+pub(crate) struct LaunchOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+/// Launch `parts` under the OS isolation of `tier`.
+///
+/// This is the single entry point for running a sandboxed subprocess. It does
+/// no policy or argument checks of its own (those happen earlier in
+/// `execute_sandboxed_tool`), so tests call it directly to prove the OS layer
+/// confines a command even when the argument checks are bypassed.
+///
+/// `Err` means nothing was run.
+pub(crate) async fn run_isolated(
+    tier: &SandboxTier,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    timeout: Duration,
+) -> std::result::Result<LaunchOutput, String> {
+    if parts.is_empty() {
+        return Err("Empty command".into());
+    }
+    #[cfg(target_os = "windows")]
+    if *tier == SandboxTier::WindowsAppContainer {
+        let name = win_appcontainer::new_run_name();
+        let journal = appcontainer_journal_dir();
+        let mode = sandbox_mode.clone();
+        let ws = workspace_dir.to_path_buf();
+        let owned: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+        return tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            launch_in_appcontainer(&journal, &name, &mode, &ws, &refs, timeout)
+        })
+        .await
+        .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
+    }
+    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts) else {
+        return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
+    };
+    cmd.kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch binary '{}': {}", parts[0], e))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(LaunchOutput {
+            exit_code: out.status.code(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+            timed_out: false,
+        }),
+        Ok(Err(e)) => Err(format!("Subprocess failed: {}", e)),
+        Err(_) => Ok(LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: true }),
+    }
+}
+
+#[cfg(target_os = "windows")]
+static APPCONTAINER_JOURNAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Where in-flight AppContainer runs are journaled (see
+/// `win_appcontainer::RunScope`). Set by `init_sandbox_cleanup`; builds that
+/// never call it (unit tests) use a folder under the system temp dir.
+#[cfg(target_os = "windows")]
+fn appcontainer_journal_dir() -> PathBuf {
+    APPCONTAINER_JOURNAL
+        .get_or_init(|| std::env::temp_dir().join("harnessd-sandbox-runs"))
+        .clone()
+}
+
+/// Called once at gateway start, before any tool runs. On Windows:
+/// finishes cleanup of AppContainer runs a previous gateway process left
+/// behind (crash or kill), and removes the workspace entries and profiles
+/// of the fixed-name profiles earlier builds used. Elsewhere: nothing.
+pub fn init_sandbox_cleanup(data_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let journal = data_dir.join("sandbox-runs");
+        let _ = APPCONTAINER_JOURNAL.set(journal.clone());
+        for line in win_appcontainer::recover_stale_runs(&journal) {
+            tracing::info!(detail = %line, "Sandbox: cleaned up after an earlier run");
+        }
+        let ws = data_dir.join("workspace");
+        for line in win_appcontainer::cleanup_legacy_profiles(&win_appcontainer::LEGACY_NAMES, &ws) {
+            tracing::info!(detail = %line, "Sandbox: removed old fixed-name profile entries");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = data_dir;
+}
+
+/// Directories a bare program name is looked up in, in order: System32, the
+/// Windows folder, then the absolute entries of the gateway's own PATH.
+///
+/// Never included: relative PATH entries (they resolve against the
+/// gateway's working directory), the gateway's working directory itself,
+/// and the workspace or anything inside it. Nothing here changes any ACL;
+/// a program found in a folder the AppContainer cannot read simply fails to
+/// start (see the user-folder note in `launch_in_appcontainer`).
+#[cfg(target_os = "windows")]
+fn sandbox_search_dirs(sys_root: &str, ws: &Path) -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
+    search_dirs_from(sys_root, ws, &path, cwd.as_deref())
+}
+
+#[cfg(target_os = "windows")]
+fn search_dirs_from(sys_root: &str, ws: &Path, path: &std::ffi::OsStr, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let canon = |p: &Path| std::fs::canonicalize(p).ok().map(|c| strip_verbatim_prefix(&c));
+    let cwd = cwd.and_then(|c| canon(c));
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from(sys_root).join("System32"), PathBuf::from(sys_root)];
+    for d in std::env::split_paths(path) {
+        if !d.is_absolute() {
+            continue;
+        }
+        let Some(c) = canon(&d) else { continue };
+        let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+        let inside_ws = c.starts_with(ws) || same(&c, ws);
+        let is_cwd = cwd.as_deref().map(|w| same(&c, w)).unwrap_or(false);
+        if inside_ws || is_cwd || dirs.iter().any(|e| same(e, &c)) {
+            continue;
+        }
+        dirs.push(c);
+    }
+    dirs
+}
+
+/// The user's profile folder (C:\Users\<name>), canonicalized.
+#[cfg(target_os = "windows")]
+fn user_profile_dir() -> Option<PathBuf> {
+    let p = std::env::var_os("USERPROFILE")?;
+    std::fs::canonicalize(p).ok().map(|c| strip_verbatim_prefix(&c))
+}
+
+/// Blocking Windows launcher: run `parts` in a new AppContainer named
+/// `profile` (a `win_appcontainer::new_run_name()`), with the workspace
+/// granted read (ReadOnly) or read/write (other modes) for this run only.
+///
+/// The profile, its SID and the workspace ACE exist only for the duration
+/// of this call: `RunScope` removes the ACE and deletes the profile on every
+/// exit path (success, command failure, launch error, timeout, panic), and
+/// the journal entry in `journal_dir` lets the next gateway start finish
+/// the job if this process dies first.
+///
+/// Fails closed: any setup error returns `Err` and nothing runs.
+#[cfg(target_os = "windows")]
+pub(crate) fn launch_in_appcontainer(
+    journal_dir: &Path,
+    profile: &str,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    timeout: Duration,
+) -> std::result::Result<LaunchOutput, String> {
+    use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
+
+    let refuse = |why: String| Err(format!("Not run: {}", why));
+    let ws = std::fs::canonicalize(workspace_dir)
+        .map(|p| strip_verbatim_prefix(&p))
+        .map_err(|e| format!("Not run: workspace unavailable: {}", e))?;
+    let write = *sandbox_mode != SandboxMode::ReadOnly;
+
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let system32 = PathBuf::from(&sys_root).join("System32");
+    let search_dirs = sandbox_search_dirs(&sys_root, &ws);
+    // `echo` and `mkdir` are cmd.exe builtins rather than programs.
+    let (program, command_line) = if matches!(parts[0], "echo" | "mkdir") {
+        if let Some(bad) = parts[1..].iter().find(|a| !cmd_builtin_safe(a)) {
+            return refuse(format!("argument '{}' contains characters cmd.exe would interpret", bad));
+        }
+        let cmd_exe = system32.join("cmd.exe");
+        let line = format!("cmd.exe /D /Q /C {}", parts.join(" "));
+        (cmd_exe, line)
+    } else {
+        let program = match resolve_program(parts[0], &search_dirs) {
+            Ok(p) => p,
+            Err(e) => return refuse(e),
+        };
+        let line = std::iter::once(quote_arg(&program.to_string_lossy()))
+            .chain(parts[1..].iter().map(|a| quote_arg(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (program, line)
+    };
+    let ws_s = ws.to_string_lossy().to_string();
+    let env: Vec<(String, String)> = vec![
+        ("SystemRoot".into(), sys_root.clone()),
+        (
+            "PATH".into(),
+            std::env::join_paths(&search_dirs)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| format!(r"{}\System32;{}", sys_root, sys_root)),
+        ),
+        ("HOME".into(), ws_s.clone()),
+        ("USERPROFILE".into(), ws_s.clone()),
+        ("TEMP".into(), ws_s.clone()),
+        ("TMP".into(), ws_s),
+        ("HF_HUB_OFFLINE".into(), "1".into()),
+        ("DO_NOT_TRACK".into(), "1".into()),
+    ];
+    let mut env = env;
+    // Windows rewrites LOCALAPPDATA/TEMP for AppContainer processes and
+    // fails process creation (ERROR_ENVVAR_NOT_FOUND) without LOCALAPPDATA.
+    // The value is a location, not a secret, and the container cannot read
+    // it anyway; Windows points the child at its own container folder.
+    if let Ok(v) = std::env::var("LOCALAPPDATA") {
+        env.push(("LOCALAPPDATA".into(), v));
+    }
+    let in_user_profile = user_profile_dir().map(|u| program.starts_with(&u)).unwrap_or(false);
+    let user_folder_note = || {
+        format!(
+            "'{}' is installed under your user folder ({}). Sandboxed commands cannot read user folders: Windows can start the program file itself, but the program cannot load its own DLLs, helper programs or data from there, so programs installed per-user (such as a per-user Git, Python or Rust install) usually fail in the sandbox. To use it here, install it for all users (under C:\\Program Files), which Windows lets sandboxed programs read. For example, from an administrator terminal: `winget install --scope machine Git.Git` for Git, or `winget install --scope machine Python.Python.3.12` for Python. The sandbox does not open your user folder to make per-user installs work.",
+            parts[0],
+            program.display()
+        )
+    };
+    // From here on every exit path, including `?`-style early returns,
+    // timeouts and panics, drops `scope`, which removes the workspace ACE and
+    // deletes the profile.
+    let mut scope = match RunScope::begin(journal_dir, profile, &ws) {
+        Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    if let Err(e) = scope.grant(write) {
+        return refuse(e);
+    }
+    let mut out = match scope.container().run(&program, &command_line, &ws, &env, timeout) {
+        Ok(o) => o,
+        Err(e) if in_user_profile => return Err(format!("{} {}", e, user_folder_note())),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = scope.finish() {
+        tracing::warn!(error = %e, "Sandbox cleanup incomplete; it will be retried at the next gateway start");
+        out.stderr.extend_from_slice(
+            format!("\nSandbox cleanup did not finish ({}); the gateway will retry it at its next start.", e).as_bytes(),
+        );
+    }
+    // Process creation succeeds (the gateway opens the image), but the
+    // program then fails to load DLLs or helpers from the user folder
+    // (e.g. 0xC0000135 STATUS_DLL_NOT_FOUND, or a launcher reporting
+    // "Access is denied"). Explain the likely cause on any failure.
+    if in_user_profile && out.exit_code != Some(0) {
+        out.stderr.extend_from_slice(format!("\n{}", user_folder_note()).as_bytes());
+    }
+    Ok(LaunchOutput {
+        exit_code: out.exit_code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        timed_out: out.timed_out,
+    })
+}
+
+/// Build an OS-isolated `Command` for the Linux/macOS/fallback tiers.
+/// Returns `None` for tiers that are not launched through `Command`.
 fn build_isolated_command(
     tier: &SandboxTier,
     sandbox_mode: &SandboxMode,
     workspace_dir: &Path,
     parts: &[&str],
-) -> Command {
-    match tier {
+) -> Option<Command> {
+    Some(match tier {
         SandboxTier::LinuxBubblewrap => {
             let ws = workspace_dir.to_string_lossy().to_string();
             let mut cmd = Command::new("bwrap");
-            cmd.args(["--unshare-all", "--die-with-parent", "--ro-bind", "/", "/"]);
+            // Read confinement: mount only system directories (read-only)
+            // and the workspace, instead of the whole root filesystem, so
+            // home directories and other users' files are not visible.
+            cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
+            cmd.args(["--ro-bind", "/usr", "/usr"]);
+            for p in ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"] {
+                cmd.args(["--ro-bind-try", p, p]);
+            }
+            for p in [
+                "/etc/ld.so.cache",
+                "/etc/ld.so.conf",
+                "/etc/ld.so.conf.d",
+                "/etc/alternatives",
+                "/etc/localtime",
+                "/etc/ssl/certs",
+            ] {
+                cmd.args(["--ro-bind-try", p, p]);
+            }
+            cmd.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
             if *sandbox_mode == SandboxMode::ReadOnly {
                 cmd.args(["--ro-bind", &ws, &ws]);
             } else {
@@ -452,16 +733,24 @@ fn build_isolated_command(
             cmd
         }
         SandboxTier::MacosSeatbelt => {
-            let ws = workspace_dir.to_string_lossy().replace('"', "");
-            let profile = if *sandbox_mode == SandboxMode::ReadOnly {
-                "(version 1)(allow default)(deny network*)(deny file-write*)"
-                    .to_string()
-            } else {
-                format!(
-                    "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"{}\"))",
-                    ws
-                )
-            };
+            // Seatbelt matches resolved paths (/var -> /private/var).
+            let ws = std::fs::canonicalize(workspace_dir)
+                .unwrap_or_else(|_| workspace_dir.to_path_buf())
+                .to_string_lossy()
+                .replace(['"', '\\'], "");
+            // Read confinement: deny file contents under user homes, mounted
+            // volumes and per-user temp folders, then re-allow the workspace
+            // (later rules win in SBPL). System locations stay readable so
+            // programs can load. Metadata stays readable so path lookups work.
+            let mut profile = String::from(
+                "(version 1)(allow default)(deny network*)\
+                 (deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
+                 (deny file-write*)",
+            );
+            profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", ws));
+            if *sandbox_mode != SandboxMode::ReadOnly {
+                profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
+            }
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg(parts[0]).args(&parts[1..]);
             cmd.current_dir(workspace_dir)
@@ -475,35 +764,7 @@ fn build_isolated_command(
                 .stderr(Stdio::piped());
             cmd
         }
-        SandboxTier::WindowsJobObjectWorkspaceConfinement => {
-            let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-            let safe_path = format!(r"{}\System32;{}", sys_root, sys_root);
-            // On Windows, `echo` and `mkdir` are cmd.exe builtins rather than standalone binaries.
-            let mut cmd = if matches!(parts[0], "echo" | "mkdir") {
-                let mut c = Command::new(format!(r"{}\System32\cmd.exe", sys_root));
-                c.args(["/D", "/Q", "/C"]);
-                c.arg(parts[0]).args(&parts[1..]);
-                c
-            } else {
-                let mut c = Command::new(parts[0]);
-                c.args(&parts[1..]);
-                c
-            };
-            cmd.current_dir(workspace_dir)
-                .env_clear()
-                .env("SystemRoot", &sys_root)
-                .env("PATH", &safe_path)
-                .env("HOME", workspace_dir)
-                .env("USERPROFILE", workspace_dir)
-                .env("TEMP", workspace_dir)
-                .env("TMP", workspace_dir)
-                .env("HF_HUB_OFFLINE", "1")
-                .env("DO_NOT_TRACK", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            cmd
-        }
+        SandboxTier::WindowsAppContainer => return None,
         SandboxTier::PolicyOnlyFallback => {
             let mut cmd = Command::new(parts[0]);
             cmd.args(&parts[1..])
@@ -518,7 +779,7 @@ fn build_isolated_command(
                 .stderr(Stdio::piped());
             cmd
         }
-    }
+    })
 }
 
 /// Execute a tool request under the two-axis safety model (SandboxMode x ApprovalPolicy),
@@ -973,60 +1234,41 @@ pub async fn execute_sandboxed_tool(
         });
     }
 
-    let mut cmd = build_isolated_command(&tier_info.tier, &req.sandbox_mode, workspace_dir, &parts);
-
-    #[cfg(target_os = "windows")]
-    let _job_guard = win_job::JobGuard::new();
-
-    let child = cmd.spawn();
-    let (status, exit_code, stdout, stderr, reason) = match child {
-        Ok(c) => {
-            #[cfg(target_os = "windows")]
-            if let (Some(guard), Some(pid)) = (&_job_guard, c.id()) {
-                let _ = guard.assign_pid(pid);
-            }
-
-            match tokio::time::timeout(Duration::from_secs(10), c.wait_with_output()).await {
-                Ok(Ok(out)) => {
-                    let raw_out = String::from_utf8_lossy(&out.stdout).to_string();
-                    let raw_err = String::from_utf8_lossy(&out.stderr).to_string();
-                    // Scrub any accidental secret/canary from tool output before returning to model
-                    let (clean_out, _) = redact_secrets_and_pii(&raw_out);
-                    let (clean_err, _) = redact_secrets_and_pii(&raw_err);
-                    (
-                        "executed".to_string(),
-                        out.status.code(),
-                        clean_out.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]"),
-                        clean_err.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]"),
-                        format!(
-                            "Executed in {:?} sandbox with workspace confinement and credentials stripped.",
-                            tier_info.tier
-                        ),
-                    )
-                }
-                Ok(Err(e)) => (
-                    "error".to_string(),
-                    None,
-                    String::new(),
-                    e.to_string(),
-                    format!("Subprocess failed: {}", e),
-                ),
-                Err(_) => (
-                    "error".to_string(),
-                    None,
-                    String::new(),
-                    "Command timed out after 10s".into(),
-                    "Sandbox timeout (10s limit)".into(),
-                ),
-            }
-        }
-        Err(e) => (
+    let launched = run_isolated(
+        &tier_info.tier,
+        &req.sandbox_mode,
+        workspace_dir,
+        &parts,
+        Duration::from_secs(10),
+    )
+    .await;
+    let (status, exit_code, stdout, stderr, reason) = match launched {
+        Ok(out) if out.timed_out => (
             "error".to_string(),
             None,
             String::new(),
-            e.to_string(),
-            format!("Failed to launch binary '{}': {}", parts[0], e),
+            "Command timed out after 10s".into(),
+            "Sandbox timeout (10s limit)".into(),
         ),
+        Ok(out) => {
+            let raw_out = String::from_utf8_lossy(&out.stdout).to_string();
+            let raw_err = String::from_utf8_lossy(&out.stderr).to_string();
+            // Scrub any accidental secret/canary from tool output before returning to model
+            let (clean_out, _) = redact_secrets_and_pii(&raw_out);
+            let (clean_err, _) = redact_secrets_and_pii(&raw_err);
+            (
+                "executed".to_string(),
+                out.exit_code,
+                clean_out.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]"),
+                clean_err.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]"),
+                format!(
+                    "Executed in {:?} sandbox with workspace confinement and credentials stripped.",
+                    tier_info.tier
+                ),
+            )
+        }
+        // Fail closed: the sandbox could not be set up, so nothing ran.
+        Err(e) => ("error".to_string(), None, String::new(), e.clone(), e),
     };
 
     let audit_id = db.record_audit(
@@ -1280,9 +1522,19 @@ mod tests {
         assert_eq!(info.platform, std::env::consts::OS);
         #[cfg(target_os = "windows")]
         {
-            assert_eq!(info.tier, SandboxTier::WindowsJobObjectWorkspaceConfinement);
+            assert_eq!(info.tier, SandboxTier::WindowsAppContainer);
             assert!(info.filesystem_confined);
+            assert!(info.network_isolated);
             assert!(info.verified_on_platform);
+        }
+        // Platforms without a test run must say so.
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(!info.verified_on_platform);
+        }
+        // No OS sandbox means no claim of filesystem confinement.
+        if info.tier == SandboxTier::PolicyOnlyFallback {
+            assert!(!info.filesystem_confined);
         }
     }
 }
