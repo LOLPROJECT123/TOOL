@@ -26,6 +26,7 @@ mod providers;
 mod router;
 mod runtime;
 mod sandbox;
+mod search;
 mod superbot;
 mod tools;
 mod workspace_collab;
