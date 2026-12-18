@@ -101,15 +101,20 @@ export const NeedsYouInboxPanel: React.FC = () => {
         ? snapshot.working
         : snapshot.unread;
 
-  const handleApprovalDecision = async (code: string, decision: 'approved' | 'denied') => {
+  const handleApprovalDecision = async (card: InboxCard, code: string, decision: 'approved' | 'denied') => {
     if (!code.trim()) {
       setFeedback('Enter the single-use approval code to decide.');
       return;
     }
-    const res = await fetch(`/api/approvals/${encodeURIComponent(code.trim())}/decide`, {
+    const res = await fetch(`/api/inbox/cards/${encodeURIComponent(card.id)}/decide`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision, decided_by: 'owner-mobile-inbox' }),
+      body: JSON.stringify({
+        payload_hash: card.payload_hash,
+        code: code.trim(),
+        decision,
+        decided_by: 'owner-mobile-inbox',
+      }),
     });
     const d = await res.json().catch(() => ({}));
     setFeedback(res.ok ? `Approval ${decision}.` : d.error || 'Decision failed.');
@@ -229,14 +234,14 @@ export const NeedsYouInboxPanel: React.FC = () => {
                   <button
                     className="btn sm primary"
                     style={{ minHeight: 36 }}
-                    onClick={() => handleApprovalDecision(inputs[card.id] ?? '', 'approved')}
+                    onClick={() => handleApprovalDecision(card, inputs[card.id] ?? '', 'approved')}
                   >
                     Approve
                   </button>
                   <button
                     className="btn sm danger"
                     style={{ minHeight: 36 }}
-                    onClick={() => handleApprovalDecision(inputs[card.id] ?? '', 'denied')}
+                    onClick={() => handleApprovalDecision(card, inputs[card.id] ?? '', 'denied')}
                   >
                     Deny
                   </button>

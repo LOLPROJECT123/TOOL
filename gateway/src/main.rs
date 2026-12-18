@@ -96,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
         blackboard: BlackboardState::default(),
         offline: OfflineState::default(),
         engine: EngineRuntimeState::default(),
-        inbox: crate::inbox::InboxState::new(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, &cfg.auth_token)?,
         durable,
         superbot,
         ecosystem: EcosystemState::default(),

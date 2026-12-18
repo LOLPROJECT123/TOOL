@@ -113,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/cards", post(create_inbox_card))
         .route("/inbox/cards/{id}/secret", post(submit_inbox_secret))
         .route("/inbox/cards/{id}/answer", post(answer_inbox_question))
+        .route("/inbox/cards/{id}/decide", post(decide_inbox_approval))
         .route("/audit", get(list_audit_log))
         .route("/egress/check", post(egress_check))
         .route("/egress/log", get(list_egress_log))
@@ -1513,15 +1514,22 @@ async fn create_inbox_card(
     State(state): State<AppState>,
     Json(req): Json<CreateInboxCardReq>,
 ) -> impl IntoResponse {
-    let card = state.inbox.create_card(
+    match state.inbox.create_card(
         &req.session_id,
         req.kind,
         &req.title,
         &req.summary,
         req.provider,
         req.ttl_minutes.unwrap_or(15),
-    );
-    (StatusCode::CREATED, Json(card))
+        &state.vault,
+    ) {
+        Ok(card) => (StatusCode::CREATED, Json(card)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1561,9 +1569,40 @@ async fn answer_inbox_question(
 ) -> impl IntoResponse {
     match state
         .inbox
-        .resolve_question(&card_id, &req.payload_hash, &req.answer)
+        .resolve_question(&card_id, &req.payload_hash, &req.answer, &state.db)
     {
         Ok(card) => Json(serde_json::json!({ "ok": true, "card": card })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DecideInboxApprovalReq {
+    payload_hash: String,
+    code: String,
+    decision: String,
+    decided_by: Option<String>,
+}
+
+async fn decide_inbox_approval(
+    State(state): State<AppState>,
+    Path(card_id): Path<String>,
+    Json(req): Json<DecideInboxApprovalReq>,
+) -> impl IntoResponse {
+    let who = req.decided_by.as_deref().unwrap_or("owner-inbox");
+    match state.inbox.decide_approval_card(
+        &card_id,
+        &req.payload_hash,
+        &req.code,
+        &req.decision,
+        who,
+        &state.db,
+    ) {
+        Ok(approved) => Json(serde_json::json!({ "ok": true, "approval": approved })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -4180,7 +4219,7 @@ mod security_tests {
             offline: OfflineState::default(),
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
-            inbox: crate::inbox::InboxState::new(),
+            inbox: crate::inbox::InboxState::open(&dir.join("test.db"), "test-token-0123456789abcdef0123456789").unwrap(),
         }
     }
 
