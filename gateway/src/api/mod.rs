@@ -866,6 +866,44 @@ async fn send_message_stream(
             return;
         }
 
+        // Egress canary check: never allow workspace canary token in outbound payloads
+        if gen_req
+            .messages
+            .iter()
+            .any(|m| crate::egress::contains_canary(&m.content))
+        {
+            let msg = format!(
+                "Blocked by egress gateway: workspace canary secret detected in outbound payload to '{}'.",
+                gen_req.provider
+            );
+            let _ = db_bg.update_session_status(&sid_bg, "idle");
+            completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx
+                .send(Ok(SseEvent::default()
+                    .event("error")
+                    .data(serde_json::json!({ "error": msg }).to_string())))
+                .await;
+            return;
+        }
+
+        // Validate custom endpoint (SSRF/metadata/Local Only check) before any upstream request
+        if let Some(ep) = gen_req.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
+            if let Err(e) = crate::providers::validate_endpoint(
+                &gen_req.provider,
+                ep,
+                gen_req.privacy_class == "local_only",
+            ) {
+                let _ = db_bg.update_session_status(&sid_bg, "idle");
+                completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx
+                    .send(Ok(SseEvent::default()
+                        .event("error")
+                        .data(serde_json::json!({ "error": e.to_string() }).to_string())))
+                    .await;
+                return;
+            }
+        }
+
         let is_local_oai_streamable = matches!(
             gen_req.provider.as_str(),
             "ollama" | "llamacpp" | "lmstudio" | "vllm"
@@ -4658,6 +4696,46 @@ mod security_tests {
         let blocked_str = String::from_utf8_lossy(&blocked_bytes);
         assert!(blocked_str.contains("event: error"), "expected error event: {}", blocked_str);
         assert!(blocked_str.contains("Local Only"), "expected Local Only block: {}", blocked_str);
+
+        // Metadata / SSRF endpoint is blocked on streaming endpoint too
+        let ssrf = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "hi",
+                    "provider": "ollama",
+                    "model_id": "llama3",
+                    "endpoint": "http://169.254.169.254/latest",
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        let ssrf_bytes = ssrf.into_body().collect().await.unwrap().to_bytes();
+        let ssrf_str = String::from_utf8_lossy(&ssrf_bytes);
+        assert!(ssrf_str.contains("event: error"), "expected SSRF error event: {}", ssrf_str);
+
+        // Workspace canary token is blocked on streaming endpoint too
+        let canary = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": crate::egress::WORKSPACE_CANARY_TOKEN,
+                    "provider": "local_builtin",
+                    "model_id": "local-echo",
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        let canary_bytes = canary.into_body().collect().await.unwrap().to_bytes();
+        let canary_str = String::from_utf8_lossy(&canary_bytes);
+        assert!(canary_str.contains("event: error"), "expected canary error event: {}", canary_str);
+        assert!(canary_str.contains("canary"), "expected canary block message: {}", canary_str);
     }
 
     #[tokio::test]
