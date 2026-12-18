@@ -164,6 +164,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tools/diagnostics", post(diagnostics_handler))
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
+        .route("/memory/curated", get(list_curated_memory_handler))
+        .route("/memory/curated/dream", post(propose_dreaming_diff_handler))
+        .route("/memory/curated/instinct", post(propose_instinct_handler))
+        .route("/memory/curated/{id}/decide", post(decide_curated_memory_handler))
+        .route("/memory/curated/sweep", post(sweep_curated_memory_handler))
         .route("/sessions/{id}/branch", post(branch_session_handler))
         .route("/sessions/{id}/tree", get(session_tree_handler))
         .route("/worktrees", get(list_worktrees_handler).post(create_worktree_handler))
@@ -472,6 +477,96 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposeMemoryReq {
+    key: String,
+    content: String,
+    scope: crate::memory::curated::MemoryScope,
+    source_session_id: String,
+    rationale: String,
+    ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DecideMemoryReq {
+    decided_by: String,
+    approve: bool,
+}
+
+async fn list_curated_memory_handler() -> impl IntoResponse {
+    let store = crate::memory::curated::global_curated_memory();
+    let now = Utc::now().timestamp();
+    Json(serde_json::json!({
+        "notes": store.list_all(),
+        "contradictions": store.lint_contradictions(),
+        "compiled_prompt_preview": store.compile_prompt_memory(None, now),
+    }))
+}
+
+async fn propose_dreaming_diff_handler(Json(req): Json<ProposeMemoryReq>) -> impl IntoResponse {
+    let store = crate::memory::curated::global_curated_memory();
+    match store.propose_dreaming_diff(
+        &req.key,
+        &req.content,
+        req.scope,
+        &req.source_session_id,
+        &req.rationale,
+        req.ttl_secs.unwrap_or(86_400 * 30),
+        Utc::now().timestamp(),
+    ) {
+        Ok(note) => (StatusCode::OK, Json(serde_json::json!(note))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn propose_instinct_handler(Json(req): Json<ProposeMemoryReq>) -> impl IntoResponse {
+    let store = crate::memory::curated::global_curated_memory();
+    match store.propose_instinct(
+        &req.key,
+        &req.content,
+        req.scope,
+        &req.source_session_id,
+        &req.rationale,
+        req.ttl_secs.unwrap_or(86_400 * 30),
+        Utc::now().timestamp(),
+    ) {
+        Ok(note) => (StatusCode::OK, Json(serde_json::json!(note))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn decide_curated_memory_handler(
+    Path(id): Path<String>,
+    Json(req): Json<DecideMemoryReq>,
+) -> impl IntoResponse {
+    let store = crate::memory::curated::global_curated_memory();
+    match store.decide_proposal(&id, &req.decided_by, req.approve, Utc::now().timestamp()) {
+        Ok(note) => (StatusCode::OK, Json(serde_json::json!(note))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sweep_curated_memory_handler() -> impl IntoResponse {
+    let store = crate::memory::curated::global_curated_memory();
+    let quarantined = store.sweep_stale_memories(Utc::now().timestamp());
+    Json(serde_json::json!({
+        "quarantined_ids": quarantined,
+        "contradictions": store.lint_contradictions(),
+    }))
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
