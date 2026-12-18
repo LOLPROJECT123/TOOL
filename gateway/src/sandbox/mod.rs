@@ -643,7 +643,7 @@ pub(crate) fn launch_in_appcontainer(
     let in_user_profile = user_profile_dir().map(|u| program.starts_with(&u)).unwrap_or(false);
     let user_folder_note = || {
         format!(
-            "'{}' is installed under your user folder ({}). Sandboxed commands cannot read user folders: Windows can start the program file itself, but the program cannot load its own DLLs, helper programs or data from there, so programs installed per-user (such as a per-user Git, Python or Rust install) usually fail in the sandbox. Install it for all users (for example under C:\\Program Files) to use it here.",
+            "'{}' is installed under your user folder ({}). Sandboxed commands cannot read user folders: Windows can start the program file itself, but the program cannot load its own DLLs, helper programs or data from there, so programs installed per-user (such as a per-user Git, Python or Rust install) usually fail in the sandbox. To use it here, install it for all users (under C:\\Program Files), which Windows lets sandboxed programs read. For example, from an administrator terminal: `winget install --scope machine Git.Git` for Git, or `winget install --scope machine Python.Python.3.12` for Python. The sandbox does not open your user folder to make per-user installs work.",
             parts[0],
             program.display()
         )

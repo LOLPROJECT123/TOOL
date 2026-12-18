@@ -2040,9 +2040,21 @@ mod tests {
         std::fs::remove_dir(&link).unwrap();
     }
 
+    /// The per-user-program failure must advise a system-wide install and
+    /// name the commands (owner decision on #24, 2026-12-18).
+    fn assert_system_wide_advice(stderr: &str) {
+        for needle in [
+            "install it for all users",
+            "winget install --scope machine Git.Git",
+            "winget install --scope machine Python.Python.3.12",
+            "does not open your user folder",
+        ] {
+            assert!(stderr.contains(needle), "missing {:?} in: {}", needle, stderr);
+        }
+    }
+
     #[test]
-    fn run_names_are_random_and_recognised() {
-        let a = new_run_name();
+    fn run_names_are_random_and_recognised() {        let a = new_run_name();
         let b = new_run_name();
         assert_ne!(a, b);
         assert!(is_run_name(&a) && is_run_name(&b));
@@ -2081,6 +2093,7 @@ mod tests {
             eprintln!("NOTE: git at {} is a per-user install; it cannot run inside the AppContainer", git.display());
             assert_ne!(ver.exit_code, Some(0), "per-user git unexpectedly ran: {}", text(&ver.stdout));
             assert!(text(&ver.stderr).contains("user folder"), "{}", text(&ver.stderr));
+        assert_system_wide_advice(&text(&ver.stderr));
             return;
         }
         assert_eq!(ver.exit_code, Some(0), "git --version in container: {} {}", text(&ver.stdout), text(&ver.stderr));
@@ -2145,6 +2158,7 @@ mod tests {
         let out = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], T).expect("launch");
         assert_ne!(out.exit_code, Some(0));
         assert!(text(&out.stderr).contains("user folder"), "{}", text(&out.stderr));
+        assert_system_wide_advice(&text(&out.stderr));
         assert!(!profile_exists(&p));
     }
     #[test]
