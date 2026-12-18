@@ -1,12 +1,12 @@
 use crate::harness_engine::{evaluate_permission, hashline_apply, HashlineEdit, PermissionMode};
-use crate::worktrees::{fast_search, run_diagnostics};
+use crate::worktrees::fast_search_no_links;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
@@ -41,7 +41,7 @@ pub struct GateLogResumeSummary {
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CodeModeOp {
     Search {
         query: String,
@@ -81,12 +81,48 @@ pub struct CodeModeBatchResult {
     pub results: Vec<CodeModeStepResult>,
 }
 
+fn mode_rank(m: PermissionMode) -> u8 {
+    match m {
+        PermissionMode::Supervised => 0,
+        PermissionMode::AutoAcceptEdits => 1,
+        PermissionMode::Auto => 2,
+        PermissionMode::FullAccess => 3,
+    }
+}
+
+/// The mode Code Mode runs under: the caller's requested mode may only
+/// narrow the server-side baseline (the owner-set thread mode, or the
+/// default `Supervised`), never widen it.
+pub fn effective_code_mode_permission(baseline: PermissionMode, requested: Option<PermissionMode>) -> PermissionMode {
+    match requested {
+        Some(r) if mode_rank(r) < mode_rank(baseline) => r,
+        _ => baseline,
+    }
+}
+
+fn blocked_step(idx: usize, op: &str, reason: String) -> CodeModeStepResult {
+    CodeModeStepResult {
+        index: idx,
+        op: op.into(),
+        ok: false,
+        summary: format!("{} blocked: {}", op, reason),
+        data: serde_json::json!({ "error": reason, "executed": false }),
+    }
+}
+
 /// Execute a sequence of tool operations in one gateway call (Nanocode 1.0 Code Mode)
 /// so only the reduced summary enters the LLM context window.
+///
+/// Every path is confined to `workspace` with `resolve_confined_path`
+/// (search never follows links), and `diagnostics` is refused: it runs
+/// project build tooling (build.rs etc.) outside the OS sandbox without an
+/// approval step, so it fails closed here.
 pub fn execute_code_mode(
+    workspace: &Path,
     ops: &[CodeModeOp],
     permission_mode: PermissionMode,
 ) -> CodeModeBatchResult {
+    use crate::sandbox::resolve_confined_path;
     let started = std::time::Instant::now();
     let mut results = Vec::with_capacity(ops.len());
     let mut all_ok = true;
@@ -98,11 +134,15 @@ pub fn execute_code_mode(
                 root,
                 max_matches,
             } => {
-                let root_path = root
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-                match fast_search(&root_path, query, false, max_matches.unwrap_or(20)) {
+                let root_path = match resolve_confined_path(workspace, root.as_deref().unwrap_or(".")) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        all_ok = false;
+                        results.push(blocked_step(idx, "search", reason));
+                        continue;
+                    }
+                };
+                match fast_search_no_links(&root_path, query, false, max_matches.unwrap_or(20)) {
                     Ok(res) => {
                         let summary = format!(
                             "search '{}' -> {} matches across {} files ({}ms)",
@@ -135,8 +175,17 @@ pub fn execute_code_mode(
                 path,
                 start_line,
                 end_line,
-            } => match std::fs::read_to_string(path) {
+            } => match resolve_confined_path(workspace, path)
+                .map_err(|r| (true, r))
+                .and_then(|p| std::fs::read_to_string(p).map_err(|e| (false, e.to_string())))
+            {
+                Err((true, reason)) => {
+                    all_ok = false;
+                    results.push(blocked_step(idx, "read_lines", reason));
+                }
                 Ok(content) => {
+                    let content = crate::sandbox::redact_persisted(&content)
+                        .replace(crate::egress::WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
                     let lines: Vec<&str> = content.lines().collect();
                     let s = start_line.unwrap_or(1).max(1);
                     let e = end_line.unwrap_or(lines.len()).min(lines.len());
@@ -165,18 +214,26 @@ pub fn execute_code_mode(
                         data: serde_json::json!({ "path": path, "annotated": slice.join("\n") }),
                     });
                 }
-                Err(e) => {
+                Err((_, e)) => {
                     all_ok = false;
                     results.push(CodeModeStepResult {
                         index: idx,
                         op: "read_lines".into(),
                         ok: false,
                         summary: format!("read {} failed: {}", path, e),
-                        data: serde_json::json!({ "error": e.to_string() }),
+                        data: serde_json::json!({ "error": e }),
                     });
                 }
             },
             CodeModeOp::EditHashline { path, edits } => {
+                let target = match resolve_confined_path(workspace, path) {
+                    Ok(t) => t,
+                    Err(reason) => {
+                        all_ok = false;
+                        results.push(blocked_step(idx, "edit_hashline", reason));
+                        continue;
+                    }
+                };
                 let perm = evaluate_permission(permission_mode, "edit_hashline", path);
                 if !perm.allowed {
                     all_ok = false;
@@ -189,11 +246,11 @@ pub fn execute_code_mode(
                     });
                     continue;
                 }
-                match std::fs::read_to_string(path)
+                match std::fs::read_to_string(&target)
                     .map_err(|e| anyhow!(e))
                     .and_then(|src| hashline_apply(&src, edits))
                     .and_then(|applied| {
-                        std::fs::write(path, format!("{}\n", applied.updated_content))
+                        std::fs::write(&target, format!("{}\n", applied.updated_content))
                             .map_err(|e| anyhow!(e))?;
                         Ok(applied)
                     }) {
@@ -222,29 +279,15 @@ pub fn execute_code_mode(
                     }
                 }
             }
-            CodeModeOp::Diagnostics { workspace } => {
-                let ws = workspace
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-                let rep = run_diagnostics(&ws);
-                if !rep.ok {
-                    all_ok = false;
-                }
-                let summary = format!(
-                    "diagnostics ({}) -> ok={}, {} items ({}ms)",
-                    rep.detector,
-                    rep.ok,
-                    rep.diagnostics.len(),
-                    rep.elapsed_ms
-                );
-                results.push(CodeModeStepResult {
-                    index: idx,
-                    op: "diagnostics".into(),
-                    ok: rep.ok,
-                    summary,
-                    data: serde_json::to_value(rep).unwrap_or_default(),
-                });
+            CodeModeOp::Diagnostics { .. } => {
+                // Fail closed: diagnostics runs build scripts with the
+                // user's rights and Code Mode has no approval step.
+                all_ok = false;
+                results.push(blocked_step(
+                    idx,
+                    "diagnostics",
+                    "diagnostics runs project build tooling (for example build.rs) outside the sandbox and cannot run from Code Mode. Nothing was run.".into(),
+                ));
             }
         }
     }
@@ -765,6 +808,7 @@ mod tests {
         std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
 
         let batch = execute_code_mode(
+            &dir,
             &[
                 CodeModeOp::Search {
                     query: "beta".into(),
