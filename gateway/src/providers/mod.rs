@@ -1,4 +1,7 @@
+pub mod keychain;
+
 use anyhow::{anyhow, Result};
+use keychain::{default_keychain_backend, KeychainBackend, KEYCHAIN_SERVICE_NAME};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -53,18 +56,62 @@ pub struct GenerationResponse {
     pub provider_used: String,
 }
 
-/// In-memory session secret vault (env vars fallback; OS keychain planned, not yet implemented; never written to logs or plaintext DB).
-#[derive(Clone, Default)]
+/// OS-keychain-backed BYOK secret vault with clearly-labeled memory-only fallback.
+/// Secrets are never written to logs, debug output, or plaintext config/DB files.
+#[derive(Clone)]
 pub struct SecretVault {
     keys: Arc<RwLock<HashMap<String, String>>>,
+    backend: Arc<dyn KeychainBackend>,
+}
+
+impl std::fmt::Debug for SecretVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let providers: Vec<String> = self.keys.read().unwrap().keys().cloned().collect();
+        f.debug_struct("SecretVault")
+            .field("backend", &self.backend.label())
+            .field("persistent", &self.backend.is_persistent())
+            .field("configured_providers", &providers)
+            .field("keys", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Default for SecretVault {
+    fn default() -> Self {
+        Self::with_backend(default_keychain_backend())
+    }
 }
 
 impl SecretVault {
+    /// Construct a `SecretVault` backed by a specific `KeychainBackend` (used for OS keychain or mocked tests).
+    pub fn with_backend(backend: Arc<dyn KeychainBackend>) -> Self {
+        Self {
+            keys: Arc::new(RwLock::new(HashMap::new())),
+            backend,
+        }
+    }
+
+    /// Honest label of where BYOK keys are stored (e.g. `windows_credential_manager`, `macos_keychain`,
+    /// `linux_secret_service`, or `memory_only_fallback`).
+    pub fn storage_backend_label(&self) -> &'static str {
+        self.backend.label()
+    }
+
+    pub fn is_keychain_persistent(&self) -> bool {
+        self.backend.is_persistent()
+    }
+
     pub fn set_key(&self, provider: &str, key: String) {
         let mut map = self.keys.write().unwrap();
         if key.trim().is_empty() {
             map.remove(provider);
+            if let Err(e) = self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider) {
+                tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to delete key from keychain backend");
+            }
         } else {
+            if let Err(e) = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key) {
+                tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to persist key in keychain backend; keeping in memory only");
+            }
             map.insert(provider.to_string(), key);
         }
     }
@@ -72,6 +119,12 @@ impl SecretVault {
     pub fn get_key(&self, provider: &str) -> Option<String> {
         if let Some(k) = self.keys.read().unwrap().get(provider).cloned() {
             return Some(k);
+        }
+        if let Ok(Some(k)) = self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
+            if !k.trim().is_empty() {
+                self.keys.write().unwrap().insert(provider.to_string(), k.clone());
+                return Some(k);
+            }
         }
         match provider {
             "claude" => std::env::var("ANTHROPIC_API_KEY").ok(),
@@ -1059,5 +1112,76 @@ mod security_tests {
         canary_req.provider = "local_builtin".into();
         canary_req.messages[0].content = crate::egress::WORKSPACE_CANARY_TOKEN.into();
         assert!(generate_completion(&canary_req, &vault, true, 0.0).await.is_err());
+    }
+
+    #[test]
+    fn keychain_roundtrip_and_delete_via_mock_backend() {
+        let mock = Arc::new(keychain::MemoryFallbackKeychain::default());
+        let vault1 = SecretVault::with_backend(mock.clone());
+        assert_eq!(vault1.storage_backend_label(), "memory_only_fallback");
+        assert!(!vault1.is_keychain_persistent());
+
+        let secret = "sk-test-roundtrip-secret-99999";
+        vault1.set_key("openai", secret.into());
+
+        // Simulate restart: new SecretVault sharing the same keychain backend
+        let vault2 = SecretVault::with_backend(mock.clone());
+        assert_eq!(vault2.get_key("openai").as_deref(), Some(secret));
+
+        // Debug output must never leak the raw secret
+        let dbg = format!("{:?}", vault2);
+        assert!(!dbg.contains(secret), "SecretVault Debug leaked secret!");
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Clearing key removes it from both cache and backend
+        vault2.set_key("openai", String::new());
+        let vault3 = SecretVault::with_backend(mock);
+        assert_eq!(vault3.get_key("openai"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_credential_manager_roundtrip() {
+        let backend = Arc::new(keychain::WindowsCredentialManager);
+        assert_eq!(backend.label(), "windows_credential_manager");
+        assert!(backend.is_persistent());
+
+        let provider = format!("__harness_test_{}", uuid::Uuid::new_v4().simple());
+        let secret = "sk-win-cred-test-424242";
+        let vault1 = SecretVault::with_backend(backend.clone());
+        vault1.set_key(&provider, secret.into());
+
+        // Fresh SecretVault reads back from Windows Credential Manager
+        let vault2 = SecretVault::with_backend(backend.clone());
+        assert_eq!(vault2.get_key(&provider).as_deref(), Some(secret));
+
+        // Clean up test entry from Windows Credential Manager
+        vault2.set_key(&provider, String::new());
+        let vault3 = SecretVault::with_backend(backend);
+        assert_eq!(vault3.get_key(&provider), None);
+    }
+
+    #[test]
+    fn sanitized_subprocess_does_not_inherit_provider_key_env_vars() {
+        let sentinel = "sk-sentinel-must-not-leak-to-child-777";
+        std::env::set_var("HARNESS_TEST_LEAK_OPENAI_API_KEY", sentinel);
+
+        #[cfg(target_os = "windows")]
+        let out = keychain::sanitized_command("cmd.exe")
+            .args(["/D", "/Q", "/C", "set"])
+            .output()
+            .expect("spawn cmd.exe");
+
+        #[cfg(not(target_os = "windows"))]
+        let out = keychain::sanitized_command("env")
+            .output()
+            .expect("spawn env");
+
+        std::env::remove_var("HARNESS_TEST_LEAK_OPENAI_API_KEY");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(sentinel) && !stdout.contains("HARNESS_TEST_LEAK_OPENAI_API_KEY"),
+            "Child process inherited secret env var!"
+        );
     }
 }
