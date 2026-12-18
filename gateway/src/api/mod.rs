@@ -164,6 +164,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tools/diagnostics", post(diagnostics_handler))
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
+        .route("/worktrees/agents", get(list_agent_worktrees_handler))
+        .route("/worktrees/agents/fork", post(fork_agent_worktree_handler))
+        .route("/worktrees/agents/claim-device", post(claim_agent_device_handler))
+        .route("/worktrees/agents/release-device", post(release_agent_device_handler))
         .route("/sessions/{id}/branch", post(branch_session_handler))
         .route("/sessions/{id}/tree", get(session_tree_handler))
         .route("/worktrees", get(list_worktrees_handler).post(create_worktree_handler))
@@ -472,6 +476,100 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct ForkAgentWorktreeReq {
+    agent_id: String,
+    session_id: String,
+    base_ref: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimDeviceReq {
+    device_id: String,
+    agent_id: String,
+    session_id: String,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseDeviceReq {
+    device_id: String,
+    agent_id: String,
+}
+
+async fn list_agent_worktrees_handler() -> impl IntoResponse {
+    let mgr = crate::worktrees::agent_lifecycle::global_agent_worktree_manager();
+    let now = Utc::now().timestamp();
+    Json(serde_json::json!({
+        "leases": mgr.list_leases(),
+        "device_claims": mgr.list_device_claims(now),
+        "worktrunk": crate::worktrees::agent_lifecycle::detect_worktrunk(),
+    }))
+}
+
+async fn fork_agent_worktree_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ForkAgentWorktreeReq>,
+) -> impl IntoResponse {
+    let repo_path = state.config.data_dir.join("workspace");
+    let mgr = crate::worktrees::agent_lifecycle::global_agent_worktree_manager();
+    match mgr.fork_for_session(
+        &repo_path,
+        &req.agent_id,
+        &req.session_id,
+        req.base_ref.as_deref(),
+        req.scopes,
+        req.ttl_secs.unwrap_or(1800),
+    ) {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn claim_agent_device_handler(Json(req): Json<ClaimDeviceReq>) -> impl IntoResponse {
+    let mgr = crate::worktrees::agent_lifecycle::global_agent_worktree_manager();
+    let now = Utc::now().timestamp();
+    match mgr.claim_device(
+        &req.device_id,
+        &req.agent_id,
+        &req.session_id,
+        req.ttl_secs.unwrap_or(300),
+        now,
+    ) {
+        Ok(claim) => (StatusCode::OK, Json(serde_json::json!(claim))).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn release_agent_device_handler(Json(req): Json<ReleaseDeviceReq>) -> impl IntoResponse {
+    let mgr = crate::worktrees::agent_lifecycle::global_agent_worktree_manager();
+    match mgr.release_device(&req.device_id, &req.agent_id) {
+        Ok(released) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "released": released })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
