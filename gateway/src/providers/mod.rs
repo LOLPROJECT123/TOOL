@@ -1,4 +1,5 @@
 pub mod keychain;
+pub mod replay;
 
 use anyhow::{anyhow, Result};
 use keychain::{default_keychain_backend, KeychainBackend, KEYCHAIN_SERVICE_NAME};
@@ -370,12 +371,35 @@ fn egress_gate(req: &GenerationRequest) -> Result<GenerationRequest> {
     Ok(out)
 }
 
+/// A completion plus the reasoning the provider returned (#64). Reasoning is
+/// for local storage and same-provider replay only; never show or return it.
+#[derive(Debug, Clone)]
+pub struct CompletionOutcome {
+    pub response: GenerationResponse,
+    pub reasoning: Option<replay::ReasoningRecord>,
+}
+
 pub async fn generate_completion(
     req: &GenerationRequest,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<GenerationResponse> {
+    generate_completion_with_replay(req, &replay::ReplayHistory::default(), vault, warm_start, cold_load_ms)
+        .await
+        .map(|o| o.response)
+}
+
+/// Like `generate_completion`, but may replay stored reasoning (only where
+/// `replay::select_replay` allows it, decided on the redacted payload) and
+/// returns the reasoning of this turn for storage.
+pub async fn generate_completion_with_replay(
+    req: &GenerationRequest,
+    history: &replay::ReplayHistory,
+    vault: &SecretVault,
+    warm_start: bool,
+    cold_load_ms: f64,
+) -> Result<CompletionOutcome> {
     // Hard privacy-class gate: local_only workspaces NEVER route to third-party APIs
     if req.privacy_class == "local_only" && is_third_party_api(&req.provider) {
         return Err(anyhow!(
@@ -394,7 +418,7 @@ pub async fn generate_completion(
     let req = &redacted;
 
     match req.provider.as_str() {
-        "claude" => call_anthropic_claude(req, vault, warm_start, cold_load_ms).await,
+        "claude" => call_anthropic_claude(req, history, vault, warm_start, cold_load_ms).await,
         "gemini" => call_google_gemini(req, vault, warm_start, cold_load_ms).await,
         "openai" => {
             call_remote_openai_compat(
@@ -475,42 +499,41 @@ pub async fn generate_completion(
         "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
             call_local_openai_compat(req, warm_start, cold_load_ms).await
         }
-        _ => call_local_builtin(req, warm_start, cold_load_ms).await,
+        _ => call_local_builtin(req, warm_start, cold_load_ms)
+            .await
+            .map(|response| CompletionOutcome { response, reasoning: None }),
     }
+}
+
+/// Build the Anthropic request body. `req` is the already-redacted request;
+/// replay is chosen here, on exactly what will be sent.
+pub(crate) fn anthropic_body(req: &GenerationRequest, history: &replay::ReplayHistory) -> (serde_json::Value, replay::ReplayTarget) {
+    let system = replay::anthropic_system(&req.explanation_level, &req.messages);
+    let target = replay::target_for(req, &system);
+    let chosen = replay::select_replay(&req.messages, history, &target);
+    let body = serde_json::json!({
+        "model": req.model_id,
+        "max_tokens": req.max_tokens.max(512),
+        "system": system,
+        "messages": replay::anthropic_messages(&req.messages, &chosen)
+    });
+    (body, target)
 }
 
 async fn call_anthropic_claude(
     req: &GenerationRequest,
+    history: &replay::ReplayHistory,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<GenerationResponse> {
+) -> Result<CompletionOutcome> {
     let api_key = vault
         .get_key("claude")
         .ok_or_else(|| anyhow!("Claude API key not configured. Add your BYOK key in Settings -> Providers or set ANTHROPIC_API_KEY."))?;
 
     let start = Instant::now();
     let client = shared_http_client();
-
-    let mut system_parts = vec![explanation_system_prompt(&req.explanation_level).to_string()];
-    let mut messages = Vec::new();
-    for m in &req.messages {
-        if m.role == "system" {
-            system_parts.push(m.content.clone());
-        } else {
-            messages.push(serde_json::json!({
-                "role": if m.role == "assistant" { "assistant" } else { "user" },
-                "content": m.content
-            }));
-        }
-    }
-
-    let body = serde_json::json!({
-        "model": req.model_id,
-        "max_tokens": req.max_tokens.max(512),
-        "system": system_parts.join("\n\n"),
-        "messages": messages
-    });
+    let (body, target) = anthropic_body(req, history);
 
     let resp = client
         .post("https://api.anthropic.com/v1/messages")
@@ -531,12 +554,8 @@ async fn call_anthropic_claude(
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let text = json["content"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|c| c["text"].as_str())
-        .unwrap_or("")
-        .to_string();
+    let (text, native) = replay::parse_anthropic(&json);
+    let reasoning = native.map(|n| replay::record(&target, replay::FORMAT_ANTHROPIC, n));
 
     let in_tok = json["usage"]["input_tokens"].as_i64().unwrap_or(0);
     let out_tok = json["usage"]["output_tokens"]
@@ -564,7 +583,7 @@ async fn call_anthropic_claude(
         0.0
     };
 
-    Ok(GenerationResponse {
+    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: req.model_id.clone(),
         provider_used: "claude".into(),
@@ -584,7 +603,7 @@ async fn call_anthropic_claude(
             residency: "Third-party API".into(),
             warm_start,
         },
-    })
+    }})
 }
 
 async fn call_google_gemini(
@@ -592,7 +611,7 @@ async fn call_google_gemini(
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<GenerationResponse> {
+) -> Result<CompletionOutcome> {
     let api_key = vault
         .get_key("gemini")
         .ok_or_else(|| anyhow!("Gemini API key not configured. Add your BYOK key in Settings -> Providers or set GEMINI_API_KEY."))?;
@@ -645,10 +664,13 @@ async fn call_google_gemini(
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let text = json["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    // All non-thought parts, not just parts[0]. Thought parts and signatures
+    // are stored but never replayed (generateContent replay rules unverified).
+    let (text, native) = replay::parse_gemini(&json);
+    let reasoning = native.map(|n| {
+        let system = system_parts.join("\n\n");
+        replay::record(&replay::target_for(req, &system), replay::FORMAT_GEMINI_PARTS, n)
+    });
 
     let in_tok = json["usageMetadata"]["promptTokenCount"]
         .as_i64()
@@ -692,7 +714,7 @@ async fn call_google_gemini(
         .map(|s| s.to_string())
         .unwrap_or_else(|| req.model_id.clone());
 
-    Ok(GenerationResponse {
+    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: resolved_model,
         provider_used: "gemini".into(),
@@ -712,7 +734,7 @@ async fn call_google_gemini(
             residency: "Third-party API".into(),
             warm_start,
         },
-    })
+    }})
 }
 
 pub fn provider_budget_cap_usd(provider: &str) -> Option<f64> {
@@ -749,7 +771,7 @@ async fn call_remote_openai_compat(
     base_url: &str,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<GenerationResponse> {
+) -> Result<CompletionOutcome> {
     let api_key = vault.get_key(provider_id).ok_or_else(|| {
         anyhow!(
             "{} API key not configured. Add your BYOK key in Auto-Detect -> BYOK API Providers or set the corresponding environment variable.",
@@ -817,8 +839,23 @@ async fn call_remote_openai_compat(
     let api_reasoning = json["choices"][0]["message"]["reasoning_content"]
         .as_str()
         .or_else(|| json["choices"][0]["message"]["reasoning"].as_str());
-    let turn = crate::harness_engine::split_and_preserve_thinking(raw_content, api_reasoning);
-    let text = turn.visible_text;
+    // Separate API reasoning fields and inline <think> text from the reply.
+    // Stored locally; never replayed (per-provider replay rules unverified).
+    let (visible, inline) = replay::strip_think(raw_content);
+    let reasoning_text = api_reasoning
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .into_iter()
+        .chain(inline)
+        .collect::<Vec<_>>();
+    let text = if api_reasoning.is_some() { visible.trim().to_string() } else { visible };
+    let reasoning = (!reasoning_text.is_empty()).then(|| {
+        replay::record(
+            &replay::target_for(req, explanation_system_prompt(&req.explanation_level)),
+            replay::FORMAT_OPENAI_REASONING,
+            serde_json::json!({ "text": reasoning_text.join("\n\n") }),
+        )
+    });
 
     let in_tok = json["usage"]["prompt_tokens"]
         .as_i64()
@@ -866,7 +903,7 @@ async fn call_remote_openai_compat(
         .map(|s| s.to_string())
         .unwrap_or_else(|| req.model_id.clone());
 
-    Ok(GenerationResponse {
+    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: resolved_model,
         provider_used: provider_id.to_string(),
@@ -886,14 +923,14 @@ async fn call_remote_openai_compat(
             residency: "Third-party API".into(),
             warm_start,
         },
-    })
+    }})
 }
 
 async fn call_local_openai_compat(
     req: &GenerationRequest,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<GenerationResponse> {
+) -> Result<CompletionOutcome> {
     let base = req.endpoint.clone().unwrap_or_else(|| match req.provider.as_str() {
         "ollama" => "http://127.0.0.1:11434/v1".into(),
         "lmstudio" => "http://127.0.0.1:1234/v1".into(),
@@ -940,10 +977,16 @@ async fn call_local_openai_compat(
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let text = json["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    // Inline <think> is never visible text; it is stored, not replayed.
+    let (text, think) = replay::strip_think(json["choices"][0]["message"]["content"].as_str().unwrap_or(""));
+    let think = think.or_else(|| {
+        json["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .or_else(|| json["choices"][0]["message"]["reasoning"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+    });
+    let reasoning = replay::think_record(req, think);
 
     let in_tok = json["usage"]["prompt_tokens"]
         .as_i64()
@@ -965,7 +1008,7 @@ async fn call_local_openai_compat(
         0.0
     };
 
-    Ok(GenerationResponse {
+    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: req.model_id.clone(),
         provider_used: req.provider.clone(),
@@ -985,7 +1028,7 @@ async fn call_local_openai_compat(
             residency: "Local".into(),
             warm_start,
         },
-    })
+    }})
 }
 
 /// Built-in zero-dependency local diagnostic/echo engine so Phase 1 works offline before a GGUF is downloaded.

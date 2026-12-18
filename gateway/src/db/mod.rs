@@ -293,6 +293,17 @@ impl Database {
                 updated_at TEXT NOT NULL
             );
 
+            -- Provider reasoning for an assistant event (#64). Kept out of the
+            -- event payload so no transcript read path (events GET, SSE, /v1,
+            -- bots) can return it, and out of the hash chain.
+            CREATE TABLE IF NOT EXISTS event_reasoning (
+                event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                record_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_event_reasoning_session ON event_reasoning(session_id);
+
             CREATE TABLE IF NOT EXISTS compaction_snapshots (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -727,6 +738,39 @@ impl Database {
             params![if compacted { 1 } else { 0 }, session_id, through_seq],
         )?;
         Ok(())
+    }
+
+    /// Copy one event's compacted flag (used when branching, #64).
+    pub fn set_event_compacted(&self, event_id: &str, compacted: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE events SET compacted = ?1 WHERE id = ?2",
+            params![if compacted { 1 } else { 0 }, event_id],
+        )?;
+        Ok(())
+    }
+
+    /// Store provider reasoning for one assistant event (#64). Internal only.
+    pub fn save_event_reasoning(&self, session_id: &str, event_id: &str, record: &serde_json::Value) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO event_reasoning (event_id, session_id, record_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![event_id, session_id, serde_json::to_string(record)?, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// All stored reasoning records for a session, keyed by event id.
+    pub fn list_event_reasoning(&self, session_id: &str) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT event_id, record_json FROM event_reasoning WHERE session_id = ?1")?;
+        let rows = stmt
+            .query_map(params![session_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, j)| serde_json::from_str(&j).ok().map(|v| (id, v)))
+            .collect())
     }
 
     pub fn save_compaction_snapshot(

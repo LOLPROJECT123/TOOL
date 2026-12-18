@@ -103,6 +103,26 @@ pub fn compile_context_and_maybe_compact(
     threshold_ratio: f64,
     force: bool,
 ) -> Result<(Vec<ChatMessage>, Option<CompactionResult>, i64)> {
+    compile_context_for_replay(db, session_id, context_limit, threshold_ratio, force)
+        .map(|(m, c, t, _)| (m, c, t))
+}
+
+/// Same as `compile_context_and_maybe_compact`, plus the stored reasoning
+/// aligned with the returned messages (#64). Any compaction in the history
+/// (active summary, compacted events, or one just made) marks the history as
+/// rewritten, which turns all reasoning replay off.
+pub fn compile_context_for_replay(
+    db: &Database,
+    session_id: &str,
+    context_limit: i64,
+    threshold_ratio: f64,
+    force: bool,
+) -> Result<(
+    Vec<ChatMessage>,
+    Option<CompactionResult>,
+    i64,
+    crate::providers::replay::ReplayHistory,
+)> {
     let all_events = db.list_events_since(session_id, 0)?;
     let active_events: Vec<&EventRecord> = all_events
         .iter()
@@ -190,6 +210,12 @@ pub fn compile_context_and_maybe_compact(
 
     // Re-read active events after optional compaction
     let updated = db.list_events_since(session_id, 0)?;
+    let history_rewritten = compaction_result.is_some()
+        || updated
+            .iter()
+            .any(|e| e.compacted || e.event_type == "compaction_summary");
+    let stored = db.list_event_reasoning(session_id)?;
+    let mut records = Vec::new();
     let mut messages = Vec::new();
     let mut compiled_tokens = 0i64;
     for ev in updated {
@@ -204,6 +230,13 @@ pub fn compile_context_and_maybe_compact(
             };
             let content = ev.payload["text"].as_str().unwrap_or("").to_string();
             compiled_tokens += approx_tokens(&content);
+            records.push(if role == "assistant" {
+                stored
+                    .get(&ev.id)
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            } else {
+                None
+            });
             messages.push(ChatMessage {
                 role: role.to_string(),
                 content,
@@ -211,7 +244,8 @@ pub fn compile_context_and_maybe_compact(
         }
     }
 
-    Ok((messages, compaction_result, compiled_tokens))
+    let history = crate::providers::replay::ReplayHistory { records, history_rewritten };
+    Ok((messages, compaction_result, compiled_tokens, history))
 }
 
 /// Pluggable Agent Runtime Adapter registry (user requested all 3: Native SQLite Durable, LangGraph, Pi/Hermes).
