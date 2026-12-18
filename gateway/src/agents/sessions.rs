@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-/// Frames kept per run for replay. A reply is capped at 4096 tokens, so this
-/// normally holds a whole run; if it overflows, re-attaching clients get a
-/// `reset` carrying the full partial text instead of a gapped replay.
+/// Frames kept per run for replay (roughly one frame per streamed token). A
+/// long reply (up to 4096 tokens) can overflow it; a client whose cursor is
+/// older than the buffer then gets a `reset` carrying the full partial text
+/// instead of a gapped replay.
 pub const MAX_BUFFERED_FRAMES: usize = 2048;
 /// Live fan-out queue per subscriber; a subscriber that falls this far behind
 /// is caught up from the replay buffer (or reset), never silently skipped.
@@ -144,7 +145,8 @@ pub struct Attachment {
     pub snapshot: RunSnapshot,
     /// The cursor could not be honoured (unknown epoch or replay buffer
     /// overflow): the client must replace its partial text with
-    /// `snapshot.partial_text` and reload persisted events.
+    /// `snapshot.partial_text` and reload persisted events. For a finished
+    /// run, `replay` then holds only its terminal frame.
     pub reset: bool,
     pub replay: Vec<Frame>,
     /// Live frames; None when the run already finished.
@@ -340,6 +342,14 @@ impl RunHub {
         };
         let replay = after.and_then(|s| r.frames_after(s));
         let reset = replay.is_none();
+        // After a reset of a finished run, still hand over its terminal frame
+        // so the client learns how the run ended.
+        let replay = replay.or_else(|| {
+            r.frames
+                .back()
+                .filter(|f| r.state != RunState::Working && is_terminal_event(&f.event))
+                .map(|f| vec![f.clone()])
+        });
         let live = if r.state == RunState::Working { Some(r.tx.subscribe()) } else { None };
         if r.state != RunState::Working {
             // Attaching to a finished run delivers its outcome: it is seen.
@@ -428,6 +438,19 @@ mod tests {
         assert_eq!(tail.replay.len(), 1);
         let future = hub.attach("s", Some(&Cursor { epoch: e, seq: 99_999 })).unwrap();
         assert!(future.reset);
+    }
+
+    #[test]
+    fn reset_of_finished_run_carries_terminal_frame() {
+        let hub = RunHub::default();
+        let e = hub.begin("s").unwrap();
+        hub.publish("s", &e, "delta", delta("x"));
+        assert_eq!(hub.cancel("s"), CancelOutcome::Cancelled);
+        let a = hub.attach("s", Some(&Cursor { epoch: "stale".into(), seq: 1 })).unwrap();
+        assert!(a.reset);
+        assert!(a.live.is_none());
+        assert_eq!(a.replay.iter().map(|f| f.event.as_str()).collect::<Vec<_>>(), vec!["cancelled"]);
+        assert_eq!(a.snapshot.partial_text, "x");
     }
 
     #[test]

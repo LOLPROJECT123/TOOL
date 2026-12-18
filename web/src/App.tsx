@@ -352,18 +352,26 @@ export default function App() {
       try {
         const res = await fetch(`/api/sessions/${sid}/cancel`, { method: 'POST' });
         const data = await res.json().catch(() => ({}));
-        if (res.ok && (data.cancelled || data.status === 'working')) {
+        if (!res.ok) {
+          // Keep watching: detaching here would hide a reply that is still running.
+          setChatError(
+            `Could not stop the reply${data.error ? ` (${data.error})` : ''}. It may still be running — try Stop again.`,
+          );
+          return;
+        }
+        if (data.cancelled || data.status === 'working') {
           // The open stream gets the final "cancelled" (or "done") frame and closes itself.
           if (!data.cancelled && data.reason) setChatError(data.reason);
           return;
         }
       } catch {
-        setChatError('Could not reach the gateway to stop the reply. It may still be running.');
+        setChatError('Could not reach the gateway to stop the reply. It may still be running — try Stop again.');
         return;
       }
     }
+    // Nothing running on the gateway (or no session yet): stop this request.
+    // The finally block in sendMessage / attachToRun resets the chat state.
     controller?.abort();
-    if (abortControllerRef.current === controller) abortControllerRef.current = null;
   };
 
   const refreshAfterRun = async (sid: string) => {

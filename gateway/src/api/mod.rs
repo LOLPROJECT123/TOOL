@@ -787,13 +787,11 @@ impl AttachStream {
     fn apply(&mut self, a: Attachment) {
         if a.reset {
             self.push_reset(&a.snapshot);
-            self.last_seq = a.snapshot.seq;
             self.epoch = a.snapshot.epoch.clone();
-            if a.snapshot.state != RunState::Working {
-                self.done = true;
-            }
+            // A finished run's reset still carries its terminal frame.
+            self.last_seq = a.replay.first().map(|f| f.seq - 1).unwrap_or(a.snapshot.seq);
         }
-        self.live = if self.done { None } else { a.live };
+        self.live = if a.snapshot.state == RunState::Working { a.live } else { None };
         self.push_frames(&a.replay);
         if self.live.is_none() {
             self.done = true;
@@ -5552,6 +5550,9 @@ mod security_tests {
         let reset = evs.iter().find(|e| e.event == "reset").unwrap();
         assert_eq!(reset.data["run"]["partial_text"], "ABC");
         assert_eq!(reset.id.as_deref(), st["run"]["cursor"].as_str());
+        // The client still learns how the finished run ended.
+        assert_eq!(count(&evs, "done"), 1, "reset of a finished run must end with done: {:?}", evs);
+        assert_eq!(evs.last().unwrap().event, "done");
 
         // Malformed cursor is a client error, not a silent replay.
         let (code, _) = send(&app, authed_get(&format!("/api/sessions/{}/attach?cursor=nonsense", sid))).await;
