@@ -109,6 +109,46 @@ pub fn is_loopback_host(host: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// DNS-rebinding defense: true if a `Host` header value names this machine
+/// by a loopback name or IP literal (`localhost`, `127.0.0.0/8`, `[::1]`),
+/// with an optional numeric port. A rebinding attack needs the browser to
+/// send the attacker's own domain as Host (e.g. `evil.example:7700`), which
+/// this rejects. Any port is accepted: the port is not attacker-controlled
+/// in a rebinding attack, and pinning it would break SSH tunnels and local
+/// proxies that forward to the gateway from another port.
+pub fn is_allowed_host_header(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.contains(|c: char| matches!(c, '/' | '\\' | '@' | '?' | '#') || c.is_whitespace()) {
+        return false;
+    }
+    let port_ok = |p: Option<&str>| match p {
+        None => true,
+        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok(),
+    };
+    let host = if let Some(rest) = v.strip_prefix('[') {
+        let Some(end) = rest.find(']') else { return false };
+        let after = &rest[end + 1..];
+        if !after.is_empty() && !port_ok(after.strip_prefix(':').or(Some(""))) {
+            return false;
+        }
+        rest[..end].to_ascii_lowercase()
+    } else {
+        let mut it = v.splitn(2, ':');
+        let h = it.next().unwrap_or("");
+        if !port_ok(it.next()) {
+            return false;
+        }
+        h.to_ascii_lowercase()
+    };
+    is_loopback_host(&host)
+}
+
+fn misdirected_host() -> Response {
+    forbidden(
+        "Rejected: this request was addressed to a host name that is not this machine (DNS-rebinding defense). Open the UI at 127.0.0.1 or localhost (for example http://127.0.0.1:7700).",
+    )
+}
+
 /// True if an Origin/Referer value points at this machine (any port, so the
 /// Vite dev server on :5173 and the gateway UI on :7700 both qualify).
 pub fn is_local_origin(value: &str) -> bool {
@@ -144,6 +184,28 @@ pub async fn auth_middleware(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let headers = req.headers().clone();
+
+    // DNS-rebinding defense, checked first and also for the bootstrap route:
+    // a page on evil.example whose DNS is re-pointed to 127.0.0.1 is
+    // "same-origin" to the browser, so Origin/CORS checks do not fire. Its
+    // requests still carry `Host: evil.example[:port]`, which is rejected.
+    // HTTP/2 carries the host in the URI authority instead of a Host header.
+    // A request with neither (in-process callers, raw HTTP/1.0 clients) is not
+    // a browser and cannot be a rebinding attack, so it falls through to the
+    // token check as before.
+    match headers.get(header::HOST) {
+        Some(v) => match v.to_str() {
+            Ok(h) if is_allowed_host_header(h) => {}
+            _ => return misdirected_host(),
+        },
+        None => {
+            if let Some(a) = req.uri().authority() {
+                if !is_allowed_host_header(a.as_str()) {
+                    return misdirected_host();
+                }
+            }
+        }
+    }
 
     // CSRF defense: state-changing requests must not carry a foreign
     // Origin or Referer. Browsers always send Origin on cross-origin POSTs,
@@ -227,5 +289,125 @@ mod tests {
         assert!(!is_local_origin("http://127.0.0.1.evil.example"));
         assert!(!is_local_origin("http://evil.example@127.0.0.1.evil.example"));
         assert!(!is_local_origin("null"));
+    }
+
+    #[test]
+    fn host_header_allowlist() {
+        for ok in [
+            "127.0.0.1:7700",
+            "127.0.0.1",
+            "localhost:7700",
+            "LOCALHOST:5173",
+            "127.0.0.1:5173",
+            "127.5.6.7:7700",
+            "[::1]:7700",
+            "[::1]",
+            "localhost:9000", // SSH tunnel / local proxy on another port
+        ] {
+            assert!(is_allowed_host_header(ok), "should allow {ok}");
+        }
+        for bad in [
+            "evil.example",
+            "evil.example:7700",
+            "127.0.0.1.evil.example:7700",
+            "localhost.evil.example",
+            "attacker.localhost:7700",
+            "192.168.1.10:7700",
+            "0.0.0.0:7700",
+            "[::ffff:127.0.0.1]:7700",
+            "127.0.0.1:7700:1",
+            "127.0.0.1:notaport",
+            "127.0.0.1:",
+            "[::1]x",
+            "user@127.0.0.1:7700",
+            "127.0.0.1/evil",
+            "",
+            " ",
+        ] {
+            assert!(!is_allowed_host_header(bad), "should reject {bad:?}");
+        }
+    }
+
+    const TOKEN: &str = "test-token-0123456789abcdef0123456789";
+
+    fn test_app(dir: &std::path::Path) -> axum::Router {
+        use std::sync::{Arc, RwLock};
+        let mut cfg = crate::config::GatewayConfig::default();
+        cfg.data_dir = dir.to_path_buf();
+        cfg.db_path = dir.join("test.db");
+        cfg.auth_token = TOKEN.into();
+        let state = crate::api::AppState {
+            db: crate::db::Database::open(&cfg.db_path).unwrap(),
+            durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+            superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+            collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+            config: cfg,
+            vault: crate::providers::SecretVault::default(),
+            warm_pool: crate::runtime::WarmPool::new(1),
+            discovery: Arc::new(RwLock::new(None)),
+            pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+            fleet: crate::fleet::FleetState::default(),
+            agents: crate::agents::AgentState::default(),
+            messaging: crate::messaging::MessagingState::default(),
+            blackboard: crate::blackboard::BlackboardState::default(),
+            offline: crate::offline::OfflineState::default(),
+            engine: crate::harness_engine::EngineRuntimeState::default(),
+            ecosystem: crate::local_engines::EcosystemState::default(),
+        };
+        crate::api::build_router(state)
+    }
+
+    async fn status_for(app: &axum::Router, uri: &str, host: Option<&str>, extra: &[(&str, &str)]) -> StatusCode {
+        use tower::ServiceExt;
+        let mut b = axum::http::Request::get(uri).header("authorization", format!("Bearer {}", TOKEN));
+        if let Some(h) = host {
+            b = b.header("host", h);
+        }
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        app.clone()
+            .oneshot(b.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// DNS rebinding: evil.example re-pointed at 127.0.0.1 is same-origin to
+    /// the browser, so only the Host header gives it away.
+    #[tokio::test]
+    async fn rebinding_host_rejected_on_api_v1_and_bootstrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+
+        for uri in ["/api/health", "/api/sessions", "/v1/models"] {
+            assert_eq!(status_for(&app, uri, Some("evil.example:7700"), &[]).await, StatusCode::FORBIDDEN, "{uri}");
+        }
+        // Bootstrap (the token handout) is rejected before the handler runs.
+        assert_eq!(
+            status_for(&app, "/api/auth/bootstrap", Some("evil.example:7700"), &[("x-harness-bootstrap", "1")]).await,
+            StatusCode::FORBIDDEN
+        );
+        // HTTP/2-style absolute URI authority is checked too.
+        assert_eq!(
+            status_for(&app, "http://evil.example:7700/api/health", None, &[]).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Gateway-served UI, Vite dev proxy (changeOrigin rewrites Host to the
+    /// target), direct Vite host, IPv6 loopback, CLI/curl, and in-process
+    /// callers without a Host header all keep working.
+    #[tokio::test]
+    async fn loopback_hosts_still_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        for host in [Some("127.0.0.1:7700"), Some("localhost:7700"), Some("localhost:5173"), Some("[::1]:7700"), None] {
+            assert_eq!(status_for(&app, "/api/health", host, &[]).await, StatusCode::OK, "{host:?}");
+        }
+        assert_eq!(
+            status_for(&app, "http://127.0.0.1:7700/api/health", None, &[]).await,
+            StatusCode::OK
+        );
     }
 }
