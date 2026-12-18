@@ -5,6 +5,13 @@
 //! an in-memory inverted index, Okapi BM25 scoring, exact-phrase boost, and optional
 //! ±1 turn session-window expansion. Zero embeddings, zero external models, 100% local.
 
+//!
+//! The persistent, scoped store that the gateway actually uses lives in
+//! [`store`] (#52); this in-memory index remains as the reference prototype.
+
+mod store;
+pub use store::*;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -226,9 +233,30 @@ impl SessionLogMemoryIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::durable::DurableStore;
     use std::time::Instant;
     use tempfile::tempdir;
+
+    /// The pre-#52 `DurableStore::recall_memories` scan, kept here as the
+    /// benchmark baseline: newest 200 rows, whitespace terms, substring count.
+    struct LegacyScanBaseline {
+        rows: Vec<(String, String, Vec<String>)>, // (title, content, tags), oldest first
+    }
+
+    impl LegacyScanBaseline {
+        fn recall(&self, query: &str, limit: usize) -> Vec<String> {
+            let terms: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+            let mut scored: Vec<(usize, &String)> = Vec::new();
+            for (title, content, tags) in self.rows.iter().rev().take(200) {
+                let hay = format!("session_log {} {} {}", title, content, tags.join(" ")).to_lowercase();
+                let score = terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                if score > 0 {
+                    scored.push((score, title));
+                }
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.into_iter().take(limit.clamp(1, 50)).map(|(_, t)| t.clone()).collect()
+        }
+    }
 
     #[test]
     fn cocomem_splits_camel_case_and_expands_session_neighbors() {
@@ -275,7 +303,9 @@ mod tests {
     #[test]
     fn benchmark_cocomem_vs_durable_baseline_recall_and_latency() {
         let dir = tempdir().unwrap();
-        let baseline = DurableStore::open(&dir.path().join("bench.db")).unwrap();
+        let mut baseline = LegacyScanBaseline { rows: Vec::new() };
+        let fts = MemoryStore::open(&dir.path().join("bench.db")).unwrap();
+        let fts_allow = ReadAllowList::only(MemoryScope::Session("bench".into())).unwrap();
         let mut cocomem = SessionLogMemoryIndex::new();
 
         // 12 needle memories planted across early (older than LIMIT 200) and recent session turns
@@ -313,9 +343,17 @@ mod tests {
                 )
             };
 
-            baseline
-                .store_memory("session_log", &id, &text, tags.clone())
-                .unwrap();
+            baseline.rows.push((id.clone(), text.clone(), tags.clone()));
+            fts.remember(NewMemory {
+                scope: MemoryScope::Session("bench".into()),
+                category: "session_log".into(),
+                title: id.clone(),
+                content: text.clone(),
+                tags: tags.clone(),
+                thread_id: Some(format!("sess_{}", i / 20)),
+                seq: Some((i % 20) as i64),
+            })
+            .unwrap();
             cocomem.index_entry(SessionLogEntry {
                 id,
                 session_id: format!("sess_{}", i / 20),
@@ -336,15 +374,29 @@ mod tests {
         let mut coco_r3 = 0usize;
         let mut coco_lat_us = Vec::new();
 
+        let mut fts_r1 = 0usize;
+        let mut fts_r3 = 0usize;
+        let mut fts_lat_us = Vec::new();
+
         for &(_, expected_id, _, query) in &needles {
             let tb = Instant::now();
-            let b_hits = baseline.recall_memories(query, 3).unwrap();
+            let b_hits = baseline.recall(query, 3);
             base_lat_us.push(tb.elapsed().as_secs_f64() * 1_000_000.0);
-            if b_hits.first().map(|m| m.title.as_str()) == Some(expected_id) {
+            if b_hits.first().map(|t| t.as_str()) == Some(expected_id) {
                 base_r1 += 1;
             }
-            if b_hits.iter().any(|m| m.title == expected_id) {
+            if b_hits.iter().any(|t| t == expected_id) {
                 base_r3 += 1;
+            }
+
+            let tf = Instant::now();
+            let f_hits = fts.recall(&fts_allow, query, 3, true).unwrap();
+            fts_lat_us.push(tf.elapsed().as_secs_f64() * 1_000_000.0);
+            if f_hits.first().map(|h| h.item.title.as_str()) == Some(expected_id) {
+                fts_r1 += 1;
+            }
+            if f_hits.iter().any(|h| h.item.title == expected_id) {
+                fts_r3 += 1;
             }
 
             let tc = Instant::now();
@@ -362,11 +414,15 @@ mod tests {
         coco_lat_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let base_p50 = base_lat_us[base_lat_us.len() / 2];
         let coco_p50 = coco_lat_us[coco_lat_us.len() / 2];
+        fts_lat_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let fts_p50 = fts_lat_us[fts_lat_us.len() / 2];
 
         println!(
-            "[MEASURED BENCHMARK n=500 entries, q=12 queries]\n  Index build (baseline+cocomem): {:.2} ms\n  Baseline (DurableStore LIMIT 200 substring): Recall@1={}/12, Recall@3={}/12, p50={:.1} us\n  Cocomem  (BM25 inverted index, no embeddings): Recall@1={}/12, Recall@3={}/12, p50={:.1} us",
-            index_ms, base_r1, base_r3, base_p50, coco_r1, coco_r3, coco_p50
+            "[MEASURED BENCHMARK n=500 entries, q=12 queries]\n  Index build (baseline+cocomem+fts store): {:.2} ms\n  Baseline (legacy LIMIT 200 substring scan): Recall@1={}/12, Recall@3={}/12, p50={:.1} us\n  Cocomem  (BM25 inverted index, no embeddings): Recall@1={}/12, Recall@3={}/12, p50={:.1} us\n  MemoryStore (SQLite FTS5 candidates + scoped BM25): Recall@1={}/12, Recall@3={}/12, p50={:.1} us",
+            index_ms, base_r1, base_r3, base_p50, coco_r1, coco_r3, coco_p50, fts_r1, fts_r3, fts_p50
         );
+        assert_eq!(fts_r1, 12);
+        assert_eq!(fts_r3, 12);
 
         // Cocomem must achieve full recall across both old (<200) and recent (>200) entries
         // and outperform the LIMIT-200 baseline on Recall@3.

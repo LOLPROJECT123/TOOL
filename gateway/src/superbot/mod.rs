@@ -68,6 +68,10 @@ pub struct BotRoutine {
 #[derive(Clone)]
 pub struct SuperBotStore {
     conn: Arc<Mutex<Connection>>,
+    /// Scoped, redacted memory (#52). `superbot_memories` is legacy: it is
+    /// copied (redacted) into the new store on open, never modified, and no
+    /// longer written.
+    memory: crate::memory::MemoryStore,
 }
 
 impl SuperBotStore {
@@ -136,8 +140,11 @@ impl SuperBotStore {
             CREATE INDEX IF NOT EXISTS idx_sb_queue_bot ON superbot_queue(bot_id, created_at);",
         )?;
 
+        let memory = crate::memory::MemoryStore::open(db_path)?;
+        memory.backfill_bot_memories()?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            memory,
         };
         store.seed_defaults_if_empty()?;
         Ok(store)
@@ -451,38 +458,35 @@ impl SuperBotStore {
     }
 
     pub fn add_memory(&self, bot_id: &str, content: &str) -> Result<BotMemoryEntry> {
-        let entry = BotMemoryEntry {
-            id: Uuid::new_v4().to_string(),
+        let scope = crate::memory::MemoryScope::Bot(bot_id.to_string());
+        let item = self
+            .memory
+            .remember(crate::memory::NewMemory::note(scope, content.trim()))?;
+        Ok(BotMemoryEntry {
+            id: item.id,
             bot_id: bot_id.to_string(),
-            content: content.trim().to_string(),
-            created_at: Utc::now().to_rfc3339(),
-        };
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO superbot_memories (id, bot_id, content, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![entry.id, entry.bot_id, entry.content, entry.created_at],
-        )?;
-        Ok(entry)
+            content: item.content,
+            created_at: item.created_at,
+        })
     }
 
+    /// This bot's notes only (newest first). An invalid bot id is an error,
+    /// not an empty or wider read.
     pub fn list_memories(&self, bot_id: &str) -> Result<Vec<BotMemoryEntry>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, bot_id, content, created_at FROM superbot_memories WHERE bot_id = ?1 ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map(params![bot_id], |r| {
-            Ok(BotMemoryEntry {
-                id: r.get(0)?,
-                bot_id: r.get(1)?,
-                content: r.get(2)?,
-                created_at: r.get(3)?,
+        let allow = crate::memory::ReadAllowList::only(crate::memory::MemoryScope::Bot(
+            bot_id.to_string(),
+        ))?;
+        Ok(self
+            .memory
+            .list(&allow, 10_000)?
+            .into_iter()
+            .map(|item| BotMemoryEntry {
+                id: item.id,
+                bot_id: bot_id.to_string(),
+                content: item.content,
+                created_at: item.created_at,
             })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            .collect())
     }
 
     pub fn add_routine(

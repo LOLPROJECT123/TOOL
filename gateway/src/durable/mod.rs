@@ -318,6 +318,17 @@ pub struct ProjectMemory {
     pub created_at: String,
 }
 
+fn project_memory(item: crate::memory::MemoryItem) -> ProjectMemory {
+    ProjectMemory {
+        id: item.id,
+        category: item.category,
+        title: item.title,
+        content: item.content,
+        tags: item.tags,
+        created_at: item.created_at,
+    }
+}
+
 // ============================================================================
 // 5. Pi Kit — Synchronized Code + Conversation Rewind Checkpoints
 // ============================================================================
@@ -341,6 +352,10 @@ pub struct RewindCheckpoint {
 #[derive(Clone)]
 pub struct DurableStore {
     conn: Arc<Mutex<Connection>>,
+    /// Scoped, redacted memory (#52). `project_memories` is legacy: it is
+    /// copied (redacted) into the new store on open, never modified, and no
+    /// longer written.
+    memory: crate::memory::MemoryStore,
     pub lifecycles: Arc<RwLock<HashMap<String, AgentLifecycleRecord>>>,
     pub manifests: Arc<RwLock<HashMap<String, AgentManifest>>>,
 }
@@ -456,8 +471,12 @@ impl DurableStore {
             },
         );
 
+        let memory = crate::memory::MemoryStore::open(db_path)?;
+        memory.backfill_project_memories()?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            memory,
             lifecycles: Arc::new(RwLock::new(initial_lifecycles)),
             manifests: Arc::new(RwLock::new(default_manifests)),
         })
@@ -552,69 +571,33 @@ impl DurableStore {
         content: &str,
         tags: Vec<String>,
     ) -> Result<ProjectMemory> {
-        let mem = ProjectMemory {
-            id: Uuid::new_v4().to_string(),
+        let item = self.memory.remember(crate::memory::NewMemory {
+            scope: crate::memory::MemoryScope::Global,
             category: category.to_string(),
             title: title.to_string(),
             content: content.to_string(),
             tags,
-            created_at: Utc::now().to_rfc3339(),
-        };
-        let tags_json = serde_json::to_string(&mem.tags)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO project_memories (id, category, title, content, tags_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![mem.id, mem.category, mem.title, mem.content, tags_json, mem.created_at],
-        )?;
-        Ok(mem)
+            thread_id: None,
+            seq: None,
+        })?;
+        Ok(project_memory(item))
     }
 
+    /// Project-scope (Global) recall: BM25 over project notes only. An empty
+    /// query lists the newest notes, as before.
     pub fn recall_memories(&self, query: &str, limit: usize) -> Result<Vec<ProjectMemory>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, category, title, content, tags_json, created_at
-             FROM project_memories ORDER BY created_at DESC LIMIT 200",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let tags_str: String = r.get(4)?;
-            let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
-            Ok(ProjectMemory {
-                id: r.get(0)?,
-                category: r.get(1)?,
-                title: r.get(2)?,
-                content: r.get(3)?,
-                tags,
-                created_at: r.get(5)?,
-            })
-        })?;
-        let terms: Vec<String> = query
-            .to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
-        let mut scored: Vec<(usize, ProjectMemory)> = Vec::new();
-        for row in rows {
-            let m = row?;
-            if terms.is_empty() {
-                scored.push((1, m));
-            } else {
-                let hay = format!(
-                    "{} {} {} {}",
-                    m.category,
-                    m.title,
-                    m.content,
-                    m.tags.join(" ")
-                )
-                .to_lowercase();
-                let score = terms.iter().filter(|t| hay.contains(t.as_str())).count();
-                if score > 0 {
-                    scored.push((score, m));
-                }
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        Ok(scored.into_iter().take(limit.clamp(1, 50)).map(|(_, m)| m).collect())
+        let allow = crate::memory::ReadAllowList::only(crate::memory::MemoryScope::Global)?;
+        let limit = limit.clamp(1, 50);
+        let items = if query.trim().is_empty() {
+            self.memory.list(&allow, limit)?
+        } else {
+            self.memory
+                .recall(&allow, query, limit, false)?
+                .into_iter()
+                .map(|h| h.item)
+                .collect()
+        };
+        Ok(items.into_iter().map(project_memory).collect())
     }
 
     pub fn create_checkpoint(
