@@ -135,6 +135,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
+        .route("/agents/external/adapters", get(list_external_agent_adapters_handler))
+        .route("/agents/external/launch", post(launch_external_agent_adapter_handler))
         .route("/agents/playbooks/run", post(agents_run_playbook))
         .route("/agents/screen", post(agents_screen))
         // Phase 6: Messaging Mode 2 & Group Chats
@@ -472,6 +474,105 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+#[derive(Debug, Deserialize)]
+struct ExternalAgentLaunchApiReq {
+    adapter_id: String,
+    session_id: String,
+    resume_session_id: Option<String>,
+    provider: String,
+    model_id: String,
+    #[serde(default)]
+    extension_policy: crate::agents::external::ExtensionConfinementPolicy,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn list_external_agent_adapters_handler() -> impl IntoResponse {
+    let reg = crate::agents::external::ExternalAgentRegistry::default();
+    Json(serde_json::json!({
+        "adapters": reg.list_adapters(),
+        "sandbox_tier": crate::sandbox::active_sandbox_tier(),
+    }))
+}
+
+async fn launch_external_agent_adapter_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ExternalAgentLaunchApiReq>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let workspace_dir = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&workspace_dir);
+    let safe_sid: String = req
+        .session_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let home_dir = state
+        .config
+        .data_dir
+        .join("agent-homes")
+        .join(if safe_sid.is_empty() { "default" } else { &safe_sid });
+    let _ = std::fs::create_dir_all(&home_dir);
+
+    let launch_req = crate::agents::external::ExternalAgentLaunchReq {
+        adapter_id: req.adapter_id,
+        session_id: req.session_id,
+        resume_session_id: req.resume_session_id,
+        provider: req.provider,
+        model_id: req.model_id,
+        local_only,
+        gateway_port: state.config.port,
+        workspace_dir,
+        sandbox_home_dir: Some(home_dir),
+        extension_policy: req.extension_policy,
+    };
+
+    let reg = crate::agents::external::ExternalAgentRegistry::default();
+    let spec = match reg.plan_launch(&launch_req) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if req.dry_run {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "dry_run": true,
+                "spec": spec,
+                "sandbox_tier": crate::sandbox::active_sandbox_tier(),
+            })),
+        )
+            .into_response();
+    }
+
+    let timeout = std::time::Duration::from_secs(req.timeout_secs.unwrap_or(60).clamp(1, 300));
+    match crate::agents::external::spawn_sandboxed_external_agent(&spec, timeout).await {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "spec": spec,
+                "result": result,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string(), "spec": spec })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
