@@ -611,8 +611,8 @@ async fn send_message(
     let _ = state.db.update_session_status(&session_id, "running");
 
     // 2. Compile context & auto-compact if >= 75% full
-    let (messages, compaction, _compiled_tokens) =
-        match compile_context_and_maybe_compact(&state.db, &session_id, context_limit, 0.75, false)
+    let (messages, compaction, _compiled_tokens, replay_history) =
+        match crate::runtime::compile_context_for_replay(&state.db, &session_id, context_limit, 0.75, false)
         {
             Ok(v) => v,
             Err(e) => {
@@ -664,22 +664,14 @@ async fn send_message(
     let sid_bg = session_id.clone();
 
     let handle = tokio::spawn(async move {
-        let res = generate_completion(&gen_req, &vault_bg, was_warm, cold_load_ms).await;
+        let res = crate::providers::generate_completion_with_replay(
+            &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+        )
+        .await;
         match res {
-            Ok(gen_resp) => {
-                let assistant_ev = db_bg.append_event(
-                    &sid_bg,
-                    "assistant",
-                    &gen_resp.model_used,
-                    "message",
-                    serde_json::json!({
-                        "text": gen_resp.text,
-                        "provider": gen_resp.provider_used,
-                        "model": gen_resp.model_used,
-                        "metrics": gen_resp.metrics
-                    }),
-                    false,
-                )?;
+            Ok(crate::providers::CompletionOutcome { response: gen_resp, reasoning }) => {
+                let assistant_ev =
+                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())?;
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
@@ -731,13 +723,38 @@ async fn send_message(
     }
 }
 
+/// Save an assistant reply (#64). Reasoning goes to its own table, never into
+/// the event payload, so no transcript read path can return it; the payload
+/// only says `has_reasoning`.
+fn append_assistant_event(
+    db: &Database,
+    session_id: &str,
+    resp: &crate::providers::GenerationResponse,
+    reasoning: Option<&crate::providers::replay::ReasoningRecord>,
+) -> anyhow::Result<crate::db::EventRecord> {
+    let mut payload = serde_json::json!({
+        "text": resp.text,
+        "provider": resp.provider_used,
+        "model": resp.model_used,
+        "metrics": resp.metrics
+    });
+    if reasoning.is_some() {
+        payload["has_reasoning"] = serde_json::Value::Bool(true);
+    }
+    let ev = db.append_event(session_id, "assistant", &resp.model_used, "message", payload, false)?;
+    if let Some(r) = reasoning {
+        db.save_event_reasoning(session_id, &ev.id, &serde_json::to_value(r)?)?;
+    }
+    Ok(ev)
+}
+
 /// Hard wall-clock cap for one streamed chat run. Runs no longer depend on a
 /// connected browser (#55), so this bounds a run nobody is watching even if
 /// a provider's own timeouts misbehave.
 const RUN_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 enum RunOutcome {
-    Completed(crate::providers::GenerationResponse),
+    Completed(crate::providers::CompletionOutcome),
     /// Refused by policy before any upstream call (Local Only, egress, endpoint).
     Blocked(String),
     Failed(String),
@@ -1046,8 +1063,8 @@ async fn send_message_stream(
 
     let _ = state.db.update_session_status(&session_id, "running");
 
-    let (messages, compaction, _compiled_tokens) =
-        match compile_context_and_maybe_compact(&state.db, &session_id, context_limit, 0.75, false)
+    let (messages, compaction, _compiled_tokens, replay_history) =
+        match crate::runtime::compile_context_for_replay(&state.db, &session_id, context_limit, 0.75, false)
         {
             Ok(v) => v,
             Err(e) => {
@@ -1238,6 +1255,8 @@ async fn send_message_stream(
                         let mut byte_stream = r.bytes_stream();
                         let mut raw_buf: Vec<u8> = Vec::new();
                         let mut full_text = String::new();
+                        // <think> is never shown, even split across chunks (#64).
+                        let mut think = crate::providers::replay::ThinkFilter::new();
                         let mut ttft_ms: Option<f64> = None;
                         let mut chunk_count: i64 = 0;
                         let mut stream_err: Option<String> = None;
@@ -1260,9 +1279,11 @@ async fn send_message_stream(
                                         break;
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                                        if let Some(delta) =
+                                        if let Some(raw_delta) =
                                             v["choices"][0]["delta"]["content"].as_str()
                                         {
+                                            let shown = think.push(raw_delta);
+                                            let delta = shown.as_str();
                                             if !delta.is_empty() {
                                                 if ttft_ms.is_none() {
                                                     ttft_ms =
@@ -1288,11 +1309,36 @@ async fn send_message_stream(
                             }
                         }
 
+                        // Text held back while checking for a split tag.
+                        let tail = think.finish();
+                        if !tail.is_empty() && stream_err.is_none() {
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            full_text.push_str(&tail);
+                            if !emit(
+                                "delta",
+                                serde_json::json!({
+                                    "delta": tail,
+                                    "ttft_ms": ttft_ms,
+                                    "ttft_source": "measured",
+                                    "tok_per_sec_source": "estimated",
+                                }),
+                            ) {
+                                return RunOutcome::Cancelled;
+                            }
+                        }
+
                         // Never fall back to generate_completion after any delta was emitted
                         // (prevents double-generation and duplicated UI text).
                         if let Some(err_msg) = stream_err {
                             Some(Err(anyhow::anyhow!(err_msg)))
                         } else {
+                            // Stored text is exactly what was streamed. Only a
+                            // leading think block is reasoning; a pre-filled
+                            // template (lone </think>) is not split here.
+                            let stored_text = full_text.clone();
+                            let reasoning_text = think.reasoning();
                             let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
                             let est_out = ((full_text.len() as f64) / 4.0)
                                 .ceil()
@@ -1319,11 +1365,14 @@ async fn send_message_stream(
                                 residency: "Local".into(),
                                 warm_start: was_warm,
                             };
-                            Some(Ok(crate::providers::GenerationResponse {
-                                text: full_text,
-                                metrics,
-                                model_used: gen_req.model_id.clone(),
-                                provider_used: gen_req.provider.clone(),
+                            Some(Ok(crate::providers::CompletionOutcome {
+                                response: crate::providers::GenerationResponse {
+                                    text: stored_text,
+                                    metrics,
+                                    model_used: gen_req.model_id.clone(),
+                                    provider_used: gen_req.provider.clone(),
+                                },
+                                reasoning: crate::providers::replay::think_record(&gen_req, reasoning_text),
                             }))
                         }
                     }
@@ -1346,8 +1395,13 @@ async fn send_message_stream(
 
         let final_res = match streamed_result {
             Some(r) => r,
-            None => match generate_completion(&gen_req, &vault_bg, was_warm, cold_load_ms).await {
-                Ok(gen_resp) => {
+            None => match crate::providers::generate_completion_with_replay(
+                &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let gen_resp = &outcome.response;
                     let ttft_src = if gen_resp.metrics.ttft_source.is_empty() {
                         "upper_bound_full_response".to_string()
                     } else {
@@ -1374,7 +1428,7 @@ async fn send_message_stream(
                         }
                         start_idx = end_idx;
                     }
-                    Ok(gen_resp)
+                    Ok(outcome)
                 }
                 Err(e) => Err(e),
             },
@@ -1402,24 +1456,12 @@ async fn send_message_stream(
       };
       match outcome {
             RunOutcome::Cancelled => {}
-            RunOutcome::Completed(gen_resp) => {
+            RunOutcome::Completed(crate::providers::CompletionOutcome { response: gen_resp, reasoning }) => {
                 // From here the reply is saved exactly once; Stop is too late.
                 if !hub_bg.begin_finish(&sid_bg, &epoch_bg) {
                     return;
                 }
-                let assistant_ev = db_bg.append_event(
-                    &sid_bg,
-                    "assistant",
-                    &gen_resp.model_used,
-                    "message",
-                    serde_json::json!({
-                        "text": gen_resp.text,
-                        "provider": gen_resp.provider_used,
-                        "model": gen_resp.model_used,
-                        "metrics": gen_resp.metrics
-                    }),
-                    false,
-                );
+                let assistant_ev = append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref());
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
@@ -2692,6 +2734,16 @@ async fn cascade_solve(
 
 // ---------- Harness Engine (Pi / OMP / DeepSeek / MiniMax-MiMo) Endpoints ----------
 
+/// What reasoning replay actually does (#64), for the engine status page.
+fn reasoning_replay_status() -> serde_json::Value {
+    serde_json::json!({
+        "replayed_to": ["claude"],
+        "stored_not_replayed": ["gemini", "openai_compatible_remote", "local_think_tags"],
+        "hidden_from_transcript": true,
+        "after_compaction_or_branch": "dropped"
+    })
+}
+
 async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoResponse {
     let prefix_hash = crate::harness_engine::compute_stable_prefix_hash(
         crate::providers::explanation_system_prompt("Standard"),
@@ -2703,9 +2755,7 @@ async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoRe
     let or_route = crate::harness_engine::route_with_quota_reserve("openrouter", or_spent, or_cap, "gemini");
     let gem_route = crate::harness_engine::route_with_quota_reserve("gemini", gem_spent, gem_cap, "local_builtin");
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
+    let mut status = serde_json::json!({
             "optimizations": {
                 "omp_hashline_edits": true,
                 "omp_quota_reserve_10pct": true,
@@ -2714,7 +2764,10 @@ async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoRe
                 "pi_minimal_4_tool_core": true,
                 "pi_non_destructive_session_branching": true,
                 "deepseek_byte_stable_kv_prefix": true,
-                "minimax_mimo_interleaved_thinking": true,
+                // #64: reasoning is split out and stored, but only replayed
+                // to Claude (exact provider/model/endpoint/privacy/system
+                // match). MiniMax/MiMo/DeepSeek reasoning is not replayed.
+                "minimax_mimo_interleaved_thinking": false,
                 "t3code_four_tier_permission_modes": true,
                 "t3code_lean_worker_profile": true,
                 "t3code_orca_isolated_git_worktrees": true,
@@ -2755,9 +2808,9 @@ async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoRe
                 "openrouter": or_route,
                 "gemini": gem_route
             }
-        })),
-    )
-        .into_response()
+        });
+    status["reasoning_replay"] = reasoning_replay_status();
+    (StatusCode::OK, Json(status)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2962,15 +3015,31 @@ async fn branch_session_handler(
         .fork_at_event_index
         .unwrap_or(parent_events.len())
         .min(parent_events.len());
+    // Keep the parent's compaction (#64): a compacted parent's branch sends
+    // the summary, not the summary plus the originals. Reasoning is never
+    // copied, so a branch replays none.
+    // Only events covered by a summary that is itself inside the cutoff stay
+    // compacted; forking before the summary keeps those turns as originals.
+    let covered_through = parent_events
+        .iter()
+        .take(cutoff)
+        .filter(|e| e.event_type == "compaction_summary")
+        .filter_map(|e| e.payload["through_seq"].as_i64())
+        .max()
+        .unwrap_or(0);
     for ev in parent_events.iter().take(cutoff) {
-        let _ = state.db.append_event(
+        if let Ok(copy) = state.db.append_event(
             &new_session.id,
             &ev.actor_kind,
             &ev.actor_id,
             &ev.event_type,
             ev.payload.clone(),
             ev.pinned,
-        );
+        ) {
+            if ev.compacted && ev.seq <= covered_through {
+                let _ = state.db.set_event_compacted(&copy.id, true);
+            }
+        }
     }
 
     let branch = crate::harness_engine::SessionBranch {
@@ -4489,6 +4558,9 @@ async fn update_ticket_handler(
             .into_response(),
     }
 }
+
+#[cfg(test)]
+mod reasoning_tests;
 
 #[cfg(test)]
 mod security_tests {
