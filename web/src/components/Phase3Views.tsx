@@ -26,6 +26,16 @@ interface HighStakesResult {
   disclaimer: string;
 }
 
+interface ToolCallCounters {
+  calls: number;
+  accepted: number;
+  alias_rewrites: number;
+  rejections: Record<string, number>;
+  repairs: number;
+  repairs_refused: number;
+  recoveries: number;
+}
+
 export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: string | null }) {
   const [command, setCommand] = useState('echo hello-from-sandbox');
   const [sourceTrust, setSourceTrust] = useState<'user' | 'untrusted_web'>('user');
@@ -39,8 +49,13 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
   const [egressLog, setEgressLog] = useState<Array<Record<string, unknown>>>([]);
   const [redTeam, setRedTeam] = useState<RedTeamReport | null>(null);
   const [highStakes, setHighStakes] = useState<HighStakesResult | null>(null);
+  const [toolMetrics, setToolMetrics] = useState<Record<string, ToolCallCounters>>({});
 
   const refreshLogs = async () => {
+    fetch('/api/tools/metrics')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((m) => m?.tools && setToolMetrics(m.tools))
+      .catch(() => undefined);
     const [aRes, auRes, eRes] = await Promise.all([
       fetch('/api/approvals'),
       fetch('/api/audit'),
@@ -306,6 +321,49 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
               </div>
             )}
           </div>
+        </div>
+
+        <div className="card" style={{ marginBottom: 20 }}>
+          <div className="card-header">
+            <h3 className="card-title">Tool call checks</h3>
+            <span className="badge">counts only, no arguments stored</span>
+          </div>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Tool</th>
+                <th>Calls</th>
+                <th>Accepted</th>
+                <th>Names fixed</th>
+                <th>Rejected</th>
+                <th>JSON repaired</th>
+                <th>Fixed on retry</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Object.keys(toolMetrics).length === 0 && (
+                <tr>
+                  <td colSpan={7}>No tool calls yet.</td>
+                </tr>
+              )}
+              {Object.entries(toolMetrics).map(([tool, c]) => (
+                <tr key={tool}>
+                  <td className="mono">{tool}</td>
+                  <td>{c.calls}</td>
+                  <td>{c.accepted}</td>
+                  <td>{c.alias_rewrites}</td>
+                  <td title={Object.entries(c.rejections).map(([k, n]) => `${k}: ${n}`).join(', ')}>
+                    {Object.values(c.rejections).reduce((a, b) => a + b, 0)}
+                  </td>
+                  <td>
+                    {c.repairs}
+                    {c.repairs_refused > 0 ? ` (${c.repairs_refused} not run)` : ''}
+                  </td>
+                  <td>{c.recoveries}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
 
         <div className="grid-2">

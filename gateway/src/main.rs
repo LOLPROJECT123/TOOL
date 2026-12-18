@@ -27,6 +27,7 @@ mod router;
 mod runtime;
 mod sandbox;
 mod superbot;
+mod tools;
 mod workspace_collab;
 mod worktrees;
 

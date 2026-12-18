@@ -198,7 +198,139 @@ fn persisted_command(req: &ToolExecRequest) -> String {
         let digest = sha256_hex(&[content.as_bytes()]);
         return redact_persisted(&format!("{} [{} bytes, sha256 {}]", path, content.len(), &digest[..16]));
     }
+    if req.tool_name == "file_edit" {
+        // Like file_write: the path and sizes, never the strings.
+        let digest = sha256_hex(&[req.command.as_bytes()]);
+        let summary = match serde_json::from_str::<EditCommand>(&req.command) {
+            Ok(e) => format!(
+                "{} [edit: {} bytes -> {} bytes{}, sha256 {}]",
+                e.path,
+                e.old_string.len(),
+                e.new_string.len(),
+                if e.replace_all { ", all matches" } else { "" },
+                &digest[..16]
+            ),
+            Err(_) => format!("[malformed edit, {} bytes, sha256 {}]", req.command.len(), &digest[..16]),
+        };
+        return redact_persisted(&summary);
+    }
     redact_persisted(&req.command)
+}
+
+/// Tool names the executor runs. Anything else is refused before any hash,
+/// audit, approval or GateLog row; it never falls through to the shell.
+/// `file_edit` and `file_search` carry the canonical JSON built by
+/// `crate::tools::canonical::to_exec`.
+pub const EXEC_TOOLS: &[&str] = &["shell_exec", "file_read", "file_write", "network_fetch", "file_edit", "file_search"];
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditCommand {
+    path: String,
+    old_string: String,
+    new_string: String,
+    replace_all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchCommand {
+    query: String,
+    root: Option<String>,
+    case_sensitive: bool,
+    max_matches: Option<u64>,
+}
+
+/// (status, exit_code, stdout, stderr, reason)
+type EffectOut = (String, Option<i32>, String, String, String);
+
+fn effect_err(status: &str, reason: String) -> EffectOut {
+    (status.to_string(), None, String::new(), reason.clone(), reason)
+}
+
+fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> EffectOut {
+    let Ok(e) = serde_json::from_str::<EditCommand>(command) else {
+        return effect_err("error", "Malformed edit request; nothing was changed.".into());
+    };
+    if e.old_string.is_empty() {
+        return effect_err("error", "old_string is empty; nothing was changed.".into());
+    }
+    let target = match resolve_confined_path(workspace_dir, &e.path) {
+        Ok(t) => t,
+        Err(r) => return effect_err("blocked_confinement", r),
+    };
+    let src = match std::fs::read_to_string(&target) {
+        Ok(s) => s,
+        Err(err) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
+    };
+    let n = src.matches(e.old_string.as_str()).count();
+    if n == 0 {
+        return effect_err("error", "old_string was not found in the file; nothing was changed.".into());
+    }
+    if n > 1 && !e.replace_all {
+        return effect_err(
+            "error",
+            format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
+        );
+    }
+    let updated = if e.replace_all {
+        src.replace(e.old_string.as_str(), &e.new_string)
+    } else {
+        src.replacen(e.old_string.as_str(), &e.new_string, 1)
+    };
+    match std::fs::write(&target, updated) {
+        Ok(()) => (
+            "executed".into(),
+            Some(0),
+            String::new(),
+            String::new(),
+            format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
+        ),
+        Err(err) => effect_err("error", format!("Failed to write file: {}", err)),
+    }
+}
+
+fn redact_text(s: &str) -> String {
+    redact_persisted(s).replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
+}
+
+/// Redact each match's own text before the result is serialized. Redacting
+/// only the compact JSON is not enough: a line that is just a key gets glued
+/// to JSON punctuation (`"text":"sk-ant-…"`) and slips past word-prefix
+/// detectors, and would then be returned and written to GateLog.
+pub fn redact_search_result(res: &mut crate::worktrees::FastSearchResult) {
+    res.query = redact_text(&res.query);
+    for m in &mut res.matches {
+        m.file = redact_text(&m.file);
+        m.text = redact_text(&m.text);
+        m.hashline_ref = redact_text(&m.hashline_ref);
+    }
+}
+
+fn file_search_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> EffectOut {
+    let Ok(s) = serde_json::from_str::<SearchCommand>(command) else {
+        return effect_err("error", "Malformed search request.".into());
+    };
+    let root = match resolve_confined_path(workspace_dir, s.root.as_deref().unwrap_or(".")) {
+        Ok(r) => r,
+        Err(r) => return effect_err("blocked_confinement", r),
+    };
+    let max = s.max_matches.unwrap_or(50).min(500) as usize;
+    match crate::worktrees::fast_search_no_links(&root, &s.query, s.case_sensitive, max) {
+        Ok(mut res) => {
+            redact_search_result(&mut res);
+            let out = serde_json::to_string(&res).unwrap_or_default();
+            (
+                "executed".into(),
+                Some(0),
+                // Second pass over the serialized form as a backstop only.
+                redact_persisted(&out).replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]"),
+                String::new(),
+                format!("Searched confined workspace (links not followed) under tier {:?}.", tier),
+            )
+        }
+        Err(e) => effect_err("error", format!("Search failed: {}", e)),
+    }
 }
 
 fn split_file_write(command: &str) -> (&str, &str) {
@@ -392,23 +524,29 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
         }
     }
 
-    // If the target or its parent exists, canonicalize to defeat symlinks pointing outside workspace.
-    let resolved = if normalized.exists() {
-        std::fs::canonicalize(&normalized)
-            .map_err(|e| format!("Failed to resolve path '{}': {}", trimmed, e))?
-    } else if let Some(parent) = normalized.parent() {
-        if parent.exists() {
-            let canon_parent = std::fs::canonicalize(parent)
-                .map_err(|e| format!("Failed to resolve parent of '{}': {}", trimmed, e))?;
-            match normalized.file_name() {
-                Some(name) => canon_parent.join(name),
-                None => canon_parent,
+    // Canonicalize the deepest component that exists (as anything, including
+    // a dangling link) and re-append the missing tail. This defeats links
+    // pointing outside the workspace even when several directories of the
+    // target do not exist yet (file_write creates them), and a dangling link
+    // fails to canonicalize, so it is refused instead of being written through.
+    let resolved = {
+        let mut existing = normalized.clone();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while existing.symlink_metadata().is_err() {
+            match (existing.file_name(), existing.parent()) {
+                (Some(name), Some(parent)) => {
+                    tail.push(name.to_os_string());
+                    existing = parent.to_path_buf();
+                }
+                _ => break,
             }
-        } else {
-            normalized.clone()
         }
-    } else {
-        normalized.clone()
+        let mut base = std::fs::canonicalize(&existing)
+            .map_err(|e| format!("Failed to resolve path '{}': {}", trimmed, e))?;
+        for name in tail.iter().rev() {
+            base.push(name);
+        }
+        base
     };
 
     // Compare normalized/canonicalized paths (strip Windows verbatim prefix `\\?\` for reliable starts_with).
@@ -951,8 +1089,23 @@ pub async fn execute_sandboxed_tool_at(
     req: &ToolExecRequest,
     step: Option<EffectStep<'_>>,
 ) -> Result<ToolExecResult> {
-    let mode_str = format!("{:?}", req.sandbox_mode);
     let tier_info = active_sandbox_tier();
+    // 0. Unknown tools are refused before any hash, audit, approval or GateLog
+    // row (they used to fall through to the shell runner).
+    if !EXEC_TOOLS.contains(&req.tool_name.as_str()) {
+        let reason = "This tool name is not known, so nothing was run.".to_string();
+        return Ok(ToolExecResult {
+            status: "invalid_args".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: reason.clone(),
+            audit_id: String::new(),
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        });
+    }
+    let mode_str = format!("{:?}", req.sandbox_mode);
     let action_hash = approval_action_hash(req, workspace_dir);
     let audit_cmd = persisted_command(req);
 
@@ -1063,8 +1216,11 @@ pub async fn execute_sandboxed_tool_at(
     }
 
     // 3. Sandbox axis: ReadOnly blocks writes & dangerous/network commands outright
-    let is_readonly = (req.tool_name == "file_read")
-        || (is_safe_readonly_command(&req.command) && req.tool_name != "file_write");
+    // Read-only by name: file_read and file_search only. Shell-style tools
+    // are read-only only for the safe-command allowlist. (Same result as
+    // before for the four legacy tools; file_edit is never read-only.)
+    let is_readonly = matches!(req.tool_name.as_str(), "file_read" | "file_search")
+        || (matches!(req.tool_name.as_str(), "shell_exec" | "network_fetch") && is_safe_readonly_command(&req.command));
     if req.sandbox_mode == SandboxMode::ReadOnly && !is_readonly {
         let reason = format!(
             "Blocked by ReadOnly sandbox: '{}' requires WorkspaceWrite or Container sandbox plus explicit approval.",
@@ -1324,6 +1480,36 @@ async fn perform_effect(
 ) -> Result<ToolExecResult> {
     let mode_str = mode_str.to_string();
     let audit_cmd = audit_cmd.to_string();
+    // 6a. Canonical edit / search (in-process, workspace-confined).
+    if req.tool_name == "file_edit" || req.tool_name == "file_search" {
+        let (status, exit_code, stdout, stderr, reason) = if req.tool_name == "file_edit" {
+            file_edit_effect(workspace_dir, &req.command, &tier_info.tier)
+        } else {
+            file_search_effect(workspace_dir, &req.command, &tier_info.tier)
+        };
+        let default_approver = if req.tool_name == "file_search" { Some("auto_readonly") } else { None };
+        let audit_id = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            &audit_cmd,
+            &mode_str,
+            approved_id.as_deref(),
+            approver_name.as_deref().or(default_approver),
+            &status,
+            &reason,
+        )?;
+        return Ok(ToolExecResult {
+            status,
+            exit_code,
+            stdout,
+            stderr,
+            audit_id,
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        });
+    }
     // 6. Direct workspace-confined file_read / file_write tools
     if req.tool_name == "file_read" {
         match resolve_confined_path(workspace_dir, &req.command) {

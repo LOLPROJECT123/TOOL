@@ -25,6 +25,7 @@ use crate::router::{decide_route, RouteRequest};
 use crate::runtime::{
     available_runtime_adapters, compile_context_and_maybe_compact, WarmPool,
 };
+#[cfg(test)] // non-test callers go through crate::tools (#63)
 use crate::sandbox::{execute_sandboxed_tool, ToolExecRequest};
 use axum::{
     extract::{Path, Query, State},
@@ -171,6 +172,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/agents/external", get(list_external_agents_handler))
         // Nanocode 1.0 (Code Mode + GateLog), Herdr (Lifecycle), Octomind (Manifests + Memory), Pi Kit (Rewind)
         .route("/tools/code-mode", post(code_mode_handler))
+        .route("/tools/call", post(tool_call_handler))
+        .route("/tools/metrics", get(tool_metrics_handler))
         .route("/gatelog/{run_id}/steps", post(gatelog_append_handler))
         .route("/gatelog/{run_id}/resume", get(gatelog_resume_handler))
         .route("/agents/lifecycle", get(list_lifecycles_handler).post(update_lifecycle_handler))
@@ -1705,16 +1708,31 @@ async fn list_benchmark_runs(State(state): State<AppState>) -> impl IntoResponse
 
 // ---------- Phase 3 Handlers: Sandbox, Approvals, Audit, Egress, High-Stakes ----------
 
+// Canonical tool-call layer (#63): validation lives in crate::tools.
 async fn sandbox_exec(
     State(state): State<AppState>,
-    Json(req): Json<ToolExecRequest>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
     let _ = std::fs::create_dir_all(&ws);
-    match execute_sandboxed_tool(&state.db, &ws, &req).await {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
+    let (code, v) = crate::tools::sandbox_exec(&state.db, &ws, &headers, &body).await;
+    (code, Json(v)).into_response()
+}
+
+async fn tool_call_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&ws);
+    let (code, v) = crate::tools::tool_call(&state.db, &ws, &headers, &body).await;
+    (code, Json(v)).into_response()
+}
+
+async fn tool_metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(crate::tools::metrics_report(&state.db))
 }
 
 async fn list_approvals(State(state): State<AppState>) -> impl IntoResponse {
@@ -3084,18 +3102,20 @@ async fn list_external_agents_handler() -> impl IntoResponse {
 
 // ---------- Nanocode 1.0 / Herdr / Octomind / Pi Kit Handlers ----------
 
-#[derive(Debug, Deserialize)]
-struct CodeModeReq {
-    ops: Vec<crate::durable::CodeModeOp>,
-    permission_mode: Option<crate::harness_engine::PermissionMode>,
-}
-
-async fn code_mode_handler(Json(req): Json<CodeModeReq>) -> impl IntoResponse {
-    let mode = req
-        .permission_mode
-        .unwrap_or(crate::harness_engine::PermissionMode::Auto);
-    let res = crate::durable::execute_code_mode(&req.ops, mode);
-    (StatusCode::OK, Json(res)).into_response()
+/// Code Mode is confined to the sandbox workspace; `permission_mode` may only
+/// narrow the owner-set thread mode (default Supervised). See crate::tools.
+async fn code_mode_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let baseline = |tid: Option<&str>| {
+        tid.and_then(|t| state.engine.thread_permissions.read().ok().and_then(|m| m.get(t).copied()))
+            .unwrap_or_default()
+    };
+    let (code, v) = crate::tools::code_mode(&ws, &headers, &body, baseline);
+    (code, Json(v)).into_response()
 }
 
 #[derive(Debug, Deserialize)]

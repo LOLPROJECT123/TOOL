@@ -303,6 +303,27 @@ pub fn fast_search(
     case_sensitive: bool,
     max_matches: usize,
 ) -> Result<FastSearchResult> {
+    fast_search_impl(root, query, case_sensitive, max_matches, true)
+}
+
+/// `fast_search` that never follows symbolic links or junctions, so a link
+/// inside a confined root cannot expose files outside it.
+pub fn fast_search_no_links(
+    root: &Path,
+    query: &str,
+    case_sensitive: bool,
+    max_matches: usize,
+) -> Result<FastSearchResult> {
+    fast_search_impl(root, query, case_sensitive, max_matches, false)
+}
+
+fn fast_search_impl(
+    root: &Path,
+    query: &str,
+    case_sensitive: bool,
+    max_matches: usize,
+    follow_links: bool,
+) -> Result<FastSearchResult> {
     if query.trim().is_empty() {
         return Err(anyhow!("Search query cannot be empty"));
     }
@@ -328,6 +349,9 @@ pub fn fast_search(
             let path = entry.path();
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
+            if !follow_links && entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir() {
                 if !SKIP_DIRS.contains(&name.as_ref()) {
                     stack.push(path);
