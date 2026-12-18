@@ -3408,6 +3408,84 @@ mod security_tests {
         assert_ne!(res.status(), StatusCode::OK);
     }
 
+    /// A requester gets the approval `id` back in the approval_required
+    /// response. Submitting that id (to the sandbox or the decide route)
+    /// must not approve anything; the owner's secret code still works.
+    #[tokio::test]
+    async fn requester_cannot_self_approve_with_public_approval_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let exec = |code: Option<String>| ToolExecRequest {
+            session_id: "s1".into(),
+            actor: "agent".into(),
+            tool_name: "shell_exec".into(),
+            command: "mkdir newdir".into(),
+            source_trust: "agent".into(),
+            sandbox_mode: crate::sandbox::SandboxMode::WorkspaceWrite,
+            approval_policy: crate::sandbox::ApprovalPolicy::Granular,
+            approval_code: code,
+            approver: None,
+        };
+
+        // 1. Requester triggers an approval and learns only the id.
+        let first = execute_sandboxed_tool(&db, &ws, &exec(None)).await.unwrap();
+        assert_eq!(first.status, "approval_required");
+        let id = first.approval.unwrap()["id"].as_str().unwrap().to_string();
+
+        // 2. Self-approval via the sandbox approval_code field is refused.
+        let selfie = execute_sandboxed_tool(&db, &ws, &exec(Some(id.clone()))).await.unwrap();
+        assert_eq!(selfie.status, "approval_required", "id must not redeem: {}", selfie.reason);
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending");
+
+        // 3. Self-approval via the decide route is refused too.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/approvals/{}/decide", id))
+                    .header("authorization", "Bearer test-token-0123456789abcdef0123456789")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"decision":"approved"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending");
+
+        // 4. Owner's legitimate flow: the code from the approvals inbox works.
+        let code = db.list_approvals().unwrap()[0]["code"].as_str().unwrap().to_string();
+        let owner = execute_sandboxed_tool(&db, &ws, &exec(Some(code))).await.unwrap();
+        assert_ne!(owner.status, "approval_required", "owner code must redeem: {}", owner.reason);
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "approved");
+    }
+
+    /// Owner approves from the approvals inbox through the decide route.
+    #[tokio::test]
+    async fn owner_decide_route_accepts_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        db.create_approval("s1", "shell_exec: mkdir x", "medium", "B7E2", &exp).unwrap();
+        let res = app
+            .oneshot(
+                Request::post("/api/approvals/B7E2/decide")
+                    .header("authorization", "Bearer test-token-0123456789abcdef0123456789")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"decision":"denied"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "denied");
+    }
+
     #[tokio::test]
     async fn sandbox_approval_code_not_returned_to_requester() {
         let dir = tempfile::tempdir().unwrap();

@@ -827,17 +827,27 @@ impl Database {
         }))
     }
 
+    /// Redeem a pending approval by its secret single-use code.
+    ///
+    /// Only the code redeems. The approval `id` is public (it is returned to
+    /// the requesting agent/tool caller in the `approval_required`
+    /// response), so accepting it here would let a requester approve its
+    /// own action.
     pub fn decide_approval(
         &self,
-        approval_id_or_code: &str,
+        code: &str,
         decision: &str,
         decided_by: &str,
     ) -> Result<Option<serde_json::Value>> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Ok(None);
+        }
         let conn = self.conn.lock().unwrap();
         let found: Option<(String, String, String, String, String, String)> = conn
             .query_row(
-                "SELECT id, session_id, action_summary, risk_level, code, expires_at FROM approvals WHERE (id = ?1 OR code = ?1) AND status = 'pending'",
-                params![approval_id_or_code],
+                "SELECT id, session_id, action_summary, risk_level, code, expires_at FROM approvals WHERE code = ?1 AND status = 'pending'",
+                params![code],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .ok();
@@ -1033,6 +1043,27 @@ impl Database {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// The approval id is public (returned to the requester); only the
+    /// secret code may redeem an approval.
+    #[test]
+    fn approval_redeems_by_code_only_not_by_id() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("appr.db")).unwrap();
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let a = db.create_approval("s1", "shell_exec: mkdir x", "medium", "C0DE", &exp).unwrap();
+        let id = a["id"].as_str().unwrap().to_string();
+
+        assert!(db.decide_approval(&id, "approved", "requester").unwrap().is_none());
+        assert!(db.decide_approval("", "approved", "requester").unwrap().is_none());
+        assert_eq!(db.list_approvals().unwrap()[0]["status"], "pending");
+
+        let ok = db.decide_approval("C0DE", "approved", "owner").unwrap().expect("code redeems");
+        assert_eq!(ok["id"], id.as_str());
+        assert_eq!(ok["status"], "approved");
+        // Single use.
+        assert!(db.decide_approval("C0DE", "approved", "owner").unwrap().is_none());
+    }
 
     /// Phase 0 Acceptance Test: SQLite survives restart with monotonic event log intact and hash-chained.
     #[test]
