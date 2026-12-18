@@ -598,6 +598,19 @@ impl Database {
         Ok(())
     }
 
+    /// At startup no run can still be live (runs live in memory), so any
+    /// session row still marked `running` belongs to a gateway that stopped
+    /// mid-reply. Mark it `failed` so it is not shown as working forever.
+    /// Returns the number of rows changed.
+    pub fn fail_stale_running_sessions(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        Ok(conn.execute(
+            "UPDATE sessions SET status = 'failed', updated_at = ?1 WHERE status = 'running'",
+            params![now],
+        )?)
+    }
+
     pub fn append_event(
         &self,
         session_id: &str,
@@ -1401,6 +1414,21 @@ impl Database {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// #55: a row left `running` by a gateway that stopped mid-reply becomes
+    /// `failed` at startup; other rows are untouched.
+    #[test]
+    fn stale_running_sessions_become_failed() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("stale.db")).unwrap();
+        let mk = || db.create_session("t", "local_only", "m", "local_builtin", "Auto", "Simple", "native").unwrap().id;
+        let (running, idle) = (mk(), mk());
+        db.update_session_status(&running, "running").unwrap();
+        assert_eq!(db.fail_stale_running_sessions().unwrap(), 1);
+        assert_eq!(db.get_session(&running).unwrap().unwrap().status, "failed");
+        assert_eq!(db.get_session(&idle).unwrap().unwrap().status, "idle");
+        assert_eq!(db.fail_stale_running_sessions().unwrap(), 0);
+    }
 
     /// The approval id is public (returned to the requester); only the
     /// secret code may redeem an approval.

@@ -1,3 +1,5 @@
+pub mod sessions;
+
 use crate::db::Database;
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -51,11 +53,14 @@ pub struct ScreenActionReq {
 pub struct AgentState {
     pub roster: Arc<RwLock<Vec<AgentCard>>>,
     pub inbox: Arc<RwLock<Vec<serde_json::Value>>>,
+    /// Live chat runs per session (#55): survive browser close, reattach.
+    pub runs: sessions::RunHub,
 }
 
 impl Default for AgentState {
     fn default() -> Self {
         Self {
+            runs: sessions::RunHub::default(),
             roster: Arc::new(RwLock::new(vec![
                 AgentCard {
                     id: "agent_chief".into(),

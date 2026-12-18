@@ -111,6 +111,9 @@ export default function App() {
     ttftSource: 'measured' | 'reported' | 'estimated';
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  // Session whose reply this tab is currently watching, and the open chat.
+  const runSessionRef = useRef<string | null>(null);
+  const activeSessionRef = useRef<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
   const preloadTimer = useRef<number | null>(null);
@@ -218,13 +221,6 @@ export default function App() {
     loadInitial();
   }, []);
 
-  useEffect(() => {
-    if (!activeSessionId) return;
-    fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`)
-      .then((r) => r.json())
-      .then((data) => setEvents(Array.isArray(data) ? data : []))
-      .catch(() => {});
-  }, [activeSessionId]);
 
   const modelOptions = useMemo(() => {
     const detected = (discovery?.local_models ?? []).map((m) => ({
@@ -346,9 +342,181 @@ export default function App() {
     }
   };
 
-  const stopGeneration = () => {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
+  // #55: a reply belongs to the gateway, not this tab. Closing the tab or
+  // switching chats only stops watching (the reply keeps going and can be
+  // picked up again); the Stop button asks the gateway to end it.
+  const stopGeneration = async () => {
+    const controller = abortControllerRef.current;
+    const sid = runSessionRef.current;
+    if (sid) {
+      try {
+        const res = await fetch(`/api/sessions/${sid}/cancel`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          // Keep watching: detaching here would hide a reply that is still running.
+          setChatError(
+            `Could not stop the reply${data.error ? ` (${data.error})` : ''}. It may still be running — try Stop again.`,
+          );
+          return;
+        }
+        if (data.cancelled || data.status === 'working') {
+          // The open stream gets the final "cancelled" (or "done") frame and closes itself.
+          if (!data.cancelled && data.reason) setChatError(data.reason);
+          return;
+        }
+      } catch {
+        setChatError('Could not reach the gateway to stop the reply. It may still be running — try Stop again.');
+        return;
+      }
+    }
+    // Nothing running on the gateway (or no session yet): stop this request.
+    // The finally block in sendMessage / attachToRun resets the chat state.
+    controller?.abort();
+  };
+
+  const refreshAfterRun = async (sid: string) => {
+    if (sid === activeSessionRef.current) {
+      const evRes = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
+      if (evRes.ok && sid === activeSessionRef.current) setEvents(await evRes.json());
+    }
+    const useRes = await fetch('/api/usage');
+    if (useRes.ok) setUsage(await useRes.json());
+    const warmRes = await fetch('/api/warm-pool');
+    if (warmRes.ok) setWarmPool(await warmRes.json());
+  };
+
+  /** Read one run's SSE stream (fresh send or re-attach) into the chat view. */
+  const consumeRunStream = async (res: Response, reqStart: number, reattached: boolean) => {
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let currentEvent = 'message';
+    let accText = '';
+    let chunkCount = 0;
+    let firstTokenAt: number | null = null;
+    let outcome: 'done' | 'cancelled' | 'error' | null = null;
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.replace(/\r$/, '');
+      if (line === '') {
+        currentEvent = 'message';
+        return;
+      }
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+        return;
+      }
+      if (!line.startsWith('data:')) return;
+      const rawData = line.slice(5).trim();
+      if (!rawData) return;
+      let payload;
+      try {
+        payload = JSON.parse(rawData);
+      } catch {
+        return; // ignore malformed SSE frame
+      }
+      if (currentEvent === 'reset') {
+        // Missed frames are gone: show what the gateway has so far instead.
+        accText = payload.run?.partial_text ?? '';
+        setStreamingText(accText);
+      } else if (currentEvent === 'meta') {
+        if (payload.compaction?.snapshot_id) setLastCompactionId(payload.compaction.snapshot_id);
+      } else if (currentEvent === 'delta') {
+        const delta: string = payload.delta ?? '';
+        if (!delta) return;
+        if (firstTokenAt === null) firstTokenAt = performance.now();
+        chunkCount += 1;
+        accText += delta;
+        setStreamingText(accText);
+        const elapsedSec = Math.max((performance.now() - reqStart) / 1000, 0.05);
+        const ttftSource: 'measured' | 'reported' | 'estimated' =
+          payload.ttft_source === 'measured'
+            ? 'measured'
+            : payload.ttft_source === 'upper_bound_full_response'
+              ? 'reported'
+              : 'estimated';
+        const tokSource: 'measured' | 'reported' | 'estimated' =
+          payload.tok_per_sec_source === 'measured'
+            ? 'measured'
+            : payload.tok_per_sec_source === 'reported'
+              ? 'reported'
+              : 'estimated';
+        const ttftVal =
+          typeof payload.ttft_ms === 'number'
+            ? Math.round(payload.ttft_ms)
+            : ttftSource === 'measured' && firstTokenAt !== null && !reattached
+              ? Math.round(firstTokenAt - reqStart)
+              : null;
+        setStreamMetrics({
+          // After re-attaching, missed text arrives in one burst: no honest tok/s.
+          tokPerSec: reattached ? null : Number((chunkCount / elapsedSec).toFixed(1)),
+          tokSource,
+          ttftMs: ttftVal,
+          ttftSource,
+        });
+      } else if (currentEvent === 'error') {
+        outcome = 'error';
+        setChatError(payload.error || 'Streaming error');
+      } else if (currentEvent === 'cancelled') {
+        outcome = 'cancelled';
+      } else if (currentEvent === 'done') {
+        outcome = 'done';
+        if (payload.compaction?.snapshot_id) setLastCompactionId(payload.compaction.snapshot_id);
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl = buffer.indexOf('\n');
+      while (nl !== -1) {
+        processLine(buffer.slice(0, nl));
+        buffer = buffer.slice(nl + 1);
+        nl = buffer.indexOf('\n');
+      }
+    }
+    return outcome as 'done' | 'cancelled' | 'error' | null;
+  };
+
+  /** Pick up a reply that is still being written (after a reload, a closed tab, or switching chats). */
+  const attachToRun = async (sid: string) => {
+    if (abortControllerRef.current && !abortControllerRef.current.signal.aborted) return;
+    const stRes = await fetch(`/api/sessions/${sid}/run`).catch(() => null);
+    if (!stRes?.ok) return;
+    const st = await stRes.json().catch(() => null);
+    if (st?.status !== 'working' || sid !== activeSessionRef.current) return;
+    if (abortControllerRef.current && !abortControllerRef.current.signal.aborted) return;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    runSessionRef.current = sid;
+    setChatError(null);
+    setStreamingText('');
+    setStreamMetrics(null);
+    setSending(true);
+    try {
+      const res = await fetch(`/api/sessions/${sid}/attach`, {
+        headers: { Accept: 'text/event-stream' },
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) return;
+      const outcome = await consumeRunStream(res, performance.now(), true);
+      if (outcome === 'done' && !controller.signal.aborted) {
+        setStreamingText(null);
+        setStreamMetrics(null);
+      }
+      await refreshAfterRun(sid);
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setChatError((err as Error)?.message || 'Lost the connection to the reply.');
+      }
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        runSessionRef.current = null;
+        setSending(false);
+      }
+    }
   };
 
   const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
@@ -363,6 +531,7 @@ export default function App() {
     const reqStart = performance.now();
     try {
       const sid = await ensureSession();
+      runSessionRef.current = sid;
       if (!overrideText) setPrompt('');
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',
@@ -384,113 +553,51 @@ export default function App() {
         return;
       }
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let currentEvent = 'message';
-      let accText = '';
-      let chunkCount = 0;
-      let firstTokenAt: number | null = null;
-      let doneReceived = false;
-
-      const processLine = (rawLine: string) => {
-        const line = rawLine.replace(/\r$/, '');
-        if (line === '') {
-          currentEvent = 'message';
-          return;
-        }
-        if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim();
-          return;
-        }
-        if (line.startsWith('data:')) {
-          const rawData = line.slice(5).trim();
-          if (!rawData) return;
-          try {
-            const payload = JSON.parse(rawData);
-            if (currentEvent === 'meta') {
-              if (payload.compaction?.snapshot_id) {
-                setLastCompactionId(payload.compaction.snapshot_id);
-              }
-            } else if (currentEvent === 'delta') {
-              const delta: string = payload.delta ?? '';
-              if (delta) {
-                if (firstTokenAt === null) firstTokenAt = performance.now();
-                chunkCount += 1;
-                accText += delta;
-                setStreamingText(accText);
-                const elapsedSec = Math.max((performance.now() - reqStart) / 1000, 0.05);
-                const ttftSource: 'measured' | 'reported' | 'estimated' =
-                  payload.ttft_source === 'measured'
-                    ? 'measured'
-                    : payload.ttft_source === 'upper_bound_full_response'
-                      ? 'reported'
-                      : 'estimated';
-                const tokSource: 'measured' | 'reported' | 'estimated' =
-                  payload.tok_per_sec_source === 'measured'
-                    ? 'measured'
-                    : payload.tok_per_sec_source === 'reported'
-                      ? 'reported'
-                      : 'estimated';
-                const ttftVal =
-                  typeof payload.ttft_ms === 'number'
-                    ? Math.round(payload.ttft_ms)
-                    : ttftSource === 'measured' && firstTokenAt !== null
-                      ? Math.round(firstTokenAt - reqStart)
-                      : null;
-                setStreamMetrics({
-                  tokPerSec: Number((chunkCount / elapsedSec).toFixed(1)),
-                  tokSource,
-                  ttftMs: ttftVal,
-                  ttftSource,
-                });
-              }
-            } else if (currentEvent === 'error') {
-              setChatError(payload.error || 'Streaming error');
-            } else if (currentEvent === 'done') {
-              doneReceived = true;
-              if (payload.compaction?.snapshot_id) {
-                setLastCompactionId(payload.compaction.snapshot_id);
-              }
-            }
-          } catch {
-            // ignore malformed SSE frame
-          }
-        }
-      };
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nl = buffer.indexOf('\n');
-        while (nl !== -1) {
-          processLine(buffer.slice(0, nl));
-          buffer = buffer.slice(nl + 1);
-          nl = buffer.indexOf('\n');
-        }
-      }
-
-      if (doneReceived && !controller.signal.aborted) {
+      const outcome = await consumeRunStream(res, reqStart, false);
+      if (outcome === 'done' && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
-
-      const evRes = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
-      if (evRes.ok) setEvents(await evRes.json());
-      const useRes = await fetch('/api/usage');
-      if (useRes.ok) setUsage(await useRes.json());
-      const warmRes = await fetch('/api/warm-pool');
-      if (warmRes.ok) setWarmPool(await warmRes.json());
+      await refreshAfterRun(sid);
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
         setChatError((err as Error)?.message || 'Failed to send message');
       }
     } finally {
-      abortControllerRef.current = null;
-      setSending(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        runSessionRef.current = null;
+        setSending(false);
+      }
     }
   };
+
+  // Opening a chat loads its history and picks up a reply still being written.
+  useEffect(() => {
+    activeSessionRef.current = activeSessionId;
+    if (!activeSessionId) return;
+    const sid = activeSessionId;
+    fetch(`/api/sessions/${sid}/events?after_seq=0`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (sid === activeSessionRef.current) setEvents(Array.isArray(data) ? data : []);
+      })
+      .then(() => attachToRun(sid))
+      .catch(() => {});
+    return () => {
+      if (runSessionRef.current === sid) {
+        // Leaving this chat only stops watching; its reply keeps going on the gateway.
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
+        runSessionRef.current = null;
+        setSending(false);
+        setStreamingText(null);
+        setStreamMetrics(null);
+      }
+    };
+    // attachToRun reads refs only; re-run just when the open chat changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId]);
 
   const handleTogglePin = async (ev: EventRecord) => {
     await fetch(`/api/events/${ev.id}/pin`, {
