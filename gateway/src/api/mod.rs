@@ -2,6 +2,10 @@ use crate::agents::{
     handle_screen_takeover, run_automation_playbook, AgentState, PlaybookRunRequest,
     ScreenActionReq,
 };
+use crate::agents::sessions::{
+    is_terminal_event, session_status, Attachment, CancelOutcome, Cursor, Frame, RunHub,
+    RunSnapshot, RunState,
+};
 use crate::benchmark::{run_matched_budget_benchmark, BenchmarkRequest};
 use crate::blackboard::{BlackboardState, CreateInviteReq, EditBoardReq};
 use crate::config::GatewayConfig;
@@ -91,6 +95,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/events", get(list_events))
         .route("/sessions/{id}/messages", post(send_message))
         .route("/sessions/{id}/messages/stream", post(send_message_stream))
+        .route("/sessions/{id}/run", get(get_session_run))
+        .route("/sessions/{id}/attach", get(attach_session_run))
+        .route("/sessions/{id}/cancel", post(cancel_session_run))
         .route("/sessions/{id}/compact", post(manual_compact))
         .route("/compaction/{snapshot_id}/undo", post(undo_compact))
         .route("/events/{id}/pin", post(pin_event))
@@ -574,6 +581,16 @@ async fn send_message(
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
         return refusal;
     }
+    if state.agents.runs.is_working(&session_id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "This chat is still working on a reply. Wait for it, or press Stop first.",
+                "status": "working"
+            })),
+        )
+            .into_response();
+    }
 
     // 1. Persist user message immediately (background execution continues even if client disconnects)
     let user_event = match state.db.append_event(
@@ -711,27 +728,246 @@ async fn send_message(
     }
 }
 
-/// Drops/aborts the server-side generation task immediately when the SSE client disconnects
-/// (e.g. when the user clicks Stop in the web UI).
-struct AbortOnDrop {
-    handle: tokio::task::JoinHandle<()>,
-    completed: Arc<std::sync::atomic::AtomicBool>,
-    db: Database,
-    session_id: String,
+/// Hard wall-clock cap for one streamed chat run. Runs no longer depend on a
+/// connected browser (#55), so this bounds a run nobody is watching even if
+/// a provider's own timeouts misbehave.
+const RUN_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+enum RunOutcome {
+    Completed(crate::providers::GenerationResponse),
+    /// Refused by policy before any upstream call (Local Only, egress, endpoint).
+    Blocked(String),
+    Failed(String),
+    /// Run was cancelled while producing; nothing more to do.
+    Cancelled,
 }
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if !self.completed.load(std::sync::atomic::Ordering::SeqCst) {
-            self.handle.abort();
-            let _ = self.db.update_session_status(&self.session_id, "cancelled");
+fn frame_to_sse(epoch: &str, f: &Frame) -> SseEvent {
+    SseEvent::default()
+        .id(format!("{}:{}", epoch, f.seq))
+        .event(f.event.clone())
+        .data(f.data.clone())
+}
+
+struct AttachStream {
+    hub: RunHub,
+    session_id: String,
+    epoch: String,
+    pending: std::collections::VecDeque<SseEvent>,
+    live: Option<tokio::sync::broadcast::Receiver<Frame>>,
+    last_seq: u64,
+    done: bool,
+}
+
+impl AttachStream {
+    fn push_frames(&mut self, frames: &[Frame]) {
+        for f in frames {
+            if self.done || f.seq <= self.last_seq {
+                continue;
+            }
+            self.last_seq = f.seq;
+            self.pending.push_back(frame_to_sse(&self.epoch, f));
+            if is_terminal_event(&f.event) {
+                self.done = true;
+                self.live = None;
+                self.hub.mark_seen(&self.session_id, &self.epoch);
+            }
+        }
+    }
+
+    fn push_reset(&mut self, snap: &RunSnapshot) {
+        self.pending.push_back(
+            SseEvent::default()
+                .id(snap.cursor.clone())
+                .event("reset")
+                .data(serde_json::json!({ "run": snap }).to_string()),
+        );
+    }
+
+    fn apply(&mut self, a: Attachment) {
+        if a.reset {
+            self.push_reset(&a.snapshot);
+            self.last_seq = a.snapshot.seq;
+            self.epoch = a.snapshot.epoch.clone();
+            if a.snapshot.state != RunState::Working {
+                self.done = true;
+            }
+        }
+        self.live = if self.done { None } else { a.live };
+        self.push_frames(&a.replay);
+        if self.live.is_none() {
+            self.done = true;
         }
     }
 }
 
-/// Real Server-Sent Events streaming endpoint for chat responses (`POST /api/sessions/{id}/messages/stream`).
-/// Emits `meta`, `delta`, `done`, and `error` SSE events, enforces Local Only + budget caps,
-/// reports honest `ttft_source` labels, and aborts generation server-side when the client disconnects.
+/// SSE body for a run: `snapshot`, then `reset` or the missed frames, then
+/// live frames until the run ends. Every run frame carries `id: <epoch>:<seq>`
+/// (usable as `?cursor=` or `Last-Event-ID`). Dropping this stream only drops
+/// the subscriber; the run itself keeps going.
+fn run_sse_response(hub: RunHub, session_id: String, status: &str, a: Attachment) -> axum::response::Response {
+    let mut st = AttachStream {
+        hub,
+        session_id: session_id.clone(),
+        epoch: a.snapshot.epoch.clone(),
+        pending: std::collections::VecDeque::new(),
+        live: None,
+        last_seq: 0,
+        done: false,
+    };
+    st.pending.push_back(SseEvent::default().event("snapshot").data(
+        serde_json::json!({ "session_id": session_id, "status": status, "run": a.snapshot, "reset": a.reset })
+            .to_string(),
+    ));
+    if !a.reset {
+        // Replay starts right after the caller's cursor (or from the start).
+        st.last_seq = a.replay.first().map(|f| f.seq - 1).unwrap_or(a.snapshot.seq);
+    }
+    st.apply(a);
+
+    let stream = futures_util::stream::unfold(st, |mut st| async move {
+        loop {
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok::<_, Infallible>(ev), st));
+            }
+            if st.done {
+                return None;
+            }
+            let rx = st.live.as_mut()?;
+            match rx.recv().await {
+                Ok(f) => st.push_frames(std::slice::from_ref(&f)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Fell behind the live queue: catch up from the replay
+                    // buffer (or reset) under the hub lock.
+                    let cursor = Cursor { epoch: st.epoch.clone(), seq: st.last_seq };
+                    match st.hub.attach(&st.session_id, Some(&cursor)) {
+                        Some(a) => st.apply(a),
+                        None => return None,
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+fn session_has_open_needs_you(state: &AppState, session_id: &str) -> bool {
+    state
+        .inbox
+        .snapshot(&state.db)
+        .needs_you
+        .iter()
+        .any(|c| c.session_id == session_id)
+}
+
+fn registry_status(state: &AppState, session_id: &str, db_status: &str, run: Option<&RunSnapshot>) -> &'static str {
+    session_status(run, db_status, session_has_open_needs_you(state, session_id))
+}
+
+/// `GET /api/sessions/{id}/run`: registry status and live run snapshot.
+async fn get_session_run(State(state): State<AppState>, Path(session_id): Path<String>) -> impl IntoResponse {
+    let session = match state.db.get_session(&session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Session not found" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let run = state.agents.runs.snapshot(&session_id);
+    let status = registry_status(&state, &session_id, &session.status, run.as_ref());
+    Json(serde_json::json!({ "session_id": session_id, "status": status, "run": run })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachQuery {
+    cursor: Option<String>,
+}
+
+/// `GET /api/sessions/{id}/attach?cursor=<epoch>:<seq>` (or `Last-Event-ID`):
+/// re-attach to a session's run after a reload or a closed browser.
+async fn attach_session_run(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(q): Query<AttachQuery>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let session = match state.db.get_session(&session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Session not found" }))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    };
+    let raw = q.cursor.or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    });
+    let cursor = match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(r) => match Cursor::parse(r) {
+            Some(c) => Some(c),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "cursor must look like <epoch>:<seq>" })),
+                )
+                    .into_response()
+            }
+        },
+    };
+    let hub = state.agents.runs.clone();
+    match hub.attach(&session_id, cursor.as_ref()) {
+        Some(a) => {
+            let status = registry_status(&state, &session_id, &session.status, Some(&a.snapshot));
+            run_sse_response(hub, session_id, status, a)
+        }
+        None => {
+            // No run in memory (never streamed here, or from before a
+            // restart): the persisted events are the whole story.
+            let status = registry_status(&state, &session_id, &session.status, None);
+            let mut evs = vec![SseEvent::default().event("snapshot").data(
+                serde_json::json!({ "session_id": session_id, "status": status, "run": null, "reset": cursor.is_some() })
+                    .to_string(),
+            )];
+            if cursor.is_some() {
+                evs.push(SseEvent::default().event("reset").data(
+                    serde_json::json!({ "run": null, "status": status }).to_string(),
+                ));
+            }
+            let stream = futures_util::stream::iter(evs.into_iter().map(Ok::<_, Infallible>));
+            Sse::new(stream).into_response()
+        }
+    }
+}
+
+/// `POST /api/sessions/{id}/cancel`: the Stop button. Aborts the generation
+/// task (dropping the upstream request, so nothing keeps running or billing).
+async fn cancel_session_run(State(state): State<AppState>, Path(session_id): Path<String>) -> impl IntoResponse {
+    match state.agents.runs.cancel(&session_id) {
+        CancelOutcome::Cancelled => {
+            let _ = state.db.update_session_status(&session_id, "cancelled");
+            Json(serde_json::json!({ "cancelled": true, "status": "cancelled" })).into_response()
+        }
+        CancelOutcome::TooLate => Json(serde_json::json!({
+            "cancelled": false,
+            "status": "working",
+            "reason": "The reply already finished and is being saved."
+        }))
+        .into_response(),
+        CancelOutcome::NotRunning => Json(serde_json::json!({
+            "cancelled": false,
+            "status": state.agents.runs.snapshot(&session_id).map(|r| r.state),
+            "reason": "Nothing is running in this chat."
+        }))
+        .into_response(),
+    }
+}
+
+/// Server-Sent Events streaming endpoint for chat replies (`POST /api/sessions/{id}/messages/stream`).
+/// Emits `snapshot`, `meta`, `delta`, then one of `done` / `error` / `cancelled`; enforces Local Only,
+/// egress and budget caps; reports honest `ttft_source` labels. The run belongs to the gateway
+/// (#55): a client disconnect only drops this subscriber; `POST /sessions/{id}/cancel` stops it,
+/// and `GET /sessions/{id}/attach` resumes watching from a cursor.
 async fn send_message_stream(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -771,6 +1007,23 @@ async fn send_message_stream(
         return refusal;
     }
 
+    // One run per session: reserve before the user message is stored.
+    let hub = state.agents.runs.clone();
+    let epoch = match hub.begin(&session_id) {
+        Ok(e) => e,
+        Err(busy) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "This chat is still working on a reply. Wait for it, or press Stop first.",
+                    "status": "working",
+                    "cursor": format!("{}:0", busy.epoch),
+                })),
+            )
+                .into_response()
+        }
+    };
+
     let user_event = match state.db.append_event(
         &session_id,
         "user",
@@ -781,6 +1034,7 @@ async fn send_message_stream(
     ) {
         Ok(e) => e,
         Err(e) => {
+            hub.abandon(&session_id, &epoch);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": e.to_string() })),
@@ -796,6 +1050,7 @@ async fn send_message_stream(
         {
             Ok(v) => v,
             Err(e) => {
+                hub.abandon(&session_id, &epoch);
                 let _ = state.db.update_session_status(&session_id, "error");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -808,6 +1063,7 @@ async fn send_message_stream(
     if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
         if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
             if spent_usd >= cap_usd {
+                hub.abandon(&session_id, &epoch);
                 let _ = state.db.update_session_status(&session_id, "idle");
                 return (
                     StatusCode::PAYMENT_REQUIRED,
@@ -839,43 +1095,46 @@ async fn send_message_stream(
         context_limit,
     };
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
-    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let completed_bg = completed.clone();
+    // Subscribe this response before the task starts so it sees every frame.
+    let attachment = match hub.attach(&session_id, Some(&Cursor { epoch: epoch.clone(), seq: 0 })) {
+        Some(a) => a,
+        None => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "run registry lost the new run" })),
+            )
+                .into_response()
+        }
+    };
     let db_bg = state.db.clone();
     let vault_bg = state.vault.clone();
     let sid_bg = session_id.clone();
+    let hub_bg = hub.clone();
+    let epoch_bg = epoch.clone();
 
     let handle = tokio::spawn(async move {
-        let _ = tx
-            .send(Ok(SseEvent::default().event("meta").data(
-                serde_json::json!({
-                    "session_id": sid_bg,
-                    "user_event": user_event,
-                    "compaction": compaction,
-                    "provider": gen_req.provider,
-                    "model": gen_req.model_id,
-                    "privacy_class": gen_req.privacy_class,
-                })
-                .to_string(),
-            )))
-            .await;
+      let emit = |event: &str, data: serde_json::Value| hub_bg.publish(&sid_bg, &epoch_bg, event, data);
+      // Producer body keeps its previous indentation so the diff stays reviewable.
+      let produce = async {
+        emit(
+            "meta",
+            serde_json::json!({
+                "session_id": sid_bg,
+                "user_event": user_event,
+                "compaction": compaction,
+                "provider": gen_req.provider,
+                "model": gen_req.model_id,
+                "privacy_class": gen_req.privacy_class,
+            }),
+        );
 
         if gen_req.privacy_class == "local_only"
             && crate::providers::is_third_party_api(&gen_req.provider)
         {
-            let msg = format!(
+            return RunOutcome::Blocked(format!(
                 "Blocked by Local Only policy: provider '{}' is a third-party API.",
                 gen_req.provider
-            );
-            let _ = db_bg.update_session_status(&sid_bg, "idle");
-            completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = tx
-                .send(Ok(SseEvent::default()
-                    .event("error")
-                    .data(serde_json::json!({ "error": msg }).to_string())))
-                .await;
-            return;
+            ));
         }
 
         // Egress canary check: never allow workspace canary token in outbound payloads
@@ -884,18 +1143,10 @@ async fn send_message_stream(
             .iter()
             .any(|m| crate::egress::contains_canary(&m.content))
         {
-            let msg = format!(
+            return RunOutcome::Blocked(format!(
                 "Blocked by egress gateway: workspace canary secret detected in outbound payload to '{}'.",
                 gen_req.provider
-            );
-            let _ = db_bg.update_session_status(&sid_bg, "idle");
-            completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = tx
-                .send(Ok(SseEvent::default()
-                    .event("error")
-                    .data(serde_json::json!({ "error": msg }).to_string())))
-                .await;
-            return;
+            ));
         }
 
         // Validate custom endpoint (SSRF/metadata/Local Only check) before any upstream request
@@ -905,14 +1156,7 @@ async fn send_message_stream(
                 ep,
                 gen_req.privacy_class == "local_only",
             ) {
-                let _ = db_bg.update_session_status(&sid_bg, "idle");
-                completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = tx
-                    .send(Ok(SseEvent::default()
-                        .event("error")
-                        .data(serde_json::json!({ "error": e.to_string() }).to_string())))
-                    .await;
-                return;
+                return RunOutcome::Blocked(e.to_string());
             }
         }
 
@@ -1025,20 +1269,16 @@ async fn send_message_stream(
                                                 }
                                                 chunk_count += 1;
                                                 full_text.push_str(delta);
-                                                if tx
-                                                    .send(Ok(SseEvent::default().event("delta").data(
-                                                        serde_json::json!({
-                                                            "delta": delta,
-                                                            "ttft_ms": ttft_ms,
-                                                            "ttft_source": "measured",
-                                                            "tok_per_sec_source": "estimated",
-                                                        })
-                                                        .to_string(),
-                                                    )))
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    return;
+                                                if !emit(
+                                                    "delta",
+                                                    serde_json::json!({
+                                                        "delta": delta,
+                                                        "ttft_ms": ttft_ms,
+                                                        "ttft_source": "measured",
+                                                        "tok_per_sec_source": "estimated",
+                                                    }),
+                                                ) {
+                                                    return RunOutcome::Cancelled;
                                                 }
                                             }
                                         }
@@ -1120,20 +1360,16 @@ async fn send_message_stream(
                             end_idx += 1;
                         }
                         let piece = &text[start_idx..end_idx];
-                        if tx
-                            .send(Ok(SseEvent::default().event("delta").data(
-                                serde_json::json!({
-                                    "delta": piece,
-                                    "ttft_ms": gen_resp.metrics.ttft_ms,
-                                    "ttft_source": ttft_src,
-                                    "tok_per_sec_source": "estimated",
-                                })
-                                .to_string(),
-                            )))
-                            .await
-                            .is_err()
-                        {
-                            return;
+                        if !emit(
+                            "delta",
+                            serde_json::json!({
+                                "delta": piece,
+                                "ttft_ms": gen_resp.metrics.ttft_ms,
+                                "ttft_source": ttft_src,
+                                "tok_per_sec_source": "estimated",
+                            }),
+                        ) {
+                            return RunOutcome::Cancelled;
                         }
                         start_idx = end_idx;
                     }
@@ -1142,9 +1378,34 @@ async fn send_message_stream(
                 Err(e) => Err(e),
             },
         };
-
         match final_res {
-            Ok(gen_resp) => {
+            Ok(r) => RunOutcome::Completed(r),
+            Err(e) => RunOutcome::Failed(e.to_string()),
+        }
+      };
+
+      let outcome = match tokio::time::timeout(RUN_WALL_CLOCK, produce).await {
+          Ok(o) => o,
+          Err(_) => RunOutcome::Failed(format!(
+              "Stopped: no finished reply after {} minutes.",
+              RUN_WALL_CLOCK.as_secs() / 60
+          )),
+      };
+
+      // Policy blocks keep the old `idle` row status; real failures `error`.
+      let fail_run = |db_status: &str, msg: String| {
+          if hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+              let _ = db_bg.update_session_status(&sid_bg, db_status);
+              hub_bg.finish(&sid_bg, &epoch_bg, RunState::Failed, "error", serde_json::json!({ "error": msg }));
+          }
+      };
+      match outcome {
+            RunOutcome::Cancelled => {}
+            RunOutcome::Completed(gen_resp) => {
+                // From here the reply is saved exactly once; Stop is too late.
+                if !hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+                    return;
+                }
                 let assistant_ev = db_bg.append_event(
                     &sid_bg,
                     "assistant",
@@ -1179,44 +1440,26 @@ async fn send_message_stream(
                 };
                 let _ = db_bg.record_usage(&usage);
                 let _ = db_bg.update_session_status(&sid_bg, "idle");
-                completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = tx
-                    .send(Ok(SseEvent::default().event("done").data(
-                        serde_json::json!({
-                            "assistant_event": assistant_ev.ok(),
-                            "metrics": gen_resp.metrics,
-                            "compaction": compaction,
-                        })
-                        .to_string(),
-                    )))
-                    .await;
+                hub_bg.finish(
+                    &sid_bg,
+                    &epoch_bg,
+                    RunState::Done,
+                    "done",
+                    serde_json::json!({
+                        "assistant_event": assistant_ev.ok(),
+                        "metrics": gen_resp.metrics,
+                        "compaction": compaction,
+                    }),
+                );
             }
-            Err(err) => {
-                let _ = db_bg.update_session_status(&sid_bg, "error");
-                completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = tx
-                    .send(Ok(SseEvent::default()
-                        .event("error")
-                        .data(serde_json::json!({ "error": err.to_string() }).to_string())))
-                    .await;
-            }
-        }
+            RunOutcome::Blocked(msg) => fail_run("idle", msg),
+            RunOutcome::Failed(msg) => fail_run("error", msg),
+      }
     });
+    hub.set_abort(&session_id, &epoch, handle.abort_handle());
 
-    let guard = AbortOnDrop {
-        handle,
-        completed,
-        db: state.db.clone(),
-        session_id,
-    };
-
-    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
-        rx.recv().await.map(|item| (item, (rx, guard)))
-    });
-
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    let status = if hub.is_working(&session_id) { "working" } else { "idle" };
+    run_sse_response(hub, session_id, status, attachment)
 }
 
 async fn manual_compact(
@@ -5001,54 +5244,139 @@ mod security_tests {
         assert!(canary_str.contains("canary"), "expected canary block message: {}", canary_str);
     }
 
-    #[tokio::test]
-    async fn sse_stream_drop_cancels_server_generation() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // ---------- #55 session registry: runs survive the browser ----------
 
-        // Start a slow local mock OpenAI-compatible streaming server that emits one token
-        // and then hangs, so dropping the SSE client deterministically proves server-side abort.
+    /// A local OpenAI-compatible streaming provider the test controls: it
+    /// sends delta "A" at once, then waits for `release` before sending "B",
+    /// "C" and the end of the stream. `closed_early` is set if the gateway
+    /// drops the upstream connection before release (a real abort).
+    struct FakeProvider {
+        addr: std::net::SocketAddr,
+        release: Arc<tokio::sync::Notify>,
+        closed_early: Arc<std::sync::atomic::AtomicBool>,
+        request: Arc<std::sync::Mutex<String>>,
+    }
+
+    async fn fake_provider() -> FakeProvider {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let upstream_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let upstream_aborted_bg = upstream_aborted.clone();
-        let received_body = Arc::new(std::sync::Mutex::new(String::new()));
-        let received_body_bg = received_body.clone();
-
+        let release = Arc::new(tokio::sync::Notify::new());
+        let closed_early = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let request = Arc::new(std::sync::Mutex::new(String::new()));
+        let (release_bg, closed_bg, request_bg) = (release.clone(), closed_early.clone(), request.clone());
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                *received_body_bg.lock().unwrap() =
-                    String::from_utf8_lossy(&buf[..n]).to_string();
-                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-                let _ = sock.write_all(headers.as_bytes()).await;
-                let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
-                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
-                let _ = sock.write_all(chunk.as_bytes()).await;
-                let _ = sock.flush().await;
-                // Wait for client disconnect (server-side abort drops the TCP socket)
-                let mut probe = [0u8; 16];
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    sock.read(&mut probe),
-                )
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *request_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let chunk = |s: &str| format!("{:x}\r\n{}\r\n", s.len(), s);
+            let frame = |t: &str| chunk(&format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n", t));
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
                 .await;
-                upstream_aborted_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = sock.write_all(frame("A").as_bytes()).await;
+            let _ = sock.flush().await;
+            let mut probe = [0u8; 16];
+            tokio::select! {
+                _ = release_bg.notified() => {}
+                r = sock.read(&mut probe) => {
+                    if matches!(r, Ok(0) | Err(_)) {
+                        closed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    return;
+                }
             }
+            for t in ["B", "C"] {
+                let _ = sock.write_all(frame(t).as_bytes()).await;
+            }
+            let _ = sock.write_all(chunk("data: [DONE]\n\n").as_bytes()).await;
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+            let _ = sock.flush().await;
         });
+        FakeProvider { addr, release, closed_early, request }
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_state(dir.path());
-        let db = state.db.clone();
-        let app = build_router(state);
+    #[derive(Debug)]
+    struct Sse_ {
+        id: Option<String>,
+        event: String,
+        data: serde_json::Value,
+    }
 
+    fn parse_sse(raw: &str) -> Vec<Sse_> {
+        raw.replace("\r\n", "\n")
+            .split("\n\n")
+            .filter_map(|block| {
+                let (mut id, mut event, mut data) = (None, String::from("message"), String::new());
+                for line in block.lines() {
+                    if let Some(v) = line.strip_prefix("id:") {
+                        id = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("event:") {
+                        event = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        data.push_str(v.trim());
+                    }
+                }
+                if data.is_empty() {
+                    return None;
+                }
+                Some(Sse_ { id, event, data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null) })
+            })
+            .collect()
+    }
+
+    /// Read an SSE body until `done(events)` holds or the body ends.
+    async fn read_sse_until(body: &mut Body, buf: &mut String, done: impl Fn(&[Sse_]) -> bool) -> Vec<Sse_> {
+        use http_body_util::BodyExt;
+        loop {
+            let evs = parse_sse(buf);
+            if done(&evs) {
+                return evs;
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await {
+                Ok(Some(Ok(f))) => {
+                    if let Some(d) = f.data_ref() {
+                        buf.push_str(&String::from_utf8_lossy(d));
+                    }
+                }
+                Ok(_) => return parse_sse(buf),
+                Err(_) => panic!("timed out waiting for SSE; got so far: {}", buf),
+            }
+        }
+    }
+
+    async fn read_sse_to_end(body: &mut Body) -> Vec<Sse_> {
+        let mut buf = String::new();
+        read_sse_until(body, &mut buf, |_| false).await
+    }
+
+    fn deltas(evs: &[Sse_]) -> String {
+        evs.iter()
+            .filter(|e| e.event == "delta")
+            .map(|e| e.data["delta"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn count(evs: &[Sse_], name: &str) -> usize {
+        evs.iter().filter(|e| e.event == name).count()
+    }
+
+    fn authed_get(uri: &str) -> Request<Body> {
+        Request::get(uri)
+            .header("authorization", format!("Bearer {}", TOKEN))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn new_ollama_session(app: &Router) -> String {
         let (_, sess) = send(
-            &app,
+            app,
             authed_json(
                 "POST",
                 "/api/sessions",
                 serde_json::json!({
-                    "title": "sse-cancel",
+                    "title": "registry",
                     "provider": "ollama",
                     "model_id": "llama3",
                     "privacy_class": "local_only"
@@ -5056,40 +5384,257 @@ mod security_tests {
             ),
         )
         .await;
-        let sid = sess["id"].as_str().unwrap().to_string();
+        sess["id"].as_str().unwrap().to_string()
+    }
 
+    /// Start a streamed reply against the fake provider and read up to the
+    /// first delta. Returns the open response body and that delta's cursor.
+    async fn start_stream(app: &Router, sid: &str, fp: &FakeProvider, text: &str) -> (Body, Option<String>) {
         let resp = app
+            .clone()
             .oneshot(authed_json(
                 "POST",
                 &format!("/api/sessions/{}/messages/stream", sid),
                 serde_json::json!({
-                    "text": "my key is sk-ant-api03-1234567890abcdef1234567890abcdef please cancel",
+                    "text": text,
                     "provider": "ollama",
                     "model_id": "llama3",
-                    "endpoint": format!("http://{}", addr),
+                    "endpoint": format!("http://{}", fp.addr),
                     "privacy_class": "local_only"
                 }),
             ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        // Allow the upstream request to start and stream first frame, then drop SSE response.
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        drop(resp);
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let mut body = resp.into_body();
+        let mut buf = String::new();
+        let evs = read_sse_until(&mut body, &mut buf, |e| count(e, "delta") >= 1).await;
+        let first = evs.iter().find(|e| e.event == "delta").unwrap();
+        assert_eq!(first.data["delta"], "A");
+        (body, first.id.clone())
+    }
 
-        // Strictly assert session status is "cancelled" (never "idle") — proves server abort!
-        let updated = db.get_session(&sid).unwrap().unwrap();
-        assert_eq!(updated.status, "cancelled");
+    async fn run_status(app: &Router, sid: &str) -> serde_json::Value {
+        send(app, authed_get(&format!("/api/sessions/{}/run", sid))).await.1
+    }
+
+    async fn wait_for_run_state(app: &Router, sid: &str, want: &str) -> serde_json::Value {
+        for _ in 0..100 {
+            let v = run_status(app, sid).await;
+            if v["run"]["state"] == want {
+                return v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("run never reached state {}: {}", want, run_status(app, sid).await);
+    }
+
+    fn assistant_texts(db: &Database, sid: &str) -> Vec<String> {
+        db.list_events_since(sid, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.actor_kind == "assistant")
+            .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// Acceptance: "reattach after browser close".
+    #[tokio::test]
+    async fn reattach_after_browser_close_delivers_rest_exactly_once() {
+        let fp = fake_provider().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let sid = new_ollama_session(&app).await;
+
+        let (body, cursor) = start_stream(&app, &sid, &fp, "hello").await;
+        drop(body); // the browser closes
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        // Checked first so this fails on the old disconnect-aborts behaviour,
+        // not merely on the new routes being absent.
+        assert!(!fp.closed_early.load(std::sync::atomic::Ordering::SeqCst), "upstream must keep going");
+        assert_eq!(db.get_session(&sid).unwrap().unwrap().status, "running");
+        let cursor = cursor.expect("delta frames carry an id cursor");
+        let st = run_status(&app, &sid).await;
+        assert_eq!(st["status"], "working", "closing the client must not end the run: {}", st);
+
+        // One run per session.
+        let (code, _) = send(
+            &app,
+            authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({ "text": "again", "provider": "ollama", "model_id": "llama3", "privacy_class": "local_only" }),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+
+        let resp = app
+            .clone()
+            .oneshot(authed_get(&format!("/api/sessions/{}/attach?cursor={}", sid, cursor)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let mut buf = String::new();
+        let evs = read_sse_until(&mut body, &mut buf, |e| count(e, "snapshot") == 1).await;
+        assert_eq!(evs[0].data["status"], "working");
+        assert_eq!(evs[0].data["reset"], false);
+
+        fp.release.notify_one();
+        let evs = read_sse_until(&mut body, &mut buf, |e| count(e, "done") == 1).await;
+        assert_eq!(deltas(&evs), "BC", "remaining deltas exactly once: {:?}", evs);
+        assert_eq!(count(&evs, "reset"), 0);
+        assert_eq!(evs.last().unwrap().event, "done");
+        let rest = read_sse_to_end(&mut body).await;
+        assert!(rest.is_empty(), "stream ends after done: {:?}", rest);
+
+        assert_eq!(assistant_texts(&db, &sid), vec!["ABC".to_string()]);
+        let st = run_status(&app, &sid).await;
+        assert_eq!(st["run"]["state"], "done");
+        assert_eq!(st["status"], "idle", "watched to the end, so seen: {}", st);
+        assert_eq!(db.get_session(&sid).unwrap().unwrap().status, "idle");
+    }
+
+    #[tokio::test]
+    async fn attach_after_completion_and_stale_epoch() {
+        let fp = fake_provider().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let sid = new_ollama_session(&app).await;
+
+        let (body, cursor) = start_stream(&app, &sid, &fp, "hello").await;
+        let cursor = cursor.expect("delta frames carry an id cursor");
+        drop(body);
+        fp.release.notify_one();
+        let st = wait_for_run_state(&app, &sid, "done").await;
+        assert_eq!(st["status"], "done", "finished while nobody watched = unseen: {}", st);
+
+        // Last-Event-ID works like ?cursor=.
+        let req = Request::get(format!("/api/sessions/{}/attach", sid))
+            .header("authorization", format!("Bearer {}", TOKEN))
+            .header("last-event-id", cursor.clone())
+            .body(Body::empty())
+            .unwrap();
+        let mut body = app.clone().oneshot(req).await.unwrap().into_body();
+        let evs = read_sse_to_end(&mut body).await;
+        assert_eq!(deltas(&evs), "BC");
+        assert_eq!(count(&evs, "done"), 1);
+        assert_eq!(run_status(&app, &sid).await["status"], "idle");
+
+        // No cursor: the whole run is replayed.
+        let mut body = app
+            .clone()
+            .oneshot(authed_get(&format!("/api/sessions/{}/attach", sid)))
+            .await
+            .unwrap()
+            .into_body();
+        let evs = read_sse_to_end(&mut body).await;
+        assert_eq!(deltas(&evs), "ABC");
+        assert_eq!(count(&evs, "meta"), 1);
+        assert_eq!(count(&evs, "done"), 1);
+
+        // Stale epoch (e.g. from before a restart): reset, no replay.
+        let mut body = app
+            .clone()
+            .oneshot(authed_get(&format!("/api/sessions/{}/attach?cursor=0123456789ab:2", sid)))
+            .await
+            .unwrap()
+            .into_body();
+        let evs = read_sse_to_end(&mut body).await;
+        assert_eq!(count(&evs, "reset"), 1, "{:?}", evs);
+        assert_eq!(deltas(&evs), "");
+        let reset = evs.iter().find(|e| e.event == "reset").unwrap();
+        assert_eq!(reset.data["run"]["partial_text"], "ABC");
+        assert_eq!(reset.id.as_deref(), st["run"]["cursor"].as_str());
+
+        // Malformed cursor is a client error, not a silent replay.
+        let (code, _) = send(&app, authed_get(&format!("/api/sessions/{}/attach?cursor=nonsense", sid))).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(assistant_texts(&db, &sid).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_cancel_stops_the_provider_task() {
+        let fp = fake_provider().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let sid = new_ollama_session(&app).await;
+
+        let secret = "my key is sk-ant-api03-1234567890abcdef1234567890abcdef please stop";
+        let (mut body, _) = start_stream(&app, &sid, &fp, secret).await;
+        let (code, v) = send(&app, authed_json("POST", &format!("/api/sessions/{}/cancel", sid), serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["cancelled"], true, "{}", v);
+
+        let evs = read_sse_to_end(&mut body).await;
+        assert_eq!(count(&evs, "cancelled"), 1, "attached client is told: {:?}", evs);
+        for _ in 0..50 {
+            if fp.closed_early.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(
-            upstream_aborted.load(std::sync::atomic::Ordering::SeqCst),
-            "upstream TCP connection should have closed when SSE stream was dropped"
+            fp.closed_early.load(std::sync::atomic::Ordering::SeqCst),
+            "Stop must drop the upstream request, not leave it generating"
         );
-        // Also prove secret redaction ran on outbound local streaming payload!
-        let req_text = received_body.lock().unwrap().clone();
-        assert!(
-            !req_text.contains("sk-ant-api03-1234567890abcdef1234567890abcdef"),
-            "outbound local stream leaked raw API key!"
-        );
+        assert_eq!(db.get_session(&sid).unwrap().unwrap().status, "cancelled");
+        assert_eq!(run_status(&app, &sid).await["status"], "cancelled");
+        assert!(assistant_texts(&db, &sid).is_empty(), "a stopped reply is not saved as finished");
+
+        let (_, again) = send(&app, authed_json("POST", &format!("/api/sessions/{}/cancel", sid), serde_json::json!({}))).await;
+        assert_eq!(again["cancelled"], false);
+        // Outbound local payload is still redacted.
+        assert!(!fp.request.lock().unwrap().contains("sk-ant-api03-1234567890abcdef1234567890abcdef"));
+    }
+
+    #[tokio::test]
+    async fn registry_keeps_local_only_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let sid = new_ollama_session(&app).await;
+
+        let mut body = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "secret plans",
+                    "provider": "gemini",
+                    "model_id": "gemini-3.5-flash-lite",
+                    "privacy_class": "api_ok"
+                }),
+            ))
+            .await
+            .unwrap()
+            .into_body();
+        let evs = read_sse_to_end(&mut body).await;
+        let err = evs.iter().find(|e| e.event == "error").expect("blocked");
+        assert!(err.data["error"].as_str().unwrap().contains("Local Only"), "{:?}", err);
+        assert_eq!(deltas(&evs), "");
+
+        let st = run_status(&app, &sid).await;
+        assert_eq!(st["status"], "failed", "{}", st);
+        // Re-attaching replays the refusal; it never turns into a reply.
+        let mut body = app
+            .clone()
+            .oneshot(authed_get(&format!("/api/sessions/{}/attach", sid)))
+            .await
+            .unwrap()
+            .into_body();
+        let evs = read_sse_to_end(&mut body).await;
+        assert_eq!(count(&evs, "error"), 1);
+        assert!(assistant_texts(&db, &sid).is_empty());
     }
 }

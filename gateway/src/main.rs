@@ -66,6 +66,13 @@ async fn main() -> anyhow::Result<()> {
     // gateway process that did not shut down cleanly.
     sandbox::init_sandbox_cleanup(&cfg.data_dir);
     let db = Database::open(&cfg.db_path)?;
+    // Chat runs live in memory (#55); a row still `running` is from a
+    // gateway that stopped mid-reply.
+    match db.fail_stale_running_sessions() {
+        Ok(n) if n > 0 => tracing::warn!(sessions = n, "Marked chat runs interrupted by the last shutdown as failed"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "Could not sweep stale running sessions"),
+    }
     let durable = DurableStore::open(&cfg.db_path)?;
     let superbot = SuperBotStore::open(&cfg.db_path)?;
     let collab = CollabStore::open(&cfg.db_path)?;
