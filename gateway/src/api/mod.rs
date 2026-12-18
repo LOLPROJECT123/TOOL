@@ -139,6 +139,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hardening/audit", get(hardening_audit))
         // Live Pricing Catalog (400+ models), Verifier-Gated Cascade & Harness Engine (Pi/OMP/DeepSeek/MiniMax/T3Code/Orca)
         .route("/pricing/catalog", get(get_pricing_catalog))
+        .route("/catalog/v2", get(get_catalog_v2))
         .route("/pricing/sync", post(sync_pricing_catalog))
         .route("/cascade/solve", post(cascade_solve))
         .route("/harness/engine", get(get_harness_engine_status))
@@ -1775,6 +1776,44 @@ async fn hardening_audit(State(state): State<AppState>) -> impl IntoResponse {
 struct PricingQuery {
     q: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogV2Query {
+    include_blocked: Option<bool>,
+    quant: Option<String>,
+    kv_type: Option<String>,
+    ctx: Option<usize>,
+}
+
+async fn get_catalog_v2(
+    State(state): State<AppState>,
+    Query(q): Query<CatalogV2Query>,
+) -> impl IntoResponse {
+    let report = state.discovery.read().unwrap().clone();
+    let usable_vram = report
+        .as_ref()
+        .map(|r| r.recommendations.usable_compute_gb)
+        .unwrap_or(16.0)
+        .max(4.0);
+    let mem_bw = report
+        .as_ref()
+        .map(|r| r.recommendations.est_memory_bandwidth_gbps)
+        .unwrap_or(200.0)
+        .max(50.0);
+    let entries = crate::catalog::query_catalog_v2(
+        q.include_blocked.unwrap_or(false),
+        usable_vram,
+        mem_bw,
+        q.quant.as_deref().unwrap_or("Q4_K_M"),
+        q.kv_type.as_deref().unwrap_or("q8_0"),
+        q.ctx.unwrap_or(8192),
+    );
+    Json(serde_json::json!({
+        "usable_vram_gb": usable_vram,
+        "est_memory_bandwidth_gbps": mem_bw,
+        "entries": entries,
+    }))
 }
 
 async fn get_pricing_catalog(
