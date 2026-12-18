@@ -13,14 +13,14 @@
 | License (SPDX) | **`AGPL-3.0`** (strong network copyleft — cannot be statically/dynamically linked or copied into Apache-2.0 `harnessd`) |
 | GitHub Stars | 10,502 |
 | Last Pushed | `2026-12-18T05:09:13Z` (actively maintained) |
-| Native Host Size | ~0.5 MB (~0.49 MB Windows, ~0.52 MB macOS, ~293 KB Linux/Omarchy) |
-| Transport / Protocol | Peer-to-peer **WebRTC** (hardware-accelerated HEVC/H.264, up to 120 fps) to any standard web browser over LAN or Tailscale (WireGuard) |
+| Native Host Size | ~0.5 MB vendor-reported (~0.49 MB Windows, ~0.52 MB macOS, ~293 KB Linux/Omarchy) |
+| Transport / Protocol | Peer-to-peer **WebRTC** (hardware-accelerated HEVC/H.264, up to 120 fps vendor-reported) to any standard web browser over LAN or Tailscale (WireGuard) |
 
 ## 2. Transport Comparison (Including Flight-Wi-Fi Conditions)
 
 | Transport | License | Binary / Client | Protocol | Sourced Latency / Flight-Wi-Fi Behavior (300–700 ms RTT, 0.5–3 Mbps, 2–5% loss) | Security & Local-First Model |
 |---|---|---|---|---|---|
-| **TailRemote** (`LewisOrton/tailremote`) | `AGPL-3.0` | ~0.5 MB native C host; browser viewer (0 install) | WebRTC (UDP/SRTP + HW HEVC/H.264) over LAN/Tailscale | LAN: single-digit ms (unmeasured here; sourced from repo docs). Flight Wi-Fi: UDP WebRTC avoids TCP head-of-line blocking and adapts bitrate smoothly; HEVC requires ~30–50% less bandwidth than H.264, though high RTT still affects interactive cursor feel. | DTLS-SRTP + WireGuard/Tailscale mesh; no mandatory cloud relay. **AGPL-3.0 blocks direct code reuse.** |
+| **TailRemote** (`LewisOrton/tailremote`) | `AGPL-3.0` | ~0.5 MB native C host (vendor-reported); browser viewer (0 install) | WebRTC (UDP/SRTP + HW HEVC/H.264) over LAN/Tailscale | LAN: single-digit ms (vendor-reported; not independently measured here). Flight Wi-Fi: UDP WebRTC avoids TCP head-of-line blocking and adapts bitrate smoothly; HEVC requires ~30–50% less bandwidth than H.264, though high RTT still affects interactive cursor feel. | DTLS-SRTP + WireGuard/Tailscale mesh; no mandatory cloud relay. **AGPL-3.0 blocks direct code reuse.** |
 | **Native WebRTC in Rust (`webrtc-rs` / `str0m` + HW encode)** | `MIT` / `Apache-2.0` | Built into `harnessd`; browser PWA viewer (0 install) | WebRTC (UDP/SRTP + H.264/VP8/AV1) | Same UDP congestion control (GCC) advantage as TailRemote on lossy flight Wi-Fi; can drop to 5–15 fps / 300–800 kbps for agent supervision without TCP stalls. | Full Harness bearer auth, Local Only lock, single-use approval gates, zero third-party relays on LAN/Tailscale. |
 | **Apache Guacamole** | `Apache-2.0` | Heavy (Java servlet + `guacd` C daemon + RDP/VNC server) | Custom HTTP/WebSocket tunnel over TCP | TCP-based: suffers head-of-line blocking under 2–5% packet loss on flight Wi-Fi, though aggressive PNG/WebP tile compression handles static UIs at low bandwidth. | Self-hosted, Apache-2.0, but operationally heavy for a local-first single-binary daemon. |
 | **noVNC (RFB over WebSocket)** | `MPL-2.0` | Requires external VNC server + `websockify` | RFB over WebSocket (TCP) | High bandwidth on motion; TCP head-of-line stalls on flight Wi-Fi; poor mobile/HiDPI ergonomics. | Weak default auth unless wrapped in SSH/Tailscale/Harness auth. |
@@ -40,4 +40,4 @@
 - **Adopt the TailRemote architectural pattern cleanly in Apache-2.0 Rust** when implementing real screen takeover:
   - Browser-native **WebRTC** viewer inside `web/` (zero client install, works on desktop/iOS/Android PWAs).
   - Pure-Rust WebRTC (`str0m` or `webrtc-rs`, MIT/Apache-2.0) in `gateway/` with a low-bandwidth "flight Wi-Fi" preset (e.g., 5–10 fps, 500 kbps cap, keyframe-on-change) and LAN/Tailscale-only ICE candidates under Local Only mode.
-- **Optional short-term escape hatch:** Document `TailRemote` as an external, user-installed sidecar over Tailscale for users who want 120 fps remote desktop today outside `harnessd`.
+- **Optional short-term escape hatch:** Document `TailRemote` as an external, user-installed sidecar over Tailscale for users who want high-refresh (120 fps vendor-reported) remote desktop today outside `harnessd`.
