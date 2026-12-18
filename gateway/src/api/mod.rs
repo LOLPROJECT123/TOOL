@@ -77,6 +77,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
+        .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
         .route("/providers/key", post(set_provider_key))
@@ -251,6 +252,7 @@ async fn get_discovery(State(state): State<AppState>) -> impl IntoResponse {
     let model_dir = state.config.data_dir.join("models");
     let report = discover_system(&model_dir, &state.vault.configured_providers()).await;
     *state.discovery.write().unwrap() = Some(report.clone());
+    observe_model_files_in_background(&state, &report);
     Json(report).into_response()
 }
 
@@ -258,7 +260,90 @@ async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
     let model_dir = state.config.data_dir.join("models");
     let report = discover_system(&model_dir, &state.vault.configured_providers()).await;
     *state.discovery.write().unwrap() = Some(report.clone());
+    observe_model_files_in_background(&state, &report);
     Json(report).into_response()
+}
+
+// ---------- Issue #18: local model file integrity ----------
+
+/// Hash every GGUF file discovery found, off the request path (multi-GB
+/// files take a while). First sightings are recorded as unverified; files
+/// whose contents changed are marked changed.
+fn observe_model_files_in_background(state: &AppState, report: &SystemDiscoveryReport) {
+    let paths: Vec<std::path::PathBuf> = report
+        .local_models
+        .iter()
+        .filter(|m| m.format == "GGUF")
+        .map(|m| std::path::PathBuf::from(&m.path_or_ref))
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        for p in paths {
+            if let Err(e) = crate::model_integrity::observe(&db, &p) {
+                tracing::warn!(path = %p.display(), error = %e, "model integrity check failed");
+            }
+        }
+    });
+}
+
+/// Refuse a chat request that names a local model file which failed its
+/// integrity check (changed, mismatched hash, or not GGUF). The refusal is
+/// audit-logged by `gate_chat_request`.
+fn model_integrity_refusal(state: &AppState, session_id: &str, model_ids: &[&str]) -> Option<axum::response::Response> {
+    crate::model_integrity::gate_chat_request(&state.db, session_id, model_ids)
+        .err()
+        .map(|reason| {
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": reason, "type": "model_integrity" })),
+            )
+                .into_response()
+        })
+}
+
+async fn list_model_integrity(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_model_files() {
+        Ok(rows) => Json(serde_json::json!({
+            "files": rows,
+            "note": "The gateway hashes GGUF files it can see and refuses chat requests that name a file whose contents changed. It does not load models itself, so this is not verification at load time, and there is no signature checking."
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelIntegrityReq {
+    path: String,
+    action: String, // verify | accept | expect
+    sha256: Option<String>,
+}
+
+async fn update_model_integrity(
+    State(state): State<AppState>,
+    Json(req): Json<ModelIntegrityReq>,
+) -> impl IntoResponse {
+    let path = std::path::PathBuf::from(req.path.trim());
+    let is_gguf = path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false);
+    if !is_gguf || !path.is_file() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "path must be an existing .gguf file" }))).into_response();
+    }
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || match req.action.as_str() {
+        "verify" => crate::model_integrity::observe(&db, &path),
+        "accept" => crate::model_integrity::accept_current(&db, &path),
+        "expect" => crate::model_integrity::set_expected_hash(&db, &path, req.sha256.as_deref().unwrap_or("")),
+        _ => Err(anyhow::anyhow!("action must be verify, accept, or expect")),
+    })
+    .await;
+    match res {
+        Ok(Ok(rec)) => Json(rec).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -475,6 +560,9 @@ async fn send_message(
     );
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
+    if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
+        return refusal;
+    }
 
     // 1. Persist user message immediately (background execution continues even if client disconnects)
     let user_event = match state.db.append_event(
@@ -784,6 +872,10 @@ async fn teams_run(
     Json(mut req): Json<TeamProjectRequest>,
 ) -> impl IntoResponse {
     req.privacy_class = crate::privacy::effective(&state.db, &[&req.privacy_class]);
+    let team_models: Vec<&str> = req.participants.iter().map(|p| p.model_id.as_str()).collect();
+    if let Some(refusal) = model_integrity_refusal(&state, "teams_run", &team_models) {
+        return refusal;
+    }
     let usable_gb = state
         .discovery
         .read()
@@ -827,6 +919,9 @@ async fn benchmark_run(
         &state.db,
         &[req.privacy_class.as_deref().unwrap_or("local_only")],
     ));
+    if let Some(refusal) = model_integrity_refusal(&state, "benchmark_run", &[req.model_id.as_deref().unwrap_or("")]) {
+        return refusal;
+    }
     match run_matched_budget_benchmark(&req, &state.vault).await {
         Ok(rep) => {
             let payload = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
@@ -1282,6 +1377,14 @@ async fn openai_v1_chat_completions(
         .clone()
         .unwrap_or_else(|| infer_provider_from_model(&req.model));
 
+    if let Err(reason) = crate::model_integrity::gate_chat_request(&state.db, "openai_v1", &[&req.model]) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": { "message": reason, "type": "model_integrity" } })),
+        )
+            .into_response();
+    }
+
     // Enforce per-provider $5 spend cap on proxied external apps too
     if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
         if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
@@ -1478,6 +1581,10 @@ async fn cascade_solve(
         &state.db,
         &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
     );
+
+    if let Some(refusal) = model_integrity_refusal(&state, "cascade_solve", &[&fast_model, &strong_model]) {
+        return refusal;
+    }
 
     // Enforce $5 budget caps before dispatch
     for p in [&fast_prov, &strong_prov] {
@@ -2611,6 +2718,8 @@ async fn execute_bot_turn(
             0.0,
         ));
     }
+
+    crate::model_integrity::gate_chat_request(&state.db, &bot.id, &[&bot.model])?;
 
     let prompt = format!(
         "You are {}, a teammate Bot inside Harness (SuperBot mode).\nYour job: {}\nYour saved plain-file memory:\n{}\nYour scheduled routines:\n{}\n\nRespond clearly in plain English (Gemini style). If the user asks what you remember, list your saved memories cleanly.\n\nUser message:\n{}",
@@ -3818,6 +3927,153 @@ mod security_tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Issue #18: every chat path refuses a request naming a local GGUF file
+    /// whose contents changed since the gateway recorded it, and logs it.
+    #[tokio::test]
+    async fn chat_paths_refuse_changed_model_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let superbot = state.superbot.clone();
+        let app = build_router(state);
+
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let good = models.join("good-q4.gguf");
+        let bad = models.join("tampered-q4.gguf");
+        std::fs::write(&good, b"GGUF\x03\x00\x00\x00good-weights").unwrap();
+        std::fs::write(&bad, b"GGUF\x03\x00\x00\x00orig-weights").unwrap();
+
+        // Recorded through the owner endpoint (discovery does the same in the background).
+        for p in [&good, &bad] {
+            let (st, rec) = send(
+                &app,
+                authed_json("POST", "/api/models/integrity", serde_json::json!({ "path": p, "action": "verify" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{}", rec);
+            assert_eq!(rec["status"], "unverified");
+        }
+        // Tamper (same length) and re-check.
+        std::fs::write(&bad, b"GGUF\x03\x00\x00\x00EVIL-weights").unwrap();
+        let (_, rec) = send(
+            &app,
+            authed_json("POST", "/api/models/integrity", serde_json::json!({ "path": bad, "action": "verify" })),
+        )
+        .await;
+        assert_eq!(rec["status"], "changed", "{}", rec);
+        let (_, listing) = send(&app, authed_json("GET", "/api/models/integrity", serde_json::Value::Null)).await;
+        assert_eq!(listing["files"].as_array().unwrap().len(), 2);
+
+        let refused = |body: &serde_json::Value| body.to_string().contains("integrity check");
+
+        // Session chat
+        let s = db
+            .create_session("s", "local_only", "file:tampered-q4.gguf", "llamacpp", "Auto", "Simple", "native")
+            .unwrap();
+        let (st, body) = send(
+            &app,
+            authed_json("POST", &format!("/api/sessions/{}/messages", s.id), serde_json::json!({ "text": "hi" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{}", body);
+        assert!(refused(&body));
+        // The unchanged file is not refused by the integrity gate.
+        let (_, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages", s.id),
+                serde_json::json!({ "text": "hi", "model_id": "good-q4", "provider": "local_builtin" }),
+            ),
+        )
+        .await;
+        assert!(!refused(&body), "unchanged file was refused: {}", body);
+
+        // /v1 proxy
+        let (st, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/v1/chat/completions",
+                serde_json::json!({ "model": "tampered-q4.gguf", "provider": "llamacpp", "messages": [{ "role": "user", "content": "hi" }] }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(refused(&body), "v1: {}", body);
+
+        // Bot chat
+        let bot = superbot
+            .create_bot("Local", "help", None, None, None, Some("llamacpp"), Some("tampered-q4"), None)
+            .unwrap();
+        let (_, body) = send(
+            &app,
+            authed_json("POST", &format!("/api/bots/{}/messages", bot.id), serde_json::json!({ "content": "hi" })),
+        )
+        .await;
+        assert!(refused(&body), "bot: {}", body);
+
+        // Cascade
+        let (st, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/api/cascade/solve",
+                serde_json::json!({ "prompt": "p", "test_code": "", "fast_provider": "llamacpp", "fast_model": "tampered-q4" }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(refused(&body), "cascade: {}", body);
+
+        // Team run
+        let (st, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/api/teams/run",
+                serde_json::json!({
+                    "task": "t", "strategy": "solo", "privacy_class": "local_only",
+                    "participants": [{ "id": "p1", "display_name": "P1", "provider": "llamacpp",
+                        "model_id": "file:tampered-q4.gguf", "role": "implementer", "muted": false }]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "teams: {}", body);
+
+        // Benchmark
+        let (st, _) = send(
+            &app,
+            authed_json("POST", "/api/benchmark/run", serde_json::json!({ "provider": "llamacpp", "model_id": "tampered-q4" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        let audits = db.list_audit_log().unwrap();
+        let blocked = audits.iter().filter(|a| a["outcome"] == "blocked_model_integrity").count();
+        assert!(blocked >= 6, "expected an audit row per refusal, got {}", blocked);
+
+        // Owner accepts the new contents: no longer refused.
+        let (_, rec) = send(
+            &app,
+            authed_json("POST", "/api/models/integrity", serde_json::json!({ "path": bad, "action": "accept" })),
+        )
+        .await;
+        assert_eq!(rec["status"], "unverified");
+        let (_, body) = send(
+            &app,
+            authed_json(
+                "POST",
+                "/v1/chat/completions",
+                serde_json::json!({ "model": "tampered-q4.gguf", "provider": "local_builtin", "messages": [{ "role": "user", "content": "hi" }] }),
+            ),
+        )
+        .await;
+        assert!(!refused(&body), "accepted file still refused: {}", body);
     }
 
     #[tokio::test]
