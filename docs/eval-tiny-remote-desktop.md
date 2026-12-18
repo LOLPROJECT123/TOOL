@@ -28,16 +28,27 @@
 
 > **Honesty note:** No live flight-Wi-Fi packet-loss benchmark was executed in this research-only PR; latency/bandwidth characteristics above are sourced from protocol properties (UDP/WebRTC GCC vs. TCP head-of-line blocking) and upstream project documentation.
 
-## 3. Security Model Considerations for Harness Screen Takeover
+## 3. Security Model & TailRemote-Specific Risks
 
+### Omitted Upstream Risks in TailRemote (Must Mitigate Before Any Pilot)
+1. **No authentication beyond tailnet membership:** TailRemote trusts any device on the same Tailscale/LAN network with no per-session user auth or bearer token — any compromised or shared tailnet peer can connect and take over the host desktop.
+2. **Plain-HTTP signaling in Headscale mode:** Signaling falls back to unencrypted HTTP when paired with self-hosted Headscale, exposing SDP/session setup to on-path inspection or tampering.
+3. **Unaudited hand-rolled C WebRTC stack:** TailRemote achieves its ~0.5 MB size via a custom, unaudited C WebRTC implementation rather than a hardened/fuzzed stack (`libwebrtc` / `str0m`), introducing memory-safety and remote-code-execution risk on network-facing parsers.
+4. **Destructive auto-update bug already shipped:** Upstream has already shipped a destructive auto-update bug; auto-updating an unverified native binary with full desktop input privileges is unacceptable.
+
+### Harness Security Invariants for Screen Takeover
 1. **Zero cloud relays in Local Only mode:** Any remote-desktop transport must bind loopback/LAN/Tailscale only when Local Only is enabled (no public STUN/TURN servers).
 2. **Approval-gated input injection:** Viewing the screen and injecting mouse/keyboard input must be separate permissions; input takeover must remain gated by Harness's single-use approval code and audit log.
 3. **Host-header & bearer auth:** WebRTC signaling (`SDP` offer/answer) must run over Harness's authenticated `/api` routes (covered by PR #9 DNS-rebinding Host check and bearer token).
 
 ## 4. Recommendation
 
-- **Do NOT vendor or link `TailRemote` or `RustDesk`** due to `AGPL-3.0` incompatibility with `Apache-2.0` `harnessd`.
-- **Adopt the TailRemote architectural pattern cleanly in Apache-2.0 Rust** when implementing real screen takeover:
+- **Do NOT vendor or link `TailRemote` or `RustDesk`** due to `AGPL-3.0` incompatibility with `Apache-2.0` `harnessd` (plus TailRemote's unaudited C WebRTC stack and lack of built-in auth).
+- **Adopt the WebRTC browser-viewer pattern cleanly in Apache-2.0 Rust** when implementing real screen takeover:
   - Browser-native **WebRTC** viewer inside `web/` (zero client install, works on desktop/iOS/Android PWAs).
-  - Pure-Rust WebRTC (`str0m` or `webrtc-rs`, MIT/Apache-2.0) in `gateway/` with a low-bandwidth "flight Wi-Fi" preset (e.g., 5–10 fps, 500 kbps cap, keyframe-on-change) and LAN/Tailscale-only ICE candidates under Local Only mode.
-- **Optional short-term escape hatch:** Document `TailRemote` as an external, user-installed sidecar over Tailscale for users who want high-refresh (120 fps vendor-reported) remote desktop today outside `harnessd`.
+  - Pure-Rust memory-safe WebRTC (`str0m` or `webrtc-rs`, MIT/Apache-2.0) in `gateway/` with a low-bandwidth "flight Wi-Fi" preset (e.g., 5–10 fps, 500 kbps cap, keyframe-on-change) and LAN/Tailscale-only ICE candidates under Local Only mode.
+- **Strict guardrails for any optional TailRemote sidecar pilot:** If tested externally as a short-term sidecar, it **must** be:
+  - **Pinned** to an exact audited release/commit with SHA-256 verification and **auto-update disabled**,
+  - **Supervised** by `harnessd` (started on demand only, killed on idle/session end),
+  - **Mesh-only** (loopback/Tailscale ACL-restricted, never public, never plain-HTTP Headscale signaling), and
+  - **Gated by Harness approvals** (never left running unsupervised with open desktop input).
