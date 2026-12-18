@@ -57,6 +57,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = GatewayConfig::default();
+    // Before any tool can run: undo sandbox permissions left by a previous
+    // gateway process that did not shut down cleanly.
+    sandbox::init_sandbox_cleanup(&cfg.data_dir);
     let db = Database::open(&cfg.db_path)?;
     let durable = DurableStore::open(&cfg.db_path)?;
     let superbot = SuperBotStore::open(&cfg.db_path)?;

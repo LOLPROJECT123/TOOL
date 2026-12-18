@@ -39,6 +39,11 @@ const HRESULT_ALREADY_EXISTS: Hresult = 0x800700B7u32 as i32;
 const SE_FILE_OBJECT: u32 = 1;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const GRANT_ACCESS: u32 = 1;
+const REVOKE_ACCESS: u32 = 4;
+const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const SDDL_REVISION_1: u32 = 1;
 const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 3;
 const TRUSTEE_IS_SID: u32 = 0;
 const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
@@ -170,6 +175,17 @@ extern "system" {
         dacl: *mut c_void,
         sacl: *mut c_void,
     ) -> u32;
+    fn GetAclInformation(acl: *mut c_void, info: *mut c_void, len: u32, class: u32) -> Bool;
+    fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> Bool;
+    fn EqualSid(a: Psid, b: Psid) -> Bool;
+    fn ConvertSidToStringSidW(sid: Psid, out: *mut *mut u16) -> Bool;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd: *mut c_void,
+        revision: u32,
+        info: u32,
+        out: *mut *mut u16,
+        out_len: *mut u32,
+    ) -> Bool;
 }
 
 #[link(name = "kernel32")]
@@ -235,91 +251,217 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// An AppContainer profile and its SID.
-///
-/// `ephemeral` profiles are deleted on drop (used by tests, so test runs do
-/// not leave profiles behind on the machine).
+/// Name prefix of every per-run profile. Crash recovery only ever touches
+/// profiles whose name is exactly this prefix plus 32 lowercase hex digits.
+pub const RUN_PREFIX: &str = "harnessd.run.";
+
+/// Fixed profile names used by earlier builds of this branch: one SID per
+/// sandbox mode, reused for every run, and its workspace ACE never removed.
+/// Removed at startup by `cleanup_legacy_profiles`.
+pub const LEGACY_NAMES: [&str; 2] = ["harnessd.sandbox.readonly", "harnessd.sandbox.workspace"];
+
+/// Serializes every DACL read-modify-write this process does. Without it,
+/// two concurrent runs can both read the same old DACL and then each write
+/// it back with only their own change, dropping the other run's grant or
+/// restoring an entry the other run had just removed.
+static ACL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn acl_lock() -> std::sync::MutexGuard<'static, ()> {
+    // A panic while holding the lock cannot leave a half-written DACL (each
+    // change is one SetNamedSecurityInfoW call), so poisoning is ignored.
+    ACL_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A fresh, unpredictable profile name: `harnessd.run.` + a random v4 UUID
+/// (122 bits from the OS random number generator).
+pub fn new_run_name() -> String {
+    format!("{}{}", RUN_PREFIX, uuid::Uuid::new_v4().simple())
+}
+
+/// True only for names `new_run_name` can produce.
+pub fn is_run_name(name: &str) -> bool {
+    name.strip_prefix(RUN_PREFIX)
+        .map(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .unwrap_or(false)
+}
+
+/// An AppContainer SID (and the profile name it is derived from).
+/// Dropping it frees the SID only; profile deletion is explicit.
 pub struct AppContainer {
     name: String,
     sid: Psid,
-    ephemeral: bool,
 }
 
 unsafe impl Send for AppContainer {}
 
+/// The security descriptor and DACL of a file or folder.
+struct Dacl {
+    sd: *mut c_void,
+    dacl: *mut c_void,
+}
+
+impl Drop for Dacl {
+    fn drop(&mut self) {
+        if !self.sd.is_null() {
+            unsafe {
+                LocalFree(self.sd);
+            }
+        }
+    }
+}
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+
+fn read_dacl(dir: &Path) -> Result<Dacl, u32> {
+    let wdir = wide(dir.as_os_str());
+    let mut d = Dacl { sd: ptr::null_mut(), dacl: ptr::null_mut() };
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wdir.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut d.dacl,
+            ptr::null_mut(),
+            &mut d.sd,
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(d)
+}
+
+/// True if `dacl` has an access-allowed or access-denied ACE (explicit or
+/// inherited) whose trustee is exactly `sid`.
+unsafe fn dacl_has_sid(dacl: *mut c_void, sid: Psid) -> bool {
+    if dacl.is_null() {
+        return false;
+    }
+    let mut info = [0u32; 3]; // ACL_SIZE_INFORMATION: AceCount, BytesInUse, BytesFree
+    if GetAclInformation(dacl, info.as_mut_ptr() as *mut c_void, 12, ACL_SIZE_INFORMATION_CLASS) == 0 {
+        return true; // unknown: let the caller attempt removal
+    }
+    for i in 0..info[0] {
+        let mut ace: *mut c_void = ptr::null_mut();
+        if GetAce(dacl, i, &mut ace) == 0 || ace.is_null() {
+            continue;
+        }
+        let ace_type = *(ace as *const u8);
+        if ace_type == ACCESS_ALLOWED_ACE_TYPE || ace_type == ACCESS_DENIED_ACE_TYPE {
+            // ACE_HEADER (4 bytes) + ACCESS_MASK (4 bytes), then the SID.
+            let ace_sid = (ace as *mut u8).add(8) as Psid;
+            if EqualSid(ace_sid, sid) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The DACL of `path` in SDDL form (used by tests and diagnostics).
+pub fn dacl_sddl(path: &Path) -> Result<String, String> {
+    let d = read_dacl(path).map_err(|e| format!("GetNamedSecurityInfoW error {}", e))?;
+    unsafe {
+        let mut out: *mut u16 = ptr::null_mut();
+        let mut len = 0u32;
+        if ConvertSecurityDescriptorToStringSecurityDescriptorW(d.sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut out, &mut len) == 0 {
+            return Err(format!("SDDL conversion failed (error {})", GetLastError()));
+        }
+        let s = from_wide_ptr(out);
+        LocalFree(out as *mut c_void);
+        Ok(s)
+    }
+}
+
+unsafe fn from_wide_ptr(p: *const u16) -> String {
+    let mut n = 0usize;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
 impl AppContainer {
-    /// Create the profile, or open it if it already exists.
-    pub fn open_or_create(name: &str, ephemeral: bool) -> Result<Self, String> {
+    /// Create a new profile. An existing profile with the same name is
+    /// refused rather than reused: run names are random, so an existing one
+    /// was not created by this run and must not be borrowed.
+    pub fn create_new(name: &str) -> Result<Self, String> {
         let wname = wide_str(name);
-        let wdesc = wide_str("harnessd sandboxed tool execution");
+        let wdesc = wide_str("harnessd sandboxed tool execution (one run)");
         let mut sid: Psid = ptr::null_mut();
         let hr = unsafe {
             CreateAppContainerProfile(wname.as_ptr(), wname.as_ptr(), wdesc.as_ptr(), ptr::null(), 0, &mut sid)
         };
         if hr == HRESULT_ALREADY_EXISTS {
-            let hr2 = unsafe { DeriveAppContainerSidFromAppContainerName(wname.as_ptr(), &mut sid) };
-            if hr2 != 0 || sid.is_null() {
-                return Err(format!("AppContainer profile '{}' exists but its SID could not be derived (HRESULT 0x{:08X}).", name, hr2 as u32));
+            if !sid.is_null() {
+                unsafe {
+                    FreeSid(sid);
+                }
             }
-        } else if hr != 0 || sid.is_null() {
+            return Err(format!("AppContainer profile '{}' already exists and was not created by this run; refusing to reuse it.", name));
+        }
+        if hr != 0 || sid.is_null() {
             return Err(format!("Could not create AppContainer profile '{}' (HRESULT 0x{:08X}).", name, hr as u32));
         }
-        Ok(Self { name: name.to_string(), sid, ephemeral })
+        Ok(Self { name: name.to_string(), sid })
     }
 
-    /// Add an inheritable ACE on `dir` for this AppContainer: read+execute,
-    /// plus write+delete when `write` is true. Existing ACEs are kept.
-    pub fn grant_dir(&self, dir: &Path, write: bool) -> Result<(), String> {
-        let wdir = wide(dir.as_os_str());
-        let mut mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-        if write {
-            mask |= FILE_GENERIC_WRITE | DELETE;
+    /// The SID Windows derives from a profile name. Works whether or not
+    /// the profile exists (the SID is a function of the name alone).
+    pub fn derive(name: &str) -> Result<Self, String> {
+        let wname = wide_str(name);
+        let mut sid: Psid = ptr::null_mut();
+        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wname.as_ptr(), &mut sid) };
+        if hr != 0 || sid.is_null() {
+            return Err(format!("Could not derive the SID of AppContainer '{}' (HRESULT 0x{:08X}).", name, hr as u32));
         }
+        Ok(Self { name: name.to_string(), sid })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The SID as text (S-1-15-2-...).
+    pub fn sid_string(&self) -> String {
         unsafe {
-            let mut old_dacl: *mut c_void = ptr::null_mut();
-            let mut sd: *mut c_void = ptr::null_mut();
-            let rc = GetNamedSecurityInfoW(
-                wdir.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut old_dacl,
-                ptr::null_mut(),
-                &mut sd,
-            );
-            if rc != 0 {
-                return Err(format!("Could not read workspace permissions for {} (error {}).", dir.display(), rc));
+            let mut out: *mut u16 = ptr::null_mut();
+            if ConvertSidToStringSidW(self.sid, &mut out) == 0 || out.is_null() {
+                return String::new();
             }
-            if old_dacl.is_null() {
-                // A null DACL lets every process, including every
-                // AppContainer, do anything there. Adding our entry would
-                // silently replace it with a restrictive ACL instead, so
-                // refuse and let the owner fix the folder.
-                LocalFree(sd);
-                return Err(format!(
-                    "The workspace {} has no access-control list (a \"null DACL\"), which lets every program read and write it. Refusing to use it as a sandbox workspace; give it normal permissions first.",
-                    dir.display()
-                ));
-            }
-            let ea = ExplicitAccessW {
-                grf_access_permissions: mask,
-                grf_access_mode: GRANT_ACCESS,
-                grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                trustee: TrusteeW {
-                    p_multiple_trustee: ptr::null_mut(),
-                    multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
-                    trustee_form: TRUSTEE_IS_SID,
-                    trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
-                    ptstr_name: self.sid as *mut u16,
-                },
-            };
+            let s = from_wide_ptr(out);
+            LocalFree(out as *mut c_void);
+            s
+        }
+    }
+
+    /// Apply one SetEntriesInAclW change for this SID to `dir`, under the
+    /// process-wide ACL lock.
+    fn modify_dacl(&self, dir: &Path, mode: u32, mask: u32, d: &Dacl) -> Result<(), String> {
+        let ea = ExplicitAccessW {
+            grf_access_permissions: mask,
+            grf_access_mode: mode,
+            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            trustee: TrusteeW {
+                p_multiple_trustee: ptr::null_mut(),
+                multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstr_name: self.sid as *mut u16,
+            },
+        };
+        let wdir = wide(dir.as_os_str());
+        unsafe {
             let mut new_dacl: *mut c_void = ptr::null_mut();
-            let rc = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
+            let rc = SetEntriesInAclW(1, &ea, d.dacl, &mut new_dacl);
             if rc != 0 {
-                LocalFree(sd);
-                return Err(format!("Could not build workspace ACL (error {}).", rc));
+                return Err(format!("Could not build the ACL for {} (error {}).", dir.display(), rc));
             }
+            // Also re-applies inheritance to everything below `dir`, so
+            // inherited copies of the entry are added or removed with it.
             let rc = SetNamedSecurityInfoW(
                 wdir.as_ptr(),
                 SE_FILE_OBJECT,
@@ -330,12 +472,58 @@ impl AppContainer {
                 ptr::null_mut(),
             );
             LocalFree(new_dacl);
-            LocalFree(sd);
             if rc != 0 {
-                return Err(format!("Could not grant the sandbox access to {} (error {}).", dir.display(), rc));
+                return Err(format!("Could not change the permissions of {} (error {}).", dir.display(), rc));
             }
         }
         Ok(())
+    }
+
+    /// Add an inheritable ACE on `dir` for this AppContainer: read+execute,
+    /// plus write+delete when `write` is true. Existing ACEs are kept.
+    pub fn grant_dir(&self, dir: &Path, write: bool) -> Result<(), String> {
+        let mut mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        if write {
+            mask |= FILE_GENERIC_WRITE | DELETE;
+        }
+        let _lock = acl_lock();
+        let d = read_dacl(dir).map_err(|rc| format!("Could not read workspace permissions for {} (error {}).", dir.display(), rc))?;
+        if d.dacl.is_null() {
+            // A null DACL lets every process, including every AppContainer,
+            // do anything there. Adding our entry would silently replace it
+            // with a restrictive ACL instead, so refuse and let the owner
+            // fix the folder.
+            return Err(format!(
+                "The workspace {} has no access-control list (a \"null DACL\"), which lets every program read and write it. Refusing to use it as a sandbox workspace; give it normal permissions first.",
+                dir.display()
+            ));
+        }
+        self.modify_dacl(dir, GRANT_ACCESS, mask, &d)
+    }
+
+    /// Remove every explicit ACE for this SID from `dir` (and, through
+    /// inheritance, the copies below it). Nothing else in the DACL changes.
+    /// Returns Ok(false) if there was nothing to remove or `dir` is gone.
+    pub fn revoke_dir(&self, dir: &Path) -> Result<bool, String> {
+        let _lock = acl_lock();
+        let d = match read_dacl(dir) {
+            Ok(d) => d,
+            Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_PATH_NOT_FOUND) => return Ok(false),
+            Err(rc) => return Err(format!("Could not read permissions of {} (error {}).", dir.display(), rc)),
+        };
+        if !unsafe { dacl_has_sid(d.dacl, self.sid) } {
+            return Ok(false);
+        }
+        self.modify_dacl(dir, REVOKE_ACCESS, 0, &d)?;
+        Ok(true)
+    }
+
+    /// True if `dir`'s DACL currently has an ACE for this SID.
+    pub fn is_granted_on(&self, dir: &Path) -> bool {
+        match read_dacl(dir) {
+            Ok(d) => unsafe { dacl_has_sid(d.dacl, self.sid) },
+            Err(_) => false,
+        }
     }
 
     /// Run `program args...` inside this AppContainer with `cwd` as the
@@ -541,18 +729,191 @@ impl Drop for AppContainer {
             if !self.sid.is_null() {
                 FreeSid(self.sid);
             }
-            if self.ephemeral {
-                let wname = wide_str(&self.name);
-                DeleteAppContainerProfile(wname.as_ptr());
-            }
         }
     }
 }
 
-/// Delete a profile by name. Returns true if Windows reported success.
+/// Delete a profile by name. Returns true if Windows reported success
+/// (Windows also reports success when there is no such profile).
 pub fn delete_profile(name: &str) -> bool {
     let wname = wide_str(name);
     unsafe { DeleteAppContainerProfile(wname.as_ptr()) == 0 }
+}
+
+const JOURNAL_HEADER: &str = "harnessd-sandbox-run v1";
+
+/// One sandboxed run's AppContainer identity, from creation to cleanup.
+///
+/// Before the profile is created, a journal entry `<name>.run` recording
+/// the workspace is written to `journal_dir`. When the scope ends (normal
+/// exit, error, timeout or panic) the workspace ACE is removed, the profile
+/// is deleted, and only then the journal entry is removed. If the gateway
+/// dies before that, `recover_stale_runs` finishes the cleanup at the next
+/// start from the journal entry.
+pub struct RunScope {
+    container: AppContainer,
+    ws: PathBuf,
+    journal_entry: PathBuf,
+    granted: bool,
+    done: bool,
+}
+
+impl RunScope {
+    /// Journal the run, then create its profile. Fails closed.
+    pub fn begin(journal_dir: &Path, name: &str, ws: &Path) -> Result<Self, String> {
+        if !is_run_name(name) {
+            return Err(format!("'{}' is not a sandbox run name", name));
+        }
+        std::fs::create_dir_all(journal_dir)
+            .map_err(|e| format!("Could not create the sandbox run journal {}: {}", journal_dir.display(), e))?;
+        let entry = journal_dir.join(format!("{}.run", name));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&entry)
+                .map_err(|e| format!("Could not record the sandbox run in {}: {}", entry.display(), e))?;
+            let body = format!("{}\n{}\n", JOURNAL_HEADER, ws.display());
+            f.write_all(body.as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|e| format!("Could not record the sandbox run in {}: {}", entry.display(), e))?;
+        }
+        match AppContainer::create_new(name) {
+            Ok(container) => Ok(Self { container, ws: ws.to_path_buf(), journal_entry: entry, granted: false, done: false }),
+            Err(e) => {
+                // Nothing of ours exists yet (an existing profile is not ours).
+                let _ = std::fs::remove_file(&entry);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn container(&self) -> &AppContainer {
+        &self.container
+    }
+
+    /// Grant the workspace to this run's SID.
+    pub fn grant(&mut self, write: bool) -> Result<(), String> {
+        // Marked first: if the call fails part-way, cleanup still checks
+        // for (and removes) an entry.
+        self.granted = true;
+        self.container.grant_dir(&self.ws, write)
+    }
+
+    /// Remove the ACE, delete the profile, then drop the journal entry.
+    /// Idempotent. On error the journal entry is kept for the next start.
+    pub fn finish(&mut self) -> Result<(), String> {
+        if self.done {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        if self.granted {
+            if let Err(e) = self.container.revoke_dir(&self.ws) {
+                errors.push(e);
+            }
+        }
+        if !delete_profile(&self.container.name) {
+            errors.push(format!("Could not delete AppContainer profile '{}'.", self.container.name));
+        }
+        if !errors.is_empty() {
+            return Err(errors.join(" "));
+        }
+        let _ = std::fs::remove_file(&self.journal_entry);
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for RunScope {
+    fn drop(&mut self) {
+        if let Err(e) = self.finish() {
+            tracing::warn!(error = %e, "Sandbox cleanup incomplete; it will be retried at the next gateway start");
+        }
+    }
+}
+
+/// Finish cleanup for runs a previous gateway process did not complete
+/// (crash, kill, power loss). Only journal entries named
+/// `harnessd.run.<32 hex>.run` with the expected header are acted on; for
+/// each, the ACEs for that exact SID are removed from the recorded folder,
+/// the profile is deleted, and the entry is removed. Anything else in the
+/// journal folder, other ACEs, and other profiles are left alone.
+///
+/// Must be called before this process starts any run that uses
+/// `journal_dir`. Returns one line per action, for the log.
+pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
+    let mut log = Vec::new();
+    let Ok(rd) = std::fs::read_dir(journal_dir) else { return log };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = fname.strip_suffix(".run") else { continue };
+        if !is_run_name(name) || !path.is_file() {
+            continue;
+        }
+        let body = match std::fs::read_to_string(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                log.push(format!("{}: unreadable journal entry, left in place ({})", name, e));
+                continue;
+            }
+        };
+        let mut lines = body.lines();
+        let (Some(JOURNAL_HEADER), Some(ws)) = (lines.next(), lines.next()) else {
+            log.push(format!("{}: journal entry not in the expected format, left in place", name));
+            continue;
+        };
+        let ws = PathBuf::from(ws);
+        let container = match AppContainer::derive(name) {
+            Ok(c) => c,
+            Err(e) => {
+                log.push(format!("{}: {}", name, e));
+                continue;
+            }
+        };
+        let revoked = container.revoke_dir(&ws);
+        let deleted = delete_profile(name);
+        match (&revoked, deleted) {
+            (Ok(r), true) => {
+                let _ = std::fs::remove_file(&path);
+                log.push(format!("{}: cleaned up (workspace entry {})", name, if *r { "removed" } else { "already gone" }));
+            }
+            _ => log.push(format!(
+                "{}: cleanup incomplete, will retry next start (ACL: {:?}, profile deleted: {})",
+                name, revoked, deleted
+            )),
+        }
+    }
+    log
+}
+
+/// Remove what the old fixed-name profiles left: their ACEs on `ws` (only
+/// ACEs for exactly those SIDs) and the profiles themselves. Profiles are
+/// deleted only after their ACE is confirmed gone from `ws`.
+pub fn cleanup_legacy_profiles(names: &[&str], ws: &Path) -> Vec<String> {
+    let mut log = Vec::new();
+    for name in names {
+        let container = match AppContainer::derive(name) {
+            Ok(c) => c,
+            Err(e) => {
+                log.push(format!("{}: {}", name, e));
+                continue;
+            }
+        };
+        match container.revoke_dir(ws) {
+            Ok(removed) => {
+                if removed {
+                    log.push(format!("{}: removed its entry from {}", name, ws.display()));
+                }
+                if !delete_profile(name) {
+                    log.push(format!("{}: could not delete the old profile", name));
+                }
+            }
+            Err(e) => log.push(format!("{}: could not remove its entry from {}: {}", name, ws.display(), e)),
+        }
+    }
+    log
 }
 
 /// True if a profile with this name currently exists (probe by creating;
@@ -675,7 +1036,22 @@ mod tests {
     const T: Duration = Duration::from_secs(20);
 
     fn new_profile() -> String {
-        format!("harnessd.test.{}", uuid::Uuid::new_v4().simple())
+        new_run_name()
+    }
+
+    /// Run journal for a fixture workspace: a sibling folder inside the
+    /// fixture's temp dir, so it is removed with the fixture.
+    fn journal_of(ws: &Path) -> PathBuf {
+        ws.parent().unwrap().join("journal")
+    }
+
+    /// After a run: profile deleted, journal entry gone, and no ACE for the
+    /// run's SID left on the workspace.
+    fn assert_cleaned(profile: &str, ws: &Path) {
+        assert!(!profile_exists(profile), "profile {} was not deleted", profile);
+        assert!(!journal_of(ws).join(format!("{}.run", profile)).exists(), "journal entry for {} was left", profile);
+        let c = AppContainer::derive(profile).unwrap();
+        assert!(!c.is_granted_on(ws), "workspace ACE for {} was left", profile);
     }
 
     fn text(v: &[u8]) -> String {
@@ -702,8 +1078,8 @@ mod tests {
     }
 
     fn run(profile: &str, mode: SandboxMode, ws: &Path, parts: &[&str]) -> LaunchOutput {
-        let out = launch_in_appcontainer(profile, true, &mode, ws, parts, T).expect("launch");
-        assert!(!profile_exists(profile), "test profile {} was not deleted", profile);
+        let out = launch_in_appcontainer(&journal_of(ws), profile, &mode, ws, parts, T).expect("launch");
+        assert_cleaned(profile, ws);
         out
     }
 
@@ -798,23 +1174,37 @@ mod tests {
     #[test]
     fn appcontainer_setup_failure_fails_closed() {
         let f = fixture();
-        // Invalid profile name: profile creation fails, so nothing may run.
+        let before = acl_sddl(&f.ws);
+        // A name that is not a run name: refused, nothing runs.
         let bad = format!("{}{}", "x".repeat(70), "\\bad");
-        let res = launch_in_appcontainer(&bad, true, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &bad, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], T);
         assert!(res.is_err(), "launch with an unusable profile must fail");
         assert!(res.unwrap_err().starts_with("Not run:"));
         assert!(!f.ws.join("must_not_exist").exists());
 
+        // A profile with this run's name already exists (not created by
+        // this run): refused rather than reused, and left alone.
+        let p = new_profile();
+        let squatter = AppContainer::create_new(&p).expect("pre-create profile");
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], T);
+        let err = res.expect_err("an existing profile must not be reused");
+        assert!(err.contains("already exists"), "{}", err);
+        assert!(!f.ws.join("must_not_exist").exists());
+        assert!(profile_exists(&p), "the launcher deleted a profile it did not create");
+        assert!(!journal_of(&f.ws).join(format!("{}.run", p)).exists());
+        assert!(delete_profile(squatter.name()));
+        assert_eq!(acl_sddl(&f.ws), before);
+
         // cmd.exe metacharacters in builtin arguments are refused, not run.
         let p = new_profile();
-        let res = launch_in_appcontainer(&p, true, &SandboxMode::WorkspaceWrite, &f.ws, &["echo", "hi", "&", "mkdir", "chained"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["echo", "hi", "&", "mkdir", "chained"], T);
         assert!(res.is_err());
         assert!(!f.ws.join("chained").exists());
         assert!(!profile_exists(&p));
 
         // Unknown program: refused.
         let p = new_profile();
-        let res = launch_in_appcontainer(&p, true, &SandboxMode::WorkspaceWrite, &f.ws, &["no-such-program-xyz"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["no-such-program-xyz"], T);
         assert!(res.is_err());
         assert!(!profile_exists(&p));
     }
@@ -825,8 +1215,8 @@ mod tests {
         let p = new_profile();
         let start = Instant::now();
         let out = launch_in_appcontainer(
+            &journal_of(&f.ws),
             &p,
-            true,
             &SandboxMode::ReadOnly,
             &f.ws,
             &["cmd.exe", "/D", "/C", "for", "/l", "%i", "in", "(1,0,2)", "do", "rem"],
@@ -835,7 +1225,228 @@ mod tests {
         .expect("launch");
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
-        assert!(!profile_exists(&p));
+        assert_cleaned(&p, &f.ws);
+    }
+
+    /// The DACL in SDDL form with the SE_DACL_AUTO_INHERITED control flag
+    /// ("AI") removed: SetNamedSecurityInfoW (the only API that also
+    /// propagates inheritance to child items) always sets that flag on the
+    /// objects it writes, and it is not part of the ACL: it does not grant
+    /// or deny anything. Every ACE, its order, and the protected flag ("P")
+    /// are compared exactly.
+    fn acl_sddl(p: &Path) -> String {
+        let s = dacl_sddl(p).unwrap();
+        let Some(rest) = s.strip_prefix("D:") else { return s };
+        let split = rest.find('(').unwrap_or(rest.len());
+        let (flags, aces) = rest.split_at(split);
+        format!("D:{}{}", flags.replace("AI", ""), aces)
+    }
+
+    /// Everything under `root` (root included) mapped to its ACL (see
+    /// `acl_sddl`).
+    fn tree_sddl(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            out.insert(p.clone(), acl_sddl(&p));
+            if p.is_dir() {
+                for e in std::fs::read_dir(&p).unwrap().flatten() {
+                    stack.push(e.path());
+                }
+            }
+        }
+        out
+    }
+
+    fn lifecycle_fixture() -> Fixture {
+        let f = fixture();
+        std::fs::create_dir_all(f.ws.join("sub").join("deeper")).unwrap();
+        std::fs::write(f.ws.join("sub").join("deeper").join("note.txt"), "n").unwrap();
+        f
+    }
+
+    /// The workspace ACL (folder and everything that existed in it before
+    /// the run) is byte-for-byte what it was before, after a successful
+    /// run, a failing command, a launch error and a timeout; and nothing the
+    /// run created still carries the run's SID.
+    #[test]
+    fn workspace_acl_restored_after_success_failure_and_timeout() {
+        let f = lifecycle_fixture();
+        let original = tree_sddl(&f.ws);
+        let fake_exe = f.outside.join("not_a_program.exe");
+        std::fs::write(&fake_exe, "this is not a PE image").unwrap();
+        let fake_exe = fake_exe.to_string_lossy().to_string();
+
+        let cases: Vec<(&str, SandboxMode, Vec<&str>, Duration)> = vec![
+            ("success", SandboxMode::WorkspaceWrite, vec!["mkdir", "created_by_run"], T),
+            ("failure", SandboxMode::WorkspaceWrite, vec!["cmd.exe", "/D", "/C", "exit", "7"], T),
+            ("launch error", SandboxMode::ReadOnly, vec![fake_exe.as_str()], T),
+            (
+                "timeout",
+                SandboxMode::WorkspaceWrite,
+                vec!["cmd.exe", "/D", "/C", "for", "/l", "%i", "in", "(1,0,2)", "do", "rem"],
+                Duration::from_secs(1),
+            ),
+        ];
+        for (label, mode, parts, timeout) in cases {
+            let p = new_profile();
+            let sid = AppContainer::derive(&p).unwrap().sid_string();
+            assert!(sid.starts_with("S-1-15-2-"), "{}", sid);
+            let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &mode, &f.ws, &parts, timeout);
+            match label {
+                "success" => assert_eq!(res.as_ref().unwrap().exit_code, Some(0), "{:?}", res),
+                "failure" => assert_eq!(res.as_ref().unwrap().exit_code, Some(7), "{:?}", res),
+                "launch error" => assert!(res.is_err(), "{:?}", res),
+                _ => assert!(res.as_ref().unwrap().timed_out, "{:?}", res),
+            }
+            assert_cleaned(&p, &f.ws);
+            let now = tree_sddl(&f.ws);
+            for (path, sddl) in &original {
+                assert_eq!(now.get(path), Some(sddl), "{}: ACL of {} changed", label, path.display());
+            }
+            for (path, sddl) in &now {
+                assert!(!sddl.contains(&sid), "{}: {} still grants {}: {}", label, path.display(), sid, sddl);
+            }
+        }
+        assert!(f.ws.join("created_by_run").is_dir(), "success case did not run");
+    }
+
+    /// Concurrent runs on the same workspace: every grant is present while
+    /// all runs are active (no lost update), and after all revokes the ACL
+    /// is exactly the original (no revoked entry restored).
+    #[test]
+    fn concurrent_acl_changes_do_not_clobber_each_other() {
+        let f = lifecycle_fixture();
+        for i in 0..40 {
+            std::fs::write(f.ws.join(format!("f{}.txt", i)), "x").unwrap();
+        }
+        let original = acl_sddl(&f.ws);
+        const N: usize = 8;
+        for _round in 0..3 {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(N));
+            let ws = f.ws.clone();
+            let handles: Vec<_> = (0..N)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let ws = ws.clone();
+                    std::thread::spawn(move || {
+                        let name = new_run_name();
+                        let c = AppContainer::create_new(&name).unwrap();
+                        barrier.wait();
+                        c.grant_dir(&ws, true).unwrap();
+                        barrier.wait();
+                        let present = c.is_granted_on(&ws);
+                        barrier.wait();
+                        let revoked = c.revoke_dir(&ws);
+                        assert!(delete_profile(&name));
+                        (present, revoked)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let lost = results.iter().filter(|(present, _)| !present).count();
+            assert_eq!(lost, 0, "{} of {} concurrent grants were lost", lost, N);
+            for (_, revoked) in &results {
+                assert!(revoked.is_ok(), "{:?}", revoked);
+            }
+            assert_eq!(acl_sddl(&f.ws), original, "ACL not restored after concurrent runs");
+        }
+    }
+
+    /// A run whose gateway died mid-run (simulated by leaking its scope, so
+    /// no cleanup code runs) is cleaned up by `recover_stale_runs`, which
+    /// leaves everything that is not provably from a harnessd run alone.
+    #[test]
+    fn crashed_run_is_recovered_without_touching_others() {
+        let f = lifecycle_fixture();
+        let journal = tempfile::tempdir().unwrap();
+        let original = tree_sddl(&f.ws);
+
+        // Something that is not ours: another AppContainer's ACE on the
+        // workspace, a profile with a similar but non-run name, and stray
+        // files in the journal folder.
+        let foreign_name = format!("harnessd.test.{}", uuid::Uuid::new_v4().simple());
+        let foreign = AppContainer::create_new(&foreign_name).unwrap();
+        foreign.grant_dir(&f.ws, false).unwrap();
+        let with_foreign = tree_sddl(&f.ws);
+        std::fs::write(journal.path().join("notes.txt"), "keep me").unwrap();
+        let fake_entry = journal.path().join(format!("{}.run", foreign_name));
+        std::fs::write(&fake_entry, format!("{}\n{}\n", JOURNAL_HEADER, f.ws.display())).unwrap();
+        let bad_header = journal.path().join(format!("{}.run", new_run_name()));
+        std::fs::write(&bad_header, format!("something else\n{}\n", f.ws.display())).unwrap();
+
+        // The "crashed" run.
+        let p = new_run_name();
+        let mut scope = RunScope::begin(journal.path(), &p, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let sid = scope.container().sid_string();
+        std::mem::forget(scope);
+        assert!(profile_exists(&p));
+        assert!(tree_sddl(&f.ws).values().any(|s| s.contains(&sid)));
+
+        let log = recover_stale_runs(journal.path());
+        assert!(log.iter().any(|l| l.starts_with(&p) && l.contains("cleaned up")), "{:?}", log);
+        assert!(!profile_exists(&p), "crashed run's profile was not deleted");
+        assert!(!journal.path().join(format!("{}.run", p)).exists());
+        assert_eq!(tree_sddl(&f.ws), with_foreign, "recovery changed more than the crashed run's entries");
+
+        // Not ours: untouched.
+        assert!(foreign.is_granted_on(&f.ws), "recovery removed a foreign AppContainer's ACE");
+        assert!(profile_exists(&foreign_name), "recovery deleted a profile it did not create");
+        assert!(journal.path().join("notes.txt").exists());
+        assert!(fake_entry.exists() && bad_header.exists());
+
+        // Recovery is idempotent.
+        assert!(recover_stale_runs(journal.path()).iter().all(|l| !l.starts_with(&p)));
+
+        // Tidy up the test's own foreign entry and profile.
+        foreign.revoke_dir(&f.ws).unwrap();
+        assert!(delete_profile(&foreign_name));
+        assert_eq!(tree_sddl(&f.ws), original);
+    }
+
+    /// Entries and profiles left by the old fixed-name scheme are removed,
+    /// and only those. (Uses test-named stand-ins, never the real names, so
+    /// the test cannot affect a gateway installed on this machine.)
+    #[test]
+    fn legacy_fixed_profile_entries_are_removed() {
+        let f = lifecycle_fixture();
+        let original = tree_sddl(&f.ws);
+        let legacy = [
+            format!("harnessd.test.legacy.ro.{}", uuid::Uuid::new_v4().simple()),
+            format!("harnessd.test.legacy.ws.{}", uuid::Uuid::new_v4().simple()),
+        ];
+        let keep_name = format!("harnessd.test.keep.{}", uuid::Uuid::new_v4().simple());
+        let keep = AppContainer::create_new(&keep_name).unwrap();
+        keep.grant_dir(&f.ws, false).unwrap();
+        let with_keep = tree_sddl(&f.ws);
+        for (i, n) in legacy.iter().enumerate() {
+            AppContainer::create_new(n).unwrap().grant_dir(&f.ws, i == 1).unwrap();
+        }
+        let names: Vec<&str> = legacy.iter().map(|s| s.as_str()).collect();
+        let log = cleanup_legacy_profiles(&names, &f.ws);
+        assert_eq!(log.iter().filter(|l| l.contains("removed its entry")).count(), 2, "{:?}", log);
+        for n in &legacy {
+            assert!(!profile_exists(n), "legacy profile {} not deleted", n);
+            assert!(!AppContainer::derive(n).unwrap().is_granted_on(&f.ws));
+        }
+        assert_eq!(tree_sddl(&f.ws), with_keep);
+        assert!(keep.is_granted_on(&f.ws) && profile_exists(&keep_name));
+        keep.revoke_dir(&f.ws).unwrap();
+        assert!(delete_profile(&keep_name));
+        assert_eq!(tree_sddl(&f.ws), original);
+        assert!(LEGACY_NAMES.iter().all(|n| !is_run_name(n)));
+    }
+
+    #[test]
+    fn run_names_are_random_and_recognised() {
+        let a = new_run_name();
+        let b = new_run_name();
+        assert_ne!(a, b);
+        assert!(is_run_name(&a) && is_run_name(&b));
+        for n in ["harnessd.sandbox.readonly", "harnessd.run.", "harnessd.run.XYZ", "harnessd.run.0123456789abcdef0123456789abcdeF", "other.run.0123456789abcdef0123456789abcdef"] {
+            assert!(!is_run_name(n), "{}", n);
+        }
     }
 
     /// git (on the auto-approved read-only list) must keep working on
@@ -913,7 +1524,7 @@ mod tests {
         assert!(resolve_program("whoami", &dirs).is_ok());
 
         let p = new_profile();
-        let res = launch_in_appcontainer(&p, true, &SandboxMode::ReadOnly, &f.ws, &["planted"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &["planted"], T);
         assert!(res.is_err(), "bare name resolved from the workspace");
         assert!(!profile_exists(&p));
     }
@@ -929,7 +1540,7 @@ mod tests {
         let exe_s = std::fs::canonicalize(&exe).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap().to_string_lossy().to_string();
 
         let p = new_profile();
-        let out = launch_in_appcontainer(&p, true, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], T).expect("launch");
+        let out = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], T).expect("launch");
         assert_ne!(out.exit_code, Some(0));
         assert!(text(&out.stderr).contains("user folder"), "{}", text(&out.stderr));
         assert!(!profile_exists(&p));
@@ -943,7 +1554,7 @@ mod tests {
         };
         assert_eq!(rc, 0, "could not set a null DACL on the temp workspace");
         let p = new_profile();
-        let res = launch_in_appcontainer(&p, true, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "x"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "x"], T);
         let err = res.expect_err("null-DACL workspace must be refused");
         assert!(err.contains("null DACL"), "{}", err);
         assert!(!f.ws.join("x").exists());

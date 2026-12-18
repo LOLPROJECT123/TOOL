@@ -458,13 +458,14 @@ pub(crate) async fn run_isolated(
     }
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
-        let (name, ephemeral) = appcontainer_profile_name(sandbox_mode);
+        let name = win_appcontainer::new_run_name();
+        let journal = appcontainer_journal_dir();
         let mode = sandbox_mode.clone();
         let ws = workspace_dir.to_path_buf();
         let owned: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
         return tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            launch_in_appcontainer(&name, ephemeral, &mode, &ws, &refs, timeout)
+            launch_in_appcontainer(&journal, &name, &mode, &ws, &refs, timeout)
         })
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
@@ -488,21 +489,38 @@ pub(crate) async fn run_isolated(
     }
 }
 
-/// AppContainer profile used for a sandbox mode: (name, delete-after-use).
-///
-/// The daemon uses two persistent profiles so read-only runs get a SID that
-/// the workspace ACE grants read access only. Test builds use a fresh
-/// profile per launch and delete it afterwards, so running the test suite
-/// does not leave profiles on the machine.
 #[cfg(target_os = "windows")]
-fn appcontainer_profile_name(mode: &SandboxMode) -> (String, bool) {
-    if cfg!(test) {
-        (format!("harnessd.test.{}", uuid::Uuid::new_v4().simple()), true)
-    } else if *mode == SandboxMode::ReadOnly {
-        ("harnessd.sandbox.readonly".into(), false)
-    } else {
-        ("harnessd.sandbox.workspace".into(), false)
+static APPCONTAINER_JOURNAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Where in-flight AppContainer runs are journaled (see
+/// `win_appcontainer::RunScope`). Set by `init_sandbox_cleanup`; builds that
+/// never call it (unit tests) use a folder under the system temp dir.
+#[cfg(target_os = "windows")]
+fn appcontainer_journal_dir() -> PathBuf {
+    APPCONTAINER_JOURNAL
+        .get_or_init(|| std::env::temp_dir().join("harnessd-sandbox-runs"))
+        .clone()
+}
+
+/// Called once at gateway start, before any tool runs. On Windows:
+/// finishes cleanup of AppContainer runs a previous gateway process left
+/// behind (crash or kill), and removes the workspace entries and profiles
+/// of the fixed-name profiles earlier builds used. Elsewhere: nothing.
+pub fn init_sandbox_cleanup(data_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let journal = data_dir.join("sandbox-runs");
+        let _ = APPCONTAINER_JOURNAL.set(journal.clone());
+        for line in win_appcontainer::recover_stale_runs(&journal) {
+            tracing::info!(detail = %line, "Sandbox: cleaned up after an earlier run");
+        }
+        let ws = data_dir.join("workspace");
+        for line in win_appcontainer::cleanup_legacy_profiles(&win_appcontainer::LEGACY_NAMES, &ws) {
+            tracing::info!(detail = %line, "Sandbox: removed old fixed-name profile entries");
+        }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = data_dir;
 }
 
 /// Directories a bare program name is looked up in, in order: System32, the
@@ -548,45 +566,33 @@ fn user_profile_dir() -> Option<PathBuf> {
     std::fs::canonicalize(p).ok().map(|c| strip_verbatim_prefix(&c))
 }
 
-/// Blocking Windows launcher: run `parts` in the AppContainer `profile`,
-/// with the workspace granted read (ReadOnly) or read/write (other modes).
+/// Blocking Windows launcher: run `parts` in a new AppContainer named
+/// `profile` (a `win_appcontainer::new_run_name()`), with the workspace
+/// granted read (ReadOnly) or read/write (other modes) for this run only.
+///
+/// The profile, its SID and the workspace ACE exist only for the duration
+/// of this call: `RunScope` removes the ACE and deletes the profile on every
+/// exit path (success, command failure, launch error, timeout, panic), and
+/// the journal entry in `journal_dir` lets the next gateway start finish
+/// the job if this process dies first.
+///
 /// Fails closed: any setup error returns `Err` and nothing runs.
 #[cfg(target_os = "windows")]
 pub(crate) fn launch_in_appcontainer(
+    journal_dir: &Path,
     profile: &str,
-    ephemeral: bool,
     sandbox_mode: &SandboxMode,
     workspace_dir: &Path,
     parts: &[&str],
     timeout: Duration,
 ) -> std::result::Result<LaunchOutput, String> {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, AppContainer};
+    use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
 
     let refuse = |why: String| Err(format!("Not run: {}", why));
     let ws = std::fs::canonicalize(workspace_dir)
         .map(|p| strip_verbatim_prefix(&p))
         .map_err(|e| format!("Not run: workspace unavailable: {}", e))?;
     let write = *sandbox_mode != SandboxMode::ReadOnly;
-
-    let container = match AppContainer::open_or_create(profile, ephemeral) {
-        Ok(c) => c,
-        Err(e) => return refuse(e),
-    };
-    // Granting is idempotent but walks the whole tree, so the daemon does it
-    // once per (profile, workspace) per run.
-    static GRANTED: OnceLock<Mutex<HashSet<(String, PathBuf, bool)>>> = OnceLock::new();
-    let key = (profile.to_string(), ws.clone(), write);
-    let granted = GRANTED.get_or_init(|| Mutex::new(HashSet::new()));
-    if ephemeral || !granted.lock().unwrap().contains(&key) {
-        if let Err(e) = container.grant_dir(&ws, write) {
-            return refuse(e);
-        }
-        if !ephemeral {
-            granted.lock().unwrap().insert(key);
-        }
-    }
 
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let system32 = PathBuf::from(&sys_root).join("System32");
@@ -642,11 +648,27 @@ pub(crate) fn launch_in_appcontainer(
             program.display()
         )
     };
-    let mut out = match container.run(&program, &command_line, &ws, &env, timeout) {
+    // From here on every exit path, including `?`-style early returns,
+    // timeouts and panics, drops `scope`, which removes the workspace ACE and
+    // deletes the profile.
+    let mut scope = match RunScope::begin(journal_dir, profile, &ws) {
+        Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    if let Err(e) = scope.grant(write) {
+        return refuse(e);
+    }
+    let mut out = match scope.container().run(&program, &command_line, &ws, &env, timeout) {
         Ok(o) => o,
         Err(e) if in_user_profile => return Err(format!("{} {}", e, user_folder_note())),
         Err(e) => return Err(e),
     };
+    if let Err(e) = scope.finish() {
+        tracing::warn!(error = %e, "Sandbox cleanup incomplete; it will be retried at the next gateway start");
+        out.stderr.extend_from_slice(
+            format!("\nSandbox cleanup did not finish ({}); the gateway will retry it at its next start.", e).as_bytes(),
+        );
+    }
     // Process creation succeeds (the gateway opens the image), but the
     // program then fails to load DLLs or helpers from the user folder
     // (e.g. 0xC0000135 STATUS_DLL_NOT_FOUND, or a launcher reporting
