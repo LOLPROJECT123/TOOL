@@ -218,6 +218,30 @@ mod win_cred {
     }
 }
 
+/// Format an interactive `/usr/bin/security -i` command line for `add-generic-password`
+/// so the secret is sent over stdin and never appears in `argv` / `ps`.
+/// Rejects newlines and NUL bytes to prevent interactive command injection.
+pub fn format_macos_security_stdin_add(service: &str, account: &str, secret: &str) -> Result<String> {
+    for (name, val) in [("service", service), ("account", account), ("secret", secret)] {
+        if val.contains('\n') || val.contains('\r') || val.contains('\0') {
+            return Err(anyhow!(
+                "macOS keychain {} cannot contain newline or NUL characters",
+                name
+            ));
+        }
+    }
+    let quote = |s: &str| {
+        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\"", escaped)
+    };
+    Ok(format!(
+        "add-generic-password -U -s {} -a {} -w {}\n",
+        quote(service),
+        quote(account),
+        quote(secret)
+    ))
+}
+
 /// macOS Keychain backend using `/usr/bin/security` with `env_clear()`.
 #[cfg(target_os = "macos")]
 pub struct MacosKeychain;
@@ -233,23 +257,20 @@ impl KeychainBackend for MacosKeychain {
     }
 
     fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
-        let status = sanitized_command("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                service,
-                "-a",
-                account,
-                "-w",
-                secret,
-            ])
-            .stdin(Stdio::null())
+        use std::io::Write;
+        let stdin_cmd = format_macos_security_stdin_add(service, account, secret)?;
+        let mut child = sanitized_command("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?;
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_cmd.as_bytes())?;
+        }
+        let status = child.wait()?;
         if !status.success() {
-            return Err(anyhow!("macOS security add-generic-password failed"));
+            return Err(anyhow!("macOS security -i add-generic-password failed"));
         }
         Ok(())
     }
@@ -387,5 +408,27 @@ pub fn default_keychain_backend() -> Arc<dyn KeychainBackend> {
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         Arc::new(MemoryFallbackKeychain::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_security_stdin_formatter_escapes_and_rejects_injection() {
+        let cmd = format_macos_security_stdin_add(
+            "harness-byok",
+            "openai",
+            r#"sk-test-"quoted"\key"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            "add-generic-password -U -s \"harness-byok\" -a \"openai\" -w \"sk-test-\\\"quoted\\\"\\\\key\"\n"
+        );
+        assert!(format_macos_security_stdin_add("harness-byok", "openai", "bad\nline").is_err());
+        assert!(format_macos_security_stdin_add("harness-byok", "openai", "bad\rline").is_err());
+        assert!(format_macos_security_stdin_add("harness-byok", "openai", "bad\0nul").is_err());
     }
 }
