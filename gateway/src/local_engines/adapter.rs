@@ -197,13 +197,26 @@ fn probe_binary_version(bin: &str) -> Option<String> {
 }
 
 /// Probe a live loopback OpenAI-compatible / llama-server endpoint for real health,
-/// `loaded_ctx` (via `/props`), `declared_ctx` (via `/v1/models`), and streaming support.
+/// `loaded_ctx` (via `/props`), and `declared_ctx` (via `/v1/models`).
+/// Blocks non-loopback hosts, userinfo SSRF bypasses, and HTTP redirects.
 pub async fn probe_live_http_engine(engine_id: &str, base_url: &str) -> Result<EngineProbeResult> {
+    let parsed = reqwest::Url::parse(base_url.trim())
+        .map_err(|e| anyhow!("Invalid engine endpoint URL: {}", e))?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return Err(anyhow!(
+            "Live engine probe only allows local loopback http:// endpoints without userinfo."
+        ));
+    }
     crate::providers::validate_endpoint(engine_id, base_url, true)?;
     let base = base_url.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let mut loaded_ctx: Option<usize> = None;
@@ -253,7 +266,7 @@ pub async fn probe_live_http_engine(engine_id: &str, base_url: &str) -> Result<E
             structured_output: CapabilityState::Unprobed,
             vision: CapabilityState::Unprobed,
             speculative_decoding: CapabilityState::Unprobed,
-            streaming: CapabilityState::VerifiedTrue,
+            streaming: CapabilityState::Unprobed,
         },
         notes: format!(
             "Live HTTP probe healthy on {} (loaded_ctx={:?}, declared_ctx={:?}).",
@@ -437,6 +450,58 @@ impl EngineAdapter for UzuAdapter {
     }
 }
 
+pub struct StrataAdapter;
+
+impl EngineAdapter for StrataAdapter {
+    fn id(&self) -> &'static str {
+        "strata"
+    }
+
+    fn probe(&self) -> EngineProbeResult {
+        let bin = find_in_path("strata").or_else(|| find_in_path("strata.exe"));
+        let version = bin.as_deref().and_then(probe_binary_version);
+        let availability = if version.is_some() {
+            EngineAvailability::BinaryExecutable
+        } else {
+            EngineAvailability::NotInstalled
+        };
+        EngineProbeResult {
+            engine_id: self.id().into(),
+            availability,
+            binary_path: if version.is_some() { bin } else { None },
+            binary_version: version,
+            proxy_base_url: None,
+            declared_ctx: None,
+            loaded_ctx: None,
+            capabilities: CapabilityMatrix::unprobed(),
+            notes: "Optional Strata local inference engine; graceful absence when not installed.".into(),
+        }
+    }
+
+    fn build_spawn_args(
+        &self,
+        model_path: &str,
+        port: u16,
+        ctx: usize,
+        _tiering: &TieringPolicy,
+    ) -> Result<Vec<String>> {
+        if model_path.trim().is_empty() {
+            return Err(anyhow!("model_path cannot be empty"));
+        }
+        Ok(vec![
+            "serve".into(),
+            "--model".into(),
+            model_path.into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "--ctx-size".into(),
+            ctx.to_string(),
+        ])
+    }
+}
+
 fn find_in_path(bin: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -604,6 +669,7 @@ pub fn probe_all_engines() -> Vec<EngineProbeResult> {
         Box::new(LlamaCppAdapter::default()),
         Box::new(RapidMlxAdapter),
         Box::new(UzuAdapter),
+        Box::new(StrataAdapter),
     ];
     adapters.into_iter().map(|a| a.probe()).collect()
 }
@@ -655,8 +721,10 @@ mod tests {
         assert_eq!(live.loaded_ctx, Some(8192));
         assert_eq!(live.declared_ctx, Some(131072));
         assert_eq!(live.proxy_base_url.as_deref(), Some(format!("http://{}/v1", addr).as_str()));
-        assert_eq!(live.capabilities.streaming, CapabilityState::VerifiedTrue);
+        assert_eq!(live.capabilities.streaming, CapabilityState::Unprobed);
         assert_eq!(live.capabilities.vision, CapabilityState::Unprobed);
+        assert!(probe_live_http_engine("llamacpp", "http://127.0.0.1@evil.com").await.is_err());
+        assert!(probe_all_engines().iter().any(|e| e.engine_id == "strata"));
     }
 
     #[test]

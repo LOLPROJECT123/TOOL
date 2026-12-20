@@ -90,7 +90,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
-        .route("/engines/probe", get(get_engine_probes))
+        .route("/engines/probe", get(get_engine_probes).post(probe_live_engine_handler))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
         .route("/sessions", get(list_sessions).post(create_session))
@@ -475,8 +475,25 @@ async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
 }
 
+#[derive(Debug, Deserialize)]
+struct LiveEngineProbeReq {
+    engine_id: String,
+    base_url: String,
+}
+
 async fn get_engine_probes() -> impl IntoResponse {
     Json(crate::local_engines::adapter::probe_all_engines())
+}
+
+async fn probe_live_engine_handler(Json(req): Json<LiveEngineProbeReq>) -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_live_http_engine(&req.engine_id, &req.base_url).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
