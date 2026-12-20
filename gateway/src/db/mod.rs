@@ -118,6 +118,22 @@ pub enum ApprovalOutcome {
     LockedOut { retry_after_secs: i64 },
 }
 
+/// Result of an agent trying to use an owner-approved approval by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantOutcome {
+    /// Used up now; `decided_by` is the owner who approved it.
+    Consumed { decided_by: String },
+    NotFound,
+    /// The owner has not decided yet.
+    Pending,
+    Denied,
+    Expired,
+    /// Already used once (approvals are single-use).
+    AlreadyUsed,
+    /// Issued for a different session or action.
+    Mismatch,
+}
+
 /// What an approval must have been issued for, for a redemption to count.
 #[derive(Debug, Clone, Copy)]
 pub struct ApprovalBinding<'a> {
@@ -431,6 +447,15 @@ impl Database {
         if !has_hash {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN action_hash TEXT;")?;
         }
+        // Server-identity: an owner-approved approval is consumed exactly
+        // once by the agent that requested it (see `consume_granted_approval`).
+        let has_consumed: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'consumed_at'")?
+            .exists([])?;
+        if !has_consumed {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")?;
+        }
+        crate::principal::migrate(&conn)?;
         model_files::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
@@ -1329,10 +1354,13 @@ impl Database {
         }
 
         // `status = 'pending'` in the WHERE keeps this single-use even if
-        // two redemptions race.
+        // two redemptions race. Redeeming a code inside the sandbox (hash
+        // binding) uses the approval up on the spot, so it is also marked
+        // consumed and can never be used again by approval id.
+        let consumed_at: Option<String> = hash_binding.map(|_| now.to_rfc3339());
         let changed = conn.execute(
-            "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3 AND status = 'pending'",
-            params![decision, decided_by, id],
+            "UPDATE approvals SET status = ?1, decided_by = ?2, consumed_at = ?4 WHERE id = ?3 AND status = 'pending'",
+            params![decision, decided_by, id, consumed_at],
         )?;
         if changed == 0 {
             return record_failure(&conn);
@@ -1350,7 +1378,7 @@ impl Database {
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at
              FROM approvals ORDER BY created_at DESC LIMIT 50",
         )?;
         let rows = stmt
@@ -1364,11 +1392,75 @@ impl Database {
                     "status": r.get::<_, String>(5)?,
                     "decided_by": r.get::<_, Option<String>>(6)?,
                     "expires_at": r.get::<_, String>(7)?,
-                    "created_at": r.get::<_, String>(8)?
+                    "created_at": r.get::<_, String>(8)?,
+                    "consumed_at": r.get::<_, Option<String>>(9)?
                 }))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Use up an approval the OWNER has already approved, by its public id.
+    ///
+    /// This is how agents run an approved action: they never see or send the
+    /// secret code. The approval must be `approved` (not pending, denied or
+    /// expired), not yet consumed, unexpired, and issued for exactly this
+    /// session and SHA-256 action hash. The final UPDATE repeats every
+    /// condition, so two racing requests (in this process or another one on
+    /// the same database) cannot both consume it.
+    pub fn consume_granted_approval(
+        &self,
+        approval_id: &str,
+        session_id: &str,
+        action_hash: &str,
+    ) -> Result<GrantOutcome> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let row: Option<(String, String, Option<String>, String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT status, session_id, action_hash, expires_at, consumed_at, decided_by FROM approvals WHERE id = ?1",
+                params![approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        let Some((status, sid, hash, expires_at, consumed_at, decided_by)) = row else {
+            return Ok(GrantOutcome::NotFound);
+        };
+        if consumed_at.is_some() {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        if sid != session_id || hash.as_deref() != Some(action_hash) {
+            return Ok(GrantOutcome::Mismatch);
+        }
+        let expired = match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+            Ok(exp) => now > exp.with_timezone(&Utc),
+            Err(_) => true,
+        };
+        if expired {
+            return Ok(GrantOutcome::Expired);
+        }
+        match status.as_str() {
+            "approved" => {}
+            "pending" => return Ok(GrantOutcome::Pending),
+            "denied" => return Ok(GrantOutcome::Denied),
+            _ => return Ok(GrantOutcome::Expired),
+        }
+        let changed = conn.execute(
+            "UPDATE approvals SET consumed_at = ?1
+             WHERE id = ?2 AND status = 'approved' AND consumed_at IS NULL AND session_id = ?3 AND action_hash = ?4",
+            params![now.to_rfc3339(), approval_id, session_id, action_hash],
+        )?;
+        if changed != 1 {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        Ok(GrantOutcome::Consumed { decided_by: decided_by.unwrap_or_else(|| "owner".into()) })
+    }
+
+    /// Run `f` with the database connection held (for modules that own
+    /// their own tables, such as `crate::principal`).
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
     }
 
     pub fn record_audit(

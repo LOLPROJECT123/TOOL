@@ -83,6 +83,8 @@ pub fn build_router(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
+        // Server-derived identity: pairing, agent tokens, revocation.
+        .merge(crate::principal::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -1925,7 +1927,7 @@ async fn tool_metrics_handler(State(state): State<AppState>) -> impl IntoRespons
     Json(crate::tools::metrics_report(&state.db))
 }
 
-async fn list_approvals(State(state): State<AppState>) -> impl IntoResponse {
+async fn list_approvals(_owner: crate::principal::OwnerOnly, State(state): State<AppState>) -> impl IntoResponse {
     match state.db.list_approvals() {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -1989,6 +1991,7 @@ struct SubmitInboxSecretReq {
 }
 
 async fn submit_inbox_secret(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<SubmitInboxSecretReq>,
@@ -2013,6 +2016,7 @@ struct AnswerInboxQuestionReq {
 }
 
 async fn answer_inbox_question(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<AnswerInboxQuestionReq>,
@@ -2035,15 +2039,17 @@ struct DecideInboxApprovalReq {
     payload_hash: String,
     code: String,
     decision: String,
-    decided_by: Option<String>,
 }
 
 async fn decide_inbox_approval(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<DecideInboxApprovalReq>,
 ) -> impl IntoResponse {
-    let who = req.decided_by.as_deref().unwrap_or("owner-inbox");
+    // Server-derived: a `decided_by` in the body is ignored.
+    let who = owner.label();
+    let who = who.as_str();
     match state.inbox.decide_approval_card(
         &card_id,
         &req.payload_hash,
@@ -2064,10 +2070,10 @@ async fn decide_inbox_approval(
 #[derive(Debug, Deserialize)]
 struct ApprovalDecideReq {
     decision: String, // approved | denied
-    decided_by: Option<String>,
 }
 
 async fn decide_approval(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(code): Path<String>,
     Json(req): Json<ApprovalDecideReq>,
@@ -2086,7 +2092,8 @@ async fn decide_approval(
         )
             .into_response();
     }
-    let by = req.decided_by.unwrap_or_else(|| "owner".into());
+    // Server-derived: a `decided_by` in the body is ignored.
+    let by = owner.label();
     match state.db.decide_approval(&code, &req.decision, &by, None) {
         Ok(crate::db::ApprovalOutcome::Decided(updated)) => Json(updated).into_response(),
         // Not reachable without a binding; kept so the match stays exhaustive.

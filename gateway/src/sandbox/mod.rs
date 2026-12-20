@@ -785,11 +785,42 @@ fn appcontainer_journal_dir() -> PathBuf {
         .clone()
 }
 
+static PROTECTED_DIRS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Add a directory whose contents sandboxed commands must never read or
+/// write (the gateway data dir). Bubblewrap never mounts it and the Windows
+/// AppContainer has no access to it unless it is inside the workspace; the
+/// macOS Seatbelt profile denies it explicitly. The workspace itself stays
+/// allowed even when it lives inside a protected directory.
+pub fn register_protected_dir(dir: &Path) {
+    let d = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Ok(mut v) = PROTECTED_DIRS.write() {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+}
+
+/// Seatbelt rules denying the protected directories (contents and writes).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt_protected_rules() -> String {
+    let dirs = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
+    dirs.iter()
+        .map(|d| {
+            let p = d.to_string_lossy().replace(['"', '\\'], "");
+            format!("(deny file-read-data file-write* (subpath \"{}\"))", p)
+        })
+        .collect()
+}
+
 /// Called once at gateway start, before any tool runs. On Windows:
 /// finishes cleanup of AppContainer runs a previous gateway process left
 /// behind (crash or kill), and removes the workspace entries and profiles
 /// of the fixed-name profiles earlier builds used. Elsewhere: nothing.
 pub fn init_sandbox_cleanup(data_dir: &Path) {
+    // The data dir holds the root auth token and the database (principal
+    // token hashes, approval codes): sandboxed commands must not read it.
+    register_protected_dir(data_dir);
     #[cfg(target_os = "windows")]
     {
         let journal = data_dir.join("sandbox-runs");
@@ -1030,6 +1061,9 @@ fn build_isolated_command(
                  (deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
                  (deny file-write*)",
             );
+            // The gateway data dir (auth token, database) is denied even if
+            // it is outside /Users; the workspace is re-allowed below.
+            profile.push_str(&seatbelt_protected_rules());
             profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
                 profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
@@ -1088,6 +1122,21 @@ pub async fn execute_sandboxed_tool_at(
     workspace_dir: &Path,
     req: &ToolExecRequest,
     step: Option<EffectStep<'_>>,
+) -> Result<ToolExecResult> {
+    execute_sandboxed_tool_granted(db, workspace_dir, req, step, None).await
+}
+
+/// `execute_sandboxed_tool_at` that may use an owner-approved approval by its
+/// public id (`approval_id`) instead of a secret code. This is the only way
+/// an agent principal gets an approval: the owner approves approval `<id>`,
+/// then the agent resends the same request with that id, and the gateway
+/// consumes it once (status, session, action hash, expiry, consumed_at).
+pub async fn execute_sandboxed_tool_granted(
+    db: &Database,
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    step: Option<EffectStep<'_>>,
+    approval_id: Option<&str>,
 ) -> Result<ToolExecResult> {
     let tier_info = active_sandbox_tier();
     // 0. Unknown tools are refused before any hash, audit, approval or GateLog
@@ -1257,7 +1306,47 @@ pub async fn execute_sandboxed_tool_at(
     let expected_summary = expected_action_summary(req, &audit_cmd);
 
     if needs_approval {
-        if let Some(code) = &req.approval_code {
+        if let Some(grant_id) = approval_id {
+            use crate::db::GrantOutcome;
+            match db.consume_granted_approval(grant_id, &req.session_id, &action_hash)? {
+                GrantOutcome::Consumed { decided_by } => {
+                    approved_id = Some(grant_id.to_string());
+                    approver_name = Some(decided_by);
+                }
+                other => {
+                    let why = match other {
+                        GrantOutcome::Pending => "The owner has not approved it yet. Ask the owner to approve it, then send the same request again.",
+                        GrantOutcome::Denied => "The owner denied it.",
+                        GrantOutcome::Expired => "It has expired. Send the request without approval_id to ask again.",
+                        GrantOutcome::AlreadyUsed => "It was already used once. Each approval runs one action, one time.",
+                        GrantOutcome::Mismatch => "It was given for a different session or a different action.",
+                        _ => "No approval has this id.",
+                    };
+                    let reason = format!("Approval {} cannot run this: {} Nothing was run.", grant_id, why);
+                    let audit_id = db.record_audit(
+                        &req.session_id,
+                        &req.actor,
+                        &req.tool_name,
+                        &audit_cmd,
+                        &mode_str,
+                        None,
+                        None,
+                        "blocked_approval_not_usable",
+                        &reason,
+                    )?;
+                    return Ok(ToolExecResult {
+                        status: "approval_required".into(),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        audit_id,
+                        approval: Some(serde_json::json!({ "id": grant_id, "usable": false })),
+                        reason,
+                        sandbox_tier: tier_info,
+                    });
+                }
+            }
+        } else if let Some(code) = &req.approval_code {
             let who = approver_name.clone().unwrap_or_else(|| "owner".into());
             let outcome = db.redeem_bound_approval(code, &who, &req.session_id, &action_hash)?;
             if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
@@ -1370,9 +1459,10 @@ pub async fn execute_sandboxed_tool_at(
                 action = %audit_cmd.chars().take(120).collect::<String>(),
                 "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
             );
-            let reason =
-                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted."
-                    .to_string();
+            let reason = format!(
+                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted. After the owner approves, send the same request again with \"approval_id\": \"{}\".",
+                approval["id"].as_str().unwrap_or("")
+            );
             let audit_id = db.record_audit(
                 &req.session_id,
                 &req.actor,

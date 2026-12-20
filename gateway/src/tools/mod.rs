@@ -12,7 +12,9 @@ pub mod json;
 pub mod metrics;
 
 use crate::db::Database;
-use crate::sandbox::{execute_sandboxed_tool, ApprovalPolicy, SandboxMode, ToolExecRequest};
+#[cfg(test)]
+use crate::sandbox::execute_sandboxed_tool;
+use crate::sandbox::{execute_sandboxed_tool_granted, ApprovalPolicy, SandboxMode, ToolExecRequest};
 use axum::http::{header, HeaderMap, StatusCode};
 use canonical::{canonicalize, resolve_tool, to_exec, CanonicalCall, CanonicalTool, InvalidArgs};
 use serde::Deserialize;
@@ -118,6 +120,10 @@ struct ExecContext {
     approval_policy: ApprovalPolicy,
     approval_code: Option<String>,
     approver: Option<String>,
+    /// Public id of an approval the owner already approved (agents use
+    /// this; they never see approval codes).
+    #[serde(default)]
+    approval_id: Option<String>,
 }
 
 fn envelope_error(fields: &str) -> Reply {
@@ -151,6 +157,7 @@ async fn run_canonical(
             }),
         );
     };
+    let approval_id = ctx.approval_id;
     let req = ToolExecRequest {
         session_id: ctx.session_id,
         actor: ctx.actor,
@@ -162,7 +169,7 @@ async fn run_canonical(
         approval_code: ctx.approval_code,
         approver: ctx.approver,
     };
-    match execute_sandboxed_tool(db, ws, &req).await {
+    match execute_sandboxed_tool_granted(db, ws, &req, None, approval_id.as_deref()).await {
         Ok(res) => {
             let mut v = serde_json::to_value(res).unwrap_or(Value::Null);
             if let Some(o) = v.as_object_mut() {
@@ -184,7 +191,7 @@ pub async fn tool_call(db: &Database, ws: &Path, headers: &HeaderMap, body: &[u8
         Ok(v) => v,
         Err(r) => return r,
     };
-    const FIELDS: &str = "tool, args, session_id, actor, source_trust, sandbox_mode, approval_policy, approval_code (optional), approver (optional)";
+    const FIELDS: &str = "tool, args, session_id, actor, source_trust, sandbox_mode, approval_policy, approval_code (optional), approver (optional), approval_id (optional)";
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Envelope {
@@ -197,6 +204,7 @@ pub async fn tool_call(db: &Database, ws: &Path, headers: &HeaderMap, body: &[u8
         approval_policy: ApprovalPolicy,
         approval_code: Option<String>,
         approver: Option<String>,
+        approval_id: Option<String>,
     }
     let env: Envelope = match serde_json::from_value(v) {
         Ok(e) => e,
@@ -214,6 +222,7 @@ pub async fn tool_call(db: &Database, ws: &Path, headers: &HeaderMap, body: &[u8
         approval_policy: env.approval_policy,
         approval_code: env.approval_code,
         approver: env.approver,
+        approval_id: env.approval_id,
     };
     run_canonical(db, ws, ctx, call, repairs).await
 }
@@ -285,6 +294,7 @@ pub async fn sandbox_exec(db: &Database, ws: &Path, headers: &HeaderMap, body: &
                 return invalid(e);
             }
             let c = env.ctx;
+            let approval_id = c.approval_id;
             let req = ToolExecRequest {
                 session_id: c.session_id,
                 actor: c.actor,
@@ -296,7 +306,7 @@ pub async fn sandbox_exec(db: &Database, ws: &Path, headers: &HeaderMap, body: &
                 approval_code: c.approval_code,
                 approver: c.approver,
             };
-            match execute_sandboxed_tool(db, ws, &req).await {
+            match execute_sandboxed_tool_granted(db, ws, &req, None, approval_id.as_deref()).await {
                 Ok(res) => (StatusCode::OK, serde_json::to_value(res).unwrap_or(Value::Null)),
                 Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
             }
