@@ -125,6 +125,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/audit", get(list_audit_log))
         .route("/egress/check", post(egress_check))
         .route("/egress/manifest", get(list_egress_manifest_handler).post(register_egress_manifest_handler))
+        .route("/egress/handoff", post(build_handoff_bundle_handler))
         .route("/egress/proxy", post(egress_cred_proxy_handler))
         .route("/egress/log", get(list_egress_log))
         .route("/egress/red-team", post(egress_red_team))
@@ -481,12 +482,49 @@ async fn list_egress_manifest_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "entries": reg.list() }))
 }
 
+#[derive(Debug, Deserialize)]
+struct RegisterEgressManifestReq {
+    session_id: String,
+    approval_code: String,
+    approver: String,
+    entry: crate::egress::cred_proxy::EgressManifestEntry,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildHandoffReq {
+    trusted_base_sha: String,
+    head_sha: String,
+    candidate_files: Vec<String>,
+}
+
 async fn register_egress_manifest_handler(
-    Json(entry): Json<crate::egress::cred_proxy::EgressManifestEntry>,
+    State(state): State<AppState>,
+    Json(req): Json<RegisterEgressManifestReq>,
 ) -> impl IntoResponse {
     let reg = crate::egress::cred_proxy::global_egress_manifest();
-    match reg.register(entry) {
+    match reg.register_with_owner_approval(
+        &state.db,
+        &req.session_id,
+        req.entry,
+        &req.approval_code,
+        &req.approver,
+    ) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn build_handoff_bundle_handler(Json(req): Json<BuildHandoffReq>) -> impl IntoResponse {
+    match crate::egress::cred_proxy::build_clean_handoff_bundle(
+        &req.trusted_base_sha,
+        &req.head_sha,
+        &req.candidate_files,
+    ) {
+        Ok(b) => (StatusCode::OK, Json(serde_json::json!(b))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
