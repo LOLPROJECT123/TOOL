@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 pub enum SearchChannel {
     LocalWorkspace,
     LocalSearxngLoopback,
+    RustXngSidecar,
     WebResearchMcp,
 }
 
@@ -77,6 +78,19 @@ pub fn research_mcp_pack(local_only: bool) -> Vec<ResearchMcpTool> {
             description: "Self-hosted loopback SearXNG endpoint (blocked under Local Only mode).".into(),
         },
         ResearchMcpTool {
+            name: "rustxng_sidecar_search".into(),
+            channel: SearchChannel::RustXngSidecar,
+            allowed_in_local_only: !local_only,
+            description: format!(
+                "Lightweight RustXNG local loopback sidecar (installed={}; blocked under Local Only mode).",
+                crate::sandbox::scrubbed_host_command("rustxng")
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            ),
+        },
+        ResearchMcpTool {
             name: "web_cited_search".into(),
             channel: SearchChannel::WebResearchMcp,
             allowed_in_local_only: false,
@@ -111,16 +125,21 @@ pub fn validate_search_channel(
             }
             Ok(())
         }
-        SearchChannel::LocalSearxngLoopback => {
+        SearchChannel::LocalSearxngLoopback | SearchChannel::RustXngSidecar => {
             if local_only {
                 return Err(anyhow!(
-                    "Local Only mode hard-blocks SearXNG web meta-search."
+                    "Local Only mode hard-blocks SearXNG/RustXNG web meta-search."
                 ));
             }
-            let ep = searxng_endpoint.unwrap_or("http://127.0.0.1:8888");
+            let default_ep = if *channel == SearchChannel::RustXngSidecar {
+                "http://127.0.0.1:8889"
+            } else {
+                "http://127.0.0.1:8888"
+            };
+            let ep = searxng_endpoint.unwrap_or(default_ep);
             if !is_loopback_http(ep) {
                 return Err(anyhow!(
-                    "SearXNG endpoint '{}' must be local loopback http://127.0.0.1, localhost, or [::1] without userinfo.",
+                    "Meta-search sidecar endpoint '{}' must be local loopback http://127.0.0.1, localhost, or [::1] without userinfo.",
                     ep
                 ));
             }
@@ -234,11 +253,16 @@ pub async fn run_cited_search(
                 metric_source: "measured".into(),
             })
         }
-        SearchChannel::LocalSearxngLoopback => {
+        SearchChannel::LocalSearxngLoopback | SearchChannel::RustXngSidecar => {
+            let default_ep = if req.channel == SearchChannel::RustXngSidecar {
+                "http://127.0.0.1:8889"
+            } else {
+                "http://127.0.0.1:8888"
+            };
             let base = req
                 .searxng_endpoint
                 .as_deref()
-                .unwrap_or("http://127.0.0.1:8888")
+                .unwrap_or(default_ep)
                 .trim_end_matches('/');
             let mut url = reqwest::Url::parse(&format!("{}/search", base))
                 .map_err(|e| anyhow!("Invalid SearXNG URL: {}", e))?;
@@ -287,7 +311,7 @@ pub async fn run_cited_search(
             let elapsed_ms = ((start.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
             Ok(CitedSearchResponse {
                 query: query.to_string(),
-                channel_used: SearchChannel::LocalSearxngLoopback,
+                channel_used: req.channel.clone(),
                 hits,
                 elapsed_ms,
                 metric_source: "measured".into(),
@@ -400,7 +424,7 @@ mod tests {
             ws.path(),
             &CitedSearchRequest {
                 query: "tokio".into(),
-                channel: SearchChannel::LocalSearxngLoopback,
+                channel: SearchChannel::RustXngSidecar,
                 max_results: Some(5),
                 searxng_endpoint: Some(format!("http://{}", addr)),
             },
@@ -410,7 +434,7 @@ mod tests {
         .unwrap();
         server.await.unwrap();
 
-        assert_eq!(res.channel_used, SearchChannel::LocalSearxngLoopback);
+        assert_eq!(res.channel_used, SearchChannel::RustXngSidecar);
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].source, "https://docs.rs/tokio");
     }
