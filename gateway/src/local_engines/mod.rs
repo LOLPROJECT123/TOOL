@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod spec_decoding;
 
 use chrono::Utc;
