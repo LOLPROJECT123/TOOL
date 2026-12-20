@@ -4,9 +4,7 @@ use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +35,8 @@ pub enum SandboxTier {
 
 #[cfg(target_os = "windows")]
 mod win_appcontainer;
+mod git_readonly;
+pub mod policy;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SandboxTierInfo {
@@ -67,71 +67,11 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    // Linux / macOS / other: see `policy::select_tier`. Without an OS
+    // sandbox the tier is PolicyOnlyFallback and shell commands are refused.
+    #[cfg(not(target_os = "windows"))]
     {
-        let has_bwrap = std::process::Command::new("bwrap")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if has_bwrap {
-            SandboxTierInfo {
-                tier: SandboxTier::LinuxBubblewrap,
-                platform: "linux".into(),
-                filesystem_confined: true,
-                network_isolated: true,
-                verified_on_platform: false, // Untested: no Linux host was available
-                notes: "UNTESTED: Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible. This profile has not been run on Linux yet.".into(),
-            }
-        } else {
-            SandboxTierInfo {
-                tier: SandboxTier::PolicyOnlyFallback,
-                platform: "linux".into(),
-                filesystem_confined: false,
-                network_isolated: false,
-                verified_on_platform: false,
-                notes: "bwrap not found in PATH: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let has_seatbelt = Path::new("/usr/bin/sandbox-exec").exists();
-        if has_seatbelt {
-            SandboxTierInfo {
-                tier: SandboxTier::MacosSeatbelt,
-                platform: "macos".into(),
-                filesystem_confined: true,
-                network_isolated: true,
-                verified_on_platform: false, // Untested: no macOS host was available
-                notes: "UNTESTED: macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. This profile has not been run on macOS yet.".into(),
-            }
-        } else {
-            SandboxTierInfo {
-                tier: SandboxTier::PolicyOnlyFallback,
-                platform: "macos".into(),
-                filesystem_confined: false,
-                network_isolated: false,
-                verified_on_platform: false,
-                notes: "sandbox-exec not found: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
-            }
-        }
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        SandboxTierInfo {
-            tier: SandboxTier::PolicyOnlyFallback,
-            platform: std::env::consts::OS.into(),
-            filesystem_confined: false,
-            network_isolated: false,
-            verified_on_platform: false,
-            notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
-        }
+        policy::select_tier(&policy::HostProbe::current())
     }
 }
 
@@ -480,10 +420,22 @@ fn is_safe_readonly_command(cmd: &str) -> bool {
         return false;
     }
     if first == "git" {
-        let sub = trimmed.split_whitespace().nth(1).unwrap_or("");
-        return matches!(sub, "status" | "log" | "diff" | "branch" | "rev-parse");
+        // Per-subcommand allowlist of flags and argument shapes; anything
+        // else (e.g. --output=, branch -D/<new>, --ext-diff, -c) needs approval.
+        let args: Vec<&str> = trimmed.split_whitespace().skip(1).collect();
+        return git_readonly::hardened_git_argv(&args).is_some();
     }
     !is_dangerous_or_network_command(trimmed)
+}
+
+/// The argv actually launched for a shell command. Auto-approved git runs
+/// with pager, fsmonitor, external diff and textconv turned off; an approved
+/// command runs exactly as approved. `None`: not auto-approvable, refuse.
+fn launch_argv(parts: &[&str], approved: bool) -> Option<Vec<String>> {
+    if !approved && parts.first() == Some(&"git") {
+        return git_readonly::hardened_git_argv(&parts[1..]);
+    }
+    Some(parts.iter().map(|s| s.to_string()).collect())
 }
 
 /// Resolve a candidate path relative to `workspace_dir` and verify it stays strictly inside
@@ -574,8 +526,15 @@ fn strip_verbatim_prefix(p: &Path) -> PathBuf {
 /// Inspect command arguments for any path-like token that escapes `workspace_dir`.
 fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::result::Result<(), String> {
     for arg in parts.iter().skip(1) {
-        let a = arg.trim_matches('"').trim_matches('\'');
-        if a.is_empty() || a.starts_with('-') {
+        let mut a = arg.trim_matches('"').trim_matches('\'');
+        if a.starts_with('-') {
+            // `--output=<path>`, `-o=<path>`: check the value after '='.
+            match a.split_once('=') {
+                Some((_, v)) => a = v.trim_matches('"').trim_matches('\''),
+                None => continue,
+            }
+        }
+        if a.is_empty() {
             continue;
         }
         let looks_like_path = a.contains('/')
@@ -753,9 +712,9 @@ pub(crate) async fn run_isolated(
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
     }
-    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts) else {
-        return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
-    };
+    // Fails closed: PolicyOnlyFallback (no OS sandbox) and any policy the
+    // backend cannot enforce are refused here; nothing is spawned.
+    let mut cmd = policy::isolated_command(tier, sandbox_mode, workspace_dir, parts, timeout)?;
     cmd.kill_on_drop(true);
     let child = cmd
         .spawn()
@@ -964,104 +923,6 @@ pub(crate) fn launch_in_appcontainer(
         stdout: out.stdout,
         stderr: out.stderr,
         timed_out: out.timed_out,
-    })
-}
-
-/// Build an OS-isolated `Command` for the Linux/macOS/fallback tiers.
-/// Returns `None` for tiers that are not launched through `Command`.
-fn build_isolated_command(
-    tier: &SandboxTier,
-    sandbox_mode: &SandboxMode,
-    workspace_dir: &Path,
-    parts: &[&str],
-) -> Option<Command> {
-    Some(match tier {
-        SandboxTier::LinuxBubblewrap => {
-            let ws = workspace_dir.to_string_lossy().to_string();
-            let mut cmd = Command::new("bwrap");
-            // Read confinement: mount only system directories (read-only)
-            // and the workspace, instead of the whole root filesystem, so
-            // home directories and other users' files are not visible.
-            cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
-            cmd.args(["--ro-bind", "/usr", "/usr"]);
-            for p in ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"] {
-                cmd.args(["--ro-bind-try", p, p]);
-            }
-            for p in [
-                "/etc/ld.so.cache",
-                "/etc/ld.so.conf",
-                "/etc/ld.so.conf.d",
-                "/etc/alternatives",
-                "/etc/localtime",
-                "/etc/ssl/certs",
-            ] {
-                cmd.args(["--ro-bind-try", p, p]);
-            }
-            cmd.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
-            if *sandbox_mode == SandboxMode::ReadOnly {
-                cmd.args(["--ro-bind", &ws, &ws]);
-            } else {
-                cmd.args(["--bind", &ws, &ws]);
-            }
-            cmd.args(["--chdir", &ws, "--"]);
-            cmd.arg(parts[0]).args(&parts[1..]);
-            cmd.env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
-                .env("HF_HUB_OFFLINE", "1")
-                .env("DO_NOT_TRACK", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            cmd
-        }
-        SandboxTier::MacosSeatbelt => {
-            // Seatbelt matches resolved paths (/var -> /private/var).
-            let ws = std::fs::canonicalize(workspace_dir)
-                .unwrap_or_else(|_| workspace_dir.to_path_buf())
-                .to_string_lossy()
-                .replace(['"', '\\'], "");
-            // Read confinement: deny file contents under user homes, mounted
-            // volumes and per-user temp folders, then re-allow the workspace
-            // (later rules win in SBPL). System locations stay readable so
-            // programs can load. Metadata stays readable so path lookups work.
-            let mut profile = String::from(
-                "(version 1)(allow default)(deny network*)\
-                 (deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
-                 (deny file-write*)",
-            );
-            profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", ws));
-            if *sandbox_mode != SandboxMode::ReadOnly {
-                profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
-            }
-            let mut cmd = Command::new("/usr/bin/sandbox-exec");
-            cmd.arg("-p").arg(profile).arg(parts[0]).args(&parts[1..]);
-            cmd.current_dir(workspace_dir)
-                .env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
-                .env("HF_HUB_OFFLINE", "1")
-                .env("DO_NOT_TRACK", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            cmd
-        }
-        SandboxTier::WindowsAppContainer => return None,
-        SandboxTier::PolicyOnlyFallback => {
-            let mut cmd = Command::new(parts[0]);
-            cmd.args(&parts[1..])
-                .current_dir(workspace_dir)
-                .env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
-                .env("HF_HUB_OFFLINE", "1")
-                .env("DO_NOT_TRACK", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            cmd
-        }
     })
 }
 
@@ -1702,6 +1563,38 @@ async fn perform_effect(
         });
     }
 
+    let owned_argv: Vec<String>;
+    let parts: Vec<&str> = match launch_argv(&parts, approved_id.is_some()) {
+        Some(v) => {
+            owned_argv = v;
+            owned_argv.iter().map(|s| s.as_str()).collect()
+        }
+        None => {
+            let reason = "This git command needs an approval, so it was not run.".to_string();
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                None,
+                approver_name.as_deref(),
+                "blocked_policy",
+                &reason,
+            )?;
+            return Ok(ToolExecResult {
+                status: "blocked_policy".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: reason.clone(),
+                audit_id,
+                approval: None,
+                reason,
+                sandbox_tier: tier_info,
+            });
+        }
+    };
+
     let launched = run_isolated(
         &tier_info.tier,
         &req.sandbox_mode,
@@ -1768,6 +1661,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    mod escape_matrix;
     mod gatelog;
 
     /// Create an approval bound (SHA-256) to exactly this action.
@@ -1856,9 +1750,15 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(ok.sandbox_tier, active_sandbox_tier());
+        if ok.sandbox_tier.tier == SandboxTier::PolicyOnlyFallback {
+            // No OS sandbox on this host: refused, never run unconfined.
+            assert_eq!(ok.status, "error");
+            assert!(ok.stdout.is_empty());
+            return;
+        }
         assert_eq!(ok.status, "executed");
         assert!(ok.stdout.contains("sandbox-ok"));
-        assert_eq!(ok.sandbox_tier, active_sandbox_tier());
 
         let audits = db.list_audit_log().unwrap();
         assert_eq!(audits.len(), 3);
