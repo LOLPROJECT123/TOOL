@@ -14,6 +14,9 @@ pub struct WorktreeInfo {
     pub head: String,
     pub dirty_files: usize,
     pub is_main: bool,
+    /// Plain-language note, e.g. that git filters (LFS, git-crypt) were not applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +26,9 @@ pub struct WorktreeDiff {
     pub stat: String,
     pub diff: String,
     pub changed_files: Vec<String>,
+    /// Plain-language note, e.g. that git filters (LFS, git-crypt) were not applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Sanitize task_id so it is safe as a git branch suffix and directory name.
@@ -107,47 +113,149 @@ fn hardened_git_overrides() -> Vec<String> {
     ]
 }
 
-/// Names of filter drivers the repository's config defines
-/// (`filter.<name>.clean|smudge|process`). Reading config never starts a
-/// program. Names come from `--name-only --null`, so spaces or quotes in a
-/// name cannot split an entry.
-fn repo_filter_drivers(repo: &Path) -> Vec<String> {
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .envs(hardened_git_env())
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(repo)
-        .args(["config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"])
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .split('\0')
-        .filter_map(|key| {
-            let key = key.trim_matches(['\n', '\r']);
-            let rest = key.strip_prefix("filter.")?;
-            let (name, _) = rest.rsplit_once('.')?;
-            (!name.is_empty()).then(|| name.to_string())
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+/// Read-only `git config` (reading config never starts a program).
+/// `Ok(None)` when no key matched; `Err` on any other failure or on output
+/// that is not UTF-8 (such a name could not be overridden reliably).
+fn git_config_read(dir: Option<&Path>, scope: &[&str], args: &[&str], env: &[(String, String)]) -> std::result::Result<Option<String>, String> {
+    let mut cmd = crate::sandbox::scrubbed_host_command("git");
+    cmd.envs(env.iter().cloned()).arg("--no-pager");
+    match dir {
+        Some(d) => {
+            cmd.arg("-C").arg(d);
+        }
+        None => {
+            cmd.current_dir(std::env::temp_dir());
+        }
+    }
+    let out = cmd.arg("config").args(scope).args(args).output().map_err(|e| format!("git could not be started: {}", e))?;
+    match out.status.code() {
+        Some(0) => String::from_utf8(out.stdout)
+            .map(Some)
+            .map_err(|_| "the repository's git config has names that are not valid UTF-8".to_string()),
+        Some(1) => Ok(None),
+        _ => Err(format!("git config could not be read: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
 }
 
-/// Host-side git for the worktree commands (`git -C <repo> ...`), with the
-/// repository's ability to start programs switched off: hardened env, the
-/// overrides above, and every configured clean/smudge/process filter driver
-/// emptied (git treats an empty filter command as no filter).
-fn hardened_git(repo: &Path) -> Command {
+/// Settings carried over from the user's own global/system git config,
+/// which the hardened commands otherwise ignore: line-ending handling and
+/// `safe.directory`. Plus the names of global filter drivers (Git LFS,
+/// git-crypt, ...), which are NOT applied and are reported to the user.
+struct GlobalCarryover {
+    overrides: Vec<String>,
+    filter_names: Vec<String>,
+}
+
+fn global_carryover() -> &'static GlobalCarryover {
+    static CARRY: std::sync::OnceLock<GlobalCarryover> = std::sync::OnceLock::new();
+    CARRY.get_or_init(|| {
+        let mut overrides = Vec::new();
+        let mut filter_names = Vec::new();
+        for (key, allowed) in [("core.autocrlf", &["true", "false", "input"][..]), ("core.eol", &["lf", "crlf", "native"][..])] {
+            // Global overrides system, as in git.
+            for scope in ["--global", "--system"] {
+                if let Ok(Some(v)) = git_config_read(None, &[scope], &["--get", key], &[]) {
+                    let v = v.trim().to_ascii_lowercase();
+                    if allowed.contains(&v.as_str()) {
+                        overrides.push(format!("{}={}", key, v));
+                    }
+                    break;
+                }
+            }
+        }
+        for scope in ["--global", "--system"] {
+            if let Ok(Some(v)) = git_config_read(None, &[scope], &["--null", "--get-all", "safe.directory"], &[]) {
+                for d in v.split('\0').filter(|d| !d.is_empty() && !d.contains('\n')) {
+                    overrides.push(format!("safe.directory={}", d));
+                }
+            }
+            if let Ok(Some(v)) = git_config_read(None, &[scope], &["--null", "--name-only", "--get-regexp", r"^filter\."], &[]) {
+                filter_names.extend(v.split('\0').filter_map(filter_name_of));
+            }
+        }
+        filter_names.sort();
+        filter_names.dedup();
+        GlobalCarryover { overrides, filter_names }
+    })
+}
+
+/// `filter.<name>.<key>` -> `<name>`.
+fn filter_name_of(key: &str) -> Option<String> {
+    let key = key.trim_matches(['\n', '\r']);
+    let (name, _) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Program-starting config git would read in `dir` (with that worktree's
+/// conditional includes and `config.worktree`): the filter driver names to
+/// empty, or `Err` (refuse) for anything that cannot be neutralised:
+/// config-based hooks (`hook.<name>.command`, which ignore core.hooksPath),
+/// unreadable config, or non-UTF-8 names.
+fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
+    let Some(text) = git_config_read(Some(dir), &[], &["--null", "--name-only", "--get-regexp", r"^(filter|hook)\."], &hardened_git_env())? else {
+        return Ok(Vec::new());
+    };
+    let mut names = Vec::new();
+    for key in text.split('\0').map(|k| k.trim_matches(['\n', '\r'])).filter(|k| !k.is_empty()) {
+        if key.starts_with("hook.") {
+            return Err(format!(
+                "the repository's git config defines a hook ({}) that git would run, which this gateway cannot switch off; remove it from the repository's .git/config to use worktrees here",
+                key
+            ));
+        }
+        if let Some(n) = filter_name_of(key) {
+            names.push(n);
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Plain-language note for results produced with filters switched off.
+fn filter_notice(repo_filters: &[String]) -> Option<String> {
+    let mut all: Vec<String> = repo_filters.to_vec();
+    all.extend(global_carryover().filter_names.iter().cloned());
+    all.sort();
+    all.dedup();
+    (!all.is_empty()).then(|| {
+        format!(
+            "Git filters ({}) were not applied, for safety: files they handle (for example Git LFS or git-crypt files) appear in their stored form, not their working form.",
+            all.join(", ")
+        )
+    })
+}
+
+/// Host-side git (`git -C <run_dir> ...`) with the repository's ability to
+/// start programs switched off: hardened env (no global/system config, no
+/// lazy fetch, no transport protocols), the `-c` overrides above, and every
+/// clean/smudge/process filter driver visible from any of `ctx_dirs`
+/// emptied (git treats an empty filter command as no filter). `ctx_dirs`
+/// must include every worktree whose config git will read (conditional
+/// includes and `config.worktree` differ per worktree).
+fn hardened_git_ctx(run_dir: &Path, ctx_dirs: &[&Path]) -> Result<(Command, Vec<String>)> {
+    let mut filters = Vec::new();
+    for d in ctx_dirs {
+        filters.extend(repo_filter_drivers(d).map_err(|e| anyhow!("Not run: {}.", e))?);
+    }
+    filters.sort();
+    filters.dedup();
     let mut cmd = crate::sandbox::scrubbed_host_command("git");
-    cmd.envs(hardened_git_env()).arg("--no-pager").arg("-C").arg(repo);
-    for kv in hardened_git_overrides() {
+    cmd.envs(hardened_git_env())
+        // No on-demand fetch of missing objects (partial clones) and no
+        // transport at all, so a promisor remote such as `ext::` cannot run.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(run_dir);
+    for kv in hardened_git_overrides().into_iter().chain(global_carryover().overrides.iter().cloned()) {
         cmd.arg("-c").arg(kv);
     }
     // `-c` splits at the first '=', so names containing one go through
     // GIT_CONFIG_COUNT (git 2.31+) instead.
     let mut env_overrides: Vec<(String, String)> = Vec::new();
-    for name in repo_filter_drivers(repo) {
+    for name in &filters {
         for (key, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
             if name.contains('=') {
                 env_overrides.push((format!("filter.{}.{}", name, key), value.to_string()));
@@ -162,7 +270,12 @@ fn hardened_git(repo: &Path) -> Command {
             cmd.env(format!("GIT_CONFIG_KEY_{}", i), k).env(format!("GIT_CONFIG_VALUE_{}", i), v);
         }
     }
-    cmd
+    Ok((cmd, filters))
+}
+
+/// `hardened_git_ctx` for a command whose config context is `dir` itself.
+fn hardened_git(dir: &Path) -> Result<Command> {
+    hardened_git_ctx(dir, &[dir]).map(|(c, _)| c)
 }
 
 /// Create an isolated git worktree on branch `harness/<task_id>` (T3 Code & Orca pattern).
@@ -186,17 +299,41 @@ pub fn create_worktree(
     let branch = format!("harness/{}", safe_id);
     let base = base_ref.unwrap_or("HEAD");
 
-    let out = hardened_git(repo_path)
-        .args(["worktree", "add", "-b", &branch])
+    // Two steps, so the checkout's filters are found with the new
+    // worktree's own config (includeIf onbranch/gitdir, config.worktree):
+    // 1) add without checkout, 2) check out inside the new worktree.
+    let (mut add, _) = hardened_git_ctx(repo_path, &[repo_path])?;
+    let out = add
+        .args(["worktree", "add", "--no-checkout", "-b", &branch])
         .arg(&wt_path)
         .arg(base)
         .output()
         .context("failed to execute git worktree add")?;
-
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("git worktree add failed: {}", stderr.trim()));
     }
+    let checkout = hardened_git_ctx(&wt_path, &[repo_path, &wt_path]).and_then(|(mut c, filters)| {
+        let o = c.args(["reset", "--hard", "--quiet", "HEAD"]).output().context("failed to execute git reset")?;
+        if o.status.success() {
+            Ok(filters)
+        } else {
+            Err(anyhow!("checking out the new worktree failed: {}", String::from_utf8_lossy(&o.stderr).trim()))
+        }
+    });
+    let filters = match checkout {
+        Ok(f) => f,
+        Err(e) => {
+            // Undo the half-made worktree; nothing was checked out.
+            if let Ok((mut rm, _)) = hardened_git_ctx(repo_path, &[repo_path]) {
+                let _ = rm.args(["worktree", "remove", "--force"]).arg(&wt_path).output();
+            }
+            if let Ok((mut br, _)) = hardened_git_ctx(repo_path, &[repo_path]) {
+                let _ = br.args(["branch", "-D", &branch]).output();
+            }
+            return Err(e);
+        }
+    };
 
     let head = git_rev_parse_head(&wt_path).unwrap_or_default();
     Ok(WorktreeInfo {
@@ -206,14 +343,12 @@ pub fn create_worktree(
         head,
         dirty_files: 0,
         is_main: false,
+        notice: filter_notice(&filters),
     })
 }
 
 fn git_rev_parse_head(dir: &Path) -> Option<String> {
-    let out = hardened_git(dir)
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()?;
+    let out = hardened_git(dir).ok()?.args(["rev-parse", "--short", "HEAD"]).output().ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -221,22 +356,21 @@ fn git_rev_parse_head(dir: &Path) -> Option<String> {
     }
 }
 
-fn git_dirty_count(dir: &Path) -> usize {
-    let out = hardened_git(dir)
-        .args(["status", "--porcelain", "--ignore-submodules=all"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count(),
-        _ => 0,
+/// Changed-file count and the filter notice, or `Err` with the reason the
+/// worktree was not inspected.
+fn git_dirty_count(dir: &Path) -> std::result::Result<(usize, Option<String>), String> {
+    let (mut cmd, filters) = hardened_git_ctx(dir, &[dir]).map_err(|e| e.to_string())?;
+    let o = cmd.args(["status", "--porcelain", "--ignore-submodules=all"]).output().map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
     }
+    let n = String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count();
+    Ok((n, filter_notice(&filters)))
 }
 
 /// List all active git worktrees for `repo_path`.
 pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
-    let out = hardened_git(repo_path)
+    let out = hardened_git(repo_path)?
         .args(["worktree", "list", "--porcelain"])
         .output()
         .context("failed to execute git worktree list")?;
@@ -265,7 +399,10 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "main".to_string());
-            let dirty_files = git_dirty_count(&pb);
+            let (dirty_files, notice) = match git_dirty_count(&pb) {
+                Ok(v) => v,
+                Err(e) => (0, Some(format!("Changed files were not counted: {}", e))),
+            };
             results.push(WorktreeInfo {
                 task_id,
                 path: p,
@@ -273,6 +410,7 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
                 head: head.chars().take(8).collect(),
                 dirty_files,
                 is_main,
+                notice,
             });
             head.clear();
             branch.clear();
@@ -302,18 +440,22 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
     if !wt_path.exists() {
         return Err(anyhow!("Worktree '{}' not found", safe_id));
     }
+    let git = || hardened_git_ctx(&wt_path, &[&wt_path]);
 
-    let stat_out = hardened_git(&wt_path)
+    let stat_out = git()?
+        .0
         .args(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--stat", "HEAD"])
         .output()
         .context("git diff --stat failed")?;
 
-    let diff_out = hardened_git(&wt_path)
+    let diff_out = git()?
+        .0
         .args(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"])
         .output()
         .context("git diff failed")?;
 
-    let status_out = hardened_git(&wt_path)
+    let (mut status_cmd, filters) = git()?;
+    let status_out = status_cmd
         .args(["status", "--porcelain", "--ignore-submodules=all"])
         .output()
         .context("git status failed")?;
@@ -330,6 +472,7 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
         stat: String::from_utf8_lossy(&stat_out.stdout).to_string(),
         diff: String::from_utf8_lossy(&diff_out.stdout).to_string(),
         changed_files,
+        notice: filter_notice(&filters),
     })
 }
 
@@ -337,7 +480,10 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
 pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<()> {
     let safe_id = sanitize_task_id(task_id)?;
     let wt_path = worktrees_root(repo_path).join(&safe_id);
-    let mut cmd = hardened_git(repo_path);
+    // `worktree remove` checks the target worktree for changes (running its
+    // clean filters), so its config is read in the target's context too.
+    let ctx: Vec<&Path> = if wt_path.exists() { vec![repo_path, &wt_path] } else { vec![repo_path] };
+    let (mut cmd, _) = hardened_git_ctx(repo_path, &ctx)?;
     cmd.args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
@@ -352,12 +498,10 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
         ));
     }
 
-    let _ = hardened_git(repo_path)
-        .args(["worktree", "prune"])
-        .output();
+    let _ = hardened_git(repo_path)?.args(["worktree", "prune"]).output();
 
     let branch = format!("harness/{}", safe_id);
-    let _ = hardened_git(repo_path)
+    let _ = hardened_git(repo_path)?
         .args(["branch", if force { "-D" } else { "-d" }, &branch])
         .output();
 
@@ -644,6 +788,19 @@ fn diagnostics_plan(ws: &Path) -> std::result::Result<(&'static str, Vec<Vec<Str
         // --offline: the sandbox has no network; fail fast instead of retrying.
         Ok(("rust-cargo-check", vec![own(&["cargo", "check", "--offline", "--message-format=short"])]))
     } else if ws.join("tsconfig.json").exists() {
+        // A "solution" config (`files: []` plus `references`) makes
+        // `tsc --noEmit` check nothing and exit 0.
+        let cfg: String = std::fs::read_to_string(ws.join("tsconfig.json"))
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if cfg.contains("\"files\":[]") && cfg.contains("\"references\":") {
+            return Err(
+                "Not checked: tsconfig.json lists no files and only references other projects, so a check here would cover nothing. Nothing was run; run diagnostics on each referenced project folder instead."
+                    .to_string(),
+            );
+        }
         // The project's own TypeScript compiler run by node, never npx, so
         // nothing can be downloaded.
         let tsc = ws.join("node_modules").join("typescript").join("bin").join("tsc");
@@ -673,7 +830,9 @@ fn diagnostics_plan(ws: &Path) -> std::result::Result<(&'static str, Vec<Vec<Str
         // is never imported) and PYTHON* variables are ignored.
         let lines = python_candidates()
             .iter()
-            .map(|p| vec![p.to_string(), "-I".into(), "-m".into(), "compileall".into(), "-q".into(), ws_s.clone()])
+            // -f: recompile everything; an up-to-date .pyc would otherwise
+            // be skipped and a syntax error could pass as clean.
+            .map(|p| vec![p.to_string(), "-I".into(), "-m".into(), "compileall".into(), "-q".into(), "-f".into(), ws_s.clone()])
             .collect();
         Ok(("python-compileall", lines))
     } else {
@@ -723,6 +882,11 @@ fn classify_diagnostics(out: &LaunchOutput, timeout: Duration) -> DiagLaunch {
     ]
         .iter()
         .any(|m| combined.contains(m));
+    // compileall prints "Can't list" for folders it could not read and may
+    // still exit 0: parts of the project were not checked.
+    if combined.contains("Can't list") {
+        return DiagLaunch::NotStarted(tail(&combined, 600));
+    }
     if out.exit_code != Some(0) && (start_failure_code || start_failure_text) {
         return DiagLaunch::NotStarted(tail(&combined, 600));
     }
@@ -772,6 +936,20 @@ where
             )
         }
     };
+    // The sandbox gives the checker write access to the whole folder, so
+    // never a drive root or the home folder (or a folder containing it).
+    if ws.parent().is_none() || home_dirs().iter().any(|h| h.starts_with(&ws)) {
+        return not_checked_report(
+            &ws,
+            "none",
+            tier,
+            format!(
+                "Not checked: {} is a drive root or your home folder (or a folder that contains it). Nothing was run; choose the project folder itself, because the checker gets write access to the whole folder.",
+                ws.display()
+            ),
+            started,
+        );
+    }
     let (detector, lines) = match diagnostics_plan(&ws) {
         Ok(plan) => plan,
         Err(reason) => return not_checked_report(&ws, "none", tier, reason, started),
@@ -832,6 +1010,16 @@ where
         ),
         started,
     )
+}
+
+/// The user's home folder(s), canonicalized (USERPROFILE on Windows, HOME).
+fn home_dirs() -> Vec<PathBuf> {
+    ["USERPROFILE", "HOME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|h| std::fs::canonicalize(h).ok())
+        .map(strip_verbatim)
+        .collect()
 }
 
 /// `\\?\C:\x` -> `C:\x` (canonicalize on Windows adds the prefix; tools and
