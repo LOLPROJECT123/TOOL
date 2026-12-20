@@ -1232,9 +1232,11 @@ impl Database {
     /// unexpired code is recorded. Once `APPROVAL_MAX_FAILED_ATTEMPTS`
     /// failures fall inside the last `APPROVAL_LOCKOUT_WINDOW_SECS`, all
     /// redemption (approve AND deny, correct code or not) is refused until
-    /// the window slides past them. The counter is global, not per caller:
-    /// the gateway cannot tell owner from requester (they share one bearer
-    /// token), so a requester can deliberately lock the owner out. The lock
+    /// the window slides past them. The counter is global, not per caller.
+    /// Agent principals cannot submit codes at all (the auth middleware
+    /// refuses them, see `crate::principal`), so only owner principals and
+    /// in-process callers reach this; before server-derived identity a
+    /// requester sharing the owner's token could lock the owner out. The lock
     /// is NOT bounded to one window: attempts made while locked are refused
     /// without being counted, but as soon as the oldest failure ages out the
     /// count drops below the threshold and a single junk guess re-locks it.
