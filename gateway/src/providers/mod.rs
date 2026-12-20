@@ -1,5 +1,9 @@
+pub mod cache_usage;
 pub mod keychain;
+pub mod prefix;
 pub mod replay;
+#[cfg(test)]
+mod prefix_tests;
 
 use anyhow::{anyhow, Result};
 use keychain::{default_keychain_backend, KeychainBackend, KEYCHAIN_SERVICE_NAME};
@@ -27,11 +31,22 @@ pub struct GenerationRequest {
     pub context_limit: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GenerationMetrics {
+    /// All prompt tokens, including cache reads and cache writes (#68).
     pub input_tokens: i64,
     pub output_tokens: i64,
+    /// Prompt tokens read from the provider's cache.
     pub cached_tokens: i64,
+    /// Prompt tokens written to the provider's cache (Claude, some OpenRouter models).
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    /// False when the provider did not report cache usage: show "not reported", not 0 %.
+    #[serde(default)]
+    pub cache_reported: bool,
+    /// Session chat only: did this request keep the previous request's prefix?
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<prefix::PrefixReport>,
     pub ttft_ms: f64,
     /// measured | upper_bound_full_response | estimated — TTFT is only
     /// "measured" with streaming; non-streaming calls report the full
@@ -400,6 +415,38 @@ pub async fn generate_completion_with_replay(
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
+    dispatch(req, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
+}
+
+/// Session chat (#68): like `generate_completion_with_replay`, plus Claude
+/// automatic prompt caching and a prefix-stability report for this session
+/// in `metrics.prefix`. One-shot callers use `generate_completion`, which
+/// never asks for a cache write they would not read back.
+pub async fn generate_session_completion(
+    session_id: &str,
+    req: &GenerationRequest,
+    history: &replay::ReplayHistory,
+    vault: &SecretVault,
+    warm_start: bool,
+    cold_load_ms: f64,
+) -> Result<CompletionOutcome> {
+    let (mut outcome, fp) = dispatch(req, history, true, vault, warm_start, cold_load_ms).await?;
+    if let Some(fp) = fp {
+        outcome.response.metrics.prefix = Some(prefix::observe(session_id, fp));
+    }
+    Ok(outcome)
+}
+
+type Sent = (CompletionOutcome, Option<prefix::Fingerprint>);
+
+async fn dispatch(
+    req: &GenerationRequest,
+    history: &replay::ReplayHistory,
+    session_cache: bool,
+    vault: &SecretVault,
+    warm_start: bool,
+    cold_load_ms: f64,
+) -> Result<Sent> {
     // Hard privacy-class gate: local_only workspaces NEVER route to third-party APIs
     if req.privacy_class == "local_only" && is_third_party_api(&req.provider) {
         return Err(anyhow!(
@@ -418,7 +465,7 @@ pub async fn generate_completion_with_replay(
     let req = &redacted;
 
     match req.provider.as_str() {
-        "claude" => call_anthropic_claude(req, history, vault, warm_start, cold_load_ms).await,
+        "claude" => call_anthropic_claude(req, history, session_cache, vault, warm_start, cold_load_ms).await,
         "gemini" => call_google_gemini(req, vault, warm_start, cold_load_ms).await,
         "openai" => {
             call_remote_openai_compat(
@@ -501,7 +548,7 @@ pub async fn generate_completion_with_replay(
         }
         _ => call_local_builtin(req, warm_start, cold_load_ms)
             .await
-            .map(|response| CompletionOutcome { response, reasoning: None }),
+            .map(|response| (CompletionOutcome { response, reasoning: None }, Some(openai_fingerprint(req)))),
     }
 }
 
@@ -520,20 +567,120 @@ pub(crate) fn anthropic_body(req: &GenerationRequest, history: &replay::ReplayHi
     (body, target)
 }
 
+/// Session-chat Anthropic body (#68): `anthropic_body` plus one top-level
+/// `cache_control` (automatic caching: the API puts the breakpoint on the
+/// last cacheable block and moves it forward each turn). `system` stays a
+/// plain string and assistant turns stay strings unless replayed, so the
+/// #64 system fingerprint and `body_has_replay` are unchanged.
+pub(crate) fn anthropic_session_body(
+    req: &GenerationRequest,
+    history: &replay::ReplayHistory,
+) -> (serde_json::Value, replay::ReplayTarget) {
+    let (mut body, target) = anthropic_body(req, history);
+    body["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+    (body, target)
+}
+
+fn anthropic_fingerprint(req: &GenerationRequest, body: &serde_json::Value) -> prefix::Fingerprint {
+    let messages = body["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    prefix::fingerprint(&req.provider, &req.model_id, body["system"].as_str().unwrap_or(""), messages)
+}
+
+/// OpenAI-style `messages` for remote chat-completions APIs: the
+/// explanation prompt first, then the redacted messages in order. Local
+/// engines use `local_openai_messages` (one system message).
+pub fn openai_messages(req: &GenerationRequest) -> Vec<serde_json::Value> {
+    let mut msgs = vec![serde_json::json!({
+        "role": "system",
+        "content": explanation_system_prompt(&req.explanation_level)
+    })];
+    for m in &req.messages {
+        msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+    }
+    msgs
+}
+
+fn openai_fingerprint(req: &GenerationRequest) -> prefix::Fingerprint {
+    prefix::fingerprint_openai(&req.provider, &req.model_id, &openai_messages(req))
+}
+
+/// Local engines (streamed and non-streamed alike): exactly one system
+/// message, first. Some local chat templates reject a second system turn,
+/// so leading system messages (e.g. a compaction summary) are appended to
+/// the explanation prompt with "\n\n" — the same join, so the same bytes,
+/// every turn. Later system messages are left where they are.
+pub fn local_openai_messages(req: &GenerationRequest) -> Vec<serde_json::Value> {
+    let lead = req.messages.iter().take_while(|m| m.role == "system").count();
+    let mut system = explanation_system_prompt(&req.explanation_level).to_string();
+    for m in &req.messages[..lead] {
+        system.push_str("\n\n");
+        system.push_str(&m.content);
+    }
+    let mut msgs = vec![serde_json::json!({ "role": "system", "content": system })];
+    for m in &req.messages[lead..] {
+        msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+    }
+    msgs
+}
+
+/// What the local streaming path sends (#68 fix: it used to drop the
+/// explanation prompt when the chat began with a system message, so the
+/// streamed and non-streamed paths warmed different prefixes).
+pub struct LocalStreamPlan {
+    pub messages: Vec<serde_json::Value>,
+    pub approx_input_tokens: i64,
+    pub fingerprint: prefix::Fingerprint,
+}
+
+/// Redact (with the same egress gate as every provider call) and build the
+/// local streaming request's messages.
+pub fn plan_local_stream(req: &GenerationRequest) -> Result<LocalStreamPlan> {
+    let redacted = egress_gate(req)?;
+    let messages = local_openai_messages(&redacted);
+    let approx_input_tokens = messages
+        .iter()
+        .map(|m| approx_tokens(m["content"].as_str().unwrap_or("")))
+        .sum();
+    let fingerprint = prefix::fingerprint_openai(&redacted.provider, &redacted.model_id, &messages);
+    Ok(LocalStreamPlan { fingerprint, messages, approx_input_tokens })
+}
+
+/// Record a streamed session turn's prefix in its metrics.
+pub fn observe_session_prefix(session_id: &str, metrics: &mut GenerationMetrics, fp: prefix::Fingerprint) {
+    metrics.prefix = Some(prefix::observe(session_id, fp));
+}
+
+impl crate::db::UsageCacheFields {
+    pub fn from_metrics(m: &GenerationMetrics) -> Self {
+        crate::db::UsageCacheFields {
+            cache_write_tokens: m.cache_write_tokens,
+            cache_reported: m.cache_reported,
+            prefix_status: m.prefix.as_ref().map(|p| p.status.clone()),
+            prefix_stable_messages: m.prefix.as_ref().map(|p| p.stable_messages as i64),
+            prefix_divergence_index: m.prefix.as_ref().and_then(|p| p.divergence_index.map(|i| i as i64)),
+            prefix_divergence_reason: m.prefix.as_ref().and_then(|p| p.reason.clone()),
+        }
+    }
+}
+
 async fn call_anthropic_claude(
     req: &GenerationRequest,
     history: &replay::ReplayHistory,
+    session_cache: bool,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<CompletionOutcome> {
+) -> Result<Sent> {
     let api_key = vault
         .get_key("claude")
         .ok_or_else(|| anyhow!("Claude API key not configured. Add your BYOK key in Settings -> Providers or set ANTHROPIC_API_KEY."))?;
 
     let start = Instant::now();
     let client = shared_http_client();
-    let (mut body, target) = anthropic_body(req, history);
+    let build = |h: &replay::ReplayHistory| {
+        if session_cache { anthropic_session_body(req, h) } else { anthropic_body(req, h) }
+    };
+    let (mut body, target) = build(history);
 
     // At most one retry: if Claude rejects replayed thinking (400), resend the
     // same turn once with no replayed blocks at all.
@@ -558,63 +705,55 @@ async fn call_anthropic_claude(
             .to_string();
         if !retried && replay::should_retry_without_thinking(status.as_u16(), &msg, &body) {
             retried = true;
-            body = anthropic_body(req, &replay::ReplayHistory::default()).0;
+            body = build(&replay::ReplayHistory::default()).0;
             continue;
         }
         return Err(anyhow!("Claude API error ({}): {}", status, msg));
     };
+    // Fingerprint the body that actually succeeded (after any retry).
+    let fp = anthropic_fingerprint(req, &body);
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let (text, native) = replay::parse_anthropic(&json);
     let reasoning = native.map(|n| replay::record(&target, replay::FORMAT_ANTHROPIC, n));
 
-    let in_tok = json["usage"]["input_tokens"].as_i64().unwrap_or(0);
+    // `input_tokens` excludes cache reads and writes; normalise first so
+    // cost, context and hit rate all count every prompt token.
+    let usage = cache_usage::claude_usage(&json["usage"]);
     let out_tok = json["usage"]["output_tokens"]
         .as_i64()
         .unwrap_or_else(|| approx_tokens(&text));
-    let cached_tok = json["usage"]["cache_read_input_tokens"].as_i64().unwrap_or(0);
-
-    // Pricing per 1M tokens (Sonnet-class default $2/$10, Haiku $0.10/$0.50, Opus $4/$20)
-    let (in_rate, out_rate) = if req.model_id.contains("haiku") {
-        (0.10, 0.50)
-    } else if req.model_id.contains("opus") {
-        (4.0, 20.0)
-    } else {
-        (2.0, 10.0)
-    };
-    let est_cost = ((in_tok as f64) * in_rate + (out_tok as f64) * out_rate) / 1_000_000.0;
+    let (est_cost, cost_source) = cache_usage::claude_cost(&req.model_id, &usage, out_tok);
     let tok_per_sec = if elapsed_ms > 0.0 {
         (out_tok as f64) / (elapsed_ms / 1000.0)
     } else {
         0.0
     };
-    let cache_hit_rate = if in_tok + cached_tok > 0 {
-        (cached_tok as f64) / ((in_tok + cached_tok) as f64)
-    } else {
-        0.0
-    };
 
-    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
+    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: req.model_id.clone(),
         provider_used: "claude".into(),
         metrics: GenerationMetrics {
-            input_tokens: in_tok,
+            input_tokens: usage.input_total,
             output_tokens: out_tok,
-            cached_tokens: cached_tok,
+            cached_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            cache_reported: usage.reported,
+            prefix: None,
             ttft_ms: elapsed_ms.round(),
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
-            cache_hit_rate: (cache_hit_rate * 1000.0).round() / 1000.0,
-            context_used: in_tok + out_tok,
+            cache_hit_rate: usage.hit_rate(),
+            context_used: usage.input_total + out_tok,
             context_limit: req.context_limit,
-            est_cost_usd: (est_cost * 1_000_000.0).round() / 1_000_000.0,
-            cost_source: "reported".into(),
+            est_cost_usd: est_cost,
+            cost_source: cost_source.into(),
             residency: "Third-party API".into(),
             warm_start,
         },
-    }})
+    }}, Some(fp)))
 }
 
 async fn call_google_gemini(
@@ -622,7 +761,7 @@ async fn call_google_gemini(
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<CompletionOutcome> {
+) -> Result<Sent> {
     let api_key = vault
         .get_key("gemini")
         .ok_or_else(|| anyhow!("Gemini API key not configured. Add your BYOK key in Settings -> Providers or set GEMINI_API_KEY."))?;
@@ -683,9 +822,14 @@ async fn call_google_gemini(
         replay::record(&replay::target_for(req, &system), replay::FORMAT_GEMINI_PARTS, n)
     });
 
-    let in_tok = json["usageMetadata"]["promptTokenCount"]
-        .as_i64()
-        .unwrap_or(0);
+    let fp = prefix::fingerprint(
+        &req.provider,
+        &req.model_id,
+        &system_parts.join("\n\n"),
+        body["contents"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+    );
+    let usage = cache_usage::gemini_usage(&json["usageMetadata"]);
+    let in_tok = usage.input_total;
     let cand_tok = json["usageMetadata"]["candidatesTokenCount"]
         .as_i64()
         .unwrap_or_else(|| approx_tokens(&text));
@@ -693,9 +837,7 @@ async fn call_google_gemini(
         .as_i64()
         .unwrap_or(0);
     let out_tok = cand_tok + thoughts_tok;
-    let cached_tok = json["usageMetadata"]["cachedContentTokenCount"]
-        .as_i64()
-        .unwrap_or(0);
+    let cached_tok = usage.cache_read;
 
     // Official Gemini API rates (USD per 1M tokens)
     let (in_rate, cache_rate, out_rate) = if req.model_id.contains("flash-lite") {
@@ -713,19 +855,13 @@ async fn call_google_gemini(
     } else {
         0.0
     };
-    let cache_hit_rate = if in_tok > 0 {
-        (cached_tok as f64) / (in_tok as f64)
-    } else {
-        0.0
-    };
-
     let resolved_model = json["modelVersion"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| req.model_id.clone());
 
-    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
+    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: resolved_model,
         provider_used: "gemini".into(),
@@ -733,11 +869,14 @@ async fn call_google_gemini(
             input_tokens: in_tok,
             output_tokens: out_tok,
             cached_tokens: cached_tok,
+            cache_write_tokens: 0,
+            cache_reported: usage.reported,
+            prefix: None,
             ttft_ms: elapsed_ms.round(),
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
-            cache_hit_rate: (cache_hit_rate * 1000.0).round() / 1000.0,
+            cache_hit_rate: usage.hit_rate(),
             context_used: in_tok + out_tok,
             context_limit: req.context_limit,
             est_cost_usd: (est_cost * 1_000_000.0).round() / 1_000_000.0,
@@ -745,7 +884,7 @@ async fn call_google_gemini(
             residency: "Third-party API".into(),
             warm_start,
         },
-    }})
+    }}, Some(fp)))
 }
 
 pub fn provider_budget_cap_usd(provider: &str) -> Option<f64> {
@@ -782,7 +921,7 @@ async fn call_remote_openai_compat(
     base_url: &str,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<CompletionOutcome> {
+) -> Result<Sent> {
     let api_key = vault.get_key(provider_id).ok_or_else(|| {
         anyhow!(
             "{} API key not configured. Add your BYOK key in Auto-Detect -> BYOK API Providers or set the corresponding environment variable.",
@@ -791,16 +930,8 @@ async fn call_remote_openai_compat(
     })?;
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let mut msgs = vec![serde_json::json!({
-        "role": "system",
-        "content": explanation_system_prompt(&req.explanation_level)
-    })];
-    for m in &req.messages {
-        msgs.push(serde_json::json!({
-            "role": m.role,
-            "content": m.content
-        }));
-    }
+    let msgs = openai_messages(req);
+    let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
     let client = shared_http_client();
@@ -855,18 +986,25 @@ async fn call_remote_openai_compat(
         )
     });
 
-    let in_tok = json["usage"]["prompt_tokens"]
-        .as_i64()
-        .unwrap_or_else(|| req.messages.iter().map(|m| approx_tokens(&m.content)).sum());
+    let usage = cache_usage::openai_compat_usage(
+        &json["usage"],
+        req.messages.iter().map(|m| approx_tokens(&m.content)).sum(),
+    );
+    let in_tok = usage.input_total;
     let out_tok = json["usage"]["completion_tokens"]
         .as_i64()
         .unwrap_or_else(|| approx_tokens(&text));
-    let cached_tok = json["usage"]["prompt_tokens_details"]["cached_tokens"]
-        .as_i64()
-        .unwrap_or(0);
+    let cached_tok = usage.cache_read;
+    let deepseek = if provider_id == "deepseek" {
+        cache_usage::deepseek_rates(&req.model_id, chrono::Utc::now())
+    } else {
+        None
+    };
 
     let (est_cost, cost_source) = if let Some(exact_cost) = json["usage"]["cost"].as_f64() {
         (exact_cost, "openrouter_billed".to_string())
+    } else if let Some(rates) = deepseek {
+        (cache_usage::cost(&rates, &usage, out_tok), "reported_tokens_official_rate".to_string())
     } else {
         let (in_rate, out_rate) = if req.model_id.contains("4.1-mini") {
             (0.40, 1.60)
@@ -889,19 +1027,13 @@ async fn call_remote_openai_compat(
     } else {
         0.0
     };
-    let cache_hit_rate = if in_tok > 0 {
-        (cached_tok as f64) / (in_tok as f64)
-    } else {
-        0.0
-    };
-
     let resolved_model = json["model"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| req.model_id.clone());
 
-    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
+    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: resolved_model,
         provider_used: provider_id.to_string(),
@@ -909,11 +1041,14 @@ async fn call_remote_openai_compat(
             input_tokens: in_tok,
             output_tokens: out_tok,
             cached_tokens: cached_tok,
+            cache_write_tokens: usage.cache_write,
+            cache_reported: usage.reported,
+            prefix: None,
             ttft_ms: elapsed_ms.round(),
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
-            cache_hit_rate: (cache_hit_rate * 1000.0).round() / 1000.0,
+            cache_hit_rate: usage.hit_rate(),
             context_used: in_tok + out_tok,
             context_limit: req.context_limit,
             est_cost_usd: (est_cost * 1_000_000.0).round() / 1_000_000.0,
@@ -921,14 +1056,14 @@ async fn call_remote_openai_compat(
             residency: "Third-party API".into(),
             warm_start,
         },
-    }})
+    }}, Some(fp)))
 }
 
 async fn call_local_openai_compat(
     req: &GenerationRequest,
     warm_start: bool,
     cold_load_ms: f64,
-) -> Result<CompletionOutcome> {
+) -> Result<Sent> {
     let base = req.endpoint.clone().unwrap_or_else(|| match req.provider.as_str() {
         "ollama" => "http://127.0.0.1:11434/v1".into(),
         "lmstudio" => "http://127.0.0.1:1234/v1".into(),
@@ -940,16 +1075,8 @@ async fn call_local_openai_compat(
     validate_endpoint(&req.provider, &base, req.privacy_class == "local_only")?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
-    let mut msgs = vec![serde_json::json!({
-        "role": "system",
-        "content": explanation_system_prompt(&req.explanation_level)
-    })];
-    for m in &req.messages {
-        msgs.push(serde_json::json!({
-            "role": m.role,
-            "content": m.content
-        }));
-    }
+    let msgs = local_openai_messages(req);
+    let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
     let client = reqwest::Client::builder()
@@ -986,39 +1113,36 @@ async fn call_local_openai_compat(
     });
     let reasoning = replay::think_record(req, think);
 
-    let in_tok = json["usage"]["prompt_tokens"]
-        .as_i64()
-        .unwrap_or_else(|| req.messages.iter().map(|m| approx_tokens(&m.content)).sum());
+    let usage = cache_usage::openai_compat_usage(
+        &json["usage"],
+        req.messages.iter().map(|m| approx_tokens(&m.content)).sum(),
+    );
+    let in_tok = usage.input_total;
     let out_tok = json["usage"]["completion_tokens"]
         .as_i64()
         .unwrap_or_else(|| approx_tokens(&text));
-    let cached_tok = json["usage"]["prompt_tokens_details"]["cached_tokens"]
-        .as_i64()
-        .unwrap_or(0);
     let tok_per_sec = if elapsed_ms > 0.0 {
         (out_tok as f64) / (elapsed_ms / 1000.0)
     } else {
         0.0
     };
-    let cache_hit_rate = if in_tok > 0 {
-        (cached_tok as f64) / (in_tok as f64)
-    } else {
-        0.0
-    };
 
-    Ok(CompletionOutcome { reasoning, response: GenerationResponse {
+    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: req.model_id.clone(),
         provider_used: req.provider.clone(),
         metrics: GenerationMetrics {
             input_tokens: in_tok,
             output_tokens: out_tok,
-            cached_tokens: cached_tok,
+            cached_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            cache_reported: usage.reported,
+            prefix: None,
             ttft_ms: elapsed_ms.round(),
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
-            cache_hit_rate: (cache_hit_rate * 1000.0).round() / 1000.0,
+            cache_hit_rate: usage.hit_rate(),
             context_used: in_tok + out_tok,
             context_limit: req.context_limit,
             est_cost_usd: 0.0,
@@ -1026,7 +1150,7 @@ async fn call_local_openai_compat(
             residency: "Local".into(),
             warm_start,
         },
-    }})
+    }}, Some(fp)))
 }
 
 /// Built-in zero-dependency local diagnostic/echo engine so Phase 1 works offline before a GGUF is downloaded.
@@ -1070,11 +1194,7 @@ async fn call_local_builtin(
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let in_tok: i64 = req.messages.iter().map(|m| approx_tokens(&m.content)).sum();
     let out_tok = approx_tokens(&reply);
-    let cached_tok = if prior_turns > 0 {
-        (in_tok as f64 * 0.72) as i64
-    } else {
-        0
-    };
+    // No real cache here: report nothing rather than invent hits (#68).
     let tok_per_sec = (out_tok as f64) / (elapsed_ms / 1000.0).max(0.01);
 
     Ok(GenerationResponse {
@@ -1084,16 +1204,15 @@ async fn call_local_builtin(
         metrics: GenerationMetrics {
             input_tokens: in_tok,
             output_tokens: out_tok,
-            cached_tokens: cached_tok,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            cache_reported: false,
+            prefix: None,
             ttft_ms: elapsed_ms.round(),
             ttft_source: "estimated".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
-            cache_hit_rate: if in_tok > 0 {
-                ((cached_tok as f64 / in_tok as f64) * 1000.0).round() / 1000.0
-            } else {
-                0.0
-            },
+            cache_hit_rate: 0.0,
             context_used: in_tok + out_tok,
             context_limit: req.context_limit,
             est_cost_usd: 0.0,

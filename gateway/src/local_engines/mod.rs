@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod spec_decoding;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
