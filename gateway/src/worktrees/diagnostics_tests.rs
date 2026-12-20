@@ -126,7 +126,7 @@ async fn tool_that_cannot_start_is_not_checked_and_python_is_isolated() {
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.iter().map(|p| p[0].as_str()).collect::<Vec<_>>(), python_candidates());
     for p in &seen {
-        assert_eq!(&p[1..5], ["-I", "-m", "compileall", "-q"], "{:?}", p);
+        assert_eq!(&p[1..6], ["-I", "-m", "compileall", "-q", "-f"], "{:?}", p);
     }
 
     // Second candidate runs and reports a problem; the third is never tried.
@@ -314,12 +314,14 @@ fn worktree_git_runs_no_repository_programs() {
         std::fs::remove_file(marks.join(m)).unwrap();
     }
 
-    assert!(repo_filter_drivers(&repo).contains(&"odd.name".to_string()));
+    assert!(repo_filter_drivers(&repo).unwrap().contains(&"odd.name".to_string()));
     let wt = create_worktree(&repo, "probe", None).unwrap();
     std::fs::write(Path::new(&wt.path).join("notes.txt"), "from worktree\n").unwrap();
     std::fs::write(Path::new(&wt.path).join("README.md"), "readme changed\n").unwrap();
     let diff = diff_worktree(&repo, "probe").unwrap();
     assert!(diff.diff.contains("+from worktree"), "{}", diff.diff);
+    let notice = diff.notice.clone().unwrap_or_default();
+    assert!(notice.contains("evil") && notice.contains("not applied"), "{}", notice);
     assert!(diff.changed_files.iter().any(|f| f.contains("notes.txt")), "{:?}", diff.changed_files);
     let list = list_worktrees(&repo).unwrap();
     assert_eq!(list.len(), 2);
@@ -347,4 +349,170 @@ fn hardened_git_env_moves_home_and_drops_global_config() {
     let o = hardened_git_overrides();
     assert!(o.contains(&"core.fsmonitor=false".to_string()));
     assert!(o.contains(&format!("core.hooksPath={}", none)));
+}
+
+// ---- review blockers: per-worktree config, config hooks, lazy fetch ----
+
+/// A committed repo plus `marks/` and `scripts/` folders next to it.
+fn base_repo(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let repo = root.join("repo");
+    let marks = root.join("marks");
+    let scripts = root.join("scripts");
+    for d in [&repo, &marks, &scripts] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.email", "test@harness.local"]);
+    git_ok(&repo, &["config", "user.name", "Harness Test"]);
+    std::fs::write(repo.join("notes.txt"), "notes\n").unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=probe\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    (repo, marks, scripts)
+}
+
+/// `sh <script>` that writes `marks/<name>` and then runs `tail`.
+fn marker_cmd(marks: &Path, scripts: &Path, name: &str, tail: &str) -> String {
+    let p = scripts.join(format!("{}.sh", name));
+    std::fs::write(&p, format!("#!/bin/sh\necho x > '{}'\n{}\n", fwd(&marks.join(name)), tail)).unwrap();
+    format!("sh {}", fwd(&p))
+}
+
+fn have_git() -> bool {
+    Command::new("git").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// (1) A filter that only the new worktree's config activates
+/// (includeIf onbranch) must not smudge during `worktree add`.
+#[test]
+fn worktree_add_ignores_filter_from_branch_conditional_include() {
+    if !have_git() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (repo, marks, scripts) = base_repo(root.path());
+    let inc = root.path().join("onbranch.cfg");
+    std::fs::write(&inc, format!("[filter \"probe\"]\n\tsmudge = {}\n", marker_cmd(&marks, &scripts, "smudge_onbranch", "cat"))).unwrap();
+    git_ok(&repo, &["config", "includeIf.onbranch:harness/**.path", &fwd(&inc)]);
+    let wt = create_worktree(&repo, "inc", None).unwrap();
+    assert_eq!(std::fs::read_to_string(Path::new(&wt.path).join("notes.txt")).unwrap().replace('\r', ""), "notes\n");
+    assert!(wt.notice.unwrap_or_default().contains("probe"));
+    assert_eq!(fired(&marks), Vec::<String>::new());
+}
+
+/// (2) A clean filter in the target worktree's own config.worktree must
+/// not run when `worktree remove` checks that worktree for changes.
+#[test]
+fn worktree_remove_ignores_filter_from_target_worktree_config() {
+    if !have_git() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (repo, marks, scripts) = base_repo(root.path());
+    git_ok(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    let wt = create_worktree(&repo, "rm", None).unwrap();
+    let wtp = PathBuf::from(&wt.path);
+    git_ok(&wtp, &["config", "--worktree", "filter.probe.clean", &marker_cmd(&marks, &scripts, "clean_wtconfig", "cat")]);
+    // Same content, new mtime: git must re-check it, which runs `clean`.
+    std::thread::sleep(Duration::from_millis(1100));
+    let content = std::fs::read(wtp.join("notes.txt")).unwrap();
+    std::fs::write(wtp.join("notes.txt"), content).unwrap();
+    let r = remove_worktree(&repo, "rm", false);
+    assert_eq!(fired(&marks), Vec::<String>::new(), "{:?}", r);
+    r.unwrap();
+}
+
+/// (3) Config-based hooks (hook.<name>.command) ignore core.hooksPath:
+/// the operation is refused and nothing runs.
+#[test]
+fn config_based_hooks_are_refused() {
+    if !have_git() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (repo, marks, scripts) = base_repo(root.path());
+    git_ok(&repo, &["config", "hook.probe.command", &marker_cmd(&marks, &scripts, "config_hook", "")]);
+    for ev in ["post-checkout", "reference-transaction", "post-index-change"] {
+        git_ok(&repo, &["config", "--add", "hook.probe.event", ev]);
+    }
+    let e = create_worktree(&repo, "hook", None).unwrap_err().to_string();
+    assert!(e.contains("hook.probe"), "{}", e);
+    assert!(list_worktrees(&repo).is_err());
+    assert_eq!(fired(&marks), Vec::<String>::new());
+}
+
+/// (4) A partial clone whose promisor remote is an `ext::` command: the
+/// missing object is never fetched, so the command never runs.
+#[test]
+fn lazy_fetch_from_promisor_remote_never_runs() {
+    if !have_git() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (repo, marks, scripts) = base_repo(root.path());
+    std::fs::write(repo.join("big.md"), "lazy blob\n").unwrap();
+    git_ok(&repo, &["add", "big.md"]);
+    git_ok(&repo, &["commit", "-q", "-m", "big"]);
+    let o = Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD:big.md"]).output().unwrap();
+    let oid = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    std::fs::remove_file(repo.join(".git").join("objects").join(&oid[..2]).join(&oid[2..])).unwrap();
+    for (k, v) in [
+        ("core.repositoryformatversion", "1".to_string()),
+        ("extensions.partialClone", "origin".to_string()),
+        ("remote.origin.promisor", "true".to_string()),
+        ("protocol.ext.allow", "always".to_string()),
+        ("remote.origin.url", format!("ext::{}", marker_cmd(&marks, &scripts, "lazy_fetch", ""))),
+    ] {
+        git_ok(&repo, &["config", k, &v]);
+    }
+    // Control: plain git does run the promisor command.
+    let _ = Command::new("git").arg("-C").arg(&repo).args(["cat-file", "-p", &oid]).output().unwrap();
+    assert_eq!(fired(&marks), vec!["lazy_fetch".to_string()], "control did not reach the promisor");
+    std::fs::remove_file(marks.join("lazy_fetch")).unwrap();
+
+    let r = create_worktree(&repo, "lazy", None);
+    assert_eq!(fired(&marks), Vec::<String>::new(), "{:?}", r.map(|w| w.path));
+}
+
+/// Diagnostics refuse a drive root and the home folder.
+#[tokio::test]
+async fn diagnostics_refuse_root_and_home() {
+    let mut targets: Vec<PathBuf> = home_dirs();
+    targets.push(PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }));
+    for ws in targets {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let r = run_diagnostics_with(SandboxTier::WindowsAppContainer, &ws, Duration::from_secs(5), move |_, _, _, _| {
+            c.fetch_add(1, Ordering::SeqCst);
+            async { Ok(out("", "", Some(0), false)) }
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{}", ws.display());
+        assert_eq!(r.status, DIAG_NOT_CHECKED);
+        assert!(r.message.contains("home folder"), "{}", r.message);
+    }
+}
+
+/// No false "clean": compileall that could not list a folder, and a
+/// TypeScript solution config that would check nothing.
+#[tokio::test]
+async fn no_false_clean_for_partial_checks() {
+    let t = Duration::from_secs(9);
+    let o = out("Listing '/w'...\nCan't list '/w/secret'\n", "", Some(0), false);
+    assert!(matches!(classify_diagnostics(&o, t), DiagLaunch::NotStarted(_)));
+
+    let ts = tempfile::tempdir().unwrap();
+    std::fs::write(ts.path().join("tsconfig.json"), "{\n  \"files\": [ ],\n  \"references\": [{ \"path\": \"./app\" }]\n}\n").unwrap();
+    let bin = ts.path().join("node_modules").join("typescript").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("tsc"), "").unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let r = run_diagnostics_with(SandboxTier::WindowsAppContainer, ts.path(), t, move |_, _, _, _| {
+        c.fetch_add(1, Ordering::SeqCst);
+        async { Ok(out("", "", Some(0), false)) }
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(r.status, DIAG_NOT_CHECKED, "{}", r.message);
 }
