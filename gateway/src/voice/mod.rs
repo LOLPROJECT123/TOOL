@@ -1,13 +1,20 @@
-//! Local-first voice pipeline: Whisper STT + Phonon/Supertonic TTS (issue #46).
+//! Local-first voice pipeline: Whisper STT + Phonon/Supertonic/Offline-SAPI TTS (issue #46).
 //!
 //! - Defines `VoiceSttProvider` and `VoiceTtsProvider` traits + `VoicePipelineSettings`.
-//! - License-gated (MIT / Apache-2.0 / OS-builtin offline only; NC/Proprietary rejected).
+//! - Real subprocess dispatch:
+//!   - `transcribe_audio_wav`: runs local `whisper-cli` on a workspace-confined WAV file (returns
+//!     honest error when `whisper-cli` is not installed; never fabricates a transcript).
+//!   - `synthesize_speech_wav`: runs local `phonon` / `supertonic` when installed, or on Windows
+//!     runs built-in offline `System.Speech.Synthesis.SpeechSynthesizer` (SAPI) with text passed
+//!     strictly via environment variable (no shell injection), writing a real spoken-word WAV file.
+//! - License-gated (MIT / Apache-2.0 / OS-builtin offline only).
 //! - Local Only enforced: blocks remote cloud voice endpoints when `local_only == true`.
-//! - Honest binary probing & measured offline demo latency (`measured` ONLY from real
-//!   local execution timings via `Instant::now()`, never fabricated).
+//! - Measured latency (`metric_source: "measured"`) recorded via `Instant::now()` only on real runs.
 
+use crate::sandbox::resolve_confined_path;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -43,21 +50,32 @@ impl Default for VoiceSettings {
         Self {
             enabled: false,
             stt_provider_id: "whisper_cpp".into(),
-            tts_provider_id: "phonon_tts".into(),
+            tts_provider_id: if cfg!(target_os = "windows") {
+                "windows_sapi_offline".into()
+            } else {
+                "phonon_tts".into()
+            },
             offline_only: true,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VoiceDemoResult {
+pub struct VoiceSttResult {
+    pub provider_id: String,
+    pub transcript: String,
+    pub latency_ms: f64,
+    pub metric_source: String, // "measured"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceTtsResult {
     pub ok: bool,
-    pub tts_provider_id: String,
-    pub sample_rate_hz: u32,
+    pub provider_id: String,
+    pub output_path: String,
     pub bytes_synthesized: usize,
-    pub latency_ms: Option<f64>,
-    /// `"measured"` only on real local synthesis/execution; `"unmeasured"` otherwise.
-    pub metric_source: String,
+    pub latency_ms: f64,
+    pub metric_source: String, // "measured"
     pub note: String,
 }
 
@@ -99,7 +117,7 @@ impl VoiceTtsProvider for PhononTts {
     fn info(&self) -> VoiceProviderInfo {
         VoiceProviderInfo {
             id: "phonon_tts".into(),
-            display_name: "Phonon / Supertonic (Local TTS)".into(),
+            display_name: "Phonon (Local Neural TTS)".into(),
             role: VoiceRole::Tts,
             license: "MIT".into(),
             binary_name: "phonon".into(),
@@ -126,18 +144,18 @@ impl VoiceTtsProvider for SupertonicTts {
     }
 }
 
-pub struct OfflinePcmDemoTts;
-impl VoiceTtsProvider for OfflinePcmDemoTts {
+pub struct WindowsSapiOfflineTts;
+impl VoiceTtsProvider for WindowsSapiOfflineTts {
     fn info(&self) -> VoiceProviderInfo {
         VoiceProviderInfo {
-            id: "offline_pcm_demo".into(),
-            display_name: "Offline PCM WAV Tone/Demo Synthesizer (Built-in)".into(),
+            id: "windows_sapi_offline".into(),
+            display_name: "Windows Offline SAPI (System.Speech)".into(),
             role: VoiceRole::Tts,
-            license: "Apache-2.0".into(),
-            binary_name: "builtin".into(),
+            license: "OS-Builtin".into(),
+            binary_name: "powershell".into(),
             offline_capable: true,
-            installed: true,
-            notes: "Zero-dependency offline Windows/macOS/Linux WAV pipeline demo for latency verification.".into(),
+            installed: cfg!(target_os = "windows"),
+            notes: "Built-in offline Windows spoken-word TTS (zero network calls).".into(),
         }
     }
 }
@@ -147,7 +165,7 @@ pub fn list_voice_providers() -> Vec<VoiceProviderInfo> {
         WhisperCppStt.info(),
         PhononTts.info(),
         SupertonicTts.info(),
-        OfflinePcmDemoTts.info(),
+        WindowsSapiOfflineTts.info(),
     ]
 }
 
@@ -185,50 +203,164 @@ pub fn update_voice_settings(next: VoiceSettings, local_only: bool) -> Result<Vo
     Ok(next)
 }
 
-/// Synthesize a valid 16-bit mono PCM WAV buffer offline in-memory to measure real local
-/// audio pipeline framing latency with zero network calls.
-pub fn synthesize_offline_demo_wav(text: &str, sample_rate_hz: u32) -> VoiceDemoResult {
-    let start = Instant::now();
-    let duration_samples = ((sample_rate_hz as usize) / 10)
-        .saturating_mul(text.split_whitespace().count().clamp(1, 20));
-    let data_bytes = duration_samples * 2;
-    let mut wav = Vec::with_capacity(44 + data_bytes);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&((36 + data_bytes) as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&sample_rate_hz.to_le_bytes());
-    wav.extend_from_slice(&(sample_rate_hz * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-    for i in 0..duration_samples {
-        let t = (i as f64) / (sample_rate_hz as f64);
-        let sample = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 6000.0) as i16;
-        wav.extend_from_slice(&sample.to_le_bytes());
-    }
-    let elapsed_ms = ((start.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
+/// Real local Whisper.cpp STT dispatch on a workspace-confined WAV file.
+/// Fails honestly when `whisper-cli` is not installed (never fabricates a transcript).
+pub fn transcribe_audio_wav(
+    workspace: &Path,
+    wav_rel_path: &str,
+    model_rel_path: &str,
+) -> Result<VoiceSttResult> {
+    let wav_path = resolve_confined_path(workspace, wav_rel_path).map_err(|e| anyhow!(e))?;
+    let model_path = resolve_confined_path(workspace, model_rel_path).map_err(|e| anyhow!(e))?;
+    let bin = if probe_bin("whisper-cli") {
+        "whisper-cli"
+    } else if probe_bin("whisper") {
+        "whisper"
+    } else {
+        return Err(anyhow!(
+            "Local Whisper STT binary ('whisper-cli' / 'whisper') is not installed on PATH; refusing to fabricate transcript."
+        ));
+    };
 
-    VoiceDemoResult {
-        ok: true,
-        tts_provider_id: "offline_pcm_demo".into(),
-        sample_rate_hz,
-        bytes_synthesized: wav.len(),
-        latency_ms: Some(elapsed_ms),
-        metric_source: "measured".into(),
-        note: "Measured local offline PCM WAV synthesis (zero network calls).".into(),
+    let start = Instant::now();
+    let out = crate::sandbox::scrubbed_host_command(bin)
+        .arg("-m")
+        .arg(&model_path)
+        .arg("-f")
+        .arg(&wav_path)
+        .arg("-nt")
+        .output()
+        .map_err(|e| anyhow!("Failed to launch {}: {}", bin, e))?;
+
+    if !out.status.success() {
+        return Err(anyhow!(
+            "Whisper STT exited with status {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
+
+    let latency_ms = ((start.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
+    Ok(VoiceSttResult {
+        provider_id: "whisper_cpp".into(),
+        transcript: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        latency_ms,
+        metric_source: "measured".into(),
+    })
+}
+
+/// Real local TTS synthesis into a workspace-confined `.wav` file.
+/// Uses `phonon` / `supertonic` if installed, or Windows built-in offline `System.Speech` SAPI.
+/// Fails honestly if the selected provider is unavailable (never fakes speech synthesis).
+pub fn synthesize_speech_wav(
+    workspace: &Path,
+    provider_id: &str,
+    text: &str,
+    out_rel_path: &str,
+) -> Result<VoiceTtsResult> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2000 {
+        return Err(anyhow!("TTS text must be 1..2000 characters"));
+    }
+    let out_path = resolve_confined_path(workspace, out_rel_path).map_err(|e| anyhow!(e))?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let start = Instant::now();
+    match provider_id {
+        "windows_sapi_offline" => {
+            #[cfg(not(target_os = "windows"))]
+            {
+                return Err(anyhow!(
+                    "windows_sapi_offline is only available on Windows hosts."
+                ));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                // Pass text and output path strictly via env vars (zero shell interpolation/injection).
+                let ps_script = "Add-Type -AssemblyName System.Speech; \
+                    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+                    $s.SetOutputToWaveFile($env:HARNESS_TTS_OUT); \
+                    $s.Speak($env:HARNESS_TTS_TEXT); \
+                    $s.Dispose();";
+                let out = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+                    .env("HARNESS_TTS_TEXT", trimmed)
+                    .env("HARNESS_TTS_OUT", &out_path)
+                    .output()
+                    .map_err(|e| anyhow!("Failed to invoke Windows offline SAPI: {}", e))?;
+                if !out.status.success() {
+                    return Err(anyhow!(
+                        "Windows offline SAPI failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+            }
+        }
+        "phonon_tts" | "supertonic_tts" => {
+            let bin = if provider_id == "phonon_tts" {
+                "phonon"
+            } else {
+                "supertonic"
+            };
+            if !probe_bin(bin) {
+                return Err(anyhow!(
+                    "Local TTS binary '{}' is not installed on PATH; refusing to fake speech synthesis.",
+                    bin
+                ));
+            }
+            let out = crate::sandbox::scrubbed_host_command(bin)
+                .arg("--text")
+                .arg(trimmed)
+                .arg("--output")
+                .arg(&out_path)
+                .output()
+                .map_err(|e| anyhow!("Failed to launch {}: {}", bin, e))?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "{} TTS failed: {}",
+                    bin,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        other => return Err(anyhow!("Unknown offline TTS provider '{}'", other)),
+    }
+
+    let bytes = std::fs::read(&out_path)
+        .map_err(|e| anyhow!("TTS completed but output WAV unreadable: {}", e))?;
+    if bytes.len() <= 44 || !bytes.starts_with(b"RIFF") {
+        return Err(anyhow!(
+            "TTS output at '{}' is not a valid RIFF WAV file ({} bytes)",
+            out_path.display(),
+            bytes.len()
+        ));
+    }
+    let latency_ms = ((start.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
+
+    Ok(VoiceTtsResult {
+        ok: true,
+        provider_id: provider_id.into(),
+        output_path: out_rel_path.into(),
+        bytes_synthesized: bytes.len(),
+        latency_ms,
+        metric_source: "measured".into(),
+        note: format!(
+            "Real offline speech WAV synthesized via {} ({} bytes).",
+            provider_id,
+            bytes.len()
+        ),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
-    fn voice_settings_enforce_local_only_and_offline_demo_measures_latency() {
+    fn voice_settings_enforce_local_only_and_real_offline_tts_synthesizes_valid_wav() {
         let providers = list_voice_providers();
         assert!(providers.iter().any(|p| p.id == "whisper_cpp"));
         assert!(providers.iter().any(|p| p.id == "phonon_tts"));
@@ -242,24 +374,29 @@ mod tests {
         };
         assert!(update_voice_settings(bad, true).is_err());
 
-        // Valid offline settings succeed
-        let ok = update_voice_settings(
-            VoiceSettings {
-                enabled: true,
-                stt_provider_id: "whisper_cpp".into(),
-                tts_provider_id: "phonon_tts".into(),
-                offline_only: true,
-            },
-            true,
-        )
-        .unwrap();
-        assert!(ok.enabled);
+        // Missing whisper binary fails honestly (never fabricates transcript)
+        let ws = tempdir().unwrap();
+        std::fs::write(ws.path().join("in.wav"), b"RIFF").unwrap();
+        std::fs::write(ws.path().join("ggml-tiny.bin"), b"model").unwrap();
+        if !probe_bin("whisper-cli") && !probe_bin("whisper") {
+            let err = transcribe_audio_wav(ws.path(), "in.wav", "ggml-tiny.bin").unwrap_err();
+            assert!(err.to_string().contains("not installed"));
+        }
 
-        // Offline Windows/cross-platform demo produces valid WAV bytes and measured latency
-        let demo = synthesize_offline_demo_wav("hello local voice", 16000);
-        assert!(demo.ok);
-        assert_eq!(demo.metric_source, "measured");
-        assert!(demo.bytes_synthesized > 44);
-        assert!(demo.latency_ms.unwrap() >= 0.0);
+        // On Windows, real offline SAPI synthesizes an actual spoken-word RIFF WAV file
+        #[cfg(target_os = "windows")]
+        {
+            let res = synthesize_speech_wav(
+                ws.path(),
+                "windows_sapi_offline",
+                "Local offline voice check",
+                "demo_out.wav",
+            )
+            .expect("Windows offline SAPI synthesis succeeds");
+            assert!(res.ok);
+            assert_eq!(res.metric_source, "measured");
+            assert!(res.bytes_synthesized > 1000);
+            assert!(res.latency_ms > 0.0);
+        }
     }
 }

@@ -90,6 +90,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
         .route("/voice/providers", get(list_voice_providers_handler))
         .route("/voice/settings", get(get_voice_settings_handler).put(update_voice_settings_handler))
+        .route("/voice/stt", post(voice_stt_handler))
+        .route("/voice/tts", post(voice_tts_handler))
         .route("/voice/demo", post(run_voice_demo_handler))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
@@ -480,7 +482,20 @@ async fn get_runtime_adapters() -> impl IntoResponse {
 #[derive(Debug, Deserialize)]
 struct VoiceDemoReq {
     text: String,
-    sample_rate_hz: Option<u32>,
+    provider_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceSttReq {
+    wav_path: String,
+    model_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceTtsReq {
+    provider_id: String,
+    text: String,
+    output_path: String,
 }
 
 async fn list_voice_providers_handler() -> impl IntoResponse {
@@ -511,12 +526,53 @@ async fn update_voice_settings_handler(
     }
 }
 
-async fn run_voice_demo_handler(Json(req): Json<VoiceDemoReq>) -> impl IntoResponse {
-    let res = crate::voice::synthesize_offline_demo_wav(
-        &req.text,
-        req.sample_rate_hz.unwrap_or(16000).clamp(8000, 48000),
-    );
-    Json(res)
+async fn voice_stt_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceSttReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    match crate::voice::transcribe_audio_wav(&ws, &req.wav_path, &req.model_path) {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn voice_tts_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceTtsReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    match crate::voice::synthesize_speech_wav(&ws, &req.provider_id, &req.text, &req.output_path) {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn run_voice_demo_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceDemoReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&ws);
+    let provider = req
+        .provider_id
+        .unwrap_or_else(|| crate::voice::get_voice_settings().tts_provider_id);
+    match crate::voice::synthesize_speech_wav(&ws, &provider, &req.text, "voice_demo.wav") {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
