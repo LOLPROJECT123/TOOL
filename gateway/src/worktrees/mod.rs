@@ -3,7 +3,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use crate::sandbox::{LaunchOutput, SandboxMode, SandboxTier};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeInfo {
@@ -47,6 +48,123 @@ fn worktrees_root(repo_path: &Path) -> PathBuf {
     repo_path.join(".harness-worktrees")
 }
 
+/// The null device, as git on this platform accepts it.
+const GIT_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// An absolute path that never exists and is never inside a repository.
+/// HOME, XDG_CONFIG_HOME, core.hooksPath and the gpg programs point here.
+/// Same choice as `no_such_dir` in PR #92's `sandbox/git_readonly.rs`
+/// (follow-up: share it once both are merged).
+fn git_no_such_dir() -> String {
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        format!(r"{}\System32\harnessd-no-home", root)
+    } else {
+        "/dev/null".into()
+    }
+}
+
+/// Environment for host-side git: no global, XDG or system config, and
+/// HOME (USERPROFILE/HOMEDRIVE/HOMEPATH on Windows) moved to a folder that
+/// never exists, because git older than 2.32 ignores GIT_CONFIG_GLOBAL and
+/// would read `$HOME/.gitconfig`.
+fn hardened_git_env() -> Vec<(String, String)> {
+    let home = git_no_such_dir();
+    let mut env: Vec<(String, String)> = vec![
+        ("GIT_CONFIG_GLOBAL".into(), GIT_NULL_DEVICE.into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("XDG_CONFIG_HOME".into(), home.clone()),
+        ("HOME".into(), home.clone()),
+    ];
+    if cfg!(windows) {
+        env.push(("USERPROFILE".into(), home.clone()));
+        if let Some((drive, path)) = home.split_once(':') {
+            env.push(("HOMEDRIVE".into(), format!("{}:", drive)));
+            env.push(("HOMEPATH".into(), path.to_string()));
+        }
+    }
+    env
+}
+
+/// `-c` overrides for every config key the worktree git commands here could
+/// use to start a program: fsmonitor, hooks (post-checkout and
+/// reference-transaction run on `worktree add` / `branch -d`), gpg, and
+/// submodule recursion. `diff` callers also pass `--no-ext-diff
+/// --no-textconv`.
+fn hardened_git_overrides() -> Vec<String> {
+    let none = git_no_such_dir();
+    vec![
+        "core.fsmonitor=false".into(),
+        format!("core.hooksPath={}", none),
+        "safe.bareRepository=explicit".into(),
+        "submodule.recurse=false".into(),
+        "status.submoduleSummary=false".into(),
+        "log.showSignature=false".into(),
+        format!("gpg.program={}", none),
+        format!("gpg.ssh.program={}", none),
+        format!("gpg.x509.program={}", none),
+    ]
+}
+
+/// Names of filter drivers the repository's config defines
+/// (`filter.<name>.clean|smudge|process`). Reading config never starts a
+/// program. Names come from `--name-only --null`, so spaces or quotes in a
+/// name cannot split an entry.
+fn repo_filter_drivers(repo: &Path) -> Vec<String> {
+    let out = crate::sandbox::scrubbed_host_command("git")
+        .envs(hardened_git_env())
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|key| {
+            let key = key.trim_matches(['\n', '\r']);
+            let rest = key.strip_prefix("filter.")?;
+            let (name, _) = rest.rsplit_once('.')?;
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Host-side git for the worktree commands (`git -C <repo> ...`), with the
+/// repository's ability to start programs switched off: hardened env, the
+/// overrides above, and every configured clean/smudge/process filter driver
+/// emptied (git treats an empty filter command as no filter).
+fn hardened_git(repo: &Path) -> Command {
+    let mut cmd = crate::sandbox::scrubbed_host_command("git");
+    cmd.envs(hardened_git_env()).arg("--no-pager").arg("-C").arg(repo);
+    for kv in hardened_git_overrides() {
+        cmd.arg("-c").arg(kv);
+    }
+    // `-c` splits at the first '=', so names containing one go through
+    // GIT_CONFIG_COUNT (git 2.31+) instead.
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
+    for name in repo_filter_drivers(repo) {
+        for (key, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
+            if name.contains('=') {
+                env_overrides.push((format!("filter.{}.{}", name, key), value.to_string()));
+            } else {
+                cmd.arg("-c").arg(format!("filter.{}.{}={}", name, key, value));
+            }
+        }
+    }
+    if !env_overrides.is_empty() {
+        cmd.env("GIT_CONFIG_COUNT", env_overrides.len().to_string());
+        for (i, (k, v)) in env_overrides.into_iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{}", i), k).env(format!("GIT_CONFIG_VALUE_{}", i), v);
+        }
+    }
+    cmd
+}
+
 /// Create an isolated git worktree on branch `harness/<task_id>` (T3 Code & Orca pattern).
 pub fn create_worktree(
     repo_path: &Path,
@@ -68,9 +186,7 @@ pub fn create_worktree(
     let branch = format!("harness/{}", safe_id);
     let base = base_ref.unwrap_or("HEAD");
 
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
+    let out = hardened_git(repo_path)
         .args(["worktree", "add", "-b", &branch])
         .arg(&wt_path)
         .arg(base)
@@ -94,9 +210,7 @@ pub fn create_worktree(
 }
 
 fn git_rev_parse_head(dir: &Path) -> Option<String> {
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(dir)
+    let out = hardened_git(dir)
         .args(["rev-parse", "--short", "HEAD"])
         .output()
         .ok()?;
@@ -108,10 +222,8 @@ fn git_rev_parse_head(dir: &Path) -> Option<String> {
 }
 
 fn git_dirty_count(dir: &Path) -> usize {
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["status", "--porcelain"])
+    let out = hardened_git(dir)
+        .args(["status", "--porcelain", "--ignore-submodules=all"])
         .output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
@@ -124,9 +236,7 @@ fn git_dirty_count(dir: &Path) -> usize {
 
 /// List all active git worktrees for `repo_path`.
 pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
+    let out = hardened_git(repo_path)
         .args(["worktree", "list", "--porcelain"])
         .output()
         .context("failed to execute git worktree list")?;
@@ -193,24 +303,18 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
         return Err(anyhow!("Worktree '{}' not found", safe_id));
     }
 
-    let stat_out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(&wt_path)
-        .args(["diff", "--stat", "HEAD"])
+    let stat_out = hardened_git(&wt_path)
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--stat", "HEAD"])
         .output()
         .context("git diff --stat failed")?;
 
-    let diff_out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(&wt_path)
-        .args(["diff", "HEAD"])
+    let diff_out = hardened_git(&wt_path)
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"])
         .output()
         .context("git diff failed")?;
 
-    let status_out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(&wt_path)
-        .args(["status", "--porcelain"])
+    let status_out = hardened_git(&wt_path)
+        .args(["status", "--porcelain", "--ignore-submodules=all"])
         .output()
         .context("git status failed")?;
 
@@ -233,8 +337,8 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
 pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<()> {
     let safe_id = sanitize_task_id(task_id)?;
     let wt_path = worktrees_root(repo_path).join(&safe_id);
-    let mut cmd = crate::sandbox::scrubbed_host_command("git");
-    cmd.arg("-C").arg(repo_path).args(["worktree", "remove"]);
+    let mut cmd = hardened_git(repo_path);
+    cmd.args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
     }
@@ -248,16 +352,12 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
         ));
     }
 
-    let _ = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
+    let _ = hardened_git(repo_path)
         .args(["worktree", "prune"])
         .output();
 
     let branch = format!("harness/{}", safe_id);
-    let _ = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
+    let _ = hardened_git(repo_path)
         .args(["branch", if force { "-D" } else { "-d" }, &branch])
         .output();
 
@@ -426,88 +526,300 @@ fn fast_search_impl(
 }
 
 /// OMP-inspired post-edit compiler / type diagnostics hook.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The checks (cargo check, tsc, go vet, python compileall) execute project
+/// code: build.rs, proc macros, a workspace `compileall.py`, a vendored
+/// TypeScript compiler. They therefore run only inside the host's OS sandbox
+/// (`sandbox::run_isolated`: AppContainer, bubblewrap or Seatbelt), with no
+/// network, a cleared environment and write access limited to the
+/// workspace. On the no-sandbox fallback tier, or when the tool cannot start
+/// inside the sandbox, nothing runs and the result is "not checked", never
+/// clean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticItem {
     pub severity: String,
     pub message: String,
 }
 
+/// `DiagnosticsReport::status` values.
+pub const DIAG_CLEAN: &str = "clean";
+pub const DIAG_PROBLEMS: &str = "problems";
+pub const DIAG_NOT_CHECKED: &str = "not_checked";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsReport {
     pub workspace: String,
     pub detector: String,
+    /// True only when the check ran in the OS sandbox and passed.
     pub ok: bool,
+    /// "clean", "problems" or "not_checked".
+    pub status: String,
+    /// One plain-language sentence about what happened.
+    pub message: String,
+    /// The OS sandbox tier the check ran (or would have run) under.
+    pub sandbox_tier: SandboxTier,
     pub diagnostics: Vec<DiagnosticItem>,
     pub elapsed_ms: u64,
 }
 
+/// How long one check may run inside the sandbox before it is stopped.
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_DIAGNOSTICS: usize = 40;
+
+/// Run the project's checker for `workspace` in this host's OS sandbox.
+///
+/// Blocking (like the host-side version it replaces); runs the async
+/// launcher on a private current-thread runtime in its own thread, so it
+/// is safe to call from inside the gateway's tokio runtime.
 pub fn run_diagnostics(workspace: &Path) -> DiagnosticsReport {
-    let started = Instant::now();
-    let (detector, cmd_args): (&str, Vec<&str>) = if workspace.join("Cargo.toml").exists() {
-        ("rust-cargo-check", vec!["cargo", "check", "--message-format=short"])
-    } else if workspace.join("tsconfig.json").exists() {
-        ("typescript-tsc", vec!["npx", "--no-install", "tsc", "--noEmit"])
-    } else if workspace.join("go.mod").exists() {
-        ("go-vet", vec!["go", "vet", "./..."])
-    } else if workspace.join("pyproject.toml").exists() || workspace.join("requirements.txt").exists() {
-        ("python-compileall", vec!["python3", "-m", "compileall", "-q", "."])
-    } else {
-        return DiagnosticsReport {
-            workspace: workspace.to_string_lossy().to_string(),
-            detector: "none".to_string(),
-            ok: true,
-            diagnostics: vec![],
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        };
-    };
-
-    let output = crate::sandbox::scrubbed_host_command(cmd_args[0])
-        .args(&cmd_args[1..])
-        .current_dir(workspace)
-        .output();
-
-    match output {
-        Ok(out) => {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let diagnostics: Vec<DiagnosticItem> = combined
-                .lines()
-                .filter(|l| {
-                    let lower = l.to_lowercase();
-                    lower.contains("error") || lower.contains("warning:")
-                })
-                .take(40)
-                .map(|l| DiagnosticItem {
-                    severity: if l.to_lowercase().contains("error") {
-                        "error".to_string()
-                    } else {
-                        "warning".to_string()
-                    },
-                    message: l.trim().to_string(),
-                })
-                .collect();
-
-            DiagnosticsReport {
-                workspace: workspace.to_string_lossy().to_string(),
-                detector: detector.to_string(),
-                ok: out.status.success(),
-                diagnostics,
-                elapsed_ms: started.elapsed().as_millis() as u64,
+    let tier = crate::sandbox::active_sandbox_tier().tier;
+    let ws = workspace.to_path_buf();
+    let fallback_tier = tier.clone();
+    let joined = std::thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            match rt {
+                Ok(rt) => rt.block_on(run_diagnostics_with(tier, &ws, DIAGNOSTICS_TIMEOUT, sandbox_launcher)),
+                Err(e) => not_checked_report(
+                    &ws,
+                    "none",
+                    tier,
+                    format!("Not checked: nothing was run because the checker could not be prepared ({}).", e),
+                    Instant::now(),
+                ),
             }
+        })
+        .join()
+    });
+    joined.unwrap_or_else(|_| {
+        not_checked_report(
+            workspace,
+            "none",
+            fallback_tier,
+            "Not checked: the checker stopped unexpectedly.".to_string(),
+            Instant::now(),
+        )
+    })
+}
+
+/// The only production launcher: the OS sandbox, write access limited to
+/// the workspace (cargo writes `target/`, compileall writes `.pyc`).
+async fn sandbox_launcher(
+    tier: SandboxTier,
+    ws: PathBuf,
+    parts: Vec<String>,
+    timeout: Duration,
+) -> std::result::Result<LaunchOutput, String> {
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    crate::sandbox::run_isolated(&tier, &SandboxMode::WorkspaceWrite, &ws, &refs, timeout).await
+}
+
+fn not_checked_report(ws: &Path, detector: &str, tier: SandboxTier, message: String, started: Instant) -> DiagnosticsReport {
+    DiagnosticsReport {
+        workspace: ws.to_string_lossy().to_string(),
+        detector: detector.to_string(),
+        ok: false,
+        status: DIAG_NOT_CHECKED.to_string(),
+        message,
+        sandbox_tier: tier,
+        diagnostics: vec![],
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn python_candidates() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
+        &["python", "python3", "py"]
+    } else {
+        &["python3", "python"]
+    }
+}
+
+/// The checker for `ws` and the command lines to try, in order. `Err` is a
+/// "not checked" reason (no project file, or no project-local compiler).
+fn diagnostics_plan(ws: &Path) -> std::result::Result<(&'static str, Vec<Vec<String>>), String> {
+    let ws_s = ws.to_string_lossy().to_string();
+    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    if ws.join("Cargo.toml").exists() {
+        // --offline: the sandbox has no network; fail fast instead of retrying.
+        Ok(("rust-cargo-check", vec![own(&["cargo", "check", "--offline", "--message-format=short"])]))
+    } else if ws.join("tsconfig.json").exists() {
+        // The project's own TypeScript compiler run by node, never npx, so
+        // nothing can be downloaded.
+        let tsc = ws.join("node_modules").join("typescript").join("bin").join("tsc");
+        if !tsc.is_file() {
+            return Err(
+                "Not checked: this TypeScript project has no local compiler (node_modules/typescript). Nothing was downloaded or run; install the project's dependencies first."
+                    .to_string(),
+            );
         }
-        Err(e) => DiagnosticsReport {
-            workspace: workspace.to_string_lossy().to_string(),
-            detector: detector.to_string(),
-            ok: false,
-            diagnostics: vec![DiagnosticItem {
-                severity: "error".to_string(),
-                message: format!("Failed to launch {}: {}", detector, e),
-            }],
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        },
+        Ok(("typescript-tsc", vec![vec!["node".into(), tsc.to_string_lossy().to_string(), "--noEmit".into()]]))
+    } else if ws.join("go.mod").exists() {
+        Ok(("go-vet", vec![own(&["go", "vet", "./..."])]))
+    } else if ws.join("pyproject.toml").exists() || ws.join("requirements.txt").exists() {
+        // -I: the workspace is not on sys.path (a workspace `compileall.py`
+        // is never imported) and PYTHON* variables are ignored.
+        let lines = python_candidates()
+            .iter()
+            .map(|p| vec![p.to_string(), "-I".into(), "-m".into(), "compileall".into(), "-q".into(), ws_s.clone()])
+            .collect();
+        Ok(("python-compileall", lines))
+    } else {
+        Err("Not checked: no Cargo.toml, tsconfig.json, go.mod, pyproject.toml or requirements.txt was found, so there was nothing to run.".to_string())
+    }
+}
+
+/// What one launch tells us.
+#[derive(Debug, PartialEq, Eq)]
+enum DiagLaunch {
+    /// The tool did not run (missing, could not load inside the sandbox, or
+    /// could not work offline); try the next candidate, then "not checked".
+    NotStarted(String),
+    Ran { status: &'static str, items: Vec<DiagnosticItem>, exit_code: Option<i32> },
+}
+
+fn tail(s: &str, n: usize) -> String {
+    let t = s.trim();
+    let count = t.chars().count();
+    if count <= n {
+        t.to_string()
+    } else {
+        format!("... {}", t.chars().skip(count - n).collect::<String>())
+    }
+}
+
+fn classify_diagnostics(out: &LaunchOutput, timeout: Duration) -> DiagLaunch {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{}\n{}", stdout, stderr);
+    if out.timed_out {
+        return DiagLaunch::NotStarted(format!("did not finish within {} seconds and was stopped", timeout.as_secs()));
+    }
+    // 9009: cmd "not recognized"; 126/127: shell cannot execute / not found;
+    // 0xC0000135 / 0xC0000142: a DLL could not be found / initialized (a
+    // per-user install the AppContainer cannot read).
+    let start_failure_code = matches!(out.exit_code, None | Some(9009) | Some(126) | Some(127) | Some(-1073741515) | Some(-1073741502));
+    let start_failure_text = ["execvp", "installed under your user folder", "--offline", "is not recognized as"]
+        .iter()
+        .any(|m| combined.contains(m));
+    if out.exit_code != Some(0) && (start_failure_code || start_failure_text) {
+        return DiagLaunch::NotStarted(tail(&combined, 600));
+    }
+    let mut items: Vec<DiagnosticItem> = combined
+        .lines()
+        .filter(|l| {
+            let lower = l.to_lowercase();
+            lower.contains("error") || lower.contains("warning:")
+        })
+        .take(MAX_DIAGNOSTICS)
+        .map(|l| DiagnosticItem {
+            severity: if l.to_lowercase().contains("error") { "error".to_string() } else { "warning".to_string() },
+            message: l.trim().to_string(),
+        })
+        .collect();
+    if out.exit_code == Some(0) {
+        return DiagLaunch::Ran { status: DIAG_CLEAN, items, exit_code: out.exit_code };
+    }
+    if items.is_empty() {
+        items.push(DiagnosticItem { severity: "error".to_string(), message: tail(&combined, 600) });
+    }
+    DiagLaunch::Ran { status: DIAG_PROBLEMS, items, exit_code: out.exit_code }
+}
+
+/// `run_diagnostics` with the tier, timeout and launcher injected (tests use
+/// a fake launcher to prove nothing is launched on the fallback tier).
+pub(crate) async fn run_diagnostics_with<F, Fut>(
+    tier: SandboxTier,
+    workspace: &Path,
+    timeout: Duration,
+    mut launch: F,
+) -> DiagnosticsReport
+where
+    F: FnMut(SandboxTier, PathBuf, Vec<String>, Duration) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<LaunchOutput, String>>,
+{
+    let started = Instant::now();
+    let ws = match std::fs::canonicalize(workspace) {
+        Ok(p) if p.is_dir() => strip_verbatim(p),
+        _ => {
+            return not_checked_report(
+                workspace,
+                "none",
+                tier,
+                "Not checked: the workspace folder does not exist or cannot be opened. Nothing was run.".to_string(),
+                started,
+            )
+        }
+    };
+    let (detector, lines) = match diagnostics_plan(&ws) {
+        Ok(plan) => plan,
+        Err(reason) => return not_checked_report(&ws, "none", tier, reason, started),
+    };
+    // The fallback tier runs commands as the user with no OS confinement.
+    // Project build code is never run there.
+    if tier == SandboxTier::PolicyOnlyFallback {
+        return not_checked_report(
+            &ws,
+            detector,
+            tier,
+            "Not checked: nothing was run. This computer has no OS sandbox available (on Linux install bubblewrap, `bwrap`; macOS needs /usr/bin/sandbox-exec), and project build code such as build.rs is never run outside one."
+                .to_string(),
+            started,
+        );
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    for parts in lines {
+        let name = parts[0].clone();
+        match launch(tier.clone(), ws.clone(), parts, timeout).await {
+            Err(e) => reasons.push(format!("{}: {}", name, tail(&e, 600))),
+            Ok(out) => match classify_diagnostics(&out, timeout) {
+                DiagLaunch::NotStarted(detail) => reasons.push(format!("{}: {}", name, detail)),
+                DiagLaunch::Ran { status, items, exit_code } => {
+                    let message = if status == DIAG_CLEAN {
+                        format!("Checked in the sandbox with {}: no errors.", name)
+                    } else {
+                        format!(
+                            "Checked in the sandbox with {}: it reported problems (exit code {}). The sandbox has no network, so some may come from dependencies that are not available offline.",
+                            name,
+                            exit_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+                        )
+                    };
+                    return DiagnosticsReport {
+                        workspace: ws.to_string_lossy().to_string(),
+                        detector: detector.to_string(),
+                        ok: status == DIAG_CLEAN,
+                        status: status.to_string(),
+                        message,
+                        sandbox_tier: tier,
+                        diagnostics: items,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    };
+                }
+            },
+        }
+    }
+    not_checked_report(
+        &ws,
+        detector,
+        tier,
+        tail(
+            &format!(
+                "Not checked: the checker could not run inside the sandbox, so nothing was checked. Details: {}",
+                reasons.join(" | ")
+            ),
+            1500,
+        ),
+        started,
+    )
+}
+
+/// `\\?\C:\x` -> `C:\x` (canonicalize on Windows adds the prefix; tools and
+/// the sandbox launcher expect the plain form).
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => p,
     }
 }
 
