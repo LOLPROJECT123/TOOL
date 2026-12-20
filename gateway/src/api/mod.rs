@@ -545,9 +545,10 @@ async fn list_search_channels_handler(State(state): State<AppState>) -> impl Int
     let local_only = local_only_lock_status(&state)["enabled"]
         .as_bool()
         .unwrap_or(true);
+    let rustxng_installed = crate::search::probe_rustxng_installed().await;
     Json(serde_json::json!({
         "local_only": local_only,
-        "research_mcp_pack": crate::search::research_mcp_pack(local_only),
+        "search_channels": crate::search::search_channels(local_only, rustxng_installed),
     }))
 }
 
@@ -559,7 +560,8 @@ async fn cited_search_handler(
         .as_bool()
         .unwrap_or(true);
     let ws = state.config.data_dir.join("workspace");
-    match crate::search::run_cited_search(&ws, &req, local_only).await {
+    let endpoints = crate::search::SearchEndpoints::from_env();
+    match crate::search::run_cited_search(&ws, &req, local_only, &endpoints).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
