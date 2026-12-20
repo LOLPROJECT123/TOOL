@@ -215,6 +215,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inference/route-model", post(route_local_model_handler))
         .route("/inference/spec-pairs", get(list_spec_pairs_handler))
         .route("/inference/spec-pairs/validate", post(validate_spec_pair_handler))
+        .route("/inference/spec-pairs/metrics", post(spec_pair_metrics_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -543,6 +544,25 @@ struct ValidateSpecPairReq {
     pair: crate::local_engines::spec_decoding::SpeculativeDrafterPair,
     baseline_tokens: Option<Vec<u32>>,
     speculative_tokens: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecMetricsReq {
+    drafted_tokens: usize,
+    accepted_tokens: usize,
+    wall_ms_baseline: f64,
+    wall_ms_spec: f64,
+}
+
+async fn spec_pair_metrics_handler(Json(req): Json<SpecMetricsReq>) -> impl IntoResponse {
+    let m = crate::local_engines::spec_decoding::compute_acceptance_metrics(
+        req.drafted_tokens,
+        req.accepted_tokens,
+        req.wall_ms_baseline,
+        req.wall_ms_spec,
+        false, // client-supplied timings are labeled "reported", never "measured"
+    );
+    Json(m)
 }
 
 async fn list_spec_pairs_handler() -> impl IntoResponse {

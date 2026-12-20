@@ -134,6 +134,7 @@ pub fn compute_acceptance_metrics(
     accepted_tokens: usize,
     wall_ms_baseline: f64,
     wall_ms_spec: f64,
+    from_live_engine: bool,
 ) -> SpecAcceptanceMetrics {
     if drafted_tokens == 0 || wall_ms_baseline <= 0.0 || wall_ms_spec <= 0.0 {
         return SpecAcceptanceMetrics {
@@ -152,7 +153,12 @@ pub fn compute_acceptance_metrics(
         accepted_tokens: clamped_accepted,
         acceptance_rate: Some(rate),
         measured_speedup: Some(speedup),
-        metric_source: "measured".into(),
+        metric_source: if from_live_engine {
+            "measured"
+        } else {
+            "reported"
+        }
+        .into(),
     }
 }
 
@@ -190,11 +196,14 @@ mod tests {
         assert!(!neq.greedy_equal);
         assert_eq!(neq.first_mismatch_index, Some(1));
 
-        let unm = compute_acceptance_metrics(0, 0, 0.0, 0.0);
+        let unm = compute_acceptance_metrics(0, 0, 0.0, 0.0, false);
         assert_eq!(unm.metric_source, "unmeasured");
         assert!(unm.measured_speedup.is_none());
 
-        let m = compute_acceptance_metrics(100, 75, 1000.0, 500.0);
+        let rep = compute_acceptance_metrics(100, 75, 1000.0, 500.0, false);
+        assert_eq!(rep.metric_source, "reported");
+
+        let m = compute_acceptance_metrics(100, 75, 1000.0, 500.0, true);
         assert_eq!(m.metric_source, "measured");
         assert_eq!(m.acceptance_rate, Some(0.75));
         assert_eq!(m.measured_speedup, Some(2.0));
