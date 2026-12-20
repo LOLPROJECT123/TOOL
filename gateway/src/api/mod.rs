@@ -95,7 +95,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/runtime/small-window", get(get_small_window_profile_handler))
-        .route("/runtime/small-window/schema/{name}", get(expand_deferred_tool_schema_handler))
         .route("/runtime/small-window/truncate", post(truncate_small_window_handler))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
@@ -558,19 +557,9 @@ async fn get_small_window_profile_handler(Query(q): Query<SmallWindowQuery>) -> 
     let profile = crate::runtime::small_window::SmallWindowProfile::for_context_limit(ctx);
     Json(serde_json::json!({
         "profile": profile,
-        "deferred_tools": crate::runtime::small_window::list_deferred_tool_stubs(),
+        // For clients with their own tool loop; the chat path does not send these to the model.
+        "tool_index": crate::runtime::small_window::list_tool_index(),
     }))
-}
-
-async fn expand_deferred_tool_schema_handler(Path(name): Path<String>) -> impl IntoResponse {
-    match crate::runtime::small_window::expand_deferred_tool_schema(&name) {
-        Some(schema) => (StatusCode::OK, Json(schema)).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("Unknown deferred tool '{}'", name) })),
-        )
-            .into_response(),
-    }
 }
 
 async fn truncate_small_window_handler(
@@ -830,7 +819,18 @@ async fn send_message(
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
-    crate::runtime::small_window::apply_small_window_profile_to_messages(&mut messages, &sw_profile);
+    let sw_report =
+        crate::runtime::small_window::apply_small_window_profile_to_messages(&mut messages, &sw_profile);
+    if sw_report.applied {
+        tracing::info!(
+            profile = %sw_profile.profile_id,
+            system_bytes_total = sw_report.system_bytes_total,
+            system_tokens_est = sw_report.system_tokens_est,
+            messages_truncated = sw_report.messages_truncated,
+            current_user_message_over_budget = sw_report.current_user_message_over_budget,
+            "small_window_profile_applied"
+        );
+    }
 
     // 3. Enforce per-provider hard spend cap (default $5.00 for Gemini & OpenRouter)
     if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
@@ -1296,7 +1296,18 @@ async fn send_message_stream(
                     .into_response();
             }
         };
-    crate::runtime::small_window::apply_small_window_profile_to_messages(&mut messages, &sw_profile);
+    let sw_report =
+        crate::runtime::small_window::apply_small_window_profile_to_messages(&mut messages, &sw_profile);
+    if sw_report.applied {
+        tracing::info!(
+            profile = %sw_profile.profile_id,
+            system_bytes_total = sw_report.system_bytes_total,
+            system_tokens_est = sw_report.system_tokens_est,
+            messages_truncated = sw_report.messages_truncated,
+            current_user_message_over_budget = sw_report.current_user_message_over_budget,
+            "small_window_profile_applied"
+        );
+    }
 
     if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
         if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
