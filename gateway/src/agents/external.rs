@@ -350,6 +350,55 @@ impl ExternalAgentAdapter for CodexAdapter {
     }
 }
 
+pub struct ZalyAdapter;
+impl ExternalAgentAdapter for ZalyAdapter {
+    fn id(&self) -> &'static str {
+        "zaly"
+    }
+    fn display_name(&self) -> &'static str {
+        "Zaly Coding Agent (External)"
+    }
+    fn binary_name(&self) -> &'static str {
+        "zaly"
+    }
+    fn supports_session_resume(&self) -> bool {
+        true
+    }
+    fn build_launch_spec(&self, req: &ExternalAgentLaunchReq) -> Result<SanitizedLaunchSpec> {
+        if req.local_only && is_third_party_api(&req.provider) {
+            return Err(anyhow!(
+                "Local Only mode denies Zaly external API provider '{}'.",
+                req.provider
+            ));
+        }
+        let home_dir = resolve_sandbox_home(req)?;
+        let session_ref = req
+            .resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&req.session_id);
+        let args = vec![
+            "--model".into(),
+            req.model_id.clone(),
+            "--session".into(),
+            session_ref.to_string(),
+        ];
+        Ok(SanitizedLaunchSpec {
+            adapter_id: self.id().into(),
+            program: self.binary_name().into(),
+            args,
+            env: build_base_sanitized_env(req, &home_dir),
+            cwd: req.workspace_dir.clone(),
+            home_dir,
+            network_denied: req.local_only,
+            extensions_disabled: true,
+            extension_isolation_note: "Zaly adapter runs inside OS sandbox boundary.".into(),
+            resume_session_id: req.resume_session_id.clone(),
+        })
+    }
+}
+
 /// Spawn a `SanitizedLaunchSpec` inside the real OS sandbox (`crate::sandbox::run_isolated`).
 ///
 /// Fails closed if no OS sandbox tier is available (`SandboxTier::PolicyOnlyFallback`),
@@ -416,6 +465,7 @@ impl Default for ExternalAgentRegistry {
                 Box::new(PiAdapter),
                 Box::new(ClaudeCodeAdapter),
                 Box::new(CodexAdapter),
+                Box::new(ZalyAdapter),
             ],
         }
     }
@@ -455,6 +505,7 @@ mod tests {
         let reg = ExternalAgentRegistry::default();
         let list = reg.list_adapters();
         assert_eq!(list[0].id, "pi");
+        assert!(list.iter().any(|a| a.id == "zaly"));
         assert!(list[0].supports_session_resume);
 
         // 1. Third-party provider under Local Only is hard-denied
