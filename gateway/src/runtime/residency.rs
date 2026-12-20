@@ -10,7 +10,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +52,12 @@ pub struct WarmResidencyManager {
     prefix_state: Arc<Mutex<HashMap<String, (u64, u64, u64)>>>,
 }
 
+static GLOBAL_RESIDENCY_MANAGER: OnceLock<WarmResidencyManager> = OnceLock::new();
+
+pub fn global_warm_residency_manager() -> &'static WarmResidencyManager {
+    GLOBAL_RESIDENCY_MANAGER.get_or_init(WarmResidencyManager::default)
+}
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -66,20 +72,18 @@ fn fnv1a_64(s: &str) -> u64 {
 }
 
 fn is_loopback_http(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.trim().strip_prefix("http://") else {
+    let Ok(parsed) = reqwest::Url::parse(endpoint.trim()) else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 impl WarmResidencyManager {
@@ -145,6 +149,7 @@ impl WarmResidencyManager {
         let base = endpoint.trim_end_matches('/');
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(800))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("HTTP client error: {}", e))?;
 
@@ -311,9 +316,13 @@ mod tests {
         });
 
         let mgr = WarmResidencyManager::new();
-        // Reject non-loopback
+        // Reject non-loopback and userinfo SSRF bypasses
         assert!(mgr
             .probe_engine_residency("llamacpp", "https://remote.example.com", None)
+            .await
+            .is_err());
+        assert!(mgr
+            .probe_engine_residency("llamacpp", "http://127.0.0.1@evil.com:8080", None)
             .await
             .is_err());
 

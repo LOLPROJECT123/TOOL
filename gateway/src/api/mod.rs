@@ -488,7 +488,7 @@ struct ResidencyProbeReq {
 }
 
 async fn get_runtime_residency_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let mgr = crate::runtime::residency::WarmResidencyManager::new();
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
     let (ollama, llamacpp) = tokio::join!(
         mgr.probe_engine_residency("ollama", "http://127.0.0.1:11434", None),
         mgr.probe_engine_residency("llamacpp", "http://127.0.0.1:8080", None),
@@ -507,7 +507,7 @@ async fn get_runtime_residency_handler(State(state): State<AppState>) -> impl In
 }
 
 async fn probe_runtime_residency_handler(Json(req): Json<ResidencyProbeReq>) -> impl IntoResponse {
-    let mgr = crate::runtime::residency::WarmResidencyManager::new();
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
     match mgr
         .probe_engine_residency(&req.engine_id, &req.endpoint, req.declared_ctx_hint)
         .await
