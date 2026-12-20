@@ -136,6 +136,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fleet/phone/devices", get(list_phone_devices_handler))
         .route("/fleet/phone/register", post(register_phone_device_handler))
         .route("/fleet/phone/{device_id}/revoke", post(revoke_phone_device_handler))
+        .route("/fleet/phone/{device_id}/sleep-state", post(set_phone_sleep_state_handler))
+        .route("/fleet/phone/{device_id}/handoff", post(record_phone_handoff_handler))
         .route("/fleet/phone/flight-approval", post(submit_flight_approval_handler))
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
@@ -480,28 +482,79 @@ async fn get_runtime_adapters() -> impl IntoResponse {
 
 #[derive(Debug, Deserialize)]
 struct RegisterPhoneReq {
+    session_id: String,
     display_name: String,
     headscale_node_ip: String,
     #[serde(default)]
     scopes: Vec<String>,
     ttl_secs: Option<i64>,
+    pairing_approval_code: String,
+    approver: String,
 }
 
-async fn list_phone_devices_handler() -> impl IntoResponse {
-    let reg = crate::fleet::phone_sessions::global_phone_registry();
-    Json(serde_json::json!({ "devices": reg.list_devices() }))
+#[derive(Debug, Deserialize)]
+struct SleepStateReq {
+    state: crate::fleet::phone_sessions::MachineSleepState,
 }
 
-async fn register_phone_device_handler(Json(req): Json<RegisterPhoneReq>) -> impl IntoResponse {
-    let reg = crate::fleet::phone_sessions::global_phone_registry();
-    match reg.register_device(
+#[derive(Debug, Deserialize)]
+struct HandoffReceiptReq {
+    recipe_sha256: String,
+    return_branch: String,
+}
+
+async fn list_phone_devices_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "devices": crate::fleet::phone_sessions::list_devices(&state.db)
+    }))
+}
+
+async fn register_phone_device_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterPhoneReq>,
+) -> impl IntoResponse {
+    match crate::fleet::phone_sessions::register_device_with_pairing_code(
+        &state.db,
+        &req.session_id,
         &req.display_name,
         &req.headscale_node_ip,
         req.scopes,
         req.ttl_secs.unwrap_or(86_400 * 7),
+        &req.pairing_approval_code,
+        &req.approver,
         Utc::now().timestamp(),
     ) {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn revoke_phone_device_handler(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> impl IntoResponse {
+    match crate::fleet::phone_sessions::revoke_device(&state.db, &device_id, Utc::now().timestamp())
+    {
+        Ok(dev) => (StatusCode::OK, Json(serde_json::json!(dev))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn set_phone_sleep_state_handler(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    Json(req): Json<SleepStateReq>,
+) -> impl IntoResponse {
+    match crate::fleet::phone_sessions::set_sleep_state(&state.db, &device_id, req.state) {
+        Ok(dev) => (StatusCode::OK, Json(serde_json::json!(dev))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -510,12 +563,21 @@ async fn register_phone_device_handler(Json(req): Json<RegisterPhoneReq>) -> imp
     }
 }
 
-async fn revoke_phone_device_handler(Path(device_id): Path<String>) -> impl IntoResponse {
-    let reg = crate::fleet::phone_sessions::global_phone_registry();
-    match reg.revoke_device(&device_id, Utc::now().timestamp()) {
+async fn record_phone_handoff_handler(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    Json(req): Json<HandoffReceiptReq>,
+) -> impl IntoResponse {
+    match crate::fleet::phone_sessions::record_handoff_receipt(
+        &state.db,
+        &device_id,
+        &req.recipe_sha256,
+        &req.return_branch,
+        Utc::now().timestamp(),
+    ) {
         Ok(dev) => (StatusCode::OK, Json(serde_json::json!(dev))).into_response(),
         Err(e) => (
-            StatusCode::NOT_FOUND,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
@@ -526,8 +588,11 @@ async fn submit_flight_approval_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::fleet::phone_sessions::FlightApprovalSubmission>,
 ) -> impl IntoResponse {
-    let reg = crate::fleet::phone_sessions::global_phone_registry();
-    match reg.submit_flight_approval(&state.db, &req, Utc::now().timestamp()) {
+    match crate::fleet::phone_sessions::submit_flight_approval(
+        &state.db,
+        &req,
+        Utc::now().timestamp(),
+    ) {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
