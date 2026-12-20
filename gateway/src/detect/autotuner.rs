@@ -59,17 +59,21 @@ pub struct AutotunePlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchProvenance {
     pub endpoint: String,
+    pub engine: String,
+    pub model_id: String,
     pub measured_at: String,
-    pub http_status: u16,
+    pub http_statuses: Vec<u16>,
     pub prompt_count: usize,
     pub usage_reported_by_engine: bool,
+    pub streamed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchPromptSample {
     pub prompt_id: String,
     pub output_tokens: usize,
-    pub ttft_ms: f64,
+    /// `None` for non-streaming requests where first-token latency is not measured.
+    pub ttft_ms: Option<f64>,
     pub total_ms: f64,
     pub tok_per_sec: f64,
     pub metric_source: BenchmarkSource,
@@ -81,7 +85,7 @@ pub struct ThreePromptBenchReport {
     pub engine: String,
     pub samples: Vec<BenchPromptSample>,
     pub avg_tok_per_sec: f64,
-    pub avg_ttft_ms: f64,
+    pub avg_ttft_ms: Option<f64>,
     pub metric_source: BenchmarkSource,
     pub provenance: Option<BenchProvenance>,
     pub note: String,
@@ -368,26 +372,20 @@ pub fn autotune_for_hardware(hw: &HardwareFixture) -> Option<AutotunePlan> {
 }
 
 fn is_loopback_http_endpoint(endpoint: &str) -> bool {
-    let trimmed = endpoint.trim();
-    let Some(rest) = trimmed.strip_prefix("http://") else {
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 /// Run a real 3-prompt micro-bench against a live local OpenAI-compatible HTTP engine
 /// (`/chat/completions`). Only tags `BenchmarkSource::Measured` when the live engine
 /// returns HTTP 200 and reports real `usage.completion_tokens > 0`, with full provenance.
+/// Redirects are disabled so loopback validation cannot be bypassed via 30x redirects.
+/// Because this uses non-streaming (`stream: false`), `ttft_ms` is honestly `None`.
 pub async fn run_live_three_prompt_bench(
     endpoint: &str,
     model_id: &str,
@@ -395,7 +393,7 @@ pub async fn run_live_three_prompt_bench(
 ) -> Result<ThreePromptBenchReport, String> {
     if !is_loopback_http_endpoint(endpoint) {
         return Err(
-            "Live bench only permits local loopback http:// endpoints (127.0.0.1, localhost, [::1])"
+            "Live bench only permits local loopback http:// endpoints without userinfo (127.0.0.1, localhost, [::1])"
                 .into(),
         );
     }
@@ -409,12 +407,13 @@ pub async fn run_live_three_prompt_bench(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("failed to build HTTP client: {}", e))?;
 
     let mut samples = Vec::with_capacity(THREE_BENCH_PROMPTS.len());
+    let mut http_statuses = Vec::with_capacity(THREE_BENCH_PROMPTS.len());
     let mut all_usage_reported = true;
-    let mut last_status = 200u16;
 
     for &(pid, prompt) in THREE_BENCH_PROMPTS {
         let start = Instant::now();
@@ -431,11 +430,12 @@ pub async fn run_live_three_prompt_bench(
             .await
             .map_err(|e| format!("bench request failed for '{}': {}", pid, e))?;
 
-        last_status = resp.status().as_u16();
+        let status = resp.status().as_u16();
+        http_statuses.push(status);
         if !resp.status().is_success() {
             return Err(format!(
                 "engine returned HTTP {} on bench prompt '{}'",
-                last_status, pid
+                status, pid
             ));
         }
 
@@ -467,7 +467,7 @@ pub async fn run_live_three_prompt_bench(
         samples.push(BenchPromptSample {
             prompt_id: pid.into(),
             output_tokens: out_toks,
-            ttft_ms: round2(total_ms),
+            ttft_ms: None, // non-streaming request: first-token time not measured
             total_ms: round2(total_ms),
             tok_per_sec,
             metric_source: sample_source,
@@ -476,7 +476,6 @@ pub async fn run_live_three_prompt_bench(
 
     let n = samples.len().max(1) as f64;
     let avg_tok_per_sec = round2(samples.iter().map(|s| s.tok_per_sec).sum::<f64>() / n);
-    let avg_ttft_ms = round2(samples.iter().map(|s| s.ttft_ms).sum::<f64>() / n);
     let report_source = if all_usage_reported {
         BenchmarkSource::Measured
     } else {
@@ -488,19 +487,22 @@ pub async fn run_live_three_prompt_bench(
         engine: engine.into(),
         samples,
         avg_tok_per_sec,
-        avg_ttft_ms,
+        avg_ttft_ms: None,
         metric_source: report_source,
         provenance: Some(BenchProvenance {
             endpoint: url,
+            engine: engine.into(),
+            model_id: model_id.into(),
             measured_at: Utc::now().to_rfc3339(),
-            http_status: last_status,
+            http_statuses,
             prompt_count: THREE_BENCH_PROMPTS.len(),
             usage_reported_by_engine: all_usage_reported,
+            streamed: false,
         }),
         note: if all_usage_reported {
-            "Measured against live local engine with engine-reported completion_tokens.".into()
+            "Measured end-to-end throughput against live local engine with engine-reported completion_tokens (non-streaming; TTFT not measured).".into()
         } else {
-            "Live engine omitted usage.completion_tokens; token counts and tok/s are labeled Estimated.".into()
+            "Live engine omitted usage.completion_tokens; token counts and tok/s are labeled Estimated (non-streaming; TTFT not measured).".into()
         },
     })
 }
@@ -524,7 +526,7 @@ where
         samples.push(BenchPromptSample {
             prompt_id: pid.into(),
             output_tokens: out_toks,
-            ttft_ms: round2(ttft_ms),
+            ttft_ms: Some(round2(ttft_ms)),
             total_ms: round2(total_ms),
             tok_per_sec,
             metric_source: BenchmarkSource::Estimated,
@@ -532,13 +534,19 @@ where
     }
     let n = samples.len().max(1) as f64;
     let avg_tok_per_sec = round2(samples.iter().map(|s| s.tok_per_sec).sum::<f64>() / n);
-    let avg_ttft_ms = round2(samples.iter().map(|s| s.ttft_ms).sum::<f64>() / n);
+    let avg_ttft_ms = round2(
+        samples
+            .iter()
+            .filter_map(|s| s.ttft_ms)
+            .sum::<f64>()
+            / n,
+    );
     ThreePromptBenchReport {
         model_id: model_id.into(),
         engine: engine.into(),
         samples,
         avg_tok_per_sec,
-        avg_ttft_ms,
+        avg_ttft_ms: Some(avg_ttft_ms),
         metric_source: BenchmarkSource::Estimated,
         provenance: None,
         note: "Simulated closure runner — labeled Estimated (use run_live_three_prompt_bench for Measured).".into(),
@@ -691,9 +699,14 @@ mod tests {
             }
         });
 
-        // Non-loopback endpoints are rejected
+        // Non-loopback and userinfo SSRF bypasses are rejected
         assert!(
             run_live_three_prompt_bench("https://api.example.com/v1", "m", "llamacpp_cuda")
+                .await
+                .is_err()
+        );
+        assert!(
+            run_live_three_prompt_bench("http://127.0.0.1@evil.com/v1", "m", "llamacpp_cuda")
                 .await
                 .is_err()
         );
@@ -706,9 +719,12 @@ mod tests {
 
         assert_eq!(rep.samples.len(), 3);
         assert_eq!(rep.metric_source, BenchmarkSource::Measured);
+        assert!(rep.avg_ttft_ms.is_none());
+        assert!(rep.samples.iter().all(|s| s.ttft_ms.is_none()));
         let prov = rep.provenance.expect("provenance recorded");
         assert!(prov.usage_reported_by_engine);
-        assert_eq!(prov.http_status, 200);
+        assert_eq!(prov.http_statuses, vec![200, 200, 200]);
+        assert!(!prov.streamed);
         assert_eq!(prov.prompt_count, 3);
     }
 }
