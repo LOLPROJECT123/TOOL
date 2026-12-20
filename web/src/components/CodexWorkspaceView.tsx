@@ -239,7 +239,17 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
                   · {result.final_model}
                 </h3>
                 <span className={`badge ${result.passed ? 'local' : 'api'}`}>
-                  {result.escalated ? 'Escalated & Repaired' : 'Solved on Tier 1'}
+                  {result.passed
+                    ? result.escalated
+                      ? 'Escalated & Repaired'
+                      : 'Solved on Tier 1'
+                    : result.verification === 'not_verified'
+                      ? result.escalated
+                        ? 'Escalated · not verified'
+                        : 'Tier 1 · not verified'
+                      : result.escalated
+                        ? 'Escalated · still failing'
+                        : 'Tier 1 · failing'}
                 </span>
               </div>
               {!result.passed && result.verifier_output && (
