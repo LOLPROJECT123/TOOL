@@ -653,7 +653,19 @@ fn diagnostics_plan(ws: &Path) -> std::result::Result<(&'static str, Vec<Vec<Str
                     .to_string(),
             );
         }
-        Ok(("typescript-tsc", vec![vec!["node".into(), tsc.to_string_lossy().to_string(), "--noEmit".into()]]))
+        // --preserve-symlinks*: node otherwise resolves the real path of
+        // every module, which lstat()s the drive root, and the AppContainer
+        // may not read it.
+        Ok((
+            "typescript-tsc",
+            vec![vec![
+                "node".into(),
+                "--preserve-symlinks".into(),
+                "--preserve-symlinks-main".into(),
+                tsc.to_string_lossy().to_string(),
+                "--noEmit".into(),
+            ]],
+        ))
     } else if ws.join("go.mod").exists() {
         Ok(("go-vet", vec![own(&["go", "vet", "./..."])]))
     } else if ws.join("pyproject.toml").exists() || ws.join("requirements.txt").exists() {
@@ -699,7 +711,16 @@ fn classify_diagnostics(out: &LaunchOutput, timeout: Duration) -> DiagLaunch {
     // 0xC0000135 / 0xC0000142: a DLL could not be found / initialized (a
     // per-user install the AppContainer cannot read).
     let start_failure_code = matches!(out.exit_code, None | Some(9009) | Some(126) | Some(127) | Some(-1073741515) | Some(-1073741502));
-    let start_failure_text = ["execvp", "installed under your user folder", "--offline", "is not recognized as"]
+    // "EPERM ... lstat": node could not resolve its own files because the
+    // sandbox denies reading outside the workspace (a sandbox limit, not a
+    // problem in the code).
+    let start_failure_text = [
+        "execvp",
+        "installed under your user folder",
+        "--offline",
+        "is not recognized as",
+        "EPERM: operation not permitted, lstat",
+    ]
         .iter()
         .any(|m| combined.contains(m));
     if out.exit_code != Some(0) && (start_failure_code || start_failure_text) {
@@ -937,3 +958,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "diagnostics_tests.rs"]
+mod diagnostics_tests;
