@@ -4,6 +4,8 @@
 //! session event routing for answers, and secret submission routed strictly to SecretVault
 //! (never written to SQLite cards, audit logs, or session transcripts).
 
+pub mod herdr;
+
 use crate::db::Database;
 use crate::providers::SecretVault;
 use anyhow::{anyhow, Result};

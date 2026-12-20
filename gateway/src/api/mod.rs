@@ -117,6 +117,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/approvals", get(list_approvals))
         .route("/approvals/{code}/decide", post(decide_approval))
         .route("/inbox", get(get_inbox_snapshot))
+        .route("/inbox/herdr", get(get_herdr_sidebar_handler))
+        .route("/inbox/synara/approve", post(synara_exact_hash_approve_handler))
         .route("/inbox/stream", get(stream_inbox_counts))
         .route("/inbox/cards", post(create_inbox_card))
         .route("/inbox/cards/{id}/secret", post(submit_inbox_secret))
@@ -472,6 +474,27 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+async fn get_herdr_sidebar_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(crate::inbox::herdr::build_herdr_sidebar(
+        &state.db,
+        &state.inbox,
+    ))
+}
+
+async fn synara_exact_hash_approve_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::inbox::herdr::ExactHashApprovalReq>,
+) -> impl IntoResponse {
+    match crate::inbox::herdr::decide_exact_hash_approval(&state.db, &req) {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
