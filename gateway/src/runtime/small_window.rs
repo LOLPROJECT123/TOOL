@@ -12,6 +12,7 @@
 //! `SmallWindowReport::system_bytes_total` is measured over every system message actually sent.
 //! Token figures are a chars/4 estimate, not a model tokenizer.
 
+use crate::providers::replay::ReplayHistory;
 use crate::providers::{approx_tokens, ChatMessage};
 use crate::tools::canonical::CanonicalTool;
 use serde::{Deserialize, Serialize};
@@ -136,27 +137,53 @@ impl SmallWindowProfile {
     }
 }
 
+/// Providers that run on this machine or LAN (same list as pricing's zero-cost providers).
+pub fn is_local_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "local_builtin" | "ollama" | "llamacpp" | "lmstudio" | "vllm" | "mlx" | "basalt" | "magnitude"
+    )
+}
+
+/// The profile to use for one chat request, or `None` to leave the request untouched.
+///
+/// The web app sends no `context_limit`, and the gateway's fallback (16384) is a guess, not a
+/// fact about the model. A guessed small window must not truncate an ordinary cloud chat, so
+/// the profile is used only when the client stated `context_limit` or the provider is local.
+pub fn profile_for_request(
+    client_context_limit: Option<i64>,
+    provider: &str,
+    effective_context_limit: i64,
+) -> Option<SmallWindowProfile> {
+    if client_context_limit.is_none() && !is_local_provider(provider) {
+        return None;
+    }
+    Some(SmallWindowProfile::for_context_limit(effective_context_limit.max(0) as usize))
+}
+
 fn over_contract(text: &str, c: &TruncationContract) -> bool {
     text.len() > c.max_bytes || text.lines().count() > c.max_lines
 }
 
 /// Apply the profile to compiled chat messages (no-op unless `profile.active`):
-/// 1. Truncate every message except the user's current one (the final `user` message) to the
-///    contract — including a leading compaction-summary `system` message.
+/// 1. Truncate every message except the user's current one (the last `user` message, which a
+///    compaction summary may follow) to the contract, including a leading compaction-summary
+///    `system` message.
 /// 2. Put the preamble first: prefixed onto a leading `system` message, or inserted as one.
+///
+/// `history` stays aligned with `messages`: an inserted preamble gets a `None` record, and any
+/// truncation sets `history_rewritten` (the prefix stored reasoning was produced against is gone).
 ///
 /// Returns a measured report.
 pub fn apply_small_window_profile_to_messages(
     messages: &mut Vec<ChatMessage>,
+    history: &mut ReplayHistory,
     profile: &SmallWindowProfile,
 ) -> SmallWindowReport {
     if !profile.active {
         return SmallWindowReport::default();
     }
-    let current_user_idx = match messages.last() {
-        Some(m) if m.role == "user" => Some(messages.len() - 1),
-        _ => None,
-    };
+    let current_user_idx = messages.iter().rposition(|m| m.role == "user");
     let mut report = SmallWindowReport {
         applied: true,
         preamble_bytes: profile.preamble.len(),
@@ -172,17 +199,26 @@ pub fn apply_small_window_profile_to_messages(
             report.messages_truncated += 1;
         }
     }
+    if report.messages_truncated > 0 {
+        history.history_rewritten = true;
+    }
     match messages.first_mut() {
         Some(first) if first.role == "system" => {
             first.content = format!("{}\n\n{}", profile.preamble, first.content);
         }
-        _ => messages.insert(
-            0,
-            ChatMessage {
-                role: "system".into(),
-                content: profile.preamble.clone(),
-            },
-        ),
+        _ => {
+            let was_aligned = history.records.len() == messages.len();
+            messages.insert(
+                0,
+                ChatMessage {
+                    role: "system".into(),
+                    content: profile.preamble.clone(),
+                },
+            );
+            if was_aligned {
+                history.records.insert(0, None);
+            }
+        }
     }
     let system_text: String = messages
         .iter()
@@ -345,7 +381,7 @@ mod tests {
         let p = SmallWindowProfile::for_context_limit(8192);
         let huge = big_lines(500, 80);
         let mut msgs = vec![msg("user", huge.clone())];
-        let r = apply_small_window_profile_to_messages(&mut msgs, &p);
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut ReplayHistory::default(), &p);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "system");
         assert_eq!(msgs[1].content, huge, "current user message was cut");
@@ -364,7 +400,7 @@ mod tests {
             msg("tool", big_lines(500, 80)),            // tool output
             msg("user", "short current question".into()),
         ];
-        let r = apply_small_window_profile_to_messages(&mut msgs, &p);
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut ReplayHistory::default(), &p);
         assert_eq!(r.messages_truncated, 3);
         for m in &msgs[1..4] {
             assert!(m.content.len() <= p.truncation.max_bytes);
@@ -380,7 +416,7 @@ mod tests {
         let p = SmallWindowProfile::for_context_limit(8192);
         let summary = big_lines(400, 60);
         let mut msgs = vec![msg("system", summary), msg("user", "next".into())];
-        let r = apply_small_window_profile_to_messages(&mut msgs, &p);
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut ReplayHistory::default(), &p);
         assert_eq!(msgs.len(), 2, "preamble merged into the existing system message");
         assert!(msgs[0].content.starts_with(&p.preamble), "preamble skipped");
         let rest = &msgs[0].content[p.preamble.len() + 2..];
@@ -391,12 +427,128 @@ mod tests {
         assert!(r.system_bytes_total > r.preamble_bytes, "total must count more than the preamble");
     }
 
+    fn claude_req(messages: Vec<ChatMessage>) -> crate::providers::GenerationRequest {
+        crate::providers::GenerationRequest {
+            provider: "claude".into(),
+            model_id: "claude-opus-5-5".into(),
+            endpoint: None,
+            privacy_class: "api_ok".into(),
+            explanation_level: "Standard".into(),
+            messages,
+            temperature: 0.0,
+            max_tokens: 64,
+            context_limit: 8192,
+        }
+    }
+
+    fn anthropic_native(text: &str) -> serde_json::Value {
+        serde_json::json!([
+            { "type": "thinking", "thinking": "Add them.", "signature": "EqQBCgIYAhIM1gbcDa9GJwZA2b3h" },
+            { "type": "text", "text": text }
+        ])
+    }
+
+    /// Messages + aligned history whose record matches the request as it will be sent after
+    /// the profile is applied (same system prompt), so only alignment decides replay.
+    fn replayable_turn(p: &SmallWindowProfile, assistant_text: &str) -> (Vec<ChatMessage>, ReplayHistory, serde_json::Value) {
+        use crate::providers::replay::{anthropic_system, record, target_for, FORMAT_ANTHROPIC};
+        let native = anthropic_native(assistant_text);
+        let messages = vec![
+            msg("user", "what is 2+2?".into()),
+            msg("assistant", assistant_text.into()),
+            msg("user", "and 3+3?".into()),
+        ];
+        let mut sent = messages.clone();
+        sent.insert(0, msg("system", p.preamble.clone()));
+        let req = claude_req(sent.clone());
+        let t = target_for(&req, &anthropic_system(&req.explanation_level, &sent));
+        let history = ReplayHistory {
+            records: vec![None, Some(record(&t, FORMAT_ANTHROPIC, native.clone())), None],
+            history_rewritten: false,
+        };
+        (messages, history, native)
+    }
+
+    fn chosen(messages: &[ChatMessage], history: &ReplayHistory) -> Vec<Option<serde_json::Value>> {
+        use crate::providers::replay::{anthropic_system, select_replay, target_for};
+        let req = claude_req(messages.to_vec());
+        let t = target_for(&req, &anthropic_system(&req.explanation_level, messages));
+        select_replay(messages, history, &t)
+    }
+
+    #[test]
+    fn inserted_preamble_keeps_replay_history_aligned() {
+        let p = SmallWindowProfile::for_context_limit(8192);
+        let (mut msgs, mut history, native) = replayable_turn(&p, "4");
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut history, &p);
+        assert_eq!(r.messages_truncated, 0);
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(history.records.len(), msgs.len(), "records misaligned after preamble insert");
+        assert!(history.records[0].is_none());
+        assert!(!history.history_rewritten);
+        let c = chosen(&msgs, &history);
+        assert_eq!(c[2].as_ref(), Some(&native), "aligned reasoning was not replayed");
+    }
+
+    #[test]
+    fn truncation_marks_history_rewritten_and_nothing_replays() {
+        let p = SmallWindowProfile::for_context_limit(8192);
+        let long = big_lines(400, 60);
+        let (mut msgs, mut history, _) = replayable_turn(&p, &long);
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut history, &p);
+        assert_eq!(r.messages_truncated, 1);
+        assert!(history.history_rewritten, "truncated history not marked rewritten");
+        assert!(chosen(&msgs, &history).iter().all(|c| c.is_none()));
+    }
+
+    #[test]
+    fn truncated_old_user_turn_also_marks_history_rewritten() {
+        let p = SmallWindowProfile::for_context_limit(8192);
+        let (mut msgs, mut history, _) = replayable_turn(&p, "4");
+        msgs[0].content = big_lines(400, 60);
+        apply_small_window_profile_to_messages(&mut msgs, &mut history, &p);
+        assert!(history.history_rewritten);
+        assert!(chosen(&msgs, &history).iter().all(|c| c.is_none()));
+    }
+
+    #[test]
+    fn current_user_message_found_even_when_a_summary_follows_it() {
+        let p = SmallWindowProfile::for_context_limit(8192);
+        let huge = big_lines(500, 80);
+        let mut msgs = vec![
+            msg("assistant", "earlier".into()),
+            msg("user", huge.clone()),
+            msg("system", "Summary of earlier turns.".into()),
+        ];
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut ReplayHistory::default(), &p);
+        let user = msgs.iter().find(|m| m.role == "user").unwrap();
+        assert_eq!(user.content, huge, "current user message was cut");
+        assert!(r.current_user_message_over_budget);
+        assert_eq!(r.messages_truncated, 0);
+    }
+
+    #[test]
+    fn profile_only_when_client_states_window_or_provider_is_local() {
+        assert!(profile_for_request(None, "claude", 16384).is_none(), "cloud chat with guessed window was profiled");
+        assert!(profile_for_request(None, "gemini", 16384).is_none());
+        assert!(profile_for_request(None, "openrouter", 16384).is_none());
+        let local = profile_for_request(None, "ollama", 16384).unwrap();
+        assert!(local.active);
+        assert_eq!(local.profile_id, "small_16k");
+        let stated = profile_for_request(Some(8192), "claude", 8192).unwrap();
+        assert_eq!(stated.profile_id, "small_8k");
+        assert!(!profile_for_request(Some(200_000), "claude", 200_000).unwrap().active);
+        for p in ["local_builtin", "llamacpp", "lmstudio", "vllm", "mlx", "basalt", "magnitude"] {
+            assert!(profile_for_request(None, p, 16384).is_some(), "{p}");
+        }
+    }
+
     #[test]
     fn standard_profile_is_a_no_op() {
         let p = SmallWindowProfile::for_context_limit(131072);
         let mut msgs = vec![msg("user", big_lines(500, 80))];
         let before = msgs[0].content.clone();
-        let r = apply_small_window_profile_to_messages(&mut msgs, &p);
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut ReplayHistory::default(), &p);
         assert!(!r.applied);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, before);

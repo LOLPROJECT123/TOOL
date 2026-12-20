@@ -991,14 +991,17 @@ async fn send_message(
     let _ = state.db.update_session_status(&session_id, "running");
 
     // 2. Compile context & auto-compact using small-window profile when ctx <= 32k
+    // Only when the client stated its window or the provider is local: the 16384 fallback is a
+    // guess and must not truncate ordinary cloud chats.
     let sw_profile =
-        crate::runtime::small_window::SmallWindowProfile::for_context_limit(context_limit as usize);
-    let (mut messages, compaction, _compiled_tokens, replay_history) =
+        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
+    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    let (mut messages, compaction, _compiled_tokens, mut replay_history) =
         match crate::runtime::compile_context_for_replay(
             &state.db,
             &session_id,
             context_limit,
-            sw_profile.compaction_threshold_ratio,
+            compaction_ratio,
             false,
         ) {
             Ok(v) => v,
@@ -1007,11 +1010,17 @@ async fn send_message(
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
-    let sw_report =
-        crate::runtime::small_window::apply_small_window_profile_to_messages(&mut messages, &sw_profile);
+    let sw_report = match &sw_profile {
+        Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
+            &mut messages,
+            &mut replay_history,
+            p,
+        ),
+        None => Default::default(),
+    };
     if sw_report.applied {
         tracing::info!(
-            profile = %sw_profile.profile_id,
+            profile = %sw_profile.as_ref().map_or("", |p| p.profile_id.as_str()),
             system_bytes_total = sw_report.system_bytes_total,
             system_tokens_est = sw_report.system_tokens_est,
             messages_truncated = sw_report.messages_truncated,
@@ -1463,14 +1472,17 @@ async fn send_message_stream(
 
     let _ = state.db.update_session_status(&session_id, "running");
 
+    // Only when the client stated its window or the provider is local: the 16384 fallback is a
+    // guess and must not truncate ordinary cloud chats.
     let sw_profile =
-        crate::runtime::small_window::SmallWindowProfile::for_context_limit(context_limit as usize);
-    let (mut messages, compaction, _compiled_tokens, replay_history) =
+        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
+    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    let (mut messages, compaction, _compiled_tokens, mut replay_history) =
         match crate::runtime::compile_context_for_replay(
             &state.db,
             &session_id,
             context_limit,
-            sw_profile.compaction_threshold_ratio,
+            compaction_ratio,
             false,
         ) {
             Ok(v) => v,
@@ -1484,11 +1496,17 @@ async fn send_message_stream(
                     .into_response();
             }
         };
-    let sw_report =
-        crate::runtime::small_window::apply_small_window_profile_to_messages(&mut messages, &sw_profile);
+    let sw_report = match &sw_profile {
+        Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
+            &mut messages,
+            &mut replay_history,
+            p,
+        ),
+        None => Default::default(),
+    };
     if sw_report.applied {
         tracing::info!(
-            profile = %sw_profile.profile_id,
+            profile = %sw_profile.as_ref().map_or("", |p| p.profile_id.as_str()),
             system_bytes_total = sw_report.system_bytes_total,
             system_tokens_est = sw_report.system_tokens_est,
             messages_truncated = sw_report.messages_truncated,
