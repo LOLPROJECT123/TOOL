@@ -554,20 +554,40 @@ struct VoiceDemoReq {
 struct VoiceSttReq {
     wav_path: String,
     model_path: String,
+    provider_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct VoiceTtsReq {
-    provider_id: String,
+    provider_id: Option<String>,
     text: String,
     output_path: String,
 }
 
+fn voice_error(status: StatusCode, e: impl std::fmt::Display) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+}
+
+/// Runs a blocking voice job (subprocesses with deadlines) on the blocking pool.
+async fn run_voice_job<T: serde::Serialize + Send + 'static>(
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> axum::response::Response {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(Ok(res)) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Ok(Err(e)) => voice_error(StatusCode::SERVICE_UNAVAILABLE, e),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn list_voice_providers_handler() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "providers": crate::voice::list_voice_providers(),
-        "settings": crate::voice::get_voice_settings(),
-    }))
+    match tokio::task::spawn_blocking(crate::voice::list_voice_providers).await {
+        Ok(providers) => Json(serde_json::json!({
+            "providers": providers,
+            "settings": crate::voice::get_voice_settings(),
+        }))
+        .into_response(),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn get_voice_settings_handler() -> impl IntoResponse {
@@ -596,14 +616,17 @@ async fn voice_stt_handler(
     Json(req): Json<VoiceSttReq>,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
-    match crate::voice::transcribe_audio_wav(&ws, &req.wav_path, &req.model_path) {
-        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": e.to_string() })),
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_stt(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.wav_path,
+            &req.model_path,
         )
-            .into_response(),
-    }
+    })
+    .await
 }
 
 async fn voice_tts_handler(
@@ -611,14 +634,17 @@ async fn voice_tts_handler(
     Json(req): Json<VoiceTtsReq>,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
-    match crate::voice::synthesize_speech_wav(&ws, &req.provider_id, &req.text, &req.output_path) {
-        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": e.to_string() })),
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &req.output_path,
         )
-            .into_response(),
-    }
+    })
+    .await
 }
 
 async fn run_voice_demo_handler(
@@ -626,18 +652,18 @@ async fn run_voice_demo_handler(
     Json(req): Json<VoiceDemoReq>,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
-    let provider = req
-        .provider_id
-        .unwrap_or_else(|| crate::voice::get_voice_settings().tts_provider_id);
-    match crate::voice::synthesize_speech_wav(&ws, &provider, &req.text, "voice_demo.wav") {
-        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": e.to_string() })),
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        std::fs::create_dir_all(&ws)?;
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &crate::voice::unique_demo_name(),
         )
-            .into_response(),
-    }
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize)]
