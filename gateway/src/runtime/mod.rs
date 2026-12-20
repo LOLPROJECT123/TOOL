@@ -1,3 +1,5 @@
+pub mod residency;
+
 use crate::db::{Database, EventRecord};
 use crate::providers::{approx_tokens, ChatMessage};
 use anyhow::Result;

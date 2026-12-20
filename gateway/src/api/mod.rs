@@ -96,6 +96,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
+        .route("/runtime/residency", get(get_runtime_residency_handler))
+        .route("/runtime/residency/probe", post(probe_runtime_residency_handler))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}/events", get(list_events))
         .route("/sessions/{id}/messages", post(send_message))
@@ -536,6 +538,47 @@ async fn get_runtime_adapters() -> impl IntoResponse {
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.warm_pool.list())
+}
+
+#[derive(Debug, Deserialize)]
+struct ResidencyProbeReq {
+    engine_id: String,
+    endpoint: String,
+    declared_ctx_hint: Option<usize>,
+}
+
+async fn get_runtime_residency_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
+    let (ollama, llamacpp) = tokio::join!(
+        mgr.probe_engine_residency("ollama", "http://127.0.0.1:11434", None),
+        mgr.probe_engine_residency("llamacpp", "http://127.0.0.1:8080", None),
+    );
+    let mut engines = Vec::new();
+    if let Ok(s) = ollama {
+        engines.push(s);
+    }
+    if let Ok(s) = llamacpp {
+        engines.push(s);
+    }
+    Json(serde_json::json!({
+        "engines": engines,
+        "warm_pool": state.warm_pool.list(),
+    }))
+}
+
+async fn probe_runtime_residency_handler(Json(req): Json<ResidencyProbeReq>) -> impl IntoResponse {
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
+    match mgr
+        .probe_engine_residency(&req.engine_id, &req.endpoint, req.declared_ctx_hint)
+        .await
+    {
+        Ok(snap) => (StatusCode::OK, Json(serde_json::json!(snap))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
