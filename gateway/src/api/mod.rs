@@ -99,6 +99,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/voice/demo", post(run_voice_demo_handler))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
+        .route("/engines/probe", get(get_engine_probes).post(probe_live_engine_handler))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
         .route("/runtime/residency", get(get_runtime_residency_handler))
@@ -172,6 +173,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tools/hashline/annotate", post(hashline_annotate_handler))
         .route("/tools/hashline/apply", post(hashline_apply_handler))
         .route("/tools/search", post(fast_search_handler))
+        .route("/search/channels", get(list_search_channels_handler))
+        .route("/search/cited", post(cited_search_handler))
         .route("/tools/diagnostics", post(diagnostics_handler))
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
@@ -542,6 +545,64 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+async fn list_search_channels_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let rustxng_installed = crate::search::probe_rustxng_installed().await;
+    Json(serde_json::json!({
+        "local_only": local_only,
+        "search_channels": crate::search::search_channels(local_only, rustxng_installed),
+    }))
+}
+
+async fn cited_search_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::search::CitedSearchRequest>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let ws = state.config.data_dir.join("workspace");
+    let endpoints = crate::search::SearchEndpoints::from_env();
+    match crate::search::run_cited_search(&ws, &req, local_only, &endpoints).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveEngineProbeReq {
+    engine_id: String,
+    base_url: String,
+}
+
+async fn get_engine_probes() -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_all_engines_async().await {
+        Ok(v) => (StatusCode::OK, Json(serde_json::json!(v))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn probe_live_engine_handler(Json(req): Json<LiveEngineProbeReq>) -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_live_http_engine(&req.engine_id, &req.base_url).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
