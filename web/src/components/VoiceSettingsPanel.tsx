@@ -1,0 +1,170 @@
+import React, { useEffect, useState } from 'react';
+
+interface VoiceProvider {
+  id: string;
+  display_name: string;
+  role: 'stt' | 'tts';
+  license: string;
+  installed: boolean;
+  offline_capable: boolean;
+  notes: string;
+}
+
+interface VoiceSettings {
+  enabled: boolean;
+  stt_provider_id: string;
+  tts_provider_id: string;
+  offline_only: boolean;
+}
+
+async function errorText(res: Response): Promise<string> {
+  try {
+    const d = await res.json();
+    if (d && typeof d.error === 'string') return d.error;
+  } catch {
+    /* not JSON */
+  }
+  return `Request failed (HTTP ${res.status}).`;
+}
+
+export const VoiceSettingsPanel: React.FC = () => {
+  const [providers, setProviders] = useState<VoiceProvider[]>([]);
+  const [settings, setSettings] = useState<VoiceSettings>({
+    enabled: false,
+    stt_provider_id: 'whisper_cpp',
+    tts_provider_id: 'phonon_tts',
+    offline_only: true,
+  });
+  const [demoResult, setDemoResult] = useState<string>('');
+  const [error, setError] = useState<string>('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/voice/providers')
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await errorText(r));
+        return r.json();
+      })
+      .then((d) => {
+        setProviders(d.providers ?? []);
+        if (d.settings) setSettings(d.settings);
+      })
+      .catch((e: unknown) =>
+        setError(`Could not load voice providers: ${e instanceof Error ? e.message : String(e)}`),
+      );
+  }, []);
+
+  const save = async (next: VoiceSettings) => {
+    const prev = settings;
+    setSettings(next);
+    setError('');
+    try {
+      const res = await fetch('/api/voice/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+      if (!res.ok) {
+        setSettings(prev);
+        setError(`Settings not saved: ${await errorText(res)}`);
+      }
+    } catch (e) {
+      setSettings(prev);
+      setError(`Settings not saved: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const runDemo = async () => {
+    setBusy(true);
+    setError('');
+    setDemoResult('');
+    try {
+      const res = await fetch('/api/voice/demo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Offline local voice pipeline check' }),
+      });
+      if (!res.ok) {
+        setError(`Voice test failed: ${await errorText(res)}`);
+        return;
+      }
+      const d = await res.json();
+      setDemoResult(
+        `Saved ${d.output_path}: ${d.bytes_synthesized} bytes in ${d.latency_ms} ms (${d.metric_source})`,
+      );
+    } catch (e) {
+      setError(`Voice test failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const label = (p: VoiceProvider) =>
+    `${p.display_name} (${p.license})${p.installed ? '' : ' — not installed'}`;
+
+  return (
+    <div className="card" style={{ marginBottom: 16 }}>
+      <h3 className="card-title">Voice</h3>
+      <p className="muted">
+        Speech-to-text and text-to-speech run on this computer. Off until you turn it on. Test
+        clips are saved as new .wav files in your workspace.
+      </p>
+      <div className="control-group" style={{ gap: 10, flexWrap: 'wrap', marginTop: 8 }}>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={settings.enabled}
+            onChange={(e) => save({ ...settings, enabled: e.target.checked })}
+          />
+          Turn on voice
+        </label>
+        <select
+          className="select-pill"
+          aria-label="Speech-to-text provider"
+          value={settings.stt_provider_id}
+          onChange={(e) => save({ ...settings, stt_provider_id: e.target.value })}
+        >
+          {providers
+            .filter((p) => p.role === 'stt')
+            .map((p) => (
+              <option key={p.id} value={p.id}>
+                {label(p)}
+              </option>
+            ))}
+        </select>
+        <select
+          className="select-pill"
+          aria-label="Text-to-speech provider"
+          value={settings.tts_provider_id}
+          onChange={(e) => save({ ...settings, tts_provider_id: e.target.value })}
+        >
+          {providers
+            .filter((p) => p.role === 'tts')
+            .map((p) => (
+              <option key={p.id} value={p.id}>
+                {label(p)}
+              </option>
+            ))}
+        </select>
+        <button
+          className="btn-secondary"
+          onClick={runDemo}
+          disabled={busy || !settings.enabled}
+          title={settings.enabled ? '' : 'Turn on voice first'}
+        >
+          {busy ? 'Testing…' : 'Test voice'}
+        </button>
+      </div>
+      {error && (
+        <p role="alert" style={{ marginTop: 8, fontSize: 12, color: 'var(--danger, #c0392b)' }}>
+          {error}
+        </p>
+      )}
+      {demoResult && (
+        <p style={{ marginTop: 8, fontSize: 12 }}>
+          <strong>{demoResult}</strong>
+        </p>
+      )}
+    </div>
+  );
+};

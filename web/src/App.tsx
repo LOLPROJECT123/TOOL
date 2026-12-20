@@ -16,6 +16,7 @@ import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { EvalArenaView, TeamsAndRouterView } from './components/Phase2Views';
 import { TerminalAndSecurityView } from './components/Phase3Views';
+import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -1480,6 +1481,7 @@ export default function App() {
         {tab === 'settings' && (
           <div className="content-scroll"><div className="container-narrow">
             <section className="summary-banner"><div><h2>Settings</h2><p>Plain controls for privacy, explanations, speed and appearance. Everything runs locally by default; paid models are optional.</p></div></section>
+            <VoiceSettingsPanel />
             <div className="card"><div className="kv-list">
               <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
               <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
