@@ -496,6 +496,7 @@ async fn list_external_agent_adapters_handler() -> impl IntoResponse {
     Json(serde_json::json!({
         "adapters": reg.list_adapters(),
         "sandbox_tier": crate::sandbox::active_sandbox_tier(),
+        "canonical_tools": crate::tools::canonical::known_tool_names(),
     }))
 }
 
