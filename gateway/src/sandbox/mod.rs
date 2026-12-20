@@ -803,7 +803,7 @@ pub fn register_protected_dir(dir: &Path) {
 
 /// Seatbelt rules denying the protected directories (contents and writes).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn seatbelt_protected_rules() -> String {
+pub(crate) fn seatbelt_protected_rules() -> String {
     let dirs = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
     dirs.iter()
         .map(|d| {
