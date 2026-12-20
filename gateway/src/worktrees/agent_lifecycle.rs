@@ -162,10 +162,22 @@ impl AgentWorktreeManager {
         if now_unix >= lease.expires_at_unix {
             return Err(anyhow!("Worktree token expired"));
         }
+        if target_worktree_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(anyhow!(
+                "Worktree token verification rejects path containing '..'"
+            ));
+        }
         let canon_lease = std::fs::canonicalize(&lease.worktree_path)
-            .unwrap_or_else(|_| PathBuf::from(&lease.worktree_path));
-        let canon_target = std::fs::canonicalize(target_worktree_path)
-            .unwrap_or_else(|_| target_worktree_path.to_path_buf());
+            .map_err(|_| anyhow!("Worktree root '{}' no longer exists", lease.worktree_path))?;
+        let canon_target = std::fs::canonicalize(target_worktree_path).map_err(|_| {
+            anyhow!(
+                "Target path '{}' could not be canonicalized inside worktree",
+                target_worktree_path.display()
+            )
+        })?;
         if !canon_target.starts_with(&canon_lease) {
             return Err(anyhow!(
                 "Worktree token is scoped to '{}' and cannot access '{}'",

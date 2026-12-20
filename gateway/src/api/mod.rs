@@ -166,6 +166,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
         .route("/worktrees/agents", get(list_agent_worktrees_handler))
         .route("/worktrees/agents/fork", post(fork_agent_worktree_handler))
+        .route("/worktrees/agents/verify", post(verify_agent_worktree_token_handler))
+        .route("/worktrees/agents/{task_id}", delete(cleanup_agent_worktree_handler))
         .route("/worktrees/agents/claim-device", post(claim_agent_device_handler))
         .route("/worktrees/agents/release-device", post(release_agent_device_handler))
         .route("/sessions/{id}/branch", post(branch_session_handler))
@@ -502,6 +504,48 @@ struct ClaimDeviceReq {
 struct ReleaseDeviceReq {
     device_id: String,
     agent_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyWorktreeTokenReq {
+    token: String,
+    target_path: String,
+    required_scope: String,
+}
+
+async fn verify_agent_worktree_token_handler(
+    Json(req): Json<VerifyWorktreeTokenReq>,
+) -> impl IntoResponse {
+    let mgr = crate::worktrees::agent_lifecycle::global_agent_worktree_manager();
+    match mgr.verify_token(
+        &req.token,
+        std::path::Path::new(&req.target_path),
+        &req.required_scope,
+        Utc::now().timestamp(),
+    ) {
+        Ok(lease) => (StatusCode::OK, Json(serde_json::json!({ "valid": true, "lease": lease }))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn cleanup_agent_worktree_handler(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> impl IntoResponse {
+    let repo_path = state.config.data_dir.join("workspace");
+    let mgr = crate::worktrees::agent_lifecycle::global_agent_worktree_manager();
+    match mgr.cleanup_session_worktree(&repo_path, &task_id, false) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "cleaned": true, "task_id": task_id }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_agent_worktrees_handler() -> impl IntoResponse {
