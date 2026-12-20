@@ -161,14 +161,18 @@ async fn agent_is_denied_owner_and_unlisted_routes() {
         ("POST", "/api/memory/store"),
         ("GET", "/v1/models"),
         ("POST", "/v1/chat/completions"),
-        ("GET", "/api/health/"),
-        ("GET", "/API/health"),
         ("POST", "/api/health"),
         ("GET", "/api/tools/call"),
     ];
     for (m, uri) in denied {
         let (st, body) = call(&e.app, m, uri, Some(&tok), Some(json!({}))).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{m} {uri}: {body}");
+    }
+    // Near-miss paths match no API route: 403 from the middleware, or 404
+    // from the static-file fallback when web/dist exists. Never a handler.
+    for uri in ["/api/health/", "/API/health", "/api//health"] {
+        let (st, body) = call(&e.app, "GET", uri, Some(&tok), None).await;
+        assert!(!st.is_success(), "{uri}: {st} {body}");
     }
     let (st, _) = call(&e.app, "GET", "/api/health", Some(&tok), None).await;
     assert_eq!(st, StatusCode::OK);
