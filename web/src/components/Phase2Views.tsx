@@ -75,7 +75,8 @@ interface BenchmarkRow {
   total_tokens: number;
   tok_per_sec: number;
   wall_clock_ms: number;
-  cache_hit_rate: number;
+  /** null: no call in this row reported cache use (#68). */
+  cache_hit_rate: number | null;
   est_cost_usd: number;
   pareto_efficient: boolean;
   notes: string;
@@ -529,7 +530,7 @@ export function EvalArenaView() {
                     <td className="mono">{r.total_tokens}</td>
                     <td className="mono">{r.tok_per_sec} tok/s</td>
                     <td className="mono">{r.wall_clock_ms} ms</td>
-                    <td className="mono">{Math.round(r.cache_hit_rate * 100)}%</td>
+                    <td className="mono">{r.cache_hit_rate == null ? 'not reported' : `${Math.round(r.cache_hit_rate * 100)}%`}</td>
                     <td>
                       <span className={`badge ${r.pareto_efficient ? 'local' : ''}`}>
                         {r.pareto_efficient ? 'Optimal' : 'Dominated'}
