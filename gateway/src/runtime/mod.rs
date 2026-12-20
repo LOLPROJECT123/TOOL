@@ -1,3 +1,4 @@
+pub mod residency;
 pub mod small_window;
 
 use crate::db::{Database, EventRecord};
