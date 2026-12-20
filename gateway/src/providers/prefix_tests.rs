@@ -169,26 +169,55 @@ fn fingerprint_is_of_the_redacted_payload() {
     let (redacted_text, n) = crate::egress::redact_secrets_and_pii(&raw.messages[0].content);
     assert!(n >= 1);
     let redacted = req("ollama", "qwen3", vec![msg("user", &redacted_text)]);
-    assert_eq!(plan.fingerprint, prefix::fingerprint_openai("ollama", "qwen3", &openai_messages(&redacted)));
+    assert_eq!(plan.fingerprint, prefix::fingerprint_openai("ollama", "qwen3", &local_openai_messages(&redacted)));
     assert_ne!(
         plan.fingerprint,
-        prefix::fingerprint_openai("ollama", "qwen3", &openai_messages(&raw)),
+        prefix::fingerprint_openai("ollama", "qwen3", &local_openai_messages(&raw)),
         "hash must not be taken over the raw (unredacted) text"
     );
 }
 
-#[test]
-fn streaming_and_non_streaming_local_send_the_same_prefix() {
-    // A chat that starts with a system message used to lose the
-    // explanation prompt on the streaming path only.
-    let r = req("llamacpp", "qwen3", vec![msg("system", "[Compacted Conversation State]"), msg("user", "hi")]);
+#[tokio::test]
+async fn local_paths_send_exactly_one_system_message_identically() {
+    // A chat that starts with a system message (e.g. compaction) used to
+    // lose the explanation prompt when streamed, and then got two system
+    // messages; some local chat templates reject that.
+    let compacted = msg("system", "[Compacted Conversation State]");
+    let r = req("llamacpp", "qwen3", vec![compacted.clone(), msg("user", "hi")]);
     let plan = plan_local_stream(&r).unwrap();
-    assert_eq!(plan.messages, openai_messages(&r));
-    assert_eq!(plan.messages[0]["content"], explanation_system_prompt("Standard"));
-    assert_eq!(plan.messages[1]["content"], "[Compacted Conversation State]");
-    assert_eq!(plan.fingerprint, prefix::fingerprint_openai("llamacpp", "qwen3", &openai_messages(&r)));
-}
+    let systems = plan.messages.iter().filter(|m| m["role"] == "system").count();
+    assert_eq!(systems, 1, "exactly one system message");
+    assert_eq!(
+        plan.messages[0]["content"],
+        format!("{}\n\n[Compacted Conversation State]", explanation_system_prompt("Standard"))
+    );
+    assert_eq!(plan.messages[1], json!({ "role": "user", "content": "hi" }));
+    assert_eq!(plan.messages, local_openai_messages(&r));
 
+    // Non-streamed wire body over loopback is byte-identical to the plan.
+    let (ep, server) = loopback(1, json!({ "prompt_tokens": 9, "completion_tokens": 1 })).await;
+    let mut lr = r.clone();
+    lr.endpoint = Some(ep);
+    lr.privacy_class = "local_only".into();
+    let vault = SecretVault::with_backend(std::sync::Arc::new(keychain::MemoryFallbackKeychain::default()));
+    generate_completion(&lr, &vault, true, 0.0).await.unwrap();
+    let sent = server.await.unwrap();
+    assert_eq!(bytes(&sent[0]["messages"]), bytes(&Value::Array(plan.messages.clone())));
+
+    // The merged system bytes are the same every turn: the tracker stays stable.
+    let sid = format!("prefix-local-{}", uuid::Uuid::new_v4());
+    let t2 = req("llamacpp", "qwen3", vec![compacted, msg("user", "hi"), msg("assistant", "hello"), msg("user", "more")]);
+    assert_eq!(observe(&sid, plan.fingerprint.clone()).status, FIRST);
+    let next = observe(&sid, plan_local_stream(&t2).unwrap().fingerprint);
+    assert_eq!((next.status.as_str(), next.stable_messages), (STABLE, 1));
+
+    // Claude keeps its own system string (#64 fingerprints unchanged).
+    let c = req("claude", "claude-sonnet-5-5", r.messages.clone());
+    assert_eq!(
+        anthropic_body(&c, &ReplayHistory::default()).0["system"],
+        anthropic_system("Standard", &c.messages)
+    );
+}
 #[test]
 fn canary_blocks_the_streaming_plan() {
     let r = req("ollama", "qwen3", vec![msg("user", crate::egress::WORKSPACE_CANARY_TOKEN)]);

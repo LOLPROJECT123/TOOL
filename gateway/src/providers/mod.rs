@@ -586,9 +586,9 @@ fn anthropic_fingerprint(req: &GenerationRequest, body: &serde_json::Value) -> p
     prefix::fingerprint(&req.provider, &req.model_id, body["system"].as_str().unwrap_or(""), messages)
 }
 
-/// OpenAI-style `messages` every chat-completions path sends (remote,
-/// local, and local streaming): the explanation prompt first, then the
-/// redacted messages in order. One builder so all paths share one prefix.
+/// OpenAI-style `messages` for remote chat-completions APIs: the
+/// explanation prompt first, then the redacted messages in order. Local
+/// engines use `local_openai_messages` (one system message).
 pub fn openai_messages(req: &GenerationRequest) -> Vec<serde_json::Value> {
     let mut msgs = vec![serde_json::json!({
         "role": "system",
@@ -604,6 +604,25 @@ fn openai_fingerprint(req: &GenerationRequest) -> prefix::Fingerprint {
     prefix::fingerprint_openai(&req.provider, &req.model_id, &openai_messages(req))
 }
 
+/// Local engines (streamed and non-streamed alike): exactly one system
+/// message, first. Some local chat templates reject a second system turn,
+/// so leading system messages (e.g. a compaction summary) are appended to
+/// the explanation prompt with "\n\n" — the same join, so the same bytes,
+/// every turn. Later system messages are left where they are.
+pub fn local_openai_messages(req: &GenerationRequest) -> Vec<serde_json::Value> {
+    let lead = req.messages.iter().take_while(|m| m.role == "system").count();
+    let mut system = explanation_system_prompt(&req.explanation_level).to_string();
+    for m in &req.messages[..lead] {
+        system.push_str("\n\n");
+        system.push_str(&m.content);
+    }
+    let mut msgs = vec![serde_json::json!({ "role": "system", "content": system })];
+    for m in &req.messages[lead..] {
+        msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+    }
+    msgs
+}
+
 /// What the local streaming path sends (#68 fix: it used to drop the
 /// explanation prompt when the chat began with a system message, so the
 /// streamed and non-streamed paths warmed different prefixes).
@@ -617,12 +636,13 @@ pub struct LocalStreamPlan {
 /// local streaming request's messages.
 pub fn plan_local_stream(req: &GenerationRequest) -> Result<LocalStreamPlan> {
     let redacted = egress_gate(req)?;
-    let messages = openai_messages(&redacted);
+    let messages = local_openai_messages(&redacted);
     let approx_input_tokens = messages
         .iter()
         .map(|m| approx_tokens(m["content"].as_str().unwrap_or("")))
         .sum();
-    Ok(LocalStreamPlan { fingerprint: openai_fingerprint(&redacted), messages, approx_input_tokens })
+    let fingerprint = prefix::fingerprint_openai(&redacted.provider, &redacted.model_id, &messages);
+    Ok(LocalStreamPlan { fingerprint, messages, approx_input_tokens })
 }
 
 /// Record a streamed session turn's prefix in its metrics.
@@ -1055,7 +1075,7 @@ async fn call_local_openai_compat(
     validate_endpoint(&req.provider, &base, req.privacy_class == "local_only")?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
-    let msgs = openai_messages(req);
+    let msgs = local_openai_messages(req);
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
