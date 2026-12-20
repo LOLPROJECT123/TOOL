@@ -8,6 +8,8 @@ interface CodexWorkspaceViewProps {
 
 interface CascadeResult {
   passed: boolean;
+  /** "passed" | "failed" | "not_verified" (older gateways omit it). */
+  verification?: string;
   escalated: boolean;
   draft_model: string;
   final_model: string;
@@ -229,12 +231,22 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
             <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div className="card-header">
                 <h3 className="card-title">
-                  {result.passed ? 'Verified PASS' : 'Verification Failed'} · {result.final_model}
+                  {result.passed
+                    ? 'Verified PASS'
+                    : result.verification === 'not_verified'
+                      ? 'Not verified (code was not run)'
+                      : 'Verification Failed'}{' '}
+                  · {result.final_model}
                 </h3>
                 <span className={`badge ${result.passed ? 'local' : 'api'}`}>
                   {result.escalated ? 'Escalated & Repaired' : 'Solved on Tier 1'}
                 </span>
               </div>
+              {!result.passed && result.verifier_output && (
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                  {result.verifier_output}
+                </div>
+              )}
               <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                 {result.effective_tok_per_sec} tok/s · {result.wall_ms}ms · {result.total_input_tokens} in / {result.total_output_tokens} out · ${result.total_cost_usd.toFixed(5)}
               </div>

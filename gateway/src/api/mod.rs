@@ -44,6 +44,8 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
+mod code_verify;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: GatewayConfig,
@@ -2521,34 +2523,6 @@ fn extract_code_block(text: &str) -> String {
     text.to_string()
 }
 
-fn verify_python_code(code: &str, test_code: &str) -> (bool, String) {
-    let tmp_path = std::env::temp_dir().join(format!("harness_verify_{}.py", Uuid::new_v4()));
-    let full = format!("{}\n\n{}\nprint('HARNESS_VERIFY_PASS')\n", code, test_code);
-    if let Err(e) = std::fs::write(&tmp_path, full) {
-        return (false, format!("write error: {}", e));
-    }
-    let output = std::process::Command::new("python3")
-        .arg(&tmp_path)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/opt/pyenv/shims:/usr/local/bin")
-        .output();
-    let _ = std::fs::remove_file(&tmp_path);
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let ok = out.status.success() && stdout.contains("HARNESS_VERIFY_PASS");
-            let msg = if ok {
-                "PASS".to_string()
-            } else {
-                format!("{}{}", stderr, stdout).chars().take(600).collect()
-            };
-            (ok, msg)
-        }
-        Err(e) => (false, format!("exec error: {}", e)),
-    }
-}
-
 async fn cascade_solve(
     State(state): State<AppState>,
     Json(req): Json<CascadeSolveReq>,
@@ -2643,14 +2617,15 @@ async fn cascade_solve(
         created_at: Utc::now().to_rfc3339(),
     });
 
-    // Step 2: Zero-cost Local Subprocess Verifier
+    // Step 2: Zero-cost local verifier, only inside the OS sandbox (else "not verified")
     let mut final_code = extract_code_block(&draft_resp.text);
-    let (mut passed, mut verify_msg) = verify_python_code(&final_code, &req.test_code);
+    let mut verification = code_verify::verify_python_code(&final_code, &req.test_code).await;
     let mut escalated = false;
     let mut final_model = draft_resp.model_used.clone();
 
-    // Step 3: Escalate ONLY on Verifier Failure with exact failing traceback
-    if !passed {
+    // Step 3: Escalate ONLY on a real verifier failure with its traceback
+    if verification.verdict == code_verify::Verdict::Failed {
+        let verify_msg = verification.message.clone();
         escalated = true;
         let (was_warm2, cold2) = state.warm_pool.ensure_warm(&strong_prov, &strong_model);
         let repair_prompt = format!(
@@ -2699,9 +2674,7 @@ async fn cascade_solve(
             });
 
             final_code = extract_code_block(&rep_resp.text);
-            let (p2, m2) = verify_python_code(&final_code, &req.test_code);
-            passed = p2;
-            verify_msg = m2;
+            verification = code_verify::verify_python_code(&final_code, &req.test_code).await;
         }
     }
 
@@ -2715,7 +2688,9 @@ async fn cascade_solve(
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "passed": passed,
+            "passed": verification.passed(),
+            "verification": verification.verdict.as_str(),
+            "sandbox_tier": verification.sandbox_tier,
             "escalated": escalated,
             "draft_model": draft_resp.model_used,
             "final_model": final_model,
@@ -2725,7 +2700,7 @@ async fn cascade_solve(
             "total_cost_usd": (total_cost * 1_000_000.0).round() / 1_000_000.0,
             "wall_ms": wall_ms.round(),
             "effective_tok_per_sec": eff_tps,
-            "verifier_output": verify_msg,
+            "verifier_output": verification.message,
             "code": final_code
         })),
     )
