@@ -2,21 +2,27 @@
 //!
 //! - Primary driver: `vercel/agent-desktop` (Apache-2.0) accessibility-tree MCP adapter.
 //! - Pinned fallback only: `DeskDive` (MIT) when `agent-desktop` is unavailable and explicitly requested.
-//! - Mobile/device adapters: `agent-device` (MIT adapt) and `Poki` iPhone a11y-tree pilot
+//! - Device adapters: `agent-device` (MIT adapt) and `Poki` iPhone a11y-tree pilot
 //!   (AGPL-3.0: **separate process only, never linked/vendored**, sideload fragility noted).
-//!   `DeviceRouter` is explicitly blocked/avoided.
+//!   `DeviceRouter` is explicitly avoided; `Hermes` noted as eval reference only (not vendored).
 //! - Deskcrew pattern: semantic accessibility-tree targets (`a11y_role`, `a11y_name`,
 //!   `named_cursor_id`) + explicit postcondition checks.
 //! - Security (fail-closed):
 //!   - Every mutating action requires a command-bound `approval_code` verified via
-//!     `db.decide_approval(..., Some(ApprovalBinding { session_id, action_summary }))`.
+//!     `db.decide_approval(..., Some(ApprovalBinding { session_id, action_summary }))` where
+//!     `action_summary` binds `driver`, `action`, `a11y_role`, `a11y_name`, `named_cursor_id`,
+//!     and `SHA-256(text_input)` (so `text_input` cannot be swapped after approval).
+//!   - **Approval code is NEVER returned to the requester**; only the public `approval_id` is
+//!     returned so the owner must retrieve the code from the authenticated approvals inbox.
 //!   - Rejects prompt-injection sources (`untrusted_web`, `untrusted_tool`) and canary tokens.
-//!   - Enforces Local Only: rejects any non-loopback MCP / remote computer-use endpoint.
+//!   - Enforces Local Only via `reqwest::Url::parse` (blocking userinfo SSRF bypasses).
+//!   - Never returns `"executed"` without actually dispatching to an installed local driver binary.
 
 use crate::db::{ApprovalBinding, ApprovalOutcome, Database};
 use crate::egress::contains_canary;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -64,11 +70,13 @@ pub struct DesktopActionRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopActionResult {
-    pub status: String, // executed | approval_required | blocked_local_only | blocked_prompt_injection | blocked_canary | blocked_approval_mismatch | driver_unavailable
+    pub status: String, // executed | approval_required | blocked_local_only | blocked_prompt_injection | blocked_canary | blocked_approval_mismatch | driver_unavailable | dispatch_error
     pub driver: DesktopDriverKind,
     pub action: String,
-    pub approval_code_issued: Option<String>,
+    /// Public approval record ID only — the secret approval code is NEVER returned to the requester.
+    pub approval_ticket_id: Option<String>,
     pub postcondition_checked: bool,
+    pub driver_output: Option<String>,
     pub reason: String,
 }
 
@@ -81,20 +89,13 @@ fn probe_binary(bin: &str) -> bool {
 }
 
 fn is_loopback_endpoint(ep: &str) -> bool {
-    let Some(rest) = ep.trim().strip_prefix("http://") else {
+    let Ok(parsed) = reqwest::Url::parse(ep.trim()) else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 pub fn list_desktop_drivers() -> Vec<DesktopDriverInfo> {
@@ -124,7 +125,7 @@ pub fn list_desktop_drivers() -> Vec<DesktopDriverInfo> {
             binary_name: "agent-device".into(),
             installed: probe_binary("agent-device"),
             separate_process_only: true,
-            notes: "MIT device adapter; DeviceRouter explicitly avoided.".into(),
+            notes: "MIT device adapter; DeviceRouter avoided; Hermes reviewed as reference only (not vendored).".into(),
         },
         DesktopDriverInfo {
             kind: DesktopDriverKind::PokiIphonePilot,
@@ -142,13 +143,25 @@ fn is_mutating_action(action: &str) -> bool {
     !matches!(action, "inspect_a11y_tree" | "get_window_list")
 }
 
+/// Bind driver, action, target role/name, cursor, and SHA-256(text_input) so no parameter
+/// (including `text_input`) can be tampered with after owner approval.
 fn action_binding_summary(req: &DesktopActionRequest) -> String {
+    let text_hash = match req.text_input.as_deref() {
+        Some(t) if !t.is_empty() => {
+            let mut h = Sha256::new();
+            h.update(t.as_bytes());
+            format!("{:x}", h.finalize())[..16].to_string()
+        }
+        _ => "none".to_string(),
+    };
     format!(
-        "desktop:{:?}:{}:{}:{}",
+        "desktop:{:?}:{}:{}:{}:{}:text_sha={}",
         req.driver,
         req.action,
         req.a11y_role.as_deref().unwrap_or("*"),
-        req.a11y_name.as_deref().unwrap_or("*")
+        req.a11y_name.as_deref().unwrap_or("*"),
+        req.named_cursor_id.as_deref().unwrap_or("*"),
+        text_hash,
     )
 }
 
@@ -158,7 +171,7 @@ pub fn execute_desktop_action(
     req: &DesktopActionRequest,
     local_only: bool,
 ) -> DesktopActionResult {
-    // 1. Local Only enforcement: block any non-loopback MCP/computer-use endpoint
+    // 1. Local Only enforcement (with Url::parse blocking userinfo SSRF bypasses)
     if local_only {
         if let Some(ref ep) = req.mcp_endpoint {
             if !ep.trim().is_empty() && !is_loopback_endpoint(ep) {
@@ -166,10 +179,11 @@ pub fn execute_desktop_action(
                     status: "blocked_local_only".into(),
                     driver: req.driver.clone(),
                     action: req.action.clone(),
-                    approval_code_issued: None,
+                    approval_ticket_id: None,
                     postcondition_checked: false,
+                    driver_output: None,
                     reason: format!(
-                        "Local Only mode denies remote desktop MCP endpoint '{}'. Only loopback endpoints are permitted.",
+                        "Local Only mode denies remote/invalid desktop MCP endpoint '{}'. Only loopback http:// endpoints without userinfo are permitted.",
                         ep
                     ),
                 };
@@ -183,8 +197,9 @@ pub fn execute_desktop_action(
             status: "blocked_prompt_injection".into(),
             driver: req.driver.clone(),
             action: req.action.clone(),
-            approval_code_issued: None,
+            approval_ticket_id: None,
             postcondition_checked: false,
+            driver_output: None,
             reason: format!(
                 "Desktop action '{}' refused from untrusted source '{}'.",
                 req.action, req.source_trust
@@ -197,8 +212,9 @@ pub fn execute_desktop_action(
                 status: "blocked_canary".into(),
                 driver: req.driver.clone(),
                 action: req.action.clone(),
-                approval_code_issued: None,
+                approval_ticket_id: None,
                 postcondition_checked: false,
+                driver_output: None,
                 reason: "Desktop text input contains workspace canary token; blocked.".into(),
             };
         }
@@ -224,9 +240,10 @@ pub fn execute_desktop_action(
                         status: "blocked_approval_mismatch".into(),
                         driver: req.driver.clone(),
                         action: req.action.clone(),
-                        approval_code_issued: None,
+                        approval_ticket_id: None,
                         postcondition_checked: false,
-                        reason: "Approval code is bound to a different session or desktop action."
+                        driver_output: None,
+                        reason: "Approval code is bound to a different session, action, or text_input."
                             .into(),
                     };
                 }
@@ -235,8 +252,9 @@ pub fn execute_desktop_action(
                         status: "blocked_approval_mismatch".into(),
                         driver: req.driver.clone(),
                         action: req.action.clone(),
-                        approval_code_issued: None,
+                        approval_ticket_id: None,
                         postcondition_checked: false,
+                        driver_output: None,
                         reason: "Approval code locked out after failed attempts.".into(),
                     };
                 }
@@ -245,65 +263,116 @@ pub fn execute_desktop_action(
                         status: "blocked_approval_mismatch".into(),
                         driver: req.driver.clone(),
                         action: req.action.clone(),
-                        approval_code_issued: None,
+                        approval_ticket_id: None,
                         postcondition_checked: false,
+                        driver_output: None,
                         reason: "Approval code not found or already consumed.".into(),
                     };
                 }
             }
         } else {
             let expires = (Utc::now() + ChronoDuration::minutes(5)).to_rfc3339();
-            let code = match db.create_pending_approval(&req.session_id, &summary, "high", &expires) {
-                Ok((_rec, code)) => code,
-                Err(e) => {
-                    return DesktopActionResult {
-                        status: "blocked_approval_mismatch".into(),
-                        driver: req.driver.clone(),
-                        action: req.action.clone(),
-                        approval_code_issued: None,
-                        postcondition_checked: false,
-                        reason: format!("Failed to persist approval ticket (fail-closed): {}", e),
-                    };
-                }
-            };
+            let ticket_id =
+                match db.create_pending_approval(&req.session_id, &summary, "high", &expires) {
+                    Ok((rec, _secret_code_never_returned_to_requester)) => {
+                        rec["id"].as_str().map(str::to_string)
+                    }
+                    Err(e) => {
+                        return DesktopActionResult {
+                            status: "blocked_approval_mismatch".into(),
+                            driver: req.driver.clone(),
+                            action: req.action.clone(),
+                            approval_ticket_id: None,
+                            postcondition_checked: false,
+                            driver_output: None,
+                            reason: format!(
+                                "Failed to persist approval ticket (fail-closed): {}",
+                                e
+                            ),
+                        };
+                    }
+                };
             return DesktopActionResult {
                 status: "approval_required".into(),
                 driver: req.driver.clone(),
                 action: req.action.clone(),
-                approval_code_issued: Some(code),
+                approval_ticket_id: ticket_id,
                 postcondition_checked: false,
+                driver_output: None,
                 reason: format!(
-                    "Mutating desktop action '{}' requires explicit user approval.",
+                    "Mutating desktop action '{}' requires explicit owner approval via the approvals inbox.",
                     summary
                 ),
             };
         }
     }
 
-    // 4. Honest driver check: never pretend a missing binary executed a real UI action
+    // 4. Real local driver dispatch — NEVER return "executed" without invoking an installed driver
     let drivers = list_desktop_drivers();
-    let info = drivers.iter().find(|d| d.kind == req.driver);
-    if !info.map(|d| d.installed).unwrap_or(false) {
+    let Some(info) = drivers.iter().find(|d| d.kind == req.driver && d.installed) else {
+        let bin = drivers
+            .iter()
+            .find(|d| d.kind == req.driver)
+            .map(|d| d.binary_name.as_str())
+            .unwrap_or("unknown");
         return DesktopActionResult {
             status: "driver_unavailable".into(),
             driver: req.driver.clone(),
             action: req.action.clone(),
-            approval_code_issued: None,
+            approval_ticket_id: None,
             postcondition_checked: false,
+            driver_output: None,
             reason: format!(
-                "Driver binary '{}' is not installed on PATH; approval verified, but no OS GUI action was simulated.",
-                info.map(|d| d.binary_name.as_str()).unwrap_or("unknown")
+                "Driver binary '{}' is not installed on PATH; approval verified, no GUI action simulated.",
+                bin
             ),
         };
+    };
+
+    let mut cmd = crate::sandbox::scrubbed_host_command(&info.binary_name);
+    cmd.arg(&req.action);
+    if let Some(ref role) = req.a11y_role {
+        cmd.args(["--role", role]);
+    }
+    if let Some(ref name) = req.a11y_name {
+        cmd.args(["--name", name]);
+    }
+    if let Some(ref txt) = req.text_input {
+        cmd.args(["--text", txt]);
     }
 
-    DesktopActionResult {
-        status: "executed".into(),
-        driver: req.driver.clone(),
-        action: req.action.clone(),
-        approval_code_issued: None,
-        postcondition_checked: req.postcondition.is_some(),
-        reason: "Desktop action approved and dispatched to local accessibility-tree driver.".into(),
+    match cmd.output() {
+        Ok(out) if out.status.success() => DesktopActionResult {
+            status: "executed".into(),
+            driver: req.driver.clone(),
+            action: req.action.clone(),
+            approval_ticket_id: None,
+            postcondition_checked: req.postcondition.is_some(),
+            driver_output: Some(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+            reason: format!("Dispatched to local driver '{}'.", info.binary_name),
+        },
+        Ok(out) => DesktopActionResult {
+            status: "dispatch_error".into(),
+            driver: req.driver.clone(),
+            action: req.action.clone(),
+            approval_ticket_id: None,
+            postcondition_checked: false,
+            driver_output: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            reason: format!(
+                "Driver '{}' exited with status {:?}.",
+                info.binary_name,
+                out.status.code()
+            ),
+        },
+        Err(e) => DesktopActionResult {
+            status: "dispatch_error".into(),
+            driver: req.driver.clone(),
+            action: req.action.clone(),
+            approval_ticket_id: None,
+            postcondition_checked: false,
+            driver_output: None,
+            reason: format!("Failed to invoke driver '{}': {}", info.binary_name, e),
+        },
     }
 }
 
@@ -313,7 +382,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn desktop_action_enforces_local_only_and_command_bound_approval_gate() {
+    fn desktop_action_binds_text_input_hides_approval_code_and_enforces_local_only() {
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("test.db")).unwrap();
         let sess = db
@@ -328,43 +397,50 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Local Only blocks remote MCP endpoints
-        let remote_req = DesktopActionRequest {
+        // 1. Local Only blocks remote and userinfo SSRF MCP endpoints
+        let mut req = DesktopActionRequest {
             session_id: sess.id.clone(),
             actor: "agent".into(),
             driver: DesktopDriverKind::VercelAgentDesktop,
-            action: "click".into(),
-            a11y_role: Some("button".into()),
-            a11y_name: Some("Submit".into()),
+            action: "type_text".into(),
+            a11y_role: Some("textbox".into()),
+            a11y_name: Some("Search".into()),
             named_cursor_id: Some("cursor-main".into()),
-            text_input: None,
-            mcp_endpoint: Some("https://cloud-desktop.example.com/mcp".into()),
+            text_input: Some("hello world".into()),
+            mcp_endpoint: Some("http://127.0.0.1@evil.com/mcp".into()),
             postcondition: None,
             source_trust: "agent".into(),
             approval_code: None,
             approver: None,
         };
-        let res = execute_desktop_action(&db, &remote_req, true);
-        assert_eq!(res.status, "blocked_local_only");
+        assert_eq!(
+            execute_desktop_action(&db, &req, true).status,
+            "blocked_local_only"
+        );
 
-        // 2. Local mutating action without approval issues a bound approval code
-        let mut local_req = remote_req.clone();
-        local_req.mcp_endpoint = Some("http://127.0.0.1:9222/mcp".into());
-        let pending = execute_desktop_action(&db, &local_req, true);
+        // 2. Local mutating action returns approval_required with ticket_id (NEVER secret code)
+        req.mcp_endpoint = Some("http://127.0.0.1:9222/mcp".into());
+        let pending = execute_desktop_action(&db, &req, true);
         assert_eq!(pending.status, "approval_required");
-        let code = pending.approval_code_issued.expect("approval code issued");
+        assert!(pending.approval_ticket_id.is_some());
 
-        // 3. Reusing the approval code on a DIFFERENT action fails closed
-        let mut tampered = local_req.clone();
-        tampered.a11y_name = Some("Delete All".into());
-        tampered.approval_code = Some(code.clone());
-        let mismatch = execute_desktop_action(&db, &tampered, true);
-        assert_eq!(mismatch.status, "blocked_approval_mismatch");
+        // Owner fetches the secret code from the approvals inbox
+        let approvals = db.list_approvals().unwrap();
+        let code = approvals[0]["code"].as_str().unwrap().to_string();
 
-        // 4. Using the approval code on the exact bound action passes the approval gate
-        //    (returns driver_unavailable honestly when agent-desktop binary is not installed)
-        local_req.approval_code = Some(code);
-        let ok = execute_desktop_action(&db, &local_req, true);
+        // 3. Swapping text_input after approval fails closed (text_input is bound via SHA-256!)
+        let mut tampered_text = req.clone();
+        tampered_text.text_input = Some("rm -rf /".into());
+        tampered_text.approval_code = Some(code.clone());
+        assert_eq!(
+            execute_desktop_action(&db, &tampered_text, true).status,
+            "blocked_approval_mismatch"
+        );
+
+        // 4. Exact bound request passes approval gate and honestly reports driver_unavailable
+        //    (never fakes "executed" when agent-desktop is not installed)
+        req.approval_code = Some(code);
+        let ok = execute_desktop_action(&db, &req, true);
         assert!(matches!(ok.status.as_str(), "executed" | "driver_unavailable"));
     }
 
