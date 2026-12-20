@@ -547,7 +547,14 @@ struct LiveEngineProbeReq {
 }
 
 async fn get_engine_probes() -> impl IntoResponse {
-    Json(crate::local_engines::adapter::probe_all_engines())
+    match crate::local_engines::adapter::probe_all_engines_async().await {
+        Ok(v) => (StatusCode::OK, Json(serde_json::json!(v))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn probe_live_engine_handler(Json(req): Json<LiveEngineProbeReq>) -> impl IntoResponse {
