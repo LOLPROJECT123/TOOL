@@ -43,8 +43,9 @@ pub struct SpecAcceptanceMetrics {
     pub drafted_tokens: usize,
     pub accepted_tokens: usize,
     pub acceptance_rate: Option<f64>,
-    pub measured_speedup: Option<f64>,
-    pub metric_source: String, // "measured" | "unmeasured"
+    /// Speedup ratio (`wall_ms_baseline / wall_ms_spec`). Check `metric_source` (`measured` vs `reported` vs `unmeasured`).
+    pub speedup_ratio: Option<f64>,
+    pub metric_source: String, // "measured" | "reported" | "unmeasured"
 }
 
 fn round2(v: f64) -> f64 {
@@ -76,29 +77,11 @@ pub fn validate_drafter_pair(pair: &SpeculativeDrafterPair) -> Result<()> {
     Ok(())
 }
 
+/// Verified speculative pairs registry.
+/// Empty by default until local target+drafter weights are verified and validated via
+/// `validate_drafter_pair` (Apache-2.0 / MIT only); never ships unverified model IDs.
 pub fn curated_spec_pairs() -> Vec<SpeculativeDrafterPair> {
-    vec![
-        SpeculativeDrafterPair {
-            id: "qwen3-32b-dflash2".into(),
-            target_model_id: "qwen3-32b-q4_k_m".into(),
-            drafter_model_id: "qwen3-0.6b-dflash2-q8_0".into(),
-            architecture: DrafterArchitecture::DFlash2,
-            drafter_license_spdx: "Apache-2.0".into(),
-            draft_tokens_k: 6,
-            engine_flags: vec!["--draft-max".into(), "6".into(), "--draft-min".into(), "2".into()],
-            speedup_note: "Unmeasured locally; run paired baseline vs spec bench to measure.".into(),
-        },
-        SpeculativeDrafterPair {
-            id: "qwen4-32b-a3b-mtp".into(),
-            target_model_id: "qwen4-32b-a3b-q4_k_m".into(),
-            drafter_model_id: "qwen4-mtp-head".into(),
-            architecture: DrafterArchitecture::Mtp,
-            drafter_license_spdx: "Apache-2.0".into(),
-            draft_tokens_k: 4,
-            engine_flags: vec!["--mtp".into(), "--draft-max".into(), "4".into()],
-            speedup_note: "Unmeasured locally; run paired baseline vs spec bench to measure.".into(),
-        },
-    ]
+    Vec::new()
 }
 
 pub fn verify_greedy_equality(
@@ -141,7 +124,7 @@ pub fn compute_acceptance_metrics(
             drafted_tokens,
             accepted_tokens,
             acceptance_rate: None,
-            measured_speedup: None,
+            speedup_ratio: None,
             metric_source: "unmeasured".into(),
         };
     }
@@ -152,7 +135,7 @@ pub fn compute_acceptance_metrics(
         drafted_tokens,
         accepted_tokens: clamped_accepted,
         acceptance_rate: Some(rate),
-        measured_speedup: Some(speedup),
+        speedup_ratio: Some(speedup),
         metric_source: if from_live_engine {
             "measured"
         } else {
@@ -168,9 +151,18 @@ mod tests {
 
     #[test]
     fn non_commercial_and_custom_drafters_are_rejected_while_apache_passes() {
-        for pair in curated_spec_pairs() {
-            assert!(validate_drafter_pair(&pair).is_ok());
-        }
+        assert!(curated_spec_pairs().is_empty());
+        let ok_pair = SpeculativeDrafterPair {
+            id: "apache-pair".into(),
+            target_model_id: "local-target".into(),
+            drafter_model_id: "local-drafter".into(),
+            architecture: DrafterArchitecture::DFlash2,
+            drafter_license_spdx: "Apache-2.0".into(),
+            draft_tokens_k: 4,
+            engine_flags: vec!["--draft-max".into(), "4".into()],
+            speedup_note: "unmeasured".into(),
+        };
+        assert!(validate_drafter_pair(&ok_pair).is_ok());
 
         let nc_pair = SpeculativeDrafterPair {
             id: "bad-nc".into(),
@@ -198,7 +190,7 @@ mod tests {
 
         let unm = compute_acceptance_metrics(0, 0, 0.0, 0.0, false);
         assert_eq!(unm.metric_source, "unmeasured");
-        assert!(unm.measured_speedup.is_none());
+        assert!(unm.speedup_ratio.is_none());
 
         let rep = compute_acceptance_metrics(100, 75, 1000.0, 500.0, false);
         assert_eq!(rep.metric_source, "reported");
@@ -206,6 +198,6 @@ mod tests {
         let m = compute_acceptance_metrics(100, 75, 1000.0, 500.0, true);
         assert_eq!(m.metric_source, "measured");
         assert_eq!(m.acceptance_rate, Some(0.75));
-        assert_eq!(m.measured_speedup, Some(2.0));
+        assert_eq!(m.speedup_ratio, Some(2.0));
     }
 }
