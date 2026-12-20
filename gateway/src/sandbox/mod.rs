@@ -532,7 +532,9 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
     if trimmed.is_empty() {
         return Err("Empty path".into());
     }
-    if trimmed.starts_with('~') || trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+    // Checked before any filesystem call: on Windows, canonicalizing a UNC
+    // path contacts the host over SMB (and can leak NTLM credentials).
+    if trimmed.starts_with('~') || is_unc_like(trimmed) {
         return Err(format!("Path '{}' escapes workspace boundary.", trimmed));
     }
 
@@ -600,6 +602,19 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
     Ok(resolved)
 }
 
+/// True for paths Windows may resolve on another host or as a raw NT path:
+/// any two leading separators in any mix (`\\h\s`, `//h/s`, `/\h\s`,
+/// `\/h\s`, which also covers `\\?\` and `\\.\`), and the NT object prefix
+/// `\??\` (either slash). Pure string check, no filesystem access.
+fn is_unc_like(p: &str) -> bool {
+    let b = p.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+        return true;
+    }
+    b.len() >= 4 && sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3])
+}
+
 fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
@@ -627,9 +642,19 @@ pub(crate) fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str
         if let Some(opt) = a.strip_prefix('-') {
             if let Some((_, value)) = a.split_once('=') {
                 candidates.push(value);
-            } else if !opt.starts_with('-') && opt.len() > 1 {
-                // Short option with an attached value: `-f<value>`.
-                candidates.push(&opt[1..]);
+            }
+            if !opt.starts_with('-') {
+                // Short option with an attached value, possibly after a
+                // cluster of flags: `-f<value>`, `-uf<value>`. The flag
+                // grammar is unknown, so every split after a run of option
+                // letters is checked (fails closed on e.g. `-fdir/x`, which
+                // must then be written `-f ./dir/x` or `-f./dir/x`).
+                for (i, _) in opt.char_indices().skip(1) {
+                    if !opt[..i].bytes().all(|c| c.is_ascii_alphanumeric()) {
+                        break;
+                    }
+                    candidates.push(&opt[i..]);
+                }
             }
         } else {
             candidates.push(a);
@@ -1966,6 +1991,33 @@ mod tests {
             approval_policy: ApprovalPolicy::Granular,
             approval_code: code.map(|c| c.to_string()),
             approver: Some("owner".into()),
+        }
+    }
+
+    /// UNC-like paths in any separator mix are refused by a pure string
+    /// check before resolve_confined_path touches the filesystem (on Windows
+    /// canonicalize would contact the host over SMB). No host is contacted.
+    #[test]
+    fn unc_like_paths_detected_in_any_separator_mix() {
+        for bad in [r"\\host\share", "//host/share", r"/\host\share", r"\/host\share", r"\\?\C:\x", r"\\.\pipe\x", r"\??\UNC\host\s", "/??/UNC/host/s"] {
+            assert!(is_unc_like(bad), "{bad}");
+        }
+        for ok in ["/etc/passwd", r"\Windows", "a//b", r"C:\x", "./x", "?", "/", r"\?x"] {
+            assert!(!is_unc_like(ok), "{ok}");
+        }
+    }
+
+    /// A path value attached after a cluster of short flags (`-uf<path>`)
+    /// is checked, not only the text after the first flag letter.
+    #[test]
+    fn clustered_short_option_path_is_confined() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        for bad in ["-uf../auth-token", "-abc../x", "-uf/etc/passwd", "-xf../a=b"] {
+            assert!(validate_command_args_confined(ws, &["date", bad]).is_err(), "{bad}");
+        }
+        for ok in ["-uf./notes.txt", "-f./dir/x", "-la", "-n1", "-fdates.txt"] {
+            assert!(validate_command_args_confined(ws, &["date", ok]).is_ok(), "{ok}");
         }
     }
 
