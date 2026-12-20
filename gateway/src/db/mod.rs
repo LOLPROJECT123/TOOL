@@ -1402,14 +1402,35 @@ impl Database {
         Ok(rows)
     }
 
+    /// Pending, unexpired approvals for one session (flood limit for agents).
+    pub fn count_open_approvals(&self, session_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = conn.prepare("SELECT expires_at FROM approvals WHERE session_id = ?1 AND status = 'pending'")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut n = 0;
+        for exp in rows {
+            let open = chrono::DateTime::parse_from_rfc3339(&exp?)
+                .map(|e| now <= e.with_timezone(&Utc))
+                .unwrap_or(false);
+            if open {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// Use up an approval the OWNER has already approved, by its public id.
     ///
     /// This is how agents run an approved action: they never see or send the
     /// secret code. The approval must be `approved` (not pending, denied or
     /// expired), not yet consumed, unexpired, and issued for exactly this
-    /// session and SHA-256 action hash. The final UPDATE repeats every
-    /// condition, so two racing requests (in this process or another one on
-    /// the same database) cannot both consume it.
+    /// session and SHA-256 action hash. Expiry is judged in Rust (stored
+    /// RFC 3339 text does not compare reliably in SQL); the final UPDATE then
+    /// repeats status, consumed_at, session and hash and pins `expires_at`
+    /// to the exact value just judged unexpired, so two racing requests (in
+    /// this process or another one on the same database) cannot both consume
+    /// it, and a row whose expiry was changed in between is not consumed.
     pub fn consume_granted_approval(
         &self,
         approval_id: &str,
@@ -1449,8 +1470,8 @@ impl Database {
         }
         let changed = conn.execute(
             "UPDATE approvals SET consumed_at = ?1
-             WHERE id = ?2 AND status = 'approved' AND consumed_at IS NULL AND session_id = ?3 AND action_hash = ?4",
-            params![now.to_rfc3339(), approval_id, session_id, action_hash],
+             WHERE id = ?2 AND status = 'approved' AND consumed_at IS NULL AND session_id = ?3 AND action_hash = ?4 AND expires_at = ?5",
+            params![now.to_rfc3339(), approval_id, session_id, action_hash, expires_at],
         )?;
         if changed != 1 {
             return Ok(GrantOutcome::AlreadyUsed);

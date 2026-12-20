@@ -111,6 +111,12 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   return res
 }
 
+// A new sign-in link opened in an already-open tab only changes the hash.
+window.addEventListener('hashchange', () => {
+  const code = readPairCode()
+  if (code) tokenPromise = pair(code)
+})
+
 // Start pairing (or show the notice) as soon as the page loads.
 void getToken().then((t) => {
   if (!t && !document.getElementById(BANNER_ID)) showBanner(NOT_SIGNED_IN)

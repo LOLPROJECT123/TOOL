@@ -46,6 +46,8 @@ pub const PAIRING_TTL_SECS: i64 = 10 * 60;
 /// Agent tokens: 60 minutes by default, at most 7 days.
 pub const AGENT_DEFAULT_TTL_MINUTES: i64 = 60;
 pub const AGENT_MAX_TTL_MINUTES: i64 = 7 * 24 * 60;
+/// Most open inbox cards an agent's chat session may have waiting at once.
+pub const MAX_OPEN_AGENT_CARDS: usize = 10;
 
 /// What an agent token may do. Each allowlisted agent route needs one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +384,8 @@ pub enum BodyRule {
     /// Tool execution: session must match; actor, approver and source_trust
     /// replaced; approval codes refused; sandbox mode clamped.
     Exec,
+    /// `Exec`, plus: tools that run programs need `Cap::SandboxExec`.
+    ToolCall,
     /// Session must match the token.
     SessionOnly,
 }
@@ -399,7 +403,7 @@ pub struct AgentRoute {
 /// routes that take host paths.
 pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "GET", path: "/api/health", cap: None, body: BodyRule::None },
-    AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::Exec },
+    AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::ToolCall },
     AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec },
     AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly },
 ];
@@ -444,7 +448,28 @@ pub fn confine_agent_body(agent: &AgentPrincipal, rule: BodyRule, body: &[u8]) -
         }
     }
 
-    if rule == BodyRule::Exec {
+    if rule == BodyRule::ToolCall {
+        // Shell execution needs `sandbox.exec` on either route; `tools.call`
+        // alone covers the workspace-confined file tools (read, write, edit,
+        // search). Unknown names fall through to the handler, which refuses them.
+        let tool = obj.get("tool").and_then(|t| t.as_str()).ok_or_else(|| {
+            json_error(StatusCode::BAD_REQUEST, "'tool' must be a tool name (a string). Nothing was run.")
+        })?;
+        if let Ok((t, _)) = crate::tools::canonical::resolve_tool(tool) {
+            let needs_exec = matches!(
+                t,
+                crate::tools::canonical::CanonicalTool::Bash | crate::tools::canonical::CanonicalTool::Diagnostics
+            );
+            if needs_exec && !agent.caps.contains(&Cap::SandboxExec) {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "This agent token cannot run programs (it needs the sandbox.exec permission). Nothing was run.",
+                ));
+            }
+        }
+    }
+
+    if matches!(rule, BodyRule::Exec | BodyRule::ToolCall) {
         if obj.get("approval_code").is_some_and(|c| !c.is_null()) {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
@@ -460,12 +485,40 @@ pub fn confine_agent_body(agent: &AgentPrincipal, rule: BodyRule, body: &[u8]) -
             _ => "agent".to_string(),
         };
         obj.insert("source_trust".into(), Value::String(trust));
-        if let Some(Value::String(m)) = obj.get("sandbox_mode") {
-            if let Some(mode) = parse_mode(m) {
-                if mode_rank(&mode) > mode_rank(&agent.max_sandbox_mode) {
-                    obj.insert("sandbox_mode".into(), Value::String(mode_str(&agent.max_sandbox_mode).into()));
-                }
+        // Enum fields must be plain strings: serde would also accept the
+        // externally tagged forms ({"container": null}), which would slip
+        // past a string-only check. Anything else is refused, and the
+        // effective value is always written back as a string.
+        let requested = match obj.get("sandbox_mode") {
+            Some(Value::String(m)) => parse_mode(m),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "'sandbox_mode' must be one of \"read_only\", \"workspace_write\" or \"container\". Nothing was run.",
+            )
+        })?;
+        let effective = if mode_rank(&requested) > mode_rank(&agent.max_sandbox_mode) {
+            agent.max_sandbox_mode.clone()
+        } else {
+            requested
+        };
+        obj.insert("sandbox_mode".into(), Value::String(mode_str(&effective).into()));
+        let policy_ok = match obj.get("approval_policy") {
+            Some(Value::String(p)) => {
+                serde_json::from_value::<crate::sandbox::ApprovalPolicy>(Value::String(p.clone())).is_ok()
             }
+            _ => false,
+        };
+        if !policy_ok {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "'approval_policy' must be one of \"untrusted\", \"on_request\" or \"granular\". Nothing was run.",
+            ));
+        }
+        if !matches!(obj.get("approval_id"), None | Some(Value::Null) | Some(Value::String(_))) {
+            return Err(json_error(StatusCode::BAD_REQUEST, "'approval_id' must be a string. Nothing was run."));
         }
     }
     Ok(serde_json::to_vec(&v).unwrap_or_default())
@@ -560,7 +613,7 @@ async fn pair_handler(
             "token_type": "Bearer",
             "principal_id": id,
             "expires_at": expires_at,
-            "note": "This browser is now paired as the owner. Remove it any time from the list of signed-in devices and agents.",
+            "note": "This browser is now signed in as the owner. To sign it out later, revoke this principal_id (DELETE /api/principals/<id>, listed by GET /api/principals).",
         }))
         .into_response(),
         Ok(None) => json_error(

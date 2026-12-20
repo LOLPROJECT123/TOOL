@@ -1963,9 +1963,20 @@ struct CreateInboxCardReq {
 }
 
 async fn create_inbox_card(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     Json(req): Json<CreateInboxCardReq>,
 ) -> impl IntoResponse {
+    // One agent cannot flood the owner's inbox and bury other cards.
+    if !principal.is_owner()
+        && state.inbox.count_open_cards(&req.session_id).unwrap_or(usize::MAX) >= crate::principal::MAX_OPEN_AGENT_CARDS
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": format!("{} cards from this chat are already waiting for the owner. Wait for answers first.", crate::principal::MAX_OPEN_AGENT_CARDS) })),
+        )
+            .into_response();
+    }
     match state.inbox.create_card(
         &req.session_id,
         req.kind,
@@ -4781,8 +4792,7 @@ mod security_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // Bootstrap without custom header -> 403 (no ConnectInfo in oneshot
-        // means the extractor rejects first; either way it must not leak).
+        // Bootstrap is retired (410): it never hands out the token.
         let res = app
             .oneshot(Request::get("/api/auth/bootstrap").body(Body::empty()).unwrap())
             .await

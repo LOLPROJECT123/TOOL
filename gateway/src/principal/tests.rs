@@ -18,7 +18,22 @@ struct Env {
     app: Router,
 }
 
+/// Agents are refused outright on hosts without an OS sandbox. So that the
+/// identity guards are still tested on such hosts (e.g. Linux CI without
+/// bwrap), the router tests label this thread as sandboxed. They only run
+/// in-gateway file tools, which never use the OS sandbox. The real-sandbox
+/// test checks the host tier before calling `env()`.
+fn assume_sandboxed_host() {
+    if !crate::sandbox::active_sandbox_tier().filesystem_confined {
+        let mut t = crate::sandbox::fallback_tier_for_test();
+        t.filesystem_confined = true;
+        t.notes = "test override: labelled sandboxed for in-gateway file tools".into();
+        crate::sandbox::set_tier_override_for_test(Some(t));
+    }
+}
+
 fn env() -> Env {
+    assume_sandboxed_host();
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().to_path_buf();
     let mut cfg = crate::config::GatewayConfig::default();
@@ -333,7 +348,7 @@ async fn spoofed_identity_fields_are_replaced() {
         expires_at: i64::MAX,
     };
     for (given, want) in [("user", "agent"), ("agent", "agent"), ("owner", "agent"), ("untrusted_web", "untrusted_web"), ("untrusted_tool", "untrusted_tool")] {
-        let b = json!({"session_id": "s1", "actor": "owner", "approver": "owner", "source_trust": given, "sandbox_mode": "container"});
+        let b = json!({"session_id": "s1", "actor": "owner", "approver": "owner", "source_trust": given, "sandbox_mode": "container", "approval_policy": "granular"});
         let out: Value = serde_json::from_slice(&confine_agent_body(&a, BodyRule::Exec, b.to_string().as_bytes()).unwrap()).unwrap();
         assert_eq!(out["source_trust"], want, "{given}");
         assert_eq!(out["actor"], "agent:coder");
@@ -431,8 +446,10 @@ async fn approval_by_id_runs_once() {
     assert!(!ws.join("c.txt").exists());
 }
 
-/// Guard: single consumption under concurrency.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Guard: single consumption under concurrency. (Interleaved tasks on one
+/// runtime thread, so the thread-local tier label applies; consumption takes
+/// the DB lock either way.)
+#[tokio::test]
 async fn approval_by_id_is_consumed_once_under_concurrency() {
     let e = env();
     let (tok, _) = agent(&e, "s1", ALL_CAPS, "workspace_write").await;
@@ -631,4 +648,168 @@ fn seatbelt_profile_denies_protected_dirs() {
     crate::sandbox::register_protected_dir(d.path());
     let canon = std::fs::canonicalize(d.path()).unwrap().to_string_lossy().replace(['"', '\\'], "");
     assert!(crate::sandbox::seatbelt_protected_rules().contains(&format!("(deny file-read-data file-write* (subpath \"{}\"))", canon)));
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: enum-shape bypass, fallback tier, option paths, caps, floods
+// ---------------------------------------------------------------------------
+
+fn test_agent(caps: Vec<Cap>, max: SandboxMode) -> AgentPrincipal {
+    AgentPrincipal { id: "p".into(), agent_id: "coder".into(), session_id: "s1".into(), caps, max_sandbox_mode: max, expires_at: i64::MAX }
+}
+
+/// Guard: serde also accepts externally tagged enums ({"container": null}),
+/// so enum fields must be plain strings or the request is refused; the
+/// effective mode is always written back as a string.
+#[tokio::test]
+async fn non_string_enum_fields_are_refused_for_agents() {
+    let a = test_agent(vec![Cap::ToolsCall, Cap::SandboxExec], SandboxMode::ReadOnly);
+    let bad_modes = [json!({"container": null}), json!({"workspace_write": null}), json!(["container"]), json!(null), json!(2), json!("CONTAINER"), json!("root")];
+    for m in &bad_modes {
+        let b = json!({"session_id": "s1", "sandbox_mode": m, "approval_policy": "granular"});
+        assert!(confine_agent_body(&a, BodyRule::Exec, b.to_string().as_bytes()).is_err(), "sandbox_mode {m}");
+    }
+    let b = json!({"session_id": "s1", "approval_policy": "granular"});
+    assert!(confine_agent_body(&a, BodyRule::Exec, b.to_string().as_bytes()).is_err(), "missing sandbox_mode");
+    for p in [json!({"on_request": null}), json!(["granular"]), json!(null), json!(true)] {
+        let b = json!({"session_id": "s1", "sandbox_mode": "read_only", "approval_policy": p});
+        assert!(confine_agent_body(&a, BodyRule::Exec, b.to_string().as_bytes()).is_err(), "approval_policy {p}");
+    }
+    for id in [json!({"x": 1}), json!(["a"]), json!(5)] {
+        let b = json!({"session_id": "s1", "sandbox_mode": "read_only", "approval_policy": "granular", "approval_id": id});
+        assert!(confine_agent_body(&a, BodyRule::Exec, b.to_string().as_bytes()).is_err(), "approval_id {id}");
+    }
+    for t in [json!({"user": null}), json!(["user"]), json!(null)] {
+        let b = json!({"session_id": "s1", "sandbox_mode": "read_only", "approval_policy": "granular", "source_trust": t, "actor": {"owner": null}});
+        let out: Value = serde_json::from_slice(&confine_agent_body(&a, BodyRule::Exec, b.to_string().as_bytes()).unwrap()).unwrap();
+        assert_eq!(out["source_trust"], "agent", "{t}");
+        assert_eq!(out["actor"], "agent:coder");
+    }
+
+    // Through the router, both routes: the tagged form never runs unclamped.
+    let e = env();
+    let (tok, _) = agent(&e, "s1", ALL_CAPS, "read_only").await;
+    let mut body = write_req("s1", "a.txt");
+    body["sandbox_mode"] = json!({"workspace_write": null});
+    let (st, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&tok), Some(body)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    let tc = json!({"tool": "write", "args": {"path": "a.txt", "content": "x"}, "session_id": "s1", "actor": "a",
+        "source_trust": "agent", "sandbox_mode": {"container": null}, "approval_policy": "granular"});
+    let (st, resp) = call(&e.app, "POST", "/api/tools/call", Some(&tok), Some(tc)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(e.db.list_approvals().unwrap().is_empty(), "nothing may reach the sandbox");
+}
+
+/// Guard: on the policy-only fallback tier agents cannot run tools at all
+/// (read-only commands need no approval there). The owner still can.
+#[tokio::test]
+async fn agents_cannot_run_tools_without_an_os_sandbox() {
+    let e = env();
+    let (tok, _) = agent(&e, "s1", ALL_CAPS, "workspace_write").await;
+    crate::sandbox::set_tier_override_for_test(Some(crate::sandbox::fallback_tier_for_test()));
+    let mut cat = write_req("s1", "x");
+    cat["tool_name"] = json!("shell_exec");
+    cat["command"] = json!("cat note.txt");
+    let (st, body) = call(&e.app, "POST", "/api/sandbox/exec", Some(&tok), Some(cat)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    let tc = json!({"tool": "read", "args": {"path": "a.txt"}, "session_id": "s1", "actor": "a",
+        "source_trust": "agent", "sandbox_mode": "read_only", "approval_policy": "granular"});
+    let (st, body) = call(&e.app, "POST", "/api/tools/call", Some(&tok), Some(tc)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(call(&e.app, "GET", "/api/health", Some(&tok), None).await.0, StatusCode::OK);
+    let (st, body) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(write_req("s9", "o.txt"))).await;
+    assert_eq!(st, StatusCode::OK, "owner keeps working: {body}");
+    crate::sandbox::set_tier_override_for_test(None);
+}
+
+/// Guard: option values are path-checked (`--opt=path`, `-fpath`, `k=path`)
+/// for every caller, before anything runs.
+#[tokio::test]
+async fn option_attached_paths_are_confined() {
+    let e = env();
+    for cmd in [
+        "wc --files0-from=../auth-token",
+        "date -f../auth-token",
+        "head -n1 --file=../auth-token",
+        "cat if=../auth-token",
+    ] {
+        let mut b = write_req("s9", "x");
+        b["tool_name"] = json!("shell_exec");
+        b["command"] = json!(cmd);
+        b["sandbox_mode"] = json!("read_only");
+        let (st, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(b)).await;
+        assert_eq!(st, StatusCode::OK);
+        let v = j(&resp);
+        // Read-only commands run without approval, so the check must stop them.
+        assert_eq!(v["status"], "blocked_confinement", "{cmd}: {resp}");
+        assert!(!resp.contains(ROOT), "{cmd}");
+    }
+    let ws = e.data_dir.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    for ok in ["--files0-from=list.txt", "-fdates.txt", "-n1", "--color=auto", "-la"] {
+        assert!(crate::sandbox::validate_command_args_confined(&ws, &["x", ok]).is_ok(), "{ok}");
+    }
+    for bad in ["--files0-from=../auth-token", "-f../auth-token", "-I/etc", "if=../x", "--x=\"../y\""] {
+        assert!(crate::sandbox::validate_command_args_confined(&ws, &["x", bad]).is_err(), "{bad}");
+    }
+}
+
+/// Guard: a tool that runs programs needs `sandbox.exec` even on /tools/call.
+#[tokio::test]
+async fn tools_call_bash_needs_sandbox_exec() {
+    let e = env();
+    let (tok, _) = agent(&e, "s1", &["tools.call"], "workspace_write").await;
+    let ctx = |tool: &str, args: Value| {
+        json!({"tool": tool, "args": args, "session_id": "s1", "actor": "a",
+            "source_trust": "agent", "sandbox_mode": "workspace_write", "approval_policy": "granular"})
+    };
+    for (tool, args) in [
+        ("bash", json!({"command": "ls"})),
+        ("shell_exec", json!({"cmd": "ls"})),
+        ("run_shell_command", json!({"command": "ls"})),
+        ("Bash", json!({"command": "ls"})),
+        ("diagnostics", json!({})),
+    ] {
+        let (st, body) = call(&e.app, "POST", "/api/tools/call", Some(&tok), Some(ctx(tool, args))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{tool}: {body}");
+    }
+    let (st, body) = call(&e.app, "POST", "/api/tools/call", Some(&tok), Some(ctx("read", json!({"path": "a.txt"})))).await;
+    assert_eq!(st, StatusCode::OK, "file tools stay allowed: {body}");
+    let mut tagged = ctx("read", json!({}));
+    tagged["tool"] = json!({"bash": null});
+    let (st, _) = call(&e.app, "POST", "/api/tools/call", Some(&tok), Some(tagged)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (tok2, _) = agent(&e, "s1", ALL_CAPS, "workspace_write").await;
+    let (st, body) = call(&e.app, "POST", "/api/tools/call", Some(&tok2), Some(ctx("bash", json!({"command": "mkdir d"})))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(j(&body)["status"], "approval_required");
+}
+
+/// Guard: one agent session cannot flood the owner's approvals or inbox.
+#[tokio::test]
+async fn agent_floods_are_capped() {
+    let e = env();
+    let (tok, _) = agent(&e, "s1", ALL_CAPS, "workspace_write").await;
+    let max = crate::sandbox::MAX_OPEN_AGENT_APPROVALS as usize;
+    for i in 0..max {
+        agent_request_approval(&e, &tok, write_req("s1", &format!("f{i}.txt"))).await;
+    }
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&tok), Some(write_req("s1", "over.txt"))).await;
+    assert_eq!(j(&resp)["status"], "blocked_policy", "{resp}");
+    assert_eq!(e.db.list_approvals().unwrap().len(), max);
+    // The owner is not limited.
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(write_req("s1", "owner.txt"))).await;
+    assert_eq!(j(&resp)["status"], "approval_required", "{resp}");
+
+    for i in 0..MAX_OPEN_AGENT_CARDS {
+        let card = json!({"kind": "question", "title": format!("q{i}"), "summary": "s"});
+        let (st, body) = call(&e.app, "POST", "/api/inbox/cards", Some(&tok), Some(card)).await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+    let card = json!({"kind": "question", "title": "over", "summary": "s"});
+    let (st, _) = call(&e.app, "POST", "/api/inbox/cards", Some(&tok), Some(card)).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    let card = json!({"session_id": "s1", "kind": "question", "title": "owner", "summary": "s"});
+    let (st, _) = call(&e.app, "POST", "/api/inbox/cards", Some(ROOT), Some(card)).await;
+    assert_eq!(st, StatusCode::CREATED);
 }

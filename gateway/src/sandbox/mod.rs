@@ -50,8 +50,42 @@ pub struct SandboxTierInfo {
     pub notes: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TIER_OVERRIDE: std::cell::RefCell<Option<SandboxTierInfo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: pretend this thread runs on another sandbox tier (for
+/// example the policy-only fallback), so tier-dependent guards are tested
+/// on every host. Thread-local, so parallel tests are not affected.
+#[cfg(test)]
+pub fn set_tier_override_for_test(t: Option<SandboxTierInfo>) {
+    TIER_OVERRIDE.with(|o| *o.borrow_mut() = t);
+}
+
+/// The policy-only fallback tier as reported on hosts without an OS sandbox.
+#[cfg(test)]
+pub fn fallback_tier_for_test() -> SandboxTierInfo {
+    SandboxTierInfo {
+        tier: SandboxTier::PolicyOnlyFallback,
+        platform: std::env::consts::OS.into(),
+        filesystem_confined: false,
+        network_isolated: false,
+        verified_on_platform: false,
+        notes: "test override: no OS sandbox".into(),
+    }
+}
+
 /// Report the sandbox isolation tier that will actually run on this host.
 pub fn active_sandbox_tier() -> SandboxTierInfo {
+    #[cfg(test)]
+    if let Some(t) = TIER_OVERRIDE.with(|o| o.borrow().clone()) {
+        return t;
+    }
+    host_sandbox_tier()
+}
+
+fn host_sandbox_tier() -> SandboxTierInfo {
     #[cfg(target_os = "windows")]
     {
         // Every shell command runs inside the AppContainer or is refused (see
@@ -221,6 +255,10 @@ fn persisted_command(req: &ToolExecRequest) -> String {
 /// audit, approval or GateLog row; it never falls through to the shell.
 /// `file_edit` and `file_search` carry the canonical JSON built by
 /// `crate::tools::canonical::to_exec`.
+/// Most pending (undecided, unexpired) approvals one agent chat session may
+/// have open at once.
+pub const MAX_OPEN_AGENT_APPROVALS: i64 = 10;
+
 pub const EXEC_TOOLS: &[&str] = &["shell_exec", "file_read", "file_write", "network_fetch", "file_edit", "file_search"];
 
 #[derive(Debug, Deserialize)]
@@ -572,19 +610,38 @@ fn strip_verbatim_prefix(p: &Path) -> PathBuf {
 }
 
 /// Inspect command arguments for any path-like token that escapes `workspace_dir`.
-fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::result::Result<(), String> {
+pub(crate) fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::result::Result<(), String> {
+    let looks_like_path = |a: &str| {
+        a.contains('/') || a.contains('\\') || a.contains("..") || a.starts_with('~') || (a.len() >= 2 && a.as_bytes()[1] == b':')
+    };
     for arg in parts.iter().skip(1) {
         let a = arg.trim_matches('"').trim_matches('\'');
-        if a.is_empty() || a.starts_with('-') {
+        if a.is_empty() {
             continue;
         }
-        let looks_like_path = a.contains('/')
-            || a.contains('\\')
-            || a.contains("..")
-            || a.starts_with('~')
-            || (a.len() >= 2 && a.as_bytes()[1] == b':');
-        if looks_like_path {
-            resolve_confined_path(workspace_dir, a)?;
+        // Options can carry a path too: `--files0-from=../x`, `-f../x`,
+        // `-I/etc`. Check the value part the same way as a bare argument.
+        // `key=value` arguments (`if=../x`, `--opt=../x`) are checked by
+        // their value as well, since `if=..` alone is an ordinary file name.
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(opt) = a.strip_prefix('-') {
+            if let Some((_, value)) = a.split_once('=') {
+                candidates.push(value);
+            } else if !opt.starts_with('-') && opt.len() > 1 {
+                // Short option with an attached value: `-f<value>`.
+                candidates.push(&opt[1..]);
+            }
+        } else {
+            candidates.push(a);
+            if let Some((_, value)) = a.split_once('=') {
+                candidates.push(value);
+            }
+        }
+        for c in candidates {
+            let c = c.trim_matches('"').trim_matches('\'');
+            if !c.is_empty() && looks_like_path(c) {
+                resolve_confined_path(workspace_dir, c)?;
+            }
         }
     }
     Ok(())
@@ -1437,6 +1494,37 @@ pub async fn execute_sandboxed_tool_granted(
                 });
             }
         } else {
+            // An agent (actor set by the server to `agent:<id>`) cannot flood
+            // the owner's approvals inbox and bury other requests.
+            if req.actor.starts_with("agent:")
+                && db.count_open_approvals(&req.session_id)? >= MAX_OPEN_AGENT_APPROVALS
+            {
+                let reason = format!(
+                    "{} approvals from this chat are already waiting for the owner. Wait for the owner to decide them first. Nothing was run.",
+                    MAX_OPEN_AGENT_APPROVALS
+                );
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_too_many_approvals",
+                    &reason,
+                )?;
+                return Ok(ToolExecResult {
+                    status: "blocked_policy".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                });
+            }
             let expires = (Utc::now() + ChronoDuration::minutes(15)).to_rfc3339();
             let risk = if is_dangerous_or_network_command(&req.command) {
                 "high"

@@ -175,8 +175,10 @@ fn unauthorized() -> Response {
 }
 
 /// Auth + CSRF middleware for all /api and /v1 routes.
-/// The single exemption is GET /api/auth/bootstrap, guarded separately by
-/// loopback peer + custom header + local-origin checks in its handler path.
+/// Token-free exemptions: GET /api/auth/bootstrap (retired, answers 410 and
+/// hands out nothing) and POST /api/auth/pair (the one-time code is the
+/// credential). Both still pass the Host and CSRF checks first. Every other
+/// request is mapped to a `Principal`; agents are confined (see below).
 pub async fn auth_middleware(
     State(state): State<crate::api::AppState>,
     req: Request,
@@ -251,6 +253,15 @@ pub async fn auth_middleware(
                 if !agent.caps.contains(&cap) {
                     return forbidden("This agent token does not have permission for this.");
                 }
+            }
+            // Without an OS sandbox, commands run as you and only argument
+            // checks stand between them and your files: agents get nothing.
+            if matches!(route.body, BodyRule::Exec | BodyRule::ToolCall)
+                && !crate::sandbox::active_sandbox_tier().filesystem_confined
+            {
+                return forbidden(
+                    "This computer has no OS sandbox for tools, so agent tokens cannot run tools here. The owner can still run them.",
+                );
             }
             if route.body != BodyRule::None {
                 let agent = agent.clone();
