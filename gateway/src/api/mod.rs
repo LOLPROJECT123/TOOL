@@ -92,10 +92,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
+        .route("/voice/providers", get(list_voice_providers_handler))
+        .route("/voice/settings", get(get_voice_settings_handler).put(update_voice_settings_handler))
+        .route("/voice/stt", post(voice_stt_handler))
+        .route("/voice/tts", post(voice_tts_handler))
+        .route("/voice/demo", post(run_voice_demo_handler))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/runtime/small-window", get(get_small_window_profile_handler))
         .route("/runtime/small-window/truncate", post(truncate_small_window_handler))
+        .route("/engines/probe", get(get_engine_probes).post(probe_live_engine_handler))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
         .route("/runtime/residency", get(get_runtime_residency_handler))
@@ -169,6 +175,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tools/hashline/annotate", post(hashline_annotate_handler))
         .route("/tools/hashline/apply", post(hashline_apply_handler))
         .route("/tools/search", post(fast_search_handler))
+        .route("/search/channels", get(list_search_channels_handler))
+        .route("/search/cited", post(cited_search_handler))
         .route("/tools/diagnostics", post(diagnostics_handler))
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
@@ -539,6 +547,186 @@ async fn set_provider_key(
 
 async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
+}
+
+async fn list_search_channels_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let rustxng_installed = crate::search::probe_rustxng_installed().await;
+    Json(serde_json::json!({
+        "local_only": local_only,
+        "search_channels": crate::search::search_channels(local_only, rustxng_installed),
+    }))
+}
+
+async fn cited_search_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::search::CitedSearchRequest>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let ws = state.config.data_dir.join("workspace");
+    let endpoints = crate::search::SearchEndpoints::from_env();
+    match crate::search::run_cited_search(&ws, &req, local_only, &endpoints).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveEngineProbeReq {
+    engine_id: String,
+    base_url: String,
+}
+
+async fn get_engine_probes() -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_all_engines_async().await {
+        Ok(v) => (StatusCode::OK, Json(serde_json::json!(v))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn probe_live_engine_handler(Json(req): Json<LiveEngineProbeReq>) -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_live_http_engine(&req.engine_id, &req.base_url).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceDemoReq {
+    text: String,
+    provider_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceSttReq {
+    wav_path: String,
+    model_path: String,
+    provider_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceTtsReq {
+    provider_id: Option<String>,
+    text: String,
+    output_path: String,
+}
+
+fn voice_error(status: StatusCode, e: impl std::fmt::Display) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+}
+
+/// Runs a blocking voice job (subprocesses with deadlines) on the blocking pool.
+async fn run_voice_job<T: serde::Serialize + Send + 'static>(
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> axum::response::Response {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(Ok(res)) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Ok(Err(e)) => voice_error(StatusCode::SERVICE_UNAVAILABLE, e),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_voice_providers_handler() -> impl IntoResponse {
+    match tokio::task::spawn_blocking(crate::voice::list_voice_providers).await {
+        Ok(providers) => Json(serde_json::json!({
+            "providers": providers,
+            "settings": crate::voice::get_voice_settings(),
+        }))
+        .into_response(),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_voice_settings_handler() -> impl IntoResponse {
+    Json(crate::voice::get_voice_settings())
+}
+
+async fn update_voice_settings_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::voice::VoiceSettings>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    match crate::voice::update_voice_settings(req, local_only) {
+        Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn voice_stt_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceSttReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_stt(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.wav_path,
+            &req.model_path,
+        )
+    })
+    .await
+}
+
+async fn voice_tts_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceTtsReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &req.output_path,
+        )
+    })
+    .await
+}
+
+async fn run_voice_demo_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceDemoReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        std::fs::create_dir_all(&ws)?;
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &crate::voice::unique_demo_name(),
+        )
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize)]

@@ -26,8 +26,10 @@ mod providers;
 mod router;
 mod runtime;
 mod sandbox;
+mod search;
 mod superbot;
 mod tools;
+mod voice;
 mod workspace_collab;
 mod worktrees;
 
