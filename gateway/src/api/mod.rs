@@ -87,6 +87,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
+        .route("/autotune", get(get_autotune_plan))
+        .route("/autotune/bench", post(run_autotune_bench))
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
@@ -285,6 +287,62 @@ async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
     *state.discovery.write().unwrap() = Some(report.clone());
     observe_model_files_in_background(&state, &report);
     Json(report).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AutotuneBenchReq {
+    endpoint: String,
+    model_id: String,
+    engine: String,
+}
+
+async fn get_autotune_plan(State(state): State<AppState>) -> impl IntoResponse {
+    let cached = state.discovery.read().unwrap().clone();
+    let report = if let Some(cached) = cached {
+        cached
+    } else {
+        let model_dir = state.config.data_dir.join("models");
+        let rep = discover_system(&model_dir, &state.vault.configured_providers()).await;
+        *state.discovery.write().unwrap() = Some(rep.clone());
+        rep
+    };
+
+    let primary_gpu = report.gpus.value.first();
+    let unified = report.memory.value.unified_memory
+        || primary_gpu.map(|g| g.unified).unwrap_or(false);
+    let hw = crate::detect::autotuner::HardwareFixture {
+        gpu_vendor: primary_gpu
+            .map(|g| g.vendor.to_ascii_lowercase())
+            .unwrap_or_else(|| "cpu_only".into()),
+        vram_gb: primary_gpu.map(|g| g.vram_total_gb).unwrap_or(0.0),
+        ram_gb: report.memory.value.total_gb,
+        has_nvme_ssd: !report.storage.value.disk_kind.contains("HDD"),
+        mem_bw_gbps: primary_gpu.map(|g| g.est_bandwidth_gbps).unwrap_or(60.0),
+        unified_memory: unified,
+    };
+
+    let plan = crate::detect::autotuner::autotune_for_hardware(&hw);
+    Json(serde_json::json!({
+        "hardware": hw,
+        "plan": plan,
+    }))
+}
+
+async fn run_autotune_bench(Json(req): Json<AutotuneBenchReq>) -> impl IntoResponse {
+    match crate::detect::autotuner::run_live_three_prompt_bench(
+        &req.endpoint,
+        &req.model_id,
+        &req.engine,
+    )
+    .await
+    {
+        Ok(report) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 // ---------- Issue #18: local model file integrity ----------
