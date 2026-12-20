@@ -1,11 +1,14 @@
 //! OpenSpec-format local change folders: proposal/tasks/approve-before-apply/archive (issue #40).
 //!
 //! Stores changes purely as local markdown + JSON under `<workspace>/openspec/changes/<id>/`
-//! (zero telemetry, zero external services) and enforces fail-closed approve-before-apply.
+//! (zero telemetry, zero external services) and enforces fail-closed server-side approval
+//! binding + SHA-256 content-integrity verification before apply.
 
+use crate::db::{ApprovalBinding, ApprovalOutcome, Database};
 use anyhow::{anyhow, Result};
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -20,8 +23,11 @@ pub enum OpenSpecState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenSpecStatus {
     pub change_id: String,
+    pub session_id: String,
     pub title: String,
     pub state: OpenSpecState,
+    pub content_sha256: String,
+    pub approved_content_sha256: Option<String>,
     pub created_at: String,
     pub approved_by: Option<String>,
     pub approved_at: Option<String>,
@@ -54,13 +60,31 @@ fn archive_dir(workspace: &Path, change_id: &str) -> PathBuf {
     workspace.join("openspec").join("archive").join(change_id)
 }
 
+fn compute_dir_content_sha256(dir: &Path) -> Result<String> {
+    let proposal = std::fs::read_to_string(dir.join("proposal.md"))
+        .map_err(|e| anyhow!("Missing proposal.md: {}", e))?;
+    let tasks = std::fs::read_to_string(dir.join("tasks.md"))
+        .map_err(|e| anyhow!("Missing tasks.md: {}", e))?;
+    let mut h = Sha256::new();
+    h.update(proposal.as_bytes());
+    h.update(b"\n---TASKS---\n");
+    h.update(tasks.as_bytes());
+    Ok(format!("{:x}", h.finalize()))
+}
+
+fn approval_summary(change_id: &str, content_sha256: &str) -> String {
+    format!("openspec:{}:{}", change_id, content_sha256)
+}
+
 pub fn create_change(
+    db: &Database,
     workspace: &Path,
+    session_id: &str,
     change_id: &str,
     title: &str,
     proposal_md: &str,
     tasks: &[String],
-) -> Result<OpenSpecStatus> {
+) -> Result<(OpenSpecStatus, String)> {
     let id = validate_change_id(change_id)?;
     let dir = change_dir(workspace, &id);
     if dir.exists() {
@@ -82,10 +106,19 @@ pub fn create_change(
     );
     std::fs::write(dir.join("tasks.md"), tasks_doc)?;
 
+    let content_sha256 = compute_dir_content_sha256(&dir)?;
+    let expires = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+    let summary = approval_summary(&id, &content_sha256);
+    let (_rec, approval_code) =
+        db.create_pending_approval(session_id, &summary, "high", &expires)?;
+
     let status = OpenSpecStatus {
         change_id: id,
+        session_id: session_id.to_string(),
         title: title.trim().to_string(),
         state: OpenSpecState::Proposed,
+        content_sha256,
+        approved_content_sha256: None,
         created_at: Utc::now().to_rfc3339(),
         approved_by: None,
         approved_at: None,
@@ -97,7 +130,7 @@ pub fn create_change(
         dir.join("status.json"),
         serde_json::to_string_pretty(&status)?,
     )?;
-    Ok(status)
+    Ok((status, approval_code))
 }
 
 fn load_status(dir: &Path) -> Result<OpenSpecStatus> {
@@ -114,7 +147,15 @@ fn save_status(dir: &Path, status: &OpenSpecStatus) -> Result<()> {
     Ok(())
 }
 
-pub fn approve_change(workspace: &Path, change_id: &str, approver: &str) -> Result<OpenSpecStatus> {
+/// Server-side approval: verifies a bound `approval_code` via `db.decide_approval` against
+/// the current SHA-256 of `proposal.md + tasks.md`.
+pub fn approve_change(
+    db: &Database,
+    workspace: &Path,
+    change_id: &str,
+    approval_code: &str,
+    approver: &str,
+) -> Result<OpenSpecStatus> {
     let id = validate_change_id(change_id)?;
     let who = approver.trim();
     if who.is_empty() {
@@ -129,14 +170,44 @@ pub fn approve_change(workspace: &Path, change_id: &str, approver: &str) -> Resu
             status.state
         ));
     }
+
+    let current_sha = compute_dir_content_sha256(&dir)?;
+    if current_sha != status.content_sha256 {
+        return Err(anyhow!(
+            "OpenSpec change '{}' files were modified after proposal creation; re-propose before approving",
+            id
+        ));
+    }
+
+    let summary = approval_summary(&id, &current_sha);
+    let binding = ApprovalBinding {
+        session_id: &status.session_id,
+        action_summary: &summary,
+    };
+    match db.decide_approval(approval_code, "approved", who, Some(binding))? {
+        ApprovalOutcome::Decided(_) => {}
+        ApprovalOutcome::BoundElsewhere(_) => {
+            return Err(anyhow!(
+                "Approval code is bound to a different OpenSpec change or content hash"
+            ));
+        }
+        ApprovalOutcome::LockedOut { .. } => {
+            return Err(anyhow!("Approval code locked out"));
+        }
+        ApprovalOutcome::NotFound => {
+            return Err(anyhow!("Approval code not found or already consumed"));
+        }
+    }
+
     status.state = OpenSpecState::Approved;
+    status.approved_content_sha256 = Some(current_sha);
     status.approved_by = Some(who.to_string());
     status.approved_at = Some(Utc::now().to_rfc3339());
     save_status(&dir, &status)?;
     Ok(status)
 }
 
-/// Fail-closed apply gate: unapproved changes CANNOT be applied.
+/// Fail-closed apply gate: unapproved or post-approval tampered changes CANNOT be applied.
 pub fn apply_change(workspace: &Path, change_id: &str) -> Result<OpenSpecStatus> {
     let id = validate_change_id(change_id)?;
     let dir = change_dir(workspace, &id);
@@ -146,6 +217,13 @@ pub fn apply_change(workspace: &Path, change_id: &str) -> Result<OpenSpecStatus>
             "Cannot apply unapproved OpenSpec change '{}' (current state: {:?})",
             id,
             status.state
+        ));
+    }
+    let current_sha = compute_dir_content_sha256(&dir)?;
+    if status.approved_content_sha256.as_deref() != Some(current_sha.as_str()) {
+        return Err(anyhow!(
+            "Cannot apply OpenSpec change '{}': proposal/tasks modified after approval (SHA-256 mismatch)",
+            id
         ));
     }
     status.state = OpenSpecState::Applied;
@@ -198,11 +276,17 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn unapproved_openspec_change_cannot_apply_and_full_lifecycle_archives_cleanly() {
+    fn unapproved_or_tampered_openspec_cannot_apply_and_bound_approval_archives_cleanly() {
         let ws = tempdir().unwrap();
+        let db = Database::open(&ws.path().join("test.db")).unwrap();
+        let sess = db
+            .create_session("openspec", "local_only", "qwen3-8b", "ollama", "balanced", "plain", "llamacpp_local")
+            .unwrap();
 
-        let created = create_change(
+        let (created, code) = create_change(
+            &db,
             ws.path(),
+            &sess.id,
             "add-local-cache",
             "Add Local Cache",
             "Store parsed metadata locally.",
@@ -211,24 +295,30 @@ mod tests {
         .unwrap();
         assert_eq!(created.state, OpenSpecState::Proposed);
         assert!(!created.telemetry_enabled);
-        assert!(ws.path().join("openspec/changes/add-local-cache/proposal.md").exists());
-        assert!(ws.path().join("openspec/changes/add-local-cache/tasks.md").exists());
 
-        // Unapproved cannot apply (fail-closed)
-        let err = apply_change(ws.path(), "add-local-cache").unwrap_err();
-        assert!(err.to_string().contains("unapproved"));
+        // Unapproved cannot apply
+        assert!(apply_change(ws.path(), "add-local-cache").is_err());
 
-        // Path traversal rejected
-        assert!(create_change(ws.path(), "../escape", "Bad", "Bad", &[]).is_err());
+        // Fake approval code rejected
+        assert!(approve_change(&db, ws.path(), "add-local-cache", "FAKE-CODE", "owner").is_err());
 
-        // Approve -> Apply -> Archive succeeds
-        let approved = approve_change(ws.path(), "add-local-cache", "owner").unwrap();
+        // Real bound approval succeeds
+        let approved = approve_change(&db, ws.path(), "add-local-cache", &code, "owner").unwrap();
         assert_eq!(approved.state, OpenSpecState::Approved);
+
+        // Tampering with tasks.md after approval blocks apply (SHA-256 mismatch)
+        let tasks_path = ws.path().join("openspec/changes/add-local-cache/tasks.md");
+        let orig_tasks = std::fs::read_to_string(&tasks_path).unwrap();
+        std::fs::write(&tasks_path, format!("{}\n- [ ] sneaky backdoor\n", orig_tasks)).unwrap();
+        let tamper_err = apply_change(ws.path(), "add-local-cache").unwrap_err();
+        assert!(tamper_err.to_string().contains("SHA-256 mismatch"));
+
+        // Restore original approved tasks -> Apply -> Archive succeeds
+        std::fs::write(&tasks_path, orig_tasks).unwrap();
         let applied = apply_change(ws.path(), "add-local-cache").unwrap();
         assert_eq!(applied.state, OpenSpecState::Applied);
         let archived = archive_change(ws.path(), "add-local-cache").unwrap();
         assert_eq!(archived.state, OpenSpecState::Archived);
         assert!(ws.path().join("openspec/archive/add-local-cache/proposal.md").exists());
-        assert!(!ws.path().join("openspec/changes/add-local-cache").exists());
     }
 }

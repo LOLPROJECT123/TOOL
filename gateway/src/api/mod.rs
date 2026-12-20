@@ -542,6 +542,7 @@ async fn get_runtime_adapters() -> impl IntoResponse {
 
 #[derive(Debug, Deserialize)]
 struct CreateOpenSpecReq {
+    session_id: String,
     change_id: String,
     title: String,
     proposal_md: String,
@@ -551,6 +552,7 @@ struct CreateOpenSpecReq {
 
 #[derive(Debug, Deserialize)]
 struct ApproveOpenSpecReq {
+    approval_code: String,
     approver: String,
 }
 
@@ -567,13 +569,19 @@ async fn create_openspec_change_handler(
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
     match crate::workspace_collab::openspec::create_change(
+        &state.db,
         &ws,
+        &req.session_id,
         &req.change_id,
         &req.title,
         &req.proposal_md,
         &req.tasks,
     ) {
-        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
+        Ok((st, approval_code)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": st, "approval_code": approval_code })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -588,10 +596,16 @@ async fn approve_openspec_change_handler(
     Json(req): Json<ApproveOpenSpecReq>,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
-    match crate::workspace_collab::openspec::approve_change(&ws, &id, &req.approver) {
+    match crate::workspace_collab::openspec::approve_change(
+        &state.db,
+        &ws,
+        &id,
+        &req.approval_code,
+        &req.approver,
+    ) {
         Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
         Err(e) => (
-            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
