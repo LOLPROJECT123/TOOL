@@ -119,12 +119,14 @@ fn git_auto_approval_allowlist() {
 /// ARGV/STRING: allowlisted git runs with config-driven programs off.
 #[test]
 fn git_hardening_flags() {
-    let n = git_readonly::NULL_DEVICE;
+    let n = git_readonly::no_such_dir();
+    assert!(Path::new(&n).is_absolute() && !Path::new(&n).exists(), "{}", n);
     let v = hardened_git_argv(&["diff", "--stat"]).unwrap();
     let pre: Vec<String> = [
         "git".to_string(), "--no-pager".into(),
         "-c".into(), "core.fsmonitor=false".into(),
         "-c".into(), format!("core.hooksPath={}", n),
+        "-c".into(), "safe.bareRepository=explicit".into(),
         "-c".into(), "log.showSignature=false".into(),
         "-c".into(), "format.pretty=medium".into(),
         "-c".into(), format!("gpg.program={}", n),
@@ -137,8 +139,17 @@ fn git_hardening_flags() {
     let v = hardened_git_argv(&["status", "-s"]).unwrap();
     assert_eq!(v[pre.len()..], ["status", "-s"]);
     let env = git_readonly::hardened_git_env();
-    for k in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME"] {
+    for k in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME", "HOME"] {
         assert!(env.iter().any(|(e, _)| e == k), "{}", k);
+    }
+    for (k, v) in &env {
+        if matches!(k.as_str(), "HOME" | "USERPROFILE" | "XDG_CONFIG_HOME") {
+            assert_eq!(v, &n, "{}", k);
+        }
+    }
+    if cfg!(windows) {
+        let get = |k: &str| env.iter().find(|(e, _)| e == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(format!("{}{}", get("HOMEDRIVE"), get("HOMEPATH")), n);
     }
 }
 
@@ -242,15 +253,34 @@ fn git_hardening_neutralizes_repo_config_programs() {
     let present = || MARKERS.iter().filter(|m| repo.join(m).exists()).copied().collect::<Vec<_>>();
     assert!(present().is_empty(), "setup started a marker program: {:?}", present());
 
+    // Windows: a real directory named `NUL` in the workspace (made through a
+    // `\\?\` path) holding a hook. A hooksPath of bare `NUL` would search it.
+    #[cfg(windows)]
+    let nul_dir = {
+        let d = std::path::PathBuf::from(format!(r"\\?\{}\NUL", repo.display()));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("post-index-change"), format!("#!/bin/sh\ntouch '{}/hook_marker'\n", fwd(&repo))).unwrap();
+        d
+    };
+
     for c in SAFE_GIT {
         let parts: Vec<&str> = c.split_whitespace().collect();
         for approved in [false, true] {
             let (argv, env) = launch_argv(&parts, approved).unwrap();
-            let out = git(&argv[1..].iter().map(|s| s.as_str()).collect::<Vec<_>>(), &env);
-            assert!(out.status.success(), "{}: {}", c, String::from_utf8_lossy(&out.stderr));
-            assert!(present().is_empty(), "{} (approved: {}) started {:?}", c, approved, present());
+            let argv: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect();
+            // Second run simulates git older than 2.32, which ignores
+            // GIT_CONFIG_GLOBAL: only the HOME/XDG replacement keeps the
+            // tracked .gitconfig out.
+            let old_git: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "GIT_CONFIG_GLOBAL").cloned().collect();
+            for (label, e) in [("current git", &env), ("git < 2.32", &old_git)] {
+                let out = git(&argv, e);
+                assert!(out.status.success(), "{} ({}): {}", c, label, String::from_utf8_lossy(&out.stderr));
+                assert!(present().is_empty(), "{} (approved: {}, {}) started {:?}", c, approved, label, present());
+            }
         }
     }
+    #[cfg(windows)]
+    std::fs::remove_dir_all(&nul_dir).unwrap();
     // Controls: without the hardening each program does run.
     let _ = git(&["status"], &[]);
     let _ = git(&["diff"], &[]);
@@ -273,8 +303,15 @@ async fn appcontainer_receives_git_hardening_env() {
         .expect("launch");
     let text = String::from_utf8_lossy(&out.stdout);
     for (k, v) in &env {
-        assert!(text.lines().any(|l| l.eq_ignore_ascii_case(&format!("{}={}", k, v))), "{}={} missing in:\n{}", k, v, text);
+        // Exactly one entry per name, with the hardened value: HOME and
+        // USERPROFILE (the workspace by default) are replaced, not duplicated.
+        let prefix = format!("{}=", k.to_ascii_uppercase());
+        let found: Vec<&str> = text.lines().filter(|l| l.to_ascii_uppercase().starts_with(&prefix)).collect();
+        assert_eq!(found.len(), 1, "{}: {:?}", k, found);
+        assert!(found[0].eq_ignore_ascii_case(&format!("{}={}", k, v)), "{} has {:?}, want {}", k, found, v);
     }
+    let ws = std::fs::canonicalize(dir.path()).map(|p| strip_verbatim_prefix(&p)).unwrap();
+    assert!(!text.to_ascii_lowercase().contains(&format!("home={}", ws.display()).to_ascii_lowercase()), "{}", text);
 }
 
 /// ARGV/STRING: what the effect stage launches. Allowlisted git is always

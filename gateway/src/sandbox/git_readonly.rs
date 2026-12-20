@@ -47,14 +47,44 @@ fn has_sig_placeholder(v: &str) -> bool {
 /// The null device, as git on this platform accepts it.
 pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-/// Environment for auto-approved git: no global, XDG or system config, so a
-/// `.gitconfig` in the workspace (which is HOME in the sandbox) is ignored.
+/// An absolute path that never exists and can never be inside a workspace:
+/// HOME, XDG_CONFIG_HOME, core.hooksPath and the gpg programs point here.
+/// Not the bare name `NUL`: as a directory component it is relative, and a
+/// real `NUL\` directory in the workspace (creatable with a `\\?\` path)
+/// would then be searched. On Windows, System32 is not writable by the
+/// user or by any AppContainer. Elsewhere, `/dev/null/...` is never a
+/// directory.
+pub fn no_such_dir() -> String {
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        format!(r"{}\System32\harnessd-no-home", root)
+    } else {
+        "/dev/null".into()
+    }
+}
+
+/// Environment for allowlisted git. GIT_CONFIG_GLOBAL and
+/// GIT_CONFIG_NOSYSTEM drop global and system config. HOME (with
+/// USERPROFILE/HOMEDRIVE/HOMEPATH on Windows) and XDG_CONFIG_HOME move off
+/// the workspace too, because git older than 2.32 ignores
+/// GIT_CONFIG_GLOBAL and would read a tracked `<workspace>/.gitconfig`.
+/// These entries replace the launcher's own (see `launch_in_appcontainer_env`).
 pub fn hardened_git_env() -> Vec<(String, String)> {
-    vec![
+    let home = no_such_dir();
+    let mut env: Vec<(String, String)> = vec![
         ("GIT_CONFIG_GLOBAL".into(), NULL_DEVICE.into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-        ("XDG_CONFIG_HOME".into(), NULL_DEVICE.into()),
-    ]
+        ("XDG_CONFIG_HOME".into(), home.clone()),
+        ("HOME".into(), home.clone()),
+    ];
+    if cfg!(windows) {
+        env.push(("USERPROFILE".into(), home.clone()));
+        if let Some((drive, path)) = home.split_once(':') {
+            env.push(("HOMEDRIVE".into(), format!("{}:", drive)));
+            env.push(("HOMEPATH".into(), path.to_string()));
+        }
+    }
+    env
 }
 
 fn value_ok(v: &str, shape: Val) -> bool {
@@ -251,12 +281,13 @@ pub fn hardened_git_argv(args: &[&str]) -> Option<Vec<String>> {
     let mut v: Vec<String> = vec!["git".into(), "--no-pager".into()];
     for kv in [
         "core.fsmonitor=false".to_string(),
-        format!("core.hooksPath={}", NULL_DEVICE),
+        format!("core.hooksPath={}", no_such_dir()),
+        "safe.bareRepository=explicit".into(),
         "log.showSignature=false".into(),
         "format.pretty=medium".into(),
-        format!("gpg.program={}", NULL_DEVICE),
-        format!("gpg.ssh.program={}", NULL_DEVICE),
-        format!("gpg.x509.program={}", NULL_DEVICE),
+        format!("gpg.program={}", no_such_dir()),
+        format!("gpg.ssh.program={}", no_such_dir()),
+        format!("gpg.x509.program={}", no_such_dir()),
     ] {
         v.push("-c".into());
         v.push(kv);

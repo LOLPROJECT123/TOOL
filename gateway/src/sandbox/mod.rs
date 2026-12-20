@@ -903,7 +903,12 @@ pub(crate) fn launch_in_appcontainer_env(
     ];
     let mut env = env;
     // Only non-secret, fixed hardening entries reach here (see `launch_argv`).
-    env.extend(extra_env.iter().filter(|(k, _)| !is_secret_env_name(k)).cloned());
+    // Each entry replaces any existing one of the same name (Windows names
+    // are case-insensitive), e.g. HOME/USERPROFILE for git: no duplicates.
+    for (k, v) in extra_env.iter().filter(|(k, _)| !is_secret_env_name(k)) {
+        env.retain(|(e, _)| !e.eq_ignore_ascii_case(k));
+        env.push((k.clone(), v.clone()));
+    }
     // Windows rewrites LOCALAPPDATA/TEMP for AppContainer processes and
     // fails process creation (ERROR_ENVVAR_NOT_FOUND) without LOCALAPPDATA.
     // The value is a location, not a secret, and the container cannot read
