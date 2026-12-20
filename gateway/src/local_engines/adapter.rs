@@ -502,6 +502,58 @@ impl EngineAdapter for StrataAdapter {
     }
 }
 
+pub struct HermesAdapter;
+
+impl EngineAdapter for HermesAdapter {
+    fn id(&self) -> &'static str {
+        "hermes"
+    }
+
+    fn probe(&self) -> EngineProbeResult {
+        let bin = find_in_path("hermes").or_else(|| find_in_path("hermes.exe"));
+        let version = bin.as_deref().and_then(probe_binary_version);
+        let availability = if version.is_some() {
+            EngineAvailability::BinaryExecutable
+        } else {
+            EngineAvailability::NotInstalled
+        };
+        EngineProbeResult {
+            engine_id: self.id().into(),
+            availability,
+            binary_path: if version.is_some() { bin } else { None },
+            binary_version: version,
+            proxy_base_url: None,
+            declared_ctx: None,
+            loaded_ctx: None,
+            capabilities: CapabilityMatrix::unprobed(),
+            notes: "Optional Hermes local engine probe; graceful absence when not installed.".into(),
+        }
+    }
+
+    fn build_spawn_args(
+        &self,
+        model_path: &str,
+        port: u16,
+        ctx: usize,
+        _tiering: &TieringPolicy,
+    ) -> Result<Vec<String>> {
+        if model_path.trim().is_empty() {
+            return Err(anyhow!("model_path cannot be empty"));
+        }
+        Ok(vec![
+            "serve".into(),
+            "--model".into(),
+            model_path.into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "--ctx-size".into(),
+            ctx.to_string(),
+        ])
+    }
+}
+
 fn find_in_path(bin: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -670,6 +722,7 @@ pub fn probe_all_engines() -> Vec<EngineProbeResult> {
         Box::new(RapidMlxAdapter),
         Box::new(UzuAdapter),
         Box::new(StrataAdapter),
+        Box::new(HermesAdapter),
     ];
     adapters.into_iter().map(|a| a.probe()).collect()
 }
@@ -725,6 +778,7 @@ mod tests {
         assert_eq!(live.capabilities.vision, CapabilityState::Unprobed);
         assert!(probe_live_http_engine("llamacpp", "http://127.0.0.1@evil.com").await.is_err());
         assert!(probe_all_engines().iter().any(|e| e.engine_id == "strata"));
+        assert!(probe_all_engines().iter().any(|e| e.engine_id == "hermes"));
     }
 
     #[test]
