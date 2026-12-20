@@ -169,6 +169,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/memory/curated/instinct", post(propose_instinct_handler))
         .route("/memory/curated/{id}/decide", post(decide_curated_memory_handler))
         .route("/memory/curated/sweep", post(sweep_curated_memory_handler))
+        .route("/memory/curated/prune", delete(prune_curated_memory_handler))
         .route("/sessions/{id}/branch", post(branch_session_handler))
         .route("/sessions/{id}/tree", get(session_tree_handler))
         .route("/worktrees", get(list_worktrees_handler).post(create_worktree_handler))
@@ -483,8 +484,10 @@ async fn get_runtime_adapters() -> impl IntoResponse {
 struct ProposeMemoryReq {
     key: String,
     content: String,
-    scope: crate::memory::curated::MemoryScope,
+    scope: crate::memory::curated::CuratedScope,
     source_session_id: String,
+    proposed_by: String,
+    owner_id: String,
     rationale: String,
     ttl_secs: Option<i64>,
 }
@@ -495,23 +498,27 @@ struct DecideMemoryReq {
     approve: bool,
 }
 
-async fn list_curated_memory_handler() -> impl IntoResponse {
-    let store = crate::memory::curated::global_curated_memory();
+async fn list_curated_memory_handler(State(state): State<AppState>) -> impl IntoResponse {
     let now = Utc::now().timestamp();
     Json(serde_json::json!({
-        "notes": store.list_all(),
-        "contradictions": store.lint_contradictions(),
-        "compiled_prompt_preview": store.compile_prompt_memory(None, now),
+        "notes": crate::memory::curated::list_all(&state.db),
+        "contradictions": crate::memory::curated::lint_contradictions(&state.db),
+        "compiled_prompt_preview": crate::memory::curated::compile_prompt_memory(&state.db, None, true, now),
     }))
 }
 
-async fn propose_dreaming_diff_handler(Json(req): Json<ProposeMemoryReq>) -> impl IntoResponse {
-    let store = crate::memory::curated::global_curated_memory();
-    match store.propose_dreaming_diff(
+async fn propose_dreaming_diff_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ProposeMemoryReq>,
+) -> impl IntoResponse {
+    match crate::memory::curated::propose_dreaming_diff(
+        &state.db,
         &req.key,
         &req.content,
         req.scope,
         &req.source_session_id,
+        &req.proposed_by,
+        &req.owner_id,
         &req.rationale,
         req.ttl_secs.unwrap_or(86_400 * 30),
         Utc::now().timestamp(),
@@ -525,13 +532,18 @@ async fn propose_dreaming_diff_handler(Json(req): Json<ProposeMemoryReq>) -> imp
     }
 }
 
-async fn propose_instinct_handler(Json(req): Json<ProposeMemoryReq>) -> impl IntoResponse {
-    let store = crate::memory::curated::global_curated_memory();
-    match store.propose_instinct(
+async fn propose_instinct_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ProposeMemoryReq>,
+) -> impl IntoResponse {
+    match crate::memory::curated::propose_instinct(
+        &state.db,
         &req.key,
         &req.content,
         req.scope,
         &req.source_session_id,
+        &req.proposed_by,
+        &req.owner_id,
         &req.rationale,
         req.ttl_secs.unwrap_or(86_400 * 30),
         Utc::now().timestamp(),
@@ -546,27 +558,48 @@ async fn propose_instinct_handler(Json(req): Json<ProposeMemoryReq>) -> impl Int
 }
 
 async fn decide_curated_memory_handler(
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<DecideMemoryReq>,
 ) -> impl IntoResponse {
-    let store = crate::memory::curated::global_curated_memory();
-    match store.decide_proposal(&id, &req.decided_by, req.approve, Utc::now().timestamp()) {
+    match crate::memory::curated::decide_proposal(
+        &state.db,
+        &id,
+        &req.decided_by,
+        req.approve,
+        Utc::now().timestamp(),
+    ) {
         Ok(note) => (StatusCode::OK, Json(serde_json::json!(note))).into_response(),
         Err(e) => (
-            StatusCode::NOT_FOUND,
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
     }
 }
 
-async fn sweep_curated_memory_handler() -> impl IntoResponse {
-    let store = crate::memory::curated::global_curated_memory();
-    let quarantined = store.sweep_stale_memories(Utc::now().timestamp());
+async fn sweep_curated_memory_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let quarantined = crate::memory::curated::sweep_stale_memories(&state.db, Utc::now().timestamp())
+        .unwrap_or_default();
     Json(serde_json::json!({
         "quarantined_ids": quarantined,
-        "contradictions": store.lint_contradictions(),
+        "contradictions": crate::memory::curated::lint_contradictions(&state.db),
     }))
+}
+
+async fn prune_curated_memory_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match crate::memory::curated::prune_inactive(&state.db) {
+        Ok(removed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "removed": removed })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
@@ -706,7 +739,7 @@ async fn send_message(
     let _ = state.db.update_session_status(&session_id, "running");
 
     // 2. Compile context & auto-compact if >= 75% full
-    let (messages, compaction, _compiled_tokens, replay_history) =
+    let (mut messages, compaction, _compiled_tokens, replay_history) =
         match crate::runtime::compile_context_for_replay(&state.db, &session_id, context_limit, 0.75, false)
         {
             Ok(v) => v,
@@ -715,6 +748,12 @@ async fn send_message(
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
+    crate::memory::curated::inject_approved_memory_into_messages(
+        &state.db,
+        &mut messages,
+        None,
+        Utc::now().timestamp(),
+    );
 
     // 3. Enforce per-provider hard spend cap (default $5.00 for Gemini & OpenRouter)
     if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
