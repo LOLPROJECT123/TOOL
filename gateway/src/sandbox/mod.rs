@@ -428,14 +428,23 @@ fn is_safe_readonly_command(cmd: &str) -> bool {
     !is_dangerous_or_network_command(trimmed)
 }
 
-/// The argv actually launched for a shell command. Auto-approved git runs
-/// with pager, fsmonitor, external diff and textconv turned off; an approved
-/// command runs exactly as approved. `None`: not auto-approvable, refuse.
-fn launch_argv(parts: &[&str], approved: bool) -> Option<Vec<String>> {
-    if !approved && parts.first() == Some(&"git") {
-        return git_readonly::hardened_git_argv(&parts[1..]);
+/// Argv plus extra environment actually launched for a shell command.
+/// Allowlisted git always gets the hardened argv and environment, whether
+/// auto-approved or approved (e.g. under `Untrusted`); the approval hash is
+/// over the requested command, which the hardening does not change. Other
+/// git runs only with an approval, exactly as approved. `None`: refuse.
+type LaunchSpec = (Vec<String>, Vec<(String, String)>);
+
+fn launch_argv(parts: &[&str], approved: bool) -> Option<LaunchSpec> {
+    if parts.first() == Some(&"git") {
+        if let Some(v) = git_readonly::hardened_git_argv(&parts[1..]) {
+            return Some((v, git_readonly::hardened_git_env()));
+        }
+        if !approved {
+            return None;
+        }
     }
-    Some(parts.iter().map(|s| s.to_string()).collect())
+    Some((parts.iter().map(|s| s.to_string()).collect(), Vec::new()))
 }
 
 /// Resolve a candidate path relative to `workspace_dir` and verify it stays strictly inside
@@ -693,6 +702,7 @@ pub(crate) async fn run_isolated(
     sandbox_mode: &SandboxMode,
     workspace_dir: &Path,
     parts: &[&str],
+    extra_env: &[(String, String)],
     timeout: Duration,
 ) -> std::result::Result<LaunchOutput, String> {
     if parts.is_empty() {
@@ -705,16 +715,17 @@ pub(crate) async fn run_isolated(
         let mode = sandbox_mode.clone();
         let ws = workspace_dir.to_path_buf();
         let owned: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+        let extra = extra_env.to_vec();
         return tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            launch_in_appcontainer(&journal, &name, &mode, &ws, &refs, timeout)
+            launch_in_appcontainer_env(&journal, &name, &mode, &ws, &refs, &extra, timeout)
         })
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
     }
     // Fails closed: PolicyOnlyFallback (no OS sandbox) and any policy the
     // backend cannot enforce are refused here; nothing is spawned.
-    let mut cmd = policy::isolated_command(tier, sandbox_mode, workspace_dir, parts, timeout)?;
+    let mut cmd = policy::isolated_command(tier, sandbox_mode, workspace_dir, parts, extra_env, timeout)?;
     cmd.kill_on_drop(true);
     let child = cmd
         .spawn()
@@ -820,12 +831,28 @@ fn user_profile_dir() -> Option<PathBuf> {
 ///
 /// Fails closed: any setup error returns `Err` and nothing runs.
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn launch_in_appcontainer(
     journal_dir: &Path,
     profile: &str,
     sandbox_mode: &SandboxMode,
     workspace_dir: &Path,
     parts: &[&str],
+    timeout: Duration,
+) -> std::result::Result<LaunchOutput, String> {
+    launch_in_appcontainer_env(journal_dir, profile, sandbox_mode, workspace_dir, parts, &[], timeout)
+}
+
+/// `launch_in_appcontainer` with extra environment entries (e.g. the git
+/// hardening variables) appended to the fixed sandbox environment.
+#[cfg(target_os = "windows")]
+pub(crate) fn launch_in_appcontainer_env(
+    journal_dir: &Path,
+    profile: &str,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    extra_env: &[(String, String)],
     timeout: Duration,
 ) -> std::result::Result<LaunchOutput, String> {
     use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
@@ -875,6 +902,8 @@ pub(crate) fn launch_in_appcontainer(
         ("DO_NOT_TRACK".into(), "1".into()),
     ];
     let mut env = env;
+    // Only non-secret, fixed hardening entries reach here (see `launch_argv`).
+    env.extend(extra_env.iter().filter(|(k, _)| !is_secret_env_name(k)).cloned());
     // Windows rewrites LOCALAPPDATA/TEMP for AppContainer processes and
     // fails process creation (ERROR_ENVVAR_NOT_FOUND) without LOCALAPPDATA.
     // The value is a location, not a secret, and the container cannot read
@@ -1564,9 +1593,11 @@ async fn perform_effect(
     }
 
     let owned_argv: Vec<String>;
+    let extra_env: Vec<(String, String)>;
     let parts: Vec<&str> = match launch_argv(&parts, approved_id.is_some()) {
-        Some(v) => {
+        Some((v, env)) => {
             owned_argv = v;
+            extra_env = env;
             owned_argv.iter().map(|s| s.as_str()).collect()
         }
         None => {
@@ -1600,6 +1631,7 @@ async fn perform_effect(
         &req.sandbox_mode,
         workspace_dir,
         &parts,
+        &extra_env,
         Duration::from_secs(10),
     )
     .await;

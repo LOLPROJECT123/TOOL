@@ -7,13 +7,19 @@
 //! subcommand (`-c`, `-C`, `--git-dir`, `--exec-path`, ...) are never
 //! auto-approved.
 //!
-//! Auto-approved git runs with `--no-pager`, `core.fsmonitor=false` and
-//! `log.showSignature=false`, plus `--no-ext-diff --no-textconv` for `diff`
-//! and `log`, so repository config cannot make a "read-only" command start
-//! another program. Residual: clean/smudge filters named in
-//! `.gitattributes` and defined in the repository's own config can still
-//! run during `status`/`diff`; they run inside the same OS sandbox, and
-//! defining one needs an approved write to `.git/config`.
+//! Allowlisted git (auto-approved, or approved as requested) runs with no
+//! global/XDG/system config (`hardened_git_env`; the workspace is HOME in
+//! the sandbox, so a tracked `.gitconfig` would otherwise be global config),
+//! `--no-pager`, and `-c` overrides for core.fsmonitor, core.hooksPath,
+//! log.showSignature, format.pretty and the gpg programs, plus
+//! `--no-ext-diff --no-textconv` for `diff` and `log`.
+//!
+//! Residual: the repository's own `.git/config` (and files it includes) is
+//! still read. It can still define clean/smudge/process filter drivers that
+//! `.gitattributes` names, and those run during `status`/`diff`. Everything
+//! else it could use to start a program in these commands is overridden
+//! above. Such a filter runs inside the same OS sandbox, and writing
+//! `.git/config` needs an approved write.
 
 /// Value shapes for `--flag=value` prefixes and attached short values.
 #[derive(Clone, Copy)]
@@ -26,6 +32,29 @@ enum Val {
     Format,
     /// One of a fixed set.
     OneOf(&'static [&'static str]),
+    /// `--format=` / `--pretty=` value.
+    Pretty,
+}
+
+/// `%G`, `%-G`, `%+G`, `% G`: signature placeholders, which run gpg.
+fn has_sig_placeholder(v: &str) -> bool {
+    let b = v.as_bytes();
+    (0..b.len()).any(|i| {
+        b[i] == b'%' && (b.get(i + 1) == Some(&b'G') || (matches!(b.get(i + 1), Some(b'-' | b'+' | b' ')) && b.get(i + 2) == Some(&b'G')))
+    })
+}
+
+/// The null device, as git on this platform accepts it.
+pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Environment for auto-approved git: no global, XDG or system config, so a
+/// `.gitconfig` in the workspace (which is HOME in the sandbox) is ignored.
+pub fn hardened_git_env() -> Vec<(String, String)> {
+    vec![
+        ("GIT_CONFIG_GLOBAL".into(), NULL_DEVICE.into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("XDG_CONFIG_HOME".into(), NULL_DEVICE.into()),
+    ]
 }
 
 fn value_ok(v: &str, shape: Val) -> bool {
@@ -33,9 +62,16 @@ fn value_ok(v: &str, shape: Val) -> bool {
         Val::Digits => !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()),
         Val::Word => !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
         Val::Format => {
-            !v.is_empty()
-                && v.bytes().all(|b| b.is_ascii_graphic() && !b"\"'`\\$;|&<>".contains(&b))
-                && !v.contains("%G")
+            !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic() && !b"\"'`\\$;|&<>".contains(&b)) && !has_sig_placeholder(v)
+        }
+        // Built-in names only (a configured `pretty.<name>` alias could
+        // hide `%G`), or an explicit format:/tformat: string.
+        Val::Pretty => {
+            const BUILTIN: &[&str] = &["oneline", "short", "medium", "full", "fuller", "reference", "email", "raw", "mboxrd"];
+            BUILTIN.contains(&v)
+                || ["format:", "tformat:"]
+                    .iter()
+                    .any(|p| v.strip_prefix(p).map(|f| value_ok(f, Val::Format)).unwrap_or(false))
         }
         Val::OneOf(set) => set.contains(&v),
     }
@@ -111,8 +147,8 @@ const LOG: Spec = Spec {
         ("--skip=", Val::Digits),
         ("--decorate=", Val::OneOf(&["short", "full", "auto", "no"])),
         ("--date=", Val::Format),
-        ("--pretty=", Val::Format),
-        ("--format=", Val::Format),
+        ("--pretty=", Val::Pretty),
+        ("--format=", Val::Pretty),
         ("--since=", Val::Word),
         ("--until=", Val::Word),
         ("--after=", Val::Word),
@@ -212,10 +248,20 @@ pub fn hardened_git_argv(args: &[&str]) -> Option<Vec<String>> {
     if !args_ok(spec, sub, rest) {
         return None;
     }
-    let mut v: Vec<String> = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", sub]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut v: Vec<String> = vec!["git".into(), "--no-pager".into()];
+    for kv in [
+        "core.fsmonitor=false".to_string(),
+        format!("core.hooksPath={}", NULL_DEVICE),
+        "log.showSignature=false".into(),
+        "format.pretty=medium".into(),
+        format!("gpg.program={}", NULL_DEVICE),
+        format!("gpg.ssh.program={}", NULL_DEVICE),
+        format!("gpg.x509.program={}", NULL_DEVICE),
+    ] {
+        v.push("-c".into());
+        v.push(kv);
+    }
+    v.push(sub.to_string());
     if matches!(*sub, "diff" | "log") {
         v.push("--no-ext-diff".into());
         v.push("--no-textconv".into());

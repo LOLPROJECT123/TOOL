@@ -12,6 +12,7 @@
 
 use super::{approve_for, req_for};
 use crate::db::Database;
+use crate::sandbox::git_readonly;
 use crate::sandbox::git_readonly::hardened_git_argv;
 use crate::sandbox::policy::*;
 use crate::sandbox::*;
@@ -29,7 +30,9 @@ const SAFE_GIT: &[&str] = &[
     "git log --oneline -n 5",
     "git log --oneline -5",
     "git log -n5 --stat",
-    "git log --format=%h/%s --since=2.weeks",
+    "git log --format=format:%h/%s --since=2.weeks",
+    "git log --pretty=oneline",
+    "git log --format=tformat:%an",
     "git log --graph --decorate --all",
     "git diff",
     "git diff --stat",
@@ -74,6 +77,11 @@ const UNSAFE_GIT: &[&str] = &[
     "git log --show-signature",
     "git log --format=%G?",
     "git log --pretty=%GS",
+    "git log --format=%h",
+    "git log --pretty=evil",
+    "git log --format=format:%-G?",
+    "git log --format=tformat:%+GS",
+    "git log --format=format:%GK",
     "git -c core.fsmonitor=evil status",
     "git -c diff.external=evil diff",
     "git -c core.pager=evil log",
@@ -108,25 +116,42 @@ fn git_auto_approval_allowlist() {
     }
 }
 
-/// ARGV/STRING: auto-approved git runs with config-driven programs off.
+/// ARGV/STRING: allowlisted git runs with config-driven programs off.
 #[test]
 fn git_hardening_flags() {
+    let n = git_readonly::NULL_DEVICE;
     let v = hardened_git_argv(&["diff", "--stat"]).unwrap();
-    assert_eq!(
-        v,
-        ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "diff", "--no-ext-diff", "--no-textconv", "--stat"]
-    );
-    let v = hardened_git_argv(&["log", "-p"]).unwrap();
-    assert!(v.contains(&"--no-ext-diff".to_string()) && v.contains(&"--no-textconv".to_string()));
+    let pre: Vec<String> = [
+        "git".to_string(), "--no-pager".into(),
+        "-c".into(), "core.fsmonitor=false".into(),
+        "-c".into(), format!("core.hooksPath={}", n),
+        "-c".into(), "log.showSignature=false".into(),
+        "-c".into(), "format.pretty=medium".into(),
+        "-c".into(), format!("gpg.program={}", n),
+        "-c".into(), format!("gpg.ssh.program={}", n),
+        "-c".into(), format!("gpg.x509.program={}", n),
+    ]
+    .to_vec();
+    assert_eq!(v[..pre.len()], pre[..]);
+    assert_eq!(v[pre.len()..], ["diff", "--no-ext-diff", "--no-textconv", "--stat"]);
     let v = hardened_git_argv(&["status", "-s"]).unwrap();
-    assert_eq!(v, ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "status", "-s"]);
+    assert_eq!(v[pre.len()..], ["status", "-s"]);
+    let env = git_readonly::hardened_git_env();
+    for k in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME"] {
+        assert!(env.iter().any(|(e, _)| e == k), "{}", k);
+    }
 }
 
 /// EXECUTES with the host's own git, unsandboxed, in a temp repo (skipped
-/// if git is missing): repository config sets core.fsmonitor, diff.external
-/// and a textconv driver that each create a marker file. Every auto-approved
-/// command runs with the hardened argv and exits 0, and creates no marker;
-/// control: plain `git status` / `git diff` do create the markers.
+/// if git is missing), with HOME set to the repo as the sandbox does.
+/// A tracked `<repo>/.gitconfig` (global config, since HOME is the repo)
+/// defines a clean filter and core.hooksPath (post-index-change hook). The
+/// repo's own `.git/config` sets core.fsmonitor, diff.external, a textconv
+/// driver, core.hooksPath, gpg.program, log.showSignature and a `%G` pretty
+/// alias as format.pretty, so each `-c` override is needed on its own.
+/// Each starts a program that creates a marker. Every
+/// allowlisted command runs with the hardened argv and environment and
+/// exits 0 with no marker. Controls: plain git creates every marker.
 #[test]
 fn git_hardening_neutralizes_repo_config_programs() {
     if std::process::Command::new("git").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
@@ -134,64 +159,143 @@ fn git_hardening_neutralizes_repo_config_programs() {
         return;
     }
     let dir = tempdir().unwrap();
-    let repo = dir.path();
-    let git = |args: &[&str]| {
-        std::process::Command::new("git").args(args).current_dir(repo).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap()
-    };
-    for a in [
-        &["init", "-q"][..],
-        &["config", "user.email", "t@example.invalid"],
-        &["config", "user.name", "t"],
-        &["config", "commit.gpgsign", "false"],
-    ] {
-        assert!(git(a).status.success());
-    }
+    let repo = dir.path().join("ws");
     std::fs::create_dir_all(repo.join("src")).unwrap();
+    let repo = std::fs::canonicalize(&repo).map(|p| strip_verbatim_prefix(&p)).unwrap();
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let git = |args: &[&str], extra: &[(String, String)]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", &repo)
+            .env("USERPROFILE", &repo)
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(extra.iter().cloned())
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| assert!(git(args, &[]).status.success(), "setup git {:?}", args);
+    // Hook and fake gpg live outside the workspace-relative names they are
+    // checked by; they only create markers in the repo.
+    let hooks = dir.path().join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let script = |name: &str, marker: &str| {
+        std::fs::write(hooks.join(name), format!("#!/bin/sh\ntouch '{}/{}'\nexit 1\n", fwd(&repo), marker)).unwrap();
+    };
+    ok(&["init", "-q"]);
+    for (k, v) in [("user.email", "t@example.invalid"), ("user.name", "t"), ("commit.gpgsign", "false")] {
+        ok(&["config", k, v]);
+    }
     std::fs::write(repo.join("f.txt"), "a\n").unwrap();
+    std::fs::write(repo.join("a.dat"), "a\n").unwrap();
     std::fs::write(repo.join("src").join("main.rs"), "fn main() {}\n").unwrap();
-    std::fs::write(repo.join(".gitattributes"), "*.txt diff=tc\n").unwrap();
-    assert!(git(&["add", "."]).status.success());
-    assert!(git(&["commit", "-qm", "one"]).status.success());
+    std::fs::write(repo.join(".gitattributes"), "*.txt diff=tc\n*.dat filter=fx\n").unwrap();
+    ok(&["add", "."]);
+    ok(&["commit", "-qm", "one"]);
+    // A commit carrying a (bogus) signature, so signature display runs gpg.
+    let tree = String::from_utf8(git(&["write-tree"], &[]).stdout).unwrap();
+    let parent = String::from_utf8(git(&["rev-parse", "HEAD"], &[]).stdout).unwrap();
+    let obj = dir.path().join("signed.txt");
+    std::fs::write(
+        &obj,
+        format!(
+            "tree {}\nparent {}\nauthor t <t@example.invalid> 1700000000 +0000\ncommitter t <t@example.invalid> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            tree.trim(),
+            parent.trim()
+        ),
+    )
+    .unwrap();
+    let sha = String::from_utf8(git(&["hash-object", "-t", "commit", "-w", &fwd(&obj)], &[]).stdout).unwrap();
+    ok(&["update-ref", "HEAD", sha.trim()]);
     std::fs::write(repo.join("src").join("main.rs"), "fn main() { }\n").unwrap();
-    assert!(git(&["commit", "-qam", "two"]).status.success());
-    std::fs::write(repo.join("f.txt"), "b\n").unwrap();
+    ok(&["commit", "-qam", "two"]);
+    // Tracked global config (HOME is the repo) and repo-local config.
+    std::fs::write(
+        repo.join(".gitconfig"),
+        format!(
+            "[filter \"fx\"]\n\tclean = touch clean_marker; cat\n[core]\n\thooksPath = {}\n",
+            fwd(&hooks)
+        ),
+    )
+    .unwrap();
+    ok(&["add", ".gitconfig"]);
+    ok(&["commit", "-qm", "three"]);
+    script("post-index-change", "hook_marker");
+    script("fakegpg", "gpg_marker");
     for (k, v) in [
-        ("core.fsmonitor", "touch fsm_marker; echo"),
+        ("core.fsmonitor", "touch fsm_marker; echo" as &str),
         ("diff.external", "touch ext_marker; true"),
         ("diff.tc.textconv", "touch tc_marker; cat"),
+        ("core.hooksPath", &fwd(&hooks)),
+        ("gpg.program", &fwd(&hooks.join("fakegpg"))),
+        ("log.showSignature", "true"),
+        ("pretty.evil", "%G?%h"),
+        ("format.pretty", "evil"),
     ] {
-        assert!(git(&["config", k, v]).status.success());
+        ok(&["config", "--local", k, v]);
     }
-    let markers = || ["fsm_marker", "ext_marker", "tc_marker"].iter().filter(|m| repo.join(m).exists()).count();
+    std::fs::write(repo.join("f.txt"), "b\n").unwrap();
+    std::fs::write(repo.join("a.dat"), "bb\n").unwrap();
+    const MARKERS: &[&str] = &["fsm_marker", "ext_marker", "tc_marker", "clean_marker", "hook_marker", "gpg_marker"];
+    let present = || MARKERS.iter().filter(|m| repo.join(m).exists()).copied().collect::<Vec<_>>();
+    assert!(present().is_empty(), "setup started a marker program: {:?}", present());
 
     for c in SAFE_GIT {
-        let args: Vec<&str> = c.split_whitespace().skip(1).collect();
-        let argv = hardened_git_argv(&args).unwrap();
-        let out = git(&argv[1..].iter().map(|s| s.as_str()).collect::<Vec<_>>());
-        assert!(out.status.success(), "{}: {}", c, String::from_utf8_lossy(&out.stderr));
-        assert_eq!(markers(), 0, "{} started a repo-configured program", c);
+        let parts: Vec<&str> = c.split_whitespace().collect();
+        for approved in [false, true] {
+            let (argv, env) = launch_argv(&parts, approved).unwrap();
+            let out = git(&argv[1..].iter().map(|s| s.as_str()).collect::<Vec<_>>(), &env);
+            assert!(out.status.success(), "{}: {}", c, String::from_utf8_lossy(&out.stderr));
+            assert!(present().is_empty(), "{} (approved: {}) started {:?}", c, approved, present());
+        }
     }
-    // Controls: each repo-configured program does run without the hardening.
-    let _ = git(&["status", "-s"]);
-    assert!(repo.join("fsm_marker").exists(), "control: fsmonitor did not run");
-    let _ = git(&["diff"]);
-    assert!(repo.join("ext_marker").exists(), "control: diff.external did not run");
-    let _ = git(&["diff", "--no-ext-diff"]);
-    assert!(repo.join("tc_marker").exists(), "control: textconv did not run");
-    assert_eq!(markers(), 3);
+    // Controls: without the hardening each program does run.
+    let _ = git(&["status"], &[]);
+    let _ = git(&["diff"], &[]);
+    let _ = git(&["diff", "--no-ext-diff"], &[]);
+    let _ = git(&["log", "-3"], &[]);
+    assert_eq!(present(), MARKERS, "controls: not every repo-configured program ran, so the hardened rows prove less");
 }
 
-/// ARGV/STRING: what the effect stage launches. Auto-approved git gets the
-/// hardened argv (or is refused); an approved command runs exactly as approved.
+/// EXECUTES (Windows): the git hardening environment reaches a process
+/// inside the AppContainer through `run_isolated`.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn appcontainer_receives_git_hardening_env() {
+    let dir = tempdir().unwrap();
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let cmd = format!(r"{}\System32\cmd.exe", root);
+    let env = git_readonly::hardened_git_env();
+    let out = run_isolated(&SandboxTier::WindowsAppContainer, &SandboxMode::ReadOnly, dir.path(), &[&cmd, "/D", "/C", "set"], &env, Duration::from_secs(20))
+        .await
+        .expect("launch");
+    let text = String::from_utf8_lossy(&out.stdout);
+    for (k, v) in &env {
+        assert!(text.lines().any(|l| l.eq_ignore_ascii_case(&format!("{}={}", k, v))), "{}={} missing in:\n{}", k, v, text);
+    }
+}
+
+/// ARGV/STRING: what the effect stage launches. Allowlisted git is always
+/// hardened, also when approved (e.g. under Untrusted); other git runs only
+/// when approved, exactly as approved.
 #[test]
-fn launch_argv_hardens_only_auto_approved_git() {
-    let v = launch_argv(&["git", "status", "-s"], false).unwrap();
-    assert!(v.contains(&"core.fsmonitor=false".to_string()), "{:?}", v);
-    let v = launch_argv(&["git", "diff"], false).unwrap();
-    assert!(v.contains(&"--no-ext-diff".to_string()) && v.contains(&"--no-textconv".to_string()), "{:?}", v);
+fn launch_argv_hardens_allowlisted_git() {
+    for approved in [false, true] {
+        let (v, env) = launch_argv(&["git", "status", "-s"], approved).unwrap();
+        assert!(v.contains(&"core.fsmonitor=false".to_string()), "{:?}", v);
+        assert!(env.iter().any(|(k, _)| k == "GIT_CONFIG_GLOBAL"));
+        let (v, _) = launch_argv(&["git", "diff"], approved).unwrap();
+        assert!(v.contains(&"--no-ext-diff".to_string()) && v.contains(&"--no-textconv".to_string()), "{:?}", v);
+    }
     assert!(launch_argv(&["git", "branch", "-D", "main"], false).is_none());
-    assert_eq!(launch_argv(&["git", "diff", "--ext-diff"], true).unwrap(), ["git", "diff", "--ext-diff"]);
-    assert_eq!(launch_argv(&["ls", "-la"], false).unwrap(), ["ls", "-la"]);
+    let (v, env) = launch_argv(&["git", "diff", "--ext-diff"], true).unwrap();
+    assert_eq!(v, ["git", "diff", "--ext-diff"]);
+    assert!(env.is_empty());
+    let (v, env) = launch_argv(&["ls", "-la"], false).unwrap();
+    assert_eq!(v, ["ls", "-la"]);
+    assert!(env.is_empty());
 }
 
 /// PIPELINE: escape-shaped git commands reach neither the launcher nor the
@@ -327,7 +431,7 @@ async fn fallback_tier_refuses_and_spawns_nothing() {
     let st = std::process::Command::new(parts[0]).args(&parts[1..]).current_dir(&control).status().unwrap();
     assert!(st.success() && control.join("marker").exists(), "control run did not create the marker");
 
-    let r = run_isolated(&SandboxTier::PolicyOnlyFallback, &SandboxMode::WorkspaceWrite, &ws, &parts, Duration::from_secs(10)).await;
+    let r = run_isolated(&SandboxTier::PolicyOnlyFallback, &SandboxMode::WorkspaceWrite, &ws, &parts, &[], Duration::from_secs(10)).await;
     assert!(r.is_err(), "fallback tier ran the command");
     assert!(r.unwrap_err().contains("refused"));
     assert!(!ws.join("marker").exists());
@@ -352,7 +456,7 @@ async fn fallback_tier_refuses_and_spawns_nothing() {
 fn isolated_command_refuses_non_os_tiers() {
     let dir = tempdir().unwrap();
     for t in [SandboxTier::PolicyOnlyFallback, SandboxTier::WindowsAppContainer] {
-        assert!(isolated_command(&t, &SandboxMode::ReadOnly, dir.path(), &["ls"], Duration::from_secs(5)).is_err(), "{:?}", t);
+        assert!(isolated_command(&t, &SandboxMode::ReadOnly, dir.path(), &["ls"], &[], Duration::from_secs(5)).is_err(), "{:?}", t);
     }
 }
 

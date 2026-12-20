@@ -350,6 +350,7 @@ pub(crate) fn isolated_command(
     mode: &SandboxMode,
     workspace_dir: &Path,
     parts: &[&str],
+    extra_env: &[(String, String)],
     timeout: Duration,
 ) -> Result<tokio::process::Command, String> {
     let backend = match tier {
@@ -366,7 +367,10 @@ pub(crate) fn isolated_command(
         .map_err(|e| format!("Not run: workspace unavailable: {}", e))?
         .to_string_lossy()
         .into_owned();
-    let policy = SandboxPolicy::derive(mode, &ws, backend, timeout);
+    let mut policy = SandboxPolicy::derive(mode, &ws, backend, timeout);
+    // Extra entries (git hardening) go through the same validation as the
+    // rest of the environment.
+    policy.env.extend(extra_env.iter().cloned());
     let argv = match backend {
         Backend::Bubblewrap => bwrap_argv(&policy, &ws, parts[0], &parts[1..]),
         Backend::Seatbelt => seatbelt_argv(&policy, parts[0], &parts[1..]),
