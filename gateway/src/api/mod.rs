@@ -553,7 +553,6 @@ struct CreateOpenSpecReq {
 #[derive(Debug, Deserialize)]
 struct ApproveOpenSpecReq {
     approval_code: String,
-    approver: String,
 }
 
 async fn list_openspec_changes_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -577,9 +576,13 @@ async fn create_openspec_change_handler(
         &req.proposal_md,
         &req.tasks,
     ) {
-        Ok((st, approval_code)) => (
+        Ok((st, approval_ticket_id)) => (
             StatusCode::OK,
-            Json(serde_json::json!({ "status": st, "approval_code": approval_code })),
+            Json(serde_json::json!({
+                "status": st,
+                "approval_ticket_id": approval_ticket_id,
+                "note": "Approval code routed to owner approvals inbox only."
+            })),
         )
             .into_response(),
         Err(e) => (
@@ -601,7 +604,7 @@ async fn approve_openspec_change_handler(
         &ws,
         &id,
         &req.approval_code,
-        &req.approver,
+        "owner",
     ) {
         Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
         Err(e) => (

@@ -109,8 +109,12 @@ pub fn create_change(
     let content_sha256 = compute_dir_content_sha256(&dir)?;
     let expires = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
     let summary = approval_summary(&id, &content_sha256);
-    let (_rec, approval_code) =
+    let (rec, _secret_code_never_returned_to_creator) =
         db.create_pending_approval(session_id, &summary, "high", &expires)?;
+    let approval_ticket_id = rec["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let status = OpenSpecStatus {
         change_id: id,
@@ -130,7 +134,7 @@ pub fn create_change(
         dir.join("status.json"),
         serde_json::to_string_pretty(&status)?,
     )?;
-    Ok((status, approval_code))
+    Ok((status, approval_ticket_id))
 }
 
 fn load_status(dir: &Path) -> Result<OpenSpecStatus> {
@@ -283,7 +287,7 @@ mod tests {
             .create_session("openspec", "local_only", "qwen3-8b", "ollama", "balanced", "plain", "llamacpp_local")
             .unwrap();
 
-        let (created, code) = create_change(
+        let (created, ticket_id) = create_change(
             &db,
             ws.path(),
             &sess.id,
@@ -295,6 +299,12 @@ mod tests {
         .unwrap();
         assert_eq!(created.state, OpenSpecState::Proposed);
         assert!(!created.telemetry_enabled);
+        assert!(!ticket_id.is_empty());
+
+        // Owner reads the secret approval code strictly from the owner inbox
+        let approvals = db.list_approvals().unwrap();
+        let code = approvals[0]["code"].as_str().unwrap().to_string();
+        assert_ne!(ticket_id, code);
 
         // Unapproved cannot apply
         assert!(apply_change(ws.path(), "add-local-cache").is_err());
