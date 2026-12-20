@@ -23,7 +23,10 @@ pub struct StrategyEvalRow {
     pub total_tokens: i64,
     pub tok_per_sec: f64,
     pub wall_clock_ms: f64,
-    pub cache_hit_rate: f64,
+    /// None when no call in the row reported cache use (#68): shown as
+    /// "not reported", never averaged in as 0.
+    #[serde(default)]
+    pub cache_hit_rate: Option<f64>,
     pub est_cost_usd: f64,
     pub pareto_efficient: bool,
     pub notes: String,
@@ -39,6 +42,15 @@ pub struct BenchmarkReport {
     pub rows: Vec<StrategyEvalRow>,
     pub recommendation_plain_language: String,
     pub created_at: String,
+}
+
+/// Mean of the reported cache hit rates only; None if none reported (#68).
+fn mean_reported(rates: &[Option<f64>]) -> Option<f64> {
+    let got: Vec<f64> = rates.iter().flatten().copied().collect();
+    if got.is_empty() {
+        return None;
+    }
+    Some(((got.iter().sum::<f64>() / got.len() as f64) * 1000.0).round() / 1000.0)
 }
 
 /// Deterministic coding verifier: checks required algorithm tokens/structure.
@@ -60,7 +72,7 @@ async fn run_single_eval_call(
     prompt: &str,
     vault: &SecretVault,
     warm: bool,
-) -> Result<(String, i64, f64, f64, f64)> {
+) -> Result<(String, i64, f64, Option<f64>, f64)> {
     let req = GenerationRequest {
         provider: provider.to_string(),
         model_id: model_id.to_string(),
@@ -80,7 +92,7 @@ async fn run_single_eval_call(
         resp.text,
         resp.metrics.input_tokens + resp.metrics.output_tokens,
         resp.metrics.tok_per_sec,
-        resp.metrics.cache_hit_rate,
+        resp.metrics.cache_reported.then_some(resp.metrics.cache_hit_rate),
         resp.metrics.est_cost_usd,
     ))
 }
@@ -146,7 +158,7 @@ pub async fn run_matched_budget_benchmark(
             let mut sum_tok = 0i64;
             let mut sum_cost = 0.0f64;
             let mut last_tps = 0.0f64;
-            let mut sum_cache = 0.0f64;
+            let mut caches = Vec::new();
             for i in 0..3 {
                 let (txt, toks, tps, cache, cost) = run_single_eval_call(
                     &provider,
@@ -161,7 +173,7 @@ pub async fn run_matched_budget_benchmark(
                 sum_tok += toks;
                 sum_cost += cost;
                 last_tps = tps;
-                sum_cache += cache;
+                caches.push(cache);
             }
             let (winner, agreement) = majority_vote(&samples);
             let pass = verify(&winner);
@@ -173,7 +185,7 @@ pub async fn run_matched_budget_benchmark(
                 total_tokens: sum_tok,
                 tok_per_sec: last_tps,
                 wall_clock_ms: (t0.elapsed().as_secs_f64() * 1000.0).round(),
-                cache_hit_rate: ((sum_cache / 3.0) * 1000.0).round() / 1000.0,
+                cache_hit_rate: mean_reported(&caches),
                 est_cost_usd: (sum_cost * 1_000_000.0).round() / 1_000_000.0,
                 pareto_efficient: true,
                 notes: format!(
@@ -203,7 +215,7 @@ pub async fn run_matched_budget_benchmark(
                 total_tokens: t1 + t2 + t3,
                 tok_per_sec: ((tps1 + tps3) / 2.0 * 10.0).round() / 10.0,
                 wall_clock_ms: (t0.elapsed().as_secs_f64() * 1000.0).round(),
-                cache_hit_rate: (((c1 + c2 + c3) / 3.0) * 1000.0).round() / 1000.0,
+                cache_hit_rate: mean_reported(&[c1, c2, c3]),
                 est_cost_usd: ((cost1 + cost2 + cost3) * 1_000_000.0).round() / 1_000_000.0,
                 pareto_efficient: false,
                 notes: "Proposer-critic-revise: ~3x tokens & higher sequential latency; rarely beats vote/cascade at equal budget.".into(),
@@ -298,5 +310,21 @@ mod tests {
                 );
             }
         }
+        // The built-in engine has no cache: every row says "not reported".
+        assert!(rep.rows.iter().all(|r| r.cache_hit_rate.is_none()));
+    }
+
+    #[test]
+    fn unreported_cache_is_left_out_of_averages() {
+        assert_eq!(mean_reported(&[None, None, None]), None);
+        assert_eq!(mean_reported(&[Some(0.9), None, Some(0.5)]), Some(0.7), "None must not count as 0");
+        // Old stored reports with a plain number still load.
+        let row: StrategyEvalRow = serde_json::from_value(serde_json::json!({
+            "task_type": "coding", "strategy": "solo", "accuracy": 1.0, "verifier_passed": true,
+            "total_tokens": 1, "tok_per_sec": 1.0, "wall_clock_ms": 1.0, "cache_hit_rate": 0.72,
+            "est_cost_usd": 0.0, "pareto_efficient": true, "notes": ""
+        }))
+        .unwrap();
+        assert_eq!(row.cache_hit_rate, Some(0.72));
     }
 }

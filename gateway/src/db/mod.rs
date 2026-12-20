@@ -65,6 +65,29 @@ pub struct UsageRecord {
     pub est_cost_usd: f64,
     pub cost_source: String, // estimated | reported
     pub created_at: String,
+    /// Cache writes and prefix stability (#68). Flattened in the API JSON.
+    #[serde(flatten, default)]
+    pub cache: UsageCacheFields,
+}
+
+/// Prompt-cache fields of a usage row (#68). `cached_tokens` stays the
+/// cache-read count; `input_tokens` includes reads and writes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageCacheFields {
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    /// False when the provider said nothing about its cache ("not reported").
+    #[serde(default)]
+    pub cache_reported: bool,
+    /// first_request | stable | diverged; None for one-shot calls.
+    #[serde(default)]
+    pub prefix_status: Option<String>,
+    #[serde(default)]
+    pub prefix_stable_messages: Option<i64>,
+    #[serde(default)]
+    pub prefix_divergence_index: Option<i64>,
+    #[serde(default)]
+    pub prefix_divergence_reason: Option<String>,
 }
 
 /// Length of a single-use approval code, in hex characters (32 bits).
@@ -409,6 +432,23 @@ impl Database {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN action_hash TEXT;")?;
         }
         model_files::migrate(&conn)?;
+        // #68: cache writes, "reported" flag and prefix stability. Old rows
+        // read as not reported (the old built-in echo engine invented hits).
+        for (col, ddl) in [
+            ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cache_reported", "INTEGER NOT NULL DEFAULT 0"),
+            ("prefix_status", "TEXT"),
+            ("prefix_stable_messages", "INTEGER"),
+            ("prefix_divergence_index", "INTEGER"),
+            ("prefix_divergence_reason", "TEXT"),
+        ] {
+            let exists: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('usage_ledger') WHERE name = ?1")?
+                .exists(params![col])?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE usage_ledger ADD COLUMN {} {};", col, ddl))?;
+            }
+        }
         Ok(())
     }
 
@@ -816,8 +856,9 @@ impl Database {
     pub fn record_usage(&self, rec: &UsageRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 rec.id,
                 rec.session_id,
@@ -835,7 +876,13 @@ impl Database {
                 rec.context_limit,
                 rec.est_cost_usd,
                 rec.cost_source,
-                rec.created_at
+                rec.created_at,
+                rec.cache.cache_write_tokens,
+                rec.cache.cache_reported,
+                rec.cache.prefix_status,
+                rec.cache.prefix_stable_messages,
+                rec.cache.prefix_divergence_index,
+                rec.cache.prefix_divergence_reason
             ],
         )?;
         Ok(())
@@ -855,12 +902,14 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let (sql, param_val): (&str, Option<&str>) = match session_id {
             Some(sid) => (
-                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
                  FROM usage_ledger WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200",
                 Some(sid),
             ),
             None => (
-                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
                  FROM usage_ledger ORDER BY created_at DESC LIMIT 200",
                 None,
             ),
@@ -885,6 +934,14 @@ impl Database {
                 est_cost_usd: row.get(14)?,
                 cost_source: row.get(15)?,
                 created_at: row.get(16)?,
+                cache: UsageCacheFields {
+                    cache_write_tokens: row.get(17)?,
+                    cache_reported: row.get(18)?,
+                    prefix_status: row.get(19)?,
+                    prefix_stable_messages: row.get(20)?,
+                    prefix_divergence_index: row.get(21)?,
+                    prefix_divergence_reason: row.get(22)?,
+                },
             })
         };
         let rows = if let Some(sid) = param_val {
