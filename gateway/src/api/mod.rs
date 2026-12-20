@@ -494,7 +494,7 @@ async fn cited_search_handler(
         .as_bool()
         .unwrap_or(true);
     let ws = state.config.data_dir.join("workspace");
-    match crate::search::run_cited_search(&ws, &req, local_only) {
+    match crate::search::run_cited_search(&ws, &req, local_only).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
