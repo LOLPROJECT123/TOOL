@@ -9,6 +9,7 @@ import type {
 } from './types';
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
+import { cacheLabel, prefixLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
@@ -1162,7 +1163,8 @@ export default function App() {
                         <span className="metrics-chip">
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
                           {ev.payload.metrics.warm_start ? ' (warm)' : ` (cold +${ev.payload.metrics.cold_load_ms}ms)`}
-                          {' · '}cache {Math.round(ev.payload.metrics.cache_hit_rate * 100)}%
+                          {' · '}{cacheLabel(ev.payload.metrics)}
+                          {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
                           {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
                         </span>
                       )}
@@ -1400,6 +1402,7 @@ export default function App() {
                         <th>Model</th>
                         <th>Residency</th>
                         <th>In / Out / Cached</th>
+                        <th>Prompt cache</th>
                         <th>Speed</th>
                         <th>TTFT / Cold</th>
                         <th>Cost</th>
@@ -1414,7 +1417,15 @@ export default function App() {
                               {u.residency}
                             </span>
                           </td>
-                          <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cached_tokens}</td>
+                          <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cache_reported ? u.cached_tokens : 'not reported'}</td>
+                          <td>
+                            {cacheLabel(u)}
+                            {prefixLabel({ status: u.prefix_status, divergence_index: u.prefix_divergence_index, reason: u.prefix_divergence_reason }) && (
+                              <div className="muted">
+                                {prefixLabel({ status: u.prefix_status, divergence_index: u.prefix_divergence_index, reason: u.prefix_divergence_reason })}
+                              </div>
+                            )}
+                          </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
                           <td className="mono">{u.ttft_ms}ms / {u.cold_load_ms}ms</td>
                           <td className="mono">${u.est_cost_usd.toFixed(5)}</td>

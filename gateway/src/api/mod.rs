@@ -44,6 +44,8 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
+mod code_verify;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: GatewayConfig,
@@ -85,6 +87,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
+        .route("/autotune", get(get_autotune_plan))
+        .route("/autotune/bench", post(run_autotune_bench))
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
@@ -97,6 +101,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
+        .route("/runtime/residency", get(get_runtime_residency_handler))
+        .route("/runtime/residency/probe", post(probe_runtime_residency_handler))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}/events", get(list_events))
         .route("/sessions/{id}/messages", post(send_message))
@@ -212,6 +218,9 @@ pub fn build_router(state: AppState) -> Router {
         // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
         .route("/inference/route-model", post(route_local_model_handler))
+        .route("/inference/spec-pairs", get(list_spec_pairs_handler))
+        .route("/inference/spec-pairs/validate", post(validate_spec_pair_handler))
+        .route("/inference/spec-pairs/metrics", post(spec_pair_metrics_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -288,6 +297,62 @@ async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
     *state.discovery.write().unwrap() = Some(report.clone());
     observe_model_files_in_background(&state, &report);
     Json(report).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AutotuneBenchReq {
+    endpoint: String,
+    model_id: String,
+    engine: String,
+}
+
+async fn get_autotune_plan(State(state): State<AppState>) -> impl IntoResponse {
+    let cached = state.discovery.read().unwrap().clone();
+    let report = if let Some(cached) = cached {
+        cached
+    } else {
+        let model_dir = state.config.data_dir.join("models");
+        let rep = discover_system(&model_dir, &state.vault.configured_providers()).await;
+        *state.discovery.write().unwrap() = Some(rep.clone());
+        rep
+    };
+
+    let primary_gpu = report.gpus.value.first();
+    let unified = report.memory.value.unified_memory
+        || primary_gpu.map(|g| g.unified).unwrap_or(false);
+    let hw = crate::detect::autotuner::HardwareFixture {
+        gpu_vendor: primary_gpu
+            .map(|g| g.vendor.to_ascii_lowercase())
+            .unwrap_or_else(|| "cpu_only".into()),
+        vram_gb: primary_gpu.map(|g| g.vram_total_gb).unwrap_or(0.0),
+        ram_gb: report.memory.value.total_gb,
+        has_nvme_ssd: !report.storage.value.disk_kind.contains("HDD"),
+        mem_bw_gbps: primary_gpu.map(|g| g.est_bandwidth_gbps).unwrap_or(60.0),
+        unified_memory: unified,
+    };
+
+    let plan = crate::detect::autotuner::autotune_for_hardware(&hw);
+    Json(serde_json::json!({
+        "hardware": hw,
+        "plan": plan,
+    }))
+}
+
+async fn run_autotune_bench(Json(req): Json<AutotuneBenchReq>) -> impl IntoResponse {
+    match crate::detect::autotuner::run_live_three_prompt_bench(
+        &req.endpoint,
+        &req.model_id,
+        &req.engine,
+    )
+    .await
+    {
+        Ok(report) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 // ---------- Issue #18: local model file integrity ----------
@@ -575,8 +640,100 @@ async fn run_voice_demo_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ValidateSpecPairReq {
+    pair: crate::local_engines::spec_decoding::SpeculativeDrafterPair,
+    baseline_tokens: Option<Vec<u32>>,
+    speculative_tokens: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecMetricsReq {
+    drafted_tokens: usize,
+    accepted_tokens: usize,
+    wall_ms_baseline: f64,
+    wall_ms_spec: f64,
+}
+
+async fn spec_pair_metrics_handler(Json(req): Json<SpecMetricsReq>) -> impl IntoResponse {
+    let m = crate::local_engines::spec_decoding::compute_acceptance_metrics(
+        req.drafted_tokens,
+        req.accepted_tokens,
+        req.wall_ms_baseline,
+        req.wall_ms_spec,
+        false, // client-supplied timings are labeled "reported", never "measured"
+    );
+    Json(m)
+}
+
+async fn list_spec_pairs_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "pairs": crate::local_engines::spec_decoding::curated_spec_pairs()
+    }))
+}
+
+async fn validate_spec_pair_handler(Json(req): Json<ValidateSpecPairReq>) -> impl IntoResponse {
+    if let Err(e) = crate::local_engines::spec_decoding::validate_drafter_pair(&req.pair) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let greedy = match (req.baseline_tokens.as_deref(), req.speculative_tokens.as_deref()) {
+        (Some(b), Some(s)) => Some(crate::local_engines::spec_decoding::verify_greedy_equality(b, s)),
+        _ => None,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "valid": true, "greedy_equality": greedy })),
+    )
+        .into_response()
+}
+
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.warm_pool.list())
+}
+
+#[derive(Debug, Deserialize)]
+struct ResidencyProbeReq {
+    engine_id: String,
+    endpoint: String,
+    declared_ctx_hint: Option<usize>,
+}
+
+async fn get_runtime_residency_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
+    let (ollama, llamacpp) = tokio::join!(
+        mgr.probe_engine_residency("ollama", "http://127.0.0.1:11434", None),
+        mgr.probe_engine_residency("llamacpp", "http://127.0.0.1:8080", None),
+    );
+    let mut engines = Vec::new();
+    if let Ok(s) = ollama {
+        engines.push(s);
+    }
+    if let Ok(s) = llamacpp {
+        engines.push(s);
+    }
+    Json(serde_json::json!({
+        "engines": engines,
+        "warm_pool": state.warm_pool.list(),
+    }))
+}
+
+async fn probe_runtime_residency_handler(Json(req): Json<ResidencyProbeReq>) -> impl IntoResponse {
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
+    match mgr
+        .probe_engine_residency(&req.engine_id, &req.endpoint, req.declared_ctx_hint)
+        .await
+    {
+        Ok(snap) => (StatusCode::OK, Json(serde_json::json!(snap))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -765,8 +922,8 @@ async fn send_message(
     let sid_bg = session_id.clone();
 
     let handle = tokio::spawn(async move {
-        let res = crate::providers::generate_completion_with_replay(
-            &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+        let res = crate::providers::generate_session_completion(
+            &sid_bg, &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
         )
         .await;
         match res {
@@ -791,6 +948,7 @@ async fn send_message(
                     est_cost_usd: gen_resp.metrics.est_cost_usd,
                     cost_source: gen_resp.metrics.cost_source.clone(),
                     created_at: Utc::now().to_rfc3339(),
+                    cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
                 };
                 db_bg.record_usage(&usage)?;
                 db_bg.update_session_status(&sid_bg, "idle")?;
@@ -1310,23 +1468,11 @@ async fn send_message_stream(
             ) {
                 Some(Err(e))
             } else {
-                // Route outbound messages through the same egress secret/PII redaction and
-                // explanation system prompt as generate_completion.
-                let mut redacted_messages: Vec<crate::providers::ChatMessage> = Vec::with_capacity(gen_req.messages.len() + 1);
-                let has_system = gen_req.messages.first().is_some_and(|m| m.role == "system");
-                if !has_system {
-                    redacted_messages.push(crate::providers::ChatMessage {
-                        role: "system".into(),
-                        content: crate::providers::explanation_system_prompt(&gen_req.explanation_level).into(),
-                    });
-                }
-                for m in &gen_req.messages {
-                    let (redacted, _) = crate::egress::redact_secrets_and_pii(&m.content);
-                    redacted_messages.push(crate::providers::ChatMessage {
-                        role: m.role.clone(),
-                        content: redacted,
-                    });
-                }
+                // Same egress gate and the same messages as the non-streamed path (#68).
+                let plan = match crate::providers::plan_local_stream(&gen_req) {
+                    Ok(p) => p,
+                    Err(e) => return RunOutcome::Blocked(e.to_string()),
+                };
 
                 let base = ep.trim_end_matches('/');
                 let url = if base.ends_with("/v1") {
@@ -1343,7 +1489,7 @@ async fn send_message_stream(
                     .post(&url)
                     .json(&serde_json::json!({
                         "model": gen_req.model_id,
-                        "messages": redacted_messages,
+                        "messages": plan.messages,
                         "temperature": gen_req.temperature,
                         "max_tokens": gen_req.max_tokens,
                         "stream": true
@@ -1447,25 +1593,26 @@ async fn send_message_stream(
                             let tok_per_sec =
                                 ((est_out as f64) / elapsed_sec * 10.0).round() / 10.0;
                             let measured_ttft = ttft_ms.unwrap_or(elapsed_sec * 1000.0);
-                            let metrics = crate::providers::GenerationMetrics {
-                                input_tokens: redacted_messages
-                                    .iter()
-                                    .map(|m| (m.content.len() as i64 / 4).max(1))
-                                    .sum(),
+                            let mut metrics = crate::providers::GenerationMetrics {
+                                input_tokens: plan.approx_input_tokens,
                                 output_tokens: est_out,
                                 cached_tokens: 0,
+                                cache_write_tokens: 0,
+                                cache_reported: false,
+                                prefix: None,
                                 ttft_ms: (measured_ttft * 10.0).round() / 10.0,
                                 ttft_source: "measured".into(),
                                 cold_load_ms,
                                 tok_per_sec,
                                 cache_hit_rate: 0.0,
-                                context_used: est_out,
+                                context_used: plan.approx_input_tokens + est_out,
                                 context_limit: gen_req.context_limit,
                                 est_cost_usd: 0.0,
                                 cost_source: "estimated".into(),
                                 residency: "Local".into(),
                                 warm_start: was_warm,
                             };
+                            crate::providers::observe_session_prefix(&sid_bg, &mut metrics, plan.fingerprint.clone());
                             Some(Ok(crate::providers::CompletionOutcome {
                                 response: crate::providers::GenerationResponse {
                                     text: stored_text,
@@ -1496,8 +1643,8 @@ async fn send_message_stream(
 
         let final_res = match streamed_result {
             Some(r) => r,
-            None => match crate::providers::generate_completion_with_replay(
-                &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+            None => match crate::providers::generate_session_completion(
+                &sid_bg, &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
             )
             .await
             {
@@ -1581,6 +1728,7 @@ async fn send_message_stream(
                     est_cost_usd: gen_resp.metrics.est_cost_usd,
                     cost_source: gen_resp.metrics.cost_source.clone(),
                     created_at: Utc::now().to_rfc3339(),
+                    cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
                 };
                 let _ = db_bg.record_usage(&usage);
                 let _ = db_bg.update_session_status(&sid_bg, "idle");
@@ -2552,6 +2700,7 @@ async fn openai_v1_chat_completions(
                 est_cost_usd: gen_resp.metrics.est_cost_usd,
                 cost_source: gen_resp.metrics.cost_source.clone(),
                 created_at: Utc::now().to_rfc3339(),
+                cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
             };
             let _ = state.db.record_usage(&usage);
 
@@ -2620,34 +2769,6 @@ fn extract_code_block(text: &str) -> String {
         }
     }
     text.to_string()
-}
-
-fn verify_python_code(code: &str, test_code: &str) -> (bool, String) {
-    let tmp_path = std::env::temp_dir().join(format!("harness_verify_{}.py", Uuid::new_v4()));
-    let full = format!("{}\n\n{}\nprint('HARNESS_VERIFY_PASS')\n", code, test_code);
-    if let Err(e) = std::fs::write(&tmp_path, full) {
-        return (false, format!("write error: {}", e));
-    }
-    let output = std::process::Command::new("python3")
-        .arg(&tmp_path)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/opt/pyenv/shims:/usr/local/bin")
-        .output();
-    let _ = std::fs::remove_file(&tmp_path);
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let ok = out.status.success() && stdout.contains("HARNESS_VERIFY_PASS");
-            let msg = if ok {
-                "PASS".to_string()
-            } else {
-                format!("{}{}", stderr, stdout).chars().take(600).collect()
-            };
-            (ok, msg)
-        }
-        Err(e) => (false, format!("exec error: {}", e)),
-    }
 }
 
 async fn cascade_solve(
@@ -2742,16 +2863,18 @@ async fn cascade_solve(
         est_cost_usd: draft_resp.metrics.est_cost_usd,
         cost_source: draft_resp.metrics.cost_source.clone(),
         created_at: Utc::now().to_rfc3339(),
+        cache: crate::db::UsageCacheFields::from_metrics(&draft_resp.metrics),
     });
 
-    // Step 2: Zero-cost Local Subprocess Verifier
+    // Step 2: Zero-cost local verifier, only inside the OS sandbox (else "not verified")
     let mut final_code = extract_code_block(&draft_resp.text);
-    let (mut passed, mut verify_msg) = verify_python_code(&final_code, &req.test_code);
+    let mut verification = code_verify::verify_python_code(&final_code, &req.test_code).await;
     let mut escalated = false;
     let mut final_model = draft_resp.model_used.clone();
 
-    // Step 3: Escalate ONLY on Verifier Failure with exact failing traceback
-    if !passed {
+    // Step 3: Escalate ONLY on a real verifier failure with its traceback
+    if verification.verdict == code_verify::Verdict::Failed {
+        let verify_msg = verification.message.clone();
         escalated = true;
         let (was_warm2, cold2) = state.warm_pool.ensure_warm(&strong_prov, &strong_model);
         let repair_prompt = format!(
@@ -2797,12 +2920,11 @@ async fn cascade_solve(
                 est_cost_usd: rep_resp.metrics.est_cost_usd,
                 cost_source: rep_resp.metrics.cost_source.clone(),
                 created_at: Utc::now().to_rfc3339(),
+                cache: crate::db::UsageCacheFields::from_metrics(&rep_resp.metrics),
             });
 
             final_code = extract_code_block(&rep_resp.text);
-            let (p2, m2) = verify_python_code(&final_code, &req.test_code);
-            passed = p2;
-            verify_msg = m2;
+            verification = code_verify::verify_python_code(&final_code, &req.test_code).await;
         }
     }
 
@@ -2816,7 +2938,9 @@ async fn cascade_solve(
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "passed": passed,
+            "passed": verification.passed(),
+            "verification": verification.verdict.as_str(),
+            "sandbox_tier": verification.sandbox_tier,
             "escalated": escalated,
             "draft_model": draft_resp.model_used,
             "final_model": final_model,
@@ -2826,7 +2950,7 @@ async fn cascade_solve(
             "total_cost_usd": (total_cost * 1_000_000.0).round() / 1_000_000.0,
             "wall_ms": wall_ms.round(),
             "effective_tok_per_sec": eff_tps,
-            "verifier_output": verify_msg,
+            "verifier_output": verification.message,
             "code": final_code
         })),
     )
@@ -3893,6 +4017,7 @@ async fn execute_bot_turn(
         est_cost_usd: cost,
         cost_source: gen.metrics.cost_source.clone(),
         created_at: Utc::now().to_rfc3339(),
+        cache: crate::db::UsageCacheFields::from_metrics(&gen.metrics),
     });
     Ok((gen.text, model_used, cost))
 }
