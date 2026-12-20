@@ -179,11 +179,14 @@ fn global_carryover() -> &'static GlobalCarryover {
     })
 }
 
-/// `filter.<name>.<key>` -> `<name>`.
+/// `filter.<name>.<key>` -> `<name>`. The empty name (`[filter ""]`,
+/// key `filter..clean`) is a real driver, selected by `filter=` in
+/// .gitattributes, so it is returned too. Only `filter.<key>` (no name at
+/// all) is not a driver.
 fn filter_name_of(key: &str) -> Option<String> {
     let key = key.trim_matches(['\n', '\r']);
     let (name, _) = key.strip_prefix("filter.")?.rsplit_once('.')?;
-    (!name.is_empty()).then(|| name.to_string())
+    Some(name.to_string())
 }
 
 /// Program-starting config git would read in `dir` (with that worktree's
@@ -192,7 +195,7 @@ fn filter_name_of(key: &str) -> Option<String> {
 /// config-based hooks (`hook.<name>.command`, which ignore core.hooksPath),
 /// unreadable config, or non-UTF-8 names.
 fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
-    let Some(text) = git_config_read(Some(dir), &[], &["--null", "--name-only", "--get-regexp", r"^(filter|hook)\."], &hardened_git_env())? else {
+    let Some(text) = git_config_read(Some(dir), &[], &["--null","--name-only", "--get-regexp", r"^(filter|hook)\."], &hardened_git_env())? else {
         return Ok(Vec::new());
     };
     let mut names = Vec::new();
@@ -221,7 +224,7 @@ fn filter_notice(repo_filters: &[String]) -> Option<String> {
     (!all.is_empty()).then(|| {
         format!(
             "Git filters ({}) were not applied, for safety: files they handle (for example Git LFS or git-crypt files) appear in their stored form, not their working form.",
-            all.join(", ")
+            all.iter().map(|n| if n.is_empty() { "\"\"" } else { n.as_str() }).collect::<Vec<_>>().join(", ")
         )
     })
 }

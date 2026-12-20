@@ -474,6 +474,94 @@ fn lazy_fetch_from_promisor_remote_never_runs() {
     assert_eq!(fired(&marks), Vec::<String>::new(), "{:?}", r.map(|w| w.path));
 }
 
+/// Touch every tracked .txt in `dir` with the same content and a new mtime,
+/// so git must re-check it (which runs `clean`).
+fn retouch(dir: &Path) {
+    std::thread::sleep(Duration::from_millis(1100));
+    let content = std::fs::read(dir.join("notes.txt")).unwrap();
+    std::fs::write(dir.join("notes.txt"), content).unwrap();
+}
+
+/// (5) The empty filter name: `[filter ""]` plus `* filter=` in
+/// .gitattributes is a real driver; its clean/smudge/process must not run.
+#[test]
+fn empty_filter_name_is_neutralised() {
+    if !have_git() {
+        return;
+    }
+    assert_eq!(filter_name_of("filter..clean"), Some(String::new()));
+    assert_eq!(filter_name_of("filter.clean"), None);
+    let root = tempfile::tempdir().unwrap();
+    let (repo, marks, scripts) = base_repo(root.path());
+    std::fs::write(repo.join(".gitattributes"), "* filter=\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "empty filter"]);
+    for (key, tail) in [("clean", "cat"), ("smudge", "cat")] {
+        git_ok(&repo, &["config", &format!("filter..{}", key), &marker_cmd(&marks, &scripts, &format!("empty_{}", key), tail)]);
+    }
+    assert_eq!(repo_filter_drivers(&repo).unwrap(), vec![String::new()]);
+    // Control: plain git runs the empty-named clean filter.
+    retouch(&repo);
+    let _ = Command::new("git").arg("-C").arg(&repo).args(["status", "--porcelain"]).output().unwrap();
+    assert!(fired(&marks).contains(&"empty_clean".to_string()), "control: {:?}", fired(&marks));
+    for m in fired(&marks) {
+        std::fs::remove_file(marks.join(m)).unwrap();
+    }
+
+    let wt = create_worktree(&repo, "empty", None).unwrap();
+    assert!(wt.notice.clone().unwrap_or_default().contains("\"\""), "{:?}", wt.notice);
+    let wtp = PathBuf::from(&wt.path);
+    retouch(&wtp);
+    std::fs::write(wtp.join("new.txt"), "new\n").unwrap();
+    diff_worktree(&repo, "empty").unwrap();
+    list_worktrees(&repo).unwrap();
+    retouch(&repo);
+    list_worktrees(&repo).unwrap();
+    std::fs::remove_file(wtp.join("new.txt")).unwrap();
+    retouch(&wtp);
+    let r = remove_worktree(&repo, "empty", false);
+    assert_eq!(fired(&marks), Vec::<String>::new(), "{:?}", r);
+    r.unwrap();
+}
+
+/// (6) An `include.path` whose target only appears when the new worktree is
+/// checked out: later commands read it, so its filter must be found then.
+#[test]
+fn filter_from_include_created_by_checkout_is_neutralised() {
+    if !have_git() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (repo, marks, scripts) = base_repo(root.path());
+    let cfg = format!(
+        "[filter \"probe\"]\n\tclean = {}\n\tsmudge = {}\n",
+        marker_cmd(&marks, &scripts, "inc_clean", "cat"),
+        marker_cmd(&marks, &scripts, "inc_smudge", "cat")
+    );
+    // Committed under a name the main worktree never has checked out.
+    std::fs::write(repo.join("aaa-late.cfg"), &cfg).unwrap();
+    git_ok(&repo, &["add", "aaa-late.cfg"]);
+    git_ok(&repo, &["commit", "-q", "-m", "cfg"]);
+    std::fs::remove_file(repo.join("aaa-late.cfg")).unwrap();
+    git_ok(&repo, &["update-index", "--skip-worktree", "aaa-late.cfg"]);
+    // Relative to .git/: resolves into the worktree created below.
+    git_ok(&repo, &["config", "include.path", "../.harness-worktrees/late/aaa-late.cfg"]);
+    assert!(repo_filter_drivers(&repo).unwrap().is_empty());
+
+    let wt = create_worktree(&repo, "late", None).unwrap();
+    let wtp = PathBuf::from(&wt.path);
+    assert!(wtp.join("aaa-late.cfg").exists());
+    assert!(repo_filter_drivers(&repo).unwrap().contains(&"probe".to_string()));
+    retouch(&wtp);
+    diff_worktree(&repo, "late").unwrap();
+    retouch(&repo);
+    list_worktrees(&repo).unwrap();
+    retouch(&wtp);
+    let r = remove_worktree(&repo, "late", false);
+    assert_eq!(fired(&marks), Vec::<String>::new(), "{:?}", r);
+    r.unwrap();
+}
+
 /// Diagnostics refuse a drive root and the home folder.
 #[tokio::test]
 async fn diagnostics_refuse_root_and_home() {
