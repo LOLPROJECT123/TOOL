@@ -140,6 +140,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/agents/team/message", post(send_team_message_handler))
         .route("/agents/team/heartbeat", post(team_heartbeat_handler))
         .route("/agents/team/claim-file", post(claim_team_file_handler))
+        .route("/agents/team/record-read", post(record_team_read_handler))
+        .route("/agents/team/state", post(set_team_state_handler))
         .route("/agents/team/verify-write", post(verify_team_write_handler))
         .route("/agents/team/ask-user", post(team_ask_user_handler))
         .route("/agents/playbooks/run", post(agents_run_playbook))
@@ -510,10 +512,21 @@ struct TeamClaimFileReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct TeamRecordReadReq {
+    agent_id: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeamSetStateReq {
+    agent_id: String,
+    state: crate::agents::async_team::SubagentState,
+}
+
+#[derive(Debug, Deserialize)]
 struct TeamVerifyWriteReq {
     agent_id: String,
     path: String,
-    current_content: String,
     new_content: String,
 }
 
@@ -598,12 +611,78 @@ async fn claim_team_file_handler(Json(req): Json<TeamClaimFileReq>) -> impl Into
     }
 }
 
-async fn verify_team_write_handler(Json(req): Json<TeamVerifyWriteReq>) -> impl IntoResponse {
+async fn record_team_read_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TeamRecordReadReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let resolved = match crate::sandbox::resolve_confined_path(&ws, &req.path) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let disk_content = match std::fs::read_to_string(&resolved) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Failed to read file: {}", e) })),
+            )
+                .into_response();
+        }
+    };
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    let hash = hub.record_read(&req.agent_id, &req.path, &disk_content);
+    (StatusCode::OK, Json(serde_json::json!({ "sha256": hash }))).into_response()
+}
+
+async fn set_team_state_handler(Json(req): Json<TeamSetStateReq>) -> impl IntoResponse {
+    let hub = crate::agents::async_team::global_async_subagent_hub();
+    match hub.set_state(&req.agent_id, req.state, Utc::now().timestamp()) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn verify_team_write_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TeamVerifyWriteReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let resolved = match crate::sandbox::resolve_confined_path(&ws, &req.path) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let disk_content = match std::fs::read_to_string(&resolved) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Failed to read file from disk: {}", e) })),
+            )
+                .into_response();
+        }
+    };
     let hub = crate::agents::async_team::global_async_subagent_hub();
     match hub.verify_write_against_read_set(
         &req.agent_id,
         &req.path,
-        &req.current_content,
+        &disk_content,
         &req.new_content,
         Utc::now().timestamp(),
     ) {
