@@ -1800,13 +1800,19 @@ async fn spawn_bg_proc(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct StopBgProcReq {
+    session_id: String,
+}
+
 async fn stop_bg_proc(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Json(req): Json<StopBgProcReq>,
 ) -> impl IntoResponse {
-    match state.bg_procs.stop(&state.db, &id) {
+    match state.bg_procs.stop(&state.db, &id, &req.session_id) {
         Ok(snap) => Json(snap).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
 
