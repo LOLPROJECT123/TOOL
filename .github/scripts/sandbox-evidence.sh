@@ -40,14 +40,14 @@ run_group() {
   echo "::endgroup::"
   passed="$(printf '%s\n' "$out" | grep -oE 'test result: [a-zA-Z]+\. [0-9]+ passed' | awk '{s += $4} END {print s + 0}')"
   echo "| $name | \`$filter\` | $passed | >= $min |" >>"$summary"
-  evidence+="$(printf '%s\n' "$out" | grep -E '^SANDBOX_EVIDENCE' || true)"
+  evidence+="$(printf '%s\n' "$out" | grep -E '^(SANDBOX_EVIDENCE|APPCONTAINER_PROBE)' || true)"$'\n'
   if [ "$rc" -ne 0 ]; then
     echo "::error::$name: cargo test failed (exit $rc)"
     failed=1
   elif [ "$passed" -lt "$min" ]; then
     echo "::error::$name: only $passed tests passed, expected at least $min"
     failed=1
-  elif printf '%s\n' "$out" | grep -q 'SKIPPED'; then
+  elif grep -q 'SKIPPED' <<<"$out"; then
     echo "::error::$name: a test printed SKIPPED although HARNESS_REQUIRE_SANDBOX=1"
     failed=1
   else
@@ -86,19 +86,38 @@ case "$os" in
     # AppContainer confinement and ACL lifecycle (the helper is #[ignore]d
     # on purpose: it only runs as a child process of the other tests).
     run_group "AppContainer" "sandbox::win_appcontainer::tests::" 21
+    # git --version, git's and cmd's working-directory lookup inside the
+    # AppContainer through run_isolated (prints APPCONTAINER_PROBE lines).
+    run_group "AppContainer git/cwd probe" "sandbox::tests::os_confinement::windows::" 1
     # RunOptions (#73) in the AppContainer: env, home ACE lifecycle,
     # job-object tree kill on cancel and drop, output cap, crash recovery.
     run_group "RunOptions" "sandbox::tests::run_opts::windows::" 6
     ;;
 esac
 
+# Conditions the result depends on (Windows: the CI-only NUL and mount point
+# manager grants and the pinned Git for Windows; see ci.yml).
+if [ "$os" = windows ]; then
+  conditions="SANDBOX_EVIDENCE_CONDITIONS os=windows device_dacls=\"${HARNESS_CI_DEVICE_GRANT:-stock DACLs, no CI grant}\" git=\"$(git --version)\""
+  if [ -n "${HARNESS_CI_DEVICE_GRANT:-}" ]; then
+    conditions+=" scope=\"verified with the CI-only NUL + MountPointManager grants (Windows 11-class device DACLs), not stock Windows Server\""
+  fi
+  evidence+="$conditions"$'\n'
+  # The AppContainer must have run the pinned Git for Windows.
+  if [ -n "${GIT_FOR_WINDOWS_VERSION:-}" ] &&
+    ! grep -qF "APPCONTAINER_PROBE git --version -> exit 0: git version $GIT_FOR_WINDOWS_VERSION" <<<"$evidence"; then
+    echo "::error::the AppContainer did not run the pinned Git for Windows $GIT_FOR_WINDOWS_VERSION"
+    failed=1
+  fi
+fi
+
 {
   echo
   echo '```'
-  echo "${evidence:-SANDBOX_EVIDENCE line missing}"
+  printf '%s\n' "$evidence" | sed '/^$/d'
   echo '```'
 } >>"$summary"
-echo "${evidence:-SANDBOX_EVIDENCE line missing}"
-[ -n "$evidence" ] || failed=1
+printf '%s\n' "$evidence" | sed '/^$/d'
+grep -q '^SANDBOX_EVIDENCE os=' <<<"$evidence" || failed=1
 
 exit "$failed"

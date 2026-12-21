@@ -189,3 +189,181 @@ mod unix {
         assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
     }
 }
+
+/// Windows: what git needs at start inside the AppContainer, through
+/// `run_isolated` (the product path). Each step is printed as an
+/// `APPCONTAINER_PROBE ...` line for the CI evidence, then asserted:
+/// `git --version`, `git --exec-path` (which git install ran), git's
+/// working-directory lookup (`git rev-parse --show-toplevel`) and cmd's
+/// (`cd`). The Win32 calls behind git's lookup are probed one by one by
+/// `cwd_syscall_probe_helper`, run inside the same AppContainer.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Present in the helper's working directory only when the probe test
+    /// runs it inside the AppContainer.
+    const MARKER: &str = "harness-cwd-probe.marker";
+    const HELPER: &str = "sandbox::tests::os_confinement::windows::cwd_syscall_probe_helper";
+
+    fn text(v: &[u8]) -> String {
+        String::from_utf8_lossy(v).trim().to_string()
+    }
+
+    /// Lower case, `\` separators, no trailing separator.
+    fn norm(p: &str) -> String {
+        p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    }
+
+    #[tokio::test]
+    async fn appcontainer_git_and_cwd_probe() {
+        if !real_sandbox_or_skip("appcontainer_git_and_cwd_probe") {
+            return;
+        }
+        let t = Duration::from_secs(if std::env::var("CI").as_deref() == Ok("true") { 60 } else { 20 });
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("inside.txt"), "INSIDE_OK").unwrap();
+        let ws = crate::sandbox::strip_verbatim_prefix(&std::fs::canonicalize(&ws).unwrap());
+        // Control: an ordinary git outside the sandbox makes the repository.
+        let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(&ws).output().expect("git is needed for this test");
+        assert!(init.status.success(), "control git init failed: {}", text(&init.stderr));
+
+        let tier = active_sandbox_tier().tier;
+        let launch = |parts: Vec<String>| {
+            let tier = tier.clone();
+            let ws = ws.clone();
+            async move {
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                run_isolated(&tier, &SandboxMode::ReadOnly, &ws, &refs, t).await.expect("the sandbox must launch the command")
+            }
+        };
+        let cmd = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut failures = Vec::new();
+        let mut probe = |parts: &[String], out: &LaunchOutput| {
+            let shown = if out.exit_code == Some(0) { text(&out.stdout) } else { format!("{} {}", text(&out.stdout), text(&out.stderr)) };
+            let code = out.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into());
+            let line = format!("APPCONTAINER_PROBE {} -> exit {}: {}", parts.join(" "), code, shown.trim());
+            println!("{}", line);
+            if out.exit_code != Some(0) {
+                failures.push(line);
+            }
+        };
+
+        // The Win32 calls behind a working-directory lookup, one by one,
+        // inside the AppContainer: this test binary, copied into the
+        // workspace (which the container can read), runs the helper below.
+        let exe = ws.join("cwdprobe.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        std::fs::write(ws.join(MARKER), "").unwrap();
+        let helper = vec![
+            exe.to_string_lossy().into_owned(),
+            HELPER.into(),
+            "--exact".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+        ];
+        let sys = launch(helper).await;
+        let sys_out = text(&sys.stdout);
+        for l in sys_out.lines().filter(|l| l.starts_with("CWD_PROBE ")) {
+            println!("APPCONTAINER_PROBE {}", l.trim_start_matches("CWD_PROBE "));
+        }
+        assert_eq!(sys.exit_code, Some(0), "the probe helper did not run in the AppContainer: {} {}", sys_out, text(&sys.stderr));
+        assert!(sys_out.contains("CWD_PROBE done"), "the probe helper printed nothing: {} {}", sys_out, text(&sys.stderr));
+
+        // The git the sandbox will run (same lookup as `run_isolated`).
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let git = crate::sandbox::win_appcontainer::resolve_program("git", &crate::sandbox::sandbox_search_dirs(&root, &ws))
+            .expect("git must be on PATH for this test");
+        println!("APPCONTAINER_PROBE git resolved to {}", git.display());
+
+        let ver = launch(cmd(&["git", "--version"])).await;
+        let per_user = crate::sandbox::user_profile_dir().is_some_and(|home| git.starts_with(home));
+        if per_user {
+            // Per-user Git (as on the machine this was written on): it cannot
+            // run in the AppContainer, by design, and must say why (the same
+            // case `git_runs_inside_appcontainer` covers). CI installs Git
+            // for all users, and its evidence script requires the git lines,
+            // so this branch cannot stand in for them there.
+            println!("APPCONTAINER_PROBE git is a per-user install; checked that it is refused with the reason");
+            assert_ne!(ver.exit_code, Some(0), "per-user git unexpectedly ran: {}", text(&ver.stdout));
+            assert!(text(&ver.stderr).contains("user folder"), "{}", text(&ver.stderr));
+        } else {
+            probe(&cmd(&["git", "--version"]), &ver);
+            let p = cmd(&["git", "--exec-path"]);
+            probe(&p, &launch(p.clone()).await);
+        }
+        let top_cmd = cmd(&["git", "rev-parse", "--show-toplevel"]);
+        let top = if per_user { None } else { Some(launch(top_cmd.clone()).await) };
+        if let Some(top) = &top {
+            probe(&top_cmd, top);
+        }
+        let cd_cmd = cmd(&["cmd.exe", "/D", "/C", "cd"]);
+        let cd = launch(cd_cmd.clone()).await;
+        probe(&cd_cmd, &cd);
+
+        assert!(failures.is_empty(), "inside the AppContainer: {:#?}", failures);
+        let want = norm(&ws.to_string_lossy());
+        if let Some(top) = &top {
+            assert!(text(&ver.stdout).starts_with("git version "), "{}", text(&ver.stdout));
+            assert_eq!(norm(&text(&top.stdout)), want, "git's working-directory lookup inside the AppContainer");
+        }
+        assert_eq!(norm(&text(&cd.stdout)), want, "cmd's working directory inside the AppContainer");
+    }
+
+    /// Run inside the AppContainer by `appcontainer_git_and_cwd_probe` (does
+    /// nothing elsewhere). Prints the result of each Win32 call git for
+    /// Windows makes to find its working directory: GetCurrentDirectoryW,
+    /// then GetFinalPathNameByHandleW on the folder (which asks the mount
+    /// point manager for the drive letter), then its fallback
+    /// GetLongPathNameW (which lists every parent folder). Also tries to
+    /// open the mount point manager itself.
+    #[test]
+    #[ignore = "helper; run inside the AppContainer by appcontainer_git_and_cwd_probe"]
+    fn cwd_syscall_probe_helper() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        if !Path::new(MARKER).exists() {
+            return;
+        }
+        extern "system" {
+            fn GetFinalPathNameByHandleW(h: *mut std::ffi::c_void, buf: *mut u16, len: u32, flags: u32) -> u32;
+            fn GetLongPathNameW(short: *const u16, long: *mut u16, len: u32) -> u32;
+        }
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let last = || std::io::Error::last_os_error();
+        let cwd = std::env::current_dir();
+        println!("CWD_PROBE GetCurrentDirectoryW -> {:?}", cwd);
+        let cwd = cwd.unwrap();
+        // As git's mingw_getcwd opens it: no access rights, backup semantics.
+        let dir = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&cwd);
+        println!("CWD_PROBE CreateFileW(cwd, access 0, backup semantics) -> {:?}", dir.as_ref().map(|_| "ok"));
+        if let Ok(dir) = &dir {
+            for (flag, name) in [(0u32, "VOLUME_NAME_DOS"), (1, "VOLUME_NAME_GUID"), (2, "VOLUME_NAME_NT")] {
+                let mut buf = vec![0u16; 1024];
+                let n = unsafe { GetFinalPathNameByHandleW(dir.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, flag) };
+                if n == 0 || n as usize >= buf.len() {
+                    println!("CWD_PROBE GetFinalPathNameByHandleW({}) -> Err({})", name, last());
+                } else {
+                    println!("CWD_PROBE GetFinalPathNameByHandleW({}) -> Ok({})", name, String::from_utf16_lossy(&buf[..n as usize]));
+                }
+            }
+        }
+        let w: Vec<u16> = cwd.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || n as usize >= buf.len() {
+            println!("CWD_PROBE GetLongPathNameW(cwd) -> Err({})", last());
+        } else {
+            println!("CWD_PROBE GetLongPathNameW(cwd) -> Ok({})", String::from_utf16_lossy(&buf[..n as usize]));
+        }
+        let mpm = std::fs::OpenOptions::new().access_mode(0).open(r"\\.\MountPointManager");
+        println!(r"CWD_PROBE open \\.\MountPointManager (access 0) -> {:?}", mpm.map(|_| "ok"));
+        println!("CWD_PROBE done");
+    }
+}
