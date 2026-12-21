@@ -3,8 +3,9 @@
 // The gateway requires `Authorization: Bearer <token>` on every /api and
 // /v1 route (loopback alone is not authentication — any website could POST
 // to 127.0.0.1). The gateway no longer hands its root token to whoever asks.
-// Instead this browser pairs once: the gateway prints a one-time link
-// (`http://127.0.0.1:7700/#pair=...`, or run `harnessd pair` for a new one),
+// Instead this browser pairs once: on first start (no browser signed in yet)
+// the gateway prints a one-time link (`http://127.0.0.1:7700/#pair=...`);
+// any other time, run `harnessd pair` for a new one,
 // and opening it trades the code for an owner session that can be removed
 // later. The code sits in the URL fragment, so it is never sent to a server
 // in a request line or Referer; it is cleared from the address bar at once.
@@ -56,7 +57,11 @@ async function pair(code: string): Promise<string | null> {
     })
     if (!res.ok) {
       showBanner(
-        'That sign-in link did not work: it was already used or has expired. Run "harnessd pair" in a terminal for a new one.',
+        res.status === 429
+          ? 'Too many sign-in attempts with links that do not work. Run "harnessd pair" in a terminal; a new link works right away.'
+          : res.status === 403
+            ? 'Sign-in links work only in a browser on the computer running Harness. Run "harnessd pair" there.'
+            : 'That sign-in link did not work: it was already used, has expired, or was cut short. Run "harnessd pair" in a terminal for a new one.',
       )
       return null
     }

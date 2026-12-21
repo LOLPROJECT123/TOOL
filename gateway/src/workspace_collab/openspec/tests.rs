@@ -171,6 +171,9 @@ async fn create_response_has_no_code() {
     assert!(!body.contains(&code), "approval code leaked to the creator: {body}");
     assert!(!body.to_lowercase().contains("\"code\""), "{body}");
     assert_eq!(j(&body)["approval_status"], "waiting");
+    // The approvals list shows who asked: server-derived, the owner here.
+    let listed = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == approval_id).unwrap();
+    assert_eq!(listed["requested_by"], "owner", "{listed}");
     for path in ["/api/openspec/changes", "/api/openspec/changes/add-retry"] {
         let (_, b) = call(&e, "GET", path, ROOT, None).await;
         assert!(!b.contains(&code), "code leaked by {path}: {b}");

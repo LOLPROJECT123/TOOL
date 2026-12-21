@@ -455,6 +455,24 @@ impl Database {
         if !has_consumed {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")?;
         }
+        // Approvals are bound to the server-derived requester (part of the
+        // action hash since "approval-v2"). Rows from before cannot be
+        // matched to a requester, so on upgrade they fail closed: pending
+        // ones are expired (ask again), and approved ones are marked used
+        // (an older build ran them when the code was entered).
+        let has_requested_by: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'")?
+            .exists([])?;
+        if !has_requested_by {
+            conn.execute_batch(
+                "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+                 UPDATE approvals SET status = 'expired' WHERE status = 'pending';",
+            )?;
+            conn.execute(
+                "UPDATE approvals SET consumed_at = ?1 WHERE status = 'approved' AND consumed_at IS NULL",
+                params![Utc::now().to_rfc3339()],
+            )?;
+        }
         crate::principal::migrate(&conn)?;
         crate::workspace_collab::openspec::migrate(&conn)?;
         model_files::migrate(&conn)?;
@@ -1152,15 +1170,29 @@ impl Database {
         code: &str,
         expires_at: &str,
     ) -> Result<serde_json::Value> {
+        self.create_approval_row(session_id, action_summary, action_hash, risk_level, code, expires_at, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_approval_row(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        code: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let action_summary = crate::sandbox::redact_persisted(action_summary);
         let action_summary = action_summary.as_str();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8)",
-            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash],
+            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash, requested_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8, ?9)",
+            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash, requested_by],
         )?;
         // The secret code is deliberately NOT in the returned value: callers
         // hand this record back to requesters. The owner reads codes only
@@ -1172,6 +1204,7 @@ impl Database {
             "risk_level": risk_level,
             "status": "pending",
             "decided_by": null,
+            "requested_by": requested_by,
             "expires_at": expires_at,
             "created_at": now
         }))
@@ -1201,6 +1234,33 @@ impl Database {
         risk_level: &str,
         expires_at: &str,
     ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, None)
+    }
+
+    /// `create_pending_bound_approval` that also records the server-derived
+    /// requester (`owner` / `agent:<id>`, shown in `list_approvals` and the
+    /// inbox). The binding itself is the action hash, which includes it.
+    pub fn create_pending_requested_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: &str,
+    ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, Some(requested_by))
+    }
+
+    fn create_pending_inner(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(serde_json::Value, String)> {
         let code = {
             let conn = self.conn.lock().unwrap();
             let mut code = new_approval_code();
@@ -1217,8 +1277,15 @@ impl Database {
             }
             code
         };
-        let public =
-            self.create_bound_approval(session_id, action_summary, action_hash, risk_level, &code, expires_at)?;
+        let public = self.create_approval_row(
+            session_id,
+            action_summary,
+            action_hash,
+            risk_level,
+            &code,
+            expires_at,
+            requested_by,
+        )?;
         Ok((public, code))
     }
 
@@ -1387,7 +1454,7 @@ impl Database {
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at, requested_by
              FROM approvals ORDER BY created_at DESC LIMIT 50",
         )?;
         let rows = stmt
@@ -1402,7 +1469,11 @@ impl Database {
                     "decided_by": r.get::<_, Option<String>>(6)?,
                     "expires_at": r.get::<_, String>(7)?,
                     "created_at": r.get::<_, String>(8)?,
-                    "consumed_at": r.get::<_, Option<String>>(9)?
+                    "consumed_at": r.get::<_, Option<String>>(9)?,
+                    // Server-derived requester the approval is bound to
+                    // (`owner` / `agent:<id>`); null for approvals not made
+                    // by the tool sandbox.
+                    "requested_by": r.get::<_, Option<String>>(10)?
                 }))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
