@@ -55,7 +55,11 @@ fn state_for(data_dir: &Path) -> crate::api::AppState {
         offline: crate::offline::OfflineState::default(),
         engine: crate::harness_engine::EngineRuntimeState::default(),
         ecosystem: crate::local_engines::EcosystemState::default(),
-    };
+    }
+}
+
+fn app_for(data_dir: &Path) -> (Database, Router) {
+    let state = state_for(data_dir);
     let db = state.db.clone();
     (db, crate::api::build_router(state))
 }
