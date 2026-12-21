@@ -94,9 +94,12 @@ fn approval(e: &Env, session: &str, summary: &str, risk: &str, minutes: i64) -> 
     (rec["id"].as_str().unwrap().to_string(), code)
 }
 
+/// Read directly: `list_approvals` holds only the newest 50.
 fn status_of(e: &Env, id: &str) -> (String, Option<String>) {
-    let a = e.state.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == id).unwrap();
-    (a["status"].as_str().unwrap().to_string(), a["decided_by"].as_str().map(String::from))
+    e.state
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT status, decided_by FROM approvals WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))?))
+        .unwrap()
 }
 
 fn failures(e: &Env) -> i64 {
@@ -491,8 +494,8 @@ async fn expired_approval_is_refused() {
             Ok(())
         })
         .unwrap();
-    let snap = e.state.inbox.snapshot(&e.state.db);
-    let h2 = snap.needs_you.iter().find(|c| c.id == id).unwrap().payload_hash.clone();
+    let row = e.state.db.get_pending_approval(&id).unwrap().unwrap();
+    let h2 = e.state.inbox.approval_card(&row).payload_hash;
     assert_ne!(h, h2);
     assert!(list(&e, &tok).await.is_empty());
     let (st, resp) = decide(&e, &tok, &id, json!({ "payload_hash": h2, "code": code, "decision": "approved" })).await;
@@ -643,6 +646,141 @@ async fn redacted_summary_is_approved_only_on_this_computer() {
     let shown = cards.iter().find(|c| c["id"] == id.as_str()).unwrap()["summary"].as_str().unwrap().to_string();
     assert!(!shown.contains(&secret) && shown.contains("[REDACTED"), "{shown}");
     approve_refused_then_deny(&e, &tok, &id, &code).await;
+}
+
+/// Ask for an approval the way a client does: through `/api/sandbox/exec`
+/// (owner token). Returns (approval id, code, stored summary).
+async fn sandbox_approval(e: &Env, session: &str, tool: &str, command: &str) -> (String, String, String) {
+    sandbox_approval_with(e, session, tool, json!({ "command": command })).await
+}
+
+/// `payload` is `{"command": ...}` or `{"args": {...}}`. `untrusted` makes
+/// every call need an approval (a read-only `echo` would otherwise run).
+async fn sandbox_approval_with(e: &Env, session: &str, tool: &str, payload: Value) -> (String, String, String) {
+    let mut body = json!({
+        "session_id": session,
+        "actor": "owner",
+        "tool_name": tool,
+        "source_trust": "user",
+        "sandbox_mode": "workspace_write",
+        "approval_policy": "untrusted",
+    });
+    for (k, v) in payload.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    let (st, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let v = j(&resp);
+    assert_eq!(v["status"], "approval_required", "{resp}");
+    let id = v["approval"]["id"].as_str().unwrap().to_string();
+    let (code, summary): (String, String) = e
+        .state
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT code, action_summary FROM approvals WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))?))
+        .unwrap();
+    (id, code, summary)
+}
+
+/// Guard: a secret is redacted when the approval is CREATED, so the stored
+/// summary already holds `[REDACTED...]` and shows "exactly" on the phone;
+/// the phone must still refuse to approve it.
+#[tokio::test]
+async fn secret_redacted_at_creation_is_approved_only_on_this_computer() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let token = "ghp_PHONEabcdefghijklmnopqrstuvwxyz0123";
+    let (id, code, stored) = sandbox_approval(&e, "s1", "shell_exec", &format!("echo {token}")).await;
+    assert!(stored.contains("[REDACTED") && !stored.contains(token), "{stored}");
+    // The old check alone (exact display) would have let it through.
+    assert!(phone_text(&stored).1, "precondition: shown exactly");
+    approve_refused_then_deny(&e, &tok, &id, &code).await;
+}
+
+/// Guard: file_write / file_edit summaries show only a path, sizes and a
+/// hash of the content, so the phone cannot approve them.
+#[tokio::test]
+async fn file_write_and_edit_are_approved_only_on_this_computer() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let (id, code, stored) = sandbox_approval(&e, "s1", "file_write", "notes.txt the content you cannot see").await;
+    assert!(stored.starts_with("file_write (") && stored.contains("sha256") && !stored.contains("cannot see"), "{stored}");
+    assert!(phone_text(&stored).1, "precondition: shown exactly");
+    approve_refused_then_deny(&e, &tok, &id, &code).await;
+
+    let edit = json!({ "args": { "path": "notes.txt", "old_string": "a", "new_string": "rm -rf ~" } });
+    let (id, code, stored) = sandbox_approval_with(&e, "s1", "file_edit", edit).await;
+    assert!(stored.starts_with("file_edit (") && !stored.contains("rm -rf"), "{stored}");
+    approve_refused_then_deny(&e, &tok, &id, &code).await;
+
+    // A shell command whose text happens to say file_write is still shown
+    // whole and stays approvable.
+    let (id, code, _) = sandbox_approval(&e, "s1", "shell_exec", "echo file_write").await;
+    let h = hash_in(&list(&e, &tok).await, &id);
+    let (st, resp) = decide(&e, &tok, &id, json!({ "payload_hash": h, "code": code, "decision": "approved" })).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+}
+
+/// Guard: agents playbook approvals name the action but not the draft.
+#[tokio::test]
+async fn agents_playbook_approvals_are_approved_only_on_this_computer() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let (id, code) = approval(&e, AGENTS_INBOX_SESSION, "Send drafted message reply to 'bob'", "high", 10);
+    approve_refused_then_deny(&e, &tok, &id, &code).await;
+}
+
+/// Guard: list and decide read pending approvals directly. With more than
+/// 50 newer approvals (the old newest-50 cap), the oldest pending one is
+/// still listed and can still be decided.
+#[tokio::test]
+async fn an_older_pending_approval_is_never_hidden() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let (oldest, code) = approval(&e, "s1", "shell_exec: echo oldest", "low", 10);
+    for i in 0..60 {
+        approval(&e, "s1", &format!("shell_exec: echo newer {i}"), "low", 10);
+    }
+    let cards = list(&e, &tok).await;
+    assert_eq!(cards.len(), 61);
+    let h = hash_in(&cards, &oldest);
+    let (st, resp) = decide(&e, &tok, &oldest, json!({ "payload_hash": h, "code": code, "decision": "approved" })).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(status_of(&e, &oldest).0, "approved");
+    // The desktop inbox lists it too.
+    let (oldest2, _) = {
+        let exp = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+        let (rec, code) = e.state.db.create_pending_approval("s1", "shell_exec: echo second", "low", &exp).unwrap();
+        (rec["id"].as_str().unwrap().to_string(), code)
+    };
+    for i in 0..55 {
+        approval(&e, "s1", &format!("shell_exec: echo more {i}"), "low", 10);
+    }
+    assert!(e.state.inbox.snapshot(&e.state.db).needs_you.iter().any(|c| c.id == oldest2));
+}
+
+/// The card shows the chat (id and title) and, for sandbox commands, the
+/// workspace folder name, never its full path.
+#[tokio::test]
+async fn cards_show_session_and_workspace_without_full_paths() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let chat = e.state.db.create_session("Fix the build", "local_only", "local-echo", "local_builtin", "Auto", "Simple", "native").unwrap();
+    let (id, _, _) = sandbox_approval(&e, &chat.id, "shell_exec", "echo hi").await;
+    let (other, _) = approval(&e, "egress-manifest", "Egress key use 'x'", "high", 10);
+    let (st, body) = call(&e.app, "GET", "/api/phone/approvals", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cards = j(&body)["approvals"].as_array().unwrap().clone();
+    let card = cards.iter().find(|c| c["id"] == id.as_str()).unwrap();
+    assert_eq!(card["session"]["id"], chat.id.as_str());
+    assert_eq!(card["session"]["title"], "Fix the build");
+    assert_eq!(card["workspace"], "workspace");
+    let card = cards.iter().find(|c| c["id"] == other.as_str()).unwrap();
+    assert_eq!(card["session"]["id"], "egress-manifest");
+    assert!(card["session"]["title"].is_null() && card["workspace"].is_null(), "{card}");
+    // No part of the data folder path above the workspace is sent.
+    let data_dir = e.state.config.data_dir.to_string_lossy().to_string();
+    let parent = e.state.config.data_dir.file_name().unwrap().to_string_lossy().to_string();
+    assert!(!body.contains(&data_dir) && !body.contains(&data_dir.replace('\\', "\\\\")) && !body.contains(&parent), "{body}");
 }
 
 /// Guard: characters that hide or reorder text (newlines, bidi overrides

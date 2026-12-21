@@ -224,6 +224,13 @@ pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> Stri
     ])
 }
 
+/// The workspace folder's own name (no parent folders), as shown on
+/// approval cards.
+pub fn workspace_label(workspace_dir: &Path) -> String {
+    let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    ws.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "?".into())
+}
+
 /// What may be persisted (audit log, approvals, daemon log) for a request.
 /// A `file_write` payload is never persisted: only its path, size and hash.
 fn persisted_command(req: &ToolExecRequest) -> String {
@@ -1563,6 +1570,12 @@ pub async fn execute_sandboxed_tool_granted(
                 risk,
                 &expires,
             )?;
+            // #100: where it would run, for the phone card. The folder name
+            // only ("workspace", or an agent worktree's task id), never the
+            // full path, which holds the user's home folder.
+            if let Some(id) = approval["id"].as_str() {
+                db.set_approval_workspace(id, &workspace_label(workspace_dir))?;
+            }
             // Approval separation: the code goes ONLY to the owner channel
             // (authenticated approvals inbox / daemon log), never back to the
             // requesting agent/tool caller, who could otherwise self-approve.
