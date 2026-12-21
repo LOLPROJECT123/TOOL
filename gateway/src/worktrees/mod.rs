@@ -279,7 +279,8 @@ fn hardened_git_ctx(run_dir: &Path, ctx_dirs: &[&Path]) -> Result<(Command, Vec<
 }
 
 /// `hardened_git_ctx` for a command whose config context is `dir` itself.
-fn hardened_git(dir: &Path) -> Result<Command> {
+/// Also used by the egress handoff file list (#37).
+pub(crate) fn hardened_git(dir: &Path) -> Result<Command> {
     hardened_git_ctx(dir, &[dir]).map(|(c, _)| c)
 }
 
