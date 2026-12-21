@@ -88,6 +88,7 @@ pub fn build_router(state: AppState) -> Router {
         // Server-derived identity: pairing, agent tokens, revocation.
         .merge(crate::principal::routes())
         .merge(crate::sandbox::lifecycle::routes())
+        .merge(crate::agents::external::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
