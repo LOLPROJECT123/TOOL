@@ -331,27 +331,25 @@ mod windows {
 
 /// Linux (bubblewrap) and macOS (Seatbelt) evidence for `RunOptions`.
 ///
-/// NEVER COMPILED OR RUN: written on Windows, where `cfg(unix)` code is not
-/// built. `gateway/scripts/verify-sandbox-unix.sh` runs these with
-/// `HARNESS_REQUIRE_UNIX_SANDBOX=1`, which turns a missing sandbox tool
-/// (bwrap / sandbox-exec) into a failure instead of a skip.
+/// Run in CI on Ubuntu (bubblewrap) and macOS arm64/Intel (Seatbelt) by
+/// `.github/scripts/sandbox-evidence.sh` (group "RunOptions", at least 7
+/// must pass) with `HARNESS_REQUIRE_SANDBOX=1`, which turns a missing
+/// sandbox into a failure instead of a skip. `gateway/scripts/
+/// verify-sandbox-unix.sh` does the same on a local machine.
 #[cfg(unix)]
 mod unix {
     use super::*;
 
-    /// The OS sandbox tier for these tests. Without one: panic when proof
-    /// was asked for, otherwise a loud skip.
+    /// The OS sandbox tier for these tests (bubblewrap that can actually
+    /// create a sandbox, or Seatbelt). Without one: panic when CI requires
+    /// the sandbox (HARNESS_REQUIRE_SANDBOX / HARNESS_REQUIRE_UNIX_SANDBOX),
+    /// otherwise a loud SKIPPED line, which the evidence script fails on.
     pub(crate) fn unix_tier(test: &str) -> Option<SandboxTier> {
-        let t = active_sandbox_tier();
-        let expected = if cfg!(target_os = "macos") { SandboxTier::MacosSeatbelt } else { SandboxTier::LinuxBubblewrap };
-        if t.tier == expected {
-            return Some(t.tier);
+        if real_sandbox_or_skip(test) {
+            expected_os_tier_for_test()
+        } else {
+            None
         }
-        if std::env::var("HARNESS_REQUIRE_UNIX_SANDBOX").is_ok() {
-            panic!("{test}: expected {:?} but the active tier is {:?} ({}). Install bubblewrap (Linux) or run on macOS with /usr/bin/sandbox-exec.", expected, t.tier, t.notes);
-        }
-        eprintln!("SKIPPED {test}: no OS sandbox ({:?}); set HARNESS_REQUIRE_UNIX_SANDBOX=1 to make this a failure", t.tier);
-        None
     }
 
     /// Live processes whose full command line contains `pat` (pgrep -f).

@@ -610,8 +610,7 @@ async fn pairing_is_single_use_and_expires() {
 #[tokio::test]
 async fn real_sandbox_cannot_read_data_dir_token() {
     let tier = crate::sandbox::active_sandbox_tier();
-    if !tier.filesystem_confined {
-        eprintln!("SKIPPED: no OS sandbox on this host ({:?})", tier.tier);
+    if !crate::sandbox::real_sandbox_or_skip("real_sandbox_cannot_read_data_dir_token") {
         return;
     }
     let e = env();
@@ -638,8 +637,11 @@ async fn real_sandbox_cannot_read_data_dir_token() {
     std::os::unix::fs::symlink(&e.data_dir, &link).unwrap();
     #[cfg(windows)]
     let (cmd, control): (&str, Vec<&str>) = ("findstr -s rootSENTINEL auth-token", vec!["findstr", "-s", "rootSENTINEL", "auth-token"]);
-    #[cfg(not(windows))]
+    // BSD grep (macOS) follows symbolic links under -R only with -S.
+    #[cfg(all(unix, not(target_os = "macos")))]
     let (cmd, control): (&str, Vec<&str>) = ("grep -R rootSENTINEL .", vec!["grep", "-R", "rootSENTINEL", "."]);
+    #[cfg(target_os = "macos")]
+    let (cmd, control): (&str, Vec<&str>) = ("grep -R -S rootSENTINEL .", vec!["grep", "-R", "-S", "rootSENTINEL", "."]);
 
     let out = std::process::Command::new(control[0]).args(&control[1..]).current_dir(&ws).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains(ROOT), "control run (no sandbox) should read the token");

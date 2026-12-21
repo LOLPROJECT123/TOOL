@@ -29,14 +29,11 @@ fn label_sandboxed() {
     }
 }
 
+/// True when this host's real OS sandbox works (bubblewrap that can create
+/// a sandbox, Seatbelt, AppContainer). Otherwise a loud SKIPPED line, or a
+/// panic when CI requires the sandbox (HARNESS_REQUIRE_SANDBOX=1).
 fn real_sandbox() -> bool {
-    let ok = active_sandbox_tier().filesystem_confined;
-    if !ok {
-        // verify-sandbox-unix.sh sets this: a missing sandbox is a failure there.
-        assert!(std::env::var("HARNESS_REQUIRE_UNIX_SANDBOX").is_err(), "no OS sandbox on this host, but proof was required");
-        eprintln!("SKIPPED: no OS sandbox on this host");
-    }
-    ok
+    crate::sandbox::real_sandbox_or_skip("sandbox::lifecycle::tests")
 }
 
 fn env() -> Env {
@@ -122,12 +119,15 @@ async fn owner_approve(e: &Env, approval_id: &str) {
     assert_eq!(st, StatusCode::OK, "{body}");
 }
 
-/// A command that prints and exits.
+/// A command that prints and exits, and is not on the read-only allowlist
+/// (`is_safe_readonly_command`), so it needs the owner's approval in
+/// workspace_write. (`echo` is on that list: it started without approval,
+/// which is why the first Linux/macOS CI run failed these tests.)
 fn quick_argv() -> Vec<String> {
     if cfg!(target_os = "windows") {
         vec!["hostname".into()]
     } else {
-        vec!["echo".into(), "bg-ok".into()]
+        vec!["printf".into(), "bg-ok".into()]
     }
 }
 
@@ -146,8 +146,8 @@ fn long_argv(marker: u32) -> Vec<String> {
     }
 }
 
-/// Live processes running `sleep <1_900_000 + marker>` (pgrep -f). Never
-/// compiled or run yet (written on Windows).
+/// Live processes running `sleep <1_900_000 + marker>` (pgrep -f). Under
+/// bwrap this also counts bwrap itself, whose command line names the sleep.
 #[cfg(unix)]
 fn count_sleepers_with(marker: u32) -> usize {
     let out = std::process::Command::new("pgrep")
