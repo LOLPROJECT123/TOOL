@@ -431,7 +431,7 @@ fn write_status_mirror(dir: &Path, row: &ChangeRow) -> SResult<()> {
     write_atomic(dir, "status.json", serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes())
 }
 
-fn open_approval(db: &Database, ws_canon: &str, row_session: &str, id: &str, title: &str, sha: &str) -> SResult<String> {
+fn open_approval(db: &Database, ws_canon: &str, row_session: &str, id: &str, title: &str, sha: &str, requested_by: &str) -> SResult<String> {
     let hash = apply_action_hash(ws_canon, row_session, id, sha);
     let expires = (Utc::now() + chrono::Duration::hours(APPROVAL_TTL_HOURS)).to_rfc3339();
     let summary = format!(
@@ -443,7 +443,7 @@ fn open_approval(db: &Database, ws_canon: &str, row_session: &str, id: &str, tit
     // The code is dropped here on purpose: the owner reads it from the
     // approvals list (`GET /api/approvals`); the creator never gets it.
     let (public, _code) = db
-        .create_pending_bound_approval(row_session, &summary, Some(&hash), OPENSPEC_RISK, &expires)
+        .create_pending_requested_approval(row_session, &summary, Some(&hash), OPENSPEC_RISK, &expires, requested_by)
         .map_err(internal)?;
     public["id"].as_str().map(str::to_string).ok_or_else(|| internal("approval has no id"))
 }
@@ -463,7 +463,7 @@ pub struct CreateReq {
     pub tasks: Vec<String>,
 }
 
-pub fn create_change(db: &Database, ws: &Path, actor: &str, req: &CreateReq) -> SResult<ChangeRow> {
+pub fn create_change(db: &Database, ws: &Path, actor: &str, requested_by: &str, req: &CreateReq) -> SResult<ChangeRow> {
     let id = req.change_id.as_str();
     validate_change_id(id)?;
     one_line("title", &req.title, MAX_TITLE)?;
@@ -516,7 +516,7 @@ pub fn create_change(db: &Database, ws: &Path, actor: &str, req: &CreateReq) -> 
     write_atomic(&dir, "tasks.md", tasks.as_bytes())?;
     let sha = content_sha256(proposal.as_bytes(), tasks.as_bytes());
 
-    let approval_id = open_approval(db, &ws_canon, &req.session_id, id, req.title.trim(), &sha)?;
+    let approval_id = open_approval(db, &ws_canon, &req.session_id, id, req.title.trim(), &sha, requested_by)?;
     let now = Utc::now().to_rfc3339();
     let row = ChangeRow {
         change_id: id.to_string(),
@@ -585,7 +585,7 @@ pub fn read_change(db: &Database, ws: &Path, id: &str) -> SResult<Value> {
 /// after the last request was denied or expired, or when the files no
 /// longer match the text the current request (waiting or approved) is
 /// bound to; that request is retired so it can never be used.
-pub fn renew_approval(db: &Database, ws: &Path, actor: &str, id: &str) -> SResult<ChangeRow> {
+pub fn renew_approval(db: &Database, ws: &Path, actor: &str, requested_by: &str, id: &str) -> SResult<ChangeRow> {
     validate_change_id(id)?;
     let row = require_row(db, id)?;
     if row.state != "proposed" {
@@ -618,7 +618,7 @@ pub fn renew_approval(db: &Database, ws: &Path, actor: &str, id: &str) -> SResul
             ))
         }
     }
-    let approval_id = open_approval(db, &ws_canon, &row.session_id, id, &row.title, &sha)?;
+    let approval_id = open_approval(db, &ws_canon, &row.session_id, id, &row.title, &sha, requested_by)?;
     let now = Utc::now().to_rfc3339();
     let n = db
         .with_conn(|c| {
@@ -819,7 +819,7 @@ async fn create_handler(
     State(state): State<crate::api::AppState>,
     Json(req): Json<CreateReq>,
 ) -> Response {
-    let r = create_change(&state.db, &workspace(&state), &p.label(), &req).map(|row| {
+    let r = create_change(&state.db, &workspace(&state), &p.label(), &p.binding_actor(), &req).map(|row| {
         let mut v = with_status(&state.db, row);
         v["note"] = json!("Waiting for the owner's approval in the approvals list. 'Mark as applied' only records the state; it runs no tasks.");
         v
@@ -836,7 +836,7 @@ async fn renew_handler(
     State(state): State<crate::api::AppState>,
     AxPath(id): AxPath<String>,
 ) -> Response {
-    let r = renew_approval(&state.db, &workspace(&state), &p.label(), &id).map(|row| with_status(&state.db, row));
+    let r = renew_approval(&state.db, &workspace(&state), &p.label(), &p.binding_actor(), &id).map(|row| with_status(&state.db, row));
     respond(r, StatusCode::OK)
 }
 
