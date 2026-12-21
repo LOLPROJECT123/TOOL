@@ -1339,11 +1339,17 @@ impl Database {
             return record_failure(&conn);
         }
 
-        let bound_elsewhere = match (binding, hash_binding) {
-            (_, Some((s, h))) => s != session_id || stored_hash.as_deref() != Some(h),
-            (Some(b), None) => b.session_id != session_id || b.action_summary != action_summary,
-            (None, None) => false,
-        };
+        // OpenSpec approvals are approved only through the OpenSpec decide
+        // route, which checks the text the owner was shown (#87). Denying
+        // by code still works here.
+        let openspec_approve =
+            risk_level == crate::workspace_collab::openspec::OPENSPEC_RISK && decision != "denied";
+        let bound_elsewhere = openspec_approve
+            || match (binding, hash_binding) {
+                (_, Some((s, h))) => s != session_id || stored_hash.as_deref() != Some(h),
+                (Some(b), None) => b.session_id != session_id || b.action_summary != action_summary,
+                (None, None) => false,
+            };
         {
             if bound_elsewhere {
                 return Ok(ApprovalOutcome::BoundElsewhere(serde_json::json!({

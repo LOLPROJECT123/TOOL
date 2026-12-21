@@ -9,8 +9,12 @@
 //! Approval: creating a change opens a normal pending approval in the
 //! owner's approvals list, bound (SHA-256) to this workspace, chat session,
 //! change id and the exact bytes of `proposal.md` + `tasks.md`. The code is
-//! never returned to whoever created the change; the owner decides through
-//! the existing `POST /api/approvals/{code}/decide`. "Mark as applied"
+//! never returned to whoever created the change. The owner approves through
+//! `POST /api/openspec/changes/{id}/decide` with the content hash of the
+//! text they were shown; it must equal the files now and the text the
+//! request is bound to. Approving by code (generic approvals route, inbox
+//! cards) is refused for these approvals in `Database::decide_approval`;
+//! denying by code still works. "Mark as applied"
 //! re-hashes the files and uses the approval up once
 //! (`consume_granted_approval`); an edit after the approval was requested,
 //! an approval for another change, or a sandbox approval does not match.
@@ -57,6 +61,11 @@ pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 pub const APPROVAL_TTL_HOURS: i64 = 24;
 
 const APPLY_DOMAIN: &str = "openspec-apply";
+/// `risk_level` of OpenSpec approvals. `Database::decide_approval` refuses
+/// to approve these by code (generic approvals route and inbox cards);
+/// they are approved only through `decide_change`, which checks the text
+/// the owner was shown.
+pub const OPENSPEC_RISK: &str = "openspec";
 
 /// Called from `Database::migrate`.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -434,7 +443,7 @@ fn open_approval(db: &Database, ws_canon: &str, row_session: &str, id: &str, tit
     // The code is dropped here on purpose: the owner reads it from the
     // approvals list (`GET /api/approvals`); the creator never gets it.
     let (public, _code) = db
-        .create_pending_bound_approval(row_session, &summary, Some(&hash), "medium", &expires)
+        .create_pending_bound_approval(row_session, &summary, Some(&hash), OPENSPEC_RISK, &expires)
         .map_err(internal)?;
     public["id"].as_str().map(str::to_string).ok_or_else(|| internal("approval has no id"))
 }
@@ -572,25 +581,43 @@ pub fn read_change(db: &Database, ws: &Path, id: &str) -> SResult<Value> {
     }))
 }
 
-/// Ask for a new approval after the last one was denied or expired. Binds
-/// it to the files as they are now.
+/// Ask for a new approval, bound to the files as they are now. Allowed
+/// after the last request was denied or expired, or when the files no
+/// longer match the text the current request (waiting or approved) is
+/// bound to; that request is retired so it can never be used.
 pub fn renew_approval(db: &Database, ws: &Path, actor: &str, id: &str) -> SResult<ChangeRow> {
     validate_change_id(id)?;
     let row = require_row(db, id)?;
     if row.state != "proposed" {
         return Err(err(StatusCode::CONFLICT, format!("This change is already {}.", row.state)));
     }
-    let st = approval_status(db, row.approval_id.as_deref());
-    if !matches!(st.as_str(), "denied" | "expired" | "none") {
-        return Err(err(
-            StatusCode::CONFLICT,
-            format!("The current approval request is {}. A new one can be requested only after it is denied or expires.", st),
-        ));
-    }
     let ws_canon = workspace_canon(ws)?;
     let dir = change_dir(ws, id)?;
     let (p, t) = read_change_files(&dir)?;
     let sha = content_sha256(&p, &t);
+    let st = approval_status(db, row.approval_id.as_deref());
+    let changed = sha != row.content_sha256;
+    match st.as_str() {
+        "denied" | "expired" | "none" => {}
+        "waiting" | "approved" if changed => {
+            // Retire the old request: it is bound to text nobody can see any more.
+            if let Some(old) = row.approval_id.as_deref() {
+                db.with_conn(|c| {
+                    Ok(c.execute(
+                        "UPDATE approvals SET status = 'expired' WHERE id = ?1 AND consumed_at IS NULL AND status IN ('pending', 'approved')",
+                        params![old],
+                    )?)
+                })
+                .map_err(internal)?;
+            }
+        }
+        _ => {
+            return Err(err(
+                StatusCode::CONFLICT,
+                format!("The current approval request is {} and the files have not changed, so there is nothing new to approve.", st),
+            ))
+        }
+    }
     let approval_id = open_approval(db, &ws_canon, &row.session_id, id, &row.title, &sha)?;
     let now = Utc::now().to_rfc3339();
     let n = db
@@ -608,6 +635,64 @@ pub fn renew_approval(db: &Database, ws: &Path, actor: &str, id: &str) -> SResul
     write_status_mirror(&dir, &row)?;
     audit(db, &row.session_id, actor, "openspec.renew", id, row.approval_id.as_deref(), None, "renewed", "new approval requested");
     Ok(row)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecideReq {
+    /// "approved" or "denied".
+    pub decision: String,
+    /// The content hash of the text the owner was shown (from GET one
+    /// change). Required to approve.
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+}
+
+/// The owner approves or denies the waiting request. Approving needs the
+/// hash of the text the owner was shown, and it must equal both the files
+/// as they are now and the text the request is bound to; otherwise the
+/// owner would approve text they never saw.
+pub fn decide_change(db: &Database, ws: &Path, actor: &str, id: &str, req: &DecideReq) -> SResult<ChangeRow> {
+    validate_change_id(id)?;
+    if !matches!(req.decision.as_str(), "approved" | "denied") {
+        return Err(bad("decision must be 'approved' or 'denied'."));
+    }
+    let row = require_row(db, id)?;
+    if row.state != "proposed" {
+        return Err(err(StatusCode::CONFLICT, format!("This change is already {}.", row.state)));
+    }
+    let Some(approval_id) = row.approval_id.clone() else {
+        return Err(err(StatusCode::CONFLICT, "This change has no approval request. Ask for one first."));
+    };
+    if approval_status(db, Some(&approval_id)) != "waiting" {
+        return Err(err(StatusCode::CONFLICT, "This approval request is not waiting any more. Refresh to see its state."));
+    }
+    if req.decision == "approved" {
+        let dir = change_dir(ws, id)?;
+        let (p, t) = read_change_files(&dir)?;
+        let current = content_sha256(&p, &t);
+        let shown = req.content_sha256.as_deref().unwrap_or("");
+        if shown != current || current != row.content_sha256 {
+            audit(db, &row.session_id, actor, "openspec.decide", id, Some(&approval_id), None, "blocked", "shown text differs from current or requested text");
+            return Err(err(
+                StatusCode::CONFLICT,
+                "The text you are looking at is not the text this approval was requested for (the files changed). Nothing was approved. Reload the change, then ask for approval of the current text.",
+            ));
+        }
+    }
+    let n = db
+        .with_conn(|c| {
+            Ok(c.execute(
+                "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3 AND status = 'pending' AND risk_level = ?4 AND consumed_at IS NULL",
+                params![req.decision, actor, approval_id, OPENSPEC_RISK],
+            )?)
+        })
+        .map_err(internal)?;
+    if n != 1 {
+        return Err(err(StatusCode::CONFLICT, "This approval request is not waiting any more. Refresh to see its state."));
+    }
+    audit(db, &row.session_id, actor, "openspec.decide", id, Some(&approval_id), Some(actor), &req.decision, "owner decision");
+    require_row(db, id)
 }
 
 /// Record a change as applied. Needs the owner's approval for exactly
@@ -700,6 +785,7 @@ pub fn routes() -> Router<crate::api::AppState> {
         .route("/openspec/changes", get(list_handler).post(create_handler))
         .route("/openspec/changes/{id}", get(get_handler))
         .route("/openspec/changes/{id}/renew", post(renew_handler))
+        .route("/openspec/changes/{id}/decide", post(decide_handler))
         .route("/openspec/changes/{id}/apply", post(apply_handler))
         .route("/openspec/changes/{id}/archive", post(archive_handler))
 }
@@ -751,6 +837,16 @@ async fn renew_handler(
     AxPath(id): AxPath<String>,
 ) -> Response {
     let r = renew_approval(&state.db, &workspace(&state), &p.label(), &id).map(|row| with_status(&state.db, row));
+    respond(r, StatusCode::OK)
+}
+
+async fn decide_handler(
+    OwnerOnly(p): OwnerOnly,
+    State(state): State<crate::api::AppState>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<DecideReq>,
+) -> Response {
+    let r = decide_change(&state.db, &workspace(&state), &p.label(), &id, &req).map(|row| with_status(&state.db, row));
     respond(r, StatusCode::OK)
 }
 

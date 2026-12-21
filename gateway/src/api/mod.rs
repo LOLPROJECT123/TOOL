@@ -2400,8 +2400,13 @@ async fn decide_approval(
     let by = owner.label();
     match state.db.decide_approval(&code, &req.decision, &by, None) {
         Ok(crate::db::ApprovalOutcome::Decided(updated)) => Json(updated).into_response(),
-        // Not reachable without a binding; kept so the match stays exhaustive.
-        Ok(crate::db::ApprovalOutcome::NotFound) | Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
+        // Without a binding, only OpenSpec approvals come back BoundElsewhere.
+        Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Change proposals are approved from the Change proposals panel, which shows the exact text being approved. Nothing was approved; denying by code still works." })),
+        )
+            .into_response(),
+        Ok(crate::db::ApprovalOutcome::NotFound) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
         Ok(crate::db::ApprovalOutcome::LockedOut { retry_after_secs }) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(axum::http::header::RETRY_AFTER, retry_after_secs.to_string())],
