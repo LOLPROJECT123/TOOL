@@ -32,12 +32,12 @@ fn assume_sandboxed_host() {
     }
 }
 
-fn app_for(data_dir: &Path) -> (Database, Router) {
+fn state_for(data_dir: &Path) -> crate::api::AppState {
     let mut cfg = crate::config::GatewayConfig::default();
     cfg.data_dir = data_dir.to_path_buf();
     cfg.db_path = data_dir.join("harness.db");
     cfg.auth_token = ROOT.into();
-    let state = crate::api::AppState {
+    crate::api::AppState {
         db: Database::open(&cfg.db_path).unwrap(),
         durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
         superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
@@ -611,4 +611,36 @@ async fn hooks_and_filters_in_the_repo_do_not_run() {
     assert!(fa.join("f.txt").exists());
     assert!(!m_filter.exists(), "smudge filter ran during fork");
     assert!(!m_hook.exists(), "post-checkout hook ran during fork");
+}
+
+/// Guard: `OwnerOnly` on the handlers themselves (defense in depth behind
+/// the middleware allowlist). The routes are mounted without the auth
+/// middleware and the request carries an agent principal.
+#[tokio::test]
+async fn owner_only_handlers_refuse_agents_without_the_middleware() {
+    let e = env();
+    let (_, pa) = agent(&e.app, "alpha", "s1", CAPS).await;
+    let (tid, path) = owner_fork(&e.app, &pa).await;
+    let (_, pb) = agent(&e.app, "beta", "s2", CAPS).await;
+    let state = state_for(&e.data_dir);
+    let as_agent = crate::principal::Principal::Agent(crate::principal::AgentPrincipal {
+        id: pb.clone(),
+        agent_id: "beta".into(),
+        session_id: "s2".into(),
+        caps: vec![],
+        max_sandbox_mode: crate::sandbox::SandboxMode::ReadOnly,
+        expires_at: i64::MAX,
+    });
+    let bare: Router = Router::new().nest("/api", routes()).with_state(state);
+    for (m, uri, body) in [
+        ("POST", "/api/worktrees/agents/fork".to_string(), json!({"principal_id": pb}).to_string()),
+        ("GET", "/api/worktrees/agents".to_string(), String::new()),
+        ("DELETE", format!("/api/worktrees/agents/{}", tid), String::new()),
+    ] {
+        let mut req = Request::builder().method(m).uri(&uri).header("content-type", "application/json").body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(as_agent.clone());
+        let st = bare.clone().oneshot(req).await.unwrap().status();
+        assert_eq!(st, StatusCode::FORBIDDEN, "{m} {uri}");
+    }
+    assert!(path.exists() && row_for(&e.db, &pb).unwrap().is_none());
 }

@@ -19,6 +19,7 @@ import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
 import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
+import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -1513,6 +1514,7 @@ export default function App() {
               <TerminalAndSecurityView activeSessionId={activeSessionId} />
               <OpenSpecPanel activeSessionId={activeSessionId} />
               <CuratedMemoryPanel activeSessionId={activeSessionId} />
+              <AgentWorktreesPanel />
             </div>
           </div>
         )}
