@@ -19,10 +19,14 @@
 //! GateLog: an `intent` row is written before the command starts (nothing
 //! runs if that fails) and finished exactly once with the real outcome
 //! (`done` for a normal exit, `failed` for a stop, timeout, launch error or
-//! an aborted runner).
+//! an aborted runner). If that finish cannot be written (retried once, only
+//! while the row is still `intent`), the job shows `outcome_recorded:
+//! false` with the reason, an audit row `gatelog_unrecorded` is written and
+//! an error is logged; the row stays `intent` (unknown on replay).
 
 use super::{
-    active_sandbox_tier, agent_home_dir, approval_action_hash, authorize, persisted_command, redact_persisted,
+    active_sandbox_tier, agent_home_dir, approval_action_hash, authorize, finish_journal, persisted_command, redact_persisted,
+    GATELOG_UNRECORDED_NOTE,
     run_isolated_opts, validate_command_args_confined, validate_run_env, Authz, BgCommand, OutputTail, RunOptions,
     SandboxMode, SandboxTierInfo, ToolExecRequest, ApprovalPolicy,
 };
@@ -100,6 +104,9 @@ pub struct BgView {
     pub actor: String,
     pub gatelog_run_id: String,
     pub gatelog_step: Option<i64>,
+    /// `None` while running; `Some(false)` if GateLog could not record the
+    /// outcome (the reason then says so), `Some(true)` once it is recorded.
+    pub outcome_recorded: Option<bool>,
     pub reason: String,
     pub network: &'static str,
 }
@@ -268,31 +275,67 @@ struct FinishGuard {
     run_id: String,
     step: i64,
     armed: bool,
+    audit: AuditCtx,
 }
 
 impl FinishGuard {
-    fn finish(&mut self, state: &str, result: &Value) {
+    /// Close the GateLog row (once). On failure the error is logged
+    /// (`finish_journal`), an audit row `gatelog_unrecorded` is written, and
+    /// the returned note must be shown on the job: nothing may claim the
+    /// outcome was recorded.
+    fn finish(&mut self, state: &str, result: &Value) -> Result<(), String> {
         if !self.armed {
-            return;
+            return Ok(());
         }
         self.armed = false;
-        if let Err(e) = self.db.journal_finish(&self.run_id, self.step, state, &result.to_string()) {
-            tracing::warn!(error = %e, run_id = %self.run_id, step = self.step, "GateLog could not record a background command's outcome");
-        }
+        finish_journal(&self.db, &self.run_id, self.step, state, &result.to_string()).map_err(|e| {
+            let note = format!("{} ({})", GATELOG_UNRECORDED_NOTE, e);
+            let audit = &self.audit;
+            let _ = self.db.record_audit(
+                &audit.session_id,
+                &audit.actor,
+                BG_TOOL,
+                &audit.command,
+                &audit.mode,
+                None,
+                None,
+                "gatelog_unrecorded",
+                &format!("{} Background command {}, step {}#{}.", note, self.id, self.run_id, self.step),
+            );
+            note
+        })
     }
+}
+
+/// What the audit row for an unrecorded outcome names.
+struct AuditCtx {
+    session_id: String,
+    actor: String,
+    command: String,
+    mode: String,
+}
+
+/// Apply a finished state to the job, with `recorded` telling whether
+/// GateLog holds the outcome (`Err` carries the note to show).
+fn finish_view(j: &mut Job, recorded: &Result<(), String>) {
+    j.view.outcome_recorded = Some(recorded.is_ok());
+    if let Err(note) = recorded {
+        j.view.reason = if j.view.reason.is_empty() { note.clone() } else { format!("{} {}", j.view.reason, note) };
+    }
+    j.view.finished_at = Some(Utc::now().to_rfc3339());
+    j.finished = Some(Instant::now());
 }
 
 impl Drop for FinishGuard {
     fn drop(&mut self) {
         if self.armed {
-            let reason = "The background runner ended without recording an outcome (it panicked or was aborted). The command was stopped.";
-            self.finish("failed", &json!({ "status": "failed", "reason": reason }));
+            let reason = "The background runner ended without finishing normally (it panicked or was aborted). The command was stopped.";
+            let recorded = self.finish("failed", &json!({ "status": "failed", "reason": reason }));
             self.mgr.update(&self.id, |j| {
                 j.cancel.store(true, Ordering::SeqCst);
                 j.view.state = BgState::Failed;
                 j.view.reason = reason.into();
-                j.view.finished_at = Some(Utc::now().to_rfc3339());
-                j.finished = Some(Instant::now());
+                finish_view(j, &recorded);
             });
         }
     }
@@ -521,6 +564,7 @@ pub(crate) async fn spawn(
         actor: actor.clone(),
         gatelog_run_id: run_id.clone(),
         gatelog_step: None,
+        outcome_recorded: None,
         reason: String::new(),
         network: "none (not even localhost)",
     };
@@ -566,7 +610,15 @@ pub(crate) async fn spawn(
             return err(StatusCode::CONFLICT, reason);
         }
     };
-    let mut guard = FinishGuard { db: db.clone(), mgr: mgr.clone(), id: id.clone(), run_id, step, armed: true };
+    let mut guard = FinishGuard {
+        db: db.clone(),
+        mgr: mgr.clone(),
+        id: id.clone(),
+        run_id,
+        step,
+        armed: true,
+        audit: AuditCtx { session_id: session_id.clone(), actor: actor.clone(), command: audit_cmd.clone(), mode: mode_str.clone() },
+    };
     mgr.update(&id, |j| {
         j.view.state = BgState::Running;
         j.view.gatelog_step = Some(step);
@@ -618,15 +670,14 @@ pub(crate) async fn spawn(
             status,
             &reason,
         );
-        guard.finish(if state == BgState::Exited { "done" } else { "failed" }, &result);
+        let recorded = guard.finish(if state == BgState::Exited { "done" } else { "failed" }, &result);
         mgr2.update(&id, |j| {
             j.view.state = state;
             j.view.exit_code = exit_code;
             j.view.stdout = stdout;
             j.view.stderr = stderr;
             j.view.reason = reason;
-            j.view.finished_at = Some(Utc::now().to_rfc3339());
-            j.finished = Some(Instant::now());
+            finish_view(j, &recorded);
         });
     });
 
