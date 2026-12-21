@@ -270,6 +270,17 @@ pub async fn auth_middleware(
                 };
             }
         }
+        Principal::Device(device) => {
+            // Deny by default: phones reach only DEVICE_ROUTES, each with its scope.
+            let Some(route) = crate::principal::device_route(&method, &path) else {
+                return forbidden("Phone tokens can only see and decide approvals.");
+            };
+            if let Some(scope) = route.scope {
+                if !device.scopes.contains(&scope) {
+                    return forbidden("This phone does not have permission for this. Issue it a new token with that permission.");
+                }
+            }
+        }
         Principal::Owner(_) => {
             if crate::principal::is_exec_route(&method, &path) {
                 let owner = principal.clone();

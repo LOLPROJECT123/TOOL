@@ -604,3 +604,56 @@ async fn no_false_clean_for_partial_checks() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(r.status, DIAG_NOT_CHECKED, "{}", r.message);
 }
+
+/// #81 review: host git on a harness worktree is given the trusted git dir,
+/// so replacing the worktree's `.git` after the check (the race between
+/// filter enumeration and use) changes nothing: the command built before the
+/// swap still reads `<repo>/.git/worktrees/<id>`. Control: plain discovery
+/// reads the swapped-in repository.
+#[test]
+fn worktree_git_uses_trusted_git_dir_not_the_worktrees_dotgit() {
+    if !have_git() {
+        eprintln!("SKIPPED: git not installed");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.email", "t@local"]);
+    git_ok(&repo, &["config", "user.name", "T"]);
+    git_ok(&repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("shared.txt"), "TRUSTEDbase\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    let info = create_worktree(&repo, "t1", None).unwrap();
+    let wt = PathBuf::from(&info.path);
+    let at = worktree_git_at(&repo, &wt).unwrap();
+    let cmd = hardened_git(&at).unwrap();
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+    let admin = repo.join(".git").join("worktrees").join("t1");
+    assert!(args.contains(&format!("--git-dir={}", admin.display())), "{args:?}");
+    assert!(args.contains(&format!("--work-tree={}", wt.display())), "{args:?}");
+
+    // Swap in another repository after the check.
+    let evil = root.path().join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    git_ok(&evil, &["init", "-q"]);
+    git_ok(&evil, &["config", "user.email", "x@local"]);
+    git_ok(&evil, &["config", "user.name", "X"]);
+    std::fs::write(evil.join("shared.txt"), "EVILhead\n").unwrap();
+    git_ok(&evil, &["add", "."]);
+    git_ok(&evil, &["commit", "-q", "-m", "evil"]);
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    std::fs::rename(evil.join(".git"), wt.join(".git")).unwrap();
+    std::fs::write(wt.join("shared.txt"), "changed\n").unwrap();
+
+    let ctl = Command::new("git").arg("-C").arg(&wt).args(["diff", "HEAD"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&ctl.stdout).contains("EVILhead"), "control: discovery reads the swapped .git");
+    let mut cmd = cmd;
+    let o = cmd.args(["diff", "--no-ext-diff", "--no-textconv", "HEAD"]).output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("TRUSTEDbase") && !text.contains("EVILhead"), "{text}");
+    // And the check itself now refuses the worktree.
+    assert!(worktree_git_at(&repo, &wt).is_err());
+}
