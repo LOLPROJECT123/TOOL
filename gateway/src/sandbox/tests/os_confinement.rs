@@ -32,6 +32,8 @@ fn sandbox_evidence_report() {
             t.notes
         );
         assert!(t.filesystem_confined && t.network_isolated, "{:?}", t);
+        // The claim must match what this run proves.
+        assert!(t.verified_on_platform, "{:?}", t);
     }
 }
 

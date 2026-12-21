@@ -161,7 +161,8 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             .map(|s| s.success())
             .unwrap_or(false);
         if has_bwrap {
-            let mut notes = "UNTESTED: Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible. This profile has not been run on Linux yet.".to_string();
+            let mut notes = "Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible; writes only in the workspace; no network, including the host's localhost. Tested in CI on Ubuntu 26.04 with bubblewrap 0.11 (GitHub Actions run 50850655176): reads and writes outside the workspace, the gateway data dir, another agent's fork, localhost and the gateway's environment were all blocked.".to_string();
+            let usable = bwrap_probe().is_ok();
             if let Err(why) = bwrap_probe() {
                 notes = format!("{} {}", bwrap_unusable_message(why), notes);
             }
@@ -170,7 +171,9 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 platform: "linux".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested: no Linux host was available
+                // Proven in CI (run 50850655176), and only claimed when
+                // bwrap can actually create the sandbox on this host.
+                verified_on_platform: usable,
                 notes,
             }
         } else {
@@ -194,8 +197,10 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 platform: "macos".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested: no macOS host was available
-                notes: "UNTESTED: macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. This profile has not been run on macOS yet.".into(),
+                // Proven in CI on macOS 15 Intel (run 50850655176) and arm64
+                // (run 50845390852).
+                verified_on_platform: true,
+                notes: "macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. Tested in CI on macOS 15 (Intel and Apple silicon, GitHub Actions runs 50850655176 and 50845390852): reads and writes outside the workspace, the gateway data dir, another agent's fork, localhost and the gateway's environment were all blocked.".into(),
             }
         } else {
             SandboxTierInfo {
@@ -2428,8 +2433,17 @@ mod tests {
             assert!(info.network_isolated);
             assert!(info.verified_on_platform);
         }
+        // Linux and macOS: verified (CI runs 50850655176, 50845390852) only
+        // when the OS sandbox is actually there; never for the fallback.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let real = matches!(info.tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt);
+            #[cfg(target_os = "linux")]
+            let real = real && bwrap_probe().is_ok();
+            assert_eq!(info.verified_on_platform, real, "{:?}", info);
+        }
         // Platforms without a test run must say so.
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             assert!(!info.verified_on_platform);
         }
