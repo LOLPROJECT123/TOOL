@@ -95,6 +95,16 @@ jobs:
           /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' /usr/bin/true
           echo "sandbox-exec works"
 
+      # Context for the AppContainer ACL tests: which account and privileges
+      # the tests run with (an elevated runner can override some ACLs).
+      - name: Runner account and privileges (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          whoami
+          whoami /priv
+          whoami /groups | Select-String 'Mandatory Label|Administrators'
+
       - name: Sandbox evidence (must run, never skip)
         run: bash .github/scripts/sandbox-evidence.sh
 

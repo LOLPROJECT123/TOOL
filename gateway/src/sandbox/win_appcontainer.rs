@@ -2101,7 +2101,24 @@ mod tests {
         assert_system_wide_advice(&text(&ver.stderr));
             return;
         }
-        assert_eq!(ver.exit_code, Some(0), "git --version in container: {} {}", text(&ver.stdout), text(&ver.stderr));
+        if ver.exit_code != Some(0) {
+            // Diagnostics for the failure report: can the container open
+            // the NUL device at all (git opens /dev/null, i.e. NUL, at start)?
+            let mut probes = Vec::new();
+            for parts in [["cmd.exe", "/D", "/C", "type nul"], ["cmd.exe", "/D", "/C", "echo x> nul"]] {
+                let p = new_profile();
+                let o = run(&p, SandboxMode::ReadOnly, &f.ws, &parts);
+                probes.push(format!("{:?} -> {:?} {}", parts, o.exit_code, text(&o.stderr).trim()));
+            }
+            panic!(
+                "git --version in container (git at {}): exit {:?}: {} {}\nNUL probes: {:?}",
+                git.display(),
+                ver.exit_code,
+                text(&ver.stdout),
+                text(&ver.stderr),
+                probes
+            );
+        }
         assert!(text(&ver.stdout).contains("git version"));
 
         let p = new_profile();

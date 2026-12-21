@@ -341,6 +341,13 @@ fn hardened_git_env_moves_home_and_drops_global_config() {
     assert_eq!(get("GIT_CONFIG_NOSYSTEM"), "1");
     assert_eq!(get("HOME"), none);
     assert_eq!(get("XDG_CONFIG_HOME"), none);
+    // Nothing can be read from under it: on Windows the folder does not
+    // exist; on Linux/macOS it is /dev/null, which exists but is not a
+    // folder, so `$HOME/.gitconfig` can never exist (git treats ENOTDIR
+    // like a missing file).
+    assert!(!Path::new(&none).is_dir());
+    assert!(!Path::new(&none).join(".gitconfig").exists());
+    #[cfg(windows)]
     assert!(!Path::new(&none).exists());
     if cfg!(windows) {
         assert_eq!(get("USERPROFILE"), none);
