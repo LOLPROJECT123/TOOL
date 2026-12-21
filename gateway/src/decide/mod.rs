@@ -30,6 +30,10 @@
 //! owner can see whether it can be trusted.
 //!
 //! The `decisions` table keeps a SHA-256 of the input, never the text.
+//! Choice answers are stored (they are the caller's own labels). Extract
+//! answers are copied out of the input, so they are never stored: only a
+//! marker that an answer existed, so it can still be labelled. Error and
+//! note strings never carry model output.
 
 #[cfg(test)]
 mod tests;
@@ -395,9 +399,16 @@ pub struct Decision {
 pub enum LaneError {
     /// Refused before anything was sent.
     Refused(StatusCode, Value),
-    /// Sent, but the model did not answer.
-    ModelFailed(String),
+    /// Sent, but no usable reply came back. Carries no error text: a
+    /// provider error can quote the reply or the request.
+    ModelFailed,
 }
+
+/// Said when the model was asked but no usable reply came back.
+pub const MODEL_FAILED_MSG: &str = "The local model did not answer.";
+
+/// How long the router waits for the lane before using its word rules.
+pub const ROUTER_LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl LaneError {
     fn refused(status: StatusCode, msg: impl Into<String>) -> LaneError {
@@ -406,14 +417,27 @@ impl LaneError {
     pub fn into_response(self) -> axum::response::Response {
         match self {
             LaneError::Refused(st, body) => (st, Json(body)).into_response(),
-            LaneError::ModelFailed(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("The local model did not answer: {}", e), "sent": true })),
-            )
-                .into_response(),
+            LaneError::ModelFailed => {
+                (StatusCode::BAD_GATEWAY, Json(json!({ "error": MODEL_FAILED_MSG, "sent": true }))).into_response()
+            }
         }
     }
 }
+
+/// What the `decisions` table keeps of an answer. Choice answers are one of
+/// the caller's labels. Extract answers are copied from the input, so only
+/// a marker that an answer existed is kept (never its content).
+fn stored_answer(schema: &Schema, v: &Option<Value>, as_marker: bool) -> Option<String> {
+    let v = v.as_ref()?;
+    match schema {
+        Schema::Choice { .. } => Some(v.to_string()),
+        Schema::Extract { .. } if as_marker => Some(EXTRACT_MARKER.to_string()),
+        Schema::Extract { .. } => None,
+    }
+}
+
+/// `candidate_json` for an extract answer: an answer existed, not stored.
+pub const EXTRACT_MARKER: &str = r#"{"stored":false}"#;
 
 /// Is the `decide` slot set (whatever it points at)?
 pub fn slot_is_set(state: &AppState) -> bool {
@@ -448,9 +472,17 @@ pub async fn run(state: &AppState, caller: &str, source: &str, input: &str, sche
     let run = crate::spend::Run::start(caller, limits);
     let permit = crate::spend::reserve(&state.db, &run, &req).map_err(|e| LaneError::Refused(e.status(), e.to_json()))?;
     let started = std::time::Instant::now();
-    let mut resp = crate::providers::generate_completion(&req, &permit, &state.vault, true, 0.0)
-        .await
-        .map_err(|e| LaneError::ModelFailed(e.to_string()))?;
+    let mut resp = match crate::providers::generate_completion(&req, &permit, &state.vault, true, 0.0).await {
+        Ok(r) => r,
+        // A gate inside generate_completion refused it before it went out.
+        Err(e) if !permit.was_sent() => {
+            return Err(LaneError::Refused(
+                StatusCode::CONFLICT,
+                json!({ "error": e.to_string(), "type": "gate_refused", "sent": false }),
+            ))
+        }
+        Err(_) => return Err(LaneError::ModelFailed),
+    };
     let latency_ms = started.elapsed().as_millis() as u64;
     permit.settle(&mut resp.metrics);
 
@@ -464,10 +496,10 @@ pub async fn run(state: &AppState, caller: &str, source: &str, input: &str, sche
         abstain_reason: parsed.abstain.map(String::from),
         latency_ms,
         provider: slot.provider.clone(),
-        model: resp.model_used.clone(),
+        // The slot's model id, not the name the server reports back.
+        model: slot.model_id.clone(),
         p_source: "model-stated",
     };
-    let to_text = |v: &Option<Value>| v.as_ref().map(|x| x.to_string());
     let stored = state.db.with_conn(|c| {
         Ok(c.execute(
             "INSERT INTO decisions (id, created_at, input_sha256, kind, schema_json, value_json, candidate_json, p_null, abstained, abstain_reason, latency_ms, provider, model, caller, source)
@@ -478,8 +510,8 @@ pub async fn run(state: &AppState, caller: &str, source: &str, input: &str, sche
                 input_hash(input),
                 schema.kind(),
                 schema.to_json().to_string(),
-                to_text(&d.value),
-                to_text(&parsed.candidate),
+                stored_answer(schema, &d.value, false),
+                stored_answer(schema, &parsed.candidate, true),
                 d.p_null,
                 d.abstained as i64,
                 d.abstain_reason,
@@ -541,7 +573,17 @@ pub async fn classify_for_router(state: &AppState, caller: Option<&str>, prompt:
     if !slot_is_set(state) || prompt.chars().count() > MAX_INPUT_CHARS || prompt.trim().is_empty() {
         return fallback(None);
     }
-    match run(state, caller, "router", prompt, &task_type_schema()).await {
+    // A slow local model must not hold up routing: after the timeout the
+    // call is dropped and the word rules decide.
+    let Ok(outcome) = tokio::time::timeout(ROUTER_LANE_TIMEOUT, run(state, caller, "router", prompt, &task_type_schema())).await else {
+        return fallback(Some(json!({
+            "asked": true,
+            "note": format!("The decision helper took longer than {} seconds, so built-in word rules were used.", ROUTER_LANE_TIMEOUT.as_secs()),
+        })));
+    };
+    // Notes never carry model output or gate text (this payload is stored
+    // with the route decision).
+    match outcome {
         Ok(d) => {
             let lane_task = d.value.as_ref().and_then(Value::as_str).and_then(TaskType::from_label);
             let info = json!({ "asked": true, "id": d.id, "abstained": d.abstained, "p_null": d.p_null, "p_source": d.p_source });
@@ -554,8 +596,15 @@ pub async fn classify_for_router(state: &AppState, caller: Option<&str>, prompt:
                 _ => fallback(Some(info)),
             }
         }
-        Err(LaneError::Refused(_, body)) => fallback(Some(json!({ "asked": false, "note": body["error"] }))),
-        Err(LaneError::ModelFailed(e)) => fallback(Some(json!({ "asked": true, "note": format!("The local model did not answer: {}", e) }))),
+        Err(LaneError::Refused(_, body)) => {
+            let note = if body["type"] == "gate_refused" {
+                Value::String("A safety check stopped the call before anything was sent.".into())
+            } else {
+                body["error"].clone()
+            };
+            fallback(Some(json!({ "asked": false, "note": note })))
+        }
+        Err(LaneError::ModelFailed) => fallback(Some(json!({ "asked": true, "note": MODEL_FAILED_MSG }))),
     }
 }
 

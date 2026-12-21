@@ -72,8 +72,18 @@ async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<V
 
 /// OpenAI-style mock: counts requests and answers `reply` as the content.
 async fn mock(reply: &str) -> (String, Arc<AtomicUsize>) {
+    let body = json!({
+        "choices": [ { "message": { "role": "assistant", "content": reply } } ],
+        "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+    })
+    .to_string();
+    mock_http(Some("200 OK"), body).await
+}
+
+/// Raw mock: answers `status` with `body`, or never answers when `None`.
+async fn mock_http(status: Option<&'static str>, body: String) -> (String, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let reply = reply.to_string();
+    let reply = body;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -104,13 +114,15 @@ async fn mock(reply: &str) -> (String, Arc<AtomicUsize>) {
                     }
                 }
                 hits.fetch_add(1, Ordering::SeqCst);
-                let body = json!({
-                    "choices": [ { "message": { "role": "assistant", "content": reply } } ],
-                    "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
-                })
-                .to_string();
+                let Some(status) = status else {
+                    // Hang: hold the socket open without answering.
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    return;
+                };
+                let body = reply;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
                     body.len(),
                     body
                 );
@@ -746,4 +758,141 @@ fn high_stakes_guard() {
         assert_eq!(serde_json::to_value(t).unwrap(), json!(n));
         assert_eq!(TaskType::from_label(n).as_ref(), Some(t));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Nothing from the input or the model's reply is stored or echoed
+// ---------------------------------------------------------------------------
+
+/// Every column of every `decisions` row, as text.
+fn all_decision_text(e: &Env) -> String {
+    e.state
+        .db
+        .with_conn(|c| {
+            let cols: Vec<String> = c
+                .prepare("SELECT name FROM pragma_table_info('decisions')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(cols.len() >= 15, "{cols:?}");
+            let expr = cols.iter().map(|c| format!("COALESCE(CAST({} AS TEXT), '')", c)).collect::<Vec<_>>().join(" || '|' || ");
+            let s: Option<String> = c.query_row(&format!("SELECT group_concat({}, char(10)) FROM decisions", expr), [], |r| r.get(0))?;
+            Ok(s.unwrap_or_default())
+        })
+        .unwrap()
+}
+
+fn assert_absent(haystack: &str, needles: &[&str], what: &str) {
+    for n in needles {
+        assert!(!haystack.contains(n), "{what} contains {n:?}: {haystack}");
+    }
+}
+
+#[tokio::test]
+async fn extract_answers_are_never_stored() {
+    let e = env();
+    let input = "Contact Zorblax Quuxington at 555 Wibblestreet.";
+    let secret = ["Zorblax", "Quuxington", "Wibble"];
+    let req = json!({ "input": input, "extract": { "fields": { "name": "string", "street": "string" } } });
+    let answer = r#"{"name":"Zorblax Quuxington","street":"Wibblestreet"}"#;
+    let cases = [
+        (format!(r#"{{"value":{},"p_null":0.1}}"#, answer), false),
+        (format!(r#"{{"value":{},"p_null":0.9}}"#, answer), true),
+        (r#"{"value":{"name":"Zorblax Quuxington","street":5},"p_null":0.1}"#.to_string(), true),
+        (r#"{"value":{"name":"Zorblax Quuxington","street":"Wibblestreet","extra":"Zorblax"},"p_null":0.1}"#.to_string(), true),
+        (r#"{"value":{"name":"Zorblax"},"p_null":0.1,"note":"Wibblestreet"}"#.to_string(), true),
+        ("Zorblax Quuxington lives on Wibblestreet".to_string(), true),
+    ];
+    let mut ids = Vec::new();
+    for (reply, abstains) in &cases {
+        set_decide(&e, reply).await;
+        let (st, v) = call(&e.app, "POST", "/api/decide", ROOT, Some(req.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{reply}: {v}");
+        assert_eq!(v["abstained"], *abstains, "{reply}: {v}");
+        if *abstains {
+            // Abstain reasons are fixed words, never model text.
+            assert_absent(&v.to_string(), &secret, "abstained response");
+        } else {
+            assert_eq!(v["value"]["name"], "Zorblax Quuxington", "the caller still gets the answer");
+        }
+        ids.push(v["id"].as_str().unwrap().to_string());
+        assert_absent(&all_decision_text(&e), &secret, "decisions table");
+    }
+    // An answer existed for the first two, so they can be labelled.
+    let (value, cand): (Option<String>, Option<String>) = e
+        .state
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT value_json, candidate_json FROM decisions WHERE id = ?1", params![ids[0]], |r| Ok((r.get(0)?, r.get(1)?)))?))
+        .unwrap();
+    assert_eq!((value, cand.as_deref()), (None, Some(EXTRACT_MARKER)));
+    for id in &ids[..2] {
+        let (st, v) = call(&e.app, "POST", &format!("/api/decide/{}/label", id), ROOT, Some(json!({ "correct": true }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    assert_eq!(call(&e.app, "POST", &format!("/api/decide/{}/label", ids[2]), ROOT, Some(json!({ "correct": true }))).await.0, StatusCode::CONFLICT);
+    // Choice answers (the caller's own labels) are still stored.
+    set_decide(&e, r#"{"value":"bug","p_null":0.1}"#).await;
+    call(&e.app, "POST", "/api/decide", ROOT, Some(choice("Zorblax broke it", &["bug", "feature"]))).await;
+    let all = all_decision_text(&e);
+    assert!(all.contains("\"bug\""), "{all}");
+    assert_absent(&all, &secret, "decisions table");
+}
+
+#[tokio::test]
+async fn model_text_never_reaches_errors_or_router_notes() {
+    let e = env();
+    let leak = ["REPLYTEXT", "LEAKY"];
+    // An upstream error whose body echoes text.
+    let (base, hits) = mock_http(Some("500 Internal Server Error"), r#"{"error":"LEAKY REPLYTEXT"}"#.to_string()).await;
+    crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&base), "owner").unwrap();
+    let (st, v) = call(&e.app, "POST", "/api/decide", ROOT, Some(choice("x", &["a", "b"]))).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(v["sent"], true);
+    assert_absent(&v.to_string(), &leak, "502 body");
+    let r = route(&e, json!({ "prompt": "tell me something nice" })).await;
+    assert_eq!(r["classified_by"], "keywords");
+    assert_absent(&r.to_string(), &leak, "router response");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    // A reply that is not JSON.
+    set_decide(&e, "LEAKY REPLYTEXT").await;
+    let r = route(&e, json!({ "prompt": "tell me something nice" })).await;
+    assert_eq!(r["classified_by"], "keywords");
+    assert_absent(&r.to_string(), &leak, "router response");
+    let (_, stored) = call(&e.app, "GET", "/api/router/decisions", ROOT, None).await;
+    assert_absent(&stored.to_string(), &leak, "stored route decisions");
+    assert_absent(&all_decision_text(&e), &leak, "decisions table");
+}
+
+/// A gate inside generate_completion (here the egress canary check) stops
+/// the call: 409 with sent false, never "sent": true, and nothing reaches
+/// the model.
+#[tokio::test]
+async fn refusals_inside_generate_completion_report_not_sent() {
+    let e = env();
+    let hits = set_decide(&e, r#"{"value":"a","p_null":0.0}"#).await;
+    let canary = crate::egress::WORKSPACE_CANARY_TOKEN;
+    let (st, v) = call(&e.app, "POST", "/api/decide", ROOT, Some(choice(&format!("leak {}", canary), &["a", "b"]))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["type"], "gate_refused");
+    let r = route(&e, json!({ "prompt": format!("tell me {}", canary) })).await;
+    assert_eq!(r["classified_by"], "keywords");
+    assert_eq!(r["decision_lane"]["asked"], false);
+    assert_absent(&r["decision_lane"].to_string(), &[canary], "router note");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(decision_rows(&e), 0);
+}
+
+/// A model that never answers does not hold up routing for long.
+#[tokio::test]
+async fn router_gives_up_on_a_slow_lane() {
+    let e = env();
+    let (base, hits) = mock_http(None, String::new()).await;
+    crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&base), "owner").unwrap();
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(40), route(&e, json!({ "prompt": "please refactor this function" })))
+        .await
+        .expect("the router waited for the lane far past its timeout");
+    assert!(started.elapsed() >= ROUTER_LANE_TIMEOUT);
+    assert_eq!((r["task_type"].as_str(), r["classified_by"].as_str()), (Some("coding"), Some("keywords")), "{r}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

@@ -503,6 +503,12 @@ impl Permit {
         self.state.store(SENT, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Did a request go out under this permit? False when a gate inside
+    /// `generate_completion` refused it first (#28).
+    pub fn was_sent(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::SeqCst) == SENT
+    }
+
     #[allow(dead_code)] // read by tests and future callers
     pub fn is_paid(&self) -> bool {
         self.paid
