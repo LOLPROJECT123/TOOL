@@ -20,6 +20,9 @@ interface Note {
   expires_at: number | null;
   decided_by: string | null;
   block_reason: string | null;
+  supersedes: string | null;
+  origin_local_only: boolean;
+  origin_privacy: string;
   conflicts_with: string[];
 }
 
@@ -57,10 +60,13 @@ function expiry(unix: number | null, now: number): string {
   return `expires in ${Math.max(1, Math.round(s / 86400))} days`;
 }
 
+const fromChat = (n: Note) => n.source_session_id !== 'owner';
+
 function source(n: Note): string {
   const who = n.proposed_by === 'owner' || n.proposed_by.startsWith('owner:') ? 'you' : n.proposed_by;
-  const where = n.tier === 'personal' ? `only chat ${n.source_session_id.slice(0, 8)}` : 'all chats';
-  return `From ${who} · for ${where}`;
+  const chat = fromChat(n) ? `chat ${n.source_session_id.slice(0, 8)}` : 'no chat';
+  const where = n.tier === 'personal' ? 'that chat only' : 'all chats';
+  return `From ${who} in ${chat} · used in ${where}`;
 }
 
 export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: string | null }) {
@@ -103,13 +109,13 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
     }
   };
 
-  const decide = (id: string, approve: boolean) =>
+  const decide = (id: string, approve: boolean, scope?: 'this_chat' | 'all_chats') =>
     run(
       () =>
         fetch(`/api/memory/curated/${encodeURIComponent(id)}/decide`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ approve }),
+          body: JSON.stringify(scope ? { approve, scope } : { approve }),
         }),
       approve ? 'Approved. It will be used from the next message.' : 'Rejected. It will not be used.',
     );
@@ -150,7 +156,18 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
         {n.expires_at ? ` · ${expiry(n.expires_at, now)}` : ''}
         {n.rationale ? ` · Why: ${n.rationale}` : ''}
       </div>
+      {n.origin_local_only && (
+        <div style={{ marginTop: 4 }}>
+          From a {n.origin_privacy === 'local_only' ? 'Local Only' : n.origin_privacy.replace('_', ' ')} chat: it stays in that chat and is never sent
+          to an online AI service.
+        </div>
+      )}
       {n.block_reason && <div style={{ color: 'var(--danger, #b42318)', marginTop: 4 }}>{n.block_reason}</div>}
+      {n.supersedes && (
+        <div style={{ marginTop: 4 }}>
+          Approving replaces: "{byId.get(n.supersedes)?.content ?? n.supersedes}"
+        </div>
+      )}
       {n.conflicts_with.length > 0 && (
         <div style={{ color: 'var(--warning, #b54708)', marginTop: 4 }}>
           This may contradict an approved note:{' '}
@@ -159,9 +176,19 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
       )}
       {isWaiting(n) && (
         <div className="control-group" style={{ marginTop: 6 }}>
-          {n.state !== 'blocked' && (
+          {n.state !== 'blocked' && !fromChat(n) && (
             <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, true)}>
               Approve
+            </button>
+          )}
+          {n.state !== 'blocked' && fromChat(n) && (
+            <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, true, 'this_chat')}>
+              Approve for that chat
+            </button>
+          )}
+          {n.state !== 'blocked' && fromChat(n) && !n.origin_local_only && (
+            <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, true, 'all_chats')}>
+              Approve for all chats
             </button>
           )}
           <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, false)}>

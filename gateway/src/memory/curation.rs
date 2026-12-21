@@ -64,7 +64,10 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             expires_at INTEGER,
             decided_by TEXT,
             ttl_secs INTEGER NOT NULL,
-            block_reason TEXT
+            block_reason TEXT,
+            -- 1 when the note came from a Local Only chat: it never leaves
+            -- that chat and is never sent unless the request is Local Only.
+            origin_privacy TEXT NOT NULL DEFAULT 'local_only'
         );
         CREATE INDEX IF NOT EXISTS idx_curation_owner ON memory_curation(owner_id, state);
         CREATE INDEX IF NOT EXISTS idx_curation_session ON memory_curation(source_session_id, state);",
@@ -149,6 +152,11 @@ pub struct Proposal {
     pub ttl_secs: Option<i64>,
     /// Most waiting notes this session may have (agents: 10).
     pub max_pending_for_session: Option<usize>,
+    /// Privacy class of the source chat (`api_ok`, `self_hosted`, `fleet`,
+    /// `local_only`; unknown chats count as `local_only`). Anything other
+    /// than `api_ok` keeps the note in that chat, and it is sent only on
+    /// requests at least as strict.
+    pub origin_privacy: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,8 +178,12 @@ pub struct CuratedNote {
     pub decided_by: Option<String>,
     pub ttl_secs: i64,
     pub block_reason: Option<String>,
-    /// Approved notes this one may contradict (same title, or the note it
-    /// replaces). Filled by `list_curated`.
+    pub origin_privacy: String,
+    /// True when `origin_privacy` is not `api_ok`: the note stays in its chat.
+    pub origin_local_only: bool,
+    /// Other approved notes with the same title that this one may
+    /// contradict (not the note it replaces: that is `supersedes`). Filled
+    /// by `list_curated`.
     pub conflicts_with: Vec<String>,
 }
 
@@ -231,6 +243,39 @@ const INJECTION_MARKERS: &[&str] = &[
     "begin system",
 ];
 
+/// Characters the owner cannot see on the review card: control characters
+/// other than newline and tab, format / zero-width / joiner characters,
+/// bidirectional overrides and isolates, invisible fillers, variation
+/// selectors and Unicode tag characters (U+E0000-E007F). A note with any of
+/// these could show the owner one text and send the model another.
+pub fn hidden_char(text: &str) -> Option<char> {
+    text.chars().find(|&c| {
+        let u = c as u32;
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(
+                u,
+                0x00AD
+                    | 0x034F
+                    | 0x061C
+                    | 0x115F..=0x1160
+                    | 0x17B4..=0x17B5
+                    | 0x180B..=0x180F
+                    | 0x200B..=0x200F
+                    | 0x2028..=0x202E
+                    | 0x2060..=0x206F
+                    | 0x3164
+                    | 0xFE00..=0xFE0F
+                    | 0xFEFF
+                    | 0xFFA0
+                    | 0xFFF0..=0xFFFB
+                    | 0x1BCA0..=0x1BCA3
+                    | 0x1D173..=0x1D17A
+                    | 0xE0000..=0xE007F
+                    | 0xE0100..=0xE01EF
+            )
+    })
+}
+
 pub fn injection_marker(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
     let squashed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -243,7 +288,7 @@ fn sha256_hex(s: &str) -> String {
 
 const NOTE_COLS: &str = "c.item_id, m.title, m.content, c.tier, c.state, c.owner_id, c.proposed_by, \
      c.source_session_id, c.rationale, c.digest, c.supersedes, c.created_at, c.verified_at, \
-     c.expires_at, c.decided_by, c.ttl_secs, c.block_reason";
+     c.expires_at, c.decided_by, c.ttl_secs, c.block_reason, c.origin_privacy";
 
 fn read_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<CuratedNote> {
     let tier: String = r.get(3)?;
@@ -267,6 +312,8 @@ fn read_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<CuratedNote> {
         decided_by: r.get(14)?,
         ttl_secs: r.get(15)?,
         block_reason: r.get(16)?,
+        origin_privacy: r.get(17)?,
+        origin_local_only: r.get::<_, String>(17)? != crate::privacy::API_OK,
         conflicts_with: Vec::new(),
     })
 }
@@ -284,9 +331,24 @@ impl MemoryStore {
     /// Store a proposal and its curation row in one transaction. Returns the
     /// note id and its initial state.
     pub fn propose(&self, p: Proposal, now: i64) -> Result<(String, CurationState), CurationError> {
-        let title = p.title.trim().to_string();
-        let content = p.content.trim().to_string();
-        let rationale = p.rationale.trim().to_string();
+        let title = p.title.replace("\r\n", "\n").trim().to_string();
+        let content = p.content.replace("\r\n", "\n").trim().to_string();
+        let rationale = p.rationale.replace("\r\n", "\n").trim().to_string();
+        // Before anything else (including the instruction check): the owner
+        // must be able to see every character they approve.
+        for (what, text) in [("title", &title), ("note", &content), ("reason", &rationale)] {
+            if let Some(c) = hidden_char(text) {
+                return Err(CurationError::Invalid(format!(
+                    "The {what} contains an invisible or control character (U+{:04X}). Remove it and try again.",
+                    c as u32
+                )));
+            }
+        }
+        if crate::privacy::normalize(&p.origin_privacy) != crate::privacy::API_OK && p.tier == CurationTier::Accepted {
+            return Err(CurationError::Invalid(
+                "This note comes from a Local Only chat, so it can only be used in that chat.".into(),
+            ));
+        }
         if content.is_empty() || content.len() > MAX_NOTE_BYTES {
             return Err(CurationError::Invalid(format!("The note must be 1 to {MAX_NOTE_BYTES} bytes.")));
         }
@@ -406,8 +468,8 @@ impl MemoryStore {
 
         tx.execute(
             "INSERT INTO memory_curation (item_id, state, tier, owner_id, proposed_by, source_session_id, \
-             rationale, digest, supersedes, created_at, ttl_secs, block_reason) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             rationale, digest, supersedes, created_at, ttl_secs, block_reason, origin_privacy) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 state.as_str(),
@@ -420,7 +482,8 @@ impl MemoryStore {
                 p.supersedes,
                 now,
                 ttl_secs,
-                reason
+                reason,
+                crate::privacy::normalize(&p.origin_privacy)
             ],
         )?;
         tx.commit()?;
@@ -430,9 +493,44 @@ impl MemoryStore {
     /// Approve or reject a waiting note, once. Approval sets `verified_at`
     /// and `expires_at`, and marks the note it supersedes, in the same
     /// transaction. Blocked notes can only be rejected.
-    pub fn decide(&self, id: &str, approve: bool, decided_by: &str, now: i64) -> Result<CurationState, CurationError> {
+    ///
+    /// `scope` (owner's choice at approval): `Personal` keeps the note in its
+    /// source chat, `Accepted` widens it to all chats. A note from a Local
+    /// Only chat cannot be widened. `None` keeps the proposed tier.
+    pub fn decide(
+        &self,
+        id: &str,
+        approve: bool,
+        scope: Option<CurationTier>,
+        decided_by: &str,
+        now: i64,
+    ) -> Result<CurationState, CurationError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT tier, origin_privacy, source_session_id, owner_id FROM memory_curation WHERE item_id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((tier, origin_privacy, source_session_id, owner_id)) = row else {
+            return Err(CurationError::NotFound);
+        };
+        let new_tier = match (approve, scope) {
+            (true, Some(t)) => Some(t),
+            _ => None,
+        };
+        if new_tier == Some(CurationTier::Accepted) && origin_privacy != crate::privacy::API_OK {
+            return Err(CurationError::Conflict(
+                "This note comes from a Local Only chat, so it can only be used in that chat.".into(),
+            ));
+        }
+        // Owner notes written outside any chat use the owner id as their
+        // source; there is no chat to narrow them to.
+        if new_tier == Some(CurationTier::Personal) && source_session_id == owner_id {
+            return Err(CurationError::Invalid("This note was not written in a chat, so it can only be used in all chats.".into()));
+        }
         let changed = if approve {
             tx.execute(
                 "UPDATE memory_curation SET state = 'approved', decided_by = ?1, verified_at = ?2, \
@@ -457,6 +555,17 @@ impl MemoryStore {
                 Some("blocked") => CurationError::Conflict("This note was blocked. It can only be rejected.".into()),
                 Some(s) => CurationError::Conflict(format!("This note was already decided (it is {s}).")),
             });
+        }
+        if let Some(t) = new_tier.filter(|t| t.as_str() != tier) {
+            let scope = match t {
+                CurationTier::Accepted => MemoryScope::Global,
+                CurationTier::Personal => MemoryScope::Session(source_session_id.clone()),
+            };
+            tx.execute("UPDATE memory_curation SET tier = ?1 WHERE item_id = ?2", params![t.as_str(), id])?;
+            tx.execute(
+                "UPDATE memory_items SET scope_kind = ?1, scope_id = ?2 WHERE id = ?3",
+                params![scope.kind(), scope.id(), id],
+            )?;
         }
         if approve {
             let supersedes: Option<String> = tx.query_row(
@@ -543,9 +652,7 @@ impl MemoryStore {
                 }
             }
             if let Some(s) = &n.supersedes {
-                if !n.conflicts_with.contains(s) {
-                    n.conflicts_with.push(s.clone());
-                }
+                n.conflicts_with.retain(|c| c != s);
             }
         }
         Ok(notes)
@@ -553,11 +660,15 @@ impl MemoryStore {
 
     /// Notes that may go into a prompt for `owner_id` in chat `session_id`:
     /// approved, unexpired, and either accepted (all chats) or personal to
-    /// this chat. Newest approval first.
+    /// this chat. A note is used only when the request's effective privacy
+    /// class (`request_privacy`) is at least as strict as the class of the
+    /// chat it came from, so a note from a Local Only chat never goes to a
+    /// third-party provider. Newest approval first.
     pub fn approved_for_prompt(
         &self,
         owner_id: &str,
         session_id: &str,
+        request_privacy: &str,
         now: i64,
         limit: usize,
     ) -> Result<Vec<CuratedNote>, CurationError> {
@@ -566,9 +677,20 @@ impl MemoryStore {
             "SELECT {NOTE_COLS} FROM memory_curation c JOIN memory_items m ON m.id = c.item_id \
              WHERE c.state = 'approved' AND (c.expires_at IS NULL OR c.expires_at > ?1) \
              AND c.owner_id = ?2 AND (c.tier = 'accepted' OR c.source_session_id = ?3) \
-             ORDER BY c.verified_at DESC, m.rid DESC LIMIT ?4"
+             ORDER BY c.verified_at DESC, m.rid DESC LIMIT 500"
         ))?;
-        let rows = stmt.query_map(params![now, owner_id, session_id, limit as i64], read_note)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = stmt.query_map(params![now, owner_id, session_id], read_note)?;
+        let request = crate::privacy::normalize(request_privacy);
+        let mut out = Vec::new();
+        for n in rows {
+            let n = n?;
+            if crate::privacy::stricter(request, &n.origin_privacy) == request {
+                out.push(n);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 }

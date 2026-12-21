@@ -1019,7 +1019,8 @@ async fn send_message(
         };
     // Owner-approved reference notes (#35), before the small-window budget.
     crate::memory::curated::inject_reference_notes(
-        state.durable.memory_store(), &principal, &session_id, &mut messages, &mut replay_history,
+        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
     );
     let sw_report = match &sw_profile {
         Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
@@ -1510,7 +1511,8 @@ async fn send_message_stream(
         };
     // Owner-approved reference notes (#35), before the small-window budget.
     crate::memory::curated::inject_reference_notes(
-        state.durable.memory_store(), &principal, &session_id, &mut messages, &mut replay_history,
+        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
     );
     let sw_report = match &sw_profile {
         Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
