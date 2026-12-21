@@ -438,8 +438,12 @@ async fn keys_near_or_across_the_response_cap_never_leak() {
     let sid = session(&e.db, "api_ok");
     let tok = agent(&e.app, "alpha", &sid, &["egress.proxy"]).await;
     let cap = net::MAX_RESPONSE_BYTES;
+    // The trim length is the longest form of the key. "near": the key
+    // sits across the trim point (inside the capped bytes), so trimming
+    // before scrubbing would leave its first 17 characters.
+    let longest = net::secret_forms(SECRET, &format!("Bearer {}", SECRET)).iter().map(|f| f.len()).max().unwrap();
     let (addr, _) = server(move |req| {
-        let before = if req.starts_with("GET /v1/near") { cap - SECRET.len() - 3 } else { cap - 10 };
+        let before = if req.starts_with("GET /v1/near") { cap - longest - 17 } else { cap - 10 };
         let body = format!("{}{}{}", "a".repeat(before), SECRET, "b".repeat(4096));
         http_ok(&body, "")
     })
