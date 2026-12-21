@@ -28,6 +28,7 @@ esac
 } >>"$summary"
 
 failed=0
+evidence=""
 run_group() {
   local name="$1" filter="$2" min="$3" out rc passed
   echo "::group::$name ($filter)"
@@ -39,7 +40,7 @@ run_group() {
   echo "::endgroup::"
   passed="$(printf '%s\n' "$out" | grep -oE 'test result: [a-zA-Z]+\. [0-9]+ passed' | awk '{s += $4} END {print s + 0}')"
   echo "| $name | \`$filter\` | $passed | >= $min |" >>"$summary"
-  printf '%s\n' "$out" | grep -E '^SANDBOX_EVIDENCE' | sed 's/^/    /' >>"$summary" || true
+  evidence+="$(printf '%s\n' "$out" | grep -E '^SANDBOX_EVIDENCE' || true)"
   if [ "$rc" -ne 0 ]; then
     echo "::error::$name: cargo test failed (exit $rc)"
     failed=1
@@ -76,5 +77,14 @@ case "$os" in
     run_group "AppContainer" "sandbox::win_appcontainer::tests::" 21
     ;;
 esac
+
+{
+  echo
+  echo '```'
+  echo "${evidence:-SANDBOX_EVIDENCE line missing}"
+  echo '```'
+} >>"$summary"
+echo "${evidence:-SANDBOX_EVIDENCE line missing}"
+[ -n "$evidence" ] || failed=1
 
 exit "$failed"
