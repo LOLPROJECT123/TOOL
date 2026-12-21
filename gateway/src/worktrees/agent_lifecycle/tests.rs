@@ -292,8 +292,7 @@ async fn agent_cannot_read_another_fork_with_tools() {
 #[tokio::test]
 async fn os_sandbox_keeps_a_leased_agent_out_of_another_fork() {
     let tier = crate::sandbox::active_sandbox_tier();
-    if !tier.filesystem_confined {
-        eprintln!("SKIPPED: no OS sandbox on this host ({:?})", tier.tier);
+    if !crate::sandbox::real_sandbox_or_skip("os_sandbox_keeps_a_leased_agent_out_of_another_fork") {
         return;
     }
     let e = env();

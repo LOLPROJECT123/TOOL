@@ -2074,6 +2074,11 @@ mod tests {
         let git = match resolve_program("git", &dirs) {
             Ok(g) => g,
             Err(e) => {
+                assert!(
+                    !super::super::sandbox_required_for_test(),
+                    "HARNESS_REQUIRE_SANDBOX=1 but git was not found for the AppContainer git test ({})",
+                    e
+                );
                 eprintln!("SKIPPED: git is not installed on this machine ({})", e);
                 return;
             }

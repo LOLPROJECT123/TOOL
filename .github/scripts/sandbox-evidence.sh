@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# OS-sandbox evidence for CI (.github/workflows/ci.yml); also runs locally.
+#
+# Runs the tests that launch real commands inside this platform's OS sandbox
+# (bubblewrap on Linux, Seatbelt on macOS, AppContainer on Windows) with
+# HARNESS_REQUIRE_SANDBOX=1, so a missing sandbox makes them FAIL instead of
+# skipping. Each group must pass at least the expected number of tests (a
+# filter that matched nothing cannot pass) and print no SKIPPED line. The
+# per-OS tier and verified_on_platform value go to the job summary.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../../gateway"
+export HARNESS_REQUIRE_SANDBOX=1
+summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+case "$(uname -s)" in
+  Linux) os=linux ;;
+  Darwin) os=macos ;;
+  MINGW* | MSYS* | CYGWIN*) os=windows ;;
+  *) echo "unsupported OS $(uname -s)"; exit 1 ;;
+esac
+
+{
+  echo "### Sandbox evidence ($os)"
+  echo
+  echo "| group | filter | passed | required |"
+  echo "|---|---|---|---|"
+} >>"$summary"
+
+failed=0
+run_group() {
+  local name="$1" filter="$2" min="$3" out rc passed
+  echo "::group::$name ($filter)"
+  set +e
+  out="$(cargo test --locked -- "$filter" --nocapture 2>&1)"
+  rc=$?
+  set -e
+  printf '%s\n' "$out"
+  echo "::endgroup::"
+  passed="$(printf '%s\n' "$out" | grep -oE 'test result: [a-zA-Z]+\. [0-9]+ passed' | awk '{s += $4} END {print s + 0}')"
+  echo "| $name | \`$filter\` | $passed | >= $min |" >>"$summary"
+  printf '%s\n' "$out" | grep -E '^SANDBOX_EVIDENCE' | sed 's/^/    /' >>"$summary" || true
+  if [ "$rc" -ne 0 ]; then
+    echo "::error::$name: cargo test failed (exit $rc)"
+    failed=1
+  elif [ "$passed" -lt "$min" ]; then
+    echo "::error::$name: only $passed tests passed, expected at least $min"
+    failed=1
+  elif printf '%s\n' "$out" | grep -q 'SKIPPED'; then
+    echo "::error::$name: a test printed SKIPPED although HARNESS_REQUIRE_SANDBOX=1"
+    failed=1
+  else
+    echo "$name: $passed passed (required >= $min)"
+  fi
+}
+
+cargo test --locked --no-run
+
+# Tier report (prints SANDBOX_EVIDENCE ... verified_on_platform=...).
+run_group "tier report" "sandbox::tests::os_confinement::sandbox_evidence_report" 1
+# Agent shell command cannot read the gateway data dir through a link.
+run_group "data dir token" "principal::tests::real_sandbox_cannot_read_data_dir_token" 1
+# Agent shell command cannot read another agent's fork through a link.
+run_group "agent fork isolation" "worktrees::agent_lifecycle::tests::os_sandbox_keeps_a_leased_agent_out_of_another_fork" 1
+# Model-written Python: no write outside its folder, no loopback.
+run_group "code verifier" "api::code_verify::tests::real_run_escape_attempts_are_contained_or_not_verified" 1
+
+case "$os" in
+  linux | macos)
+    # Read/write/network/env/timeout confinement through run_isolated.
+    run_group "run_isolated confinement" "sandbox::tests::os_confinement::unix::" 5
+    ;;
+  windows)
+    # AppContainer confinement and ACL lifecycle (the helper is #[ignore]d
+    # on purpose: it only runs as a child process of the other tests).
+    run_group "AppContainer" "sandbox::win_appcontainer::tests::" 21
+    ;;
+esac
+
+exit "$failed"

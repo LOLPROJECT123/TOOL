@@ -609,8 +609,7 @@ async fn pairing_is_single_use_and_expires() {
 #[tokio::test]
 async fn real_sandbox_cannot_read_data_dir_token() {
     let tier = crate::sandbox::active_sandbox_tier();
-    if !tier.filesystem_confined {
-        eprintln!("SKIPPED: no OS sandbox on this host ({:?})", tier.tier);
+    if !crate::sandbox::real_sandbox_or_skip("real_sandbox_cannot_read_data_dir_token") {
         return;
     }
     let e = env();

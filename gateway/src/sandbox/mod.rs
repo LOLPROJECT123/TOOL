@@ -76,6 +76,51 @@ pub fn fallback_tier_for_test() -> SandboxTierInfo {
     }
 }
 
+/// Tests only: CI sets `HARNESS_REQUIRE_SANDBOX=1` so that a test needing
+/// the host's real OS sandbox fails instead of skipping when there is none.
+/// `HARNESS_REQUIRE_UNIX_SANDBOX=1` (the name #73's evidence script uses)
+/// counts too.
+#[cfg(test)]
+pub fn sandbox_required_for_test() -> bool {
+    ["HARNESS_REQUIRE_SANDBOX", "HARNESS_REQUIRE_UNIX_SANDBOX"]
+        .iter()
+        .any(|k| std::env::var(k).as_deref() == Ok("1"))
+}
+
+/// Tests only: the OS sandbox tier this platform is meant to provide.
+#[cfg(test)]
+pub fn expected_os_tier_for_test() -> Option<SandboxTier> {
+    if cfg!(target_os = "windows") {
+        Some(SandboxTier::WindowsAppContainer)
+    } else if cfg!(target_os = "linux") {
+        Some(SandboxTier::LinuxBubblewrap)
+    } else if cfg!(target_os = "macos") {
+        Some(SandboxTier::MacosSeatbelt)
+    } else {
+        None
+    }
+}
+
+/// Tests only: true when this host has its real OS sandbox (ignoring any
+/// per-thread test override). Otherwise prints `SKIPPED` and returns false,
+/// or panics when `sandbox_required_for_test()` is set, so CI can never
+/// pass a sandbox test by skipping it.
+#[cfg(test)]
+pub fn real_sandbox_or_skip(test: &str) -> bool {
+    let t = host_sandbox_tier();
+    if t.filesystem_confined && Some(&t.tier) == expected_os_tier_for_test().as_ref() {
+        return true;
+    }
+    if sandbox_required_for_test() {
+        panic!(
+            "HARNESS_REQUIRE_SANDBOX=1 but {} found no OS sandbox on this host: tier {:?} ({})",
+            test, t.tier, t.notes
+        );
+    }
+    eprintln!("SKIPPED: {}: no OS sandbox on this host ({:?})", test, t.tier);
+    false
+}
+
 /// Report the sandbox isolation tier that will actually run on this host.
 pub fn active_sandbox_tier() -> SandboxTierInfo {
     #[cfg(test)]
@@ -2051,6 +2096,7 @@ mod tests {
     mod gatelog;
     mod artex;
     mod head_binding;
+    mod os_confinement;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {

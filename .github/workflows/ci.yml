@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# One run per PR/branch; a new push cancels the one in progress.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      # A sandbox test that finds no OS sandbox fails instead of skipping.
+      # (HARNESS_REQUIRE_UNIX_SANDBOX is the name #73's script uses.)
+      HARNESS_REQUIRE_SANDBOX: "1"
+      HARNESS_REQUIRE_UNIX_SANDBOX: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -V && cargo -V
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: gateway -> target
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install bubblewrap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+
+      # Ubuntu 23.10+ restricts unprivileged user namespaces through AppArmor
+      # (kernel.apparmor_restrict_unprivileged_userns=1), which bubblewrap
+      # needs. Users on those Ubuntu versions hit the same failure: every
+      # sandboxed command is refused (fail closed) until bwrap is allowed.
+      # Fix used here, the narrowest one: an AppArmor profile that allows
+      # user namespaces for /usr/bin/bwrap only. The system-wide sysctl is
+      # left as it is, and the gateway's sandbox profile is not changed.
+      - name: Check that bubblewrap can create a sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo "kernel.apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
+          if bwrap --unshare-all --die-with-parent --ro-bind / / /bin/true; then
+            echo "bwrap works on the stock runner"
+          else
+            echo "::warning::bwrap cannot create user namespaces on the stock runner (AppArmor). Adding an AppArmor profile for /usr/bin/bwrap only."
+            printf '%s\n' \
+              'abi <abi/4.0>,' \
+              'include <tunables/global>' \
+              'profile bwrap /usr/bin/bwrap flags=(unconfined) {' \
+              '  userns,' \
+              '  include if exists <local/bwrap>' \
+              '}' | sudo tee /etc/apparmor.d/bwrap
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            bwrap --unshare-all --die-with-parent --ro-bind / / /bin/true
+            echo "bwrap works with the AppArmor profile"
+          fi
+
+      - name: Check that Seatbelt can run a profile (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sw_vers
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' /usr/bin/true
+          echo "sandbox-exec works"
+
+      - name: Sandbox evidence (must run, never skip)
+        run: bash .github/scripts/sandbox-evidence.sh
+
+      - name: cargo test (full suite)
+        working-directory: gateway
+        run: cargo test --locked
+
+      - name: npm ci + build
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
