@@ -456,6 +456,7 @@ impl Database {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")?;
         }
         crate::principal::migrate(&conn)?;
+        crate::worktrees::agent_lifecycle::migrate(&conn)?;
         crate::workspace_collab::openspec::migrate(&conn)?;
         model_files::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows

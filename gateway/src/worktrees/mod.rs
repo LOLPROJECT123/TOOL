@@ -1,3 +1,5 @@
+pub mod agent_lifecycle;
+
 use crate::harness_engine::line_hash;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};

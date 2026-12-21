@@ -61,6 +61,9 @@ pub enum Cap {
     /// Propose a curated memory note for the owner to review (#35).
     #[serde(rename = "memory.propose")]
     MemoryPropose,
+    /// Claim and release advisory device claims (GPU, simulator; #32).
+    #[serde(rename = "devices")]
+    Devices,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -410,6 +413,9 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec },
     AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly },
     AgentRoute { method: "POST", path: "/api/memory/curated/propose", cap: Some(Cap::MemoryPropose), body: BodyRule::SessionOnly },
+    // The holder is the token's principal; the body has only device_id (and ttl).
+    AgentRoute { method: "POST", path: "/api/worktrees/agents/claim-device", cap: Some(Cap::Devices), body: BodyRule::None },
+    AgentRoute { method: "POST", path: "/api/worktrees/agents/release-device", cap: Some(Cap::Devices), body: BodyRule::None },
 ];
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {
