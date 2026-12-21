@@ -89,6 +89,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::workspace_collab::openspec::routes())
         // Curated memory notes (#35): owner review before any prompt use.
         .merge(crate::memory::curated::routes())
+        // One worktree per agent token, advisory device claims (#32).
+        .merge(crate::worktrees::agent_lifecycle::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -2201,23 +2203,34 @@ async fn list_benchmark_runs(State(state): State<AppState>) -> impl IntoResponse
 
 // Canonical tool-call layer (#63): validation lives in crate::tools.
 async fn sandbox_exec(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
+    let main_ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&main_ws);
+    // An agent with its own worktree (#32) runs there; a broken one is refused.
+    let ws = match crate::worktrees::agent_lifecycle::exec_workspace(&state.db, &main_ws, &principal) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     let (code, v) = crate::tools::sandbox_exec(&state.db, &ws, &headers, &body).await;
     (code, Json(v)).into_response()
 }
 
 async fn tool_call_handler(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
+    let main_ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&main_ws);
+    let ws = match crate::worktrees::agent_lifecycle::exec_workspace(&state.db, &main_ws, &principal) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     let (code, v) = crate::tools::tool_call(&state.db, &ws, &headers, &body).await;
     (code, Json(v)).into_response()
 }
