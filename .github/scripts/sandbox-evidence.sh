@@ -95,12 +95,12 @@ case "$os" in
     ;;
 esac
 
-# Conditions the result depends on (Windows: the CI-only NUL grant and the
-# pinned Git for Windows; see ci.yml).
+# Conditions the result depends on (Windows: the CI-only NUL and mount point
+# manager grants and the pinned Git for Windows; see ci.yml).
 if [ "$os" = windows ]; then
-  conditions="SANDBOX_EVIDENCE_CONDITIONS os=windows nul_device=\"${HARNESS_CI_NUL_GRANT:-stock DACL, no CI grant}\" git=\"$(git --version)\""
-  if [ -n "${HARNESS_CI_NUL_GRANT:-}" ]; then
-    conditions+=" scope=\"verified with the CI-only NUL grant (24H2-class NUL DACL), not stock Windows Server\""
+  conditions="SANDBOX_EVIDENCE_CONDITIONS os=windows device_dacls=\"${HARNESS_CI_DEVICE_GRANT:-stock DACLs, no CI grant}\" git=\"$(git --version)\""
+  if [ -n "${HARNESS_CI_DEVICE_GRANT:-}" ]; then
+    conditions+=" scope=\"verified with the CI-only NUL + MountPointManager grants (Windows 11-class device DACLs), not stock Windows Server\""
   fi
   evidence+="$conditions"$'\n'
   # The AppContainer must have run the pinned Git for Windows.
