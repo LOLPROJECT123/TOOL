@@ -64,21 +64,23 @@ public static class HarnessCiNulDacl {
         return new Exception(what + " failed: " + new System.ComponentModel.Win32Exception(code).Message + " (error " + code + ")");
     }
 
-    public static SafeFileHandle Open(uint access) {
-        SafeFileHandle h = CreateFileW(@"\\.\NUL", access, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+    public static SafeFileHandle Open(string path, uint access) {
+        SafeFileHandle h = CreateFileW(path, access, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
         if (h.IsInvalid) {
-            throw Fail(@"CreateFile(\\.\NUL)", Marshal.GetLastWin32Error());
+            throw Fail("CreateFile(" + path + ")", Marshal.GetLastWin32Error());
         }
         return h;
     }
 
-    // Owner + DACL of \\.\NUL as a self-relative security descriptor.
-    public static byte[] Read() {
-        using (SafeFileHandle h = Open(READ_CONTROL)) {
+    // Owner + DACL of a device (\\.\NUL by default) as a self-relative security descriptor.
+    public static byte[] Read() { return Read(@"\\.\NUL"); }
+
+    public static byte[] Read(string path) {
+        using (SafeFileHandle h = Open(path, READ_CONTROL)) {
             IntPtr sd;
             uint rc = GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out sd);
-            if (rc != 0) throw Fail("GetSecurityInfo(NUL)", (int)rc);
+            if (rc != 0) throw Fail("GetSecurityInfo(" + path + ")", (int)rc);
             try {
                 int len = (int)GetSecurityDescriptorLength(sd);
                 byte[] buf = new byte[len];
@@ -91,7 +93,7 @@ public static class HarnessCiNulDacl {
     }
 
     public static void WriteDacl(byte[] dacl, bool isProtected) {
-        using (SafeFileHandle h = Open(READ_CONTROL | WRITE_DAC)) {
+        using (SafeFileHandle h = Open(@"\\.\NUL", READ_CONTROL | WRITE_DAC)) {
             uint info = DACL_SECURITY_INFORMATION |
                 (isProtected ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
             uint rc = SetSecurityInfo(h, SE_KERNEL_OBJECT, info, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
@@ -190,4 +192,15 @@ if ($added.Count -gt 0) {
 if ($env:GITHUB_ENV) {
     # UTF-8 without BOM.
     [System.IO.File]::AppendAllText($env:GITHUB_ENV, "HARNESS_CI_NUL_GRANT=$state`n")
+}
+
+# Read only, for the evidence (issue #111): git also needs the mount point
+# manager inside the AppContainer to find its working directory
+# (GetFinalPathNameByHandleW with VOLUME_NAME_DOS). Windows 11 24H2 allows
+# AppContainers FX on it; this prints the runner's DACL. Nothing is changed.
+try {
+    $mpm = New-Object System.Security.AccessControl.RawSecurityDescriptor -ArgumentList ([HarnessCiNulDacl]::Read('\\.\MountPointManager')), 0
+    "MountPointManager SDDL (read only, not changed): $($mpm.GetSddlForm($All))"
+} catch {
+    "MountPointManager SDDL could not be read: $($_.Exception.Message)"
 }
