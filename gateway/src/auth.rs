@@ -6,22 +6,23 @@
 //! state-changing requests carrying a foreign Origin/Referer are rejected
 //! outright (CSRF defense in depth, even if a token ever leaks to a page).
 //!
-//! Token provisioning, in order:
+//! Root (owner) token, for the CLI and scripts, in order:
 //!   1. `HARNESS_TOKEN` environment variable (operator-managed).
 //!   2. `<data_dir>/auth-token` file, created on first run with 0600 perms.
-//! The local web UI obtains the token from `GET /api/auth/bootstrap`, which
-//! is only served to loopback peers presenting the `X-Harness-Bootstrap: 1`
-//! custom header (a cross-origin page cannot set that header without a CORS
-//! preflight, and foreign origins fail preflight + the origin check below).
+//! The root token is never printed or handed out over HTTP. The web UI
+//! pairs once with a one-time code (`POST /api/auth/pair`, code printed at
+//! startup or by `harnessd pair`) and gets a revocable owner session.
+//! Agents get their own scoped tokens from the owner; see `crate::principal`
+//! for how a token maps to a principal and what agents may reach.
 
+use crate::principal::{BodyRule, Principal};
 use axum::{
-    extract::{ConnectInfo, Request, State},
+    extract::{Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
-use std::net::SocketAddr;
 use std::path::Path;
 
 /// Load the per-install token, generating and persisting one on first run.
@@ -167,15 +168,17 @@ fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({
-            "error": "Missing or invalid harness auth token. Local UI: GET /api/auth/bootstrap from loopback; scripts: Authorization: Bearer $HARNESS_TOKEN (see docs)."
+            "error": "Missing, expired or revoked sign-in. Web UI: run `harnessd pair` in a terminal and open the link it prints. Scripts: Authorization: Bearer $HARNESS_TOKEN (see README)."
         })),
     )
         .into_response()
 }
 
 /// Auth + CSRF middleware for all /api and /v1 routes.
-/// The single exemption is GET /api/auth/bootstrap, guarded separately by
-/// loopback peer + custom header + local-origin checks in its handler path.
+/// Token-free exemptions: GET /api/auth/bootstrap (retired, answers 410 and
+/// hands out nothing) and POST /api/auth/pair (the one-time code is the
+/// credential). Both still pass the Host and CSRF checks first. Every other
+/// request is mapped to a `Principal`; agents are confined (see below).
 pub async fn auth_middleware(
     State(state): State<crate::api::AppState>,
     req: Request,
@@ -223,49 +226,97 @@ pub async fn auth_middleware(
         }
     }
 
-    if path == "/api/auth/bootstrap" && method == Method::GET {
+    // Token-free routes: the retired bootstrap (answers 410, hands out
+    // nothing) and pairing (the one-time code is the credential).
+    if (path == "/api/auth/bootstrap" && method == Method::GET)
+        || (path == "/api/auth/pair" && method == Method::POST)
+    {
         return next.run(req).await;
     }
 
-    match presented_token(&headers) {
-        Some(t) if token_matches(&t, &state.config.auth_token) => next.run(req).await,
-        _ => unauthorized(),
-    }
-}
+    // Server-derived identity: the token decides who is calling.
+    let Some(token) = presented_token(&headers) else {
+        return unauthorized();
+    };
+    let Some(principal) = crate::principal::resolve(&state.db, &state.config.auth_token, &token) else {
+        return unauthorized();
+    };
 
-/// GET /api/auth/bootstrap — hands the token to the same-origin local UI.
-/// Requires: loopback peer, `X-Harness-Bootstrap: 1` header, and no foreign
-/// Origin/Referer. A cross-origin web page cannot satisfy this: the custom
-/// header forces a CORS preflight, which only local origins pass.
-pub async fn auth_bootstrap(
-    State(state): State<crate::api::AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    if !peer.ip().is_loopback() {
-        return forbidden("Bootstrap is loopback-only.");
-    }
-    let has_header = headers
-        .get("x-harness-bootstrap")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim() == "1")
-        .unwrap_or(false);
-    if !has_header {
-        return forbidden("Bootstrap requires the X-Harness-Bootstrap: 1 header.");
-    }
-    for name in [header::ORIGIN, header::REFERER] {
-        if let Some(v) = headers.get(&name).and_then(|v| v.to_str().ok()) {
-            if !is_local_origin(v) {
-                return forbidden("Bootstrap rejected for foreign Origin/Referer.");
+    let mut req = req;
+    match &principal {
+        Principal::Agent(agent) => {
+            // Deny by default: agents reach only the allowlisted routes.
+            let Some(route) = crate::principal::agent_route(&method, &path) else {
+                return forbidden("Agent tokens cannot use this. Ask the owner.");
+            };
+            if let Some(cap) = route.cap {
+                if !agent.caps.contains(&cap) {
+                    return forbidden("This agent token does not have permission for this.");
+                }
+            }
+            // Without an OS sandbox, commands run as you and only argument
+            // checks stand between them and your files: agents get nothing.
+            if matches!(route.body, BodyRule::Exec | BodyRule::ToolCall)
+                && !crate::sandbox::active_sandbox_tier().filesystem_confined
+            {
+                return forbidden(
+                    "This computer has no OS sandbox for tools, so agent tokens cannot run tools here. The owner can still run them.",
+                );
+            }
+            if route.body != BodyRule::None {
+                let agent = agent.clone();
+                let rule = route.body;
+                req = match rewrite_body(req, move |b| crate::principal::confine_agent_body(&agent, rule, b)).await {
+                    Ok(r) => r,
+                    Err(resp) => return resp,
+                };
+            }
+        }
+        Principal::Owner(_) => {
+            if crate::principal::is_exec_route(&method, &path) {
+                let label = principal.label();
+                req = match rewrite_body(req, move |b| {
+                    Ok(crate::principal::stamp_owner_body(&label, b).unwrap_or_else(|| b.to_vec()))
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(resp) => return resp,
+                };
             }
         }
     }
-    Json(serde_json::json!({
-        "token": state.config.auth_token,
-        "token_type": "Bearer",
-        "note": "Per-install local token. Send as Authorization: Bearer <token> on /api and /v1 requests."
-    }))
-    .into_response()
+    req.extensions_mut().insert(principal);
+    next.run(req).await
+}
+
+/// Largest body the identity layer buffers to rewrite (tool calls).
+const MAX_REWRITE_BODY: usize = 8 * 1024 * 1024;
+
+async fn rewrite_body(
+    req: Request,
+    f: impl FnOnce(&[u8]) -> Result<Vec<u8>, Response>,
+) -> Result<Request, Response> {
+    let (mut parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_REWRITE_BODY).await.map_err(|_| {
+        crate::principal::json_error(StatusCode::PAYLOAD_TOO_LARGE, "The request body is too large. Nothing was run.")
+    })?;
+    let new = f(&bytes)?;
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_LENGTH, header::HeaderValue::from(new.len()));
+    Ok(Request::from_parts(parts, axum::body::Body::from(new)))
+}
+
+/// GET /api/auth/bootstrap — retired. It used to hand the root token to any
+/// local process that asked. Browsers now pair once with a one-time code.
+pub async fn auth_bootstrap() -> Response {
+    (
+        StatusCode::GONE,
+        Json(serde_json::json!({
+            "error": "This window is not paired yet. In a terminal, run `harnessd pair` and open the link it prints (it works once, for 10 minutes)."
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

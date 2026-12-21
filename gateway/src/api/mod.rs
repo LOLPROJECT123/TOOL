@@ -83,6 +83,10 @@ pub fn build_router(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
+        // Server-derived identity: pairing, agent tokens, revocation.
+        .merge(crate::principal::routes())
+        // OpenSpec change folders (#40): owner-only, approval before "applied".
+        .merge(crate::workspace_collab::openspec::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -92,8 +96,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
+        .route("/voice/providers", get(list_voice_providers_handler))
+        .route("/voice/settings", get(get_voice_settings_handler).put(update_voice_settings_handler))
+        .route("/voice/stt", post(voice_stt_handler))
+        .route("/voice/tts", post(voice_tts_handler))
+        .route("/voice/demo", post(run_voice_demo_handler))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
+        .route("/runtime/small-window", get(get_small_window_profile_handler))
+        .route("/runtime/small-window/truncate", post(truncate_small_window_handler))
+        .route("/engines/probe", get(get_engine_probes).post(probe_live_engine_handler))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
         .route("/runtime/residency", get(get_runtime_residency_handler))
@@ -167,6 +179,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tools/hashline/annotate", post(hashline_annotate_handler))
         .route("/tools/hashline/apply", post(hashline_apply_handler))
         .route("/tools/search", post(fast_search_handler))
+        .route("/search/channels", get(list_search_channels_handler))
+        .route("/search/cited", post(cited_search_handler))
         .route("/tools/diagnostics", post(diagnostics_handler))
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
@@ -213,6 +227,9 @@ pub fn build_router(state: AppState) -> Router {
         // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
         .route("/inference/route-model", post(route_local_model_handler))
+        .route("/inference/spec-pairs", get(list_spec_pairs_handler))
+        .route("/inference/spec-pairs/validate", post(validate_spec_pair_handler))
+        .route("/inference/spec-pairs/metrics", post(spec_pair_metrics_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -223,11 +240,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
         .route("/channels/{id}/messages", get(list_channel_messages_handler).post(post_channel_message_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
-        .route("/tickets/{id}/update", post(update_ticket_handler))
-        .route("/openspec/changes", get(list_openspec_changes_handler).post(create_openspec_change_handler))
-        .route("/openspec/changes/{id}/approve", post(approve_openspec_change_handler))
-        .route("/openspec/changes/{id}/apply", post(apply_openspec_change_handler))
-        .route("/openspec/changes/{id}/archive", post(archive_openspec_change_handler));
+        .route("/tickets/{id}/update", post(update_ticket_handler));
 
     let mut router = Router::new()
         .nest("/api", api)
@@ -540,73 +553,28 @@ async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateOpenSpecReq {
-    session_id: String,
-    change_id: String,
-    title: String,
-    proposal_md: String,
-    #[serde(default)]
-    tasks: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ApproveOpenSpecReq {
-    approval_code: String,
-}
-
-async fn list_openspec_changes_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
+async fn list_search_channels_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let rustxng_installed = crate::search::probe_rustxng_installed().await;
     Json(serde_json::json!({
-        "changes": crate::workspace_collab::openspec::list_changes(&ws)
+        "local_only": local_only,
+        "search_channels": crate::search::search_channels(local_only, rustxng_installed),
     }))
 }
 
-async fn create_openspec_change_handler(
+async fn cited_search_handler(
     State(state): State<AppState>,
-    Json(req): Json<CreateOpenSpecReq>,
+    Json(req): Json<crate::search::CitedSearchRequest>,
 ) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
     let ws = state.config.data_dir.join("workspace");
-    match crate::workspace_collab::openspec::create_change(
-        &state.db,
-        &ws,
-        &req.session_id,
-        &req.change_id,
-        &req.title,
-        &req.proposal_md,
-        &req.tasks,
-    ) {
-        Ok((st, approval_ticket_id)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": st,
-                "approval_ticket_id": approval_ticket_id,
-                "note": "Approval code routed to owner approvals inbox only."
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn approve_openspec_change_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<ApproveOpenSpecReq>,
-) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    match crate::workspace_collab::openspec::approve_change(
-        &state.db,
-        &ws,
-        &id,
-        &req.approval_code,
-        "owner",
-    ) {
-        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
+    let endpoints = crate::search::SearchEndpoints::from_env();
+    match crate::search::run_cited_search(&ws, &req, local_only, &endpoints).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -615,13 +583,93 @@ async fn approve_openspec_change_handler(
     }
 }
 
-async fn apply_openspec_change_handler(
+#[derive(Debug, Deserialize)]
+struct LiveEngineProbeReq {
+    engine_id: String,
+    base_url: String,
+}
+
+async fn get_engine_probes() -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_all_engines_async().await {
+        Ok(v) => (StatusCode::OK, Json(serde_json::json!(v))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn probe_live_engine_handler(Json(req): Json<LiveEngineProbeReq>) -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_live_http_engine(&req.engine_id, &req.base_url).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceDemoReq {
+    text: String,
+    provider_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceSttReq {
+    wav_path: String,
+    model_path: String,
+    provider_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceTtsReq {
+    provider_id: Option<String>,
+    text: String,
+    output_path: String,
+}
+
+fn voice_error(status: StatusCode, e: impl std::fmt::Display) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+}
+
+/// Runs a blocking voice job (subprocesses with deadlines) on the blocking pool.
+async fn run_voice_job<T: serde::Serialize + Send + 'static>(
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> axum::response::Response {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(Ok(res)) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Ok(Err(e)) => voice_error(StatusCode::SERVICE_UNAVAILABLE, e),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_voice_providers_handler() -> impl IntoResponse {
+    match tokio::task::spawn_blocking(crate::voice::list_voice_providers).await {
+        Ok(providers) => Json(serde_json::json!({
+            "providers": providers,
+            "settings": crate::voice::get_voice_settings(),
+        }))
+        .into_response(),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_voice_settings_handler() -> impl IntoResponse {
+    Json(crate::voice::get_voice_settings())
+}
+
+async fn update_voice_settings_handler(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Json(req): Json<crate::voice::VoiceSettings>,
 ) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    match crate::workspace_collab::openspec::apply_change(&ws, &id) {
-        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    match crate::voice::update_voice_settings(req, local_only) {
+        Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -630,19 +678,143 @@ async fn apply_openspec_change_handler(
     }
 }
 
-async fn archive_openspec_change_handler(
+async fn voice_stt_handler(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Json(req): Json<VoiceSttReq>,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
-    match crate::workspace_collab::openspec::archive_change(&ws, &id) {
-        Ok(st) => (StatusCode::OK, Json(serde_json::json!(st))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_stt(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.wav_path,
+            &req.model_path,
         )
-            .into_response(),
+    })
+    .await
+}
+
+async fn voice_tts_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceTtsReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &req.output_path,
+        )
+    })
+    .await
+}
+
+async fn run_voice_demo_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceDemoReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        std::fs::create_dir_all(&ws)?;
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &crate::voice::unique_demo_name(),
+        )
+    })
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+struct SmallWindowQuery {
+    ctx: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TruncateSmallWindowReq {
+    ctx: Option<usize>,
+    content: String,
+}
+
+async fn get_small_window_profile_handler(Query(q): Query<SmallWindowQuery>) -> impl IntoResponse {
+    let ctx = q.ctx.unwrap_or(8192);
+    let profile = crate::runtime::small_window::SmallWindowProfile::for_context_limit(ctx);
+    Json(serde_json::json!({
+        "profile": profile,
+        // For clients with their own tool loop; the chat path does not send these to the model.
+        "tool_index": crate::runtime::small_window::list_tool_index(),
+    }))
+}
+
+async fn truncate_small_window_handler(
+    Json(req): Json<TruncateSmallWindowReq>,
+) -> impl IntoResponse {
+    let profile =
+        crate::runtime::small_window::SmallWindowProfile::for_context_limit(req.ctx.unwrap_or(8192));
+    let out = crate::runtime::small_window::truncate_for_small_window(
+        &req.content,
+        &profile.truncation,
+    );
+    Json(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateSpecPairReq {
+    pair: crate::local_engines::spec_decoding::SpeculativeDrafterPair,
+    baseline_tokens: Option<Vec<u32>>,
+    speculative_tokens: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecMetricsReq {
+    drafted_tokens: usize,
+    accepted_tokens: usize,
+    wall_ms_baseline: f64,
+    wall_ms_spec: f64,
+}
+
+async fn spec_pair_metrics_handler(Json(req): Json<SpecMetricsReq>) -> impl IntoResponse {
+    let m = crate::local_engines::spec_decoding::compute_acceptance_metrics(
+        req.drafted_tokens,
+        req.accepted_tokens,
+        req.wall_ms_baseline,
+        req.wall_ms_spec,
+        false, // client-supplied timings are labeled "reported", never "measured"
+    );
+    Json(m)
+}
+
+async fn list_spec_pairs_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "pairs": crate::local_engines::spec_decoding::curated_spec_pairs()
+    }))
+}
+
+async fn validate_spec_pair_handler(Json(req): Json<ValidateSpecPairReq>) -> impl IntoResponse {
+    if let Err(e) = crate::local_engines::spec_decoding::validate_drafter_pair(&req.pair) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
+        )
+            .into_response();
     }
+    let greedy = match (req.baseline_tokens.as_deref(), req.speculative_tokens.as_deref()) {
+        (Some(b), Some(s)) => Some(crate::local_engines::spec_decoding::verify_greedy_equality(b, s)),
+        _ => None,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "valid": true, "greedy_equality": greedy })),
+    )
+        .into_response()
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
@@ -822,16 +994,44 @@ async fn send_message(
 
     let _ = state.db.update_session_status(&session_id, "running");
 
-    // 2. Compile context & auto-compact if >= 75% full
-    let (messages, compaction, _compiled_tokens, replay_history) =
-        match crate::runtime::compile_context_for_replay(&state.db, &session_id, context_limit, 0.75, false)
-        {
+    // 2. Compile context & auto-compact using small-window profile when ctx <= 32k
+    // Only when the client stated its window or the provider is local: the 16384 fallback is a
+    // guess and must not truncate ordinary cloud chats.
+    let sw_profile =
+        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
+    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    let (mut messages, compaction, _compiled_tokens, mut replay_history) =
+        match crate::runtime::compile_context_for_replay(
+            &state.db,
+            &session_id,
+            context_limit,
+            compaction_ratio,
+            false,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 let _ = state.db.update_session_status(&session_id, "error");
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
+    let sw_report = match &sw_profile {
+        Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
+            &mut messages,
+            &mut replay_history,
+            p,
+        ),
+        None => Default::default(),
+    };
+    if sw_report.applied {
+        tracing::info!(
+            profile = %sw_profile.as_ref().map_or("", |p| p.profile_id.as_str()),
+            system_bytes_total = sw_report.system_bytes_total,
+            system_tokens_est = sw_report.system_tokens_est,
+            messages_truncated = sw_report.messages_truncated,
+            current_user_message_over_budget = sw_report.current_user_message_over_budget,
+            "small_window_profile_applied"
+        );
+    }
 
     // 3. Enforce per-provider hard spend cap (default $5.00 for Gemini & OpenRouter)
     if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
@@ -1276,9 +1476,19 @@ async fn send_message_stream(
 
     let _ = state.db.update_session_status(&session_id, "running");
 
-    let (messages, compaction, _compiled_tokens, replay_history) =
-        match crate::runtime::compile_context_for_replay(&state.db, &session_id, context_limit, 0.75, false)
-        {
+    // Only when the client stated its window or the provider is local: the 16384 fallback is a
+    // guess and must not truncate ordinary cloud chats.
+    let sw_profile =
+        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
+    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    let (mut messages, compaction, _compiled_tokens, mut replay_history) =
+        match crate::runtime::compile_context_for_replay(
+            &state.db,
+            &session_id,
+            context_limit,
+            compaction_ratio,
+            false,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 hub.abandon(&session_id, &epoch);
@@ -1290,6 +1500,24 @@ async fn send_message_stream(
                     .into_response();
             }
         };
+    let sw_report = match &sw_profile {
+        Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
+            &mut messages,
+            &mut replay_history,
+            p,
+        ),
+        None => Default::default(),
+    };
+    if sw_report.applied {
+        tracing::info!(
+            profile = %sw_profile.as_ref().map_or("", |p| p.profile_id.as_str()),
+            system_bytes_total = sw_report.system_bytes_total,
+            system_tokens_est = sw_report.system_tokens_est,
+            messages_truncated = sw_report.messages_truncated,
+            current_user_message_over_budget = sw_report.current_user_message_over_budget,
+            "small_window_profile_applied"
+        );
+    }
 
     if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
         if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
@@ -1980,7 +2208,7 @@ async fn tool_metrics_handler(State(state): State<AppState>) -> impl IntoRespons
     Json(crate::tools::metrics_report(&state.db))
 }
 
-async fn list_approvals(State(state): State<AppState>) -> impl IntoResponse {
+async fn list_approvals(_owner: crate::principal::OwnerOnly, State(state): State<AppState>) -> impl IntoResponse {
     match state.db.list_approvals() {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -2016,9 +2244,20 @@ struct CreateInboxCardReq {
 }
 
 async fn create_inbox_card(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     Json(req): Json<CreateInboxCardReq>,
 ) -> impl IntoResponse {
+    // One agent cannot flood the owner's inbox and bury other cards.
+    if !principal.is_owner()
+        && state.inbox.count_open_cards(&req.session_id).unwrap_or(usize::MAX) >= crate::principal::MAX_OPEN_AGENT_CARDS
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": format!("{} cards from this chat are already waiting for the owner. Wait for answers first.", crate::principal::MAX_OPEN_AGENT_CARDS) })),
+        )
+            .into_response();
+    }
     match state.inbox.create_card(
         &req.session_id,
         req.kind,
@@ -2044,6 +2283,7 @@ struct SubmitInboxSecretReq {
 }
 
 async fn submit_inbox_secret(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<SubmitInboxSecretReq>,
@@ -2068,6 +2308,7 @@ struct AnswerInboxQuestionReq {
 }
 
 async fn answer_inbox_question(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<AnswerInboxQuestionReq>,
@@ -2090,15 +2331,17 @@ struct DecideInboxApprovalReq {
     payload_hash: String,
     code: String,
     decision: String,
-    decided_by: Option<String>,
 }
 
 async fn decide_inbox_approval(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<DecideInboxApprovalReq>,
 ) -> impl IntoResponse {
-    let who = req.decided_by.as_deref().unwrap_or("owner-inbox");
+    // Server-derived: a `decided_by` in the body is ignored.
+    let who = owner.label();
+    let who = who.as_str();
     match state.inbox.decide_approval_card(
         &card_id,
         &req.payload_hash,
@@ -2119,10 +2362,10 @@ async fn decide_inbox_approval(
 #[derive(Debug, Deserialize)]
 struct ApprovalDecideReq {
     decision: String, // approved | denied
-    decided_by: Option<String>,
 }
 
 async fn decide_approval(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(code): Path<String>,
     Json(req): Json<ApprovalDecideReq>,
@@ -2141,7 +2384,8 @@ async fn decide_approval(
         )
             .into_response();
     }
-    let by = req.decided_by.unwrap_or_else(|| "owner".into());
+    // Server-derived: a `decided_by` in the body is ignored.
+    let by = owner.label();
     match state.db.decide_approval(&code, &req.decision, &by, None) {
         Ok(crate::db::ApprovalOutcome::Decided(updated)) => Json(updated).into_response(),
         // Not reachable without a binding; kept so the match stays exhaustive.
@@ -4829,8 +5073,7 @@ mod security_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // Bootstrap without custom header -> 403 (no ConnectInfo in oneshot
-        // means the extractor rejects first; either way it must not leak).
+        // Bootstrap is retired (410): it never hands out the token.
         let res = app
             .oneshot(Request::get("/api/auth/bootstrap").body(Body::empty()).unwrap())
             .await
