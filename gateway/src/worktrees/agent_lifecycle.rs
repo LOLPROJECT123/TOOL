@@ -17,6 +17,12 @@
 //! - Device claims are advisory: nothing stops a program from using a GPU or
 //!   simulator it has not claimed. They only stop two agents that both ask.
 //! - Leases and claims are stored in the database and survive a restart.
+//! - Deleting a worktree leaves a tombstone: the agent is refused (never
+//!   sent back to the main workspace) until the owner makes a new copy or
+//!   revokes its token.
+//! - Host-side git on a worktree always gets the trusted
+//!   `--git-dir=<ws>/.git/worktrees/<id>`; the worktree's own `.git` is
+//!   checked but never used (see `crate::worktrees::worktree_git_at`).
 
 use crate::db::Database;
 use crate::principal::{json_error, OwnerOnly, Principal};
@@ -49,7 +55,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             task_id TEXT NOT NULL UNIQUE,
             path TEXT NOT NULL,
             branch TEXT NOT NULL,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            -- Set when the owner deleted the worktree: the agent stays refused.
+            removed_at INTEGER
         );
         -- Advisory exclusive device claims (#32).
         CREATE TABLE IF NOT EXISTS device_claims (
@@ -69,6 +77,7 @@ pub struct AgentWorktree {
     pub path: String,
     pub branch: String,
     pub created_at: i64,
+    pub removed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -164,53 +173,49 @@ fn active_agent(db: &Database, principal_id: &str) -> Result<Option<(String, Str
     })
 }
 
-fn row_for(db: &Database, principal_id: &str) -> Result<Option<AgentWorktree>> {
-    db.with_conn(|c| {
-        Ok(c.query_row(
-            "SELECT principal_id, task_id, path, branch, created_at FROM agent_worktrees WHERE principal_id = ?1",
-            params![principal_id],
-            |r| {
-                Ok(AgentWorktree {
-                    principal_id: r.get(0)?,
-                    task_id: r.get(1)?,
-                    path: r.get(2)?,
-                    branch: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
-            },
-        )
-        .optional()?)
+const ROW_COLS: &str = "principal_id, task_id, path, branch, created_at, removed_at";
+
+fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentWorktree> {
+    Ok(AgentWorktree {
+        principal_id: r.get(0)?,
+        task_id: r.get(1)?,
+        path: r.get(2)?,
+        branch: r.get(3)?,
+        created_at: r.get(4)?,
+        removed_at: r.get(5)?,
     })
 }
 
+fn row_for(db: &Database, principal_id: &str) -> Result<Option<AgentWorktree>> {
+    db.with_conn(|c| {
+        Ok(c.query_row(&format!("SELECT {} FROM agent_worktrees WHERE principal_id = ?1", ROW_COLS), params![principal_id], map_row)
+            .optional()?)
+    })
+}
+
+/// Worktrees, newest first. Deleted ones are kept (with `removed_at`) so
+/// their agent stays refused until the owner makes a new copy or revokes it.
 pub fn list_worktrees(db: &Database) -> Result<Vec<AgentWorktree>> {
     db.with_conn(|c| {
-        let mut st = c.prepare("SELECT principal_id, task_id, path, branch, created_at FROM agent_worktrees ORDER BY created_at DESC")?;
-        let rows = st
-            .query_map([], |r| {
-                Ok(AgentWorktree {
-                    principal_id: r.get(0)?,
-                    task_id: r.get(1)?,
-                    path: r.get(2)?,
-                    branch: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut st = c.prepare(&format!("SELECT {} FROM agent_worktrees ORDER BY created_at DESC", ROW_COLS))?;
+        let rows = st.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
 }
 
-/// `agent-<agent_id>-<first 8 of the principal id>`, so two tokens for
-/// the same agent get separate worktrees.
+/// `agent-<agent_id>-<first 8 of the principal id>-<6 random hex>`: two
+/// tokens for the same agent, and a re-made copy, never reuse a name or
+/// branch.
 fn derive_task_id(agent_id: &str, principal_id: &str) -> Result<String> {
-    let agent: String = agent_id.chars().take(40).collect();
+    let agent: String = agent_id.chars().take(36).collect();
     let pid: String = principal_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-    crate::worktrees::sanitize_task_id(&format!("agent-{}-{}", agent, pid))
+    let nonce: String = uuid::Uuid::new_v4().simple().to_string().chars().take(6).collect();
+    crate::worktrees::sanitize_task_id(&format!("agent-{}-{}-{}", agent, pid, nonce))
 }
 
 /// Fork a worktree for an active agent principal. Agent and session come
-/// from the principal's row, never from the request.
+/// from the principal's row, never from the request. Replaces a deleted
+/// (tombstoned) record for the same principal.
 pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>) -> Result<AgentWorktree, LeaseError> {
     let (agent_id, _session_id) = active_agent(db, principal_id)?.ok_or_else(|| {
         LeaseError::NotFound("No active agent token has this principal_id (it may be revoked or expired). No worktree was made.".into())
@@ -221,7 +226,7 @@ pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>
         }
     }
     check_workspace(ws)?;
-    if row_for(db, principal_id)?.is_some() {
+    if row_for(db, principal_id)?.is_some_and(|r| r.removed_at.is_none()) {
         return Err(LeaseError::Conflict("This agent already has a worktree. Delete it first to make a new one.".into()));
     }
     let task_id = derive_task_id(&agent_id, principal_id)?;
@@ -233,69 +238,65 @@ pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>
         path: info.path.clone(),
         branch: info.branch.clone(),
         created_at: now_unix(),
+        removed_at: None,
     };
+    // Insert, or replace only a tombstone (a live record is never overwritten).
     let inserted = db.with_conn(|c| {
-        c.execute(
-            "INSERT INTO agent_worktrees (principal_id, task_id, path, branch, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        Ok(c.execute(
+            "INSERT INTO agent_worktrees (principal_id, task_id, path, branch, created_at, removed_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+             ON CONFLICT(principal_id) DO UPDATE SET
+                task_id = excluded.task_id, path = excluded.path, branch = excluded.branch,
+                created_at = excluded.created_at, removed_at = NULL
+             WHERE agent_worktrees.removed_at IS NOT NULL",
             params![row.principal_id, row.task_id, row.path, row.branch, row.created_at],
-        )?;
-        Ok(())
+        )?)
     });
-    if let Err(e) = inserted {
-        // Do not leave an untracked checkout behind.
-        let _ = crate::worktrees::remove_worktree(ws, &info.task_id, true);
-        return Err(LeaseError::Conflict(format!("The worktree could not be recorded and was removed again: {}", e)));
+    match inserted {
+        Ok(1) => Ok(row),
+        other => {
+            // Do not leave an untracked checkout behind.
+            let _ = crate::worktrees::remove_worktree(ws, &info.task_id, true);
+            let why = match other {
+                Err(e) => e.to_string(),
+                _ => "this agent got a worktree at the same time".into(),
+            };
+            Err(LeaseError::Conflict(format!("The worktree could not be recorded and was removed again: {}", why)))
+        }
     }
-    Ok(row)
 }
 
-/// The folder an agent's tools must run in: `Ok(None)` if it has no
-/// worktree, `Err` if it has one that is missing or has been tampered with.
-/// Never falls back to the main workspace when a worktree is recorded.
+/// The folder an agent's tools must run in: `Ok(None)` if it never had a
+/// worktree, `Err` if its worktree was deleted, is missing or has been
+/// tampered with. Never falls back to the main workspace once a worktree
+/// is recorded.
 pub fn lease_path(db: &Database, ws: &Path, principal_id: &str) -> Result<Option<PathBuf>, LeaseError> {
     let Some(row) = row_for(db, principal_id)? else {
         return Ok(None);
     };
-    let broken = |why: &str| {
-        LeaseError::Conflict(format!(
-            "This agent's worktree {} Nothing was run. Ask the owner to delete and re-create it.",
-            why
-        ))
-    };
-    let root = ws.join(ROOT_DIR);
-    let path = root.join(&row.task_id);
+    if row.removed_at.is_some() {
+        return Err(LeaseError::Conflict(
+            "This agent's worktree was deleted, so it cannot run tools until the owner makes a new copy for it (or revokes its token). Nothing was run.".into(),
+        ));
+    }
+    let path = ws.join(ROOT_DIR).join(&row.task_id);
     if Path::new(&row.path) != path {
-        return Err(broken("is recorded at an unexpected place."));
+        return Err(LeaseError::Conflict("This agent's worktree is recorded at an unexpected place. Nothing was run. Ask the owner to delete and re-create it.".into()));
     }
-    if is_link(&root) || is_link(&path) {
-        return Err(broken("goes through a link."));
-    }
-    let canon_ws = std::fs::canonicalize(ws).map_err(|_| broken("has no workspace."))?;
-    let canon_path = std::fs::canonicalize(&path).map_err(|_| broken("is missing."))?;
-    if canon_path.parent() != Some(canon_ws.join(ROOT_DIR).as_path()) || !canon_path.is_dir() {
-        return Err(broken("is outside the workspace's worktree folder."));
-    }
-    // `.git` must be the file git writes for a linked worktree, pointing
-    // into this workspace's own `.git/worktrees/`.
-    let dotgit = path.join(".git");
-    let meta = std::fs::symlink_metadata(&dotgit).map_err(|_| broken("has no .git file."))?;
-    if !meta.is_file() {
-        return Err(broken("has a .git that is not a file."));
-    }
-    let text = std::fs::read_to_string(&dotgit).map_err(|_| broken("has an unreadable .git file."))?;
-    let target = text.trim().strip_prefix("gitdir:").map(str::trim).ok_or_else(|| broken("has a .git file in an unknown format."))?;
-    let target = Path::new(target);
-    let target = if target.is_absolute() { target.to_path_buf() } else { path.join(target) };
-    let canon_target = std::fs::canonicalize(&target).map_err(|_| broken("points at git data that is missing."))?;
-    if canon_target.parent() != Some(canon_ws.join(".git").join("worktrees").as_path()) {
-        return Err(broken("points at git data outside this workspace."));
-    }
+    // Same check every host-side git command on a worktree uses: no links,
+    // inside .harness-worktrees, and `.git` a file pointing at this task's
+    // own `<ws>/.git/worktrees/<task_id>`.
+    crate::worktrees::worktree_git_at(ws, &path).map_err(|e| {
+        LeaseError::Conflict(format!(
+            "This agent's worktree cannot be used: {}. Nothing was run. Ask the owner to delete and re-create it.",
+            e
+        ))
+    })?;
     Ok(Some(path))
 }
 
-/// Workspace for a tool call: the owner and agents without a worktree use
-/// `ws`; an agent with a worktree uses it. A broken worktree is an error
-/// response, never a silent fallback.
+/// Workspace for a tool call: the owner and agents that never had a
+/// worktree use `ws`; an agent with a worktree uses it. A deleted or broken
+/// worktree is an error response, never a silent fallback.
 pub fn exec_workspace(db: &Database, ws: &Path, principal: &Principal) -> Result<PathBuf, Response> {
     match principal {
         Principal::Owner(_) => Ok(ws.to_path_buf()),
@@ -307,23 +308,15 @@ pub fn exec_workspace(db: &Database, ws: &Path, principal: &Principal) -> Result
     }
 }
 
-/// Remove a worktree by task id and forget it. The row is deleted only when
-/// git removed the worktree.
+/// Remove a worktree by task id. The record becomes a tombstone only when
+/// git removed the worktree; it is kept so the agent stays refused.
 pub fn cleanup(db: &Database, ws: &Path, task_id: &str, force: bool) -> Result<AgentWorktree, LeaseError> {
     let row = db
         .with_conn(|c| {
             Ok(c.query_row(
-                "SELECT principal_id, task_id, path, branch, created_at FROM agent_worktrees WHERE task_id = ?1",
+                &format!("SELECT {} FROM agent_worktrees WHERE task_id = ?1 AND removed_at IS NULL", ROW_COLS),
                 params![task_id],
-                |r| {
-                    Ok(AgentWorktree {
-                        principal_id: r.get(0)?,
-                        task_id: r.get(1)?,
-                        path: r.get(2)?,
-                        branch: r.get(3)?,
-                        created_at: r.get(4)?,
-                    })
-                },
+                map_row,
             )
             .optional()?)
         })?
@@ -334,11 +327,12 @@ pub fn cleanup(db: &Database, ws: &Path, task_id: &str, force: bool) -> Result<A
             e
         ))
     })?;
+    let now = now_unix();
     db.with_conn(|c| {
-        c.execute("DELETE FROM agent_worktrees WHERE task_id = ?1", params![row.task_id])?;
+        c.execute("UPDATE agent_worktrees SET removed_at = ?1 WHERE task_id = ?2", params![now, row.task_id])?;
         Ok(())
     })?;
-    Ok(row)
+    Ok(AgentWorktree { removed_at: Some(now), ..row })
 }
 
 fn valid_device(s: &str) -> bool {

@@ -444,14 +444,8 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
         }
     };
     let status = resp.status().as_u16();
-    let (mut bytes, truncated) = net::read_capped(resp).await;
-    if truncated {
-        // A key cut in half at the end would slip past the scrubber.
-        let longest = forms.first().map(|f| f.len()).unwrap_or(0);
-        bytes.truncate(bytes.len().saturating_sub(longest));
-    }
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    let (body, removed) = net::scrub(&text, &forms);
+    let (bytes, truncated) = net::read_capped(resp).await;
+    let (body, removed) = net::scrub_response(&bytes, truncated, &forms);
     audit(
         env.db,
         &session.id,

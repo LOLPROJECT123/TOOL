@@ -315,6 +315,25 @@ pub fn scrub(text: &str, forms: &[String]) -> (String, usize) {
     (out, n)
 }
 
+/// Scrub a (possibly capped) response body. Every whole copy of the key is
+/// removed first, over all captured bytes; only then, if the body was cut
+/// at the cap, the last `longest form` bytes are dropped, so a key cut in
+/// half by the cap cannot remain. (Trimming first would cut a whole key
+/// near the end into a part the scrubber no longer recognizes.)
+pub fn scrub_response(bytes: &[u8], truncated: bool, forms: &[String]) -> (String, usize) {
+    let text = String::from_utf8_lossy(bytes).to_string();
+    let (mut body, removed) = scrub(&text, forms);
+    if truncated {
+        let longest = forms.iter().map(|f| f.len()).max().unwrap_or(0);
+        let mut cut = body.len().saturating_sub(longest);
+        while !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        body.truncate(cut);
+    }
+    (body, removed)
+}
+
 /// A crude e-mail address check for outbound text (`name@host.tld`).
 pub fn has_email(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ',' | ';' | '(' | ')' | '&' | '=' | '?' | ':'))

@@ -75,11 +75,25 @@ pub fn confine_repo(workspace: &Path, repo_path: &str) -> Result<PathBuf> {
     if !repo.starts_with(&ws) {
         return Err(anyhow!("repo_path must be inside the gateway workspace."));
     }
+    // The folder alone is not enough: its `.git` can be a file pointing at
+    // a repository anywhere. The git dir git actually uses must also be
+    // inside the workspace.
+    let out = git_ok(&repo, &["rev-parse", "--absolute-git-dir"])?;
+    if !out.status.success() {
+        return Err(anyhow!("repo_path is not a git repository."));
+    }
+    let git_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let git_dir = Path::new(&git_dir)
+        .canonicalize()
+        .map_err(|_| anyhow!("The repository's git folder could not be found."))?;
+    if !git_dir.starts_with(&ws) {
+        return Err(anyhow!("The repository's git folder is outside the gateway workspace."));
+    }
     Ok(repo)
 }
 
 fn git_ok(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let out = crate::worktrees::hardened_git(repo)?
+    let out = crate::worktrees::hardened_git(&crate::worktrees::GitAt::repo(repo))?
         .args(args)
         .output()
         .map_err(|e| anyhow!("git could not be started: {}", e))?;

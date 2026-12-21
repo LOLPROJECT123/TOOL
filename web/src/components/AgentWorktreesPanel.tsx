@@ -19,6 +19,7 @@ interface Worktree {
   path: string;
   branch: string;
   created_at: number;
+  removed_at: number | null;
 }
 
 interface Claim {
@@ -78,7 +79,9 @@ export function AgentWorktreesPanel() {
     }
   };
 
-  const byPrincipal = new Map(worktrees.map((w) => [w.principal_id, w]));
+  const live = worktrees.filter((w) => w.removed_at == null);
+  const deleted = new Set(worktrees.filter((w) => w.removed_at != null).map((w) => w.principal_id));
+  const byPrincipal = new Map(live.map((w) => [w.principal_id, w]));
   const name = (pid: string) => {
     const a = agents.find((x) => x.id === pid);
     return a ? `${a.agent_id} (chat ${(a.session_id ?? '').slice(0, 8)})` : `agent ${pid.slice(0, 8)}`;
@@ -98,13 +101,13 @@ export function AgentWorktreesPanel() {
   const remove = (w: Worktree, force: boolean) =>
     run(
       () => fetch(`/api/worktrees/agents/${encodeURIComponent(w.task_id)}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
-      'Copy deleted. The agent works in the main workspace again.',
+      'Copy deleted. This agent cannot run tools until you make a new copy for it (or revoke its token).',
     );
 
   return (
     <div className="card">
       <div className="card-header">
-        <h3 className="card-title">Agent copies of the workspace ({worktrees.length})</h3>
+        <h3 className="card-title">Agent copies of the workspace ({live.length})</h3>
         <button className="btn sm" onClick={() => void load()} disabled={busy}>
           Refresh
         </button>
@@ -123,7 +126,11 @@ export function AgentWorktreesPanel() {
           <div key={a.id} style={{ borderTop: '1px solid var(--border)', padding: '8px 0' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
               <strong>{name(a.id)}</strong>
-              <span>{w ? `Own copy on branch ${w.branch}` : 'Works in the main workspace'}</span>
+              <span>{w
+                  ? `Own copy on branch ${w.branch}`
+                  : deleted.has(a.id)
+                    ? 'Copy deleted: cannot run tools until you make a new one'
+                    : 'Works in the main workspace'}</span>
             </div>
             {w && <div style={{ fontSize: 12, opacity: 0.8 }}>{w.path}</div>}
             <div className="control-group" style={{ marginTop: 6 }}>
@@ -146,7 +153,7 @@ export function AgentWorktreesPanel() {
           </div>
         );
       })}
-      {worktrees
+      {live
         .filter((w) => !agents.some((a) => a.id === w.principal_id))
         .map((w) => (
           <div key={w.task_id} style={{ borderTop: '1px solid var(--border)', padding: '8px 0' }}>

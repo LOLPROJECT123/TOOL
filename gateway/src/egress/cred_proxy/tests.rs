@@ -430,6 +430,33 @@ async fn proxy_injects_scrubs_and_persists_without_the_key() {
     assert_eq!(load(&reopened).unwrap(), vec![entry(&addr.to_string())]);
 }
 
+/// Guard: scrub-then-trim at the 1 MiB cap. One key ends just before the
+/// cut (trimming first would leave its start), one straddles the cut.
+#[tokio::test]
+async fn keys_near_or_across_the_response_cap_never_leak() {
+    let e = env();
+    let sid = session(&e.db, "api_ok");
+    let tok = agent(&e.app, "alpha", &sid, &["egress.proxy"]).await;
+    let cap = net::MAX_RESPONSE_BYTES;
+    let (addr, _) = server(move |req| {
+        let before = if req.starts_with("GET /v1/near") { cap - SECRET.len() - 3 } else { cap - 10 };
+        let body = format!("{}{}{}", "a".repeat(before), SECRET, "b".repeat(4096));
+        http_ok(&body, "")
+    })
+    .await;
+    register_via_router(&e.app, &entry(&addr.to_string())).await;
+    e.vault.set_key("egress:demo", SECRET.into());
+    for path in ["/v1/near", "/v1/across"] {
+        let (st, b) = proxy_call(&e.app, &tok, &sid, "GET", &format!("http://{}{}", addr, path), None).await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+        let v = j(&b);
+        assert_eq!(v["body_truncated"], true, "{path}");
+        let body = v["body"].as_str().unwrap();
+        assert!(!body.contains(&SECRET[..8]), "{path}: part of the key was returned");
+        assert!(body.len() > cap - 200, "{path}: body kept");
+    }
+}
+
 /// Guards: '/' boundary, raw-path checks.
 #[tokio::test]
 async fn paths_must_match_at_a_segment_boundary_and_stay_plain() {
@@ -733,4 +760,22 @@ async fn handoff_lists_files_without_credentials_memory_or_links() {
         let (st, body) = call(&e.app, "POST", "/api/egress/handoff", Some(ROOT), Some(req(b, h, p))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{b} {h} {p}: {body}");
     }
+
+    // A folder inside the workspace whose `.git` file points at a
+    // repository outside it is refused.
+    let outside = e.data_dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    git(&outside, &["init", "-q"]);
+    git(&outside, &["config", "user.email", "test@local"]);
+    git(&outside, &["config", "user.name", "Test"]);
+    std::fs::write(outside.join("private.txt"), "x\n").unwrap();
+    git(&outside, &["add", "."]);
+    git(&outside, &["commit", "-q", "-m", "outside"]);
+    let out_sha = git(&outside, &["rev-parse", "HEAD"]);
+    let evil = e.data_dir.join("workspace").join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(evil.join(".git"), format!("gitdir: {}\n", outside.join(".git").display())).unwrap();
+    let (st, body) = call(&e.app, "POST", "/api/egress/handoff", Some(ROOT), Some(req(&out_sha, &out_sha, "evil"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("outside the gateway workspace"), "{body}");
 }
