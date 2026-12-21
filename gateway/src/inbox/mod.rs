@@ -462,12 +462,13 @@ impl InboxState {
         decided_by: &str,
         db: &Database,
     ) -> Result<serde_json::Value> {
-        let snap = self.snapshot(db);
-        let card = snap
-            .needs_you
-            .iter()
-            .find(|c| c.kind == InboxCardKind::Approval && c.id == approval_id)
+        // Looked up by id directly (not through a capped list), so an older
+        // pending approval stays decidable.
+        let card = db
+            .get_pending_approval(approval_id)?
+            .map(|a| self.approval_card(&a))
             .ok_or_else(|| anyhow!("Pending approval card not found."))?;
+        let card = &card;
         self.verify_card_integrity_and_expiry(card, expected_hash)?;
         let binding = crate::db::ApprovalBinding {
             session_id: &card.session_id,
@@ -488,46 +489,49 @@ impl InboxState {
         }
     }
 
+    /// The Needs-you card for a pending approval, with its keyed hash.
+    pub fn approval_card(&self, a: &crate::db::PendingApproval) -> InboxCard {
+        // Who asked (server-derived), so the owner sees which agent an
+        // approval is for; only that requester can use it. Part of the keyed
+        // payload hash below.
+        let title = match a.requested_by.as_deref() {
+            Some(who) => format!("Approval ({}) · asked by {}", a.risk_level, who),
+            None => format!("Approval ({})", a.risk_level),
+        };
+        let payload_hash = compute_keyed_card_hash(
+            &self.binding_key,
+            &a.id,
+            &a.session_id,
+            InboxCardKind::Approval,
+            &title,
+            &a.action_summary,
+            &a.expires_at,
+        );
+        InboxCard {
+            id: a.id.clone(),
+            session_id: a.session_id.clone(),
+            bucket: InboxBucket::NeedsYou,
+            kind: InboxCardKind::Approval,
+            title,
+            summary: a.action_summary.clone(),
+            provider: None,
+            payload_hash,
+            expires_at: a.expires_at.clone(),
+            status: "open".into(),
+            answer: None,
+            created_at: a.created_at.clone(),
+        }
+    }
+
     pub fn snapshot(&self, db: &Database) -> InboxSnapshot {
         let mut needs_you = Vec::new();
         let mut working = Vec::new();
         let mut unread = Vec::new();
 
-        // 1. Pending approvals from DB -> Needs-you Approval cards with keyed hash + expiry
-        if let Ok(approvals) = db.list_approvals() {
-            for a in approvals {
-                if a["status"].as_str() == Some("pending") {
-                    let id = a["id"].as_str().unwrap_or("").to_string();
-                    let sid = a["session_id"].as_str().unwrap_or("").to_string();
-                    let summary = a["action_summary"].as_str().unwrap_or("Pending approval").to_string();
-                    let title = format!("Approval ({})", a["risk_level"].as_str().unwrap_or("medium"));
-                    let expires_at = a["expires_at"].as_str().unwrap_or("").to_string();
-                    let created_at = a["created_at"].as_str().unwrap_or("").to_string();
-                    let payload_hash = compute_keyed_card_hash(
-                        &self.binding_key,
-                        &id,
-                        &sid,
-                        InboxCardKind::Approval,
-                        &title,
-                        &summary,
-                        &expires_at,
-                    );
-                    needs_you.push(InboxCard {
-                        id,
-                        session_id: sid,
-                        bucket: InboxBucket::NeedsYou,
-                        kind: InboxCardKind::Approval,
-                        title,
-                        summary,
-                        provider: None,
-                        payload_hash,
-                        expires_at,
-                        status: "open".into(),
-                        answer: None,
-                        created_at,
-                    });
-                }
-            }
+        // 1. Every pending, unexpired approval (no row cap) -> Needs-you
+        //    Approval cards with keyed hash + expiry.
+        if let Ok(approvals) = db.list_open_approvals() {
+            needs_you.extend(approvals.iter().map(|a| self.approval_card(a)));
         }
 
         // 2. Persisted Question & SecretRequest cards from SQLite

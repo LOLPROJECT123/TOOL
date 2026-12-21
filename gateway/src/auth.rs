@@ -10,8 +10,9 @@
 //!   1. `HARNESS_TOKEN` environment variable (operator-managed).
 //!   2. `<data_dir>/auth-token` file, created on first run with 0600 perms.
 //! The root token is never printed or handed out over HTTP. The web UI
-//! pairs once with a one-time code (`POST /api/auth/pair`, code printed at
-//! startup or by `harnessd pair`) and gets a revocable owner session.
+//! pairs once with a one-time code (`POST /api/auth/pair`, loopback peers
+//! only; code printed on first start, while no browser is paired, or by
+//! `harnessd pair`) and gets a revocable owner session.
 //! Agents get their own scoped tokens from the owner; see `crate::principal`
 //! for how a token maps to a principal and what agents may reach.
 
@@ -306,9 +307,9 @@ pub async fn auth_middleware(
         }
         Principal::Owner(_) => {
             if crate::principal::is_exec_route(&method, &path) {
-                let label = principal.label();
+                let owner = principal.clone();
                 req = match rewrite_body(req, move |b| {
-                    Ok(crate::principal::stamp_owner_body(&label, b).unwrap_or_else(|| b.to_vec()))
+                    Ok(crate::principal::stamp_owner_body(&owner, b).unwrap_or_else(|| b.to_vec()))
                 })
                 .await
                 {

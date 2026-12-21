@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -28,6 +28,48 @@ pub struct SessionRecord {
     pub status: String, // idle | running | compacted | error
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A pending approval as the inbox and phone read it. Deliberately has no
+/// code field: those readers must never be able to pass a code on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub id: String,
+    pub session_id: String,
+    pub action_summary: String,
+    pub risk_level: String,
+    pub expires_at: String,
+    pub created_at: String,
+    /// Workspace folder name for sandbox approvals (#100); `None` otherwise.
+    pub workspace: Option<String>,
+    /// Server-derived requester the approval is bound to (`owner` /
+    /// `agent:<id>`); `None` for approvals that record none.
+    pub requested_by: Option<String>,
+}
+
+impl PendingApproval {
+    /// Past expiry or unparseable (fail closed).
+    pub fn is_expired(&self, now: chrono::DateTime<Utc>) -> bool {
+        match chrono::DateTime::parse_from_rfc3339(&self.expires_at) {
+            Ok(e) => now > e.with_timezone(&Utc),
+            Err(_) => true,
+        }
+    }
+}
+
+const PENDING_APPROVAL_COLS: &str = "id, session_id, action_summary, risk_level, expires_at, created_at, workspace, requested_by";
+
+fn map_pending_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingApproval> {
+    Ok(PendingApproval {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        action_summary: r.get(2)?,
+        risk_level: r.get(3)?,
+        expires_at: r.get(4)?,
+        created_at: r.get(5)?,
+        workspace: r.get(6)?,
+        requested_by: r.get(7)?,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +496,32 @@ impl Database {
             .exists([])?;
         if !has_consumed {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")?;
+        }
+        // #100: the folder name of the workspace a sandbox approval would run
+        // in (server-derived at creation; NULL for other approvals).
+        let has_workspace: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'workspace'")?
+            .exists([])?;
+        if !has_workspace {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN workspace TEXT;")?;
+        }
+        // Approvals are bound to the server-derived requester (part of the
+        // action hash since "approval-v2"). Rows from before cannot be
+        // matched to a requester, so on upgrade they fail closed: pending
+        // ones are expired (ask again), and approved ones are marked used
+        // (an older build ran them when the code was entered).
+        let has_requested_by: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'")?
+            .exists([])?;
+        if !has_requested_by {
+            conn.execute_batch(
+                "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+                 UPDATE approvals SET status = 'expired' WHERE status = 'pending';",
+            )?;
+            conn.execute(
+                "UPDATE approvals SET consumed_at = ?1 WHERE status = 'approved' AND consumed_at IS NULL",
+                params![Utc::now().to_rfc3339()],
+            )?;
         }
         crate::principal::migrate(&conn)?;
         crate::worktrees::agent_lifecycle::migrate(&conn)?;
@@ -1145,15 +1213,29 @@ impl Database {
         code: &str,
         expires_at: &str,
     ) -> Result<serde_json::Value> {
+        self.create_approval_row(session_id, action_summary, action_hash, risk_level, code, expires_at, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_approval_row(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        code: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let action_summary = crate::sandbox::redact_persisted(action_summary);
         let action_summary = action_summary.as_str();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8)",
-            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash],
+            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash, requested_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8, ?9)",
+            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash, requested_by],
         )?;
         // The secret code is deliberately NOT in the returned value: callers
         // hand this record back to requesters. The owner reads codes only
@@ -1165,6 +1247,7 @@ impl Database {
             "risk_level": risk_level,
             "status": "pending",
             "decided_by": null,
+            "requested_by": requested_by,
             "expires_at": expires_at,
             "created_at": now
         }))
@@ -1194,6 +1277,33 @@ impl Database {
         risk_level: &str,
         expires_at: &str,
     ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, None)
+    }
+
+    /// `create_pending_bound_approval` that also records the server-derived
+    /// requester (`owner` / `agent:<id>`, shown in `list_approvals` and the
+    /// inbox). The binding itself is the action hash, which includes it.
+    pub fn create_pending_requested_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: &str,
+    ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, Some(requested_by))
+    }
+
+    fn create_pending_inner(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(serde_json::Value, String)> {
         let code = {
             let conn = self.conn.lock().unwrap();
             let mut code = new_approval_code();
@@ -1210,8 +1320,15 @@ impl Database {
             }
             code
         };
-        let public =
-            self.create_bound_approval(session_id, action_summary, action_hash, risk_level, &code, expires_at)?;
+        let public = self.create_approval_row(
+            session_id,
+            action_summary,
+            action_hash,
+            risk_level,
+            &code,
+            expires_at,
+            requested_by,
+        )?;
         Ok((public, code))
     }
 
@@ -1380,7 +1497,7 @@ impl Database {
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at, requested_by
              FROM approvals ORDER BY created_at DESC LIMIT 50",
         )?;
         let rows = stmt
@@ -1395,7 +1512,11 @@ impl Database {
                     "decided_by": r.get::<_, Option<String>>(6)?,
                     "expires_at": r.get::<_, String>(7)?,
                     "created_at": r.get::<_, String>(8)?,
-                    "consumed_at": r.get::<_, Option<String>>(9)?
+                    "consumed_at": r.get::<_, Option<String>>(9)?,
+                    // Server-derived requester the approval is bound to
+                    // (`owner` / `agent:<id>`); null for approvals not made
+                    // by the tool sandbox.
+                    "requested_by": r.get::<_, Option<String>>(10)?
                 }))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1418,6 +1539,41 @@ impl Database {
             }
         }
         Ok(n)
+    }
+
+    /// Every pending, unexpired approval, newest first, WITHOUT its code.
+    /// No row cap (unlike `list_approvals`, the newest 50 of any status), so
+    /// an older pending approval cannot be pushed out of view. Expiry is
+    /// judged in Rust; an unparseable expiry counts as expired.
+    pub fn list_open_approvals(&self) -> Result<Vec<PendingApproval>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM approvals WHERE status = 'pending' ORDER BY created_at DESC",
+            PENDING_APPROVAL_COLS
+        ))?;
+        let rows = stmt.query_map([], map_pending_approval)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter(|a| !a.is_expired(now)).collect())
+    }
+
+    /// One pending approval by id (expired or not; callers judge expiry),
+    /// WITHOUT its code.
+    pub fn get_pending_approval(&self, id: &str) -> Result<Option<PendingApproval>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                &format!("SELECT {} FROM approvals WHERE id = ?1 AND status = 'pending'", PENDING_APPROVAL_COLS),
+                params![id],
+                map_pending_approval,
+            )
+            .optional()?)
+    }
+
+    /// Record the workspace folder name of a sandbox approval (#100).
+    pub fn set_approval_workspace(&self, id: &str, workspace: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE approvals SET workspace = ?1 WHERE id = ?2", params![workspace, id])?;
+        Ok(())
     }
 
     /// Use up an approval the OWNER has already approved, by its public id.

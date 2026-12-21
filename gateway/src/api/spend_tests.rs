@@ -439,6 +439,53 @@ async fn owner_routes_refuse_agent_tokens() {
     assert!(crate::spend::slots::get(&e.db, "draft").unwrap().map_or(true, |s| s.updated_by != "agent"));
 }
 
+/// Phone tokens (#99 `Device`) can only list and decide approvals: every
+/// #71 route refuses them, even with both phone scopes, and nothing is sent
+/// to a model or stored.
+#[tokio::test]
+async fn every_spend_route_refuses_phone_tokens() {
+    let e = env();
+    let (draft_base, draft_hits) = mock("```python\ndef f():\n    return 1\n```").await;
+    crate::spend::slots::set(&e.db, "draft", "ollama", "qwen3", Some(&draft_base), "owner").unwrap();
+    crate::spend::slots::set(&e.db, "improve", "ollama", "qwen3", Some(&draft_base), "owner").unwrap();
+    let model = "spendtest-phone";
+    let strong_hits = paid_model(&e, model).await;
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/principals/devices",
+        ROOT,
+        Some(json!({ "name": "Test phone", "scopes": ["read_approvals", "decide_approvals"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let phone = v["token"].as_str().unwrap().to_string();
+    let prices_before = crate::spend::prices::list(&e.db).unwrap().len();
+    let routes: &[(&str, &str, Option<Value>)] = &[
+        ("GET", "/api/utility-slots", None),
+        ("PUT", "/api/utility-slots/draft", Some(json!({ "provider": "openai", "model_id": model }))),
+        ("GET", "/api/spend/prices", None),
+        ("PUT", "/api/spend/prices", Some(json!({ "provider": "openai", "model_pattern": "phone", "match_kind": "exact", "input_per_m": 0.0, "output_per_m": 0.0, "source": "s", "effective_from": "2026-01-01", "expires_on": "2099-01-01" }))),
+        ("GET", "/api/spend/summary", None),
+        ("GET", "/api/router/pareto", None),
+        ("POST", "/api/prompt/improve", Some(json!({ "text": "hi" }))),
+        (
+            "POST",
+            "/api/cascade/solve",
+            Some(json!({ "prompt": "p", "test_code": "assert True", "strong_provider": "openai", "strong_model": model, "allow_paid_escalation": true })),
+        ),
+    ];
+    for (m, uri, body) in routes {
+        let (st, v) = call(&e.app, m, uri, &phone, body.clone()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{m} {uri}: {v}");
+    }
+    assert_eq!(draft_hits.load(Ordering::SeqCst), 0, "a phone reached the draft model");
+    assert_eq!(strong_hits.load(Ordering::SeqCst), 0, "a phone reached the paid model");
+    assert!(ledger_rows(&e).is_empty(), "a phone reserved spend");
+    assert_eq!(crate::spend::slots::get(&e.db, "draft").unwrap().unwrap().provider, "ollama");
+    assert_eq!(crate::spend::prices::list(&e.db).unwrap().len(), prices_before);
+}
+
 #[tokio::test]
 async fn improve_prompt_uses_the_local_slot_and_keeps_tokens() {
     let e = env();

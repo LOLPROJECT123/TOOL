@@ -334,6 +334,64 @@ pub fn scrub_response(bytes: &[u8], truncated: bool, forms: &[String]) -> (Strin
     (body, removed)
 }
 
+/// Most rounds of percent-decoding applied to a URL path or query before
+/// the outbound checks. A value still encoded after this many rounds is
+/// refused rather than sent unchecked.
+pub const MAX_DECODE_ROUNDS: usize = 4;
+
+/// Decode `%XX` (valid hex only) once; with `plus`, '+' becomes a space.
+fn percent_decode_once(s: &str, plus: bool) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if plus && b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Every form of the URL path and query the outbound checks must look at:
+/// the raw text and each percent-decoded layer (query also with '+' as a
+/// space), each once as written and once with URL separators turned into
+/// spaces so the word-based secret and e-mail patterns see each part on
+/// its own. Errors when the text is still encoded after
+/// `MAX_DECODE_ROUNDS` rounds (an attempt to hide something).
+pub fn url_scan_text(path: &str, query: Option<&str>) -> Result<String> {
+    let mut forms: Vec<String> = Vec::new();
+    for (part, plus) in [(path, false), (query.unwrap_or(""), true)] {
+        let mut cur = part.to_string();
+        forms.push(cur.clone());
+        let mut rounds = 0;
+        loop {
+            let next = percent_decode_once(&cur, plus);
+            if next == cur {
+                break;
+            }
+            rounds += 1;
+            if rounds > MAX_DECODE_ROUNDS {
+                return Err(anyhow!(
+                    "The URL is percent-encoded more than {} times; nothing was sent.",
+                    MAX_DECODE_ROUNDS
+                ));
+            }
+            forms.push(next.clone());
+            cur = next;
+        }
+    }
+    let split: Vec<String> = forms.iter().map(|f| f.replace(['/', '&', '=', '?', ';', ',', '+', ':', '@', '|'], " ")).collect();
+    forms.extend(split);
+    Ok(forms.join("\n"))
+}
+
 /// A crude e-mail address check for outbound text (`name@host.tld`).
 pub fn has_email(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ',' | ';' | '(' | ')' | '&' | '=' | '?' | ':'))

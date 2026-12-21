@@ -121,15 +121,9 @@ async fn approve(app: &Router, e: &EgressManifestEntry) -> String {
     assert_eq!(st, StatusCode::CREATED, "{body}");
     let id = j(&body)["approval"]["id"].as_str().unwrap().to_string();
     let (_, list) = call(app, "GET", "/api/approvals", Some(ROOT), None).await;
-    let code = j(&list)
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["id"] == id.as_str())
-        .unwrap()["code"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let row = j(&list).as_array().unwrap().iter().find(|a| a["id"] == id.as_str()).unwrap().clone();
+    assert_eq!(row["requested_by"], "owner", "server-derived requester: {row}");
+    let code = row["code"].as_str().unwrap().to_string();
     assert!(!body.contains(&code), "the requester must never get the code");
     let (st, b) = call(app, "POST", &format!("/api/approvals/{}/decide", code), Some(ROOT), Some(json!({ "decision": "approved" }))).await;
     assert_eq!(st, StatusCode::OK, "{b}");
@@ -676,6 +670,99 @@ async fn outbound_secrets_pii_and_canary_are_refused() {
     assert!(seen.lock().unwrap().is_empty());
     let audit = serde_json::to_string(&e.db.list_audit_log().unwrap()).unwrap();
     assert!(audit.contains("denied") && !audit.contains("alice@example.com"));
+}
+
+/// Every stored row and the database files, as one searchable text.
+fn persisted_text(e: &Env) -> String {
+    let mut all = serde_json::to_string(&e.db.list_audit_log().unwrap()).unwrap();
+    all.push_str(&serde_json::to_string(&e.db.list_egress_log().unwrap()).unwrap());
+    for f in std::fs::read_dir(&e.data_dir).unwrap().flatten() {
+        if f.file_name().to_string_lossy().starts_with("harness.db") {
+            all.push_str(&String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()));
+        }
+    }
+    all
+}
+
+/// Guards: the URL path is scanned; the query is scanned raw and after
+/// each percent-decoding layer; more than `MAX_DECODE_ROUNDS` layers is
+/// refused; the refused value is in no response, audit row, egress row or
+/// database file, and the upstream gets nothing. An unknown manifest id is
+/// not written to the audit log either.
+#[tokio::test]
+async fn url_path_and_encoded_query_are_scanned_and_never_persisted() {
+    let e = env();
+    let sid = session(&e.db, "api_ok");
+    let tok = agent(&e.app, "alpha", &sid, &["egress.proxy"]).await;
+    let (addr, seen) = server(|_| http_ok("ok", "")).await;
+    register_via_router(&e.app, &entry(&addr.to_string())).await;
+    e.vault.set_key("egress:demo", SECRET.into());
+    let base = format!("http://{}", addr);
+    let canary = crate::egress::WORKSPACE_CANARY_TOKEN;
+    // (url suffix, marker that must never be stored or returned)
+    let cases: Vec<(String, &str)> = vec![
+        ("/v1/ghp_PATHabcdefghijklmnopqrstuvwxyz0123".into(), "PATHabcdefghijklmnop"),
+        ("/v1/keys/sk-ant-api03-PATHSEGabcdefghijklmnop/x".into(), "PATHSEGabcdefghijklmnop"),
+        ("/v1/users/carol.path@example.com".into(), "carol.path"),
+        (format!("/v1/{}", canary), canary),
+        ("/v1/x?k=ghp%5FENCabcdefghijklmnopqrstuvwxyz0123".into(), "ENCabcdefghijklmnop"),
+        ("/v1/x?k=ghp%255FDBLabcdefghijklmnopqrstuvwxyz0123".into(), "DBLabcdefghijklmnop"),
+        ("/v1/x?k=Bearer+TOKPLUSabcdefghijklmnopqrstuvwxyz".into(), "TOKPLUSabcdefghijklmnop"),
+        ("/v1/x?m=dave.enc%40example.org".into(), "dave.enc"),
+        ("/v1/x?m=erin.dbl%2540example.org".into(), "erin.dbl"),
+        // A secret glued to a word by ':', '@' or '|' (detectors match at a
+        // word start), in the path and in the query.
+        ("/v1/token:ghp_COLONPATHabcdefghijklmnopqrstuvwxyz".into(), "COLONPATHabcdefghij"),
+        ("/v1/x?q=a:sk-ant-api03-COLONQRYabcdefghijklmnop".into(), "COLONQRYabcdefghijklmnop"),
+        ("/v1/user@ghp_ATPATHabcdefghijklmnopqrstuvwxyz0123".into(), "ATPATHabcdefghijklmnop"),
+        ("/v1/x?q=a|ghp_PIPEQRYabcdefghijklmnopqrstuvwxyz0".into(), "PIPEQRYabcdefghijklmnop"),
+        ("/v1/x?q=a%7Cghp_PIPEENCabcdefghijklmnopqrstuvwxyz".into(), "PIPEENCabcdefghijklmnop"),
+        // Five layers: more than MAX_DECODE_ROUNDS, refused unread.
+        ("/v1/x?q=FIVELAYERS%2525252541".into(), "FIVELAYERS"),
+    ];
+    for (suffix, marker) in &cases {
+        let url = format!("{}{}", base, suffix);
+        let (st, b) = proxy_call(&e.app, &tok, &sid, "GET", &url, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{url}: {b}");
+        assert!(!b.contains(marker), "{url}: the refusal quotes the value: {b}");
+    }
+    // A request naming an unknown manifest with a secret-like id.
+    let id_marker = "ghp_manifestidabcdefghijklmnop";
+    let (st, b) = call(
+        &e.app,
+        "POST",
+        "/api/egress/proxy",
+        Some(&tok),
+        Some(json!({ "session_id": sid, "manifest_id": id_marker, "method": "GET", "url": format!("{}/v1/x", base) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+    assert!(seen.lock().unwrap().is_empty(), "the upstream got a request");
+
+    let stored = persisted_text(&e);
+    assert!(stored.contains("denied"), "the refusals are audited");
+    for (_, marker) in &cases {
+        assert!(!stored.contains(marker), "{marker} was stored");
+    }
+    assert!(!stored.contains("manifestidabcdef"), "the unknown manifest id was stored");
+
+    // Four layers is still decoded and checked, and a clean one is sent.
+    let (st, b) = proxy_call(&e.app, &tok, &sid, "GET", &format!("{}/v1/x?q=%25252541", base), None).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn url_scan_text_decodes_each_layer() {
+    let t = net::url_scan_text("/v1/a", Some("k=ghp%255Fx&m=a%2540b.c")).unwrap();
+    assert!(t.contains("ghp%5Fx") && t.contains("ghp_x"), "{t}");
+    assert!(t.contains("a@b.c"), "{t}");
+    assert!(t.contains(" v1 a"), "path split into words: {t}");
+    let t = net::url_scan_text("/v1/token:ghp_x", Some("q=a|b@c")).unwrap();
+    assert!(t.contains("token ghp_x") && t.contains("a b c"), "':', '@', '|' split: {t}");
+    assert!(t.contains("token:ghp_x") && t.contains("b@c"), "unsplit forms kept: {t}");
+    assert!(net::url_scan_text("/v1", Some("q=%2525252541")).is_err());
+    assert!(net::url_scan_text("/v1", Some("q=%25252541")).is_ok());
 }
 
 /// A looked-up answer is pinned: the client connects to it, not to DNS.

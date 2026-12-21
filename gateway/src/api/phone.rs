@@ -1,9 +1,11 @@
 //! Phone approvals and inbox lanes (#45, #54; replaces #90 and #97).
 //!
 //! - `GET /api/phone/approvals` (phone with `read_approvals`, or the owner):
-//!   pending, unexpired approval cards only: id, redacted summary, risk,
-//!   expiry and the inbox's keyed `payload_hash`. Never the approval code,
-//!   secrets, or question / secret-request cards.
+//!   every pending, unexpired approval, read directly from the approvals
+//!   table (no newest-N cap): id, redacted summary, risk, expiry, the
+//!   inbox's keyed `payload_hash`, the chat (id and title) and the
+//!   workspace folder name for sandbox commands. Never the approval code,
+//!   secrets, full paths, or question / secret-request cards.
 //! - `POST /api/phone/approvals/{id}/decide {payload_hash, code, decision}`
 //!   (phone with `decide_approvals`, or the owner): goes through the existing
 //!   `InboxState::decide_approval_card`, so the card hash, expiry, the
@@ -15,7 +17,11 @@
 //!   than `PHONE_SUMMARY_MAX_CHARS`, changed by redaction, or holding
 //!   characters that hide text (control, bidi, zero-width, ...). Without
 //!   this, `echo <padding>; <harmful>` would show only the harmless start.
-//!   Denying works for all of them.
+//!   Also approvals whose stored summary does not show what is approved:
+//!   redacted when the approval was created (`[REDACTED...`), `file_write`
+//!   / `file_edit` (path, sizes and a content hash only), and the agents
+//!   playbook approvals (the draft is not in the summary). Denying works for
+//!   all of them.
 //! - `GET /api/inbox/lanes` (owner only): the inbox snapshot grouped as
 //!   Waiting for you / Working / Idle, each item counted once.
 //!
@@ -25,6 +31,7 @@
 //! ships in this PR, and there is no push or offline queue.
 
 use super::AppState;
+use crate::db::PendingApproval;
 use crate::inbox::{InboxCard, InboxCardKind, InboxSnapshot};
 use crate::principal::{json_error, DeviceScope, OwnerOnly, PhoneCaller};
 use axum::{
@@ -57,15 +64,65 @@ pub struct PhoneApprovalCard {
     pub risk: String,
     pub expires_at: String,
     pub payload_hash: String,
+    /// The chat the request came from (server-derived from the approval).
+    pub session: PhoneSession,
+    /// Folder name of the workspace a sandbox request would run in
+    /// ("workspace", or an agent worktree's task id). `None` for approvals
+    /// that are not sandbox commands. Never a full path.
+    pub workspace: Option<String>,
+    /// Who asked (server-derived: `owner` / `agent:<id>`); only that
+    /// requester can use the approval. `None` when none was recorded.
+    pub requested_by: Option<String>,
     /// False when the phone cannot show exactly what would be approved
-    /// (OpenSpec changes; summaries that are cut, redacted or hold hidden
-    /// characters). Approve those on this computer; deny works here.
+    /// (OpenSpec changes; summaries that are cut, redacted, hold hidden
+    /// characters, or name an action without its content). Approve those on
+    /// this computer; deny works here.
     pub can_approve_here: bool,
     pub note: Option<&'static str>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PhoneSession {
+    pub id: String,
+    /// The chat's title, or `None` when the id is not a chat (for example
+    /// `egress-manifest` or `agents_inbox`).
+    pub title: Option<String>,
+}
+
+/// Longest chat title or workspace name shown on a phone card.
+pub const PHONE_LABEL_MAX_CHARS: usize = 80;
+
 const OPENSPEC_NOTE: &str = "Approve on this computer, in Change proposals, where the exact text is shown. You can deny it here.";
 const NOT_EXACT_NOTE: &str = "The phone cannot show this request exactly (it is too long, has parts hidden for safety, or has characters that hide text). Approve on this computer, where the full request is shown. You can deny it here.";
+const OMITTED_NOTE: &str = "This card does not show what would be approved: part of it was hidden for safety when it was requested, or only a fingerprint of the file content or draft is kept. Approve it on this computer, after checking the request there. You can deny it here.";
+
+/// Session id of the agents playbook approvals (`crate::agents`). Their
+/// summary names the action ("Send drafted message reply to ...") but not
+/// the draft that would be sent.
+pub const AGENTS_INBOX_SESSION: &str = "agents_inbox";
+
+/// True when the stored summary names an action without showing what
+/// would be approved. Redaction happens when the approval is CREATED, so the
+/// stored summary already holds the marker and showing it "exactly" would
+/// still hide the secret part. `file_write` / `file_edit` summaries carry
+/// only the path, sizes and a SHA-256 prefix of the content.
+pub fn omits_content(session_id: &str, summary: &str) -> bool {
+    summary.contains("[REDACTED")
+        || summary.contains("REDACTED]")
+        || summary.starts_with("file_write (")
+        || summary.starts_with("file_edit (")
+        || session_id == AGENTS_INBOX_SESSION
+}
+
+/// A short, single-line label: characters that hide text become U+FFFD and
+/// it is cut at `PHONE_LABEL_MAX_CHARS`.
+fn label(s: &str) -> String {
+    let mut out: String = s.chars().take(PHONE_LABEL_MAX_CHARS).map(|c| if hides_text(c) { '\u{FFFD}' } else { c }).collect();
+    if s.chars().count() > PHONE_LABEL_MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
 
 /// Unparseable or past expiry counts as expired (fail closed).
 fn is_expired(expires_at: &str, now: DateTime<Utc>) -> bool {
@@ -75,25 +132,10 @@ fn is_expired(expires_at: &str, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Risk level and stored summary of each pending approval, by id. The rows
-/// also hold the secret code; it is never read from them here.
-fn pending_approvals(state: &AppState) -> HashMap<String, (String, String)> {
-    state
-        .db
-        .list_approvals()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|a| a["status"].as_str() == Some("pending"))
-        .filter_map(|a| {
-            Some((
-                a["id"].as_str()?.to_string(),
-                (
-                    a["risk_level"].as_str().unwrap_or("medium").to_string(),
-                    a["action_summary"].as_str().unwrap_or("").to_string(),
-                ),
-            ))
-        })
-        .collect()
+/// Every pending, unexpired approval, read directly (no newest-N cap). The
+/// rows carry no code.
+fn open_approvals(state: &AppState) -> Vec<PendingApproval> {
+    state.db.list_open_approvals().unwrap_or_default()
 }
 
 /// Characters that can hide, reorder or break text on a screen: control
@@ -135,40 +177,44 @@ pub fn phone_text(summary: &str) -> (String, bool) {
 }
 
 /// Why the phone may not approve this one (`None`: it may).
-fn approve_block(risk: &str, summary: &str) -> Option<&'static str> {
-    if risk == crate::workspace_collab::openspec::OPENSPEC_RISK {
+fn approve_block(a: &PendingApproval) -> Option<&'static str> {
+    if a.risk_level == crate::workspace_collab::openspec::OPENSPEC_RISK {
         Some(OPENSPEC_NOTE)
-    } else if !phone_text(summary).1 {
+    } else if omits_content(&a.session_id, &a.action_summary) {
+        Some(OMITTED_NOTE)
+    } else if !phone_text(&a.action_summary).1 {
         Some(NOT_EXACT_NOTE)
     } else {
         None
     }
 }
 
-pub fn phone_cards(
-    snap: &InboxSnapshot,
-    pending: &HashMap<String, (String, String)>,
-    now: DateTime<Utc>,
-) -> Vec<PhoneApprovalCard> {
+/// Phone cards for pending approvals. Expired ones are left out.
+pub fn phone_cards(state: &AppState, pending: &[PendingApproval], now: DateTime<Utc>) -> Vec<PhoneApprovalCard> {
     let mut seen = HashSet::new();
-    snap.needs_you
+    let mut titles: HashMap<String, Option<String>> = HashMap::new();
+    pending
         .iter()
-        .filter(|c| c.kind == InboxCardKind::Approval && !is_expired(&c.expires_at, now))
-        .filter_map(|c| {
-            let (risk, _) = pending.get(&c.id)?;
-            if !seen.insert(c.id.clone()) {
-                return None;
-            }
-            let block = approve_block(risk, &c.summary);
-            Some(PhoneApprovalCard {
-                id: c.id.clone(),
-                summary: phone_text(&c.summary).0,
-                risk: risk.clone(),
-                expires_at: c.expires_at.clone(),
-                payload_hash: c.payload_hash.clone(),
+        .filter(|a| !a.is_expired(now) && seen.insert(a.id.clone()))
+        .map(|a| {
+            let card = state.inbox.approval_card(a);
+            let title = titles
+                .entry(a.session_id.clone())
+                .or_insert_with(|| state.db.get_session(&a.session_id).ok().flatten().map(|s| label(&s.title)))
+                .clone();
+            let block = approve_block(a);
+            PhoneApprovalCard {
+                id: a.id.clone(),
+                summary: phone_text(&a.action_summary).0,
+                risk: a.risk_level.clone(),
+                expires_at: a.expires_at.clone(),
+                payload_hash: card.payload_hash,
+                session: PhoneSession { id: label(&a.session_id), title },
+                workspace: a.workspace.as_deref().map(label),
+                requested_by: a.requested_by.as_deref().map(label),
                 can_approve_here: block.is_none(),
                 note: block,
-            })
+            }
         })
         .collect()
 }
@@ -177,8 +223,7 @@ async fn list_handler(caller: PhoneCaller, State(state): State<AppState>) -> Res
     if !caller.has_scope(DeviceScope::ReadApprovals) {
         return json_error(StatusCode::FORBIDDEN, "This phone cannot see approvals.");
     }
-    let pending = pending_approvals(&state);
-    let cards = phone_cards(&state.inbox.snapshot(&state.db), &pending, Utc::now());
+    let cards = phone_cards(&state, &open_approvals(&state), Utc::now());
     Json(json!({ "approvals": cards })).into_response()
 }
 
@@ -205,13 +250,15 @@ async fn decide_handler(
     if !matches!(req.decision.as_str(), "approved" | "denied") {
         return refuse(StatusCode::BAD_REQUEST, "decision must be \"approved\" or \"denied\". Nothing was decided.");
     }
-    let Some((risk, summary)) = pending_approvals(&state).remove(&id) else {
+    // Looked up by id directly (no newest-N cap). Expiry is left to
+    // `decide_approval_card`, which answers 410 for it.
+    let Some(pending) = state.db.get_pending_approval(&id).ok().flatten() else {
         return refuse(StatusCode::NOT_FOUND, "No pending approval has this id. Reload the list. Nothing was decided.");
     };
     // Approve only what the phone could show exactly; checked before the
     // code is tried, so a refusal here never counts as a wrong code.
     if req.decision == "approved" {
-        if let Some(why) = approve_block(&risk, &summary) {
+        if let Some(why) = approve_block(&pending) {
             return refuse(StatusCode::CONFLICT, why);
         }
     }

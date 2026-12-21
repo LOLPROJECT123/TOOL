@@ -49,6 +49,16 @@ use sha2::{Digest, Sha256};
 pub const OWNER_SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
 /// A pairing code works once, within 10 minutes.
 pub const PAIRING_TTL_SECS: i64 = 10 * 60;
+/// A pairing code is `<32 hex id><64 hex secret>`. The id names the code
+/// (so wrong guesses can be counted per code); the secret proves it.
+pub const PAIRING_ID_LEN: usize = 32;
+pub const PAIRING_CODE_LEN: usize = 96;
+/// Wrong secrets for one live code before that code is burned.
+pub const PAIRING_MAX_FAILED_PER_CODE: i64 = 5;
+/// Attempts naming no live code (unknown, used, expired or malformed)
+/// allowed per window before such attempts are refused unchecked.
+pub const PAIRING_MAX_FAILED_GLOBAL: i64 = 20;
+pub const PAIRING_FAILURE_WINDOW_SECS: i64 = 10 * 60;
 /// Agent tokens: 60 minutes by default, at most 7 days.
 pub const AGENT_DEFAULT_TTL_MINUTES: i64 = 60;
 pub const AGENT_MAX_TTL_MINUTES: i64 = 7 * 24 * 60;
@@ -139,6 +149,23 @@ impl Principal {
             Principal::Device(d) => format!("phone:{}", d.id.chars().take(8).collect::<String>()),
         }
     }
+    /// Server-derived requester an approval is bound to (part of the
+    /// approval action hash, shown in `list_approvals`). Stable across
+    /// tokens: every owner credential (root token or any paired browser) is
+    /// `owner`, so an owner who re-pairs can still use their approvals; an
+    /// agent is `agent:<agent_id>`, so a re-issued token for the same agent
+    /// keeps its approvals and a different agent in the same session cannot
+    /// use them.
+    pub fn binding_actor(&self) -> String {
+        match self {
+            Principal::Owner(_) => "owner".into(),
+            Principal::Agent(a) => format!("agent:{}", a.agent_id),
+            // Phones only see and decide approvals; they never request one.
+            // Distinct from `owner`, so nothing a phone could request would
+            // match an owner approval.
+            Principal::Device(d) => format!("phone:{}", d.id),
+        }
+    }
     pub fn is_owner(&self) -> bool {
         matches!(self, Principal::Owner(_))
     }
@@ -221,8 +248,27 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             expires_at INTEGER NOT NULL,
             revoked_at INTEGER
         );
+        -- Pairing attempts that named no live code (rate limit).
+        CREATE TABLE IF NOT EXISTS pairing_failures (
+            at_unix INTEGER NOT NULL
+        );
         "#,
-    )
+    )?;
+    // Per-code id and wrong-secret counter. Codes minted before these
+    // columns existed have no id and can no longer be redeemed (they
+    // expire within 10 minutes anyway).
+    for (col, ddl) in [
+        ("code_id", "ALTER TABLE pairing_codes ADD COLUMN code_id TEXT"),
+        ("failed_attempts", "ALTER TABLE pairing_codes ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('pairing_codes') WHERE name = ?1")?
+            .exists(params![col])?;
+        if !has {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS pairing_codes_id ON pairing_codes(code_id);")
 }
 
 /// Constant-time comparison (same as `auth::token_matches`).
@@ -499,16 +545,19 @@ fn list_principal_rows(db: &Database) -> Result<Vec<Value>> {
     })
 }
 
-/// Mint a one-time pairing code (printed at startup and by `harnessd pair`).
-/// Returns (raw code, expires_at).
+/// Mint a one-time pairing code (printed on first start and by
+/// `harnessd pair`). Returns (raw code, expires_at). The code is
+/// `<32 hex id><64 hex secret>`; only its SHA-256 and the id are stored.
 pub fn mint_pairing_code(db: &Database) -> Result<(String, i64)> {
-    let code = random_hex();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let code = format!("{}{}", id, random_hex());
+    debug_assert_eq!(code.len(), PAIRING_CODE_LEN);
     let now = now_unix();
     let expires_at = now + PAIRING_TTL_SECS;
     db.with_conn(|c| {
         c.execute(
-            "INSERT INTO pairing_codes (code_sha256, created_at, expires_at) VALUES (?1, ?2, ?3)",
-            params![sha256_hex(&code), now, expires_at],
+            "INSERT INTO pairing_codes (code_sha256, code_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![sha256_hex(&code), id, now, expires_at],
         )?;
         // Housekeeping: forget codes that can no longer be used.
         c.execute("DELETE FROM pairing_codes WHERE expires_at < ?1", params![now - 86_400])?;
@@ -517,24 +566,108 @@ pub fn mint_pairing_code(db: &Database) -> Result<(String, i64)> {
     Ok((code, expires_at))
 }
 
-/// Redeem a pairing code once for a new owner session.
-/// `Ok(None)`: unknown, already used or expired.
-pub fn redeem_pairing_code(db: &Database, code: &str) -> Result<Option<(String, String, i64)>> {
-    let code = code.trim();
-    if code.is_empty() || code.len() > 128 {
-        return Ok(None);
-    }
+/// True if at least one paired browser (owner session) is still signed in.
+pub fn has_active_owner_session(db: &Database) -> Result<bool> {
     let now = now_unix();
-    let used = db.with_conn(|c| {
-        Ok(c.execute(
-            "UPDATE pairing_codes SET consumed_at = ?1 WHERE code_sha256 = ?2 AND consumed_at IS NULL AND expires_at > ?1",
-            params![now, sha256_hex(code)],
-        )? == 1)
-    })?;
-    if !used {
+    db.with_conn(|c| {
+        Ok(c
+            .prepare("SELECT 1 FROM principals WHERE kind = 'owner_session' AND revoked_at IS NULL AND expires_at > ?1")?
+            .exists(params![now])?)
+    })
+}
+
+/// At gateway start: a pairing code only on first run, i.e. while no
+/// browser is signed in as the owner. Otherwise `None`: the owner runs
+/// `harnessd pair` for a link (that also works after losing a session).
+pub fn startup_pairing_code(db: &Database) -> Result<Option<(String, i64)>> {
+    if has_active_owner_session(db)? {
         return Ok(None);
     }
-    issue_owner_session(db).map(Some)
+    mint_pairing_code(db).map(Some)
+}
+
+/// Result of `POST /api/auth/pair`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairOutcome {
+    /// New owner session: (principal id, raw token, expires_at).
+    Paired(String, String, i64),
+    /// Unknown, already used, expired, malformed or wrong secret.
+    Invalid,
+    /// Too many attempts naming no live code; refused without checking.
+    RateLimited { retry_after_secs: i64 },
+}
+
+/// Redeem a pairing code once for a new owner session.
+///
+/// Rate limits (neither can be reset over HTTP; both are counted in the
+/// database by the gateway itself):
+/// - Per code: after `PAIRING_MAX_FAILED_PER_CODE` wrong secrets for a live
+///   code id, that code is burned.
+/// - Global: attempts that name no live code are recorded; once
+///   `PAIRING_MAX_FAILED_GLOBAL` fall inside `PAIRING_FAILURE_WINDOW_SECS`,
+///   such attempts are refused unchecked (and not counted) until the oldest
+///   ages out. An attempt whose id names a live code is always checked, so
+///   this limit cannot lock the owner out: a fresh link from `harnessd pair`
+///   carries a fresh 128-bit id that only the owner's terminal has seen.
+pub fn redeem_pairing_code(db: &Database, code: &str) -> Result<PairOutcome> {
+    let code = code.trim().to_ascii_lowercase();
+    let now = now_unix();
+    let well_formed = code.len() == PAIRING_CODE_LEN && code.bytes().all(|b| b.is_ascii_hexdigit());
+    enum Step {
+        Redeemed,
+        Invalid,
+        Limited(i64),
+    }
+    let step = db.with_conn(|c| {
+        if well_formed {
+            let id = &code[..PAIRING_ID_LEN];
+            let live: Option<String> = c
+                .query_row(
+                    "SELECT code_sha256 FROM pairing_codes WHERE code_id = ?1 AND consumed_at IS NULL AND expires_at > ?2",
+                    params![id, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(stored) = live {
+                if ct_eq(&sha256_hex(&code), &stored) {
+                    let used = c.execute(
+                        "UPDATE pairing_codes SET consumed_at = ?1 WHERE code_id = ?2 AND code_sha256 = ?3 AND consumed_at IS NULL AND expires_at > ?1",
+                        params![now, id, stored],
+                    )? == 1;
+                    return Ok(if used { Step::Redeemed } else { Step::Invalid });
+                }
+                // Wrong secret for a live code: count it, burn the code at the limit.
+                c.execute(
+                    "UPDATE pairing_codes SET failed_attempts = failed_attempts + 1,
+                        consumed_at = CASE WHEN failed_attempts + 1 >= ?2 THEN ?3 ELSE consumed_at END
+                     WHERE code_id = ?1",
+                    params![id, PAIRING_MAX_FAILED_PER_CODE, now],
+                )?;
+                return Ok(Step::Invalid);
+            }
+        }
+        // Names no live code: global limit.
+        let window_start = now - PAIRING_FAILURE_WINDOW_SECS;
+        c.execute("DELETE FROM pairing_failures WHERE at_unix <= ?1", params![window_start])?;
+        let (n, oldest): (i64, Option<i64>) = c.query_row(
+            "SELECT COUNT(*), MIN(at_unix) FROM pairing_failures WHERE at_unix > ?1",
+            params![window_start],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if n >= PAIRING_MAX_FAILED_GLOBAL {
+            return Ok(Step::Limited((oldest.unwrap_or(now) + PAIRING_FAILURE_WINDOW_SECS - now).max(1)));
+        }
+        c.execute("INSERT INTO pairing_failures (at_unix) VALUES (?1)", params![now])?;
+        Ok(Step::Invalid)
+    })?;
+    match step {
+        Step::Redeemed => {
+            let (id, token, exp) = issue_owner_session(db)?;
+            Ok(PairOutcome::Paired(id, token, exp))
+        }
+        Step::Invalid => Ok(PairOutcome::Invalid),
+        Step::Limited(retry_after_secs) => Ok(PairOutcome::RateLimited { retry_after_secs }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -735,20 +868,20 @@ pub fn confine_agent_body(agent: &AgentPrincipal, rule: BodyRule, body: &[u8]) -
     Ok(serde_json::to_vec(&v).unwrap_or_default())
 }
 
-/// Owner request to an exec route: replace a body `approver` with the
-/// owner's server-derived label. Bodies that do not parse are passed on
-/// unchanged so the handler returns its usual structured error.
-pub fn stamp_owner_body(label: &str, body: &[u8]) -> Option<Vec<u8>> {
+/// Owner request to an exec route: `actor` := `owner` (the server-derived,
+/// stable binding actor; the approval action hash includes it), and a body
+/// `approver` is replaced by the owner's server-derived label. Bodies that
+/// are not a JSON object are passed on unchanged (`None`) so the handler
+/// returns its usual structured error.
+pub fn stamp_owner_body(owner: &Principal, body: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(body).ok()?;
     let mut v = crate::tools::json::parse_strict(text).ok()?;
     let obj = v.as_object_mut()?;
-    match obj.get("approver") {
-        Some(a) if !a.is_null() => {
-            obj.insert("approver".into(), Value::String(label.to_string()));
-            serde_json::to_vec(&v).ok()
-        }
-        _ => None,
+    obj.insert("actor".into(), Value::String(owner.binding_actor()));
+    if obj.get("approver").is_some_and(|a| !a.is_null()) {
+        obj.insert("approver".into(), Value::String(owner.label()));
     }
+    serde_json::to_vec(&v).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -840,10 +973,8 @@ async fn pair_handler(
     State(state): State<crate::api::AppState>,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(ci) = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
-        if !ci.0.ip().is_loopback() {
-            return json_error(StatusCode::FORBIDDEN, "Pairing works only from this computer.");
-        }
+    if !peer_is_loopback(&req) {
+        return json_error(StatusCode::FORBIDDEN, "Pairing works only from this computer.");
     }
     let bytes = match axum::body::to_bytes(req.into_body(), 4096).await {
         Ok(b) => b,
@@ -853,7 +984,7 @@ async fn pair_handler(
         return json_error(StatusCode::BAD_REQUEST, "Send {\"code\": \"...\"}.");
     };
     match redeem_pairing_code(&state.db, &body.code) {
-        Ok(Some((id, token, expires_at))) => Json(json!({
+        Ok(PairOutcome::Paired(id, token, expires_at)) => Json(json!({
             "token": token,
             "token_type": "Bearer",
             "principal_id": id,
@@ -861,12 +992,31 @@ async fn pair_handler(
             "note": "This browser is now signed in as the owner. To sign it out later, revoke this principal_id (DELETE /api/principals/<id>, listed by GET /api/principals).",
         }))
         .into_response(),
-        Ok(None) => json_error(
+        Ok(PairOutcome::Invalid) => json_error(
             StatusCode::UNAUTHORIZED,
-            "This pairing link is not valid: it was already used or has expired. Run `harnessd pair` in a terminal for a new one.",
+            "This sign-in link is not valid: it was already used, has expired, or was mistyped. Run `harnessd pair` in a terminal for a new one.",
         ),
+        Ok(PairOutcome::RateLimited { retry_after_secs }) => {
+            let mut r = json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many sign-in attempts with links that do not work. A new link from `harnessd pair` still works right away.",
+            );
+            if let Ok(v) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
+                r.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+            }
+            r
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+/// Loopback-only checks fail closed: a request without a known peer
+/// address (`ConnectInfo` missing, e.g. a server built without
+/// `into_make_service_with_connect_info`) is treated as not local.
+pub fn peer_is_loopback(req: &axum::extract::Request) -> bool {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback())
 }
 
 async fn list_handler(_o: OwnerOnly, State(state): State<crate::api::AppState>) -> Response {
