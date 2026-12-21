@@ -78,24 +78,29 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     void load();
   }, [load]);
 
-  const run = async (what: () => Promise<Response>, done: string, id?: string) => {
+  // Returns true when the request succeeded.
+  const run = async (what: () => Promise<Response>, done: string, id?: string): Promise<boolean> => {
     setBusy(true);
     setError('');
     setNotice('');
+    let ok = false;
     try {
       const res = await what();
       if (!res.ok) {
         setError(await errorText(res));
       } else {
         setNotice(done);
+        ok = true;
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
       await load();
-      if (id) await open(id);
+      if (id && ok) await open(id);
+      else if (id && selected?.change.change_id === id) await open(id);
     }
+    return ok;
   };
 
   const create = () => {
@@ -117,29 +122,23 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
         }),
       'Change created. Read it below, then approve or deny it.',
       id,
-    ).then(() => setForm({ change_id: '', title: '', proposal_md: '', tasks: '' }));
+    ).then((ok) => {
+      // Keep what was typed if create failed, so it can be fixed.
+      if (ok) setForm({ change_id: '', title: '', proposal_md: '', tasks: '' });
+    });
   };
 
-  // Decide through the existing owner approvals route. The code is read
-  // from the owner's approvals list and never displayed.
-  const decide = (approvalId: string, decision: 'approved' | 'denied', id: string) =>
+  // Approve or deny the text shown on screen. The gateway refuses to
+  // approve unless `shownSha` is the hash of the files now and of the text
+  // the request was made for. No approval code is involved.
+  const decide = (id: string, decision: 'approved' | 'denied', shownSha: string) =>
     run(
-      async () => {
-        const list = await fetch('/api/approvals');
-        if (!list.ok) return list;
-        const rows: { id: string; code: string; status: string }[] = await list.json();
-        const row = rows.find((r) => r.id === approvalId && r.status === 'pending');
-        if (!row) {
-          return new Response(JSON.stringify({ error: 'This approval request is no longer waiting. Refresh and try again.' }), {
-            status: 409,
-          });
-        }
-        return fetch(`/api/approvals/${encodeURIComponent(row.code)}/decide`, {
+      () =>
+        fetch(`/api/openspec/changes/${encodeURIComponent(id)}/decide`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ decision }),
-        });
-      },
+          body: JSON.stringify({ decision, content_sha256: shownSha }),
+        }),
       decision === 'approved' ? 'Approved.' : 'Denied.',
       id,
     );
@@ -159,8 +158,9 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
       <p style={{ marginTop: 0 }}>
         A change is a written proposal and a task list, saved as files in <span className="mono">openspec/changes/</span>{' '}
         in your workspace. You read it, then approve or deny it. <strong>Mark as applied</strong> only records that the
-        change is done. It does not run any tasks. If anyone edits the files after you were asked, marking as applied is
-        blocked until you approve the new text.
+        change is done. It does not run any tasks. You can approve only the text shown here, and only while it is still
+        the text the request was made for. If anyone edits the files after the request, approving and marking as applied
+        are blocked until a new request is made for the new text and you approve that.
       </p>
       {error && <div className="badge warn" role="alert" style={{ display: 'block', marginBottom: 8 }}>{error}</div>}
       {notice && <div className="badge" style={{ display: 'block', marginBottom: 8 }}>{notice}</div>}
@@ -243,10 +243,11 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
             State: <strong>{s.change.state}</strong> · Approval: {APPROVAL_LABEL[s.approval_status] ?? s.approval_status}
             {s.change.approved_by ? ` · Approved by ${s.change.approved_by}` : ''}
           </p>
-          {!s.unchanged_since_request && s.change.state === 'proposed' && (
-            <div className="badge warn" style={{ display: 'block', marginBottom: 8 }}>
-              The files changed after approval was requested. Deny this request, then ask for a new one so you approve
-              the text shown here.
+          {!s.unchanged_since_request && (
+            <div className="badge warn" role="alert" style={{ display: 'block', marginBottom: 8 }}>
+              {s.change.state === 'proposed'
+                ? 'The files changed after approval was requested, so the text below is not what the request is for. It cannot be approved or marked as applied. Choose "Ask for approval of this text" to replace the old request with one for the text shown here.'
+                : `The files changed after this change was ${s.change.state === 'archived' ? 'archived' : 'marked as applied'}. The text below is not the text that was approved.`}
             </div>
           )}
           <h4>proposal.md</h4>
@@ -254,25 +255,27 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
           <h4>tasks.md</h4>
           <pre className="mono" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflow: 'auto' }}>{s.tasks_md}</pre>
           <div className="control-group">
-            {s.change.state === 'proposed' && s.approval_status === 'waiting' && s.change.approval_id && (
+            {s.change.state === 'proposed' && s.approval_status === 'waiting' && (
               <>
-                <button
-                  className="btn primary"
-                  disabled={busy}
-                  onClick={() => void decide(s.change.approval_id!, 'approved', s.change.change_id)}
-                >
-                  Approve
-                </button>
+                {s.unchanged_since_request && (
+                  <button
+                    className="btn primary"
+                    disabled={busy}
+                    onClick={() => void decide(s.change.change_id, 'approved', s.current_content_sha256)}
+                  >
+                    Approve this text
+                  </button>
+                )}
                 <button
                   className="btn"
                   disabled={busy}
-                  onClick={() => void decide(s.change.approval_id!, 'denied', s.change.change_id)}
+                  onClick={() => void decide(s.change.change_id, 'denied', s.current_content_sha256)}
                 >
                   Deny
                 </button>
               </>
             )}
-            {s.change.state === 'proposed' && s.approval_status === 'approved' && (
+            {s.change.state === 'proposed' && s.approval_status === 'approved' && s.unchanged_since_request && (
               <button
                 className="btn primary"
                 disabled={busy}
@@ -281,15 +284,17 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                 Mark as applied (runs nothing)
               </button>
             )}
-            {s.change.state === 'proposed' && ['denied', 'expired', 'none'].includes(s.approval_status) && (
-              <button
-                className="btn"
-                disabled={busy}
-                onClick={() => void post(s.change.change_id, 'renew', 'New approval requested for the text shown here.')}
-              >
-                Ask for approval again
-              </button>
-            )}
+            {s.change.state === 'proposed' &&
+              (['denied', 'expired', 'none'].includes(s.approval_status) ||
+                (['waiting', 'approved'].includes(s.approval_status) && !s.unchanged_since_request)) && (
+                <button
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => void post(s.change.change_id, 'renew', 'New approval requested for the text shown here.')}
+                >
+                  {s.unchanged_since_request ? 'Ask for approval again' : 'Ask for approval of this text'}
+                </button>
+              )}
             {s.change.state === 'applied' && (
               <button
                 className="btn"
