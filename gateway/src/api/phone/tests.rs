@@ -586,3 +586,77 @@ fn templates_match_one_segment() {
     assert!(!m("/api/phone/approvals", "/api/phone/approvals/"));
     assert!(m("/api/health", "/api/health"));
 }
+
+/// Approve from the phone, expecting the "approve on this computer" refusal
+/// before the code is tried; then deny, which works.
+async fn approve_refused_then_deny(e: &Env, tok: &str, id: &str, code: &str) {
+    let cards = list(e, tok).await;
+    let card = cards.iter().find(|c| c["id"] == id).unwrap().clone();
+    assert_eq!(card["can_approve_here"], false, "{card}");
+    assert!(card["note"].as_str().unwrap().contains("on this computer"), "{card}");
+    let h = card["payload_hash"].as_str().unwrap().to_string();
+    let before = failures(e);
+    let (st, resp) = decide(e, tok, id, json!({ "payload_hash": h, "code": code, "decision": "approved" })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert!(resp.contains("on this computer"), "{resp}");
+    assert_eq!(status_of(e, id).0, "pending");
+    assert_eq!(failures(e), before, "the refusal counted as a wrong code");
+    let (st, resp) = decide(e, tok, id, json!({ "payload_hash": h, "code": code, "decision": "denied" })).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(status_of(e, id).0, "denied");
+}
+
+/// Guard: a command longer than the phone shows cannot be approved there.
+/// `echo <padding>; <harmful>` would otherwise show only the harmless start.
+#[tokio::test]
+async fn long_command_is_approved_only_on_this_computer() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let summary = format!("shell_exec: echo {}; rm -rf ~/projects", "a".repeat(PHONE_SUMMARY_MAX_CHARS));
+    let (id, code) = approval(&e, "s1", &summary, "low", 10);
+    let cards = list(&e, &tok).await;
+    let shown = cards.iter().find(|c| c["id"] == id.as_str()).unwrap()["summary"].as_str().unwrap().to_string();
+    assert!(!shown.contains("rm -rf"), "{shown}");
+    approve_refused_then_deny(&e, &tok, &id, &code).await;
+
+    // Exactly at the limit is shown whole and stays approvable.
+    let at_limit = "b".repeat(PHONE_SUMMARY_MAX_CHARS);
+    assert_eq!(phone_text(&at_limit), (at_limit.clone(), true));
+    assert!(!phone_text(&format!("{at_limit}c")).1);
+    let (id2, code2) = approval(&e, "s1", &at_limit, "low", 10);
+    let h2 = hash_in(&list(&e, &tok).await, &id2);
+    let (st, resp) = decide(&e, &tok, &id2, json!({ "payload_hash": h2, "code": code2, "decision": "approved" })).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+}
+
+/// Guard: a summary the phone shows redacted cannot be approved there.
+#[tokio::test]
+async fn redacted_summary_is_approved_only_on_this_computer() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    // Stored before the value is known to be secret, so the stored summary
+    // holds it and the phone's redaction changes the text.
+    let secret = format!("phoneSecretValue{}", uuid::Uuid::new_v4().simple());
+    let (id, code) = approval(&e, "s1", &format!("shell_exec: curl -H 'k: {secret}' https://example.org"), "low", 10);
+    crate::sandbox::register_secret_value(&secret);
+    let cards = list(&e, &tok).await;
+    let shown = cards.iter().find(|c| c["id"] == id.as_str()).unwrap()["summary"].as_str().unwrap().to_string();
+    assert!(!shown.contains(&secret) && shown.contains("[REDACTED"), "{shown}");
+    approve_refused_then_deny(&e, &tok, &id, &code).await;
+}
+
+/// Guard: characters that hide or reorder text (newlines, bidi overrides
+/// and isolates, zero-width, tags) make a summary not approvable from the
+/// phone, and are never sent to it as they are.
+#[tokio::test]
+async fn hidden_characters_are_approved_only_on_this_computer() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    for c in ['\n', '\r', '\t', '\u{1b}', '\u{202E}', '\u{2066}', '\u{200B}', '\u{200F}', '\u{2028}', '\u{FEFF}', '\u{E0041}'] {
+        let (id, code) = approval(&e, "s1", &format!("shell_exec: echo hi{c}rm -rf ~"), "low", 10);
+        let cards = list(&e, &tok).await;
+        let shown = cards.iter().find(|x| x["id"] == id.as_str()).unwrap()["summary"].as_str().unwrap().to_string();
+        assert!(!shown.contains(c), "U+{:04X} sent to the phone: {shown:?}", c as u32);
+        approve_refused_then_deny(&e, &tok, &id, &code).await;
+    }
+}
