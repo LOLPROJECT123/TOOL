@@ -10,7 +10,12 @@
 //!   single-use code and its session/action binding are all checked there.
 //!   `decided_by` is the caller's server-derived label (`phone:<id8>`).
 //!   There is no decide-by-id path. OpenSpec change approvals are approved
-//!   only on this computer (they show the exact text being approved).
+//!   only on this computer (they show the exact text being approved). So
+//!   are approvals whose summary the phone cannot show exactly: longer
+//!   than `PHONE_SUMMARY_MAX_CHARS`, changed by redaction, or holding
+//!   characters that hide text (control, bidi, zero-width, ...). Without
+//!   this, `echo <padding>; <harmful>` would show only the harmless start.
+//!   Denying works for all of them.
 //! - `GET /api/inbox/lanes` (owner only): the inbox snapshot grouped as
 //!   Waiting for you / Working / Idle, each item counted once.
 //!
@@ -52,12 +57,15 @@ pub struct PhoneApprovalCard {
     pub risk: String,
     pub expires_at: String,
     pub payload_hash: String,
-    /// False for OpenSpec change approvals: approve those on this computer.
+    /// False when the phone cannot show exactly what would be approved
+    /// (OpenSpec changes; summaries that are cut, redacted or hold hidden
+    /// characters). Approve those on this computer; deny works here.
     pub can_approve_here: bool,
     pub note: Option<&'static str>,
 }
 
 const OPENSPEC_NOTE: &str = "Approve on this computer, in Change proposals, where the exact text is shown. You can deny it here.";
+const NOT_EXACT_NOTE: &str = "The phone cannot show this request exactly (it is too long, has parts hidden for safety, or has characters that hide text). Approve on this computer, where the full request is shown. You can deny it here.";
 
 /// Unparseable or past expiry counts as expired (fail closed).
 fn is_expired(expires_at: &str, now: DateTime<Utc>) -> bool {
@@ -67,9 +75,9 @@ fn is_expired(expires_at: &str, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Risk level of each pending approval, by id. The rows also hold the
-/// secret code; only `risk_level` is read from them.
-fn pending_risks(state: &AppState) -> HashMap<String, String> {
+/// Risk level and stored summary of each pending approval, by id. The rows
+/// also hold the secret code; it is never read from them here.
+fn pending_approvals(state: &AppState) -> HashMap<String, (String, String)> {
     state
         .db
         .list_approvals()
@@ -77,41 +85,89 @@ fn pending_risks(state: &AppState) -> HashMap<String, String> {
         .into_iter()
         .filter(|a| a["status"].as_str() == Some("pending"))
         .filter_map(|a| {
-            Some((a["id"].as_str()?.to_string(), a["risk_level"].as_str().unwrap_or("medium").to_string()))
+            Some((
+                a["id"].as_str()?.to_string(),
+                (
+                    a["risk_level"].as_str().unwrap_or("medium").to_string(),
+                    a["action_summary"].as_str().unwrap_or("").to_string(),
+                ),
+            ))
         })
         .collect()
 }
 
-fn redact_summary(s: &str) -> String {
-    let r = crate::sandbox::redact_persisted(s);
-    if r.chars().count() > PHONE_SUMMARY_MAX_CHARS {
-        let mut t: String = r.chars().take(PHONE_SUMMARY_MAX_CHARS).collect();
+/// Characters that can hide, reorder or break text on a screen: control
+/// characters (newlines, tabs, escapes), bidi marks, overrides and isolates,
+/// zero-width and other invisible format characters, line/paragraph
+/// separators, Hangul fillers, variation selectors and tag characters.
+pub fn hides_text(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFF9}'..='\u{FFFC}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// What the phone shows for a stored summary, and whether that is exactly
+/// the stored summary (the text the approval's hash and code binding cover).
+/// Not exact when redaction changed it, it was cut, or it holds characters
+/// that hide text (shown as U+FFFD).
+pub fn phone_text(summary: &str) -> (String, bool) {
+    let redacted = crate::sandbox::redact_persisted(summary);
+    let hidden = summary.chars().any(hides_text);
+    let visible: String = redacted.chars().map(|c| if hides_text(c) { '\u{FFFD}' } else { c }).collect();
+    let cut = visible.chars().count() > PHONE_SUMMARY_MAX_CHARS;
+    let text = if cut {
+        let mut t: String = visible.chars().take(PHONE_SUMMARY_MAX_CHARS).collect();
         t.push('…');
         t
     } else {
-        r
+        visible
+    };
+    (text, !cut && !hidden && redacted == summary)
+}
+
+/// Why the phone may not approve this one (`None`: it may).
+fn approve_block(risk: &str, summary: &str) -> Option<&'static str> {
+    if risk == crate::workspace_collab::openspec::OPENSPEC_RISK {
+        Some(OPENSPEC_NOTE)
+    } else if !phone_text(summary).1 {
+        Some(NOT_EXACT_NOTE)
+    } else {
+        None
     }
 }
 
-pub fn phone_cards(snap: &InboxSnapshot, risks: &HashMap<String, String>, now: DateTime<Utc>) -> Vec<PhoneApprovalCard> {
+pub fn phone_cards(
+    snap: &InboxSnapshot,
+    pending: &HashMap<String, (String, String)>,
+    now: DateTime<Utc>,
+) -> Vec<PhoneApprovalCard> {
     let mut seen = HashSet::new();
     snap.needs_you
         .iter()
         .filter(|c| c.kind == InboxCardKind::Approval && !is_expired(&c.expires_at, now))
         .filter_map(|c| {
-            let risk = risks.get(&c.id)?;
+            let (risk, _) = pending.get(&c.id)?;
             if !seen.insert(c.id.clone()) {
                 return None;
             }
-            let openspec = risk == crate::workspace_collab::openspec::OPENSPEC_RISK;
+            let block = approve_block(risk, &c.summary);
             Some(PhoneApprovalCard {
                 id: c.id.clone(),
-                summary: redact_summary(&c.summary),
+                summary: phone_text(&c.summary).0,
                 risk: risk.clone(),
                 expires_at: c.expires_at.clone(),
                 payload_hash: c.payload_hash.clone(),
-                can_approve_here: !openspec,
-                note: openspec.then_some(OPENSPEC_NOTE),
+                can_approve_here: block.is_none(),
+                note: block,
             })
         })
         .collect()
@@ -121,8 +177,8 @@ async fn list_handler(caller: PhoneCaller, State(state): State<AppState>) -> Res
     if !caller.has_scope(DeviceScope::ReadApprovals) {
         return json_error(StatusCode::FORBIDDEN, "This phone cannot see approvals.");
     }
-    let risks = pending_risks(&state);
-    let cards = phone_cards(&state.inbox.snapshot(&state.db), &risks, Utc::now());
+    let pending = pending_approvals(&state);
+    let cards = phone_cards(&state.inbox.snapshot(&state.db), &pending, Utc::now());
     Json(json!({ "approvals": cards })).into_response()
 }
 
@@ -149,11 +205,15 @@ async fn decide_handler(
     if !matches!(req.decision.as_str(), "approved" | "denied") {
         return refuse(StatusCode::BAD_REQUEST, "decision must be \"approved\" or \"denied\". Nothing was decided.");
     }
-    let Some(risk) = pending_risks(&state).remove(&id) else {
+    let Some((risk, summary)) = pending_approvals(&state).remove(&id) else {
         return refuse(StatusCode::NOT_FOUND, "No pending approval has this id. Reload the list. Nothing was decided.");
     };
-    if risk == crate::workspace_collab::openspec::OPENSPEC_RISK && req.decision == "approved" {
-        return refuse(StatusCode::CONFLICT, OPENSPEC_NOTE);
+    // Approve only what the phone could show exactly; checked before the
+    // code is tried, so a refusal here never counts as a wrong code.
+    if req.decision == "approved" {
+        if let Some(why) = approve_block(&risk, &summary) {
+            return refuse(StatusCode::CONFLICT, why);
+        }
     }
     // Server-derived: a `decided_by` in the body is ignored.
     let who = caller.0.label();
