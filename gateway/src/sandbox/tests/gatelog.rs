@@ -78,6 +78,42 @@ async fn killed_after_effect_replays_indeterminate_and_never_reruns() {
     assert_eq!(db.list_journal().unwrap().len(), 1);
 }
 
+/// If GateLog cannot record a step's outcome after the effect, the caller is
+/// told (reason), an audit row `gatelog_unrecorded` is written, the row stays
+/// `intent` (so a replay is indeterminate), and nothing claims it was
+/// recorded. Forced with a trigger on the real database file.
+#[tokio::test]
+async fn unrecorded_outcome_is_reported_to_the_caller() {
+    if std::env::var("HARNESS_TEST_CHILD_DB").is_ok() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.path().join("gl.db");
+    let db = Database::open(&db_path).unwrap();
+    let cmd = "out.txt\nwritten";
+    approve_for(&db, &ws, "nf", "file_write", SandboxMode::WorkspaceWrite, cmd, "NOFIN1");
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER t_break BEFORE UPDATE ON effect_journal BEGIN SELECT RAISE(ABORT, 'forced test failure: disk full'); END;")
+        .unwrap();
+    let req = req_for("nf", "file_write", SandboxMode::WorkspaceWrite, cmd, Some("NOFIN1"));
+    let step = EffectStep { run_id: "run-nofin", step_index: 0 };
+    let r = execute_sandboxed_tool_at(&db, &ws, &req, Some(step)).await.unwrap();
+    assert_eq!(r.status, "executed", "{}", r.reason);
+    assert!(r.reason.contains(GATELOG_UNRECORDED_NOTE), "caller not told: {}", r.reason);
+    assert!(r.reason.contains("forced test failure"), "{}", r.reason);
+    assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "written");
+    assert_eq!(db.journal_get("run-nofin", 0).unwrap().unwrap().state, "intent");
+    assert!(db.list_audit_log().unwrap().iter().any(|a| a["outcome"] == "gatelog_unrecorded"));
+    // Replay never re-runs it.
+    std::fs::write(ws.join("out.txt"), "after").unwrap();
+    let again = execute_sandboxed_tool_at(&db, &ws, &req, Some(step)).await.unwrap();
+    assert_eq!(again.status, "indeterminate", "{}", again.reason);
+    assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "after");
+}
+
 const SENT_KEY: &str = "sk-sentinelPROVIDERKEY0123456789abcdefXYZ";
 const SENT_TOKEN: &str = "harness-sentinel-token-QQ9988776655";
 

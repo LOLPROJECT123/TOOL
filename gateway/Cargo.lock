@@ -482,6 +482,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "http-body-util",
+ "libc",
  "reqwest",
  "rusqlite",
  "serde",

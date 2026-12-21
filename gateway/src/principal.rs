@@ -784,6 +784,13 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::ToolCall, metered: true },
     AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec, metered: true },
     AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly, metered: false },
+    // Background commands (`sandbox::lifecycle`). The handlers also scope
+    // listing and stopping to the agent's own session (a helper's session
+    // is its parent's, so it sees and stops no more than its parent).
+    // Starting and stopping are effects: metered (#27). Listing only reads.
+    AgentRoute { method: "POST", path: "/api/sandbox/bg/spawn", cap: Some(Cap::SandboxExec), body: BodyRule::Exec, metered: true },
+    AgentRoute { method: "GET", path: "/api/sandbox/bg", cap: Some(Cap::SandboxExec), body: BodyRule::None, metered: false },
+    AgentRoute { method: "POST", path: "/api/sandbox/bg/stop", cap: Some(Cap::SandboxExec), body: BodyRule::SessionOnly, metered: true },
     AgentRoute { method: "POST", path: "/api/memory/curated/propose", cap: Some(Cap::MemoryPropose), body: BodyRule::SessionOnly, metered: false },
     // The holder is the token's principal; the body has only device_id (and ttl).
     AgentRoute { method: "POST", path: "/api/worktrees/agents/claim-device", cap: Some(Cap::Devices), body: BodyRule::None, metered: false },
@@ -798,6 +805,12 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {
     AGENT_ROUTES.iter().find(|r| r.method == method.as_str() && r.path == path)
+}
+
+/// Agent routes refused outright on hosts without an OS sandbox: everything
+/// that runs a program, plus stopping background commands.
+pub fn needs_os_sandbox(route: &AgentRoute) -> bool {
+    matches!(route.body, BodyRule::Exec | BodyRule::ToolCall) || route.path == "/api/sandbox/bg/stop"
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -843,7 +856,7 @@ pub fn device_route(method: &Method, path: &str) -> Option<&'static DeviceRoute>
 /// Owner requests to the exec routes: `approver` is replaced by the
 /// server-derived owner label.
 pub fn is_exec_route(method: &Method, path: &str) -> bool {
-    *method == Method::POST && matches!(path, "/api/tools/call" | "/api/sandbox/exec")
+    *method == Method::POST && matches!(path, "/api/tools/call" | "/api/sandbox/exec" | "/api/sandbox/bg/spawn")
 }
 
 pub fn json_error(status: StatusCode, msg: &str) -> Response {
