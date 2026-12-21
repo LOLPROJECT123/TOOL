@@ -371,7 +371,8 @@ async fn dispatch_refuses_a_prompt_bigger_than_its_reservation() {
 
 #[test]
 fn endpoint_host_matches_reqwest_and_refuses_ambiguous_forms() {
-    use crate::auth::{endpoint_host, url_host};
+    use crate::auth::url_host;
+    let endpoint_host = |u: &str| crate::providers::parse_endpoint(u).map(|p| p.host_str().unwrap_or_default().to_string());
     // The host reqwest would connect to, not what a split on '/' sees.
     assert_eq!(url_host("https://paid.example\\v1\\chat/completions#.local").as_deref(), Some("paid.example"));
     assert_eq!(url_host("http://evil.example?.local").as_deref(), Some("evil.example"));
@@ -390,8 +391,8 @@ fn endpoint_host_matches_reqwest_and_refuses_ambiguous_forms() {
     ] {
         assert!(endpoint_host(bad).is_err(), "{} must be refused", bad);
     }
-    assert_eq!(endpoint_host("http://127.0.0.1:11434/v1").as_deref(), Ok("127.0.0.1"));
-    assert_eq!(endpoint_host("http://my-mac.local:1234/v1").as_deref(), Ok("my-mac.local"));
+    assert_eq!(endpoint_host("http://127.0.0.1:11434/v1").unwrap(), "127.0.0.1");
+    assert_eq!(endpoint_host("http://my-mac.local:1234/v1").unwrap(), "my-mac.local");
 }
 
 #[test]
@@ -498,4 +499,278 @@ fn carryover_runs_once() {
     })
     .unwrap();
     assert!((provider_spent(&db, "gemini").unwrap() - 2.5).abs() < 1e-12, "old spend carried over exactly once");
+}
+
+// ---------- permit: single use, bound to its endpoint (#101 review 2) ----------
+
+/// Loopback engine: counts connections and answers every request with
+/// `body` (an OpenAI chat-completions reply, or SSE when `sse`).
+async fn counting_engine(sse: bool) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            h.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let (ctype, body) = if sse {
+                    ("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n".to_string())
+                } else {
+                    (
+                        "application/json",
+                        r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":1000,"cost":9.99}}"#.to_string(),
+                    )
+                };
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ctype,
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+fn compat_vault() -> crate::providers::SecretVault {
+    let v = crate::providers::SecretVault::with_backend(std::sync::Arc::new(
+        crate::providers::keychain::MemoryFallbackKeychain::default(),
+    ));
+    v.set_key("openai_compat", "sk-test-not-real".into());
+    v
+}
+
+#[tokio::test]
+async fn a_permit_is_used_once_reuse_sends_nothing() {
+    use std::sync::atomic::Ordering;
+    let (addr, hits) = counting_engine(false).await;
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(0.5, 8));
+    let mut r = gen_req("openai_compat", "m-once", "hi");
+    r.endpoint = Some(format!("http://{}/v1", addr));
+    let vault = compat_vault();
+    let p = reserve(&db, &run, &r).unwrap();
+    assert!(crate::providers::generate_completion(&r, &p, &vault, true, 0.0).await.is_ok());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // Same permit again, sequentially and then twice at once: nothing is sent.
+    let err = crate::providers::generate_completion(&r, &p, &vault, true, 0.0).await.unwrap_err();
+    assert!(err.to_string().contains("already used"), "{err}");
+    let (a, b) = tokio::join!(
+        crate::providers::generate_completion(&r, &p, &vault, true, 0.0),
+        crate::providers::generate_completion(&r, &p, &vault, true, 0.0)
+    );
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "a reused permit reached the engine");
+
+    // Two calls racing on one fresh permit: exactly one is sent.
+    let p2 = reserve(&db, &run, &r).unwrap();
+    let (a, b) = tokio::join!(
+        crate::providers::generate_completion(&r, &p2, &vault, true, 0.0),
+        crate::providers::generate_completion(&r, &p2, &vault, true, 0.0)
+    );
+    assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_permit_is_bound_to_its_endpoint() {
+    use std::sync::atomic::Ordering;
+    let (reserved, reserved_hits) = counting_engine(false).await;
+    let (other, other_hits) = counting_engine(false).await;
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(0.5, 8));
+    let mut r = gen_req("openai_compat", "m-ep", "hi");
+    r.endpoint = Some(format!("http://{}/v1", reserved));
+    let p = reserve(&db, &run, &r).unwrap();
+    let mut moved = r.clone();
+    moved.endpoint = Some(format!("http://{}/v1", other));
+    let err = crate::providers::generate_completion(&moved, &p, &compat_vault(), true, 0.0).await.unwrap_err();
+    assert!(err.to_string().contains("different endpoint"), "{err}");
+    assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(reserved_hits.load(Ordering::SeqCst), 0);
+    // A different model or a bigger output limit is refused the same way.
+    for bad in [
+        GenerationRequest { model_id: "m-other".into(), ..r.clone() },
+        GenerationRequest { max_tokens: 100_000, ..r.clone() },
+    ] {
+        let p = reserve(&db, &run, &r).unwrap();
+        assert!(crate::providers::generate_completion(&bad, &p, &compat_vault(), true, 0.0).await.is_err());
+    }
+    assert_eq!(reserved_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_local_stream_path_claims_the_permit_too() {
+    use std::sync::atomic::Ordering;
+    let (addr, hits) = counting_engine(true).await;
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(0.5, 8));
+    let mut r = gen_req("ollama", "q-stream", "hi");
+    r.endpoint = Some(format!("http://{}/v1", addr));
+    r.privacy_class = "local_only".into();
+    let p = reserve(&db, &run, &r).unwrap();
+    assert!(matches!(
+        crate::providers::start_local_stream(&r, &p).await,
+        crate::providers::LocalStreamStart::Sent { .. }
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // Reused by the stream path or by dispatch: refused, nothing sent.
+    match crate::providers::start_local_stream(&r, &p).await {
+        crate::providers::LocalStreamStart::Blocked(m) => assert!(m.contains("already used"), "{m}"),
+        _ => panic!("a reused permit was not refused"),
+    }
+    assert!(crate::providers::generate_completion(&r, &p, &compat_vault(), true, 0.0).await.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // Bound to the endpoint on this path as well.
+    let (other, other_hits) = counting_engine(true).await;
+    let p = reserve(&db, &run, &r).unwrap();
+    let mut moved = r.clone();
+    moved.endpoint = Some(format!("http://{}/v1", other));
+    assert!(matches!(
+        crate::providers::start_local_stream(&moved, &p).await,
+        crate::providers::LocalStreamStart::Blocked(_)
+    ));
+    assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+}
+
+/// `Permit` must not be `Clone` or `Copy` (a copy would be a second claim).
+/// Inherent consts win over the trait default only when the bound holds.
+#[test]
+fn permit_is_not_clone_or_copy() {
+    trait No {
+        const CLONE: bool = false;
+        const COPY: bool = false;
+    }
+    struct Probe<T>(std::marker::PhantomData<T>);
+    impl<T> No for Probe<T> {}
+    #[allow(dead_code)]
+    impl<T: Clone> Probe<T> {
+        const CLONE: bool = true;
+    }
+    struct CopyProbe<T>(std::marker::PhantomData<T>);
+    impl<T> No for CopyProbe<T> {}
+    #[allow(dead_code)]
+    impl<T: Copy> CopyProbe<T> {
+        const COPY: bool = true;
+    }
+    // The probe itself works:
+    assert!(<Probe<String>>::CLONE);
+    assert!(<CopyProbe<u8>>::COPY);
+    assert!(!<Probe<Permit>>::CLONE, "Permit is Clone");
+    assert!(!<CopyProbe<Permit>>::COPY, "Permit is Copy");
+}
+
+// ---------- free / paid by destination host (#101 review 2) ----------
+
+#[test]
+fn paid_is_decided_by_the_destination_host_not_the_label() {
+    use crate::providers::{destination, Destination};
+    // A "local" label pointing at the internet is paid.
+    for ep in [
+        "https://ollama.example.com/v1",
+        "http://8.8.8.8:11434/v1",
+        "http://[64:ff9b::808:808]:11434/v1",
+        "http://evil.example?.local",
+        "http://@127.0.0.1:11434/v1",
+        "http://gpu-box:11434/v1",
+    ] {
+        assert!(is_paid("ollama", Some(ep)), "ollama at {} must be paid", ep);
+        assert_eq!(destination("ollama", Some(ep)).residency(), "Third-party API", "{}", ep);
+    }
+    // openai_compat on this computer or the LAN is free.
+    assert!(!is_paid("openai_compat", Some("http://127.0.0.1:8000/v1")));
+    assert!(!is_paid("openai_compat", Some("http://localhost.:8000/v1")));
+    assert!(!is_paid("openai_compat", Some("http://box.localhost:8000/v1")));
+    assert!(!is_paid("openai_compat", Some("http://[::ffff:127.0.0.1]:8000/v1")));
+    assert!(!is_paid("openai_compat", Some("http://192.168.1.10:8000/v1")));
+    assert_eq!(destination("openai_compat", Some("http://127.0.0.1:8000/v1")), Destination::ThisComputer);
+    assert_eq!(destination("openai_compat", Some("http://192.168.1.10:8000/v1")).residency(), "Self-hosted");
+    assert_eq!(destination("ollama", None), Destination::ThisComputer);
+    assert_eq!(destination("local_builtin", Some("https://example.com")), Destination::InProcess);
+    // Metadata, unusable and translated addresses are never "free".
+    for ep in [
+        "http://[::ffff:169.254.169.254]/v1",
+        "http://metadata.google.internal./v1",
+        "http://[fd00:ec2::254]/v1",
+        "http://[FD00:0EC2:0:0:0:0:0:254]/v1",
+        "http://[fd20:ce::254]/v1",
+        "http://0.0.0.0:8000/v1",
+        "http://[64:ff9b::a9fe:a9fe]/v1",
+    ] {
+        assert!(is_paid("openai_compat", Some(ep)), "{}", ep);
+        assert!(is_paid("ollama", Some(ep)), "{}", ep);
+    }
+    // Paid with no price row: refused before anything is sent.
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(0.5, 8));
+    let mut r = gen_req("ollama", "q", "hi");
+    r.endpoint = Some("https://ollama.example.com/v1".into());
+    assert!(reserve(&db, &run, &r).is_err(), "a local label on a public host was not refused");
+}
+
+/// The reply, its ledger row and the UI all show a free destination as $0
+/// and its real residency, even when the server reports a cost.
+#[tokio::test]
+async fn free_destination_is_labelled_zero_and_local() {
+    let (addr, _) = counting_engine(false).await;
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(0.5, 8));
+    let mut r = gen_req("openai_compat", "m-free", "hi");
+    r.endpoint = Some(format!("http://{}/v1", addr));
+    let p = reserve(&db, &run, &r).unwrap();
+    assert!(!p.is_paid());
+    let mut resp = crate::providers::generate_completion(&r, &p, &compat_vault(), true, 0.0).await.unwrap();
+    assert_eq!(resp.metrics.residency, "Local");
+    assert_eq!(resp.metrics.est_cost_usd, 0.0);
+    assert_eq!(resp.metrics.cost_source, "free_destination");
+    assert_eq!(p.settle(&mut resp.metrics), 0.0);
+    let (paid, actual): (i64, f64) = db
+        .with_conn(|c| Ok(c.query_row("SELECT paid, actual_usd FROM spend_ledger WHERE run_id = ?1", params![run.id()], |r| Ok((r.get(0)?, r.get(1)?)))?))
+        .unwrap();
+    assert_eq!((paid, actual), (0, 0.0));
+}
+
+/// Plain hostnames (`ollama`, `host.docker.internal`, MagicDNS names) are
+/// not recognised as local, so a local-engine label pointing at one is paid.
+/// The refusal says so in plain words and shows the host only.
+#[test]
+fn local_label_on_an_unrecognised_host_is_explained() {
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(0.5, 8));
+    for (ep, host) in [
+        ("http://ollama:11434/v1", Some("ollama")),
+        ("http://host.docker.internal:11434/v1", Some("host.docker.internal")),
+        ("http://gpu-box.tail1234.ts.net:11434/private-path-xyz/v1", Some("gpu-box.tail1234.ts.net")),
+        ("http://user:s3cretpw@gpu-box:11434/v1", None),
+    ] {
+        let mut r = gen_req("ollama", "q-plain", "hi");
+        r.endpoint = Some(ep.into());
+        let e = reserve(&db, &run, &r).unwrap_err();
+        assert_eq!(e.code(), "no_price", "{}", ep);
+        let msg = e.to_string();
+        assert!(msg.contains("not recognised as this computer or your local network"), "{msg}");
+        assert!(msg.contains("counts as a paid service"), "{msg}");
+        match host {
+            Some(h) => assert!(msg.contains(&format!("'{}'", h)), "{msg}"),
+            None => assert!(msg.contains("(not shown)"), "{msg}"),
+        }
+        for secret in ["s3cretpw", "user:", "private-path-xyz", "/v1", "11434"] {
+            assert!(!msg.contains(secret), "{} leaked into: {}", secret, msg);
+        }
+    }
+    // A paid provider without a price keeps the ordinary message.
+    let e = reserve(&db, &run, &gen_req("openai", "no-such-model", "hi")).unwrap_err();
+    assert_eq!(e.code(), "no_price");
+    assert!(!e.to_string().contains("not recognised"), "{}", e);
 }

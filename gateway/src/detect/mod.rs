@@ -588,13 +588,25 @@ async fn detect_runtimes_and_models(
     model_dir: &Path,
     os: &OsInfo,
 ) -> (Vec<DetectedRuntime>, Vec<DetectedLocalModel>) {
-    // Local probes: no proxy, no redirects (#101 review).
-    let Ok(client) = crate::providers::local_http_client(Duration::from_millis(500)) else {
-        return (Vec::new(), Vec::new());
-    };
-
     let mut runtimes = Vec::new();
     let mut models = Vec::new();
+
+    // No proxy, no redirects. If that client cannot be built, skip the
+    // engine probes: never fall back to a default client (it would follow
+    // redirects and use HTTP_PROXY).
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e.without_url(), "could not build the engine probe client; skipping engine probes");
+            scan_model_dirs(model_dir, &mut models);
+            return (runtimes, models);
+        }
+    };
 
     // 1. Ollama (127.0.0.1:11434)
     let ollama_ver = client
@@ -812,6 +824,12 @@ async fn detect_runtimes_and_models(
     }
 
     // 8. Scan local directories for GGUF and .basalt files (LM Studio cache, HF cache, ~/models, harness model_dir)
+    scan_model_dirs(model_dir, &mut models);
+
+    (runtimes, models)
+}
+
+fn scan_model_dirs(model_dir: &Path, models: &mut Vec<DetectedLocalModel>) {
     let mut scan_dirs: Vec<(PathBuf, &str)> = vec![(model_dir.to_path_buf(), "llamacpp_dir")];
     if let Some(home) = dirs::home_dir() {
         scan_dirs.push((home.join("models"), "llamacpp_dir"));
@@ -825,10 +843,8 @@ async fn detect_runtimes_and_models(
     }
 
     for (dir, source_tag) in scan_dirs {
-        scan_gguf_dir(&dir, source_tag, 0, &mut models);
+        scan_gguf_dir(&dir, source_tag, 0, models);
     }
-
-    (runtimes, models)
 }
 
 fn scan_gguf_dir(dir: &Path, source_tag: &str, depth: usize, out: &mut Vec<DetectedLocalModel>) {

@@ -205,7 +205,7 @@ pub fn lookup(
                 .max_by_key(|r| r.model_pattern.len())
         }
     };
-    let missing = || SpendError::NoPrice { provider: provider.into(), model: model.into() };
+    let missing = || SpendError::NoPrice { provider: provider.into(), model: model.into(), local_label_host: None };
     let Some(row) = row else { return Ok(Err(missing())) };
     let today = now.date_naive();
     let (Ok(from), Ok(until)) = (

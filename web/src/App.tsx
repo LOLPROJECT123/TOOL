@@ -1418,8 +1418,8 @@ export default function App() {
                         <tr key={u.id}>
                           <td className="mono">{u.provider}:{u.model_id}</td>
                           <td>
-                            <span className={`badge ${u.residency === 'Local' ? 'local' : 'api'}`}>
-                              {u.residency}
+                            <span className={`badge ${u.residency === 'Local' || u.residency === 'Self-hosted' ? 'local' : 'api'}`}>
+                              {u.residency === 'Self-hosted' ? 'Self-hosted (your network)' : u.residency}
                             </span>
                           </td>
                           <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cache_reported ? u.cached_tokens : 'not reported'}</td>
@@ -1433,7 +1433,7 @@ export default function App() {
                           </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
                           <td className="mono">{u.ttft_ms}ms / {u.cold_load_ms}ms</td>
-                          <td className="mono">${u.est_cost_usd.toFixed(5)}</td>
+                          <td className="mono">{u.cost_source === 'free_destination' ? '$0 (free: not sent to a paid service)' : `$${u.est_cost_usd.toFixed(5)}`}</td>
                         </tr>
                       ))}
                     </tbody>

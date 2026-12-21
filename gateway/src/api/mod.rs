@@ -1657,70 +1657,15 @@ async fn send_message_stream(
             }
         }
 
-        // Resolve default local endpoints for local OpenAI-compatible providers (matches providers/mod.rs)
-        let local_stream_endpoint: Option<String> = match gen_req.provider.as_str() {
-            "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
-                let resolved = gen_req
-                    .endpoint
-                    .clone()
-                    .filter(|e| !e.trim().is_empty())
-                    .unwrap_or_else(|| match gen_req.provider.as_str() {
-                        "ollama" => "http://127.0.0.1:11434/v1".into(),
-                        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
-                        "vllm" => "http://127.0.0.1:8000/v1".into(),
-                        "basalt" => std::env::var("BASALT_ENDPOINT")
-                            .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
-                        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT")
-                            .unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
-                        _ => "http://127.0.0.1:8080/v1".into(),
-                    });
-                Some(resolved)
-            }
-            _ => None,
-        };
-
-        let streamed_result = if let Some(ep) = local_stream_endpoint {
+        // Local engines stream. `start_local_stream` resolves the endpoint,
+        // claims the permit (one call per permit, bound to this endpoint),
+        // validates, redacts and sends (#101 review).
+        let streamed_result = if crate::providers::is_local_engine(&gen_req.provider) {
             use futures_util::StreamExt;
-            if let Err(e) = crate::providers::validate_endpoint(
-                &gen_req.provider,
-                &ep,
-                gen_req.privacy_class == "local_only",
-            ) {
-                Some(Err(e))
-            } else {
-                // Same egress gate and the same messages as the non-streamed path (#68).
-                let plan = match crate::providers::plan_local_stream(&gen_req) {
-                    Ok(p) => p,
-                    Err(e) => return RunOutcome::Blocked(e.to_string()),
-                };
-
-                let base = ep.trim_end_matches('/');
-                let url = if base.ends_with("/v1") {
-                    format!("{}/chat/completions", base)
-                } else {
-                    format!("{}/v1/chat/completions", base)
-                };
-                let start = std::time::Instant::now();
-                // No proxy, no redirects (#101 review). A build failure is
-                // an error, never a fallback to a default client.
-                let client = match crate::providers::local_http_client(std::time::Duration::from_secs(90)) {
-                    Ok(c) => c,
-                    Err(e) => return RunOutcome::Blocked(format!("Could not start the local engine client: {}", e)),
-                };
-                let resp = client
-                    .post(&url)
-                    .json(&serde_json::json!({
-                        "model": gen_req.model_id,
-                        "messages": plan.messages,
-                        "temperature": gen_req.temperature,
-                        "max_tokens": gen_req.max_tokens,
-                        "stream": true
-                    }))
-                    .send()
-                    .await;
-
-                match resp {
-                    Ok(r) if r.status().is_success() => {
+            match crate::providers::start_local_stream(&gen_req, &permit).await {
+                    crate::providers::LocalStreamStart::Blocked(msg) => return RunOutcome::Blocked(msg),
+                    crate::providers::LocalStreamStart::Failed(e) => Some(Err(e)),
+                    crate::providers::LocalStreamStart::Sent { resp: r, plan, start } => {
                         let mut byte_stream = r.bytes_stream();
                         let mut raw_buf: Vec<u8> = Vec::new();
                         let mut full_text = String::new();
@@ -1734,7 +1679,7 @@ async fn send_message_stream(
                             let bytes = match chunk_res {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    stream_err = Some(format!("Upstream stream interrupted: {}", e));
+                                    stream_err = Some(format!("Upstream stream interrupted: {}", e.without_url()));
                                     break;
                                 }
                             };
@@ -1835,6 +1780,7 @@ async fn send_message_stream(
                                 warm_start: was_warm,
                                 usage_reported: false,
                             };
+                            crate::providers::label_destination(&gen_req, &mut metrics);
                             crate::providers::observe_session_prefix(&sid_bg, &mut metrics, plan.fingerprint.clone());
                             Some(Ok(crate::providers::CompletionOutcome {
                                 response: crate::providers::GenerationResponse {
@@ -1847,18 +1793,6 @@ async fn send_message_stream(
                             }))
                         }
                     }
-                    // Connection failed BEFORE any delta was sent: return error (no silent double-generation).
-                    Ok(r) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' returned HTTP {}",
-                        url,
-                        r.status()
-                    ))),
-                    Err(e) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' unreachable: {}",
-                        url,
-                        e
-                    ))),
-                }
             }
         } else {
             None
@@ -5581,7 +5515,14 @@ mod security_tests {
             .unwrap();
         let ssrf_bytes = ssrf.into_body().collect().await.unwrap().to_bytes();
         let ssrf_str = String::from_utf8_lossy(&ssrf_bytes);
-        assert!(ssrf_str.contains("event: error"), "expected SSRF error event: {}", ssrf_str);
+        // A metadata host is not a free destination, so the spend gate refuses
+        // it before the stream starts (#101); either way nothing is streamed.
+        assert!(
+            ssrf_str.contains("event: error") || ssrf_str.contains("spend_refused"),
+            "expected SSRF refusal: {}",
+            ssrf_str
+        );
+        assert!(!ssrf_str.contains("event: delta"), "SSRF endpoint streamed: {}", ssrf_str);
 
         // Workspace canary token is blocked on streaming endpoint too
         let canary = app
