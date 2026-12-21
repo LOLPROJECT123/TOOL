@@ -137,7 +137,14 @@ impl ReadAllowList {
         self.scopes.contains(scope)
     }
 
-    /// `((m.scope_kind = ? AND m.scope_id = ?) OR ...)` plus its parameters.
+    /// `(((m.scope_kind = ? AND m.scope_id = ?) OR ...) AND <curation gate>)`
+    /// plus its parameters.
+    ///
+    /// The single read choke point: every reader (list, recall and its BM25
+    /// statistics, durable project memory, bot memory) goes through this, so
+    /// a curated note is invisible everywhere until it is approved and while
+    /// it is unexpired. Rows without a curation row (ordinary and legacy
+    /// memories) are unaffected.
     fn sql_filter(&self) -> (String, Vec<Value>) {
         let mut parts = Vec::new();
         let mut vals = Vec::new();
@@ -146,7 +153,8 @@ impl ReadAllowList {
             vals.push(Value::Text(s.kind().to_string()));
             vals.push(Value::Text(s.id().to_string()));
         }
-        (format!("({})", parts.join(" OR ")), vals)
+        vals.push(Value::Integer(Utc::now().timestamp()));
+        (format!("(({}) AND {})", parts.join(" OR "), curation::VISIBLE_SQL), vals)
     }
 }
 
@@ -307,6 +315,7 @@ impl MemoryStore {
             CREATE INDEX IF NOT EXISTS idx_memory_thread ON memory_items(scope_kind, scope_id, thread_id, seq);
             CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(toks, tokenize = 'unicode61 remove_diacritics 0');",
         )?;
+        curation::migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -563,11 +572,12 @@ fn neighbour(
     thread: &str,
     seq: i64,
 ) -> Result<Option<String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT content FROM memory_items WHERE scope_kind = ?1 AND scope_id = ?2 \
-         AND thread_id = ?3 AND seq = ?4 ORDER BY rid DESC LIMIT 1",
-    )?;
-    let mut rows = stmt.query(params![scope.kind(), scope.id(), thread, seq])?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.content FROM memory_items m WHERE m.scope_kind = ? AND m.scope_id = ? \
+         AND m.thread_id = ? AND m.seq = ? AND {} ORDER BY m.rid DESC LIMIT 1",
+        curation::VISIBLE_SQL
+    ))?;
+    let mut rows = stmt.query(params![scope.kind(), scope.id(), thread, seq, Utc::now().timestamp()])?;
     Ok(match rows.next()? {
         Some(r) => Some(r.get(0)?),
         None => None,
@@ -671,6 +681,11 @@ pub fn recall_tool(
         })).collect::<Vec<_>>()
     }))
 }
+
+/// Curated, owner-approved notes (#35) kept in this store.
+#[path = "curation.rs"]
+mod curation;
+pub use curation::{CuratedNote, CurationError, CurationState, CurationTier, Proposal};
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

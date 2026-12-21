@@ -87,6 +87,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::principal::routes())
         // OpenSpec change folders (#40): owner-only, approval before "applied".
         .merge(crate::workspace_collab::openspec::routes())
+        // Curated memory notes (#35): owner review before any prompt use.
+        .merge(crate::memory::curated::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -943,6 +945,7 @@ struct SendMessageReq {
 
 async fn send_message(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
@@ -1014,6 +1017,10 @@ async fn send_message(
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
+    // Owner-approved reference notes (#35), before the small-window budget.
+    crate::memory::curated::inject_reference_notes(
+        state.durable.memory_store(), &principal, &session_id, &mut messages, &mut replay_history,
+    );
     let sw_report = match &sw_profile {
         Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
             &mut messages,
@@ -1401,6 +1408,7 @@ async fn cancel_session_run(State(state): State<AppState>, Path(session_id): Pat
 /// and `GET /sessions/{id}/attach` resumes watching from a cursor.
 async fn send_message_stream(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
@@ -1500,6 +1508,10 @@ async fn send_message_stream(
                     .into_response();
             }
         };
+    // Owner-approved reference notes (#35), before the small-window budget.
+    crate::memory::curated::inject_reference_notes(
+        state.durable.memory_store(), &principal, &session_id, &mut messages, &mut replay_history,
+    );
     let sw_report = match &sw_profile {
         Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
             &mut messages,
