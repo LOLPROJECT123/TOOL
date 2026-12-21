@@ -108,6 +108,8 @@ async fn propose_handler(principal: Principal, State(state): State<AppState>, Js
     let store = state.durable.memory_store();
     let now = Utc::now().timestamp();
     let proposal = match &principal {
+        // The extractor already refuses phones; kept explicit.
+        Principal::Device(_) => return json_error(StatusCode::FORBIDDEN, "Phone tokens cannot propose notes."),
         Principal::Agent(a) => {
             if !a.caps.contains(&Cap::MemoryPropose) {
                 return json_error(StatusCode::FORBIDDEN, "This agent token cannot propose notes.");

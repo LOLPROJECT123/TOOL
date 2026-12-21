@@ -45,6 +45,7 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 mod code_verify;
+mod phone;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -93,6 +94,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::worktrees::agent_lifecycle::routes())
         // Egress credential proxy, manifest and handoff file list (#37).
         .merge(crate::egress::cred_proxy::routes())
+        // Phone approvals and inbox lanes (#45, #54).
+        .merge(phone::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
