@@ -347,7 +347,7 @@ const AWS_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 
 
 /// GCP metadata over IPv6 (fd20:ce::254; `metadata.google.internal` resolves to
 /// it on IPv6), compared as an address like `AWS_IMDS_V6`.
-const GCP_METADATA_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254);
+const GCP_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254);
 
 /// Classify a host the way the sending client will connect to it. Addresses
 /// are parsed (never string-matched): a bracketed or bare IPv6, dotted IPv4,
@@ -447,7 +447,7 @@ fn classify_v6(ip: std::net::Ipv6Addr) -> HostClass {
     if ip.is_loopback() {
         return HostClass::Loopback;
     }
-    if ip == AWS_IMDS_V6 || ip == GCP_METADATA_V6 {
+    if ip == AWS_IMDS_V6 || ip == GCP_IMDS_V6 {
         return HostClass::Metadata;
     }
     // IPv4-mapped (::ffff:a.b.c.d): the socket connects to that IPv4 address.
