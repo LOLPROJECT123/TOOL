@@ -42,7 +42,10 @@ pub enum SpendError {
     ProviderCap { provider: String, spent: f64, cap: f64, estimate: f64 },
     RunCap { spent: f64, cap: f64, estimate: f64 },
     StepCap { steps: i64, max: u32 },
-    NoPrice { provider: String, model: String },
+    /// `local_label_host`: set when a local-engine label (ollama, …) points at
+    /// a host that is not recognised as local, so it counted as paid. Holds
+    /// the host only (never a path or credentials), or `None` if unparseable.
+    NoPrice { provider: String, model: String, local_label_host: Option<Option<String>> },
     PriceExpired { provider: String, model: String, expired_on: String },
     BadEstimate { detail: String },
     Db(String),
@@ -74,7 +77,15 @@ impl std::fmt::Display for SpendError {
             SpendError::StepCap { steps, max } => {
                 write!(f, "This run already made {} of its {} model calls. Start a new run.", steps, max)
             }
-            SpendError::NoPrice { provider, model } => write!(
+            SpendError::NoPrice { provider, model, local_label_host: Some(host) } => write!(
+                f,
+                "'{}' is a local engine, but its address {} is not recognised as this computer or your local network, so it counts as a paid service. No price is on file for {} / {}, so nothing was sent. Plain names like 'ollama', 'host.docker.internal' or Tailscale names are not recognised; use localhost, a .local name, or the machine's IP address on your network.",
+                provider,
+                host.as_deref().map(|h| format!("'{}'", h)).unwrap_or_else(|| "(not shown)".into()),
+                provider,
+                model
+            ),
+            SpendError::NoPrice { provider, model, local_label_host: None } => write!(
                 f,
                 "No price is on file for {} / {}, so the cost cannot be capped. Add a price row in Settings, or use a local model.",
                 provider, model
@@ -352,6 +363,14 @@ pub(crate) fn reserve_ask(
                 Some(cap) => {
                     let price = match prices::lookup(conn, ask.provider, ask.model, now)? {
                         Ok(p) => p,
+                        Err(SpendError::NoPrice { provider, model, .. }) if crate::providers::is_local_engine(ask.provider) => {
+                            // Host only: never the path or credentials.
+                            let host = ask
+                                .endpoint
+                                .and_then(|e| crate::providers::parse_endpoint(e).ok())
+                                .and_then(|u| u.host_str().map(str::to_string));
+                            return Ok(Err(SpendError::NoPrice { provider, model, local_label_host: Some(host) }));
+                        }
                         Err(e) => return Ok(Err(e)),
                     };
                     let estimate = estimate_usd(&price, ask.est_input_tokens, ask.max_output_tokens);

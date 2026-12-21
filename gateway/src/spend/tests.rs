@@ -739,3 +739,37 @@ async fn free_destination_is_labelled_zero_and_local() {
         .unwrap();
     assert_eq!((paid, actual), (0, 0.0));
 }
+
+/// Plain hostnames (`ollama`, `host.docker.internal`, MagicDNS names) are
+/// not recognised as local, so a local-engine label pointing at one is paid.
+/// The refusal says so in plain words and shows the host only.
+#[test]
+fn local_label_on_an_unrecognised_host_is_explained() {
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(0.5, 8));
+    for (ep, host) in [
+        ("http://ollama:11434/v1", Some("ollama")),
+        ("http://host.docker.internal:11434/v1", Some("host.docker.internal")),
+        ("http://gpu-box.tail1234.ts.net:11434/private-path-xyz/v1", Some("gpu-box.tail1234.ts.net")),
+        ("http://user:s3cretpw@gpu-box:11434/v1", None),
+    ] {
+        let mut r = gen_req("ollama", "q-plain", "hi");
+        r.endpoint = Some(ep.into());
+        let e = reserve(&db, &run, &r).unwrap_err();
+        assert_eq!(e.code(), "no_price", "{}", ep);
+        let msg = e.to_string();
+        assert!(msg.contains("not recognised as this computer or your local network"), "{msg}");
+        assert!(msg.contains("counts as a paid service"), "{msg}");
+        match host {
+            Some(h) => assert!(msg.contains(&format!("'{}'", h)), "{msg}"),
+            None => assert!(msg.contains("(not shown)"), "{msg}"),
+        }
+        for secret in ["s3cretpw", "user:", "private-path-xyz", "/v1", "11434"] {
+            assert!(!msg.contains(secret), "{} leaked into: {}", secret, msg);
+        }
+    }
+    // A paid provider without a price keeps the ordinary message.
+    let e = reserve(&db, &run, &gen_req("openai", "no-such-model", "hi")).unwrap_err();
+    assert_eq!(e.code(), "no_price");
+    assert!(!e.to_string().contains("not recognised"), "{}", e);
+}
