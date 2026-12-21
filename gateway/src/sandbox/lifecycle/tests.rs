@@ -92,12 +92,16 @@ fn session(e: &Env) -> String {
 }
 
 async fn agent(e: &Env, session: &str, caps: &[&str], max_mode: &str) -> String {
+    agent_named(e, "coder", session, caps, max_mode).await
+}
+
+async fn agent_named(e: &Env, agent_id: &str, session: &str, caps: &[&str], max_mode: &str) -> String {
     let (st, v, body) = call(
         &e.app,
         "POST",
         "/api/principals/agents",
         Some(ROOT),
-        Some(json!({ "agent_id": "coder", "session_id": session, "caps": caps, "max_sandbox_mode": max_mode })),
+        Some(json!({ "agent_id": agent_id, "session_id": session, "caps": caps, "max_sandbox_mode": max_mode })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
@@ -411,6 +415,45 @@ async fn approval_id_runs_once_and_gatelog_records_the_outcome() {
     assert_eq!(rows[0]["run_id"], json!(format!("session:{}", s)));
     let r: Value = serde_json::from_str(rows[0]["result_json"].as_str().unwrap()).unwrap();
     assert_eq!(r["status"], "exited");
+}
+
+/// Guard (#99): a background-command approval is bound to the requesting
+/// agent. Agent B in the same chat cannot use, by id, the approval the
+/// owner gave agent A: nothing is journalled or run, the approval stays
+/// unused, and the approvals list names A as the requester. With an OS
+/// sandbox, A can then use it once.
+#[tokio::test]
+async fn other_agent_in_same_session_cannot_use_the_approval() {
+    // Checked before labelling: only a real OS sandbox runs the final step.
+    let real = real_sandbox();
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let tok_a = agent_named(&e, "coder", &s, &["sandbox.exec"], "workspace_write").await;
+    let tok_b = agent_named(&e, "reviewer", &s, &["sandbox.exec"], "workspace_write").await;
+    let body = spawn_body(&s, &quick_argv(), "workspace_write");
+    let (_, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok_a), Some(body.clone())).await;
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let approval = v["approval"]["id"].as_str().unwrap().to_string();
+    let row = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == approval).unwrap();
+    assert_eq!(row["requested_by"], "agent:coder", "{row}");
+    owner_approve(&e, &approval).await;
+
+    let mut with_id = body.clone();
+    with_id["approval_id"] = json!(approval);
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok_b), Some(with_id.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "agent B used agent A's approval: {text}");
+    assert!(e.db.list_journal().unwrap().is_empty(), "agent B's request reached GateLog");
+    let row = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == approval).unwrap();
+    assert!(row["consumed_at"].is_null(), "agent B's attempt used up A's approval: {row}");
+
+    if real {
+        let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok_a), Some(with_id)).await;
+        assert_eq!(st, StatusCode::CREATED, "agent A could not use its own approval: {text}");
+        let id = v["command"]["id"].as_str().unwrap().to_string();
+        wait_state(&e, &tok_a, &id, &["exited", "failed"], 60).await;
+    }
 }
 
 /// Agents see and stop only their own session's commands (other ids are

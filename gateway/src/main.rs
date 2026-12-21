@@ -140,8 +140,9 @@ async fn main() -> anyhow::Result<()> {
 
     let addr = cfg.bind_addr();
     // The root token is never printed. Scripts read it from the file; the
-    // web UI pairs with a one-time code instead.
-    let (pair_code, _) = principal::mint_pairing_code(&state.db)?;
+    // web UI pairs with a one-time code instead, printed here only on first
+    // run (no browser signed in as the owner yet).
+    let pair_code = principal::startup_pairing_code(&state.db)?;
     let bg_procs = state.bg_procs.clone();
     let app = build_router(state);
     if cfg.auth_token_source == "generated" {
@@ -150,11 +151,16 @@ async fn main() -> anyhow::Result<()> {
             cfg.data_dir.join("auth-token").display()
         );
     }
-    eprintln!(
-        "harnessd: to sign in from your browser, open {}  (works once, for {} minutes; run `harnessd pair` for a new link)",
-        pair_url(&addr, &pair_code),
-        principal::PAIRING_TTL_SECS / 60
-    );
+    match pair_code {
+        Some((code, _)) => eprintln!(
+            "harnessd: to sign in from your browser, open {}  (works once, for {} minutes; run `harnessd pair` for a new link)",
+            pair_url(&addr, &code),
+            principal::PAIRING_TTL_SECS / 60
+        ),
+        None => eprintln!(
+            "harnessd: a browser is already signed in as the owner. To sign in another browser, or again after losing the sign-in, run `harnessd pair`."
+        ),
+    }
     tracing::info!(
         bind = %addr,
         db = %cfg.db_path.display(),

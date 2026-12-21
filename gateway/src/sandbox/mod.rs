@@ -213,14 +213,20 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Full SHA-256 over length-prefixed (session, tool, mode, canonical
-/// workspace, command). This, not the human-readable summary, binds an
-/// approval to one action and keys the effect journal.
+/// Full SHA-256 over length-prefixed (session, requesting actor, tool, mode,
+/// canonical workspace, command). This, not the human-readable summary,
+/// binds an approval to one action by one requester and keys the effect
+/// journal. Over HTTP `actor` is always server-derived (`owner` for any
+/// owner credential, `agent:<agent_id>` for an agent token; see
+/// `crate::principal`), so agent B in the same session cannot use an
+/// approval agent A asked for, by id or by code.
 pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> String {
     let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let mode = format!("{:?}", req.sandbox_mode);
     sha256_hex(&[
+        b"approval-v2",
         req.session_id.as_bytes(),
+        req.actor.as_bytes(),
         req.tool_name.as_bytes(),
         mode.as_bytes(),
         ws.to_string_lossy().as_bytes(),
@@ -2162,12 +2168,13 @@ pub(crate) fn authorize(
             } else {
                 "medium"
             };
-            let (approval, code) = db.create_pending_bound_approval(
+            let (approval, code) = db.create_pending_requested_approval(
                 &req.session_id,
                 &expected_summary,
                 Some(&action_hash),
                 risk,
                 &expires,
+                &req.actor,
             )?;
             // Approval separation: the code goes ONLY to the owner channel
             // (authenticated approvals inbox / daemon log), never back to the
@@ -2573,6 +2580,49 @@ mod tests {
             approval_policy: ApprovalPolicy::Granular,
             approval_code: code.map(|c| c.to_string()),
             approver: Some("owner".into()),
+        }
+    }
+
+    /// Guard (#99 in the shared `authorize`): an approval is bound to the
+    /// server-derived requester. Agent B in the same chat cannot use, by id,
+    /// an approval the owner gave agent A; it stays unused for A, records A
+    /// as the requester, and A can then use it once.
+    #[test]
+    fn authorize_binds_approval_to_requesting_agent() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let db = Database::open(&ws.join("h.db")).unwrap();
+        let tier = active_sandbox_tier();
+        let mut a = req_for("s1", "shell_exec", SandboxMode::WorkspaceWrite, "echo hi", None);
+        a.actor = "agent:a".into();
+        a.approver = None;
+        // `echo` is read-only; Untrusted makes it need an approval anyway.
+        a.approval_policy = ApprovalPolicy::Untrusted;
+        let mut b = a.clone();
+        b.actor = "agent:b".into();
+        let run = |r: &ToolExecRequest, id: Option<&str>| {
+            let cmd = persisted_command(r);
+            authorize(&db, r, &approval_action_hash(r, ws), &cmd, "WorkspaceWrite", &tier, id).unwrap()
+        };
+
+        let Authz::Refused(pending) = run(&a, None) else { panic!("agent A ran without approval") };
+        assert_eq!(pending.status, "approval_required");
+        let id = pending.approval.as_ref().unwrap()["id"].as_str().unwrap().to_string();
+        let row = db.list_approvals().unwrap().into_iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(row["requested_by"], "agent:a", "{row}");
+        let code = row["code"].as_str().unwrap().to_string();
+        assert!(matches!(db.decide_approval(&code, "approved", "owner", None).unwrap(), crate::db::ApprovalOutcome::Decided(_)));
+
+        match run(&b, Some(&id)) {
+            Authz::Refused(r) => assert_eq!(r.status, "approval_required", "{}", r.reason),
+            Authz::Allowed { .. } => panic!("agent B used agent A's approval"),
+        }
+        let row = db.list_approvals().unwrap().into_iter().find(|x| x["id"] == id).unwrap();
+        assert!(row["consumed_at"].is_null(), "B's attempt used up A's approval: {row}");
+
+        match run(&a, Some(&id)) {
+            Authz::Allowed { approved_id, .. } => assert_eq!(approved_id.as_deref(), Some(id.as_str())),
+            Authz::Refused(r) => panic!("agent A could not use its own approval: {}", r.reason),
         }
     }
 
