@@ -12,6 +12,37 @@ use tower::ServiceExt;
 
 const ROOT: &str = "rootEXTERNALpiprobetoken0123456789abcdef";
 const ROUTE: &str = "/api/agents/external/adapters";
+const PROBE_ROUTE: &str = "/api/agents/external/adapters/probe";
+
+/// Audit rows written by the probe, intent rows first (timestamps can tie,
+/// so order by kind; each test runs at most one probe per check).
+fn probe_rows(st: &crate::api::AppState) -> Vec<Value> {
+    probe_rows_db(&st.db)
+}
+
+fn probe_rows_db(db: &crate::db::Database) -> Vec<Value> {
+    let mut rows: Vec<Value> =
+        db.list_audit_log().unwrap().into_iter().filter(|a| a["tool_name"] == PROBE_AUDIT_TOOL).collect();
+    rows.sort_by_key(|r| r["outcome"] != PROBE_INTENT_OUTCOME);
+    rows
+}
+
+/// Make every audit insert fail (a real SQLite error), or only the ones
+/// whose outcome is not `intent`.
+fn break_audit(db: &crate::db::Database, only_outcome_rows: bool) {
+    let when = if only_outcome_rows { format!("WHEN NEW.outcome <> '{}'", PROBE_INTENT_OUTCOME) } else { String::new() };
+    db.with_conn(|c| {
+        c.execute_batch(&format!(
+            "CREATE TRIGGER break_audit BEFORE INSERT ON audit_log {when} BEGIN SELECT RAISE(ABORT, 'audit log is broken for this test'); END;"
+        ))?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn fake_output(code: i32) -> LaunchOutput {
+    LaunchOutput { exit_code: Some(code), stdout: b"0.0.0-test".to_vec(), stderr: Vec::new(), timed_out: false, cancelled: false }
+}
 
 fn state(dir: &Path) -> crate::api::AppState {
     let mut cfg = crate::config::GatewayConfig::default();
@@ -104,10 +135,11 @@ async fn agent_is_refused_through_the_router() {
     let st = state(dir.path());
     let app = crate::api::build_router(st.clone());
     let agent = agent_token(&app, &st).await;
-    for uri in [ROUTE.to_string(), format!("{ROUTE}?probe=true")] {
-        let (code, _, body) = call(&app, "GET", &uri, Some(&agent), None).await;
-        assert_eq!(code, StatusCode::FORBIDDEN, "{uri}: {body}");
+    for (method, uri) in [("GET", ROUTE), ("POST", PROBE_ROUTE)] {
+        let (code, _, body) = call(&app, method, uri, Some(&agent), None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
     }
+    assert!(probe_rows(&st).is_empty(), "an agent's request must not reach the probe");
     let (code, _, _) = call(&app, "GET", ROUTE, None, None).await;
     assert_eq!(code, StatusCode::UNAUTHORIZED);
     let (code, v, body) = call(&app, "GET", ROUTE, Some(ROOT), None).await;
@@ -126,8 +158,9 @@ async fn owner_only_without_middleware() {
     let as_agent = Router::new().nest("/api", as_agent);
     let (code, _, body) = call(&as_agent, "GET", ROUTE, None, None).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
-    let (code, _, body) = call(&as_agent, "GET", &format!("{ROUTE}?probe=true"), None, None).await;
+    let (code, _, body) = call(&as_agent, "POST", PROBE_ROUTE, None, None).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    assert!(probe_rows(&st).is_empty());
 
     let owner = Principal::Owner(OwnerPrincipal { session_id: None });
     let as_owner = Router::new().nest("/api", routes().layer(axum::Extension(owner)).with_state(st));
@@ -167,6 +200,9 @@ fn never_runnable_even_after_a_successful_probe() {
         stdout: "0.1.0".into(),
         stderr: String::new(),
         error: None,
+        audit_id: Some("a".into()),
+        outcome_recorded: true,
+        outcome_record_error: None,
         sandbox: confined.clone(),
         note: PROBE_NOTE,
     };
@@ -232,13 +268,15 @@ async fn probe_environment_has_no_secret_or_token() {
     }
 }
 
-/// The owner's probe really runs `pi --version` through the sandbox (or is
-/// refused) and the answer still says not runnable.
+/// The owner's probe (POST) really runs `pi --version` through the sandbox
+/// (or is refused), is audited as intent then outcome, and the answer still
+/// says not runnable.
 #[tokio::test]
 async fn owner_probe_reports_and_stays_not_runnable() {
     let dir = tempfile::tempdir().unwrap();
-    let app = crate::api::build_router(state(dir.path()));
-    let (code, v, body) = call(&app, "GET", &format!("{ROUTE}?probe=true"), Some(ROOT), None).await;
+    let st = state(dir.path());
+    let app = crate::api::build_router(st.clone());
+    let (code, v, body) = call(&app, "POST", PROBE_ROUTE, Some(ROOT), None).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_not_runnable(&v);
     let p = &v["adapters"][0]["availability"]["probe"];
@@ -247,16 +285,131 @@ async fn owner_probe_reports_and_stays_not_runnable() {
     if p["started"] == Value::Bool(false) {
         assert!(p["error"].as_str().is_some_and(|e| !e.is_empty()), "{p}");
     }
+    assert_eq!(p["outcome_recorded"], Value::Bool(true), "{p}");
+    let rows = probe_rows(&st);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], PROBE_INTENT_OUTCOME);
+    assert_eq!(rows[0]["id"], p["audit_id"]);
+    assert_eq!(rows[0]["actor"], rows[1]["actor"]);
+    assert!(rows[1]["reason"].as_str().unwrap().contains(p["audit_id"].as_str().unwrap()), "{rows:?}");
     assert!(!body.contains(ROOT));
 }
 
-/// Without an OS sandbox the probe never starts anything.
+/// A GET never starts a process, even with the old `?probe=true`.
+#[tokio::test]
+async fn get_never_runs_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    let app = crate::api::build_router(st.clone());
+    let (code, v, body) = call(&app, "GET", &format!("{ROUTE}?probe=true"), Some(ROOT), None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(v["adapters"][0]["availability"]["probe"].is_null(), "{body}");
+    assert!(probe_rows(&st).is_empty(), "a GET must not run or audit a probe");
+    let (code, _, _) = call(&app, "GET", PROBE_ROUTE, Some(ROOT), None).await;
+    assert_eq!(code, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(probe_rows(&st).is_empty());
+}
+
+/// Fail closed: if the intent row cannot be written, nothing runs, the
+/// report says so, and no outcome is claimed.
+#[tokio::test]
+async fn audit_failure_blocks_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    break_audit(&st.db, false);
+    let ran = std::cell::Cell::new(false);
+    let p = audited_probe(&st.db, "owner", "pi --version", || {
+        ran.set(true);
+        async { Ok(fake_output(0)) }
+    })
+    .await;
+    assert!(!ran.get(), "the probe ran without an audit row");
+    assert!(!p.started);
+    assert!(!p.outcome_recorded);
+    assert!(p.audit_id.is_none());
+    assert!(p.error.as_deref().unwrap_or("").contains("audit log could not record"), "{p:?}");
+
+    // Same through the real route: 200 with a not-started probe, no rows.
+    let app = crate::api::build_router(st.clone());
+    let (code, v, body) = call(&app, "POST", PROBE_ROUTE, Some(ROOT), None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let p = &v["adapters"][0]["availability"]["probe"];
+    assert_eq!(p["started"], Value::Bool(false), "{p}");
+    assert_eq!(p["outcome_recorded"], Value::Bool(false), "{p}");
+    assert!(p["error"].as_str().unwrap().contains("audit log could not record"), "{p}");
+    assert_not_runnable(&v);
+}
+
+/// Ordering: when the process starts, the intent row already exists and no
+/// outcome row does; afterwards the outcome row follows and names it.
+#[tokio::test]
+async fn intent_row_is_written_before_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    let seen_at_start = std::cell::RefCell::new(Vec::new());
+    let p = audited_probe(&st.db, "owner", "pi --version", || {
+        *seen_at_start.borrow_mut() = probe_rows(&st);
+        async { Ok(fake_output(3)) }
+    })
+    .await;
+    let at_start = seen_at_start.into_inner();
+    assert_eq!(at_start.len(), 1, "exactly the intent row exists when the probe starts: {at_start:?}");
+    assert_eq!(at_start[0]["outcome"], PROBE_INTENT_OUTCOME);
+    assert_eq!(at_start[0]["command_or_args"], "pi --version");
+    assert_eq!(p.audit_id.as_deref(), at_start[0]["id"].as_str());
+    assert!(p.started && p.outcome_recorded && p.outcome_record_error.is_none(), "{p:?}");
+    let rows = probe_rows(&st);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1]["outcome"], "exited");
+    let reason = rows[1]["reason"].as_str().unwrap();
+    assert!(reason.contains("exit code 3") && reason.contains(at_start[0]["id"].as_str().unwrap()), "{reason}");
+}
+
+/// If the outcome row cannot be written after the run, the report says so
+/// (never a silent success); the intent row is still there.
+#[tokio::test]
+async fn failed_outcome_write_is_surfaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    break_audit(&st.db, true);
+    let ran = std::cell::Cell::new(false);
+    let p = audited_probe(&st.db, "owner", "pi --version", || {
+        ran.set(true);
+        async { Ok(fake_output(0)) }
+    })
+    .await;
+    assert!(ran.get());
+    assert!(p.started);
+    assert!(!p.outcome_recorded, "{p:?}");
+    let e = p.outcome_record_error.as_deref().expect("the failed outcome write is reported");
+    assert!(e.contains("could not record what happened"), "{e}");
+    let rows = probe_rows(&st);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], PROBE_INTENT_OUTCOME);
+    assert!(e.contains(rows[0]["id"].as_str().unwrap()), "{e}");
+
+    // Visible through the real route too.
+    let app = crate::api::build_router(st.clone());
+    let (code, v, body) = call(&app, "POST", PROBE_ROUTE, Some(ROOT), None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let p = &v["adapters"][0]["availability"]["probe"];
+    assert!(p["audit_id"].is_string(), "{p}");
+    assert_eq!(p["outcome_recorded"], Value::Bool(false), "{p}");
+    assert!(p["outcome_record_error"].as_str().is_some_and(|e| !e.is_empty()), "{p}");
+}
+
+/// Without an OS sandbox the probe never starts anything (and that refusal
+/// is itself audited).
 #[tokio::test]
 async fn probe_is_refused_without_an_os_sandbox() {
     crate::sandbox::set_tier_override_for_test(Some(crate::sandbox::fallback_tier_for_test()));
     let dir = tempfile::tempdir().unwrap();
-    let p = probe_pi(dir.path()).await;
+    let db = crate::db::Database::open(&dir.path().join("harness.db")).unwrap();
+    let p = probe_pi(&db, "owner", dir.path()).await;
     crate::sandbox::set_tier_override_for_test(None);
     assert!(!p.started);
     assert!(p.error.as_deref().unwrap_or("").contains("no OS sandbox"), "{p:?}");
+    let rows = probe_rows_db(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1]["outcome"], "not_started");
 }

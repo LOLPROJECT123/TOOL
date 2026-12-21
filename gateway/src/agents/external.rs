@@ -13,12 +13,19 @@
 //! network capability, no gateway token or provider key in any child
 //! environment, no request-supplied Local Only flag.
 //!
-//! `GET /api/agents/external/adapters` is owner-only (not in
-//! `principal::AGENT_ROUTES`, and the handler takes `OwnerOnly`). With
-//! `?probe=true` it runs `pi --version` once in the OS sandbox
-//! (`run_isolated_opts` with `require_confinement`, empty environment,
-//! gateway-owned home, empty work folder) and reports exactly what happened.
-//! A probe that succeeds still leaves Pi not runnable.
+//! `GET /api/agents/external/adapters` only describes Pi; it never starts a
+//! process. `POST /api/agents/external/adapters/probe` runs `pi --version`
+//! once in the OS sandbox (`run_isolated_opts` with `require_confinement`,
+//! empty environment, gateway-owned home, empty work folder) and reports
+//! exactly what happened. Both are owner-only (not in
+//! `principal::AGENT_ROUTES`, and the handlers take `OwnerOnly`). A probe
+//! that succeeds still leaves Pi not runnable.
+//!
+//! The probe is audited fail-closed: an `intent` audit row is written before
+//! anything runs, and if that write fails nothing runs. After the run an
+//! outcome row is written; if that write fails the response says so
+//! (`outcome_recorded: false` with the error) and the gateway logs it at
+//! `error` level. The probe never claims a recorded outcome it did not write.
 
 use crate::principal::OwnerOnly;
 use crate::sandbox::{
@@ -26,13 +33,14 @@ use crate::sandbox::{
     SandboxTierInfo,
 };
 use axum::{
-    extract::{Query, State},
+    extract::State,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -47,6 +55,10 @@ pub const PROBE_MAX_OUTPUT: usize = 4096;
 const PROBE_HOME_SESSION: &str = "external-agent-probe";
 /// Empty folder (under the data dir) the probe runs in; never the user's workspace.
 const PROBE_WORKSPACE_DIR: &str = "external-agent-probe";
+/// Audit `tool_name` for probe rows.
+pub const PROBE_AUDIT_TOOL: &str = "external_agent_probe";
+/// Audit `outcome` of the row written before the probe runs.
+pub const PROBE_INTENT_OUTCOME: &str = "intent";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AdapterDescriptor {
@@ -77,6 +89,13 @@ pub struct ProbeReport {
     pub stderr: String,
     /// Why nothing was started, if so.
     pub error: Option<String>,
+    /// Id of the audit row written before the probe ran (None if that write
+    /// failed, in which case nothing ran).
+    pub audit_id: Option<String>,
+    /// True only if the outcome row was written to the audit log.
+    pub outcome_recorded: bool,
+    /// Why the outcome could not be written, if so.
+    pub outcome_record_error: Option<String>,
     pub sandbox: SandboxTierInfo,
     pub note: &'static str,
 }
@@ -146,77 +165,112 @@ fn clean(bytes: &[u8]) -> String {
     s.chars().take(PROBE_MAX_OUTPUT).collect()
 }
 
-/// Try `pi --version` in the OS sandbox and report exactly what happened.
-pub async fn probe_pi(data_dir: &Path) -> ProbeReport {
-    let sandbox = active_sandbox_tier();
-    let command = PROBE_ARGV.join(" ");
-    match run_probe_raw(data_dir, PROBE_ARGV).await {
+fn report_from(command: String, sandbox: SandboxTierInfo, ran: Result<LaunchOutput, String>) -> ProbeReport {
+    let base = ProbeReport {
+        command,
+        started: false,
+        exit_code: None,
+        timed_out: false,
+        stdout: String::new(),
+        stderr: String::new(),
+        error: None,
+        audit_id: None,
+        outcome_recorded: false,
+        outcome_record_error: None,
+        sandbox,
+        note: PROBE_NOTE,
+    };
+    match ran {
         Ok(out) => ProbeReport {
-            command,
             started: true,
             exit_code: out.exit_code,
             timed_out: out.timed_out,
             stdout: clean(&out.stdout),
             stderr: clean(&out.stderr),
-            error: None,
-            sandbox,
-            note: PROBE_NOTE,
+            ..base
         },
-        Err(e) => ProbeReport {
-            command,
-            started: false,
-            exit_code: None,
-            timed_out: false,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: Some(redact_persisted(&e)),
-            sandbox,
-            note: PROBE_NOTE,
-        },
+        Err(e) => ProbeReport { error: Some(redact_persisted(&e)), ..base },
     }
 }
 
-pub fn routes() -> Router<crate::api::AppState> {
-    Router::new().route("/agents/external/adapters", get(adapters_handler))
-}
-
-#[derive(Debug, Deserialize)]
-struct AdaptersQuery {
-    #[serde(default)]
-    probe: bool,
-}
-
-async fn adapters_handler(
-    owner: OwnerOnly,
-    State(state): State<crate::api::AppState>,
-    Query(q): Query<AdaptersQuery>,
-) -> Response {
-    let tier = active_sandbox_tier();
-    let probe = if q.probe {
-        let report = probe_pi(&state.config.data_dir).await;
-        let outcome = if !report.started {
-            "not_started"
-        } else if report.timed_out {
-            "timed_out"
-        } else {
-            "exited"
-        };
-        let reason = report.error.clone().unwrap_or_else(|| format!("exit code {:?}", report.exit_code));
-        let _ = state.db.record_audit(
-            PROBE_HOME_SESSION,
-            &owner.0.label(),
-            "external_agent_probe",
-            &report.command,
-            "ReadOnly",
-            None,
-            None,
-            outcome,
-            &reason,
-        );
-        Some(report)
-    } else {
-        None
+/// Audit-first wrapper around one probe run.
+///
+/// 1. Write an `intent` audit row. If that fails, `run` is never called and
+///    the report says nothing was started and why (fail closed).
+/// 2. Call `run`.
+/// 3. Write the outcome row (it names the intent row). If that fails, the
+///    report carries `outcome_recorded: false` and the error, and the
+///    failure is logged at `error` level.
+pub(crate) async fn audited_probe<F, Fut>(db: &crate::db::Database, actor: &str, command: &str, run: F) -> ProbeReport
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<LaunchOutput, String>>,
+{
+    let sandbox = active_sandbox_tier();
+    let intent_id = match db.record_audit(
+        PROBE_HOME_SESSION,
+        actor,
+        PROBE_AUDIT_TOOL,
+        command,
+        "ReadOnly",
+        None,
+        None,
+        PROBE_INTENT_OUTCOME,
+        "About to run the probe in the OS sandbox.",
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            let e = redact_persisted(&e.to_string());
+            tracing::error!(error = %e, "external agent probe not run: the audit log could not record it first");
+            let msg = format!("Not run: the audit log could not record the probe before it started ({}).", e);
+            let mut r = report_from(command.to_string(), sandbox, Err(msg.clone()));
+            r.outcome_record_error = Some(msg);
+            return r;
+        }
     };
+    let mut report = report_from(command.to_string(), sandbox, run().await);
+    report.audit_id = Some(intent_id.clone());
+    let outcome = if !report.started {
+        "not_started"
+    } else if report.timed_out {
+        "timed_out"
+    } else {
+        "exited"
+    };
+    let detail = report.error.clone().unwrap_or_else(|| match report.exit_code {
+        Some(c) => format!("exit code {}", c),
+        None => "no exit code".to_string(),
+    });
+    let reason = format!("{} (intent audit row {})", detail, intent_id);
+    match db.record_audit(PROBE_HOME_SESSION, actor, PROBE_AUDIT_TOOL, command, "ReadOnly", None, None, outcome, &reason) {
+        Ok(_) => report.outcome_recorded = true,
+        Err(e) => {
+            let e = redact_persisted(&e.to_string());
+            tracing::error!(error = %e, intent = %intent_id, "external agent probe ran but its outcome could not be written to the audit log");
+            report.outcome_record_error = Some(format!(
+                "The probe ran, but the audit log could not record what happened ({}). Only the 'intent' row {} exists.",
+                e, intent_id
+            ));
+        }
+    }
+    report
+}
+
+/// Try `pi --version` in the OS sandbox, audited first, and report exactly
+/// what happened.
+pub async fn probe_pi(db: &crate::db::Database, actor: &str, data_dir: &Path) -> ProbeReport {
+    let command = PROBE_ARGV.join(" ");
+    audited_probe(db, actor, &command, || run_probe_raw(data_dir, PROBE_ARGV)).await
+}
+
+pub fn routes() -> Router<crate::api::AppState> {
+    Router::new()
+        .route("/agents/external/adapters", get(adapters_handler))
+        .route("/agents/external/adapters/probe", post(probe_handler))
+}
+
+fn adapters_body(probe: Option<ProbeReport>) -> Response {
+    let tier = active_sandbox_tier();
     Json(json!({
         "adapters": [{
             "adapter": pi_descriptor(),
@@ -225,6 +279,17 @@ async fn adapters_handler(
         "sandbox_tier": tier,
     }))
     .into_response()
+}
+
+/// Describe Pi. Never starts a process (query parameters are ignored).
+async fn adapters_handler(_owner: OwnerOnly) -> Response {
+    adapters_body(None)
+}
+
+/// Run the audited probe once. Owner-only POST: starting a process is not a read.
+async fn probe_handler(owner: OwnerOnly, State(state): State<crate::api::AppState>) -> Response {
+    let report = probe_pi(&state.db, &owner.0.label(), &state.config.data_dir).await;
+    adapters_body(Some(report))
 }
 
 #[cfg(test)]
