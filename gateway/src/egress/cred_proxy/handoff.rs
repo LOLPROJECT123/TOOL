@@ -79,7 +79,7 @@ pub fn confine_repo(workspace: &Path, repo_path: &str) -> Result<PathBuf> {
 }
 
 fn git_ok(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let out = crate::worktrees::hardened_git(repo)?
+    let out = crate::worktrees::hardened_git(&crate::worktrees::GitAt::repo(repo))?
         .args(args)
         .output()
         .map_err(|e| anyhow!("git could not be started: {}", e))?;

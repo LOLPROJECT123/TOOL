@@ -370,7 +370,7 @@ async fn agents_cannot_fork_list_or_delete_and_bodies_carry_no_identity() {
     let (st, resp) = call(&e.app, "DELETE", &format!("/api/worktrees/agents/{}", tid), Some(ROOT), None).await;
     assert_eq!(st, StatusCode::OK, "{resp}");
     assert!(!path.exists());
-    assert!(row_for(&e.db, &pa).unwrap().is_none());
+    assert!(row_for(&e.db, &pa).unwrap().unwrap().removed_at.is_some());
     let (st, _) = call(&e.app, "DELETE", "/api/worktrees/agents/nope", Some(ROOT), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
@@ -388,7 +388,7 @@ async fn delete_keeps_the_row_until_git_removes_the_worktree() {
     assert!(path.exists() && row_for(&e.db, &pa).unwrap().is_some());
     let (st, resp) = call(&e.app, "DELETE", &format!("/api/worktrees/agents/{}?force=true", tid), Some(ROOT), None).await;
     assert_eq!(st, StatusCode::OK, "{resp}");
-    assert!(!path.exists() && row_for(&e.db, &pa).unwrap().is_none());
+    assert!(!path.exists() && row_for(&e.db, &pa).unwrap().unwrap().removed_at.is_some());
 }
 
 /// Guard: the lease is in the database, so it survives a restart.
@@ -442,8 +442,8 @@ async fn missing_or_forged_worktree_is_refused_without_fallback() {
     let before = ws_entries(&e.ws);
     // Missing folder.
     let (ta, pa) = agent(&e.app, "alpha", "s1", CAPS).await;
-    let (_, fa) = owner_fork(&e.app, &pa).await;
-    crate::worktrees::remove_worktree(&e.ws, &derive_task_id("alpha", &pa).unwrap(), true).unwrap();
+    let (ta_id, fa) = owner_fork(&e.app, &pa).await;
+    crate::worktrees::remove_worktree(&e.ws, &ta_id, true).unwrap();
     assert!(!fa.exists());
     let (st, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&ta), Some(write_req("s1", "leak.txt", "x"))).await;
     assert_eq!(st, StatusCode::CONFLICT, "{resp}");
@@ -647,4 +647,175 @@ async fn owner_only_handlers_refuse_agents_without_the_middleware() {
         assert_eq!(st, StatusCode::FORBIDDEN, "{m} {uri}");
     }
     assert!(path.exists() && row_for(&e.db, &pb).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: delete tombstone, trusted git dir, tampered forks
+// ---------------------------------------------------------------------------
+
+fn make_dir_link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let st = std::process::Command::new("cmd.exe").args(["/D", "/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(st.status.success(), "could not create the junction");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+fn del_uri(tid: &str, force: bool) -> String {
+    format!("/api/worktrees/agents/{}{}", tid, if force { "?force=true" } else { "" })
+}
+
+/// Guard: deleting an agent's fork while its token is active does not send
+/// it back to the main workspace: it is refused until the owner makes a new
+/// copy (which then works) or revokes the token.
+#[tokio::test]
+async fn deleting_a_fork_keeps_the_agent_out_of_the_main_workspace() {
+    let e = env();
+    let before = ws_entries(&e.ws);
+    let (ta, pa) = agent(&e.app, "alpha", "s1", CAPS).await;
+    let (tid, fa) = owner_fork(&e.app, &pa).await;
+    let (st, resp) = call(&e.app, "DELETE", &del_uri(&tid, false), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(!fa.exists());
+    let (st, resp) = call(&e.app, "POST", "/api/tools/call", Some(&ta), Some(read_call("s1", "shared.txt"))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert!(!resp.contains("base"), "{resp}");
+    let (st, _) = call(&e.app, "POST", "/api/sandbox/exec", Some(&ta), Some(write_req("s1", "leak.txt", "x"))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(ws_entries(&e.ws), before);
+    assert!(e.db.list_approvals().unwrap().is_empty());
+    // Deleting again is 404; the owner list still shows the tombstone.
+    let (st, _) = call(&e.app, "DELETE", &del_uri(&tid, false), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (_, list) = call(&e.app, "GET", "/api/worktrees/agents", Some(ROOT), None).await;
+    assert!(j(&list)["worktrees"][0]["removed_at"].is_i64(), "{list}");
+    // A new copy works again, under a new name.
+    let (tid2, fa2) = owner_fork(&e.app, &pa).await;
+    assert_ne!(tid2, tid);
+    std::fs::write(fa2.join("new.txt"), "NEWFORK\n").unwrap();
+    let (st, resp) = call(&e.app, "POST", "/api/tools/call", Some(&ta), Some(read_call("s1", "new.txt"))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(resp.contains("NEWFORK"));
+    // A second fork while one is live is refused.
+    let (st, _) = call(&e.app, "POST", "/api/worktrees/agents/fork", Some(ROOT), Some(json!({"principal_id": pa}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+/// Guard: lease_path requires this task's own git dir, not another fork's.
+#[tokio::test]
+async fn a_fork_pointing_at_another_forks_git_data_is_refused() {
+    let e = env();
+    let (ta, pa) = agent(&e.app, "alpha", "s1", CAPS).await;
+    let (_, pb) = agent(&e.app, "beta", "s2", CAPS).await;
+    let (_, fa) = owner_fork(&e.app, &pa).await;
+    let (tb_id, _) = owner_fork(&e.app, &pb).await;
+    let other = e.ws.join(".git").join("worktrees").join(&tb_id);
+    assert!(other.is_dir());
+    std::fs::write(fa.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
+    let (st, resp) = call(&e.app, "POST", "/api/tools/call", Some(&ta), Some(read_call("s1", "shared.txt"))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+}
+
+/// Guard: host-side git on a fork (legacy list and diff) never reads the
+/// fork's own `.git`. A fork whose `.git` was replaced by another repository
+/// is reported as not inspected, and nothing from that repository is shown.
+/// (The review's race, a filter added between enumeration and use, cannot
+/// be timed in a test; it is closed because the fork's `.git` is never read.)
+#[tokio::test]
+async fn host_git_never_reads_a_replaced_dotgit() {
+    let e = env();
+    let (_, pa) = agent(&e.app, "alpha", "s1", CAPS).await;
+    let (tid, fa) = owner_fork(&e.app, &pa).await;
+    // Another repository whose HEAD has different content.
+    let evil = e.data_dir.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    git(&evil, &["init", "-q"]);
+    git(&evil, &["config", "user.email", "x@local"]);
+    git(&evil, &["config", "user.name", "X"]);
+    std::fs::write(evil.join("shared.txt"), "EVILHEADcontent\n").unwrap();
+    git(&evil, &["add", "."]);
+    git(&evil, &["commit", "-q", "-m", "evil"]);
+    std::fs::remove_file(fa.join(".git")).unwrap();
+    std::fs::rename(evil.join(".git"), fa.join(".git")).unwrap();
+    std::fs::write(fa.join("shared.txt"), "changed\n").unwrap();
+    // Control: plain git in the fork now reads the other repository.
+    let ctl = crate::sandbox::scrubbed_host_command("git").arg("-C").arg(&fa).args(["diff", "HEAD"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&ctl.stdout).contains("EVILHEADcontent"), "control: discovery reads the replaced .git");
+
+    let q: String = e
+        .ws
+        .to_string_lossy()
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) })
+        .collect();
+    let (st, resp) = call(&e.app, "GET", &format!("/api/worktrees/{}/diff?repo_path={}", tid, q), Some(ROOT), None).await;
+    assert!(!st.is_success(), "{st} {resp}");
+    assert!(!resp.contains("EVILHEADcontent"), "{resp}");
+    let (st, resp) = call(&e.app, "GET", &format!("/api/worktrees?repo_path={}", q), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(!resp.contains("EVILHEADcontent"), "{resp}");
+    let entry = j(&resp)["worktrees"].as_array().unwrap().iter().find(|w| w["task_id"] == tid.as_str()).cloned().unwrap();
+    assert!(entry["notice"].as_str().unwrap_or("").contains("not counted"), "{entry}");
+
+    // With a good .git the trusted git dir is used: diff works.
+    let (_, pb) = agent(&e.app, "beta", "s2", CAPS).await;
+    let (tb, fb) = owner_fork(&e.app, &pb).await;
+    std::fs::write(fb.join("shared.txt"), "betachange\n").unwrap();
+    let (st, resp) = call(&e.app, "GET", &format!("/api/worktrees/{}/diff?repo_path={}", tb, q), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(resp.contains("betachange"), "{resp}");
+}
+
+/// Guard: a tampered fork can still be deleted (and then re-made): a `.git`
+/// folder or link is replaced by the trusted `.git` file; a fork folder
+/// replaced by a link is removed as a link, never followed; a folder already
+/// gone is pruned. Files behind links survive.
+#[tokio::test]
+async fn tampered_or_missing_forks_can_be_deleted_and_remade() {
+    let e = env();
+    let outside = e.data_dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "KEEP\n").unwrap();
+    let (_, pa) = agent(&e.app, "alpha", "s1", CAPS).await;
+
+    // 1) .git replaced by a folder.
+    let (tid, fa) = owner_fork(&e.app, &pa).await;
+    std::fs::remove_file(fa.join(".git")).unwrap();
+    std::fs::create_dir(fa.join(".git")).unwrap();
+    std::fs::write(fa.join(".git").join("config"), "[core]\n").unwrap();
+    let (st, resp) = call(&e.app, "DELETE", &del_uri(&tid, false), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(!fa.exists());
+
+    // 2) .git replaced by a link to a folder outside.
+    let (tid, fa) = owner_fork(&e.app, &pa).await;
+    std::fs::remove_file(fa.join(".git")).unwrap();
+    make_dir_link(&fa.join(".git"), &outside);
+    let (st, resp) = call(&e.app, "DELETE", &del_uri(&tid, true), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(!fa.exists());
+    assert_eq!(std::fs::read_to_string(outside.join("keep.txt")).unwrap(), "KEEP\n", "link target untouched");
+
+    // 3) The fork folder itself replaced by a link.
+    let (tid, fa) = owner_fork(&e.app, &pa).await;
+    let parked = e.data_dir.join("parked");
+    std::fs::rename(&fa, &parked).unwrap();
+    make_dir_link(&fa, &outside);
+    let (st, resp) = call(&e.app, "DELETE", &del_uri(&tid, true), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(std::fs::symlink_metadata(&fa).is_err(), "link removed");
+    assert_eq!(std::fs::read_to_string(outside.join("keep.txt")).unwrap(), "KEEP\n", "link target untouched");
+    assert!(!e.ws.join(".git").join("worktrees").join(&tid).exists(), "pruned");
+
+    // 4) Folder already gone.
+    let (tid, fa) = owner_fork(&e.app, &pa).await;
+    std::fs::remove_dir_all(&fa).unwrap();
+    let (st, resp) = call(&e.app, "DELETE", &del_uri(&tid, false), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    // And a new copy can be made after all of that.
+    let (_, fa) = owner_fork(&e.app, &pa).await;
+    assert!(fa.join("shared.txt").exists());
 }

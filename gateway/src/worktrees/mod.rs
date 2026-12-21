@@ -56,6 +56,121 @@ fn worktrees_root(repo_path: &Path) -> PathBuf {
     repo_path.join(".harness-worktrees")
 }
 
+/// Where a host-side git command runs. For a linked worktree under
+/// `.harness-worktrees` the git dir and work tree are passed explicitly
+/// (`--git-dir=<repo>/.git/worktrees/<id> --work-tree=<wt>`), so the
+/// worktree's own `.git` (which whoever works in the worktree can replace)
+/// is never read.
+#[derive(Debug, Clone)]
+pub(crate) struct GitAt {
+    dir: PathBuf,
+    git_dir: Option<PathBuf>,
+}
+
+impl GitAt {
+    /// The repository itself (its `.git` is discovered as usual).
+    pub(crate) fn repo(dir: &Path) -> Self {
+        GitAt { dir: dir.to_path_buf(), git_dir: None }
+    }
+    fn push_location(&self, cmd: &mut Command) {
+        if let Some(g) = &self.git_dir {
+            let mut a = std::ffi::OsString::from("--git-dir=");
+            a.push(g);
+            let mut w = std::ffi::OsString::from("--work-tree=");
+            w.push(&self.dir);
+            cmd.arg(a).arg(w);
+        }
+        cmd.arg("-C").arg(&self.dir);
+    }
+}
+
+/// True for symlinks and (on Windows) junctions, which Rust reports as symlinks.
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+}
+
+/// Trusted git dir of `<repo>/.harness-worktrees/<id>`: `<repo>/.git/worktrees/<id>`
+/// (this worktree's own, by name). Requires: the root and the worktree are
+/// not links, the worktree resolves directly under the root, and its `.git`
+/// is a file whose `gitdir:` resolves to exactly that directory.
+pub(crate) fn worktree_git_at(repo_path: &Path, wt_path: &Path) -> Result<GitAt> {
+    let root = worktrees_root(repo_path);
+    let name = wt_path
+        .file_name()
+        .filter(|_| wt_path.parent() == Some(root.as_path()))
+        .ok_or_else(|| anyhow!("{} is not a folder directly in {}", wt_path.display(), root.display()))?;
+    if is_link(&root) || is_link(wt_path) {
+        return Err(anyhow!("the worktree folder goes through a link"));
+    }
+    let canon_root = std::fs::canonicalize(&root).map_err(|_| anyhow!("the worktree folder is missing"))?;
+    let canon_repo = std::fs::canonicalize(repo_path).map_err(|_| anyhow!("the workspace is missing"))?;
+    if canon_root != canon_repo.join(".harness-worktrees") {
+        return Err(anyhow!("the worktree folder does not resolve inside the workspace"));
+    }
+    let canon_wt = std::fs::canonicalize(wt_path).map_err(|_| anyhow!("the worktree is missing"))?;
+    if canon_wt.parent() != Some(canon_root.as_path()) || !canon_wt.is_dir() {
+        return Err(anyhow!("the worktree does not resolve inside the worktree folder"));
+    }
+    let admin = repo_path.join(".git").join("worktrees").join(name);
+    let canon_admin = std::fs::canonicalize(&admin).map_err(|_| anyhow!("the worktree's git data is missing"))?;
+    if canon_admin.parent() != Some(canon_repo.join(".git").join("worktrees").as_path()) {
+        return Err(anyhow!("the worktree's git data is outside this workspace"));
+    }
+    let dotgit = wt_path.join(".git");
+    let meta = std::fs::symlink_metadata(&dotgit).map_err(|_| anyhow!("the worktree has no .git file"))?;
+    if !meta.is_file() {
+        return Err(anyhow!("the worktree's .git is not a file"));
+    }
+    let text = std::fs::read_to_string(&dotgit).map_err(|_| anyhow!("the worktree's .git file is unreadable"))?;
+    let target = text
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .ok_or_else(|| anyhow!("the worktree's .git file has an unknown format"))?;
+    let target = Path::new(target);
+    let target = if target.is_absolute() { target.to_path_buf() } else { wt_path.join(target) };
+    if std::fs::canonicalize(&target).ok().as_deref() != Some(canon_admin.as_path()) {
+        return Err(anyhow!("the worktree's .git file does not point at its own git data"));
+    }
+    Ok(GitAt { dir: wt_path.to_path_buf(), git_dir: Some(admin) })
+}
+
+/// Remove a link itself, never its target (symlink to a file or folder, or a junction).
+fn remove_link(p: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
+}
+
+/// Put back the `.git` file of a worktree from trusted metadata
+/// (`<repo>/.git/worktrees/<id>`), removing whatever replaced it without
+/// following links. Only for folders directly in `.harness-worktrees` that
+/// are not links themselves and whose git data exists.
+fn restore_dotgit(repo_path: &Path, wt_path: &Path) -> Result<()> {
+    let root = worktrees_root(repo_path);
+    let name = wt_path.file_name().filter(|_| wt_path.parent() == Some(root.as_path())).ok_or_else(|| anyhow!("not a harness worktree"))?;
+    if is_link(&root) || is_link(wt_path) {
+        return Err(anyhow!("the worktree folder goes through a link"));
+    }
+    let admin = repo_path.join(".git").join("worktrees").join(name);
+    if !admin.is_dir() || is_link(&admin) {
+        return Err(anyhow!("the worktree's git data is missing"));
+    }
+    let dotgit = wt_path.join(".git");
+    if let Ok(m) = std::fs::symlink_metadata(&dotgit) {
+        if m.file_type().is_symlink() {
+            remove_link(&dotgit)?;
+        } else if m.is_dir() {
+            // Does not follow links inside (std removes links, not targets).
+            std::fs::remove_dir_all(&dotgit)?;
+        } else {
+            std::fs::remove_file(&dotgit)?;
+        }
+    }
+    let admin_abs = std::path::absolute(&admin)?;
+    let text = admin_abs.to_string_lossy().replace('\\', "/");
+    std::fs::write(&dotgit, format!("gitdir: {}\n", text))?;
+    Ok(())
+}
+
 /// The null device, as git on this platform accepts it.
 const GIT_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
@@ -118,12 +233,12 @@ fn hardened_git_overrides() -> Vec<String> {
 /// Read-only `git config` (reading config never starts a program).
 /// `Ok(None)` when no key matched; `Err` on any other failure or on output
 /// that is not UTF-8 (such a name could not be overridden reliably).
-fn git_config_read(dir: Option<&Path>, scope: &[&str], args: &[&str], env: &[(String, String)]) -> std::result::Result<Option<String>, String> {
+fn git_config_read(dir: Option<&GitAt>, scope: &[&str], args: &[&str], env: &[(String, String)]) -> std::result::Result<Option<String>, String> {
     let mut cmd = crate::sandbox::scrubbed_host_command("git");
     cmd.envs(env.iter().cloned()).arg("--no-pager");
     match dir {
         Some(d) => {
-            cmd.arg("-C").arg(d);
+            d.push_location(&mut cmd);
         }
         None => {
             cmd.current_dir(std::env::temp_dir());
@@ -196,8 +311,13 @@ fn filter_name_of(key: &str) -> Option<String> {
 /// empty, or `Err` (refuse) for anything that cannot be neutralised:
 /// config-based hooks (`hook.<name>.command`, which ignore core.hooksPath),
 /// unreadable config, or non-UTF-8 names.
+#[cfg(test)]
 fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
-    let Some(text) = git_config_read(Some(dir), &[], &["--null","--name-only", "--get-regexp", r"^(filter|hook)\."], &hardened_git_env())? else {
+    repo_filter_drivers_at(&GitAt::repo(dir))
+}
+
+fn repo_filter_drivers_at(at: &GitAt) -> std::result::Result<Vec<String>, String> {
+    let Some(text) = git_config_read(Some(at),&[], &["--null","--name-only", "--get-regexp", r"^(filter|hook)\."], &hardened_git_env())? else {
         return Ok(Vec::new());
     };
     let mut names = Vec::new();
@@ -238,10 +358,10 @@ fn filter_notice(repo_filters: &[String]) -> Option<String> {
 /// emptied (git treats an empty filter command as no filter). `ctx_dirs`
 /// must include every worktree whose config git will read (conditional
 /// includes and `config.worktree` differ per worktree).
-fn hardened_git_ctx(run_dir: &Path, ctx_dirs: &[&Path]) -> Result<(Command, Vec<String>)> {
+fn hardened_git_ctx(run: &GitAt, ctx: &[&GitAt]) -> Result<(Command, Vec<String>)> {
     let mut filters = Vec::new();
-    for d in ctx_dirs {
-        filters.extend(repo_filter_drivers(d).map_err(|e| anyhow!("Not run: {}.", e))?);
+    for d in ctx {
+        filters.extend(repo_filter_drivers_at(d).map_err(|e| anyhow!("Not run: {}.", e))?);
     }
     filters.sort();
     filters.dedup();
@@ -251,9 +371,8 @@ fn hardened_git_ctx(run_dir: &Path, ctx_dirs: &[&Path]) -> Result<(Command, Vec<
         // transport at all, so a promisor remote such as `ext::` cannot run.
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(run_dir);
+        .arg("--no-pager");
+    run.push_location(&mut cmd);
     for kv in hardened_git_overrides().into_iter().chain(global_carryover().overrides.iter().cloned()) {
         cmd.arg("-c").arg(kv);
     }
@@ -280,8 +399,8 @@ fn hardened_git_ctx(run_dir: &Path, ctx_dirs: &[&Path]) -> Result<(Command, Vec<
 
 /// `hardened_git_ctx` for a command whose config context is `dir` itself.
 /// Also used by the egress handoff file list (#37).
-pub(crate) fn hardened_git(dir: &Path) -> Result<Command> {
-    hardened_git_ctx(dir, &[dir]).map(|(c, _)| c)
+pub(crate) fn hardened_git(at: &GitAt) -> Result<Command> {
+    hardened_git_ctx(at, &[at]).map(|(c, _)| c)
 }
 
 /// Create an isolated git worktree on branch `harness/<task_id>` (T3 Code & Orca pattern).
@@ -308,7 +427,8 @@ pub fn create_worktree(
     // Two steps, so the checkout's filters are found with the new
     // worktree's own config (includeIf onbranch/gitdir, config.worktree):
     // 1) add without checkout, 2) check out inside the new worktree.
-    let (mut add, _) = hardened_git_ctx(repo_path, &[repo_path])?;
+    let repo_at = GitAt::repo(repo_path);
+    let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
     let out = add
         .args(["worktree", "add", "--no-checkout", "-b", &branch])
         .arg(&wt_path)
@@ -319,7 +439,7 @@ pub fn create_worktree(
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("git worktree add failed: {}", stderr.trim()));
     }
-    let checkout = hardened_git_ctx(&wt_path, &[repo_path, &wt_path]).and_then(|(mut c, filters)| {
+    let checkout = worktree_git_at(repo_path, &wt_path).and_then(|wt_at| hardened_git_ctx(&wt_at, &[&repo_at, &wt_at])).and_then(|(mut c, filters)| {
         let o = c.args(["reset", "--hard", "--quiet", "HEAD"]).output().context("failed to execute git reset")?;
         if o.status.success() {
             Ok(filters)
@@ -331,17 +451,17 @@ pub fn create_worktree(
         Ok(f) => f,
         Err(e) => {
             // Undo the half-made worktree; nothing was checked out.
-            if let Ok((mut rm, _)) = hardened_git_ctx(repo_path, &[repo_path]) {
+            if let Ok((mut rm, _)) = hardened_git_ctx(&repo_at, &[&repo_at]) {
                 let _ = rm.args(["worktree", "remove", "--force"]).arg(&wt_path).output();
             }
-            if let Ok((mut br, _)) = hardened_git_ctx(repo_path, &[repo_path]) {
+            if let Ok((mut br, _)) = hardened_git_ctx(&repo_at, &[&repo_at]) {
                 let _ = br.args(["branch", "-D", &branch]).output();
             }
             return Err(e);
         }
     };
 
-    let head = git_rev_parse_head(&wt_path).unwrap_or_default();
+    let head = worktree_git_at(repo_path, &wt_path).ok().and_then(|a| git_rev_parse_head(&a)).unwrap_or_default();
     Ok(WorktreeInfo {
         task_id: safe_id,
         path: wt_path.to_string_lossy().to_string(),
@@ -353,8 +473,8 @@ pub fn create_worktree(
     })
 }
 
-fn git_rev_parse_head(dir: &Path) -> Option<String> {
-    let out = hardened_git(dir).ok()?.args(["rev-parse", "--short", "HEAD"]).output().ok()?;
+fn git_rev_parse_head(at: &GitAt) -> Option<String> {
+    let out = hardened_git(at).ok()?.args(["rev-parse", "--short", "HEAD"]).output().ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -364,8 +484,8 @@ fn git_rev_parse_head(dir: &Path) -> Option<String> {
 
 /// Changed-file count and the filter notice, or `Err` with the reason the
 /// worktree was not inspected.
-fn git_dirty_count(dir: &Path) -> std::result::Result<(usize, Option<String>), String> {
-    let (mut cmd, filters) = hardened_git_ctx(dir, &[dir]).map_err(|e| e.to_string())?;
+fn git_dirty_count(at: &GitAt) -> std::result::Result<(usize, Option<String>), String> {
+    let (mut cmd, filters) = hardened_git_ctx(at, &[at]).map_err(|e| e.to_string())?;
     let o = cmd.args(["status", "--porcelain", "--ignore-submodules=all"]).output().map_err(|e| e.to_string())?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
@@ -376,7 +496,7 @@ fn git_dirty_count(dir: &Path) -> std::result::Result<(usize, Option<String>), S
 
 /// List all active git worktrees for `repo_path`.
 pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
-    let out = hardened_git(repo_path)?
+    let out = hardened_git(&GitAt::repo(repo_path))?
         .args(["worktree", "list", "--porcelain"])
         .output()
         .context("failed to execute git worktree list")?;
@@ -405,7 +525,21 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "main".to_string());
-            let (dirty_files, notice) = match git_dirty_count(&pb) {
+            // The main worktree is the repository; any other is inspected only
+            // if it is a harness worktree whose .git file checks out, and then
+            // with its trusted git dir (never its own .git).
+            let at = if is_main {
+                Ok(GitAt::repo(repo_path))
+            } else {
+                let candidate = worktrees_root(repo_path).join(&task_id);
+                let same = matches!((std::fs::canonicalize(&pb), std::fs::canonicalize(&candidate)), (Ok(a), Ok(b)) if a == b);
+                if same {
+                    worktree_git_at(repo_path, &candidate).map_err(|e| e.to_string())
+                } else {
+                    Err("it is not in this workspace's .harness-worktrees folder".to_string())
+                }
+            };
+            let (dirty_files, notice) = match at.and_then(|a| git_dirty_count(&a)) {
                 Ok(v) => v,
                 Err(e) => (0, Some(format!("Changed files were not counted: {}", e))),
             };
@@ -446,7 +580,8 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
     if !wt_path.exists() {
         return Err(anyhow!("Worktree '{}' not found", safe_id));
     }
-    let git = || hardened_git_ctx(&wt_path, &[&wt_path]);
+    let wt_at = worktree_git_at(repo_path, &wt_path).map_err(|e| anyhow!("Worktree '{}' was not inspected: {}.", safe_id, e))?;
+    let git = || hardened_git_ctx(&wt_at, &[&wt_at]);
 
     let stat_out = git()?
         .0
@@ -486,28 +621,56 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
 pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<()> {
     let safe_id = sanitize_task_id(task_id)?;
     let wt_path = worktrees_root(repo_path).join(&safe_id);
-    // `worktree remove` checks the target worktree for changes (running its
-    // clean filters), so its config is read in the target's context too.
-    let ctx: Vec<&Path> = if wt_path.exists() { vec![repo_path, &wt_path] } else { vec![repo_path] };
-    let (mut cmd, _) = hardened_git_ctx(repo_path, &ctx)?;
-    cmd.args(["worktree", "remove"]);
-    if force {
-        cmd.arg("--force");
+    let repo_at = GitAt::repo(repo_path);
+    let admin = repo_path.join(".git").join("worktrees").join(&safe_id);
+    let present = std::fs::symlink_metadata(&wt_path).is_ok();
+    if !present && !admin.exists() {
+        return Err(anyhow!("Worktree '{}' not found", safe_id));
     }
-    cmd.arg(&wt_path);
+    if present && (is_link(&worktrees_root(repo_path)) || is_link(&wt_path)) {
+        // A link put in place of the worktree: remove the link itself
+        // (never its target); `prune` below forgets the worktree.
+        if is_link(&worktrees_root(repo_path)) {
+            return Err(anyhow!("{} is a link; remove it by hand. Nothing was removed.", worktrees_root(repo_path).display()));
+        }
+        remove_link(&wt_path).context("could not remove the link")?;
+    } else if present {
+        // If its .git was replaced, put the trusted one back first: git
+        // refuses to remove a worktree whose .git does not match, and the
+        // worktree's own .git must never be read.
+        let wt_at = match worktree_git_at(repo_path, &wt_path) {
+            Ok(a) => a,
+            Err(_) => {
+                restore_dotgit(repo_path, &wt_path).context("could not restore the worktree's .git file")?;
+                worktree_git_at(repo_path, &wt_path)?
+            }
+        };
+        // `worktree remove` checks the target worktree for changes (running
+        // its clean filters), so its config is read in its context too.
+        let (mut cmd, _) = hardened_git_ctx(&repo_at, &[&repo_at, &wt_at])?;
+        cmd.args(["worktree", "remove"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.arg(&wt_path);
 
-    let out = cmd.output().context("failed to execute git worktree remove")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "git worktree remove failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let out = cmd.output().context("failed to execute git worktree remove")?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "git worktree remove failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
     }
+    // Folder already gone (or a link removed above): prune forgets it.
 
-    let _ = hardened_git(repo_path)?.args(["worktree", "prune"]).output();
+    let _ = hardened_git(&repo_at)?.args(["worktree", "prune"]).output();
+    if admin.exists() {
+        return Err(anyhow!("git still lists worktree '{}' after pruning", safe_id));
+    }
 
     let branch = format!("harness/{}", safe_id);
-    let _ = hardened_git(repo_path)?
+    let _ = hardened_git(&repo_at)?
         .args(["branch", if force { "-D" } else { "-d" }, &branch])
         .output();
 
