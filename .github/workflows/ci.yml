@@ -120,6 +120,18 @@ jobs:
           "probe DACL: $((Get-Acl $f).Sddl)"
           icacls $f /grant '*S-1-1-0:(R)'
           "icacls rewrite exit code: $LASTEXITCODE (0 = this account can override the deny)"
+          # How long Windows PowerShell takes to start with the full env and
+          # with only the gateway's scrubbed allowlist (the SAPI voice tests
+          # time out at 30-60 s on this runner).
+          $keep = 'PATH','PATHEXT','SYSTEMROOT','SYSTEMDRIVE','WINDIR','COMSPEC','TEMP','TMP','HOME','USERPROFILE','HOMEDRIVE','HOMEPATH','APPDATA','LOCALAPPDATA','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','OS','USER','USERNAME','LOGNAME','LANG','LC_ALL','LC_CTYPE','TERM'
+          foreach ($scrub in $false, $true) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -NonInteractive -Command "Write-Output hi"'
+            $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardInput = $true
+            if ($scrub) { foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($keep -notcontains $k.ToUpper()) { $psi.EnvironmentVariables.Remove($k) } } }
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
+            $done = $p.WaitForExit(90000); if (-not $done) { $p.Kill() }
+            "powershell start, scrubbed env=$scrub : finished=$done in $($sw.ElapsedMilliseconds) ms, out=$($p.StandardOutput.ReadToEnd().Trim())"
+          }
           $global:LASTEXITCODE = 0
 
       - name: Sandbox evidence (must run, never skip)

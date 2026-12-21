@@ -1973,8 +1973,17 @@ mod tests {
         scope.simulate_crash();
 
         let entry = journal.join(format!("{}.run", p));
+        let before = dacl_sddl(&stuck);
+        let owner = std::process::Command::new("icacls").arg(&stuck).output().map(|o| text(&o.stdout)).unwrap_or_default();
         let log = recover_stale_runs(&journal);
-        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))), "{:?}", log);
+        assert!(
+            log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))),
+            "{:?}\nstuck DACL before recovery: {:?}\nafter: {:?}\nicacls before: {}",
+            log,
+            before,
+            dacl_sddl(&stuck),
+            owner
+        );
         assert!(entry.exists(), "journal entry removed although an entry for the SID remains");
         let c = AppContainer::derive(&p).unwrap();
         assert_eq!(c.items_with_sid(&f.ws), vec![stuck.clone()]);
@@ -2105,7 +2114,13 @@ mod tests {
             // Diagnostics for the failure report: can the container open
             // the NUL device at all (git opens /dev/null, i.e. NUL, at start)?
             let mut probes = Vec::new();
-            for parts in [["cmd.exe", "/D", "/C", "type nul"], ["cmd.exe", "/D", "/C", "echo x> nul"]] {
+            for parts in [
+                ["cmd.exe", "/D", "/C", "type nul"],
+                ["cmd.exe", "/D", "/C", "echo x> nul"],
+                ["cmd.exe", "/D", "/C", r"echo x> \\.\nul"],
+                ["cmd.exe", "/D", "/C", r"echo x> \\?\GLOBALROOT\Device\Null"],
+                ["cmd.exe", "/D", "/C", "echo x> con"],
+            ] {
                 let p = new_profile();
                 let o = run(&p, SandboxMode::ReadOnly, &f.ws, &parts);
                 probes.push(format!("{:?} -> {:?} {}", parts, o.exit_code, text(&o.stderr).trim()));

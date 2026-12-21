@@ -1230,7 +1230,10 @@ fn build_isolated_command(
             // The gateway data dir (auth token, database) is denied even if
             // it is outside /Users; the workspace is re-allowed below.
             profile.push_str(&seatbelt_protected_rules());
-            profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", ws));
+            // `file-read-data` is named explicitly: the deny above names it,
+            // and on macOS 15 (CI) the `file-read*` wildcard alone did not
+            // re-allow reading files in a workspace under /private/var/folders.
+            profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
                 profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
             }
