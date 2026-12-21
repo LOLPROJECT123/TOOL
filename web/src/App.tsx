@@ -18,6 +18,7 @@ import { EvalArenaView, TeamsAndRouterView } from './components/Phase2Views';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
+import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -1511,6 +1512,7 @@ export default function App() {
               </div>
               <TerminalAndSecurityView activeSessionId={activeSessionId} />
               <OpenSpecPanel activeSessionId={activeSessionId} />
+              <CuratedMemoryPanel activeSessionId={activeSessionId} />
             </div>
           </div>
         )}
