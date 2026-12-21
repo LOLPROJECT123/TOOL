@@ -118,6 +118,22 @@ pub enum ApprovalOutcome {
     LockedOut { retry_after_secs: i64 },
 }
 
+/// Result of an agent trying to use an owner-approved approval by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantOutcome {
+    /// Used up now; `decided_by` is the owner who approved it.
+    Consumed { decided_by: String },
+    NotFound,
+    /// The owner has not decided yet.
+    Pending,
+    Denied,
+    Expired,
+    /// Already used once (approvals are single-use).
+    AlreadyUsed,
+    /// Issued for a different session or action.
+    Mismatch,
+}
+
 /// What an approval must have been issued for, for a redemption to count.
 #[derive(Debug, Clone, Copy)]
 pub struct ApprovalBinding<'a> {
@@ -431,6 +447,33 @@ impl Database {
         if !has_hash {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN action_hash TEXT;")?;
         }
+        // Server-identity: an owner-approved approval is consumed exactly
+        // once by the agent that requested it (see `consume_granted_approval`).
+        let has_consumed: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'consumed_at'")?
+            .exists([])?;
+        if !has_consumed {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")?;
+        }
+        // Approvals are bound to the server-derived requester (part of the
+        // action hash since "approval-v2"). Rows from before cannot be
+        // matched to a requester, so on upgrade they fail closed: pending
+        // ones are expired (ask again), and approved ones are marked used
+        // (an older build ran them when the code was entered).
+        let has_requested_by: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'")?
+            .exists([])?;
+        if !has_requested_by {
+            conn.execute_batch(
+                "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+                 UPDATE approvals SET status = 'expired' WHERE status = 'pending';",
+            )?;
+            conn.execute(
+                "UPDATE approvals SET consumed_at = ?1 WHERE status = 'approved' AND consumed_at IS NULL",
+                params![Utc::now().to_rfc3339()],
+            )?;
+        }
+        crate::principal::migrate(&conn)?;
         model_files::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
@@ -1126,15 +1169,29 @@ impl Database {
         code: &str,
         expires_at: &str,
     ) -> Result<serde_json::Value> {
+        self.create_approval_row(session_id, action_summary, action_hash, risk_level, code, expires_at, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_approval_row(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        code: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let action_summary = crate::sandbox::redact_persisted(action_summary);
         let action_summary = action_summary.as_str();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8)",
-            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash],
+            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash, requested_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8, ?9)",
+            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash, requested_by],
         )?;
         // The secret code is deliberately NOT in the returned value: callers
         // hand this record back to requesters. The owner reads codes only
@@ -1146,6 +1203,7 @@ impl Database {
             "risk_level": risk_level,
             "status": "pending",
             "decided_by": null,
+            "requested_by": requested_by,
             "expires_at": expires_at,
             "created_at": now
         }))
@@ -1175,6 +1233,33 @@ impl Database {
         risk_level: &str,
         expires_at: &str,
     ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, None)
+    }
+
+    /// `create_pending_bound_approval` that also records the server-derived
+    /// requester (`owner` / `agent:<id>`, shown in `list_approvals` and the
+    /// inbox). The binding itself is the action hash, which includes it.
+    pub fn create_pending_requested_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: &str,
+    ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, Some(requested_by))
+    }
+
+    fn create_pending_inner(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(serde_json::Value, String)> {
         let code = {
             let conn = self.conn.lock().unwrap();
             let mut code = new_approval_code();
@@ -1191,8 +1276,15 @@ impl Database {
             }
             code
         };
-        let public =
-            self.create_bound_approval(session_id, action_summary, action_hash, risk_level, &code, expires_at)?;
+        let public = self.create_approval_row(
+            session_id,
+            action_summary,
+            action_hash,
+            risk_level,
+            &code,
+            expires_at,
+            requested_by,
+        )?;
         Ok((public, code))
     }
 
@@ -1207,9 +1299,11 @@ impl Database {
     /// unexpired code is recorded. Once `APPROVAL_MAX_FAILED_ATTEMPTS`
     /// failures fall inside the last `APPROVAL_LOCKOUT_WINDOW_SECS`, all
     /// redemption (approve AND deny, correct code or not) is refused until
-    /// the window slides past them. The counter is global, not per caller:
-    /// the gateway cannot tell owner from requester (they share one bearer
-    /// token), so a requester can deliberately lock the owner out. The lock
+    /// the window slides past them. The counter is global, not per caller.
+    /// Agent principals cannot submit codes at all (the auth middleware
+    /// refuses them, see `crate::principal`), so only owner principals and
+    /// in-process callers reach this; before server-derived identity a
+    /// requester sharing the owner's token could lock the owner out. The lock
     /// is NOT bounded to one window: attempts made while locked are refused
     /// without being counted, but as soon as the oldest failure ages out the
     /// count drops below the threshold and a single junk guess re-locks it.
@@ -1329,10 +1423,13 @@ impl Database {
         }
 
         // `status = 'pending'` in the WHERE keeps this single-use even if
-        // two redemptions race.
+        // two redemptions race. Redeeming a code inside the sandbox (hash
+        // binding) uses the approval up on the spot, so it is also marked
+        // consumed and can never be used again by approval id.
+        let consumed_at: Option<String> = hash_binding.map(|_| now.to_rfc3339());
         let changed = conn.execute(
-            "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3 AND status = 'pending'",
-            params![decision, decided_by, id],
+            "UPDATE approvals SET status = ?1, decided_by = ?2, consumed_at = ?4 WHERE id = ?3 AND status = 'pending'",
+            params![decision, decided_by, id, consumed_at],
         )?;
         if changed == 0 {
             return record_failure(&conn);
@@ -1350,7 +1447,7 @@ impl Database {
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at, requested_by
              FROM approvals ORDER BY created_at DESC LIMIT 50",
         )?;
         let rows = stmt
@@ -1364,11 +1461,100 @@ impl Database {
                     "status": r.get::<_, String>(5)?,
                     "decided_by": r.get::<_, Option<String>>(6)?,
                     "expires_at": r.get::<_, String>(7)?,
-                    "created_at": r.get::<_, String>(8)?
+                    "created_at": r.get::<_, String>(8)?,
+                    "consumed_at": r.get::<_, Option<String>>(9)?,
+                    // Server-derived requester the approval is bound to
+                    // (`owner` / `agent:<id>`); null for approvals not made
+                    // by the tool sandbox.
+                    "requested_by": r.get::<_, Option<String>>(10)?
                 }))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Pending, unexpired approvals for one session (flood limit for agents).
+    pub fn count_open_approvals(&self, session_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = conn.prepare("SELECT expires_at FROM approvals WHERE session_id = ?1 AND status = 'pending'")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut n = 0;
+        for exp in rows {
+            let open = chrono::DateTime::parse_from_rfc3339(&exp?)
+                .map(|e| now <= e.with_timezone(&Utc))
+                .unwrap_or(false);
+            if open {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Use up an approval the OWNER has already approved, by its public id.
+    ///
+    /// This is how agents run an approved action: they never see or send the
+    /// secret code. The approval must be `approved` (not pending, denied or
+    /// expired), not yet consumed, unexpired, and issued for exactly this
+    /// session and SHA-256 action hash. Expiry is judged in Rust (stored
+    /// RFC 3339 text does not compare reliably in SQL); the final UPDATE then
+    /// repeats status, consumed_at, session and hash and pins `expires_at`
+    /// to the exact value just judged unexpired, so two racing requests (in
+    /// this process or another one on the same database) cannot both consume
+    /// it, and a row whose expiry was changed in between is not consumed.
+    pub fn consume_granted_approval(
+        &self,
+        approval_id: &str,
+        session_id: &str,
+        action_hash: &str,
+    ) -> Result<GrantOutcome> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let row: Option<(String, String, Option<String>, String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT status, session_id, action_hash, expires_at, consumed_at, decided_by FROM approvals WHERE id = ?1",
+                params![approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        let Some((status, sid, hash, expires_at, consumed_at, decided_by)) = row else {
+            return Ok(GrantOutcome::NotFound);
+        };
+        if consumed_at.is_some() {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        if sid != session_id || hash.as_deref() != Some(action_hash) {
+            return Ok(GrantOutcome::Mismatch);
+        }
+        let expired = match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+            Ok(exp) => now > exp.with_timezone(&Utc),
+            Err(_) => true,
+        };
+        if expired {
+            return Ok(GrantOutcome::Expired);
+        }
+        match status.as_str() {
+            "approved" => {}
+            "pending" => return Ok(GrantOutcome::Pending),
+            "denied" => return Ok(GrantOutcome::Denied),
+            _ => return Ok(GrantOutcome::Expired),
+        }
+        let changed = conn.execute(
+            "UPDATE approvals SET consumed_at = ?1
+             WHERE id = ?2 AND status = 'approved' AND consumed_at IS NULL AND session_id = ?3 AND action_hash = ?4 AND expires_at = ?5",
+            params![now.to_rfc3339(), approval_id, session_id, action_hash, expires_at],
+        )?;
+        if changed != 1 {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        Ok(GrantOutcome::Consumed { decided_by: decided_by.unwrap_or_else(|| "owner".into()) })
+    }
+
+    /// Run `f` with the database connection held (for modules that own
+    /// their own tables, such as `crate::principal`).
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
     }
 
     pub fn record_audit(

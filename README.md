@@ -47,16 +47,24 @@ cd gateway
 # export OPENROUTER_API_KEY="sk-or-v1-..."
 cargo run --release
 ```
-Then open **http://127.0.0.1:7700** in your browser.
+On first start the gateway prints a sign-in link (`http://127.0.0.1:7700/#pair=...`); open it in your browser on this computer. After that it does not print one again; run `harnessd pair` whenever you need a new link.
 
-### Authentication (per-install token)
-Every `/api` and `/v1` route requires a per-install bearer token — loopback alone is not authentication, since any website could otherwise POST to `127.0.0.1:7700`. On first run the gateway generates a token, stores it in `<data_dir>/auth-token` (mode 0600), and prints it once. The local web UI fetches it automatically via loopback-only `GET /api/auth/bootstrap`. For scripts/CLI:
+### Sign-in: owner, browser and agents
+Every `/api` and `/v1` route requires a bearer token — loopback alone is not authentication, since any website could otherwise POST to `127.0.0.1:7700`. The gateway decides who is calling from the token, never from the request body.
+
+- **Browser (owner):** on first start (while no browser is signed in) the gateway prints a one-time sign-in link. Opening it in a browser on this computer signs that browser in as the owner (the link works once, for 10 minutes; requests from other machines are refused). Later starts only say to run `harnessd pair`. Lost the sign-in (cleared browser data, new browser, expired after 30 days)? Run `harnessd pair` (or `cargo run --release -- pair`) and open the new link; it works even if another browser is still signed in. Signed-in browsers can be removed with `DELETE /api/principals/<id>`. Too many attempts with wrong links make the gateway refuse unknown links for up to 10 minutes; a fresh link from `harnessd pair` still works.
+- **Approvals are tied to who asked:** an approval can only be used by the same requester (the owner, or the same agent) in the same chat session for the same action. The approvals list and inbox show who asked.
+- **Scripts/CLI (owner):** the owner token lives in `<data_dir>/auth-token` (mode 0600). It is never printed and never handed out over HTTP.
 
 ```bash
 export HARNESS_TOKEN="$(cat ~/.local/share/harness/auth-token)"   # path varies by OS/data dir
 curl -H "Authorization: Bearer $HARNESS_TOKEN" http://127.0.0.1:7700/api/health
 # or pin your own token:  HARNESS_TOKEN=... cargo run --release
 ```
+
+- **Agents:** the owner issues each agent its own token for one chat session (`POST /api/principals/agents`). Agent tokens can only run tools and sandbox commands in that session and post inbox cards; they cannot see or decide approvals, secrets, settings or keys. When an action needs approval, the agent gets an approval id, you approve it, and the agent's next identical request runs it once.
+
+Limits: a program running as your own OS user can read `<data_dir>/auth-token` and the database, so this protects you from agents that only hold their own token and from commands in the sandbox (which cannot read the data folder), not from an unsandboxed program running as you.
 
 State-changing requests with a foreign `Origin`/`Referer` are rejected (CSRF defense), and CORS is limited to the gateway UI and Vite dev origins.
 

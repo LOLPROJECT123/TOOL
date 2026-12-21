@@ -1,0 +1,812 @@
+//! Server-derived identity: who is calling, decided by the gateway from the
+//! bearer token, never from the request body.
+//!
+//! Before this module every caller shared one bearer token and said who it
+//! was in the body (`actor`, `approver`, `decided_by`, `source_trust`), so
+//! access checks and approvals could not tell the owner from an agent.
+//!
+//! Principals:
+//! - `Owner`: the root token (`HARNESS_TOKEN` or `<data_dir>/auth-token`,
+//!   for the CLI and scripts) or an owner session minted by redeeming a
+//!   one-time pairing code (the web UI). Owner sessions can be revoked.
+//! - `Agent`: a token the owner issues for one agent in one chat session,
+//!   with capabilities, a sandbox-mode ceiling and an expiry. Agents reach
+//!   only a short deny-by-default allowlist of routes (`AGENT_ROUTES`), and
+//!   their identity fields in the body are replaced by the server.
+//!
+//! The database stores only the SHA-256 of each issued token and pairing
+//! code. The raw token is returned once, at issue time.
+//!
+//! Limits (stated plainly): a process running as the same OS user can read
+//! `<data_dir>/auth-token` (the root owner token) and the database, so this
+//! separates agents the gateway launches or hands a token to; it does not
+//! contain an unconfined program running as you. Tool commands run in the OS
+//! sandbox, which cannot read the data dir (see `sandbox::register_protected_dir`).
+
+use crate::db::Database;
+use crate::sandbox::SandboxMode;
+use anyhow::{anyhow, Result};
+use axum::{
+    extract::{FromRequestParts, Path, State},
+    http::{request::Parts, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// Owner sessions (web UI after pairing) last 30 days unless revoked.
+pub const OWNER_SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
+/// A pairing code works once, within 10 minutes.
+pub const PAIRING_TTL_SECS: i64 = 10 * 60;
+/// A pairing code is `<32 hex id><64 hex secret>`. The id names the code
+/// (so wrong guesses can be counted per code); the secret proves it.
+pub const PAIRING_ID_LEN: usize = 32;
+pub const PAIRING_CODE_LEN: usize = 96;
+/// Wrong secrets for one live code before that code is burned.
+pub const PAIRING_MAX_FAILED_PER_CODE: i64 = 5;
+/// Attempts naming no live code (unknown, used, expired or malformed)
+/// allowed per window before such attempts are refused unchecked.
+pub const PAIRING_MAX_FAILED_GLOBAL: i64 = 20;
+pub const PAIRING_FAILURE_WINDOW_SECS: i64 = 10 * 60;
+/// Agent tokens: 60 minutes by default, at most 7 days.
+pub const AGENT_DEFAULT_TTL_MINUTES: i64 = 60;
+pub const AGENT_MAX_TTL_MINUTES: i64 = 7 * 24 * 60;
+/// Most open inbox cards an agent's chat session may have waiting at once.
+pub const MAX_OPEN_AGENT_CARDS: usize = 10;
+
+/// What an agent token may do. Each allowlisted agent route needs one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cap {
+    #[serde(rename = "tools.call")]
+    ToolsCall,
+    #[serde(rename = "sandbox.exec")]
+    SandboxExec,
+    #[serde(rename = "inbox.cards")]
+    InboxCards,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnerPrincipal {
+    /// `None` for the root token; the principal id for an owner session.
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentPrincipal {
+    /// Principal id (used to revoke).
+    pub id: String,
+    pub agent_id: String,
+    /// The one chat session this token may act in.
+    pub session_id: String,
+    pub caps: Vec<Cap>,
+    pub max_sandbox_mode: SandboxMode,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Principal {
+    Owner(OwnerPrincipal),
+    Agent(AgentPrincipal),
+}
+
+impl Principal {
+    /// Server-derived name written to audit rows and `decided_by`.
+    pub fn label(&self) -> String {
+        match self {
+            Principal::Owner(o) => match &o.session_id {
+                None => "owner".into(),
+                Some(id) => format!("owner:{}", id.chars().take(8).collect::<String>()),
+            },
+            Principal::Agent(a) => format!("agent:{}", a.agent_id),
+        }
+    }
+    /// Server-derived requester an approval is bound to (part of the
+    /// approval action hash, shown in `list_approvals`). Stable across
+    /// tokens: every owner credential (root token or any paired browser) is
+    /// `owner`, so an owner who re-pairs can still use their approvals; an
+    /// agent is `agent:<agent_id>`, so a re-issued token for the same agent
+    /// keeps its approvals and a different agent in the same session cannot
+    /// use them.
+    pub fn binding_actor(&self) -> String {
+        match self {
+            Principal::Owner(_) => "owner".into(),
+            Principal::Agent(a) => format!("agent:{}", a.agent_id),
+        }
+    }
+    pub fn is_owner(&self) -> bool {
+        matches!(self, Principal::Owner(_))
+    }
+    /// For handlers of other PRs that need the agent's scope.
+    #[allow(dead_code)]
+    pub fn as_agent(&self) -> Option<&AgentPrincipal> {
+        match self {
+            Principal::Agent(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+fn now_unix() -> i64 {
+    Utc::now().timestamp()
+}
+
+pub fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// 244 random bits (two v4 UUIDs, OS CSPRNG) as hex.
+fn random_hex() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+fn mode_rank(m: &SandboxMode) -> u8 {
+    match m {
+        SandboxMode::ReadOnly => 0,
+        SandboxMode::WorkspaceWrite => 1,
+        SandboxMode::Container => 2,
+    }
+}
+
+fn mode_str(m: &SandboxMode) -> &'static str {
+    match m {
+        SandboxMode::ReadOnly => "read_only",
+        SandboxMode::WorkspaceWrite => "workspace_write",
+        SandboxMode::Container => "container",
+    }
+}
+
+fn parse_mode(s: &str) -> Option<SandboxMode> {
+    serde_json::from_value(Value::String(s.to_string())).ok()
+}
+
+/// Called from `Database::migrate`.
+pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        r#"
+        -- Issued tokens. Only the SHA-256 of a token is stored.
+        CREATE TABLE IF NOT EXISTS principals (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('owner_session', 'agent')),
+            token_sha256 TEXT NOT NULL UNIQUE,
+            agent_id TEXT,
+            session_id TEXT,
+            caps_json TEXT NOT NULL DEFAULT '[]',
+            max_sandbox_mode TEXT,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            revoked_at INTEGER
+        );
+        -- One-time pairing codes for the web UI. Only the SHA-256 is stored.
+        CREATE TABLE IF NOT EXISTS pairing_codes (
+            code_sha256 TEXT PRIMARY KEY,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            consumed_at INTEGER
+        );
+        -- Pairing attempts that named no live code (rate limit).
+        CREATE TABLE IF NOT EXISTS pairing_failures (
+            at_unix INTEGER NOT NULL
+        );
+        "#,
+    )?;
+    // Per-code id and wrong-secret counter. Codes minted before these
+    // columns existed have no id and can no longer be redeemed (they
+    // expire within 10 minutes anyway).
+    for (col, ddl) in [
+        ("code_id", "ALTER TABLE pairing_codes ADD COLUMN code_id TEXT"),
+        ("failed_attempts", "ALTER TABLE pairing_codes ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('pairing_codes') WHERE name = ?1")?
+            .exists(params![col])?;
+        if !has {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS pairing_codes_id ON pairing_codes(code_id);")
+}
+
+/// Constant-time comparison (same as `auth::token_matches`).
+fn ct_eq(a: &str, b: &str) -> bool {
+    crate::auth::token_matches(a, b)
+}
+
+/// Who presented `token`? `None` means unknown, revoked or expired (401).
+pub fn resolve(db: &Database, root_token: &str, token: &str) -> Option<Principal> {
+    if token.is_empty() {
+        return None;
+    }
+    if ct_eq(token, root_token) {
+        return Some(Principal::Owner(OwnerPrincipal { session_id: None }));
+    }
+    let hash = sha256_hex(token);
+    let now = now_unix();
+    type Row = (String, String, Option<String>, Option<String>, String, Option<String>, i64, Option<i64>);
+    let row: Option<Row> = db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, expires_at, revoked_at
+                 FROM principals WHERE token_sha256 = ?1",
+                params![hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .optional()?)
+        })
+        .ok()
+        .flatten();
+    let (id, kind, agent_id, session_id, caps_json, max_mode, expires_at, revoked_at) = row?;
+    if revoked_at.is_some() || expires_at <= now {
+        return None;
+    }
+    match kind.as_str() {
+        "owner_session" => Some(Principal::Owner(OwnerPrincipal { session_id: Some(id) })),
+        "agent" => {
+            let caps: Vec<Cap> = serde_json::from_str(&caps_json).ok()?;
+            Some(Principal::Agent(AgentPrincipal {
+                id,
+                agent_id: agent_id?,
+                session_id: session_id?,
+                caps,
+                // Unknown mode in storage: fail closed to read-only.
+                max_sandbox_mode: max_mode.as_deref().and_then(parse_mode).unwrap_or(SandboxMode::ReadOnly),
+                expires_at,
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueAgent {
+    pub agent_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub caps: Vec<Cap>,
+    pub max_sandbox_mode: Option<SandboxMode>,
+    pub ttl_minutes: Option<i64>,
+}
+
+fn valid_label(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+/// Issue an agent token. Returns the principal and the raw token, which is
+/// shown once and never stored.
+pub fn issue_agent(db: &Database, req: &IssueAgent) -> Result<(AgentPrincipal, String)> {
+    if !valid_label(&req.agent_id, 64) {
+        return Err(anyhow!("agent_id must be 1-64 characters: letters, digits, '-', '_', '.', ':'."));
+    }
+    if !valid_label(&req.session_id, 128) {
+        return Err(anyhow!("session_id must be 1-128 characters: letters, digits, '-', '_', '.', ':'."));
+    }
+    let ttl = req.ttl_minutes.unwrap_or(AGENT_DEFAULT_TTL_MINUTES).clamp(1, AGENT_MAX_TTL_MINUTES);
+    let mut caps = req.caps.clone();
+    caps.dedup();
+    let max_mode = req.max_sandbox_mode.clone().unwrap_or(SandboxMode::ReadOnly);
+    let token = format!("hpa_{}", random_hex());
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    let expires_at = now + ttl * 60;
+    let caps_json = serde_json::to_string(&caps)?;
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO principals (id, kind, token_sha256, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at)
+             VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, sha256_hex(&token), req.agent_id, req.session_id, caps_json, mode_str(&max_mode), now, expires_at],
+        )?;
+        Ok(())
+    })?;
+    Ok((
+        AgentPrincipal {
+            id,
+            agent_id: req.agent_id.clone(),
+            session_id: req.session_id.clone(),
+            caps,
+            max_sandbox_mode: max_mode,
+            expires_at,
+        },
+        token,
+    ))
+}
+
+/// Issue a revocable owner session. Returns (id, raw token, expires_at).
+pub fn issue_owner_session(db: &Database) -> Result<(String, String, i64)> {
+    let token = format!("hpo_{}", random_hex());
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    let expires_at = now + OWNER_SESSION_TTL_SECS;
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO principals (id, kind, token_sha256, created_at, expires_at) VALUES (?1, 'owner_session', ?2, ?3, ?4)",
+            params![id, sha256_hex(&token), now, expires_at],
+        )?;
+        Ok(())
+    })?;
+    Ok((id, token, expires_at))
+}
+
+/// Revoke an agent token or owner session. True if it was active.
+pub fn revoke(db: &Database, id: &str) -> Result<bool> {
+    let now = now_unix();
+    db.with_conn(|c| {
+        Ok(c.execute(
+            "UPDATE principals SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![now, id],
+        )? == 1)
+    })
+}
+
+/// Issued principals, newest first, without any token material.
+pub fn list(db: &Database) -> Result<Vec<Value>> {
+    let now = now_unix();
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at, revoked_at
+             FROM principals ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let caps: String = r.get(4)?;
+                let expires_at: i64 = r.get(7)?;
+                let revoked_at: Option<i64> = r.get(8)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "agent_id": r.get::<_, Option<String>>(2)?,
+                    "session_id": r.get::<_, Option<String>>(3)?,
+                    "caps": serde_json::from_str::<Value>(&caps).unwrap_or(Value::Null),
+                    "max_sandbox_mode": r.get::<_, Option<String>>(5)?,
+                    "created_at": r.get::<_, i64>(6)?,
+                    "expires_at": expires_at,
+                    "revoked_at": revoked_at,
+                    "active": revoked_at.is_none() && expires_at > now,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+/// Mint a one-time pairing code (printed on first start and by
+/// `harnessd pair`). Returns (raw code, expires_at). The code is
+/// `<32 hex id><64 hex secret>`; only its SHA-256 and the id are stored.
+pub fn mint_pairing_code(db: &Database) -> Result<(String, i64)> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let code = format!("{}{}", id, random_hex());
+    debug_assert_eq!(code.len(), PAIRING_CODE_LEN);
+    let now = now_unix();
+    let expires_at = now + PAIRING_TTL_SECS;
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO pairing_codes (code_sha256, code_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![sha256_hex(&code), id, now, expires_at],
+        )?;
+        // Housekeeping: forget codes that can no longer be used.
+        c.execute("DELETE FROM pairing_codes WHERE expires_at < ?1", params![now - 86_400])?;
+        Ok(())
+    })?;
+    Ok((code, expires_at))
+}
+
+/// True if at least one paired browser (owner session) is still signed in.
+pub fn has_active_owner_session(db: &Database) -> Result<bool> {
+    let now = now_unix();
+    db.with_conn(|c| {
+        Ok(c
+            .prepare("SELECT 1 FROM principals WHERE kind = 'owner_session' AND revoked_at IS NULL AND expires_at > ?1")?
+            .exists(params![now])?)
+    })
+}
+
+/// At gateway start: a pairing code only on first run, i.e. while no
+/// browser is signed in as the owner. Otherwise `None`: the owner runs
+/// `harnessd pair` for a link (that also works after losing a session).
+pub fn startup_pairing_code(db: &Database) -> Result<Option<(String, i64)>> {
+    if has_active_owner_session(db)? {
+        return Ok(None);
+    }
+    mint_pairing_code(db).map(Some)
+}
+
+/// Result of `POST /api/auth/pair`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairOutcome {
+    /// New owner session: (principal id, raw token, expires_at).
+    Paired(String, String, i64),
+    /// Unknown, already used, expired, malformed or wrong secret.
+    Invalid,
+    /// Too many attempts naming no live code; refused without checking.
+    RateLimited { retry_after_secs: i64 },
+}
+
+/// Redeem a pairing code once for a new owner session.
+///
+/// Rate limits (neither can be reset over HTTP; both are counted in the
+/// database by the gateway itself):
+/// - Per code: after `PAIRING_MAX_FAILED_PER_CODE` wrong secrets for a live
+///   code id, that code is burned.
+/// - Global: attempts that name no live code are recorded; once
+///   `PAIRING_MAX_FAILED_GLOBAL` fall inside `PAIRING_FAILURE_WINDOW_SECS`,
+///   such attempts are refused unchecked (and not counted) until the oldest
+///   ages out. An attempt whose id names a live code is always checked, so
+///   this limit cannot lock the owner out: a fresh link from `harnessd pair`
+///   carries a fresh 128-bit id that only the owner's terminal has seen.
+pub fn redeem_pairing_code(db: &Database, code: &str) -> Result<PairOutcome> {
+    let code = code.trim().to_ascii_lowercase();
+    let now = now_unix();
+    let well_formed = code.len() == PAIRING_CODE_LEN && code.bytes().all(|b| b.is_ascii_hexdigit());
+    enum Step {
+        Redeemed,
+        Invalid,
+        Limited(i64),
+    }
+    let step = db.with_conn(|c| {
+        if well_formed {
+            let id = &code[..PAIRING_ID_LEN];
+            let live: Option<String> = c
+                .query_row(
+                    "SELECT code_sha256 FROM pairing_codes WHERE code_id = ?1 AND consumed_at IS NULL AND expires_at > ?2",
+                    params![id, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(stored) = live {
+                if ct_eq(&sha256_hex(&code), &stored) {
+                    let used = c.execute(
+                        "UPDATE pairing_codes SET consumed_at = ?1 WHERE code_id = ?2 AND code_sha256 = ?3 AND consumed_at IS NULL AND expires_at > ?1",
+                        params![now, id, stored],
+                    )? == 1;
+                    return Ok(if used { Step::Redeemed } else { Step::Invalid });
+                }
+                // Wrong secret for a live code: count it, burn the code at the limit.
+                c.execute(
+                    "UPDATE pairing_codes SET failed_attempts = failed_attempts + 1,
+                        consumed_at = CASE WHEN failed_attempts + 1 >= ?2 THEN ?3 ELSE consumed_at END
+                     WHERE code_id = ?1",
+                    params![id, PAIRING_MAX_FAILED_PER_CODE, now],
+                )?;
+                return Ok(Step::Invalid);
+            }
+        }
+        // Names no live code: global limit.
+        let window_start = now - PAIRING_FAILURE_WINDOW_SECS;
+        c.execute("DELETE FROM pairing_failures WHERE at_unix <= ?1", params![window_start])?;
+        let (n, oldest): (i64, Option<i64>) = c.query_row(
+            "SELECT COUNT(*), MIN(at_unix) FROM pairing_failures WHERE at_unix > ?1",
+            params![window_start],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if n >= PAIRING_MAX_FAILED_GLOBAL {
+            return Ok(Step::Limited((oldest.unwrap_or(now) + PAIRING_FAILURE_WINDOW_SECS - now).max(1)));
+        }
+        c.execute("INSERT INTO pairing_failures (at_unix) VALUES (?1)", params![now])?;
+        Ok(Step::Invalid)
+    })?;
+    match step {
+        Step::Redeemed => {
+            let (id, token, exp) = issue_owner_session(db)?;
+            Ok(PairOutcome::Paired(id, token, exp))
+        }
+        Step::Invalid => Ok(PairOutcome::Invalid),
+        Step::Limited(retry_after_secs) => Ok(PairOutcome::RateLimited { retry_after_secs }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent route allowlist and body confinement (used by `auth::auth_middleware`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyRule {
+    /// No body handling.
+    None,
+    /// Tool execution: session must match; actor, approver and source_trust
+    /// replaced; approval codes refused; sandbox mode clamped.
+    Exec,
+    /// `Exec`, plus: tools that run programs need `Cap::SandboxExec`.
+    ToolCall,
+    /// Session must match the token.
+    SessionOnly,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AgentRoute {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub cap: Option<Cap>,
+    pub body: BodyRule,
+}
+
+/// Everything an agent token can reach. Anything else is 403. Never add
+/// approvals, decide, secrets, answers, principals, settings, keys or
+/// routes that take host paths.
+pub const AGENT_ROUTES: &[AgentRoute] = &[
+    AgentRoute { method: "GET", path: "/api/health", cap: None, body: BodyRule::None },
+    AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::ToolCall },
+    AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec },
+    AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly },
+];
+
+pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {
+    AGENT_ROUTES.iter().find(|r| r.method == method.as_str() && r.path == path)
+}
+
+/// Owner requests to the exec routes: `approver` is replaced by the
+/// server-derived owner label.
+pub fn is_exec_route(method: &Method, path: &str) -> bool {
+    *method == Method::POST && matches!(path, "/api/tools/call" | "/api/sandbox/exec")
+}
+
+pub fn json_error(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg, "executed": false }))).into_response()
+}
+
+/// Rewrite an agent's request body. Errors are complete responses.
+pub fn confine_agent_body(agent: &AgentPrincipal, rule: BodyRule, body: &[u8]) -> Result<Vec<u8>, Response> {
+    if rule == BodyRule::None {
+        return Ok(body.to_vec());
+    }
+    let text = std::str::from_utf8(body)
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "The request body must be JSON text. Nothing was run."))?;
+    let mut v = crate::tools::json::parse_strict(text)
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "The request body must be one valid JSON object without repeated keys. Nothing was run."))?;
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "The request body must be a JSON object. Nothing was run."))?;
+
+    match obj.get("session_id") {
+        None | Some(Value::Null) => {
+            obj.insert("session_id".into(), Value::String(agent.session_id.clone()));
+        }
+        Some(Value::String(s)) if *s == agent.session_id => {}
+        Some(_) => {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "This agent token belongs to a different chat session. Nothing was run.",
+            ))
+        }
+    }
+
+    if rule == BodyRule::ToolCall {
+        // Shell execution needs `sandbox.exec` on either route; `tools.call`
+        // alone covers the workspace-confined file tools (read, write, edit,
+        // search). Unknown names fall through to the handler, which refuses them.
+        let tool = obj.get("tool").and_then(|t| t.as_str()).ok_or_else(|| {
+            json_error(StatusCode::BAD_REQUEST, "'tool' must be a tool name (a string). Nothing was run.")
+        })?;
+        if let Ok((t, _)) = crate::tools::canonical::resolve_tool(tool) {
+            let needs_exec = matches!(
+                t,
+                crate::tools::canonical::CanonicalTool::Bash | crate::tools::canonical::CanonicalTool::Diagnostics
+            );
+            if needs_exec && !agent.caps.contains(&Cap::SandboxExec) {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "This agent token cannot run programs (it needs the sandbox.exec permission). Nothing was run.",
+                ));
+            }
+        }
+    }
+
+    if matches!(rule, BodyRule::Exec | BodyRule::ToolCall) {
+        if obj.get("approval_code").is_some_and(|c| !c.is_null()) {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Agents cannot send approval codes. Ask the owner to approve the request, then send it again with \"approval_id\". Nothing was run.",
+            ));
+        }
+        obj.remove("approval_code");
+        obj.remove("approver");
+        obj.insert("actor".into(), Value::String(format!("agent:{}", agent.agent_id)));
+        // An agent may mark its own input as untrusted (stricter), never as the user.
+        let trust = match obj.get("source_trust").and_then(|t| t.as_str()) {
+            Some(t @ ("untrusted_web" | "untrusted_tool")) => t.to_string(),
+            _ => "agent".to_string(),
+        };
+        obj.insert("source_trust".into(), Value::String(trust));
+        // Enum fields must be plain strings: serde would also accept the
+        // externally tagged forms ({"container": null}), which would slip
+        // past a string-only check. Anything else is refused, and the
+        // effective value is always written back as a string.
+        let requested = match obj.get("sandbox_mode") {
+            Some(Value::String(m)) => parse_mode(m),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "'sandbox_mode' must be one of \"read_only\", \"workspace_write\" or \"container\". Nothing was run.",
+            )
+        })?;
+        let effective = if mode_rank(&requested) > mode_rank(&agent.max_sandbox_mode) {
+            agent.max_sandbox_mode.clone()
+        } else {
+            requested
+        };
+        obj.insert("sandbox_mode".into(), Value::String(mode_str(&effective).into()));
+        let policy_ok = match obj.get("approval_policy") {
+            Some(Value::String(p)) => {
+                serde_json::from_value::<crate::sandbox::ApprovalPolicy>(Value::String(p.clone())).is_ok()
+            }
+            _ => false,
+        };
+        if !policy_ok {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "'approval_policy' must be one of \"untrusted\", \"on_request\" or \"granular\". Nothing was run.",
+            ));
+        }
+        if !matches!(obj.get("approval_id"), None | Some(Value::Null) | Some(Value::String(_))) {
+            return Err(json_error(StatusCode::BAD_REQUEST, "'approval_id' must be a string. Nothing was run."));
+        }
+    }
+    Ok(serde_json::to_vec(&v).unwrap_or_default())
+}
+
+/// Owner request to an exec route: `actor` := `owner` (the server-derived,
+/// stable binding actor; the approval action hash includes it), and a body
+/// `approver` is replaced by the owner's server-derived label. Bodies that
+/// are not a JSON object are passed on unchanged (`None`) so the handler
+/// returns its usual structured error.
+pub fn stamp_owner_body(owner: &Principal, body: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut v = crate::tools::json::parse_strict(text).ok()?;
+    let obj = v.as_object_mut()?;
+    obj.insert("actor".into(), Value::String(owner.binding_actor()));
+    if obj.get("approver").is_some_and(|a| !a.is_null()) {
+        obj.insert("approver".into(), Value::String(owner.label()));
+    }
+    serde_json::to_vec(&v).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Extractors
+// ---------------------------------------------------------------------------
+
+impl<S: Send + Sync> FromRequestParts<S> for Principal {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Principal>()
+            .cloned()
+            .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "Not signed in."))
+    }
+}
+
+/// Handler argument that only the owner can satisfy (403 for agents).
+/// Defense in depth behind the middleware allowlist.
+#[derive(Debug, Clone)]
+pub struct OwnerOnly(pub Principal);
+
+impl<S: Send + Sync> FromRequestParts<S> for OwnerOnly {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let p = Principal::from_request_parts(parts, state).await?;
+        if p.is_owner() {
+            Ok(OwnerOnly(p))
+        } else {
+            Err(json_error(StatusCode::FORBIDDEN, "Only the owner can do this."))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routes (nested under /api)
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<crate::api::AppState> {
+    Router::new()
+        .route("/auth/pair", post(pair_handler))
+        .route("/principals", get(list_handler))
+        .route("/principals/agents", post(issue_agent_handler))
+        .route("/principals/{id}", delete(revoke_handler))
+}
+
+#[derive(Deserialize)]
+struct PairReq {
+    code: String,
+}
+
+/// `POST /api/auth/pair {code}` (no token needed): trade a one-time pairing
+/// code for a revocable owner session token.
+async fn pair_handler(
+    State(state): State<crate::api::AppState>,
+    req: axum::extract::Request,
+) -> Response {
+    if !peer_is_loopback(&req) {
+        return json_error(StatusCode::FORBIDDEN, "Pairing works only from this computer.");
+    }
+    let bytes = match axum::body::to_bytes(req.into_body(), 4096).await {
+        Ok(b) => b,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Send {\"code\": \"...\"}."),
+    };
+    let Ok(body) = serde_json::from_slice::<PairReq>(&bytes) else {
+        return json_error(StatusCode::BAD_REQUEST, "Send {\"code\": \"...\"}.");
+    };
+    match redeem_pairing_code(&state.db, &body.code) {
+        Ok(PairOutcome::Paired(id, token, expires_at)) => Json(json!({
+            "token": token,
+            "token_type": "Bearer",
+            "principal_id": id,
+            "expires_at": expires_at,
+            "note": "This browser is now signed in as the owner. To sign it out later, revoke this principal_id (DELETE /api/principals/<id>, listed by GET /api/principals).",
+        }))
+        .into_response(),
+        Ok(PairOutcome::Invalid) => json_error(
+            StatusCode::UNAUTHORIZED,
+            "This sign-in link is not valid: it was already used, has expired, or was mistyped. Run `harnessd pair` in a terminal for a new one.",
+        ),
+        Ok(PairOutcome::RateLimited { retry_after_secs }) => {
+            let mut r = json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many sign-in attempts with links that do not work. A new link from `harnessd pair` still works right away.",
+            );
+            if let Ok(v) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
+                r.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+            }
+            r
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Loopback-only checks fail closed: a request without a known peer
+/// address (`ConnectInfo` missing, e.g. a server built without
+/// `into_make_service_with_connect_info`) is treated as not local.
+pub fn peer_is_loopback(req: &axum::extract::Request) -> bool {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback())
+}
+
+async fn list_handler(_o: OwnerOnly, State(state): State<crate::api::AppState>) -> Response {
+    match list(&state.db) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn issue_agent_handler(
+    _o: OwnerOnly,
+    State(state): State<crate::api::AppState>,
+    Json(req): Json<IssueAgent>,
+) -> Response {
+    match issue_agent(&state.db, &req) {
+        Ok((p, token)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "principal": p,
+                "token": token,
+                "note": "Shown once. Give it to this agent only; it works only in its own chat session and only for the listed capabilities.",
+            })),
+        )
+            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+async fn revoke_handler(
+    _o: OwnerOnly,
+    State(state): State<crate::api::AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match revoke(&state.db, &id) {
+        Ok(true) => Json(json!({ "ok": true, "revoked": id })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "No active device or agent has this id."),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -167,6 +167,22 @@ impl InboxState {
         })
     }
 
+    /// Open, unexpired Question/SecretRequest cards for one session (used to
+    /// stop one agent from flooding the owner's inbox).
+    pub fn count_open_cards(&self, session_id: &str) -> Result<usize> {
+        let now = Utc::now();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT expires_at FROM inbox_cards WHERE session_id = ?1 AND status = 'open'")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut n = 0;
+        for exp in rows {
+            if DateTime::parse_from_rfc3339(&exp?).map(|e| now <= e.with_timezone(&Utc)).unwrap_or(false) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     pub fn is_allowed_secret_provider(provider: &str) -> bool {
         ALLOWED_SECRET_PROVIDERS.contains(&provider.trim().to_ascii_lowercase().as_str())
     }
@@ -484,7 +500,12 @@ impl InboxState {
                     let id = a["id"].as_str().unwrap_or("").to_string();
                     let sid = a["session_id"].as_str().unwrap_or("").to_string();
                     let summary = a["action_summary"].as_str().unwrap_or("Pending approval").to_string();
-                    let title = format!("Approval ({})", a["risk_level"].as_str().unwrap_or("medium"));
+                    // Who asked (server-derived), so the owner sees which
+                    // agent an approval is for; only that requester can use it.
+                    let title = match a["requested_by"].as_str() {
+                        Some(who) => format!("Approval ({}) · asked by {}", a["risk_level"].as_str().unwrap_or("medium"), who),
+                        None => format!("Approval ({})", a["risk_level"].as_str().unwrap_or("medium")),
+                    };
                     let expires_at = a["expires_at"].as_str().unwrap_or("").to_string();
                     let created_at = a["created_at"].as_str().unwrap_or("").to_string();
                     let payload_hash = compute_keyed_card_hash(

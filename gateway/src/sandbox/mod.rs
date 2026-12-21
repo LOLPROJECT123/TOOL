@@ -50,8 +50,42 @@ pub struct SandboxTierInfo {
     pub notes: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TIER_OVERRIDE: std::cell::RefCell<Option<SandboxTierInfo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: pretend this thread runs on another sandbox tier (for
+/// example the policy-only fallback), so tier-dependent guards are tested
+/// on every host. Thread-local, so parallel tests are not affected.
+#[cfg(test)]
+pub fn set_tier_override_for_test(t: Option<SandboxTierInfo>) {
+    TIER_OVERRIDE.with(|o| *o.borrow_mut() = t);
+}
+
+/// The policy-only fallback tier as reported on hosts without an OS sandbox.
+#[cfg(test)]
+pub fn fallback_tier_for_test() -> SandboxTierInfo {
+    SandboxTierInfo {
+        tier: SandboxTier::PolicyOnlyFallback,
+        platform: std::env::consts::OS.into(),
+        filesystem_confined: false,
+        network_isolated: false,
+        verified_on_platform: false,
+        notes: "test override: no OS sandbox".into(),
+    }
+}
+
 /// Report the sandbox isolation tier that will actually run on this host.
 pub fn active_sandbox_tier() -> SandboxTierInfo {
+    #[cfg(test)]
+    if let Some(t) = TIER_OVERRIDE.with(|o| o.borrow().clone()) {
+        return t;
+    }
+    host_sandbox_tier()
+}
+
+fn host_sandbox_tier() -> SandboxTierInfo {
     #[cfg(target_os = "windows")]
     {
         // Every shell command runs inside the AppContainer or is refused (see
@@ -175,14 +209,20 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Full SHA-256 over length-prefixed (session, tool, mode, canonical
-/// workspace, command). This, not the human-readable summary, binds an
-/// approval to one action and keys the effect journal.
+/// Full SHA-256 over length-prefixed (session, requesting actor, tool, mode,
+/// canonical workspace, command). This, not the human-readable summary,
+/// binds an approval to one action by one requester and keys the effect
+/// journal. Over HTTP `actor` is always server-derived (`owner` for any
+/// owner credential, `agent:<agent_id>` for an agent token; see
+/// `crate::principal`), so agent B in the same session cannot use an
+/// approval agent A asked for, by id or by code.
 pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> String {
     let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let mode = format!("{:?}", req.sandbox_mode);
     sha256_hex(&[
+        b"approval-v2",
         req.session_id.as_bytes(),
+        req.actor.as_bytes(),
         req.tool_name.as_bytes(),
         mode.as_bytes(),
         ws.to_string_lossy().as_bytes(),
@@ -221,6 +261,10 @@ fn persisted_command(req: &ToolExecRequest) -> String {
 /// audit, approval or GateLog row; it never falls through to the shell.
 /// `file_edit` and `file_search` carry the canonical JSON built by
 /// `crate::tools::canonical::to_exec`.
+/// Most pending (undecided, unexpired) approvals one agent chat session may
+/// have open at once.
+pub const MAX_OPEN_AGENT_APPROVALS: i64 = 10;
+
 pub const EXEC_TOOLS: &[&str] = &["shell_exec", "file_read", "file_write", "network_fetch", "file_edit", "file_search"];
 
 #[derive(Debug, Deserialize)]
@@ -494,7 +538,9 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
     if trimmed.is_empty() {
         return Err("Empty path".into());
     }
-    if trimmed.starts_with('~') || trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+    // Checked before any filesystem call: on Windows, canonicalizing a UNC
+    // path contacts the host over SMB (and can leak NTLM credentials).
+    if trimmed.starts_with('~') || is_unc_like(trimmed) {
         return Err(format!("Path '{}' escapes workspace boundary.", trimmed));
     }
 
@@ -562,6 +608,19 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
     Ok(resolved)
 }
 
+/// True for paths Windows may resolve on another host or as a raw NT path:
+/// any two leading separators in any mix (`\\h\s`, `//h/s`, `/\h\s`,
+/// `\/h\s`, which also covers `\\?\` and `\\.\`), and the NT object prefix
+/// `\??\` (either slash). Pure string check, no filesystem access.
+fn is_unc_like(p: &str) -> bool {
+    let b = p.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+        return true;
+    }
+    b.len() >= 4 && sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3])
+}
+
 fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
@@ -572,19 +631,48 @@ fn strip_verbatim_prefix(p: &Path) -> PathBuf {
 }
 
 /// Inspect command arguments for any path-like token that escapes `workspace_dir`.
-fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::result::Result<(), String> {
+pub(crate) fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::result::Result<(), String> {
+    let looks_like_path = |a: &str| {
+        a.contains('/') || a.contains('\\') || a.contains("..") || a.starts_with('~') || (a.len() >= 2 && a.as_bytes()[1] == b':')
+    };
     for arg in parts.iter().skip(1) {
         let a = arg.trim_matches('"').trim_matches('\'');
-        if a.is_empty() || a.starts_with('-') {
+        if a.is_empty() {
             continue;
         }
-        let looks_like_path = a.contains('/')
-            || a.contains('\\')
-            || a.contains("..")
-            || a.starts_with('~')
-            || (a.len() >= 2 && a.as_bytes()[1] == b':');
-        if looks_like_path {
-            resolve_confined_path(workspace_dir, a)?;
+        // Options can carry a path too: `--files0-from=../x`, `-f../x`,
+        // `-I/etc`. Check the value part the same way as a bare argument.
+        // `key=value` arguments (`if=../x`, `--opt=../x`) are checked by
+        // their value as well, since `if=..` alone is an ordinary file name.
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(opt) = a.strip_prefix('-') {
+            if let Some((_, value)) = a.split_once('=') {
+                candidates.push(value);
+            }
+            if !opt.starts_with('-') {
+                // Short option with an attached value, possibly after a
+                // cluster of flags: `-f<value>`, `-uf<value>`. The flag
+                // grammar is unknown, so every split after a run of option
+                // letters is checked (fails closed on e.g. `-fdir/x`, which
+                // must then be written `-f ./dir/x` or `-f./dir/x`).
+                for (i, _) in opt.char_indices().skip(1) {
+                    if !opt[..i].bytes().all(|c| c.is_ascii_alphanumeric()) {
+                        break;
+                    }
+                    candidates.push(&opt[i..]);
+                }
+            }
+        } else {
+            candidates.push(a);
+            if let Some((_, value)) = a.split_once('=') {
+                candidates.push(value);
+            }
+        }
+        for c in candidates {
+            let c = c.trim_matches('"').trim_matches('\'');
+            if !c.is_empty() && looks_like_path(c) {
+                resolve_confined_path(workspace_dir, c)?;
+            }
         }
     }
     Ok(())
@@ -785,11 +873,42 @@ fn appcontainer_journal_dir() -> PathBuf {
         .clone()
 }
 
+static PROTECTED_DIRS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Add a directory whose contents sandboxed commands must never read or
+/// write (the gateway data dir). Bubblewrap never mounts it and the Windows
+/// AppContainer has no access to it unless it is inside the workspace; the
+/// macOS Seatbelt profile denies it explicitly. The workspace itself stays
+/// allowed even when it lives inside a protected directory.
+pub fn register_protected_dir(dir: &Path) {
+    let d = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Ok(mut v) = PROTECTED_DIRS.write() {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+}
+
+/// Seatbelt rules denying the protected directories (contents and writes).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn seatbelt_protected_rules() -> String {
+    let dirs = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
+    dirs.iter()
+        .map(|d| {
+            let p = d.to_string_lossy().replace(['"', '\\'], "");
+            format!("(deny file-read-data file-write* (subpath \"{}\"))", p)
+        })
+        .collect()
+}
+
 /// Called once at gateway start, before any tool runs. On Windows:
 /// finishes cleanup of AppContainer runs a previous gateway process left
 /// behind (crash or kill), and removes the workspace entries and profiles
 /// of the fixed-name profiles earlier builds used. Elsewhere: nothing.
 pub fn init_sandbox_cleanup(data_dir: &Path) {
+    // The data dir holds the root auth token and the database (principal
+    // token hashes, approval codes): sandboxed commands must not read it.
+    register_protected_dir(data_dir);
     #[cfg(target_os = "windows")]
     {
         let journal = data_dir.join("sandbox-runs");
@@ -1030,6 +1149,9 @@ fn build_isolated_command(
                  (deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
                  (deny file-write*)",
             );
+            // The gateway data dir (auth token, database) is denied even if
+            // it is outside /Users; the workspace is re-allowed below.
+            profile.push_str(&seatbelt_protected_rules());
             profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
                 profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
@@ -1088,6 +1210,21 @@ pub async fn execute_sandboxed_tool_at(
     workspace_dir: &Path,
     req: &ToolExecRequest,
     step: Option<EffectStep<'_>>,
+) -> Result<ToolExecResult> {
+    execute_sandboxed_tool_granted(db, workspace_dir, req, step, None).await
+}
+
+/// `execute_sandboxed_tool_at` that may use an owner-approved approval by its
+/// public id (`approval_id`) instead of a secret code. This is the only way
+/// an agent principal gets an approval: the owner approves approval `<id>`,
+/// then the agent resends the same request with that id, and the gateway
+/// consumes it once (status, session, action hash, expiry, consumed_at).
+pub async fn execute_sandboxed_tool_granted(
+    db: &Database,
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    step: Option<EffectStep<'_>>,
+    approval_id: Option<&str>,
 ) -> Result<ToolExecResult> {
     let tier_info = active_sandbox_tier();
     // 0. Unknown tools are refused before any hash, audit, approval or GateLog
@@ -1257,7 +1394,47 @@ pub async fn execute_sandboxed_tool_at(
     let expected_summary = expected_action_summary(req, &audit_cmd);
 
     if needs_approval {
-        if let Some(code) = &req.approval_code {
+        if let Some(grant_id) = approval_id {
+            use crate::db::GrantOutcome;
+            match db.consume_granted_approval(grant_id, &req.session_id, &action_hash)? {
+                GrantOutcome::Consumed { decided_by } => {
+                    approved_id = Some(grant_id.to_string());
+                    approver_name = Some(decided_by);
+                }
+                other => {
+                    let why = match other {
+                        GrantOutcome::Pending => "The owner has not approved it yet. Ask the owner to approve it, then send the same request again.",
+                        GrantOutcome::Denied => "The owner denied it.",
+                        GrantOutcome::Expired => "It has expired. Send the request without approval_id to ask again.",
+                        GrantOutcome::AlreadyUsed => "It was already used once. Each approval runs one action, one time.",
+                        GrantOutcome::Mismatch => "It was given for a different session or a different action.",
+                        _ => "No approval has this id.",
+                    };
+                    let reason = format!("Approval {} cannot run this: {} Nothing was run.", grant_id, why);
+                    let audit_id = db.record_audit(
+                        &req.session_id,
+                        &req.actor,
+                        &req.tool_name,
+                        &audit_cmd,
+                        &mode_str,
+                        None,
+                        None,
+                        "blocked_approval_not_usable",
+                        &reason,
+                    )?;
+                    return Ok(ToolExecResult {
+                        status: "approval_required".into(),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        audit_id,
+                        approval: Some(serde_json::json!({ "id": grant_id, "usable": false })),
+                        reason,
+                        sandbox_tier: tier_info,
+                    });
+                }
+            }
+        } else if let Some(code) = &req.approval_code {
             let who = approver_name.clone().unwrap_or_else(|| "owner".into());
             let outcome = db.redeem_bound_approval(code, &who, &req.session_id, &action_hash)?;
             if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
@@ -1348,18 +1525,50 @@ pub async fn execute_sandboxed_tool_at(
                 });
             }
         } else {
+            // An agent (actor set by the server to `agent:<id>`) cannot flood
+            // the owner's approvals inbox and bury other requests.
+            if req.actor.starts_with("agent:")
+                && db.count_open_approvals(&req.session_id)? >= MAX_OPEN_AGENT_APPROVALS
+            {
+                let reason = format!(
+                    "{} approvals from this chat are already waiting for the owner. Wait for the owner to decide them first. Nothing was run.",
+                    MAX_OPEN_AGENT_APPROVALS
+                );
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_too_many_approvals",
+                    &reason,
+                )?;
+                return Ok(ToolExecResult {
+                    status: "blocked_policy".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                });
+            }
             let expires = (Utc::now() + ChronoDuration::minutes(15)).to_rfc3339();
             let risk = if is_dangerous_or_network_command(&req.command) {
                 "high"
             } else {
                 "medium"
             };
-            let (approval, code) = db.create_pending_bound_approval(
+            let (approval, code) = db.create_pending_requested_approval(
                 &req.session_id,
                 &expected_summary,
                 Some(&action_hash),
                 risk,
                 &expires,
+                &req.actor,
             )?;
             // Approval separation: the code goes ONLY to the owner channel
             // (authenticated approvals inbox / daemon log), never back to the
@@ -1370,9 +1579,10 @@ pub async fn execute_sandboxed_tool_at(
                 action = %audit_cmd.chars().take(120).collect::<String>(),
                 "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
             );
-            let reason =
-                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted."
-                    .to_string();
+            let reason = format!(
+                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted. After the owner approves, send the same request again with \"approval_id\": \"{}\".",
+                approval["id"].as_str().unwrap_or("")
+            );
             let audit_id = db.record_audit(
                 &req.session_id,
                 &req.actor,
@@ -1788,6 +1998,33 @@ mod tests {
             approval_policy: ApprovalPolicy::Granular,
             approval_code: code.map(|c| c.to_string()),
             approver: Some("owner".into()),
+        }
+    }
+
+    /// UNC-like paths in any separator mix are refused by a pure string
+    /// check before resolve_confined_path touches the filesystem (on Windows
+    /// canonicalize would contact the host over SMB). No host is contacted.
+    #[test]
+    fn unc_like_paths_detected_in_any_separator_mix() {
+        for bad in [r"\\host\share", "//host/share", r"/\host\share", r"\/host\share", r"\\?\C:\x", r"\\.\pipe\x", r"\??\UNC\host\s", "/??/UNC/host/s"] {
+            assert!(is_unc_like(bad), "{bad}");
+        }
+        for ok in ["/etc/passwd", r"\Windows", "a//b", r"C:\x", "./x", "?", "/", r"\?x"] {
+            assert!(!is_unc_like(ok), "{ok}");
+        }
+    }
+
+    /// A path value attached after a cluster of short flags (`-uf<path>`)
+    /// is checked, not only the text after the first flag letter.
+    #[test]
+    fn clustered_short_option_path_is_confined() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        for bad in ["-uf../auth-token", "-abc../x", "-uf/etc/passwd", "-xf../a=b"] {
+            assert!(validate_command_args_confined(ws, &["date", bad]).is_err(), "{bad}");
+        }
+        for ok in ["-uf./notes.txt", "-f./dir/x", "-la", "-n1", "-fdates.txt"] {
+            assert!(validate_command_args_confined(ws, &["date", ok]).is_ok(), "{ok}");
         }
     }
 
