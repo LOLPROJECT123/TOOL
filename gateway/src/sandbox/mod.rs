@@ -76,6 +76,55 @@ pub fn fallback_tier_for_test() -> SandboxTierInfo {
     }
 }
 
+/// Tests only: CI sets `HARNESS_REQUIRE_SANDBOX=1` so that a test needing
+/// the host's real OS sandbox fails instead of skipping when there is none.
+/// `HARNESS_REQUIRE_UNIX_SANDBOX=1` (the name #73's evidence script uses)
+/// counts too.
+#[cfg(test)]
+pub fn sandbox_required_for_test() -> bool {
+    ["HARNESS_REQUIRE_SANDBOX", "HARNESS_REQUIRE_UNIX_SANDBOX"]
+        .iter()
+        .any(|k| std::env::var(k).as_deref() == Ok("1"))
+}
+
+/// Tests only: the OS sandbox tier this platform is meant to provide.
+#[cfg(test)]
+pub fn expected_os_tier_for_test() -> Option<SandboxTier> {
+    if cfg!(target_os = "windows") {
+        Some(SandboxTier::WindowsAppContainer)
+    } else if cfg!(target_os = "linux") {
+        Some(SandboxTier::LinuxBubblewrap)
+    } else if cfg!(target_os = "macos") {
+        Some(SandboxTier::MacosSeatbelt)
+    } else {
+        None
+    }
+}
+
+/// Tests only: true when this host has its real OS sandbox (ignoring any
+/// per-thread test override). Otherwise prints `SKIPPED` and returns false,
+/// or panics when `sandbox_required_for_test()` is set, so CI can never
+/// pass a sandbox test by skipping it.
+#[cfg(test)]
+pub fn real_sandbox_or_skip(test: &str) -> bool {
+    let t = host_sandbox_tier();
+    #[cfg(target_os = "linux")]
+    let usable = bwrap_probe().is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let usable = true;
+    if usable && t.filesystem_confined && Some(&t.tier) == expected_os_tier_for_test().as_ref() {
+        return true;
+    }
+    if sandbox_required_for_test() {
+        panic!(
+            "HARNESS_REQUIRE_SANDBOX=1 but {} found no OS sandbox on this host: tier {:?} ({})",
+            test, t.tier, t.notes
+        );
+    }
+    eprintln!("SKIPPED: {}: no OS sandbox on this host ({:?})", test, t.tier);
+    false
+}
+
 /// Report the sandbox isolation tier that will actually run on this host.
 pub fn active_sandbox_tier() -> SandboxTierInfo {
     #[cfg(test)]
@@ -112,13 +161,20 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             .map(|s| s.success())
             .unwrap_or(false);
         if has_bwrap {
+            let mut notes = "Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible; writes only in the workspace; no network, including the host's localhost. Tested in CI on Ubuntu 26.04 with bubblewrap 0.11 (GitHub Actions run 50850655176): reads and writes outside the workspace, the gateway data dir, another agent's fork, localhost and the gateway's environment were all blocked.".to_string();
+            let usable = bwrap_probe().is_ok();
+            if let Err(why) = bwrap_probe() {
+                notes = format!("{} {}", bwrap_unusable_message(why), notes);
+            }
             SandboxTierInfo {
                 tier: SandboxTier::LinuxBubblewrap,
                 platform: "linux".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested: no Linux host was available
-                notes: "UNTESTED: Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible. This profile has not been run on Linux yet.".into(),
+                // Proven in CI (run 50850655176), and only claimed when
+                // bwrap can actually create the sandbox on this host.
+                verified_on_platform: usable,
+                notes,
             }
         } else {
             SandboxTierInfo {
@@ -141,8 +197,10 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 platform: "macos".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested: no macOS host was available
-                notes: "UNTESTED: macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. This profile has not been run on macOS yet.".into(),
+                // Proven in CI on macOS 15 Intel (run 50850655176) and arm64
+                // (run 50845390852).
+                verified_on_platform: true,
+                notes: "macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. Tested in CI on macOS 15 (Intel and Apple silicon, GitHub Actions runs 50850655176 and 50845390852): reads and writes outside the workspace, the gateway data dir, another agent's fork, localhost and the gateway's environment were all blocked.".into(),
             }
         } else {
             SandboxTierInfo {
@@ -167,6 +225,38 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
         }
     }
+}
+
+/// Can bubblewrap actually create the sandbox here? Checked once, with the
+/// same namespaces and /proc mount real runs use. Installed-but-unusable
+/// bwrap (e.g. Ubuntu 23.10+ AppArmor blocking unprivileged user
+/// namespaces) is not a reason to run anything unconfined: every command
+/// is refused with this reason instead (see `run_isolated`).
+#[cfg(target_os = "linux")]
+fn bwrap_probe() -> &'static std::result::Result<(), String> {
+    static PROBE: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| {
+        let out = std::process::Command::new("bwrap")
+            .args(["--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/"])
+            .args(["--proc", "/proc", "--dev", "/dev", "--", "true"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_unusable_message(why: &str) -> String {
+    format!(
+        "bubblewrap is installed but cannot create a sandbox on this computer ({}), so every command is refused and nothing runs unconfined. On Ubuntu 23.10 and later this is usually AppArmor blocking user namespaces: allow them for /usr/bin/bwrap only with an AppArmor profile (`profile bwrap /usr/bin/bwrap flags=(unconfined) {{ userns, }}`).",
+        why
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +567,11 @@ const HOST_ENV_ALLOW: &[&str] = &[
     "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR",
     "VSINSTALLDIR", "WINDOWSSDKDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    // Where Windows PowerShell keeps its module analysis cache (a path, not
+    // a secret). Without it the SAPI voice PowerShell rebuilt the cache on
+    // every start: 11-16 s instead of 0.2 s on the Windows CI runner, which
+    // set it, so the voice tests timed out.
+    "PSMODULEANALYSISCACHEPATH",
 ];
 
 /// Filter `vars` down to the toolchain allowlist (case-insensitive, as on
@@ -874,6 +969,12 @@ pub(crate) async fn run_isolated(
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
     }
+    #[cfg(target_os = "linux")]
+    if *tier == SandboxTier::LinuxBubblewrap {
+        if let Err(why) = bwrap_probe() {
+            return Err(format!("Not run: {}", bwrap_unusable_message(why)));
+        }
+    }
     let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts) else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
@@ -1185,7 +1286,10 @@ fn build_isolated_command(
             // The gateway data dir (auth token, database) is denied even if
             // it is outside /Users; the workspace is re-allowed below.
             profile.push_str(&seatbelt_protected_rules());
-            profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", ws));
+            // `file-read-data` is named explicitly: the deny above names it,
+            // and on macOS 15 (CI) the `file-read*` wildcard alone did not
+            // re-allow reading files in a workspace under /private/var/folders.
+            profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
                 profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
             }
@@ -1205,12 +1309,18 @@ fn build_isolated_command(
         SandboxTier::WindowsAppContainer => return None,
         SandboxTier::PolicyOnlyFallback => {
             let mut cmd = Command::new(parts[0]);
-            cmd.args(&parts[1..])
-                .current_dir(workspace_dir)
-                .env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
-                .env("HF_HUB_OFFLINE", "1")
+            cmd.args(&parts[1..]).current_dir(workspace_dir).env_clear();
+            #[cfg(unix)]
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", workspace_dir);
+            #[cfg(windows)]
+            {
+                let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                cmd.env("PATH", format!(r"{}\System32;{}", root, root))
+                    .env("SystemRoot", &root)
+                    .env("USERPROFILE", workspace_dir)
+                    .env("HOME", workspace_dir);
+            }
+            cmd.env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -2051,6 +2161,7 @@ mod tests {
     mod gatelog;
     mod artex;
     mod head_binding;
+    mod os_confinement;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
@@ -2322,8 +2433,17 @@ mod tests {
             assert!(info.network_isolated);
             assert!(info.verified_on_platform);
         }
+        // Linux and macOS: verified (CI runs 50850655176, 50845390852) only
+        // when the OS sandbox is actually there; never for the fallback.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let real = matches!(info.tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt);
+            #[cfg(target_os = "linux")]
+            let real = real && bwrap_probe().is_ok();
+            assert_eq!(info.verified_on_platform, real, "{:?}", info);
+        }
         // Platforms without a test run must say so.
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             assert!(!info.verified_on_platform);
         }

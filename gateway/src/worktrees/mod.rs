@@ -183,9 +183,17 @@ fn git_no_such_dir() -> String {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         format!(r"{}\System32\harnessd-no-home", root)
     } else {
-        "/dev/null".into()
+        // Not /dev/null: that exists (as a device), so "never exists" did
+        // not hold. Creating /nonexistent needs root.
+        "/nonexistent/harnessd-no-home".into()
     }
 }
+
+/// Git variables that inject config from the environment. The scrubbed
+/// host env never passes them (they are not on `HOST_ENV_ALLOW`); listed so
+/// the hardened env test can prove it.
+#[cfg_attr(not(test), allow(dead_code))]
+const GIT_ENV_CONFIG_INJECTION: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"];
 
 /// Environment for host-side git: no global, XDG or system config, and
 /// HOME (USERPROFILE/HOMEDRIVE/HOMEPATH on Windows) moved to a folder that
@@ -196,6 +204,7 @@ fn hardened_git_env() -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = vec![
         ("GIT_CONFIG_GLOBAL".into(), GIT_NULL_DEVICE.into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_SYSTEM".into(), GIT_NULL_DEVICE.into()),
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
         ("XDG_CONFIG_HOME".into(), home.clone()),
         ("HOME".into(), home.clone()),

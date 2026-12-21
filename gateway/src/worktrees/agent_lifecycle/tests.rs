@@ -292,8 +292,7 @@ async fn agent_cannot_read_another_fork_with_tools() {
 #[tokio::test]
 async fn os_sandbox_keeps_a_leased_agent_out_of_another_fork() {
     let tier = crate::sandbox::active_sandbox_tier();
-    if !tier.filesystem_confined {
-        eprintln!("SKIPPED: no OS sandbox on this host ({:?})", tier.tier);
+    if !crate::sandbox::real_sandbox_or_skip("os_sandbox_keeps_a_leased_agent_out_of_another_fork") {
         return;
     }
     let e = env();
@@ -314,8 +313,11 @@ async fn os_sandbox_keeps_a_leased_agent_out_of_another_fork() {
     std::os::unix::fs::symlink(&fb, &link).unwrap();
     #[cfg(windows)]
     let (cmd, control): (&str, Vec<&str>) = ("findstr -s BSECRET *.txt", vec!["findstr", "-s", "BSECRET", "*.txt"]);
-    #[cfg(not(windows))]
+    // BSD grep (macOS) follows symbolic links under -R only with -S.
+    #[cfg(all(unix, not(target_os = "macos")))]
     let (cmd, control): (&str, Vec<&str>) = ("grep -R BSECRET .", vec!["grep", "-R", "BSECRET", "."]);
+    #[cfg(target_os = "macos")]
+    let (cmd, control): (&str, Vec<&str>) = ("grep -R -S BSECRET .", vec!["grep", "-R", "-S", "BSECRET", "."]);
     let out = std::process::Command::new(control[0]).args(&control[1..]).current_dir(&fa).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("BSECRETvalue"), "control run (no sandbox) should read B's file");
 

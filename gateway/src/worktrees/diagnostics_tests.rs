@@ -235,6 +235,17 @@ fn fwd(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// Write a script git may start directly (hooks): executable on Unix, or
+/// git skips it and the control run would prove nothing.
+fn write_exec(p: &Path, body: &str) {
+    std::fs::write(p, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 fn git_ok(dir: &Path, args: &[&str]) {
     let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
     assert!(o.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&o.stderr));
@@ -251,6 +262,8 @@ fn hostile_repo(root: &Path) -> (PathBuf, PathBuf) {
         std::fs::create_dir_all(d).unwrap();
     }
     git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "core.longpaths", "true"]);
+    git_ok(&repo, &["config", "core.autocrlf", "false"]);
     git_ok(&repo, &["config", "user.email", "test@harness.local"]);
     git_ok(&repo, &["config", "user.name", "Harness Test"]);
     std::fs::write(repo.join("README.md"), "hello\n").unwrap();
@@ -260,11 +273,11 @@ fn hostile_repo(root: &Path) -> (PathBuf, PathBuf) {
 
     let script = |name: &str, tail: &str| {
         let p = scripts.join(format!("{}.sh", name));
-        std::fs::write(&p, format!("#!/bin/sh\necho x > '{}'\n{}\n", fwd(&marks.join(name)), tail)).unwrap();
+        write_exec(&p, &format!("#!/bin/sh\necho x > '{}'\n{}\n", fwd(&marks.join(name)), tail));
         format!("sh {}", fwd(&p))
     };
     for hook in ["post-checkout", "reference-transaction", "post-index-change"] {
-        std::fs::write(hooks.join(hook), format!("#!/bin/sh\necho x > '{}'\n", fwd(&marks.join(hook)))).unwrap();
+        write_exec(&hooks.join(hook), &format!("#!/bin/sh\necho x > '{}'\n", fwd(&marks.join(hook))));
     }
     let cfg: Vec<(&str, String)> = vec![
         ("core.fsmonitor", script("fsmonitor", "")),
@@ -308,6 +321,8 @@ fn worktree_git_runs_no_repository_programs() {
     assert!(control.contains(&"fsmonitor".to_string()), "control: {:?}", control);
     assert!(control.contains(&"external".to_string()), "control: {:?}", control);
     assert!(control.contains(&"clean".to_string()), "control: {:?}", control);
+    // A hook too (it must be executable to run at all).
+    assert!(control.contains(&"post-index-change".to_string()), "control: {:?}", control);
     // Restore with the hook off (plain checkout would run post-checkout).
     git_ok(&repo, &["-c", "core.hooksPath=", "-c", "filter.evil.smudge=", "checkout", "-q", "--", "notes.txt"]);
     for m in fired(&marks) {
@@ -342,6 +357,15 @@ fn hardened_git_env_moves_home_and_drops_global_config() {
     assert_eq!(get("HOME"), none);
     assert_eq!(get("XDG_CONFIG_HOME"), none);
     assert!(!Path::new(&none).exists());
+    assert_eq!(get("GIT_CONFIG_SYSTEM"), GIT_NULL_DEVICE);
+    // Config injected through the environment never reaches host git.
+    let scrubbed = crate::sandbox::scrubbed_host_env(
+        GIT_ENV_CONFIG_INJECTION.iter().map(|k| (k.to_string(), "core.hooksPath".to_string())).chain([("PATH".to_string(), "/bin".to_string())]),
+    );
+    assert_eq!(scrubbed, vec![("PATH".to_string(), "/bin".to_string())]);
+    for k in GIT_ENV_CONFIG_INJECTION {
+        assert!(env.iter().all(|(n, _)| n != k), "{k}");
+    }
     if cfg!(windows) {
         assert_eq!(get("USERPROFILE"), none);
         assert_eq!(format!("{}{}", get("HOMEDRIVE"), get("HOMEPATH")), none);
@@ -362,6 +386,8 @@ fn base_repo(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         std::fs::create_dir_all(d).unwrap();
     }
     git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "core.longpaths", "true"]);
+    git_ok(&repo, &["config", "core.autocrlf", "false"]);
     git_ok(&repo, &["config", "user.email", "test@harness.local"]);
     git_ok(&repo, &["config", "user.name", "Harness Test"]);
     std::fs::write(repo.join("notes.txt"), "notes\n").unwrap();
@@ -374,7 +400,7 @@ fn base_repo(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
 /// `sh <script>` that writes `marks/<name>` and then runs `tail`.
 fn marker_cmd(marks: &Path, scripts: &Path, name: &str, tail: &str) -> String {
     let p = scripts.join(format!("{}.sh", name));
-    std::fs::write(&p, format!("#!/bin/sh\necho x > '{}'\n{}\n", fwd(&marks.join(name)), tail)).unwrap();
+    write_exec(&p, &format!("#!/bin/sh\necho x > '{}'\n{}\n", fwd(&marks.join(name)), tail));
     format!("sh {}", fwd(&p))
 }
 
@@ -620,6 +646,8 @@ fn worktree_git_uses_trusted_git_dir_not_the_worktrees_dotgit() {
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "core.longpaths", "true"]);
+    git_ok(&repo, &["config", "core.autocrlf", "false"]);
     git_ok(&repo, &["config", "user.email", "t@local"]);
     git_ok(&repo, &["config", "user.name", "T"]);
     git_ok(&repo, &["config", "core.autocrlf", "false"]);
