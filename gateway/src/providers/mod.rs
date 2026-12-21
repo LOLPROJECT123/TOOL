@@ -541,6 +541,7 @@ pub fn parse_endpoint(url: &str) -> Result<reqwest::Url> {
     // http://:@host): the parser drops empty userinfo, so check the raw text.
     // The text must start with exactly `{scheme}://`, so the raw authority is
     // the one the parser used.
+    let scheme = parsed.scheme();
     let Some(authority) = raw_authority(url, scheme) else {
         return Err(anyhow!("Endpoint {} must start with {}:// followed by the host.", shown, scheme));
     };
