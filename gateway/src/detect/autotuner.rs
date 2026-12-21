@@ -408,6 +408,7 @@ pub async fn run_live_three_prompt_bench(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| format!("failed to build HTTP client: {}", e))?;
 

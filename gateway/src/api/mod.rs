@@ -1688,10 +1688,12 @@ async fn send_message_stream(
                     format!("{}/v1/chat/completions", base)
                 };
                 let start = std::time::Instant::now();
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(90))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
+                let client = match crate::providers::endpoint_http_client(
+                    std::time::Duration::from_secs(90),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return RunOutcome::Blocked(e.to_string()),
+                };
                 let resp = client
                     .post(&url)
                     .json(&serde_json::json!({
@@ -1719,7 +1721,7 @@ async fn send_message_stream(
                             let bytes = match chunk_res {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    stream_err = Some(format!("Upstream stream interrupted: {}", e));
+                                    stream_err = Some(format!("Upstream stream interrupted: {}", e.without_url()));
                                     break;
                                 }
                             };
@@ -1833,14 +1835,14 @@ async fn send_message_stream(
                     }
                     // Connection failed BEFORE any delta was sent: return error (no silent double-generation).
                     Ok(r) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' returned HTTP {}",
-                        url,
+                        "Local streaming endpoint {} returned HTTP {}",
+                        crate::providers::endpoint_for_display(&ep),
                         r.status()
                     ))),
                     Err(e) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' unreachable: {}",
-                        url,
-                        e
+                        "Local streaming endpoint {} unreachable: {}",
+                        crate::providers::endpoint_for_display(&ep),
+                        e.without_url()
                     ))),
                 }
             }

@@ -90,16 +90,13 @@ fn presented_token(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// Host part of an Origin/Referer URL, lowercased, without port/brackets.
+/// Host part of a URL, lowercased, without port/brackets. Parsed with
+/// `reqwest::Url` (the parser reqwest sends with), so the authority also ends
+/// at '?', '#' and '\'. Unparseable or host-less input gives `None`.
 pub fn url_host(url: &str) -> Option<String> {
-    let rest = url.split("://").nth(1)?;
-    let authority = rest.split('/').next()?;
-    let authority = authority.rsplit('@').next()?; // strip any userinfo
-    if let Some(end) = authority.find(']') {
-        // IPv6 literal [::1]:7700
-        return Some(authority[1..end].to_lowercase());
-    }
-    Some(authority.split(':').next()?.to_lowercase())
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    Some(host.trim_start_matches('[').trim_end_matches(']').to_lowercase())
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
