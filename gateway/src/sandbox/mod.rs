@@ -194,8 +194,14 @@ pub struct ToolExecResult {
     pub sandbox_tier: SandboxTierInfo,
 }
 
-fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str) -> String {
-    format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, audit_cmd)
+/// Approval summary. In a git workspace it ends with ` @ HEAD <12 hex>`
+/// (or ` @ HEAD (no commits yet)`), the commit the approval is bound to.
+fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str, head: &crate::worktrees::HeadState) -> String {
+    let base = format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, audit_cmd);
+    match head.display() {
+        Some(h) => format!("{} @ {}", base, h),
+        None => base,
+    }
 }
 
 fn sha256_hex(parts: &[&[u8]]) -> String {
@@ -210,22 +216,42 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
 }
 
 /// Full SHA-256 over length-prefixed (session, requesting actor, tool, mode,
-/// canonical workspace, command). This, not the human-readable summary,
-/// binds an approval to one action by one requester and keys the effect
-/// journal. Over HTTP `actor` is always server-derived (`owner` for any
-/// owner credential, `agent:<agent_id>` for an agent token; see
-/// `crate::principal`), so agent B in the same session cannot use an
-/// approval agent A asked for, by id or by code.
+/// canonical workspace, workspace HEAD, command). This, not the
+/// human-readable summary, binds an approval to one action by one requester
+/// at one commit and keys the effect journal. Over HTTP `actor` is always
+/// server-derived (`owner` for any owner credential, `agent:<agent_id>` for
+/// an agent token; see `crate::principal`), so agent B in the same session
+/// cannot use an approval agent A asked for, by id or by code.
+///
+/// v3 (#27) adds the workspace HEAD (`HeadState::hash_marker`): a commit
+/// made after the owner approved makes the approval not match, and nothing
+/// runs. What it does NOT cover: uncommitted edits in the working tree,
+/// other branches and refs, and a commit made between the approval being
+/// used and the effect running (HEAD is read once, before the check).
+///
+/// Convenience for callers that have not read HEAD; an unreadable HEAD
+/// gives a marker no created approval carries (the executor refuses such
+/// workspaces before hashing).
 pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> String {
+    let marker = match crate::worktrees::workspace_head(workspace_dir) {
+        Ok(h) => h.hash_marker(),
+        Err(_) => "git-unreadable".into(),
+    };
+    approval_action_hash_at(req, workspace_dir, &marker)
+}
+
+/// `approval_action_hash` with HEAD already read (`HeadState::hash_marker`).
+pub fn approval_action_hash_at(req: &ToolExecRequest, workspace_dir: &Path, head_marker: &str) -> String {
     let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let mode = format!("{:?}", req.sandbox_mode);
     sha256_hex(&[
-        b"approval-v2",
+        b"approval-v3",
         req.session_id.as_bytes(),
         req.actor.as_bytes(),
         req.tool_name.as_bytes(),
         mode.as_bytes(),
         ws.to_string_lossy().as_bytes(),
+        head_marker.as_bytes(),
         req.command.as_bytes(),
     ])
 }
@@ -1250,8 +1276,37 @@ pub async fn execute_sandboxed_tool_granted(
         });
     }
     let mode_str = format!("{:?}", req.sandbox_mode);
-    let action_hash = approval_action_hash(req, workspace_dir);
     let audit_cmd = persisted_command(req);
+    // #27: approvals are bound to the workspace HEAD. A repository whose
+    // HEAD cannot be read is refused before any approval, journal or effect.
+    let head = match crate::worktrees::workspace_head(workspace_dir) {
+        Ok(h) => h,
+        Err(why) => {
+            let reason = format!("The workspace's git state could not be checked: {}. Nothing was run.", why);
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                None,
+                None,
+                "blocked_workspace_state",
+                &reason,
+            )?;
+            return Ok(ToolExecResult {
+                status: "blocked_workspace_state".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                audit_id,
+                approval: None,
+                reason,
+                sandbox_tier: tier_info,
+            });
+        }
+    };
+    let action_hash = approval_action_hash_at(req, workspace_dir, &head.hash_marker());
 
     if let Some(s) = step {
         if let Some(entry) = db.journal_get(s.run_id, s.step_index)? {
@@ -1398,7 +1453,7 @@ pub async fn execute_sandboxed_tool_granted(
     let needs_approval = !is_readonly || req.approval_policy == ApprovalPolicy::Untrusted;
     let mut approved_id: Option<String> = None;
     let mut approver_name: Option<String> = req.approver.clone();
-    let expected_summary = expected_action_summary(req, &audit_cmd);
+    let expected_summary = expected_action_summary(req, &audit_cmd, &head);
 
     if needs_approval {
         if let Some(grant_id) = approval_id {
@@ -1582,6 +1637,8 @@ pub async fn execute_sandboxed_tool_granted(
             // full path, which holds the user's home folder.
             if let Some(id) = approval["id"].as_str() {
                 db.set_approval_workspace(id, &workspace_label(workspace_dir))?;
+                // #27: the HEAD marker the hash covers, kept for audits.
+                db.set_approval_head(id, &head.hash_marker())?;
             }
             // Approval separation: the code goes ONLY to the owner channel
             // (authenticated approvals inbox / daemon log), never back to the
@@ -1992,12 +2049,15 @@ mod tests {
     use tempfile::tempdir;
 
     mod gatelog;
+    mod artex;
+    mod head_binding;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
         let req = req_for(session, tool, mode, cmd, None);
         let exp = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
-        db.create_bound_approval(session, &expected_action_summary(&req, &persisted_command(&req)), Some(&approval_action_hash(&req, ws)), "medium", code, &exp).unwrap();
+        let head = crate::worktrees::workspace_head(ws).unwrap();
+        db.create_bound_approval(session, &expected_action_summary(&req, &persisted_command(&req), &head), Some(&approval_action_hash(&req, ws)), "medium", code, &exp).unwrap();
     }
 
     pub(super) fn req_for(session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: Option<&str>) -> ToolExecRequest {

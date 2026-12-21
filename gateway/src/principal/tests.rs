@@ -256,6 +256,7 @@ async fn owner_only_extractor_rejects_agents() {
         caps: vec![],
         max_sandbox_mode: SandboxMode::ReadOnly,
         expires_at: i64::MAX,
+        lineage: Default::default(),
     });
     for (p, want) in [
         (Some(a), StatusCode::FORBIDDEN),
@@ -375,6 +376,7 @@ async fn spoofed_identity_fields_are_replaced() {
         caps: vec![],
         max_sandbox_mode: SandboxMode::WorkspaceWrite,
         expires_at: i64::MAX,
+        lineage: Default::default(),
     };
     for (given, want) in [("user", "agent"), ("agent", "agent"), ("owner", "agent"), ("untrusted_web", "untrusted_web"), ("untrusted_tool", "untrusted_tool")] {
         let b = json!({"session_id": "s1", "actor": "owner", "approver": "owner", "source_trust": given, "sandbox_mode": "container", "approval_policy": "granular"});
@@ -684,7 +686,7 @@ fn seatbelt_profile_denies_protected_dirs() {
 // ---------------------------------------------------------------------------
 
 fn test_agent(caps: Vec<Cap>, max: SandboxMode) -> AgentPrincipal {
-    AgentPrincipal { id: "p".into(), agent_id: "coder".into(), session_id: "s1".into(), caps, max_sandbox_mode: max, expires_at: i64::MAX }
+    AgentPrincipal { id: "p".into(), agent_id: "coder".into(), session_id: "s1".into(), caps, max_sandbox_mode: max, expires_at: i64::MAX, lineage: Default::default() }
 }
 
 /// Guard: serde also accepts externally tagged enums ({"container": null}),
@@ -1102,3 +1104,5 @@ async fn approvals_from_before_the_upgrade_fail_closed() {
         crate::db::GrantOutcome::AlreadyUsed
     );
 }
+
+mod delegation;

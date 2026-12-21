@@ -270,6 +270,7 @@ async fn owner_only_handlers_refuse_agents_without_the_middleware() {
         caps: vec![Cap::EgressProxy],
         max_sandbox_mode: crate::sandbox::SandboxMode::ReadOnly,
         expires_at: i64::MAX,
+        lineage: Default::default(),
     });
     let bare: Router = Router::new().nest("/api", routes()).with_state(state);
     let x = entry("127.0.0.1:9");

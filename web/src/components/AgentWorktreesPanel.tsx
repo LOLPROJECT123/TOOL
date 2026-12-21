@@ -11,6 +11,12 @@ interface AgentRow {
   agent_id: string | null;
   session_id: string | null;
   active: boolean;
+  expires_at: number;
+  // #27: helpers made by another agent, and call budgets.
+  parent_id?: string | null;
+  max_calls?: number | null;
+  used_calls?: number;
+  depth_left?: number;
 }
 
 interface Worktree {
@@ -98,6 +104,23 @@ export function AgentWorktreesPanel() {
       'Copy made. This agent now works in its own copy.',
     );
 
+  const revoke = (a: AgentRow) =>
+    run(
+      () => fetch(`/api/principals/${encodeURIComponent(a.id)}`, { method: 'DELETE' }),
+      'Token revoked, with every helper it made.',
+    );
+
+  // #27: who made this agent, how many calls it has used, when it expires.
+  const details = (a: AgentRow) => {
+    const parts: string[] = [];
+    if (a.parent_id) parts.push(`Helper made by ${name(a.parent_id)}`);
+    const used = a.used_calls ?? 0;
+    parts.push(a.max_calls != null ? `Calls used: ${used} of ${a.max_calls}` : `Calls used: ${used} (no limit)`);
+    parts.push(`Expires ${new Date(a.expires_at * 1000).toLocaleString()}`);
+    if ((a.depth_left ?? 0) > 0) parts.push(`Can make helpers ${a.depth_left} level(s) deep`);
+    return parts.join(' · ');
+  };
+
   const remove = (w: Worktree, force: boolean) =>
     run(
       () => fetch(`/api/worktrees/agents/${encodeURIComponent(w.task_id)}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
@@ -128,13 +151,19 @@ export function AgentWorktreesPanel() {
               <strong>{name(a.id)}</strong>
               <span>{w
                   ? `Own copy on branch ${w.branch}`
-                  : deleted.has(a.id)
-                    ? 'Copy deleted: cannot run tools until you make a new one'
-                    : 'Works in the main workspace'}</span>
+                  : a.parent_id
+                    ? "Works in its parent's copy (or the main workspace if the parent has none)"
+                    : deleted.has(a.id)
+                      ? 'Copy deleted: cannot run tools until you make a new one'
+                      : 'Works in the main workspace'}</span>
             </div>
+            <div style={{ fontSize: 12 }}>{details(a)}</div>
             {w && <div style={{ fontSize: 12, opacity: 0.8 }}>{w.path}</div>}
             <div className="control-group" style={{ marginTop: 6 }}>
-              {!w && (
+              <button className="btn sm" disabled={busy} onClick={() => void revoke(a)}>
+                Revoke (and its helpers)
+              </button>
+              {!w && !a.parent_id && (
                 <button className="btn sm" disabled={busy} onClick={() => void fork(a.id)}>
                   Make a copy for this agent
                 </button>
