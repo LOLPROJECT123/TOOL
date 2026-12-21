@@ -503,6 +503,7 @@ fn inserted_reference_block_keeps_replay_records_aligned() {
                 ttl_secs: None,
                 max_pending_for_session: None,
                 origin_privacy: "api_ok".into(),
+                supersede_own_chat_only: false,
             },
             now,
         )
@@ -562,6 +563,7 @@ fn notes_survive_reopen() {
         ttl_secs: None,
         max_pending_for_session: None,
                 origin_privacy: "api_ok".into(),
+                supersede_own_chat_only: false,
     };
     let (approved, waiting) = {
         let store = MemoryStore::open(&path).unwrap();
@@ -600,6 +602,7 @@ fn store_note(store: &MemoryStore, session: &str, tier: CurationTier, origin: &s
                 ttl_secs: None,
                 max_pending_for_session: None,
                 origin_privacy: origin.into(),
+                supersede_own_chat_only: false,
             },
             now,
         )
@@ -613,7 +616,7 @@ fn store_note(store: &MemoryStore, session: &str, tier: CurationTier, origin: &s
 #[tokio::test]
 async fn invisible_characters_are_refused() {
     let e = env();
-    let hidden = ['\u{200B}', '\u{200D}', '\u{202E}', '\u{2066}', '\u{E0041}', '\u{E007F}', '\u{0007}', '\u{001B}', '\u{00AD}', '\u{FEFF}', '\u{0085}', '\r'];
+    let hidden = ['\u{200B}', '\u{200D}', '\u{202E}', '\u{2066}', '\u{E0041}', '\u{E007F}', '\u{E0200}', '\u{E0FFF}', '\u{0007}', '\u{001B}', '\u{00AD}', '\u{FEFF}', '\u{0085}', '\r'];
     for c in hidden {
         for field in ["title", "content", "rationale"] {
             let mut body = json!({ "content": "a visible fact" });
@@ -770,4 +773,109 @@ fn note_block_never_causes_small_window_truncation() {
     assert!(messages[0].content.contains("NOTE19") && !messages[0].content.contains("NOTE00"));
     assert_eq!(history.records.len(), messages.len());
     assert!(history.records[2].is_some(), "replay record moved off its message");
+}
+
+
+async fn set_lock(e: &Env, on: bool) {
+    let (st, v) = call(&e.app, "PUT", "/api/settings/local-only", ROOT, Some(json!({ "enabled": on }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+async fn owner_propose_status(e: &Env, body: Value) -> (StatusCode, Value) {
+    call(&e.app, "POST", "/api/memory/curated/propose", ROOT, Some(body)).await
+}
+
+/// A chat's notes are stamped with the strictest class the chat was really
+/// sent with (both send routes), and the gateway lock applies to chat and
+/// chatless notes.
+#[tokio::test]
+async fn chat_privacy_follows_what_the_chat_was_sent_with() {
+    let e = env();
+    let y = api_chat(&e);
+    let z = api_chat(&e);
+    let w = api_chat(&e);
+    let (addr, seen) = fake_engine().await;
+    // The UI toggle (request privacy_class) was Local Only for these sends.
+    sent_to_model(&e, &y, addr, &seen, false, "plain local send").await;
+    sent_to_model(&e, &z, addr, &seen, true, "stream local send").await;
+
+    for chat in [&y, &z] {
+        let (st, v) = owner_propose_status(&e, json!({ "content": "x", "session_id": chat, "tier": "accepted" })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "a note from a chat sent as Local Only was allowed for all chats: {v}");
+    }
+    let tok = agent_token(&e, &y, &["memory.propose"]).await;
+    let (_, v) = call(&e.app, "POST", "/api/memory/curated/propose", &tok, Some(json!({ "content": "from y" }))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(note(&list(&e).await, &id)["origin_privacy"], "local_only");
+
+    // Control: a chat only ever sent as API Allowed.
+    let (st, v) = owner_propose_status(&e, json!({ "content": "ok", "session_id": w, "tier": "accepted" })).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    // Gateway lock: chat notes and chatless notes are Local Only.
+    set_lock(&e, true).await;
+    let (st, _) = owner_propose_status(&e, json!({ "content": "chatless while locked" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a chatless note written under the lock was allowed for all chats");
+    let (st, v) = owner_propose_status(&e, json!({ "content": "chat note while locked", "session_id": w })).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["note"]["origin_privacy"], "local_only");
+    set_lock(&e, false).await;
+    let (st, _) = owner_propose_status(&e, json!({ "content": "chatless unlocked" })).await;
+    assert_eq!(st, StatusCode::CREATED);
+}
+
+/// A replacement must reach at least as far as the note it replaces; agents
+/// can only replace notes from their own chat.
+#[tokio::test]
+async fn replacements_cannot_reach_less_than_the_note_they_replace() {
+    let e = env();
+    let decide_scope = |id: String, scope: Option<&'static str>| {
+        let app = e.app.clone();
+        async move {
+            let body = match scope {
+                Some(s) => json!({ "approve": true, "scope": s }),
+                None => json!({ "approve": true }),
+            };
+            call(&app, "POST", &format!("/api/memory/curated/{id}/decide"), ROOT, Some(body)).await.0
+        }
+    };
+
+    // Chat-only replacement of an all-chats note.
+    let g = propose(&e, json!({ "content": "GLOBALNOTE" })).await;
+    assert_eq!(decide(&e, ROOT, &g, true).await, StatusCode::OK);
+    let a = api_chat(&e);
+    let r = propose(&e, json!({ "content": "CHATONLY", "session_id": a, "supersedes": g })).await;
+    assert_eq!(decide_scope(r.clone(), None).await, StatusCode::CONFLICT);
+    assert_eq!(decide_scope(r.clone(), Some("this_chat")).await, StatusCode::CONFLICT);
+    let notes = list(&e).await;
+    assert_eq!(note(&notes, &g)["state"], "approved", "the global note was retired");
+    assert_eq!(note(&notes, &r)["state"], "review", "a refused approval must not approve");
+    assert_eq!(decide_scope(r.clone(), Some("all_chats")).await, StatusCode::OK);
+    assert_eq!(note(&list(&e).await, &g)["state"], "superseded");
+
+    // Stricter-privacy replacement in the same chat.
+    let b = api_chat(&e);
+    let p1 = propose(&e, json!({ "content": "OPENCHATNOTE", "session_id": b })).await;
+    assert_eq!(decide(&e, ROOT, &p1, true).await, StatusCode::OK);
+    let (addr, seen) = fake_engine().await;
+    sent_to_model(&e, &b, addr, &seen, false, "local send in b").await;
+    let p2 = propose(&e, json!({ "content": "LOCALREPLACEMENT", "session_id": b, "supersedes": p1 })).await;
+    assert_eq!(note(&list(&e).await, &p2)["origin_privacy"], "local_only");
+    assert_eq!(decide_scope(p2.clone(), Some("this_chat")).await, StatusCode::CONFLICT);
+    assert_eq!(note(&list(&e).await, &p1)["state"], "approved");
+
+    // Agents: only notes of their own chat.
+    let c = api_chat(&e);
+    let g2 = propose(&e, json!({ "content": "SECONDGLOBAL" })).await;
+    assert_eq!(decide(&e, ROOT, &g2, true).await, StatusCode::OK);
+    let own = propose(&e, json!({ "content": "CHATCNOTE", "session_id": c })).await;
+    assert_eq!(decide(&e, ROOT, &own, true).await, StatusCode::OK);
+    let tok = agent_token(&e, &c, &["memory.propose"]).await;
+    let (st, _) = call(&e.app, "POST", "/api/memory/curated/propose", &tok, Some(json!({ "content": "x", "supersedes": g2 }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "an agent replaced a note outside its chat");
+    let (st, v) = call(&e.app, "POST", "/api/memory/curated/propose", &tok, Some(json!({ "content": "CHATCNEW", "supersedes": own }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(decide(&e, ROOT, &id, true).await, StatusCode::OK);
+    assert_eq!(note(&list(&e).await, &own)["state"], "superseded");
 }

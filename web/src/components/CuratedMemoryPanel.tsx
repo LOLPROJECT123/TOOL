@@ -46,6 +46,14 @@ async function errorText(res: Response): Promise<string> {
   return `Request failed (HTTP ${res.status}).`;
 }
 
+const PRIVACY_NOTE: Record<string, string> = {
+  local_only:
+    'Written in a Local Only chat (or while Local Only was on): it stays in that chat and is only sent to models on this computer or your local network.',
+  fleet: 'Written in a Fleet chat: it stays in that chat and is only sent where Fleet (or a stricter setting) allows.',
+  self_hosted:
+    'Written in a Self-hosted chat: it stays in that chat and is only sent where Self-hosted (or a stricter setting) allows.',
+};
+
 function age(unix: number, now: number): string {
   const s = Math.max(0, now - unix);
   if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
@@ -158,8 +166,8 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
       </div>
       {n.origin_local_only && (
         <div style={{ marginTop: 4 }}>
-          From a {n.origin_privacy === 'local_only' ? 'Local Only' : n.origin_privacy.replace('_', ' ')} chat: it stays in that chat and is never sent
-          to an online AI service.
+          {PRIVACY_NOTE[n.origin_privacy] ??
+            'Written under a stricter privacy setting: it stays in that chat and is only used when that setting (or a stricter one) applies.'}
         </div>
       )}
       {n.block_reason && <div style={{ color: 'var(--danger, #b42318)', marginTop: 4 }}>{n.block_reason}</div>}
