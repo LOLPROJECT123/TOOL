@@ -89,16 +89,37 @@ fn presented_token(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// Host part of an Origin/Referer URL, lowercased, without port/brackets.
+/// Host part of a URL, lowercased, without port/brackets. Parsed with the
+/// same WHATWG parser reqwest uses (`reqwest::Url`), so the host checked is
+/// the host a request would be sent to: `\`, `?` and `#` end the authority
+/// exactly as they do for reqwest (`https://paid.example\v1#.local` is
+/// `paid.example`, not `….local`).
 pub fn url_host(url: &str) -> Option<String> {
-    let rest = url.split("://").nth(1)?;
-    let authority = rest.split('/').next()?;
-    let authority = authority.rsplit('@').next()?; // strip any userinfo
-    if let Some(end) = authority.find(']') {
-        // IPv6 literal [::1]:7700
-        return Some(authority[1..end].to_lowercase());
+    let u = reqwest::Url::parse(url.trim()).ok()?;
+    let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Host of a model endpoint, or why it is not acceptable. Stricter than
+/// `url_host`: only http(s), and no `?`, `#`, `\` or user:password@ part
+/// anywhere, so what is checked, what is shown and what reqwest connects
+/// to cannot disagree.
+pub fn endpoint_host(url: &str) -> Result<String, String> {
+    let raw = url.trim();
+    if raw.contains(['?', '#', '\\']) {
+        return Err(format!("Endpoint '{}' must not contain '?', '#' or '\\'.", raw));
     }
-    Some(authority.split(':').next()?.to_lowercase())
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("Endpoint '{}' must not contain spaces or control characters.", raw));
+    }
+    let u = reqwest::Url::parse(raw).map_err(|e| format!("Endpoint '{}' is not a valid URL ({}).", raw, e))?;
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return Err(format!("Endpoint '{}' must use http or https.", raw));
+    }
+    if !u.username().is_empty() || u.password().is_some() || raw.split("://").nth(1).map_or(false, |r| r.split('/').next().unwrap_or("").contains('@')) {
+        return Err(format!("Endpoint '{}' must not embed credentials.", raw));
+    }
+    url_host(raw).ok_or_else(|| format!("Endpoint '{}' has no host.", raw))
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

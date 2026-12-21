@@ -126,7 +126,9 @@ pub fn is_paid(provider: &str, endpoint: Option<&str>) -> bool {
         return false;
     }
     if provider == "openai_compat" {
-        if let Some(host) = endpoint.filter(|e| !e.trim().is_empty()).and_then(crate::auth::url_host) {
+        // Parsed like reqwest; an endpoint that does not parse cleanly
+        // ('?', '#', '\', userinfo) stays paid (fail closed).
+        if let Some(Ok(host)) = endpoint.filter(|e| !e.trim().is_empty()).map(crate::auth::endpoint_host) {
             return !matches!(
                 classify_host(&host),
                 HostClass::Loopback | HostClass::PrivateLan | HostClass::Mesh | HostClass::LocalName
@@ -235,22 +237,21 @@ pub struct Ask<'a> {
     pub max_output_tokens: u32,
 }
 
-/// Prompt tokens, counted high on purpose: 3 characters per token (the
-/// usual ratio is about 4) plus the explanation prompt and 8 tokens of
-/// framing per message.
-pub fn estimate_input_tokens(req: &GenerationRequest) -> i64 {
-    let chars: usize = req.messages.iter().map(|m| m.content.chars().count()).sum::<usize>()
-        + crate::providers::explanation_system_prompt(&req.explanation_level).chars().count();
-    (chars as i64 + 2) / 3 + 8 * (req.messages.len() as i64 + 1)
-}
-
 impl<'a> Ask<'a> {
+    /// Prompt bound from the body that will actually be sent (after egress
+    /// redaction), at one token per 2 bytes — an upper bound for English
+    /// and CJK alike (see `providers::input_token_bound`).
     pub fn for_request(req: &'a GenerationRequest) -> Self {
+        Self::for_request_with_history(req, &crate::providers::replay::ReplayHistory::default())
+    }
+
+    /// Same, including reasoning blocks that `history` will replay.
+    pub fn for_request_with_history(req: &'a GenerationRequest, history: &crate::providers::replay::ReplayHistory) -> Self {
         Ask {
             provider: &req.provider,
             model: &req.model_id,
             endpoint: req.endpoint.as_deref(),
-            est_input_tokens: estimate_input_tokens(req),
+            est_input_tokens: crate::providers::input_token_bound(req, history),
             max_output_tokens: crate::providers::effective_max_tokens(req),
         }
     }
@@ -303,16 +304,28 @@ pub fn provider_spent(db: &Database, provider: &str) -> anyhow::Result<f64> {
     db.with_conn(|c| provider_spent_conn(c, provider))
 }
 
-/// Upper bound of one call's cost: every prompt token at the full input
-/// price (cache discounts are not assumed), plus the whole output limit.
+/// Upper bound of one call's cost: every prompt token at the higher of the
+/// input and cache-write prices (a prompt can be written to the cache, and
+/// cache reads are never assumed), plus the whole output limit.
 pub fn estimate_usd(price: &prices::PriceRow, est_input_tokens: i64, max_output_tokens: u32) -> f64 {
-    (est_input_tokens.max(0) as f64 * price.input_per_m + max_output_tokens as f64 * price.output_per_m) / 1_000_000.0
+    let prompt_price = price.input_per_m.max(price.cache_write_per_m.unwrap_or(price.input_per_m));
+    (est_input_tokens.max(0) as f64 * prompt_price + max_output_tokens as f64 * price.output_per_m) / 1_000_000.0
 }
 
 /// Reserve for `req` within `run`. Reads the provider cap from the
 /// environment.
 pub fn reserve(db: &Database, run: &Run, req: &GenerationRequest) -> Result<Permit, SpendError> {
     reserve_ask(db, run, &Ask::for_request(req), provider_cap)
+}
+
+/// `reserve` for a call that will replay stored reasoning (`history`).
+pub fn reserve_with_history(
+    db: &Database,
+    run: &Run,
+    req: &GenerationRequest,
+    history: &crate::providers::replay::ReplayHistory,
+) -> Result<Permit, SpendError> {
+    reserve_ask(db, run, &Ask::for_request_with_history(req, history), provider_cap)
 }
 
 /// `reserve` with the cap source passed in (tests use a fixed cap).
@@ -408,6 +421,7 @@ pub(crate) fn reserve_ask(
         provider: ask.provider.to_string(),
         model: ask.model.to_string(),
         max_out: ask.max_output_tokens,
+        max_in: ask.est_input_tokens,
         paid,
         reserved_usd,
         price,
@@ -425,6 +439,8 @@ pub struct Permit {
     provider: String,
     model: String,
     max_out: u32,
+    /// Prompt-token bound the reservation was priced for.
+    max_in: i64,
     paid: bool,
     reserved_usd: f64,
     price: Option<prices::PriceRow>,
@@ -461,6 +477,19 @@ impl Permit {
         self.reserved_usd
     }
 
+    /// The final body's prompt bound (computed in `dispatch` on exactly what
+    /// is sent, replayed reasoning included) must fit what was reserved.
+    pub(crate) fn check_input_bound(&self, bound: i64) -> anyhow::Result<()> {
+        if self.paid && bound > self.max_in {
+            anyhow::bail!(
+                "Spend gate: the prompt to send (up to {} tokens) is larger than what was reserved ({} tokens). Nothing was sent.",
+                bound,
+                self.max_in
+            );
+        }
+        Ok(())
+    }
+
     /// The request must be the one the permit was reserved for.
     pub(crate) fn check_request(&self, req: &GenerationRequest) -> anyhow::Result<()> {
         if req.provider != self.provider || req.model_id != self.model {
@@ -486,7 +515,19 @@ impl Permit {
     pub fn settle(mut self, metrics: &mut GenerationMetrics) -> f64 {
         let actual = if !self.paid {
             0.0
-        } else if metrics.cost_source == "openrouter_billed" && metrics.est_cost_usd.is_finite() && metrics.est_cost_usd >= 0.0 {
+        } else if !metrics.usage_reported {
+            // No token counts from the provider: the cost is unknown, so the
+            // whole reservation stays counted (marked unconfirmed on drop).
+            metrics.est_cost_usd = self.reserved_usd;
+            metrics.cost_source = "reserved_upper_bound_usage_not_reported".into();
+            f64::NAN
+        } else if self.provider == "openrouter"
+            && metrics.cost_source == "openrouter_billed"
+            && metrics.est_cost_usd.is_finite()
+            && metrics.est_cost_usd >= 0.0
+        {
+            // Only OpenRouter bills a `usage.cost`; any other provider's
+            // self-reported cost is ignored in favour of the price row.
             metrics.est_cost_usd
         } else if let Some(p) = &self.price {
             let c = prices::cost_of(p, metrics);
@@ -524,6 +565,7 @@ impl Permit {
             provider: req.provider.clone(),
             model: req.model_id.clone(),
             max_out: crate::providers::effective_max_tokens(req),
+            max_in: i64::MAX,
             paid: is_paid(&req.provider, req.endpoint.as_deref()),
             reserved_usd: 0.0,
             price: None,

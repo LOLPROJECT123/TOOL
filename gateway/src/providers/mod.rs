@@ -62,6 +62,10 @@ pub struct GenerationMetrics {
     pub cost_source: String, // reported | estimated
     pub residency: String,   // Local | Fleet | Self-hosted | Third-party API
     pub warm_start: bool,
+    /// True only when the provider reported both prompt and output token
+    /// counts. Spend settlement keeps the full reservation when false (#71).
+    #[serde(default)]
+    pub usage_reported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +236,18 @@ fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
+/// Client for local / LAN model engines. No proxy (an HTTP(S)_PROXY setting
+/// must not carry a local prompt off the machine) and no redirects (a
+/// local engine must not be able to bounce the request to another host,
+/// which would skip the endpoint checks).
+pub fn local_http_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 /// Plain-language adaptive-depth system prompt prefix (stable prefix first for KV/prompt cache hits).
 pub fn explanation_system_prompt(level: &str) -> &'static str {
     match level {
@@ -309,18 +325,9 @@ pub fn classify_host(host: &str) -> HostClass {
 ///   override pointing at loopback/LAN would leak the BYOK key inward).
 /// Custom OpenAI-compatible endpoints may be LAN/self-hosted (still never metadata).
 pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<()> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| anyhow!("Endpoint '{}' must be an http(s) URL.", url))?;
-    if scheme != "http" && scheme != "https" {
-        return Err(anyhow!("Endpoint '{}' must use http or https.", url));
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.contains('@') {
-        return Err(anyhow!("Endpoint '{}' must not embed credentials.", url));
-    }
-    let host = crate::auth::url_host(url)
-        .ok_or_else(|| anyhow!("Endpoint '{}' has no host.", url))?;
+    // Same parser as reqwest; rejects '?', '#', '\', userinfo (#101 review).
+    let host = crate::auth::endpoint_host(url).map_err(|e| anyhow!(e))?;
+    let scheme = reqwest::Url::parse(url.trim()).map(|u| u.scheme().to_string()).unwrap_or_default();
     let class = classify_host(&host);
     if class == HostClass::Metadata {
         return Err(anyhow!(
@@ -535,6 +542,8 @@ async fn dispatch(
             req.provider
         ));
     }
+    // The reservation must cover the body actually sent (#101 review).
+    permit.check_input_bound(body_token_bound(req, history))?;
     permit.mark_sent();
 
     match req.provider.as_str() {
@@ -623,6 +632,35 @@ async fn dispatch(
             .await
             .map(|response| (CompletionOutcome { response, reasoning: None }, Some(openai_fingerprint(req)))),
     }
+}
+
+/// Prompt-token upper bound of the body `dispatch` would send for `req`
+/// (egress-redacted, with the reasoning `history` would replay).
+pub fn input_token_bound(req: &GenerationRequest, history: &replay::ReplayHistory) -> i64 {
+    match egress_gate(req) {
+        Ok(redacted) => body_token_bound(&redacted, history),
+        // The call will be refused by the same gate; bound the raw request.
+        Err(_) => body_token_bound(req, history),
+    }
+}
+
+/// One token per 2 bytes of the serialized body: no tokenizer packs more
+/// than 2 bytes into a token on average for English, code or CJK (UTF-8
+/// CJK is 3 bytes per character and at least 1 token per 1–2 characters),
+/// plus a few tokens of framing per message. `req` is already redacted.
+fn body_token_bound(req: &GenerationRequest, history: &replay::ReplayHistory) -> i64 {
+    let body = match req.provider.as_str() {
+        // The larger (session) Anthropic body, replayed thinking included.
+        "claude" => anthropic_session_body(req, history).0,
+        "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
+            serde_json::json!({ "model": req.model_id, "messages": local_openai_messages(req) })
+        }
+        // Gemini's body carries the same text as the OpenAI shape with a
+        // few bytes more framing per message, covered by the slack below.
+        _ => serde_json::json!({ "model": req.model_id, "messages": openai_messages(req) }),
+    };
+    let bytes = serde_json::to_vec(&body).map(|v| v.len() as i64).unwrap_or(i64::MAX / 4);
+    (bytes + 1) / 2 + 8 * (req.messages.len() as i64 + 2)
 }
 
 /// Build the Anthropic request body. `req` is the already-redacted request;
@@ -825,6 +863,7 @@ async fn call_anthropic_claude(
             cost_source: cost_source.into(),
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usage"]["input_tokens"].is_i64() && json["usage"]["output_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -956,6 +995,8 @@ async fn call_google_gemini(
             cost_source: "reported_tokens_official_rate".into(),
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usageMetadata"]["promptTokenCount"].is_i64()
+                && json["usageMetadata"]["candidatesTokenCount"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1048,7 +1089,10 @@ async fn call_remote_openai_compat(
         None
     };
 
-    let (est_cost, cost_source) = if let Some(exact_cost) = json["usage"]["cost"].as_f64() {
+    // `usage.cost` is OpenRouter's billed figure; from any other endpoint it
+    // is just a number the server chose, so it is not trusted.
+    let billed = if provider_id == "openrouter" { json["usage"]["cost"].as_f64() } else { None };
+    let (est_cost, cost_source) = if let Some(exact_cost) = billed {
         (exact_cost, "openrouter_billed".to_string())
     } else if let Some(rates) = deepseek {
         (cache_usage::cost(&rates, &usage, out_tok), "reported_tokens_official_rate".to_string())
@@ -1102,6 +1146,7 @@ async fn call_remote_openai_compat(
             cost_source,
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1123,9 +1168,7 @@ async fn call_local_openai_compat(
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = local_http_client(Duration::from_secs(120))?;
 
     let resp = client
         .post(&url)
@@ -1193,6 +1236,7 @@ async fn call_local_openai_compat(
             cost_source: "estimated".into(),
             residency: "Local".into(),
             warm_start,
+            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1263,6 +1307,7 @@ async fn call_local_builtin(
             cost_source: "estimated".into(),
             residency: "Local".into(),
             warm_start,
+            usage_reported: false,
         },
     })
 }

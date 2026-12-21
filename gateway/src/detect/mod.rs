@@ -588,10 +588,10 @@ async fn detect_runtimes_and_models(
     model_dir: &Path,
     os: &OsInfo,
 ) -> (Vec<DetectedRuntime>, Vec<DetectedLocalModel>) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(500))
-        .build()
-        .unwrap_or_default();
+    // Local probes: no proxy, no redirects (#101 review).
+    let Ok(client) = crate::providers::local_http_client(Duration::from_millis(500)) else {
+        return (Vec::new(), Vec::new());
+    };
 
     let mut runtimes = Vec::new();
     let mut models = Vec::new();

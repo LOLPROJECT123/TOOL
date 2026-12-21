@@ -62,7 +62,8 @@ pub fn local_only_target(provider: &str, endpoint: Option<&str>) -> Result<Strin
         None => crate::providers::default_local_endpoint(provider)
             .ok_or_else(|| format!("No default address for '{}'.", provider))?,
     };
-    let host = crate::auth::url_host(&ep).ok_or_else(|| format!("'{}' has no host.", ep))?;
+    // Same parser as reqwest; '?', '#', '\' and userinfo are refused.
+    let host = crate::auth::endpoint_host(&ep)?;
     match classify_host(&host) {
         HostClass::Loopback | HostClass::PrivateLan | HostClass::LocalName => Ok(ep),
         _ => Err(format!(

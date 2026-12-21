@@ -1071,7 +1071,7 @@ async fn send_message(
 
     // 3. Spend gate (#71): reserve against the provider and run caps
     // before anything is sent; refusals fail closed.
-    let permit = match reserve_for(&state, &principal.label(), &gen_req) {
+    let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
         Ok(p) => p,
         Err(resp) => {
             let _ = state.db.update_session_status(&session_id, "idle");
@@ -1171,9 +1171,11 @@ fn reserve_for(
     state: &AppState,
     principal_label: &str,
     req: &GenerationRequest,
+    history: &crate::providers::replay::ReplayHistory,
 ) -> Result<crate::spend::Permit, axum::response::Response> {
     let run = start_run(principal_label, None, None)?;
-    crate::spend::reserve(&state.db, &run, req).map_err(|e| spend_refusal(&e))
+    // Priced on the body that will be sent, replayed reasoning included.
+    crate::spend::reserve_with_history(&state.db, &run, req, history).map_err(|e| spend_refusal(&e))
 }
 
 /// Save an assistant reply (#64). Reasoning goes to its own table, never into
@@ -1580,7 +1582,7 @@ async fn send_message_stream(
     };
     // Spend gate (#71), before anything is sent. The local streaming path
     // below is free but still counts as the run's step.
-    let permit = match reserve_for(&state, &principal.label(), &gen_req) {
+    let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
         Ok(p) => p,
         Err(resp) => {
             hub.abandon(&session_id, &epoch);
@@ -1699,10 +1701,12 @@ async fn send_message_stream(
                     format!("{}/v1/chat/completions", base)
                 };
                 let start = std::time::Instant::now();
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(90))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
+                // No proxy, no redirects (#101 review). A build failure is
+                // an error, never a fallback to a default client.
+                let client = match crate::providers::local_http_client(std::time::Duration::from_secs(90)) {
+                    Ok(c) => c,
+                    Err(e) => return RunOutcome::Blocked(format!("Could not start the local engine client: {}", e)),
+                };
                 let resp = client
                     .post(&url)
                     .json(&serde_json::json!({
@@ -1829,6 +1833,7 @@ async fn send_message_stream(
                                 cost_source: "estimated".into(),
                                 residency: "Local".into(),
                                 warm_start: was_warm,
+                                usage_reported: false,
                             };
                             crate::providers::observe_session_prefix(&sid_bg, &mut metrics, plan.fingerprint.clone());
                             Some(Ok(crate::providers::CompletionOutcome {

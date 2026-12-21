@@ -241,15 +241,211 @@ fn settle_uses_the_reserved_price_row_or_billed_cost() {
     let run = Run::start("owner", limits(0.5, 8));
     let p = reserve_ask(&db, &run, &ask("openai", "m-settle", 1000), cap(5.0)).unwrap();
     p.mark_sent();
-    let mut m = GenerationMetrics { input_tokens: 1000, output_tokens: 500, est_cost_usd: 99.0, cost_source: "reported_tokens_official_rate".into(), ..Default::default() };
+    let mut m = GenerationMetrics { input_tokens: 1000, output_tokens: 500, est_cost_usd: 99.0, cost_source: "reported_tokens_official_rate".into(), usage_reported: true, ..Default::default() };
     let c = p.settle(&mut m);
     assert!((c - 0.002).abs() < 1e-12, "{}", c);
     assert_eq!((m.est_cost_usd, m.cost_source.as_str()), (c, "price_row"));
     assert!((provider_spent(&db, "openai").unwrap() - 0.002).abs() < 1e-12);
 
+    // A non-OpenRouter provider claiming a billed cost is not trusted: the
+    // price row decides.
     let p = reserve_ask(&db, &run, &ask("openai", "m-settle", 1000), cap(5.0)).unwrap();
-    let mut billed = GenerationMetrics { est_cost_usd: 0.0123, cost_source: "openrouter_billed".into(), ..Default::default() };
+    p.mark_sent();
+    let mut fake = GenerationMetrics { input_tokens: 1000, output_tokens: 500, est_cost_usd: 0.0, cost_source: "openrouter_billed".into(), usage_reported: true, ..Default::default() };
+    assert!((p.settle(&mut fake) - 0.002).abs() < 1e-12, "usage.cost from openai must be ignored");
+    assert_eq!(fake.cost_source, "price_row");
+
+    // OpenRouter's billed figure is used.
+    prices::upsert(&db, price("openrouter", "m-or", 1.0, 2.0)).unwrap();
+    let p = reserve_ask(&db, &run, &ask("openrouter", "m-or", 1000), cap(5.0)).unwrap();
+    p.mark_sent();
+    let mut billed = GenerationMetrics { input_tokens: 1000, output_tokens: 500, est_cost_usd: 0.0123, cost_source: "openrouter_billed".into(), usage_reported: true, ..Default::default() };
     assert_eq!(p.settle(&mut billed), 0.0123);
+}
+
+#[test]
+fn missing_usage_keeps_the_whole_reservation() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-nousage", 0.0, 100.0)).unwrap(); // 1000 out = $0.10
+    let run = Run::start("owner", limits(0.5, 8));
+    let p = reserve_ask(&db, &run, &ask("openai", "m-nousage", 1000), cap(5.0)).unwrap();
+    p.mark_sent();
+    // The provider sent text but no token counts: approximate counts are
+    // not used to shrink the charge.
+    let mut m = GenerationMetrics { input_tokens: 1, output_tokens: 1, usage_reported: false, ..Default::default() };
+    assert!((p.settle(&mut m) - 0.1).abs() < 1e-12);
+    assert!((provider_spent(&db, "openai").unwrap() - 0.1).abs() < 1e-12, "full reservation stays counted");
+    assert_eq!(m.cost_source, "reserved_upper_bound_usage_not_reported");
+}
+
+#[test]
+fn reservation_prices_prompt_at_the_cache_write_rate_when_higher() {
+    let mut row = price("claude", "x", 3.0, 15.0);
+    row.cache_write_per_m = Some(3.75);
+    // 1M prompt tokens at $3.75 (not $3), no output.
+    assert!((estimate_usd(&row, 1_000_000, 0) - 3.75).abs() < 1e-9);
+    row.cache_write_per_m = None;
+    assert!((estimate_usd(&row, 1_000_000, 0) - 3.0).abs() < 1e-9);
+}
+
+fn gen_req(provider: &str, model: &str, text: &str) -> GenerationRequest {
+    GenerationRequest {
+        provider: provider.into(),
+        model_id: model.into(),
+        endpoint: None,
+        privacy_class: "api_ok".into(),
+        explanation_level: "Standard".into(),
+        messages: vec![crate::providers::ChatMessage { role: "user".into(), content: text.into() }],
+        temperature: 0.0,
+        max_tokens: 512,
+        context_limit: 200_000,
+    }
+}
+
+#[test]
+fn prompt_bound_is_at_least_half_the_body_bytes_cjk_included() {
+    let history = crate::providers::replay::ReplayHistory::default();
+    for text in ["hello world ".repeat(500), "漢字かな交じり文".repeat(500), "🙂".repeat(500)] {
+        let r = gen_req("openai", "m", &text);
+        let bound = crate::providers::input_token_bound(&r, &history);
+        assert!(bound * 2 >= text.len() as i64, "bound {} for {} bytes", bound, text.len());
+        // CJK and emoji: at least one token per character.
+        if !text.is_ascii() {
+            assert!(bound >= text.chars().count() as i64, "{} chars, bound {}", text.chars().count(), bound);
+        }
+    }
+}
+
+#[test]
+fn permit_refuses_a_body_larger_than_reserved() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-bound", 1.0, 1.0)).unwrap();
+    let run = Run::start("owner", limits(0.5, 8));
+    let small = Ask { est_input_tokens: 100, ..ask("openai", "m-bound", 10) };
+    let p = reserve_ask(&db, &run, &small, cap(5.0)).unwrap();
+    assert!(p.check_input_bound(100).is_ok());
+    assert!(p.check_input_bound(101).is_err(), "replayed thinking or a grown prompt must not ride on a smaller reservation");
+}
+
+#[tokio::test]
+async fn dispatch_refuses_a_prompt_bigger_than_its_reservation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            h.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 65536];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+            let _ = s
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes())
+                .await;
+        }
+    });
+    let model = "spendtest-bound-dispatch";
+    crate::providers::set_test_base_url(model, Some(format!("http://{}/v1", addr)));
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", model, 1.0, 1.0)).unwrap();
+    let run = Run::start("owner", limits(0.5, 8));
+    let short = gen_req("openai", model, "hi");
+    let p = reserve(&db, &run, &short).unwrap();
+    // Same provider, model and output limit, but a far longer prompt.
+    let long = gen_req("openai", model, &"x".repeat(20_000));
+    let vault = crate::providers::SecretVault::with_backend(Arc::new(crate::providers::keychain::MemoryFallbackKeychain::default()));
+    vault.set_key("openai", "sk-test-not-real".into());
+    let err = crate::providers::generate_completion(&long, &p, &vault, true, 0.0).await.unwrap_err();
+    assert!(err.to_string().contains("larger than what was reserved"), "{err}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    // The matching request goes through.
+    let p = reserve(&db, &run, &short).unwrap();
+    assert!(crate::providers::generate_completion(&short, &p, &vault, true, 0.0).await.is_ok());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// ---------- endpoint parsing (#101 review) ----------
+
+#[test]
+fn endpoint_host_matches_reqwest_and_refuses_ambiguous_forms() {
+    use crate::auth::{endpoint_host, url_host};
+    // The host reqwest would connect to, not what a split on '/' sees.
+    assert_eq!(url_host("https://paid.example\\v1\\chat/completions#.local").as_deref(), Some("paid.example"));
+    assert_eq!(url_host("http://evil.example?.local").as_deref(), Some("evil.example"));
+    assert_eq!(url_host("http://evil.example#@127.0.0.1/").as_deref(), Some("evil.example"));
+    assert_eq!(url_host("http://[::1]:8080/v1").as_deref(), Some("::1"));
+    assert_eq!(url_host("http://127.1:8080/v1").as_deref(), Some("127.0.0.1"));
+    for bad in [
+        "https://paid.example\\v1\\chat/completions#.local",
+        "http://evil.example?.local",
+        "http://evil.example/v1#x.local",
+        "http://user:pw@127.0.0.1/v1",
+        "http://evil.example@127.0.0.1/v1",
+        "ftp://127.0.0.1/",
+        "http:// 127.0.0.1/",
+        "not a url",
+    ] {
+        assert!(endpoint_host(bad).is_err(), "{} must be refused", bad);
+    }
+    assert_eq!(endpoint_host("http://127.0.0.1:11434/v1").as_deref(), Ok("127.0.0.1"));
+    assert_eq!(endpoint_host("http://my-mac.local:1234/v1").as_deref(), Ok("my-mac.local"));
+}
+
+#[test]
+fn ambiguous_endpoints_are_paid_and_not_local() {
+    let tricky = "https://paid.example\\v1\\chat/completions#.local";
+    assert!(is_paid("openai_compat", Some(tricky)), "counted as paid, so the cap applies");
+    assert!(is_paid("openai_compat", Some("http://evil.example?.local")));
+    assert!(crate::providers::validate_endpoint("openai_compat", tricky, false).is_err());
+    assert!(crate::providers::validate_endpoint("ollama", "http://evil.example?.local", true).is_err());
+    assert!(slots::local_only_target("ollama", Some("http://evil.example?.local")).is_err());
+    assert!(slots::local_only_target("ollama", Some(tricky)).is_err());
+    assert!(slots::local_only_target("ollama", Some("http://x@127.0.0.1:11434/v1")).is_err());
+    // Plain local forms still work.
+    assert!(!is_paid("openai_compat", Some("http://127.0.0.1:8000/v1")));
+    assert!(slots::local_only_target("ollama", Some("http://127.0.0.1:11434/v1")).is_ok());
+}
+
+#[tokio::test]
+async fn local_engine_redirects_are_not_followed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Target the redirect would send the prompt to.
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let th = target_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = target.accept().await {
+            th.fetch_add(1, Ordering::SeqCst);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+        }
+    });
+    // Local engine that answers with a redirect.
+    let engine = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine_addr = engine.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = engine.accept().await {
+            let mut buf = [0u8; 8192];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                target_addr
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+    let mut r = gen_req("ollama", "qwen3", "secret plan");
+    r.endpoint = Some(format!("http://{}/v1", engine_addr));
+    r.privacy_class = "local_only".into();
+    let vault = crate::providers::SecretVault::with_backend(Arc::new(crate::providers::keychain::MemoryFallbackKeychain::default()));
+    let res = crate::providers::generate_completion(&r, &Permit::unmetered_for_test(&r), &vault, true, 0.0).await;
+    assert!(res.is_err(), "a redirect is an error, not followed");
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0, "the prompt was forwarded by a redirect");
 }
 
 #[test]
