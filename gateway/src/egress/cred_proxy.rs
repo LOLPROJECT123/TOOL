@@ -331,6 +331,10 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
         (status, msg)
     };
 
+    // The extractor already refuses phones; `proxy` is also callable directly.
+    if matches!(who, Principal::Device(_)) {
+        return Err(deny(StatusCode::FORBIDDEN, "Phone tokens cannot use the egress proxy.".into()));
+    }
     if let Principal::Agent(a) = who {
         if !a.caps.contains(&Cap::EgressProxy) {
             return Err(deny(StatusCode::FORBIDDEN, "This agent token lacks the egress.proxy permission.".into()));

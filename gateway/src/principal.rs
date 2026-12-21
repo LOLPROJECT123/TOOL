@@ -14,6 +14,12 @@
 //!   only a short deny-by-default allowlist of routes (`AGENT_ROUTES`), and
 //!   their identity fields in the body are replaced by the server.
 //!
+//! - `Device`: a phone token the owner issues (#45, #54). Scopes are
+//!   `read_approvals` and `decide_approvals`; it reaches only `DEVICE_ROUTES`
+//!   (health, the phone approval list, and deciding one approval with its
+//!   code). The `Principal` extractor refuses it, so no handler written for
+//!   owners or agents can be reached with a phone token.
+//!
 //! The database stores only the SHA-256 of each issued token and pairing
 //! code. The raw token is returned once, at issue time.
 //!
@@ -89,11 +95,36 @@ pub struct AgentPrincipal {
     pub expires_at: i64,
 }
 
+/// Phone tokens: 7 days by default, at most 30.
+pub const DEVICE_DEFAULT_TTL_DAYS: i64 = 7;
+pub const DEVICE_MAX_TTL_DAYS: i64 = 30;
+
+/// What a phone token may do. Unknown names are refused when issuing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceScope {
+    /// See pending approvals (redacted summary, risk, expiry).
+    ReadApprovals,
+    /// Approve or deny one, with its single-use code.
+    DecideApprovals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DevicePrincipal {
+    /// Device id (used to revoke).
+    pub id: String,
+    pub name: String,
+    pub scopes: Vec<DeviceScope>,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Principal {
     Owner(OwnerPrincipal),
     Agent(AgentPrincipal),
+    Device(DevicePrincipal),
 }
 
 impl Principal {
@@ -105,6 +136,7 @@ impl Principal {
                 Some(id) => format!("owner:{}", id.chars().take(8).collect::<String>()),
             },
             Principal::Agent(a) => format!("agent:{}", a.agent_id),
+            Principal::Device(d) => format!("phone:{}", d.id.chars().take(8).collect::<String>()),
         }
     }
     pub fn is_owner(&self) -> bool {
@@ -177,6 +209,18 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             expires_at INTEGER NOT NULL,
             consumed_at INTEGER
         );
+        -- Phone tokens (#45, #54). Only the SHA-256 is stored. One row per
+        -- phone; revoking sets revoked_at, a single-row UPDATE (no settings
+        -- blob that a later write could put back).
+        CREATE TABLE IF NOT EXISTS device_tokens (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            token_sha256 TEXT NOT NULL UNIQUE,
+            scopes_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            revoked_at INTEGER
+        );
         "#,
     )
 }
@@ -209,7 +253,9 @@ pub fn resolve(db: &Database, root_token: &str, token: &str) -> Option<Principal
         })
         .ok()
         .flatten();
-    let (id, kind, agent_id, session_id, caps_json, max_mode, expires_at, revoked_at) = row?;
+    let Some((id, kind, agent_id, session_id, caps_json, max_mode, expires_at, revoked_at)) = row else {
+        return resolve_device(db, &hash, now);
+    };
     if revoked_at.is_some() || expires_at <= now {
         return None;
     }
@@ -229,6 +275,72 @@ pub fn resolve(db: &Database, root_token: &str, token: &str) -> Option<Principal
         }
         _ => None,
     }
+}
+
+/// A phone token by hash. Revoked, expired or unreadable scopes: `None` (401).
+fn resolve_device(db: &Database, hash: &str, now: i64) -> Option<Principal> {
+    type Row = (String, String, String, i64, Option<i64>);
+    let row: Option<Row> = db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT id, name, scopes_json, expires_at, revoked_at FROM device_tokens WHERE token_sha256 = ?1",
+                params![hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?)
+        })
+        .ok()
+        .flatten();
+    let (id, name, scopes_json, expires_at, revoked_at) = row?;
+    if revoked_at.is_some() || expires_at <= now {
+        return None;
+    }
+    let scopes: Vec<DeviceScope> = serde_json::from_str(&scopes_json).ok()?;
+    Some(Principal::Device(DevicePrincipal { id, name, scopes, expires_at }))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueDevice {
+    /// What the owner calls this phone ("Pixel 8").
+    pub name: String,
+    pub scopes: Vec<DeviceScope>,
+    pub ttl_days: Option<i64>,
+}
+
+/// Issue a phone token. Returns the device and the raw token, which is
+/// shown once and never stored.
+pub fn issue_device(db: &Database, req: &IssueDevice) -> Result<(DevicePrincipal, String)> {
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("Give the phone a name of 1-64 characters."));
+    }
+    let mut scopes = Vec::new();
+    for s in &req.scopes {
+        if !scopes.contains(s) {
+            scopes.push(*s);
+        }
+    }
+    if scopes.is_empty() {
+        return Err(anyhow!("Choose at least one permission: read_approvals or decide_approvals."));
+    }
+    let ttl = req.ttl_days.unwrap_or(DEVICE_DEFAULT_TTL_DAYS);
+    if !(1..=DEVICE_MAX_TTL_DAYS).contains(&ttl) {
+        return Err(anyhow!("A phone token lasts 1 to {} days.", DEVICE_MAX_TTL_DAYS));
+    }
+    let token = format!("hpd_{}", random_hex());
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    let expires_at = now + ttl * 86_400;
+    let scopes_json = serde_json::to_string(&scopes)?;
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO device_tokens (id, name, token_sha256, scopes_json, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, sha256_hex(&token), scopes_json, now, expires_at],
+        )?;
+        Ok(())
+    })?;
+    Ok((DevicePrincipal { id, name: name.to_string(), scopes, expires_at }, token))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -303,19 +415,61 @@ pub fn issue_owner_session(db: &Database) -> Result<(String, String, i64)> {
     Ok((id, token, expires_at))
 }
 
-/// Revoke an agent token or owner session. True if it was active.
+/// Revoke an agent token, owner session or phone. True if it was active.
 pub fn revoke(db: &Database, id: &str) -> Result<bool> {
     let now = now_unix();
     db.with_conn(|c| {
-        Ok(c.execute(
+        let p = c.execute(
             "UPDATE principals SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
             params![now, id],
-        )? == 1)
+        )?;
+        let d = c.execute(
+            "UPDATE device_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![now, id],
+        )?;
+        Ok(p + d == 1)
     })
 }
 
-/// Issued principals, newest first, without any token material.
+/// Issued phones, newest first. Never includes the token or its hash.
+pub fn list_devices(db: &Database) -> Result<Vec<Value>> {
+    let now = now_unix();
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, name, scopes_json, created_at, expires_at, revoked_at
+             FROM device_tokens ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let scopes: String = r.get(2)?;
+                let expires_at: i64 = r.get(4)?;
+                let revoked_at: Option<i64> = r.get(5)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "kind": "device",
+                    "name": r.get::<_, String>(1)?,
+                    "scopes": serde_json::from_str::<Value>(&scopes).unwrap_or(Value::Null),
+                    "created_at": r.get::<_, i64>(3)?,
+                    "expires_at": expires_at,
+                    "revoked_at": revoked_at,
+                    "active": revoked_at.is_none() && expires_at > now,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+/// Issued principals (agents, owner sessions, phones), newest first,
+/// without any token material.
 pub fn list(db: &Database) -> Result<Vec<Value>> {
+    let mut all = list_principal_rows(db)?;
+    all.extend(list_devices(db)?);
+    all.sort_by_key(|v| std::cmp::Reverse(v["created_at"].as_i64().unwrap_or(0)));
+    Ok(all)
+}
+
+fn list_principal_rows(db: &Database) -> Result<Vec<Value>> {
     let now = now_unix();
     db.with_conn(|c| {
         let mut stmt = c.prepare(
@@ -427,6 +581,46 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {
     AGENT_ROUTES.iter().find(|r| r.method == method.as_str() && r.path == path)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceRoute {
+    pub method: &'static str,
+    /// `{name}` matches exactly one non-empty path segment.
+    pub template: &'static str,
+    pub scope: Option<DeviceScope>,
+}
+
+/// Everything a phone token can reach. Anything else is 403. The decide
+/// route needs the approval's single-use code; there is no decide-by-id.
+pub const DEVICE_ROUTES: &[DeviceRoute] = &[
+    DeviceRoute { method: "GET", template: "/api/health", scope: None },
+    DeviceRoute { method: "GET", template: "/api/phone/approvals", scope: Some(DeviceScope::ReadApprovals) },
+    DeviceRoute {
+        method: "POST",
+        template: "/api/phone/approvals/{id}/decide",
+        scope: Some(DeviceScope::DecideApprovals),
+    },
+];
+
+/// Segment-by-segment match of a path against a route template.
+pub fn path_matches_template(template: &str, path: &str) -> bool {
+    let t: Vec<&str> = template.split('/').collect();
+    let p: Vec<&str> = path.split('/').collect();
+    t.len() == p.len()
+        && t.iter().zip(&p).all(|(t, p)| {
+            if t.starts_with('{') && t.ends_with('}') {
+                !p.is_empty()
+            } else {
+                t == p
+            }
+        })
+}
+
+pub fn device_route(method: &Method, path: &str) -> Option<&'static DeviceRoute> {
+    DEVICE_ROUTES
+        .iter()
+        .find(|r| r.method == method.as_str() && path_matches_template(r.template, path))
 }
 
 /// Owner requests to the exec routes: `approver` is replaced by the
@@ -561,14 +755,47 @@ pub fn stamp_owner_body(label: &str, body: &[u8]) -> Option<Vec<u8>> {
 // Extractors
 // ---------------------------------------------------------------------------
 
+/// Owner or agent. A phone token is refused (403) here, so every handler
+/// that takes `Principal` or `OwnerOnly` is closed to phones even if the
+/// route allowlist were wrong. Phone handlers use `PhoneCaller`.
 impl<S: Send + Sync> FromRequestParts<S> for Principal {
     type Rejection = Response;
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<Principal>()
-            .cloned()
-            .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "Not signed in."))
+        match parts.extensions.get::<Principal>() {
+            None => Err(json_error(StatusCode::UNAUTHORIZED, "Not signed in.")),
+            Some(Principal::Device(_)) => Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Phone tokens can only see and decide approvals.",
+            )),
+            Some(p) => Ok(p.clone()),
+        }
+    }
+}
+
+/// Caller of the phone approval routes: a phone token, or the owner (for
+/// trying the routes from this computer). Agents are refused (403).
+#[derive(Debug, Clone)]
+pub struct PhoneCaller(pub Principal);
+
+impl PhoneCaller {
+    /// The owner has every scope; a phone only the ones it was issued.
+    pub fn has_scope(&self, scope: DeviceScope) -> bool {
+        match &self.0 {
+            Principal::Owner(_) => true,
+            Principal::Device(d) => d.scopes.contains(&scope),
+            Principal::Agent(_) => false,
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for PhoneCaller {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<Principal>() {
+            None => Err(json_error(StatusCode::UNAUTHORIZED, "Not signed in.")),
+            Some(Principal::Agent(_)) => Err(json_error(StatusCode::FORBIDDEN, "Agent tokens cannot use phone routes.")),
+            Some(p) => Ok(PhoneCaller(p.clone())),
+        }
     }
 }
 
@@ -598,6 +825,7 @@ pub fn routes() -> Router<crate::api::AppState> {
         .route("/auth/pair", post(pair_handler))
         .route("/principals", get(list_handler))
         .route("/principals/agents", post(issue_agent_handler))
+        .route("/principals/devices", post(issue_device_handler))
         .route("/principals/{id}", delete(revoke_handler))
 }
 
@@ -660,6 +888,27 @@ async fn issue_agent_handler(
                 "principal": p,
                 "token": token,
                 "note": "Shown once. Give it to this agent only; it works only in its own chat session and only for the listed capabilities.",
+            })),
+        )
+            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// `POST /api/principals/devices {name, scopes, ttl_days?}` (owner only).
+/// Unknown scopes and unknown fields are refused (422) by the parser.
+async fn issue_device_handler(
+    _o: OwnerOnly,
+    State(state): State<crate::api::AppState>,
+    Json(req): Json<IssueDevice>,
+) -> Response {
+    match issue_device(&state.db, &req) {
+        Ok((d, token)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "device": d,
+                "token": token,
+                "note": "Shown once. Put it in the phone's approval client. It can only list approvals and approve or deny one with its code. Remove the phone here to stop it at once.",
             })),
         )
             .into_response(),

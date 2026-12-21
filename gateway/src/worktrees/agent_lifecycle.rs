@@ -300,6 +300,8 @@ pub fn lease_path(db: &Database, ws: &Path, principal_id: &str) -> Result<Option
 pub fn exec_workspace(db: &Database, ws: &Path, principal: &Principal) -> Result<PathBuf, Response> {
     match principal {
         Principal::Owner(_) => Ok(ws.to_path_buf()),
+        // The extractor already refuses phones; never give one a workspace.
+        Principal::Device(_) => Err(json_error(StatusCode::FORBIDDEN, "Phone tokens cannot run tools.")),
         Principal::Agent(a) => match lease_path(db, ws, &a.id) {
             Ok(Some(p)) => Ok(p),
             Ok(None) => Ok(ws.to_path_buf()),
