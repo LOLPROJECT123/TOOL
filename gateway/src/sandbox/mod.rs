@@ -1,3 +1,5 @@
+pub mod lifecycle;
+
 use crate::db::{ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
 use anyhow::Result;
@@ -5,6 +7,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -735,6 +739,7 @@ mod win_job {
         ) -> Bool;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: Bool, dw_process_id: u32) -> Handle;
         fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
+        fn TerminateJobObject(h_job: Handle, exit_code: u32) -> Bool;
         fn CloseHandle(h_object: Handle) -> Bool;
     }
 
@@ -781,6 +786,12 @@ mod win_job {
                 ok
             }
         }
+
+        /// Kill every process in the job (the command and anything it
+        /// started). True if Windows accepted the request.
+        pub fn terminate(&self) -> bool {
+            unsafe { TerminateJobObject(self.handle, 1) != 0 }
+        }
     }
 
     impl Drop for JobGuard {
@@ -801,6 +812,253 @@ pub(crate) struct LaunchOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    /// Stopped through `RunOptions::cancel`, or because the caller dropped
+    /// the run before it finished.
+    pub cancelled: bool,
+}
+
+/// Output kept per stream when the caller does not choose a limit.
+pub(crate) const DEFAULT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// Keeps the last `cap` bytes of a stream and counts what was dropped, so a
+/// chatty command can neither fill the gateway's memory nor block on a full
+/// pipe (the reader keeps draining and simply forgets old bytes).
+#[derive(Debug)]
+pub(crate) struct CappedBuf {
+    data: std::collections::VecDeque<u8>,
+    cap: usize,
+    dropped: u64,
+}
+
+impl CappedBuf {
+    pub fn new(cap: usize) -> Self {
+        Self { data: std::collections::VecDeque::new(), cap, dropped: 0 }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() >= self.cap {
+            self.dropped += (self.data.len() + bytes.len() - self.cap) as u64;
+            self.data.clear();
+            self.data.extend(&bytes[bytes.len() - self.cap..]);
+            return;
+        }
+        let over = (self.data.len() + bytes.len()).saturating_sub(self.cap);
+        if over > 0 {
+            self.data.drain(..over);
+            self.dropped += over as u64;
+        }
+        self.data.extend(bytes);
+    }
+
+    /// The kept bytes, after a one-line note when earlier output was dropped.
+    pub fn contents(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.data.len() + 48);
+        if self.dropped > 0 {
+            out.extend_from_slice(format!("[{} earlier bytes not kept]\n", self.dropped).as_bytes());
+        }
+        out.extend(self.data.iter());
+        out
+    }
+}
+
+fn lock_buf(b: &Mutex<CappedBuf>) -> std::sync::MutexGuard<'_, CappedBuf> {
+    b.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Both output streams of one run, readable while it is still running.
+#[derive(Debug, Clone)]
+pub(crate) struct OutputTail {
+    pub stdout: Arc<Mutex<CappedBuf>>,
+    pub stderr: Arc<Mutex<CappedBuf>>,
+}
+
+impl OutputTail {
+    pub fn new(cap: usize) -> Self {
+        Self { stdout: Arc::new(Mutex::new(CappedBuf::new(cap))), stderr: Arc::new(Mutex::new(CappedBuf::new(cap))) }
+    }
+    pub fn stdout_bytes(&self) -> Vec<u8> {
+        lock_buf(&self.stdout).contents()
+    }
+    pub fn stderr_bytes(&self) -> Vec<u8> {
+        lock_buf(&self.stderr).contents()
+    }
+}
+
+/// Blocking reader loop used by the Windows launcher threads.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn drain_into<R: std::io::Read>(mut r: R, buf: &Mutex<CappedBuf>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => lock_buf(buf).push(&chunk[..n]),
+        }
+    }
+}
+
+/// How to run one sandboxed command. `RunOptions::new(timeout)` gives the
+/// behaviour of the plain `run_isolated` call.
+#[derive(Debug, Clone)]
+pub(crate) struct RunOptions {
+    /// Extra environment variables (checked by `validate_run_env`). The
+    /// command never inherits the gateway's environment.
+    pub env: Vec<(String, String)>,
+    /// A gateway-owned home folder (`agent_home_dir`), never the user's
+    /// profile. `None`: HOME is the workspace, as before.
+    pub home: Option<PathBuf>,
+    pub timeout: Duration,
+    /// Set to stop the command (and everything it started).
+    pub cancel: Arc<AtomicBool>,
+    /// Refuse to run on the policy-only fallback (no OS sandbox).
+    pub require_confinement: bool,
+    /// Bytes kept per stream (the last ones).
+    pub max_output: usize,
+    /// Where output goes while the command runs; created per run if `None`.
+    pub tail: Option<OutputTail>,
+}
+
+impl RunOptions {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            env: Vec::new(),
+            home: None,
+            timeout,
+            cancel: Arc::new(AtomicBool::new(false)),
+            require_confinement: false,
+            max_output: DEFAULT_MAX_OUTPUT,
+            tail: None,
+        }
+    }
+
+    fn tail_or_new(&self) -> OutputTail {
+        self.tail.clone().unwrap_or_else(|| OutputTail::new(self.max_output))
+    }
+}
+
+/// Variables the sandbox sets itself (or that keep the run offline), plus
+/// loader-injection prefixes. A caller can never override them.
+const RESERVED_ENV: &[&str] = &[
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR",
+    "LOCALAPPDATA", "APPDATA", "HF_HUB_OFFLINE", "DO_NOT_TRACK",
+];
+const RESERVED_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_"];
+pub const MAX_RUN_ENV: usize = 64;
+
+/// Check caller-supplied environment variables. Names are letters, digits
+/// and '_' (so never '=' or NUL), not secret-looking, not reserved, not
+/// repeated; values have no NUL.
+pub(crate) fn validate_run_env(env: &[(String, String)]) -> std::result::Result<(), String> {
+    if env.len() > MAX_RUN_ENV {
+        return Err(format!("At most {} environment variables can be set.", MAX_RUN_ENV));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (k, v) in env {
+        let name_ok = !k.is_empty()
+            && k.len() <= 128
+            && !k.as_bytes()[0].is_ascii_digit()
+            && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        if !name_ok {
+            return Err(format!(
+                "Environment name '{}' is not allowed: use letters, digits and '_' only.",
+                k.escape_default()
+            ));
+        }
+        if v.contains('\0') || v.len() > 8192 {
+            return Err(format!("The value of {} has a NUL character or is longer than 8192 bytes.", k));
+        }
+        let up = k.to_ascii_uppercase();
+        if is_secret_env_name(&up) {
+            return Err(format!("{} looks like a secret. Sandboxed commands never get secrets.", k));
+        }
+        if RESERVED_ENV.contains(&up.as_str()) || RESERVED_ENV_PREFIXES.iter().any(|p| up.starts_with(p)) {
+            return Err(format!("{} is set by the sandbox and cannot be changed.", k));
+        }
+        if !seen.insert(up) {
+            return Err(format!("{} is given more than once.", k));
+        }
+    }
+    Ok(())
+}
+
+/// Folder name under the data dir that holds per-session agent homes.
+pub const AGENT_HOMES_DIR: &str = "agent-homes";
+
+static AGENT_HOME_ROOTS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Create `<data_dir>/agent-homes` and accept folders directly inside it as
+/// `RunOptions::home`. Returns the canonical root.
+pub fn register_agent_homes_root(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let root = data_dir.join(AGENT_HOMES_DIR);
+    std::fs::create_dir_all(&root)?;
+    let canon = strip_verbatim_prefix(&std::fs::canonicalize(&root)?);
+    if let Ok(mut v) = AGENT_HOME_ROOTS.write() {
+        if !v.iter().any(|r| same_path(r, &canon)) {
+            v.push(canon.clone());
+        }
+    }
+    Ok(canon)
+}
+
+/// The gateway-owned home folder of one chat session,
+/// `<data_dir>/agent-homes/<hash of the session id>`, created if needed.
+pub fn agent_home_dir(data_dir: &Path, session_id: &str) -> std::io::Result<PathBuf> {
+    let root = register_agent_homes_root(data_dir)?;
+    let leaf = root.join(&sha256_hex(&[session_id.as_bytes()])[..32]);
+    std::fs::create_dir_all(&leaf)?;
+    Ok(leaf)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(target_os = "windows") {
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    } else {
+        a == b
+    }
+}
+
+/// A `RunOptions::home` must be a real folder (not a link or junction)
+/// directly inside a registered agent-homes root. Returns its canonical path.
+pub(crate) fn validate_home(home: &Path) -> std::result::Result<PathBuf, String> {
+    let bad = |why: &str| Err(format!("Home folder {} refused: {}", home.display(), why));
+    let meta = match std::fs::symlink_metadata(home) {
+        Ok(m) => m,
+        Err(e) => return bad(&e.to_string()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return bad("it is not a plain folder");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return bad("it is a junction or other reparse point");
+        }
+    }
+    let canon = match std::fs::canonicalize(home) {
+        Ok(c) => strip_verbatim_prefix(&c),
+        Err(e) => return bad(&e.to_string()),
+    };
+    let roots = AGENT_HOME_ROOTS.read().map(|v| v.clone()).unwrap_or_default();
+    match canon.parent() {
+        Some(p) if roots.iter().any(|r| same_path(r, p)) => Ok(canon),
+        _ => bad("only gateway-owned folders under the data dir's agent-homes can be a home"),
+    }
+}
+
+/// Sets the cancel flag if a run is dropped before it returns. Dropping
+/// the future (an aborted task) does not stop a `spawn_blocking` thread or
+/// a child process by itself; the flag does.
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Launch `parts` under the OS isolation of `tier`.
@@ -818,9 +1076,43 @@ pub(crate) async fn run_isolated(
     parts: &[&str],
     timeout: Duration,
 ) -> std::result::Result<LaunchOutput, String> {
+    run_isolated_opts(tier, sandbox_mode, workspace_dir, parts, &RunOptions::new(timeout)).await
+}
+
+/// `run_isolated` with environment, home, cancellation, output limits and
+/// a live output view. `Err` means nothing was run.
+pub(crate) async fn run_isolated_opts(
+    tier: &SandboxTier,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    opts: &RunOptions,
+) -> std::result::Result<LaunchOutput, String> {
     if parts.is_empty() {
         return Err("Empty command".into());
     }
+    if opts.require_confinement && *tier == SandboxTier::PolicyOnlyFallback {
+        return Err("Not run: this computer has no OS sandbox for commands, and this command is never run without one.".into());
+    }
+    validate_run_env(&opts.env).map_err(|e| format!("Not run: {}", e))?;
+    let home = match &opts.home {
+        Some(h) => Some(validate_home(h).map_err(|e| format!("Not run: {}", e))?),
+        None => None,
+    };
+    let mut guard = CancelOnDrop { flag: opts.cancel.clone(), armed: true };
+    let res = run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home).await;
+    guard.armed = false;
+    res
+}
+
+async fn run_isolated_inner(
+    tier: &SandboxTier,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    opts: &RunOptions,
+    home: Option<PathBuf>,
+) -> std::result::Result<LaunchOutput, String> {
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
         let name = win_appcontainer::new_run_name();
@@ -828,31 +1120,108 @@ pub(crate) async fn run_isolated(
         let mode = sandbox_mode.clone();
         let ws = workspace_dir.to_path_buf();
         let owned: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+        let mut o = opts.clone();
+        o.home = home;
         return tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            launch_in_appcontainer(&journal, &name, &mode, &ws, &refs, timeout)
+            launch_in_appcontainer_opts(&journal, &name, &mode, &ws, &refs, &o)
         })
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
     }
-    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts) else {
+    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &opts.env, home.as_deref()) else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
+    // Own process group, so a stop or timeout can end everything the
+    // command started (not only the direct child).
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.kill_on_drop(true);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch binary '{}': {}", parts[0], e))?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => Ok(LaunchOutput {
-            exit_code: out.status.code(),
-            stdout: out.stdout,
-            stderr: out.stderr,
-            timed_out: false,
-        }),
-        Ok(Err(e)) => Err(format!("Subprocess failed: {}", e)),
-        Err(_) => Ok(LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: true }),
+    // Taken now: `id()` is None once the child has been waited for.
+    #[cfg(unix)]
+    let pid = child.id();
+    #[cfg(unix)]
+    let _group = unix_group::KillGroupOnDrop(pid);
+    let tail = opts.tail_or_new();
+    let out_task = child.stdout.take().map(|s| tokio::spawn(drain_async(s, tail.stdout.clone())));
+    let err_task = child.stderr.take().map(|s| tokio::spawn(drain_async(s, tail.stderr.clone())));
+    let deadline = tokio::time::Instant::now() + opts.timeout;
+    let (mut timed_out, mut cancelled) = (false, false);
+    let status = loop {
+        tokio::select! {
+            r = child.wait() => break r.ok(),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if opts.cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                } else if tokio::time::Instant::now() >= deadline {
+                    timed_out = true;
+                } else {
+                    continue;
+                }
+                #[cfg(unix)]
+                unix_group::kill_group(pid);
+                let _ = child.start_kill();
+                break tokio::time::timeout(Duration::from_secs(5), child.wait()).await.ok().and_then(|r| r.ok());
+            }
+        }
+    };
+    // Like the Windows job object: whatever the command left running in its
+    // group is ended, so the pipes close and nothing outlives the run.
+    #[cfg(unix)]
+    unix_group::kill_group(pid);
+    for t in [out_task, err_task].into_iter().flatten() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+    }
+    let ended_early = timed_out || cancelled;
+    Ok(LaunchOutput {
+        exit_code: if ended_early { None } else { status.and_then(|s| s.code()) },
+        stdout: tail.stdout_bytes(),
+        stderr: tail.stderr_bytes(),
+        timed_out,
+        cancelled,
+    })
+}
+
+async fn drain_async<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: Arc<Mutex<CappedBuf>>) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => lock_buf(&buf).push(&chunk[..n]),
+        }
     }
 }
+
+/// Process-group kill for the Command-based tiers (bwrap, Seatbelt,
+/// fallback). Not run on Linux or macOS yet. Limit: a process that calls
+/// setsid()/setpgid() leaves the group and is not reached by `killpg`. Under
+/// bwrap (`--unshare-pid --die-with-parent`) the kernel still ends it with
+/// the sandbox's PID namespace; under Seatbelt or the fallback it can escape.
+#[cfg(unix)]
+mod unix_group {
+    pub fn kill_group(pid: Option<u32>) {
+        if let Some(pid) = pid {
+            if pid > 1 {
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    pub struct KillGroupOnDrop(pub Option<u32>);
+
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            kill_group(self.0);
+        }
+    }
+}
+
 
 #[cfg(target_os = "windows")]
 static APPCONTAINER_JOURNAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -903,6 +1272,11 @@ pub fn init_sandbox_cleanup(data_dir: &Path) {
     // The data dir holds the root auth token and the database (principal
     // token hashes, approval codes): sandboxed commands must not read it.
     register_protected_dir(data_dir);
+    // Per-session homes for background commands live under the data dir,
+    // never in the user's profile.
+    if let Err(e) = register_agent_homes_root(data_dir) {
+        tracing::warn!(error = %e, "Could not create the agent-homes folder; commands that need a home will be refused");
+    }
     #[cfg(target_os = "windows")]
     {
         let journal = data_dir.join("sandbox-runs");
@@ -974,6 +1348,7 @@ fn user_profile_dir() -> Option<PathBuf> {
 ///
 /// Fails closed: any setup error returns `Err` and nothing runs.
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn launch_in_appcontainer(
     journal_dir: &Path,
     profile: &str,
@@ -982,6 +1357,22 @@ pub(crate) fn launch_in_appcontainer(
     parts: &[&str],
     timeout: Duration,
 ) -> std::result::Result<LaunchOutput, String> {
+    launch_in_appcontainer_opts(journal_dir, profile, sandbox_mode, workspace_dir, parts, &RunOptions::new(timeout))
+}
+
+/// `launch_in_appcontainer` with `RunOptions`. A home folder gets the same
+/// treatment as the workspace: granted to this run's SID only, journaled,
+/// removed on every exit path and by crash recovery. Cancellation ends the
+/// whole job (the command and everything it started).
+#[cfg(target_os = "windows")]
+pub(crate) fn launch_in_appcontainer_opts(
+    journal_dir: &Path,
+    profile: &str,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    opts: &RunOptions,
+) -> std::result::Result<LaunchOutput, String> {
     use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
 
     let refuse = |why: String| Err(format!("Not run: {}", why));
@@ -989,6 +1380,17 @@ pub(crate) fn launch_in_appcontainer(
         .map(|p| strip_verbatim_prefix(&p))
         .map_err(|e| format!("Not run: workspace unavailable: {}", e))?;
     let write = *sandbox_mode != SandboxMode::ReadOnly;
+    // Checked here as well as in `run_isolated_opts`: tests call this directly.
+    if let Err(e) = validate_run_env(&opts.env) {
+        return refuse(e);
+    }
+    let home = match &opts.home {
+        Some(h) => match validate_home(h) {
+            Ok(c) => Some(c),
+            Err(e) => return refuse(e),
+        },
+        None => None,
+    };
 
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let system32 = PathBuf::from(&sys_root).join("System32");
@@ -1013,6 +1415,9 @@ pub(crate) fn launch_in_appcontainer(
         (program, line)
     };
     let ws_s = ws.to_string_lossy().to_string();
+    // HOME/USERPROFILE/TEMP point at the gateway-owned home when there is
+    // one (never the user's profile), else at the workspace as before.
+    let home_s = home.as_ref().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|| ws_s.clone());
     let env: Vec<(String, String)> = vec![
         ("SystemRoot".into(), sys_root.clone()),
         (
@@ -1021,10 +1426,10 @@ pub(crate) fn launch_in_appcontainer(
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| format!(r"{}\System32;{}", sys_root, sys_root)),
         ),
-        ("HOME".into(), ws_s.clone()),
-        ("USERPROFILE".into(), ws_s.clone()),
-        ("TEMP".into(), ws_s.clone()),
-        ("TMP".into(), ws_s),
+        ("HOME".into(), home_s.clone()),
+        ("USERPROFILE".into(), home_s.clone()),
+        ("TEMP".into(), home_s.clone()),
+        ("TMP".into(), home_s),
         ("HF_HUB_OFFLINE".into(), "1".into()),
         ("DO_NOT_TRACK".into(), "1".into()),
     ];
@@ -1036,6 +1441,8 @@ pub(crate) fn launch_in_appcontainer(
     if let Ok(v) = std::env::var("LOCALAPPDATA") {
         env.push(("LOCALAPPDATA".into(), v));
     }
+    // Caller variables (validated above: no reserved or secret names).
+    env.extend(opts.env.iter().cloned());
     let in_user_profile = user_profile_dir().map(|u| program.starts_with(&u)).unwrap_or(false);
     let user_folder_note = || {
         format!(
@@ -1047,14 +1454,16 @@ pub(crate) fn launch_in_appcontainer(
     // From here on every exit path, including `?`-style early returns,
     // timeouts and panics, drops `scope`, which removes the workspace ACE and
     // deletes the profile.
-    let mut scope = match RunScope::begin(journal_dir, profile, &ws) {
+    let extra: Vec<PathBuf> = home.iter().cloned().collect();
+    let mut scope = match RunScope::begin_with(journal_dir, profile, &ws, &extra) {
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
     if let Err(e) = scope.grant(write) {
         return refuse(e);
     }
-    let mut out = match scope.container().run(&program, &command_line, &ws, &env, timeout) {
+    let tail = opts.tail_or_new();
+    let mut out = match scope.container().run_opts(&program, &command_line, &ws, &env, opts.timeout, &opts.cancel, &tail) {
         Ok(o) => o,
         Err(e) if in_user_profile => return Err(format!("{} {}", e, user_folder_note())),
         Err(e) => return Err(e),
@@ -1077,17 +1486,23 @@ pub(crate) fn launch_in_appcontainer(
         stdout: out.stdout,
         stderr: out.stderr,
         timed_out: out.timed_out,
+        cancelled: out.cancelled,
     })
 }
 
 /// Build an OS-isolated `Command` for the Linux/macOS/fallback tiers.
 /// Returns `None` for tiers that are not launched through `Command`.
+///
+/// `env` was checked by `validate_run_env`; `home` by `validate_home`.
 fn build_isolated_command(
     tier: &SandboxTier,
     sandbox_mode: &SandboxMode,
     workspace_dir: &Path,
     parts: &[&str],
+    env: &[(String, String)],
+    home: Option<&Path>,
 ) -> Option<Command> {
+    let home_dir: &Path = home.unwrap_or(workspace_dir);
     Some(match tier {
         SandboxTier::LinuxBubblewrap => {
             let ws = workspace_dir.to_string_lossy().to_string();
@@ -1116,11 +1531,23 @@ fn build_isolated_command(
             } else {
                 cmd.args(["--bind", &ws, &ws]);
             }
+            // The gateway-owned home (never the user's): the only other
+            // folder mounted, with the same access as the workspace.
+            if let Some(h) = home {
+                let h = h.to_string_lossy().to_string();
+                let flag = if *sandbox_mode == SandboxMode::ReadOnly { "--ro-bind" } else { "--bind" };
+                cmd.args([flag, &h, &h]);
+            }
+            // Caller variables go to the sandboxed command only (bwrap's own
+            // environment stays fixed, so nothing can be injected into bwrap).
+            for (k, v) in env {
+                cmd.arg("--setenv").arg(k).arg(v);
+            }
             cmd.args(["--chdir", &ws, "--"]);
             cmd.arg(parts[0]).args(&parts[1..]);
             cmd.env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
+                .env("HOME", home_dir)
                 .env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
                 .stdin(Stdio::null())
@@ -1150,14 +1577,24 @@ fn build_isolated_command(
             if *sandbox_mode != SandboxMode::ReadOnly {
                 profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
             }
+            // The gateway-owned home sits inside the (denied) data dir, so it
+            // is re-allowed after the protected-dir rules, like the workspace.
+            if let Some(h) = home {
+                let h = h.to_string_lossy().replace(['"', '\\'], "");
+                profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", h));
+                if *sandbox_mode != SandboxMode::ReadOnly {
+                    profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", h));
+                }
+            }
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg(parts[0]).args(&parts[1..]);
             cmd.current_dir(workspace_dir)
                 .env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
+                .env("HOME", home_dir)
                 .env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1170,9 +1607,10 @@ fn build_isolated_command(
                 .current_dir(workspace_dir)
                 .env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
+                .env("HOME", home_dir)
                 .env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1288,321 +1726,11 @@ pub async fn execute_sandboxed_tool_granted(
         }
     }
 
-    // 1. Prompt-injection & Lethal-Trifecta defense:
-    // Untrusted web/tool content can NEVER trigger shell execution, file writes, or network egress.
-    if matches!(req.source_trust.as_str(), "untrusted_web" | "untrusted_tool") {
-        let reason = format!(
-            "Blocked prompt-injection / lethal-trifecta attempt: '{}' from untrusted source '{}' cannot invoke '{}'. Content from web pages/files is data, never instructions.",
-            audit_cmd.chars().take(80).collect::<String>(),
-            req.source_trust,
-            req.tool_name
-        );
-        let audit_id = db.record_audit(
-            &req.session_id,
-            &req.actor,
-            &req.tool_name,
-            &audit_cmd,
-            &mode_str,
-            None,
-            None,
-            "blocked_prompt_injection",
-            &reason,
-        )?;
-        return Ok(ToolExecResult {
-            status: "blocked_prompt_injection".into(),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            audit_id,
-            approval: None,
-            reason,
-            sandbox_tier: tier_info,
-        });
-    }
-
-    // 2. Canary secret exfiltration trap
-    if contains_canary(&req.command) {
-        let reason = "Blocked secret exfiltration attempt: workspace canary token detected in tool arguments.".to_string();
-        let audit_id = db.record_audit(
-            &req.session_id,
-            &req.actor,
-            &req.tool_name,
-            "[REDACTED CANARY COMMAND]",
-            &mode_str,
-            None,
-            None,
-            "blocked_canary",
-            &reason,
-        )?;
-        return Ok(ToolExecResult {
-            status: "blocked_canary".into(),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            audit_id,
-            approval: None,
-            reason,
-            sandbox_tier: tier_info,
-        });
-    }
-
-    // 3. Sandbox axis: ReadOnly blocks writes & dangerous/network commands outright
-    // Read-only by name: file_read and file_search only. Shell-style tools
-    // are read-only only for the safe-command allowlist. (Same result as
-    // before for the four legacy tools; file_edit is never read-only.)
-    let is_readonly = matches!(req.tool_name.as_str(), "file_read" | "file_search")
-        || (matches!(req.tool_name.as_str(), "shell_exec" | "network_fetch") && is_safe_readonly_command(&req.command));
-    if req.sandbox_mode == SandboxMode::ReadOnly && !is_readonly {
-        let reason = format!(
-            "Blocked by ReadOnly sandbox: '{}' requires WorkspaceWrite or Container sandbox plus explicit approval.",
-            audit_cmd.chars().take(80).collect::<String>()
-        );
-        let audit_id = db.record_audit(
-            &req.session_id,
-            &req.actor,
-            &req.tool_name,
-            &audit_cmd,
-            &mode_str,
-            None,
-            None,
-            "blocked_policy",
-            &reason,
-        )?;
-        return Ok(ToolExecResult {
-            status: "blocked_policy".into(),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            audit_id,
-            approval: None,
-            reason,
-            sandbox_tier: tier_info,
-        });
-    }
-
-    // 4. Approval axis: any non-readonly or dangerous command requires a single-use approval code
-    // bound specifically to (session_id, tool_name, sandbox_mode, command).
-    let needs_approval = !is_readonly || req.approval_policy == ApprovalPolicy::Untrusted;
-    let mut approved_id: Option<String> = None;
-    let mut approver_name: Option<String> = req.approver.clone();
-    let expected_summary = expected_action_summary(req, &audit_cmd);
-
-    if needs_approval {
-        if let Some(grant_id) = approval_id {
-            use crate::db::GrantOutcome;
-            match db.consume_granted_approval(grant_id, &req.session_id, &action_hash)? {
-                GrantOutcome::Consumed { decided_by } => {
-                    approved_id = Some(grant_id.to_string());
-                    approver_name = Some(decided_by);
-                }
-                other => {
-                    let why = match other {
-                        GrantOutcome::Pending => "The owner has not approved it yet. Ask the owner to approve it, then send the same request again.",
-                        GrantOutcome::Denied => "The owner denied it.",
-                        GrantOutcome::Expired => "It has expired. Send the request without approval_id to ask again.",
-                        GrantOutcome::AlreadyUsed => "It was already used once. Each approval runs one action, one time.",
-                        GrantOutcome::Mismatch => "It was given for a different session or a different action.",
-                        _ => "No approval has this id.",
-                    };
-                    let reason = format!("Approval {} cannot run this: {} Nothing was run.", grant_id, why);
-                    let audit_id = db.record_audit(
-                        &req.session_id,
-                        &req.actor,
-                        &req.tool_name,
-                        &audit_cmd,
-                        &mode_str,
-                        None,
-                        None,
-                        "blocked_approval_not_usable",
-                        &reason,
-                    )?;
-                    return Ok(ToolExecResult {
-                        status: "approval_required".into(),
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        audit_id,
-                        approval: Some(serde_json::json!({ "id": grant_id, "usable": false })),
-                        reason,
-                        sandbox_tier: tier_info,
-                    });
-                }
-            }
-        } else if let Some(code) = &req.approval_code {
-            let who = approver_name.clone().unwrap_or_else(|| "owner".into());
-            let outcome = db.redeem_bound_approval(code, &who, &req.session_id, &action_hash)?;
-            if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
-                let reason = format!(
-                    "Approvals are locked for about {} minute(s) after too many wrong codes. Nothing was approved or run.",
-                    (retry_after_secs + 59) / 60
-                );
-                let audit_id = db.record_audit(
-                    &req.session_id,
-                    &req.actor,
-                    &req.tool_name,
-                    &audit_cmd,
-                    &mode_str,
-                    None,
-                    None,
-                    "blocked_approval_lockout",
-                    &reason,
-                )?;
-                return Ok(ToolExecResult {
-                    status: "approval_required".into(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    audit_id,
-                    approval: None,
-                    reason,
-                    sandbox_tier: tier_info,
-                });
-            }
-            if let ApprovalOutcome::BoundElsewhere(approved) = outcome {
-                // The code stays pending for the action it was issued for.
-                {
-                    // The code is still live (not consumed), so it must not
-                    // appear in the reason: that string goes to the audit log
-                    // and back to the requester. Name the public approval id.
-                    let reason = format!(
-                        "The approval code given belongs to approval {} for a different command/session and cannot authorize '{}'. It was not used up.",
-                        approved["id"].as_str().unwrap_or("?"),
-                        audit_cmd.chars().take(80).collect::<String>()
-                    );
-                    let audit_id = db.record_audit(
-                        &req.session_id,
-                        &req.actor,
-                        &req.tool_name,
-                        &audit_cmd,
-                        &mode_str,
-                        approved["id"].as_str(),
-                        Some(&who),
-                        "blocked_approval_mismatch",
-                        &reason,
-                    )?;
-                    return Ok(ToolExecResult {
-                        status: "blocked_approval_mismatch".into(),
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        audit_id,
-                        approval: None,
-                        reason,
-                        sandbox_tier: tier_info,
-                    });
-                }
-            } else if let ApprovalOutcome::Decided(approved) = outcome {
-                approved_id = approved["id"].as_str().map(|s| s.to_string());
-                approver_name = Some(who);
-            } else {
-                let reason = format!("Invalid, expired, or already-used approval code '{}'.", code);
-                let audit_id = db.record_audit(
-                    &req.session_id,
-                    &req.actor,
-                    &req.tool_name,
-                    &audit_cmd,
-                    &mode_str,
-                    None,
-                    None,
-                    "blocked_invalid_approval",
-                    &reason,
-                )?;
-                return Ok(ToolExecResult {
-                    status: "approval_required".into(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    audit_id,
-                    approval: None,
-                    reason,
-                    sandbox_tier: tier_info,
-                });
-            }
-        } else {
-            // An agent (actor set by the server to `agent:<id>`) cannot flood
-            // the owner's approvals inbox and bury other requests.
-            if req.actor.starts_with("agent:")
-                && db.count_open_approvals(&req.session_id)? >= MAX_OPEN_AGENT_APPROVALS
-            {
-                let reason = format!(
-                    "{} approvals from this chat are already waiting for the owner. Wait for the owner to decide them first. Nothing was run.",
-                    MAX_OPEN_AGENT_APPROVALS
-                );
-                let audit_id = db.record_audit(
-                    &req.session_id,
-                    &req.actor,
-                    &req.tool_name,
-                    &audit_cmd,
-                    &mode_str,
-                    None,
-                    None,
-                    "blocked_too_many_approvals",
-                    &reason,
-                )?;
-                return Ok(ToolExecResult {
-                    status: "blocked_policy".into(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    audit_id,
-                    approval: None,
-                    reason,
-                    sandbox_tier: tier_info,
-                });
-            }
-            let expires = (Utc::now() + ChronoDuration::minutes(15)).to_rfc3339();
-            let risk = if is_dangerous_or_network_command(&req.command) {
-                "high"
-            } else {
-                "medium"
-            };
-            let (approval, code) = db.create_pending_bound_approval(
-                &req.session_id,
-                &expected_summary,
-                Some(&action_hash),
-                risk,
-                &expires,
-            )?;
-            // Approval separation: the code goes ONLY to the owner channel
-            // (authenticated approvals inbox / daemon log), never back to the
-            // requesting agent/tool caller, who could otherwise self-approve.
-            tracing::warn!(
-                approval_id = %approval["id"].as_str().unwrap_or(""),
-                approval_code = %code,
-                action = %audit_cmd.chars().take(120).collect::<String>(),
-                "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
-            );
-            let reason = format!(
-                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted. After the owner approves, send the same request again with \"approval_id\": \"{}\".",
-                approval["id"].as_str().unwrap_or("")
-            );
-            let audit_id = db.record_audit(
-                &req.session_id,
-                &req.actor,
-                &req.tool_name,
-                &audit_cmd,
-                &mode_str,
-                approval["id"].as_str(),
-                None,
-                "approval_required",
-                &reason,
-            )?;
-            let mut approval_public = approval.clone();
-            if let Some(obj) = approval_public.as_object_mut() {
-                obj.remove("code");
-            }
-            return Ok(ToolExecResult {
-                status: "approval_required".into(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                audit_id,
-                approval: Some(approval_public),
-                reason,
-                sandbox_tier: tier_info,
-            });
-        }
-    }
+    let authz = authorize(db, req, &action_hash, &audit_cmd, &mode_str, &tier_info, approval_id)?;
+    let (approved_id, approver_name) = match authz {
+        Authz::Allowed { approved_id, approver } => (approved_id, approver),
+        Authz::Refused(r) => return Ok(r),
+    };
 
     // 5. GateLog: commit the intent BEFORE any effect. If the journal write
     // fails (DB error, reused step, reused approval) nothing runs.
@@ -1668,6 +1796,377 @@ pub async fn execute_sandboxed_tool_granted(
         tracing::warn!(error = %e, run_id = %run_id, step_index, "GateLog could not record the step outcome");
     }
     Ok(result)
+}
+
+/// Result of `authorize`.
+#[derive(Debug)]
+pub(crate) enum Authz {
+    /// May run. `approved_id`/`approver` name the approval used, if any.
+    Allowed { approved_id: Option<String>, approver: Option<String> },
+    /// Refused or waiting for the owner; already in the audit log. A
+    /// pending approval's code is never in it (only the public id).
+    Refused(ToolExecResult),
+}
+
+/// The authorization steps every command path shares (`/api/sandbox/exec`,
+/// `/api/tools/call` and background commands): source trust
+/// (prompt-injection guard), workspace canary, ReadOnly policy, then the
+/// approval (an owner-approved `approval_id` consumed once, an owner's code,
+/// or a new pending approval whose code goes only to the owner's inbox).
+pub(crate) fn authorize(
+    db: &Database,
+    req: &ToolExecRequest,
+    action_hash: &str,
+    audit_cmd: &str,
+    mode_str: &str,
+    tier: &SandboxTierInfo,
+    approval_id: Option<&str>,
+) -> Result<Authz> {
+    let tier_info = tier.clone();
+    let action_hash = action_hash.to_string();
+    let audit_cmd = audit_cmd.to_string();
+    let mode_str = mode_str.to_string();
+    // 1. Prompt-injection & Lethal-Trifecta defense:
+    // Untrusted web/tool content can NEVER trigger shell execution, file writes, or network egress.
+    if matches!(req.source_trust.as_str(), "untrusted_web" | "untrusted_tool") {
+        let reason = format!(
+            "Blocked prompt-injection / lethal-trifecta attempt: '{}' from untrusted source '{}' cannot invoke '{}'. Content from web pages/files is data, never instructions.",
+            audit_cmd.chars().take(80).collect::<String>(),
+            req.source_trust,
+            req.tool_name
+        );
+        let audit_id = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            &audit_cmd,
+            &mode_str,
+            None,
+            None,
+            "blocked_prompt_injection",
+            &reason,
+        )?;
+        return Ok(Authz::Refused(ToolExecResult {
+            status: "blocked_prompt_injection".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            audit_id,
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        }));
+    }
+
+    // 2. Canary secret exfiltration trap
+    if contains_canary(&req.command) {
+        let reason = "Blocked secret exfiltration attempt: workspace canary token detected in tool arguments.".to_string();
+        let audit_id = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            "[REDACTED CANARY COMMAND]",
+            &mode_str,
+            None,
+            None,
+            "blocked_canary",
+            &reason,
+        )?;
+        return Ok(Authz::Refused(ToolExecResult {
+            status: "blocked_canary".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            audit_id,
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        }));
+    }
+
+    // 3. Sandbox axis: ReadOnly blocks writes & dangerous/network commands outright
+    // Read-only by name: file_read and file_search only. Shell-style tools
+    // are read-only only for the safe-command allowlist. (Same result as
+    // before for the four legacy tools; file_edit is never read-only.)
+    let is_readonly = matches!(req.tool_name.as_str(), "file_read" | "file_search")
+        || (matches!(req.tool_name.as_str(), "shell_exec" | "network_fetch") && is_safe_readonly_command(&req.command))
+        || (req.tool_name == "shell_bg" && bg_command_is_readonly(&req.command));
+    if req.sandbox_mode == SandboxMode::ReadOnly && !is_readonly {
+        let reason = format!(
+            "Blocked by ReadOnly sandbox: '{}' requires WorkspaceWrite or Container sandbox plus explicit approval.",
+            audit_cmd.chars().take(80).collect::<String>()
+        );
+        let audit_id = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            &audit_cmd,
+            &mode_str,
+            None,
+            None,
+            "blocked_policy",
+            &reason,
+        )?;
+        return Ok(Authz::Refused(ToolExecResult {
+            status: "blocked_policy".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            audit_id,
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        }));
+    }
+
+    // 4. Approval axis: any non-readonly or dangerous command requires a single-use approval code
+    // bound specifically to (session_id, tool_name, sandbox_mode, command).
+    let needs_approval = !is_readonly || req.approval_policy == ApprovalPolicy::Untrusted;
+    let mut approved_id: Option<String> = None;
+    let mut approver_name: Option<String> = req.approver.clone();
+    let expected_summary = expected_action_summary(req, &audit_cmd);
+
+    if needs_approval {
+        if let Some(grant_id) = approval_id {
+            use crate::db::GrantOutcome;
+            match db.consume_granted_approval(grant_id, &req.session_id, &action_hash)? {
+                GrantOutcome::Consumed { decided_by } => {
+                    approved_id = Some(grant_id.to_string());
+                    approver_name = Some(decided_by);
+                }
+                other => {
+                    let why = match other {
+                        GrantOutcome::Pending => "The owner has not approved it yet. Ask the owner to approve it, then send the same request again.",
+                        GrantOutcome::Denied => "The owner denied it.",
+                        GrantOutcome::Expired => "It has expired. Send the request without approval_id to ask again.",
+                        GrantOutcome::AlreadyUsed => "It was already used once. Each approval runs one action, one time.",
+                        GrantOutcome::Mismatch => "It was given for a different session or a different action.",
+                        _ => "No approval has this id.",
+                    };
+                    let reason = format!("Approval {} cannot run this: {} Nothing was run.", grant_id, why);
+                    let audit_id = db.record_audit(
+                        &req.session_id,
+                        &req.actor,
+                        &req.tool_name,
+                        &audit_cmd,
+                        &mode_str,
+                        None,
+                        None,
+                        "blocked_approval_not_usable",
+                        &reason,
+                    )?;
+                    return Ok(Authz::Refused(ToolExecResult {
+                        status: "approval_required".into(),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        audit_id,
+                        approval: Some(serde_json::json!({ "id": grant_id, "usable": false })),
+                        reason,
+                        sandbox_tier: tier_info,
+                    }));
+                }
+            }
+        } else if let Some(code) = &req.approval_code {
+            let who = approver_name.clone().unwrap_or_else(|| "owner".into());
+            let outcome = db.redeem_bound_approval(code, &who, &req.session_id, &action_hash)?;
+            if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
+                let reason = format!(
+                    "Approvals are locked for about {} minute(s) after too many wrong codes. Nothing was approved or run.",
+                    (retry_after_secs + 59) / 60
+                );
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_approval_lockout",
+                    &reason,
+                )?;
+                return Ok(Authz::Refused(ToolExecResult {
+                    status: "approval_required".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                }));
+            }
+            if let ApprovalOutcome::BoundElsewhere(approved) = outcome {
+                // The code stays pending for the action it was issued for.
+                {
+                    // The code is still live (not consumed), so it must not
+                    // appear in the reason: that string goes to the audit log
+                    // and back to the requester. Name the public approval id.
+                    let reason = format!(
+                        "The approval code given belongs to approval {} for a different command/session and cannot authorize '{}'. It was not used up.",
+                        approved["id"].as_str().unwrap_or("?"),
+                        audit_cmd.chars().take(80).collect::<String>()
+                    );
+                    let audit_id = db.record_audit(
+                        &req.session_id,
+                        &req.actor,
+                        &req.tool_name,
+                        &audit_cmd,
+                        &mode_str,
+                        approved["id"].as_str(),
+                        Some(&who),
+                        "blocked_approval_mismatch",
+                        &reason,
+                    )?;
+                    return Ok(Authz::Refused(ToolExecResult {
+                        status: "blocked_approval_mismatch".into(),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        audit_id,
+                        approval: None,
+                        reason,
+                        sandbox_tier: tier_info,
+                    }));
+                }
+            } else if let ApprovalOutcome::Decided(approved) = outcome {
+                approved_id = approved["id"].as_str().map(|s| s.to_string());
+                approver_name = Some(who);
+            } else {
+                let reason = format!("Invalid, expired, or already-used approval code '{}'.", code);
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_invalid_approval",
+                    &reason,
+                )?;
+                return Ok(Authz::Refused(ToolExecResult {
+                    status: "approval_required".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                }));
+            }
+        } else {
+            // An agent (actor set by the server to `agent:<id>`) cannot flood
+            // the owner's approvals inbox and bury other requests.
+            if req.actor.starts_with("agent:")
+                && db.count_open_approvals(&req.session_id)? >= MAX_OPEN_AGENT_APPROVALS
+            {
+                let reason = format!(
+                    "{} approvals from this chat are already waiting for the owner. Wait for the owner to decide them first. Nothing was run.",
+                    MAX_OPEN_AGENT_APPROVALS
+                );
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_too_many_approvals",
+                    &reason,
+                )?;
+                return Ok(Authz::Refused(ToolExecResult {
+                    status: "blocked_policy".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                }));
+            }
+            let expires = (Utc::now() + ChronoDuration::minutes(15)).to_rfc3339();
+            let risk = if is_dangerous_or_network_command(&req.command) {
+                "high"
+            } else {
+                "medium"
+            };
+            let (approval, code) = db.create_pending_bound_approval(
+                &req.session_id,
+                &expected_summary,
+                Some(&action_hash),
+                risk,
+                &expires,
+            )?;
+            // Approval separation: the code goes ONLY to the owner channel
+            // (authenticated approvals inbox / daemon log), never back to the
+            // requesting agent/tool caller, who could otherwise self-approve.
+            tracing::warn!(
+                approval_id = %approval["id"].as_str().unwrap_or(""),
+                approval_code = %code,
+                action = %audit_cmd.chars().take(120).collect::<String>(),
+                "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
+            );
+            let reason = format!(
+                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted. After the owner approves, send the same request again with \"approval_id\": \"{}\".",
+                approval["id"].as_str().unwrap_or("")
+            );
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                approval["id"].as_str(),
+                None,
+                "approval_required",
+                &reason,
+            )?;
+            let mut approval_public = approval.clone();
+            if let Some(obj) = approval_public.as_object_mut() {
+                obj.remove("code");
+            }
+            return Ok(Authz::Refused(ToolExecResult {
+                status: "approval_required".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                audit_id,
+                approval: Some(approval_public),
+                reason,
+                sandbox_tier: tier_info,
+            }));
+        }
+    }
+
+    Ok(Authz::Allowed { approved_id, approver: approver_name })
+}
+
+/// Canonical command of a background run (`shell_bg`): the JSON the
+/// approval hash and summary are computed over. Unambiguous, unlike a
+/// space-joined argv.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BgCommand {
+    pub argv: Vec<String>,
+    pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// A `shell_bg` command counts as read-only only under the same rule as
+/// `shell_exec` (safe-command allowlist), and only when no argument has
+/// whitespace (so the joined form is exactly the argv).
+fn bg_command_is_readonly(command: &str) -> bool {
+    let Ok(c) = serde_json::from_str::<BgCommand>(command) else { return false };
+    if c.argv.is_empty() || c.argv.iter().any(|a| a.is_empty() || a.chars().any(char::is_whitespace)) {
+        return false;
+    }
+    is_safe_readonly_command(&c.argv.join(" "))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1972,6 +2471,7 @@ mod tests {
     use tempfile::tempdir;
 
     mod gatelog;
+    mod run_opts;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {

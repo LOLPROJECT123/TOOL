@@ -131,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
         offline: OfflineState::default(),
         engine: EngineRuntimeState::default(),
         inbox: crate::inbox::InboxState::open(&cfg.db_path, &cfg.auth_token)?,
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         durable,
         superbot,
         ecosystem: EcosystemState::default(),
@@ -141,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
     // The root token is never printed. Scripts read it from the file; the
     // web UI pairs with a one-time code instead.
     let (pair_code, _) = principal::mint_pairing_code(&state.db)?;
+    let bg_procs = state.bg_procs.clone();
     let app = build_router(state);
     if cfg.auth_token_source == "generated" {
         eprintln!(
@@ -161,6 +163,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    // Stop background commands and let them record their outcome in
+    // GateLog. (If the gateway is killed instead, Windows ends them with
+    // their job object and bwrap with --die-with-parent.)
+    bg_procs.shutdown(std::time::Duration::from_secs(5)).await;
     Ok(())
 }

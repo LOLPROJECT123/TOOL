@@ -65,6 +65,8 @@ pub struct AppState {
     pub ecosystem: crate::local_engines::EcosystemState,
     pub collab: crate::workspace_collab::CollabStore,
     pub inbox: crate::inbox::InboxState,
+    /// Background commands (`sandbox::lifecycle`).
+    pub bg_procs: crate::sandbox::lifecycle::BgProcessManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -85,6 +87,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
         // Server-derived identity: pairing, agent tokens, revocation.
         .merge(crate::principal::routes())
+        .merge(crate::sandbox::lifecycle::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -5014,6 +5017,7 @@ mod security_tests {
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
             inbox: crate::inbox::InboxState::open(&dir.join("test.db"), "test-token-0123456789abcdef0123456789").unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         }
     }
 

@@ -22,12 +22,14 @@
 #![cfg(target_os = "windows")]
 
 use std::ffi::c_void;
-use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use super::OutputTail;
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -702,6 +704,7 @@ impl AppContainer {
     ///
     /// The process is created suspended, put in a kill-on-close job object
     /// before it runs any code, and killed if it outlives `timeout`.
+    #[allow(dead_code)]
     pub fn run(
         &self,
         program: &Path,
@@ -710,9 +713,29 @@ impl AppContainer {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<ConfinedOutput, String> {
-        unsafe { self.run_inner(program, command_line, cwd, env, timeout) }
+        let never = AtomicBool::new(false);
+        let tail = OutputTail::new(super::DEFAULT_MAX_OUTPUT);
+        self.run_opts(program, command_line, cwd, env, timeout, &never, &tail)
     }
 
+    /// `run`, plus: `cancel` is checked every 50 ms and, once set, ends the
+    /// whole job (the command and anything it started); output goes into
+    /// `tail` (capped, readable while the command runs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_opts(
+        &self,
+        program: &Path,
+        command_line: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+        timeout: Duration,
+        cancel: &AtomicBool,
+        tail: &OutputTail,
+    ) -> Result<ConfinedOutput, String> {
+        unsafe { self.run_inner(program, command_line, cwd, env, timeout, cancel, tail) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn run_inner(
         &self,
         program: &Path,
@@ -720,6 +743,8 @@ impl AppContainer {
         cwd: &Path,
         env: &[(String, String)],
         timeout: Duration,
+        cancel: &AtomicBool,
+        tail: &OutputTail,
     ) -> Result<ConfinedOutput, String> {
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
@@ -855,30 +880,45 @@ impl AppContainer {
 
         let out_file = std::fs::File::from_raw_handle(out_r.take());
         let err_file = std::fs::File::from_raw_handle(err_r.take());
-        let read_all = |mut f: std::fs::File| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = f.read_to_end(&mut buf);
-                buf
-            })
+        // Readers drain continuously into capped buffers, so a chatty
+        // command never blocks on a full pipe and never fills memory.
+        let read_all = |f: std::fs::File, buf: std::sync::Arc<std::sync::Mutex<super::CappedBuf>>| {
+            std::thread::spawn(move || super::drain_into(f, &buf))
         };
-        let out_t = read_all(out_file);
-        let err_t = read_all(err_file);
+        let out_t = read_all(out_file, tail.stdout.clone());
+        let err_t = read_all(err_file, tail.stderr.clone());
 
         if ResumeThread(thread.0) == u32::MAX {
             TerminateProcess(process.0, 1);
         }
         drop(thread);
 
-        let millis = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
-        let wait = WaitForSingleObject(process.0, millis);
-        let timed_out = wait == WAIT_TIMEOUT;
-        if wait != WAIT_OBJECT_0 {
+        // Wait in slices so a stop request is seen within ~50 ms.
+        let started = std::time::Instant::now();
+        let (mut timed_out, mut cancelled) = (false, false);
+        loop {
+            let wait = WaitForSingleObject(process.0, 50);
+            if wait == WAIT_OBJECT_0 {
+                break;
+            }
+            if wait != WAIT_TIMEOUT {
+                // WAIT_FAILED: treat as a timeout and end the job.
+                timed_out = true;
+            } else if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+            } else if started.elapsed() >= timeout {
+                timed_out = true;
+            } else {
+                continue;
+            }
+            // End the whole job: the command and everything it started.
+            job.terminate();
             TerminateProcess(process.0, 1);
             WaitForSingleObject(process.0, 5_000);
+            break;
         }
         let mut code: u32 = 0;
-        let exit_code = if !timed_out && GetExitCodeProcess(process.0, &mut code) != 0 {
+        let exit_code = if !timed_out && !cancelled && GetExitCodeProcess(process.0, &mut code) != 0 {
             Some(code as i32)
         } else {
             None
@@ -888,9 +928,9 @@ impl AppContainer {
         // (kill-on-close) ends every process left in it, so the readers see
         // EOF. Nothing started by a sandboxed command outlives it.
         drop(job);
-        let stdout = out_t.join().unwrap_or_default();
-        let stderr = err_t.join().unwrap_or_default();
-        Ok(ConfinedOutput { exit_code, stdout, stderr, timed_out })
+        let _ = out_t.join();
+        let _ = err_t.join();
+        Ok(ConfinedOutput { exit_code, stdout: tail.stdout_bytes(), stderr: tail.stderr_bytes(), timed_out, cancelled })
     }
 }
 
@@ -925,15 +965,18 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 /// One sandboxed run's AppContainer identity, from creation to cleanup.
 ///
 /// Before the profile is created, a journal entry `<name>.run` recording
-/// the workspace is written to `journal_dir`, and the handle to it stays
-/// open (and locked) until cleanup is over. When the scope ends (normal
-/// exit, error, timeout or panic) the workspace ACE is removed, the profile
-/// is deleted, and only then the journal entry is removed. If the gateway
-/// dies before that, the lock is released by Windows, and
+/// the workspace (and any extra granted folder, such as a gateway-owned
+/// agent home, one per line) is written to `journal_dir`, and the handle to
+/// it stays open (and locked) until cleanup is over. When the scope ends
+/// (normal exit, error, timeout, cancel or panic) the ACEs are removed, the
+/// profile is deleted, and only then the journal entry is removed. If the
+/// gateway dies before that, the lock is released by Windows, and
 /// `recover_stale_runs` finishes the cleanup at the next start.
 pub struct RunScope {
     container: AppContainer,
     ws: PathBuf,
+    /// Extra folders granted with the workspace's access (agent home).
+    extra: Vec<PathBuf>,
     journal_entry: PathBuf,
     journal_lock: Option<std::fs::File>,
     granted: bool,
@@ -943,11 +986,24 @@ pub struct RunScope {
 impl RunScope {
     /// Journal the run (and lock the entry), then create its profile.
     /// Fails closed.
+    #[allow(dead_code)]
     pub fn begin(journal_dir: &Path, name: &str, ws: &Path) -> Result<Self, String> {
+        Self::begin_with(journal_dir, name, ws, &[])
+    }
+
+    /// `begin`, also journaling `extra` folders that `grant` will open to
+    /// this run (and cleanup will close again).
+    pub fn begin_with(journal_dir: &Path, name: &str, ws: &Path, extra: &[PathBuf]) -> Result<Self, String> {
         use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
         if !is_run_name(name) {
             return Err(format!("'{}' is not a sandbox run name", name));
+        }
+        for p in std::iter::once(ws).chain(extra.iter().map(|p| p.as_path())) {
+            let s = p.to_string_lossy();
+            if s.is_empty() || s.contains(['\n', '\r']) {
+                return Err(format!("'{}' cannot be recorded in the sandbox run journal", s.escape_default()));
+            }
         }
         std::fs::create_dir_all(journal_dir)
             .map_err(|e| format!("Could not create the sandbox run journal {}: {}", journal_dir.display(), e))?;
@@ -958,7 +1014,10 @@ impl RunScope {
             .share_mode(FILE_SHARE_DELETE)
             .open(&entry)
             .map_err(|e| format!("Could not record the sandbox run in {}: {}", entry.display(), e))?;
-        let body = format!("{}\n{}\n", JOURNAL_HEADER, ws.display());
+        let mut body = format!("{}\n{}\n", JOURNAL_HEADER, ws.display());
+        for p in extra {
+            body.push_str(&format!("{}\n", p.display()));
+        }
         if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
             let _ = std::fs::remove_file(&entry);
             return Err(format!("Could not record the sandbox run in {}: {}", entry.display(), e));
@@ -967,6 +1026,7 @@ impl RunScope {
             Ok(container) => Ok(Self {
                 container,
                 ws: ws.to_path_buf(),
+                extra: extra.to_vec(),
                 journal_entry: entry,
                 journal_lock: Some(f),
                 granted: false,
@@ -984,15 +1044,20 @@ impl RunScope {
         &self.container
     }
 
-    /// Grant the workspace to this run's SID.
+    /// Grant the workspace (and the extra folders) to this run's SID, with
+    /// write access only when `write` is true.
     pub fn grant(&mut self, write: bool) -> Result<(), String> {
         // Marked first: if the call fails part-way, cleanup still checks
         // for (and removes) an entry.
         self.granted = true;
-        self.container.grant_dir(&self.ws, write)
+        self.container.grant_dir(&self.ws, write)?;
+        for p in &self.extra {
+            self.container.grant_dir(p, write)?;
+        }
+        Ok(())
     }
 
-    /// Remove the ACE, delete the profile, then drop the journal entry.
+    /// Remove the ACEs, delete the profile, then drop the journal entry.
     /// Idempotent. On error the journal entry is kept (and unlocked when
     /// the scope is dropped) for the next start's recovery.
     pub fn finish(&mut self) -> Result<(), String> {
@@ -1007,13 +1072,16 @@ impl RunScope {
             // `incomplete_removal_keeps_journal_entry`), so the result is
             // always verified by reading the tree, and anything left is
             // removed item by item.
-            let fast = self.container.revoke_dir(&self.ws);
-            if fast.is_err() || !self.container.items_with_sid(&self.ws).is_empty() {
-                if let Err(e) = self.container.remove_from_tree(&self.ws) {
-                    errors.push(match fast {
-                        Err(f) => format!("{} Tree cleanup: {}", f, e),
-                        Ok(_) => e,
-                    });
+            let dirs: Vec<PathBuf> = std::iter::once(self.ws.clone()).chain(self.extra.iter().cloned()).collect();
+            for dir in &dirs {
+                let fast = self.container.revoke_dir(dir);
+                if fast.is_err() || !self.container.items_with_sid(dir).is_empty() {
+                    if let Err(e) = self.container.remove_from_tree(dir) {
+                        errors.push(match fast {
+                            Err(f) => format!("{} Tree cleanup: {}", f, e),
+                            Ok(_) => e,
+                        });
+                    }
                 }
             }
         }
@@ -1096,7 +1164,12 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
             log.push(format!("{}: journal entry not in the expected format, left in place", name));
             continue;
         };
-        let ws = PathBuf::from(ws);
+        // The workspace, then any extra folder the run was granted (an agent
+        // home), one per line.
+        let dirs: Vec<PathBuf> = std::iter::once(ws)
+            .chain(lines.filter(|l| !l.is_empty()))
+            .map(PathBuf::from)
+            .collect();
         let container = match AppContainer::derive(name) {
             Ok(c) => c,
             Err(e) => {
@@ -1104,7 +1177,15 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
                 continue;
             }
         };
-        let removed = container.remove_from_tree(&ws);
+        let mut removed: Result<usize, String> = Ok(0);
+        for d in &dirs {
+            match (container.remove_from_tree(d), &mut removed) {
+                (Ok(n), Ok(total)) => *total += n,
+                (Err(e), Ok(_)) => removed = Err(e),
+                (Err(e), Err(prev)) => prev.push_str(&format!(" {}", e)),
+                (Ok(_), Err(_)) => {}
+            }
+        }
         let deleted = delete_profile(name);
         match (&removed, deleted) {
             (Ok(n), true) => {
@@ -1173,6 +1254,7 @@ pub struct ConfinedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    pub cancelled: bool,
 }
 
 /// Quote one argument per the MSVC C runtime rules used by most Windows

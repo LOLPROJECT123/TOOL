@@ -256,7 +256,7 @@ pub async fn auth_middleware(
             }
             // Without an OS sandbox, commands run as you and only argument
             // checks stand between them and your files: agents get nothing.
-            if matches!(route.body, BodyRule::Exec | BodyRule::ToolCall)
+            if crate::principal::needs_os_sandbox(route)
                 && !crate::sandbox::active_sandbox_tier().filesystem_confined
             {
                 return forbidden(
@@ -405,6 +405,7 @@ mod tests {
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
             inbox: crate::inbox::InboxState::open(&dir.join("a.db"), TOKEN).unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         };
         crate::api::build_router(state)
     }

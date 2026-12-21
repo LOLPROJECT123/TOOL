@@ -1,0 +1,549 @@
+//! Background commands through the real router (auth middleware included)
+//! with real owner and agent tokens. Each guard has a test that fails when
+//! the guard is removed (mutation table in the PR description).
+
+use super::*;
+use axum::body::Body;
+use axum::http::Request;
+use std::sync::RwLock;
+use tower::ServiceExt;
+
+const ROOT: &str = "rootBGlifecycletoken0123456789abcdef0123";
+
+struct Env {
+    _dir: tempfile::TempDir,
+    db: Database,
+    app: Router,
+    mgr: BgProcessManager,
+}
+
+/// Router tests that never run a program label this thread as sandboxed on
+/// hosts without an OS sandbox, so the identity guards are tested
+/// everywhere. A labelled-but-unsandboxed host still never runs anything:
+/// `require_confinement` refuses the fallback tier.
+fn label_sandboxed() {
+    if !active_sandbox_tier().filesystem_confined {
+        let mut t = crate::sandbox::fallback_tier_for_test();
+        t.filesystem_confined = true;
+        crate::sandbox::set_tier_override_for_test(Some(t));
+    }
+}
+
+fn real_sandbox() -> bool {
+    let ok = active_sandbox_tier().filesystem_confined;
+    if !ok {
+        eprintln!("skipped: no OS sandbox on this host");
+    }
+    ok
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = data_dir.clone();
+    cfg.db_path = data_dir.join("harness.db");
+    cfg.auth_token = ROOT.into();
+    let mgr = BgProcessManager::new();
+    let state = crate::api::AppState {
+        db: Database::open(&cfg.db_path).unwrap(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, ROOT).unwrap(),
+        config: cfg,
+        vault: crate::providers::SecretVault::default(),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: mgr.clone(),
+    };
+    let db = state.db.clone();
+    Env { _dir: dir, db, app: crate::api::build_router(state), mgr }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value, String) {
+    let mut b = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7700");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {}", t));
+    }
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null), text)
+}
+
+fn session(e: &Env) -> String {
+    e.db.create_session("bg", "local_only", "m", "ollama", "balanced", "plain", "llamacpp_local").unwrap().id
+}
+
+async fn agent(e: &Env, session: &str, caps: &[&str], max_mode: &str) -> String {
+    let (st, v, body) = call(
+        &e.app,
+        "POST",
+        "/api/principals/agents",
+        Some(ROOT),
+        Some(json!({ "agent_id": "coder", "session_id": session, "caps": caps, "max_sandbox_mode": max_mode })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    v["token"].as_str().unwrap().to_string()
+}
+
+fn pending_code(db: &Database, approval_id: &str) -> String {
+    db.list_approvals().unwrap().into_iter().find(|a| a["id"] == approval_id).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn owner_approve(e: &Env, approval_id: &str) {
+    let code = pending_code(&e.db, approval_id);
+    let (st, _, body) =
+        call(&e.app, "POST", &format!("/api/approvals/{}/decide", code), Some(ROOT), Some(json!({ "decision": "approved" }))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+/// A command that prints and exits.
+fn quick_argv() -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        vec!["hostname".into()]
+    } else {
+        vec!["echo".into(), "bg-ok".into()]
+    }
+}
+
+/// A command that runs until stopped. `marker` (the sleep length) is
+/// unique per test, so the process can be found by its command line.
+fn long_argv(marker: u32) -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep", "-Seconds"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain(std::iter::once(marker.to_string()))
+            .collect()
+    } else {
+        vec!["sleep".into(), format!("{}", 300 + marker % 100)]
+    }
+}
+
+fn spawn_body(session: &str, argv: &[String], mode: &str) -> Value {
+    json!({ "session_id": session, "argv": argv, "sandbox_mode": mode, "approval_policy": "granular", "timeout_secs": 120 })
+}
+
+/// Spawn as the owner through the approval flow (pending -> approved by id).
+async fn owner_spawn(e: &Env, session: &str, argv: &[String]) -> Value {
+    let body = spawn_body(session, argv, "workspace_write");
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let id = v["approval"]["id"].as_str().unwrap().to_string();
+    owner_approve(e, &id).await;
+    let mut body = body;
+    body["approval_id"] = json!(id);
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    v
+}
+
+async fn wait_state(e: &Env, token: &str, id: &str, done: &[&str], secs: u64) -> Value {
+    let t = Instant::now();
+    loop {
+        let (_, v, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(token), None).await;
+        if let Some(c) = v["commands"].as_array().and_then(|a| a.iter().find(|c| c["id"] == id)) {
+            if done.contains(&c["state"].as_str().unwrap_or("")) {
+                return c.clone();
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(secs), "{id} did not reach {:?}: {v}", done);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn count_sleepers_with(marker: u32) -> usize {
+    let script = format!(
+        "@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*-Seconds {}' }}).Count",
+        marker
+    );
+    let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(usize::MAX)
+}
+
+fn marker() -> u32 {
+    1000 + (uuid::Uuid::new_v4().as_u128() % 8000) as u32
+}
+
+/// Agents cannot send approval codes (403, nothing pending is consumed),
+/// and neither can the owner on this route.
+#[tokio::test]
+async fn approval_codes_are_refused() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    let mut body = spawn_body(&s, &quick_argv(), "workspace_write");
+    body["approval_code"] = json!("ABC123");
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{text}");
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{text}");
+    assert!(e.db.list_journal().unwrap().is_empty());
+}
+
+/// Session, actor and trust come from the token: a different session is
+/// 403; a body claiming to be the owner/user is recorded as the agent; an
+/// unknown session is 404 for the owner.
+#[tokio::test]
+async fn identity_fields_are_server_derived() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let other = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&other, &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{text}");
+
+    let mut forged = spawn_body(&s, &quick_argv(), "workspace_write");
+    forged["actor"] = json!("owner");
+    forged["source_trust"] = json!("user");
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(forged)).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let code = pending_code(&e.db, v["approval"]["id"].as_str().unwrap());
+    assert!(!text.contains(&code), "approval code returned to the agent");
+    let audit = e.db.list_audit_log().unwrap();
+    let row = audit.iter().find(|a| a["tool_name"] == BG_TOOL).expect("audit row");
+    assert_eq!(row["actor"], "agent:coder", "{row}");
+
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(spawn_body("no-such-session", &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{text}");
+}
+
+/// An untrusted marking is kept (stricter), so the request is blocked.
+#[tokio::test]
+async fn untrusted_marking_blocks() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let mut body = spawn_body(&s, &quick_argv(), "workspace_write");
+    body["source_trust"] = json!("untrusted_web");
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "blocked_prompt_injection", "{text}");
+}
+
+/// The agent's sandbox-mode ceiling applies: read_only agent asking for
+/// workspace_write gets read_only, where a non-read-only command is refused.
+#[tokio::test]
+async fn sandbox_mode_is_clamped_for_agents() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "read_only").await;
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &long_argv(1), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "blocked_policy", "{text}");
+    assert!(e.mgr.list(None).is_empty());
+}
+
+/// Workspace escapes in arguments are refused before any approval exists.
+#[tokio::test]
+async fn escaping_arguments_are_refused() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    for argv in [vec!["hostname", "../secret.txt"], vec!["hostname", "-f../x"], vec!["hostname", "a\nb"], vec![""]] {
+        let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+        let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(spawn_body(&s, &argv, "workspace_write"))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{argv:?}: {text}");
+    }
+    let mut body = spawn_body(&s, &quick_argv(), "workspace_write");
+    body["env"] = json!({ "PATH": "C:\\evil" });
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{text}");
+    assert!(e.db.list_approvals().unwrap().is_empty());
+}
+
+/// `/api/sandbox/exec` does not run `shell_bg` (it is not an exec tool).
+#[tokio::test]
+async fn shell_bg_is_not_an_exec_tool() {
+    assert!(!crate::sandbox::EXEC_TOOLS.contains(&BG_TOOL));
+}
+
+/// Per-session cap is checked and the slot inserted under one lock: many
+/// concurrent reservations never exceed the cap.
+#[test]
+fn reservations_never_exceed_the_cap() {
+    let mgr = BgProcessManager::new();
+    let ok = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let threads: Vec<_> = (0..32)
+        .map(|i| {
+            let mgr = mgr.clone();
+            let ok = ok.clone();
+            std::thread::spawn(move || {
+                let v = BgView {
+                    id: format!("bg-{}", i),
+                    session_id: "s".into(),
+                    argv: vec![],
+                    state: BgState::Starting,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    started_at: String::new(),
+                    finished_at: None,
+                    timeout_secs: 1,
+                    sandbox_mode: SandboxMode::ReadOnly,
+                    actor: "owner".into(),
+                    gatelog_run_id: String::new(),
+                    gatelog_step: None,
+                    reason: String::new(),
+                    network: "none",
+                };
+                if mgr.reserve(v, Arc::new(AtomicBool::new(false)), OutputTail::new(16)).is_ok() {
+                    ok.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(ok.load(Ordering::SeqCst), MAX_BG_PER_SESSION);
+}
+
+/// Finished commands are evicted beyond the per-session limit.
+#[test]
+fn finished_commands_are_evicted() {
+    let mgr = BgProcessManager::new();
+    for i in 0..(MAX_FINISHED_PER_SESSION + 5) {
+        let v = BgView {
+            id: format!("bg-{}", i),
+            session_id: "s".into(),
+            argv: vec![],
+            state: BgState::Exited,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            started_at: format!("{:04}", i),
+            finished_at: None,
+            timeout_secs: 1,
+            sandbox_mode: SandboxMode::ReadOnly,
+            actor: "owner".into(),
+            gatelog_run_id: String::new(),
+            gatelog_step: None,
+            reason: String::new(),
+            network: "none",
+        };
+        lock(&mgr.jobs).insert(
+            v.id.clone(),
+            Job { view: v, cancel: Arc::new(AtomicBool::new(false)), tail: OutputTail::new(16), finished: Some(Instant::now()) },
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(mgr.list(None).len(), MAX_FINISHED_PER_SESSION);
+}
+
+/// One approval id runs one command once; the GateLog row is `done` with
+/// that approval; output is readable; a replay of the same id is refused.
+#[tokio::test]
+async fn approval_id_runs_once_and_gatelog_records_the_outcome() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    let body = spawn_body(&s, &quick_argv(), "workspace_write");
+    let (_, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(body.clone())).await;
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let approval = v["approval"]["id"].as_str().unwrap().to_string();
+    // Not approved yet: still pending, nothing runs.
+    let mut with_id = body.clone();
+    with_id["approval_id"] = json!(approval);
+    let (_, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(with_id.clone())).await;
+    assert_eq!(v["status"], "approval_required", "{text}");
+    owner_approve(&e, &approval).await;
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(with_id.clone())).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    let id = v["command"]["id"].as_str().unwrap().to_string();
+    let done = wait_state(&e, &tok, &id, &["exited", "failed"], 60).await;
+    assert_eq!(done["state"], "exited", "{done}");
+    assert_eq!(done["exit_code"], 0, "{done}");
+    assert!(!done["stdout"].as_str().unwrap().trim().is_empty(), "{done}");
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(with_id)).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "replayed approval ran again: {text}");
+    let rows: Vec<Value> = e.db.list_journal().unwrap().into_iter().filter(|r| r["tool"] == BG_TOOL).collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["state"], "done");
+    assert_eq!(rows[0]["approval_id"], json!(approval));
+    assert_eq!(rows[0]["run_id"], json!(format!("session:{}", s)));
+    let r: Value = serde_json::from_str(rows[0]["result_json"].as_str().unwrap()).unwrap();
+    assert_eq!(r["status"], "exited");
+}
+
+/// Agents see and stop only their own session's commands (other ids are
+/// 404); the owner sees all. Stop only signals: `stopping`, then `stopped`
+/// once the process is really gone; GateLog records `failed`/`stopped`.
+#[tokio::test]
+async fn sessions_are_isolated_and_stop_really_kills() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let a = session(&e);
+    let b = session(&e);
+    let tok_a = agent(&e, &a, &["sandbox.exec"], "workspace_write").await;
+    let tok_b = agent(&e, &b, &["sandbox.exec"], "workspace_write").await;
+    let m = marker();
+    let v = owner_spawn(&e, &a, &long_argv(m)).await;
+    let id = v["command"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["command"]["state"], "running", "{v}");
+    assert!(v["note"].as_str().unwrap().contains("localhost"));
+
+    let (_, list_b, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok_b), None).await;
+    assert!(list_b["commands"].as_array().unwrap().is_empty(), "agent B sees A's command: {list_b}");
+    let (_, list_b, _) = call(&e.app, "GET", &format!("/api/sandbox/bg?session_id={}", a), Some(&tok_b), None).await;
+    assert!(list_b["commands"].as_array().unwrap().is_empty(), "query string widened the agent's scope: {list_b}");
+    let (_, list_a, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok_a), None).await;
+    assert_eq!(list_a["commands"].as_array().unwrap().len(), 1);
+    let (_, list_o, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(ROOT), None).await;
+    assert_eq!(list_o["commands"].as_array().unwrap().len(), 1);
+
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok_b), Some(json!({ "id": id }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "agent B stopped A's command: {text}");
+
+    #[cfg(target_os = "windows")]
+    {
+        let t = Instant::now();
+        while count_sleepers_with(m) == 0 && t.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(count_sleepers_with(m), 1, "the command is not running");
+    }
+    let still = wait_state(&e, ROOT, &id, &["running"], 5).await;
+    assert_eq!(still["state"], "running", "agent B's stop had an effect");
+
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok_a), Some(json!({ "id": id }))).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert!(matches!(v["command"]["state"].as_str(), Some("stopping") | Some("stopped")), "{text}");
+    let done = wait_state(&e, &tok_a, &id, &["stopped", "failed", "exited"], 30).await;
+    assert_eq!(done["state"], "stopped", "{done}");
+    #[cfg(target_os = "windows")]
+    assert_eq!(count_sleepers_with(m), 0, "the command survived its stop");
+    let rows: Vec<Value> = e.db.list_journal().unwrap().into_iter().filter(|r| r["tool"] == BG_TOOL).collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["state"], "failed");
+    let r: Value = serde_json::from_str(rows[0]["result_json"].as_str().unwrap()).unwrap();
+    assert_eq!(r["status"], "stopped");
+    let audit = e.db.list_audit_log().unwrap();
+    assert!(audit.iter().any(|a| a["tool_name"] == "shell_bg_stop" && a["actor"] == "agent:coder"));
+}
+
+/// Gateway shutdown stops running commands and waits for their GateLog row.
+#[tokio::test]
+async fn shutdown_stops_everything() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    let v = owner_spawn(&e, &s, &long_argv(marker())).await;
+    let id = v["command"]["id"].as_str().unwrap().to_string();
+    e.mgr.shutdown(Duration::from_secs(30)).await;
+    let c = e.mgr.list(None).into_iter().find(|c| c.id == id).unwrap();
+    assert_eq!(c.state, BgState::Stopped);
+    assert_eq!(e.db.list_journal().unwrap().iter().filter(|r| r["state"] == "intent").count(), 0);
+    let (st, _, _) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(spawn_body(&s, &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// The finish guard closes the GateLog row when the runner is dropped
+/// without finishing (panic/abort): no `intent` row and no `running` job
+/// are left behind.
+#[test]
+fn finish_guard_closes_gatelog_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("t.db")).unwrap();
+    let mgr = BgProcessManager::new();
+    let view = BgView {
+        id: "bg-x".into(),
+        session_id: "s".into(),
+        argv: vec![],
+        state: BgState::Starting,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        started_at: String::new(),
+        finished_at: None,
+        timeout_secs: 1,
+        sandbox_mode: SandboxMode::ReadOnly,
+        actor: "owner".into(),
+        gatelog_run_id: "session:s".into(),
+        gatelog_step: None,
+        reason: String::new(),
+        network: "none",
+    };
+    mgr.reserve(view, Arc::new(AtomicBool::new(false)), OutputTail::new(16)).unwrap();
+    mgr.update("bg-x", |j| j.view.state = BgState::Running);
+    let step = db.journal_intent("session:s", None, BG_TOOL, "hash", None).unwrap();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = FinishGuard { db: db.clone(), mgr: mgr.clone(), id: "bg-x".into(), run_id: "session:s".into(), step, armed: true };
+        panic!("runner panicked");
+    }));
+    assert!(r.is_err());
+    let rows = db.list_journal().unwrap();
+    assert_eq!(rows[0]["state"], "failed");
+    assert_eq!(mgr.list(None)[0].state, BgState::Failed);
+}
+
+/// Without an OS sandbox, agents cannot start or stop background commands
+/// (403 from the identity layer); listing stays available.
+#[tokio::test]
+async fn agents_are_refused_without_an_os_sandbox() {
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    crate::sandbox::set_tier_override_for_test(Some(crate::sandbox::fallback_tier_for_test()));
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{text}");
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok), Some(json!({ "id": "bg-x" }))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{text}");
+    let (st, _, text) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    // The owner is refused too: background commands never run unconfined.
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(spawn_body(&s, &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{text}");
+    crate::sandbox::set_tier_override_for_test(None);
+}
+
+/// Agents need the sandbox.exec capability for every background route.
+#[tokio::test]
+async fn background_routes_need_sandbox_exec() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["tools.call"], "workspace_write").await;
+    for (m, uri, body) in [
+        ("POST", "/api/sandbox/bg/spawn", Some(spawn_body(&s, &quick_argv(), "workspace_write"))),
+        ("GET", "/api/sandbox/bg", None),
+        ("POST", "/api/sandbox/bg/stop", Some(json!({ "id": "bg-x" }))),
+    ] {
+        let (st, _, text) = call(&e.app, m, uri, Some(&tok), body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {text}");
+    }
+}
