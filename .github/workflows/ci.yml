@@ -70,6 +70,9 @@ jobs:
           git --version
           if command -v bwrap >/dev/null; then bwrap --version; fi
           uname -a
+          # Privileges of processes started from Git Bash (cargo test runs
+          # from here); MSYS2 may enable backup/restore for an admin.
+          if [ "$RUNNER_OS" = Windows ]; then whoami //priv | grep -E 'Restore|Backup|TakeOwnership|Security' || true; fi
 
       # Ubuntu 23.10+ restricts unprivileged user namespaces through AppArmor
       # (kernel.apparmor_restrict_unprivileged_userns=1), which bubblewrap
@@ -134,24 +137,28 @@ jobs:
           $sd2.SetSecurityDescriptorSddlForm('D:P(D;;WD;;;WD)(A;;FR;;;OW)', 'Access')
           try { [System.IO.File]::SetAccessControl($g, $sd2); "probe2 rewrite by name: SUCCEEDED" } catch { "probe2 rewrite by name: $($_.Exception.Message)" }
           "probe2 DACL after: $((Get-Acl $g).Sddl)"
-          # Windows PowerShell start time with the full env, with the
-          # gateway's scrubbed allowlist, and with the allowlist plus each
-          # other variable (all started at once) to find the one whose absence
-          # makes it slow (the SAPI voice tests time out on this runner).
+          # Windows PowerShell start time with the gateway's scrubbed env
+          # allowlist (the SAPI voice tests time out on this runner): bisect
+          # the other variables for the one whose absence makes it slow.
           $keep = 'PATH','PATHEXT','SYSTEMROOT','SYSTEMDRIVE','WINDIR','COMSPEC','TEMP','TMP','HOME','USERPROFILE','HOMEDRIVE','HOMEPATH','APPDATA','LOCALAPPDATA','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','OS','USER','USERNAME','LOGNAME','LANG','LC_ALL','LC_CTYPE','TERM'
-          $extra = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $keep -notcontains $_.ToUpper() } | Sort-Object)
-          $cases = @('FULL', 'SCRUBBED') + $extra
-          $runs = foreach ($c in $cases) {
+          function Time-PS($add) {
             $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -NonInteractive -Command "Write-Output hi"'
             $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardInput = $true
-            if ($c -ne 'FULL') { foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($keep -notcontains $k.ToUpper() -and $k -ne $c) { $psi.EnvironmentVariables.Remove($k) } } }
-            $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
-            [pscustomobject]@{ Case = $c; P = $p; Sw = [Diagnostics.Stopwatch]::StartNew() }
+            foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($keep -notcontains $k.ToUpper() -and $add -notcontains $k) { $psi.EnvironmentVariables.Remove($k) } }
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
+            if (-not $p.WaitForExit(45000)) { $p.Kill() }
+            $sw.ElapsedMilliseconds
           }
-          foreach ($r in $runs) {
-            $done = $r.P.WaitForExit([Math]::Max(1, 120000 - [int]$r.Sw.ElapsedMilliseconds)); if (-not $done) { $r.P.Kill() }
-            "powershell start [$($r.Case)]: exited=$done at $($r.P.ExitTime - $r.P.StartTime)"
+          $extra = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $keep -notcontains $_.ToUpper() } | Sort-Object)
+          "scrubbed only: $(Time-PS @()) ms; scrubbed + all $($extra.Count) others: $(Time-PS $extra) ms"
+          $s = $extra
+          while ($s.Count -gt 1) {
+            $half = [int][Math]::Floor($s.Count / 2); $a = $s[0..($half - 1)]; $b = $s[$half..($s.Count - 1)]
+            $ta = Time-PS $a
+            "with $($a.Count) of $($s.Count) candidates ($($a[0])..$($a[-1])): $ta ms"
+            if ($ta -lt 5000) { $s = $a } else { $s = $b }
           }
+          "candidate: $s -> scrubbed + it: $(Time-PS $s) ms"
           $global:LASTEXITCODE = 0
 
       - name: Sandbox evidence (must run, never skip)

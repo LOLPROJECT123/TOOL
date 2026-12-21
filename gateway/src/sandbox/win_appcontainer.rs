@@ -1701,6 +1701,55 @@ mod tests {
             len: *mut u32,
         ) -> Bool;
         fn SetFileSecurityW(path: *const u16, info: u32, sd: *mut c_void) -> Bool;
+        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> Bool;
+        fn AdjustTokenPrivileges(token: Handle, disable_all: Bool, new: *const TokenPrivilege1, len: u32, prev: *mut c_void, ret: *mut u32) -> Bool;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    #[repr(C, packed(4))]
+    struct TokenPrivilege1 {
+        count: u32,
+        luid: u64,
+        attributes: u32,
+    }
+
+    /// Disable the privileges that let an administrator rewrite any DACL
+    /// (restore, backup, take ownership, security) in this test process.
+    /// The Windows CI runner is an elevated admin and its Git Bash (MSYS2)
+    /// enables backup/restore for the processes it starts, so the "entry
+    /// that cannot be removed" this test builds was removable there. The
+    /// gateway itself never enables them; the test now runs as it would.
+    /// Returns the names that were enabled before, for the failure message.
+    fn disable_override_privileges() -> Vec<&'static str> {
+        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+        const TOKEN_QUERY: u32 = 0x0008;
+        let mut was = Vec::new();
+        unsafe {
+            let mut tok: Handle = ptr::null_mut();
+            assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) != 0);
+            let tok = OwnedHandle(tok);
+            for name in ["SeRestorePrivilege", "SeBackupPrivilege", "SeTakeOwnershipPrivilege", "SeSecurityPrivilege"] {
+                let w = wide_str(name);
+                let mut luid = 0u64;
+                if LookupPrivilegeValueW(ptr::null(), w.as_ptr(), &mut luid) == 0 {
+                    continue;
+                }
+                let tp = TokenPrivilege1 { count: 1, luid, attributes: 0 };
+                let mut prev = TokenPrivilege1 { count: 0, luid: 0, attributes: 0 };
+                let mut len = 0u32;
+                if AdjustTokenPrivileges(tok.0, 0, &tp, std::mem::size_of::<TokenPrivilege1>() as u32, &mut prev as *mut _ as *mut c_void, &mut len) != 0
+                    && prev.count == 1
+                    && prev.attributes & 0x2 != 0
+                {
+                    was.push(name);
+                }
+            }
+        }
+        was
     }
 
     /// Set `path`'s DACL to exactly `sddl` with the low-level call that does
@@ -1962,6 +2011,8 @@ mod tests {
     #[test]
     fn incomplete_removal_keeps_journal_entry() {
         let _serial = serial_guard();
+        let had = disable_override_privileges();
+        eprintln!("override privileges enabled before this test (now disabled): {:?}", had);
         // Part A: observe propagation order and error reporting.
         let f = lifecycle_fixture();
         let locked = f.ws.join("locked.txt");
@@ -2003,8 +2054,9 @@ mod tests {
         let log = recover_stale_runs(&journal);
         assert!(
             log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))),
-            "{:?}\nstuck DACL before recovery: {:?}\nafter: {:?}\nicacls before: {}",
+            "{:?}\noverride privileges that were enabled: {:?}\nstuck DACL before recovery: {:?}\nafter: {:?}\nicacls before: {}",
             log,
+            had,
             before,
             dacl_sddl(&stuck),
             owner
