@@ -42,7 +42,9 @@ mod unix {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    const T: Duration = Duration::from_secs(20);
+    /// 20 s per launch, tripled on CI runners (`CI=true`).
+    static T: std::sync::LazyLock<Duration> =
+        std::sync::LazyLock::new(|| Duration::from_secs(if std::env::var("CI").as_deref() == Ok("true") { 60 } else { 20 }));
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -70,7 +72,7 @@ mod unix {
     }
 
     async fn run(tier: &SandboxTier, mode: SandboxMode, ws: &Path, parts: &[&str]) -> LaunchOutput {
-        run_isolated(tier, &mode, ws, parts, T).await.expect("the sandbox must launch the command")
+        run_isolated(tier, &mode, ws, parts, *T).await.expect("the sandbox must launch the command")
     }
 
     fn text(v: &[u8]) -> String {

@@ -108,7 +108,11 @@ pub fn expected_os_tier_for_test() -> Option<SandboxTier> {
 #[cfg(test)]
 pub fn real_sandbox_or_skip(test: &str) -> bool {
     let t = host_sandbox_tier();
-    if t.filesystem_confined && Some(&t.tier) == expected_os_tier_for_test().as_ref() {
+    #[cfg(target_os = "linux")]
+    let usable = bwrap_probe().is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let usable = true;
+    if usable && t.filesystem_confined && Some(&t.tier) == expected_os_tier_for_test().as_ref() {
         return true;
     }
     if sandbox_required_for_test() {
@@ -157,13 +161,17 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             .map(|s| s.success())
             .unwrap_or(false);
         if has_bwrap {
+            let mut notes = "UNTESTED: Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible. This profile has not been run on Linux yet.".to_string();
+            if let Err(why) = bwrap_probe() {
+                notes = format!("{} {}", bwrap_unusable_message(why), notes);
+            }
             SandboxTierInfo {
                 tier: SandboxTier::LinuxBubblewrap,
                 platform: "linux".into(),
                 filesystem_confined: true,
                 network_isolated: true,
                 verified_on_platform: false, // Untested: no Linux host was available
-                notes: "UNTESTED: Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible. This profile has not been run on Linux yet.".into(),
+                notes,
             }
         } else {
             SandboxTierInfo {
@@ -212,6 +220,38 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
         }
     }
+}
+
+/// Can bubblewrap actually create the sandbox here? Checked once, with the
+/// same namespaces and /proc mount real runs use. Installed-but-unusable
+/// bwrap (e.g. Ubuntu 23.10+ AppArmor blocking unprivileged user
+/// namespaces) is not a reason to run anything unconfined: every command
+/// is refused with this reason instead (see `run_isolated`).
+#[cfg(target_os = "linux")]
+fn bwrap_probe() -> &'static std::result::Result<(), String> {
+    static PROBE: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| {
+        let out = std::process::Command::new("bwrap")
+            .args(["--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/"])
+            .args(["--proc", "/proc", "--dev", "/dev", "--", "true"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_unusable_message(why: &str) -> String {
+    format!(
+        "bubblewrap is installed but cannot create a sandbox on this computer ({}), so every command is refused and nothing runs unconfined. On Ubuntu 23.10 and later this is usually AppArmor blocking user namespaces: allow them for /usr/bin/bwrap only with an AppArmor profile (`profile bwrap /usr/bin/bwrap flags=(unconfined) {{ userns, }}`).",
+        why
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -919,6 +959,12 @@ pub(crate) async fn run_isolated(
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
     }
+    #[cfg(target_os = "linux")]
+    if *tier == SandboxTier::LinuxBubblewrap {
+        if let Err(why) = bwrap_probe() {
+            return Err(format!("Not run: {}", bwrap_unusable_message(why)));
+        }
+    }
     let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts) else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
@@ -1253,12 +1299,18 @@ fn build_isolated_command(
         SandboxTier::WindowsAppContainer => return None,
         SandboxTier::PolicyOnlyFallback => {
             let mut cmd = Command::new(parts[0]);
-            cmd.args(&parts[1..])
-                .current_dir(workspace_dir)
-                .env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
-                .env("HF_HUB_OFFLINE", "1")
+            cmd.args(&parts[1..]).current_dir(workspace_dir).env_clear();
+            #[cfg(unix)]
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", workspace_dir);
+            #[cfg(windows)]
+            {
+                let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                cmd.env("PATH", format!(r"{}\System32;{}", root, root))
+                    .env("SystemRoot", &root)
+                    .env("USERPROFILE", workspace_dir)
+                    .env("HOME", workspace_dir);
+            }
+            cmd.env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

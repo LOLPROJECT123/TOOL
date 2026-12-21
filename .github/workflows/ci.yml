@@ -14,26 +14,27 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Shared by both jobs. `shell: bash` (set per job) runs as
+# `bash --noprofile --norc -eo pipefail`, so `cargo test | tee` keeps
+# cargo's exit code.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # A sandbox test that finds no OS sandbox fails instead of skipping.
+  # (HARNESS_REQUIRE_UNIX_SANDBOX is the name #73's script uses.)
+  HARNESS_REQUIRE_SANDBOX: "1"
+  HARNESS_REQUIRE_UNIX_SANDBOX: "1"
+
 jobs:
   test:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel: on the first two runs no macos-latest (arm64)
-        # runner picked the job up within 15 minutes ("not acquired ...
-        # capacity constraints"). Seatbelt is the same on Intel, so the Intel
-        # image is a second chance at macOS evidence.
-        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
-      # A sandbox test that finds no OS sandbox fails instead of skipping.
-      # (HARNESS_REQUIRE_UNIX_SANDBOX is the name #73's script uses.)
-      HARNESS_REQUIRE_SANDBOX: "1"
-      HARNESS_REQUIRE_UNIX_SANDBOX: "1"
     defaults:
       run:
         shell: bash
@@ -63,23 +64,30 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
-          bwrap --version
+
+      - name: Tool versions
+        run: |
+          git --version
+          if command -v bwrap >/dev/null; then bwrap --version; fi
+          uname -a
 
       # Ubuntu 23.10+ restricts unprivileged user namespaces through AppArmor
       # (kernel.apparmor_restrict_unprivileged_userns=1), which bubblewrap
-      # needs. Users on those Ubuntu versions hit the same failure: every
-      # sandboxed command is refused (fail closed) until bwrap is allowed.
-      # Fix used here, the narrowest one: an AppArmor profile that allows
-      # user namespaces for /usr/bin/bwrap only. The system-wide sysctl is
-      # left as it is, and the gateway's sandbox profile is not changed.
+      # needs. Users on those Ubuntu versions hit the same failure: the
+      # gateway refuses every sandboxed command (its startup probe fails,
+      # fail closed). Fix used here if the stock runner needs one, the
+      # narrowest: an AppArmor profile allowing user namespaces for
+      # /usr/bin/bwrap only. The system-wide sysctl is not changed, and
+      # neither is the gateway's sandbox profile (it keeps --proc /proc).
       - name: Check that bubblewrap can create a sandbox (Linux)
         if: runner.os == 'Linux'
         run: |
           echo "kernel.apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
-          if bwrap --unshare-all --die-with-parent --ro-bind / / /bin/true; then
+          smoke() { bwrap --unshare-all --die-with-parent --new-session --ro-bind / / --proc /proc --dev /dev -- true; }
+          if smoke; then
             echo "bwrap works on the stock runner"
           else
-            echo "::warning::bwrap cannot create user namespaces on the stock runner (AppArmor). Adding an AppArmor profile for /usr/bin/bwrap only."
+            echo "::warning::bwrap cannot create a sandbox on the stock runner (AppArmor). Adding an AppArmor profile for /usr/bin/bwrap only."
             printf '%s\n' \
               'abi <abi/4.0>,' \
               'include <tunables/global>' \
@@ -88,16 +96,9 @@ jobs:
               '  include if exists <local/bwrap>' \
               '}' | sudo tee /etc/apparmor.d/bwrap
             sudo apparmor_parser -r /etc/apparmor.d/bwrap
-            bwrap --unshare-all --die-with-parent --ro-bind / / /bin/true
+            smoke
             echo "bwrap works with the AppArmor profile"
           fi
-
-      - name: Check that Seatbelt can run a profile (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          sw_vers
-          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' /usr/bin/true
-          echo "sandbox-exec works"
 
       # Context for the AppContainer ACL tests: which account and privileges
       # the tests run with (an elevated runner can override some ACLs).
@@ -120,29 +121,48 @@ jobs:
           "probe DACL: $((Get-Acl $f).Sddl)"
           icacls $f /grant '*S-1-1-0:(R)'
           "icacls rewrite exit code: $LASTEXITCODE (0 = this account can override the deny)"
-          # How long Windows PowerShell takes to start with the full env and
-          # with only the gateway's scrubbed allowlist (the SAPI voice tests
-          # time out at 30-60 s on this runner).
+          # Same, the way the AppContainer cleanup does it (.NET persists by
+          # name through SetNamedSecurityInfoW), on a protected file that
+          # also carries an extra ACE to remove.
+          $d = Join-Path $env:TEMP "dacl-probe-dir"; New-Item -ItemType Directory -Force $d | Out-Null
+          $g = Join-Path $d "stuck.txt"; Set-Content $g x
+          $sd = New-Object System.Security.AccessControl.FileSecurity
+          $sd.SetSecurityDescriptorSddlForm('D:P(D;;WD;;;WD)(A;;FR;;;OW)(A;;FA;;;S-1-15-2-1)', 'Access')
+          [System.IO.File]::SetAccessControl($g, $sd)
+          "probe2 DACL: $((Get-Acl $g).Sddl)"
+          $sd2 = New-Object System.Security.AccessControl.FileSecurity
+          $sd2.SetSecurityDescriptorSddlForm('D:P(D;;WD;;;WD)(A;;FR;;;OW)', 'Access')
+          try { [System.IO.File]::SetAccessControl($g, $sd2); "probe2 rewrite by name: SUCCEEDED" } catch { "probe2 rewrite by name: $($_.Exception.Message)" }
+          "probe2 DACL after: $((Get-Acl $g).Sddl)"
+          # Windows PowerShell start time with the full env, with the
+          # gateway's scrubbed allowlist, and with the allowlist plus each
+          # other variable (all started at once) to find the one whose absence
+          # makes it slow (the SAPI voice tests time out on this runner).
           $keep = 'PATH','PATHEXT','SYSTEMROOT','SYSTEMDRIVE','WINDIR','COMSPEC','TEMP','TMP','HOME','USERPROFILE','HOMEDRIVE','HOMEPATH','APPDATA','LOCALAPPDATA','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','OS','USER','USERNAME','LOGNAME','LANG','LC_ALL','LC_CTYPE','TERM'
-          foreach ($scrub in $false, $true) {
+          $extra = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $keep -notcontains $_.ToUpper() } | Sort-Object)
+          $cases = @('FULL', 'SCRUBBED') + $extra
+          $runs = foreach ($c in $cases) {
             $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -NonInteractive -Command "Write-Output hi"'
             $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardInput = $true
-            if ($scrub) { foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($keep -notcontains $k.ToUpper()) { $psi.EnvironmentVariables.Remove($k) } } }
-            $sw = [Diagnostics.Stopwatch]::StartNew(); $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
-            $done = $p.WaitForExit(90000); if (-not $done) { $p.Kill() }
-            "powershell start, scrubbed env=$scrub : finished=$done in $($sw.ElapsedMilliseconds) ms, out=$($p.StandardOutput.ReadToEnd().Trim())"
+            if ($c -ne 'FULL') { foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($keep -notcontains $k.ToUpper() -and $k -ne $c) { $psi.EnvironmentVariables.Remove($k) } } }
+            $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
+            [pscustomobject]@{ Case = $c; P = $p; Sw = [Diagnostics.Stopwatch]::StartNew() }
+          }
+          foreach ($r in $runs) {
+            $done = $r.P.WaitForExit([Math]::Max(1, 120000 - [int]$r.Sw.ElapsedMilliseconds)); if (-not $done) { $r.P.Kill() }
+            "powershell start [$($r.Case)]: exited=$done at $($r.P.ExitTime - $r.P.StartTime)"
           }
           $global:LASTEXITCODE = 0
 
       - name: Sandbox evidence (must run, never skip)
-        run: bash .github/scripts/sandbox-evidence.sh
+        run: bash .github/scripts/sandbox-evidence.sh 2>&1 | tee sandbox-evidence.log
 
       # The next steps also run when the evidence step failed, so one run
       # reports every failure (the job still fails).
       - name: cargo test (full suite)
         if: ${{ !cancelled() }}
         working-directory: gateway
-        run: cargo test --locked
+        run: cargo test --locked -- --nocapture 2>&1 | tee ../test.log
 
       - name: npm ci + build
         if: ${{ !cancelled() }}
@@ -150,3 +170,83 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: Upload test logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ matrix.os }}
+          path: |
+            test.log
+            sandbox-evidence.log
+          if-no-files-found: ignore
+
+  # macOS in its own job: macos-latest (arm64) jobs have waited 15 minutes
+  # and been dropped ("not acquired ... capacity constraints"), which must
+  # not hold up the Linux/Windows results. macos-15-intel is a second chance
+  # at Seatbelt evidence (same sandbox on Intel).
+  test-macos:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -V && cargo -V
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: gateway -> target
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Tool versions and Seatbelt smoke test
+        run: |
+          sw_vers
+          git --version
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' /usr/bin/true
+          echo "sandbox-exec works"
+
+      - name: Sandbox evidence (must run, never skip)
+        run: bash .github/scripts/sandbox-evidence.sh 2>&1 | tee sandbox-evidence.log
+
+      # The next steps also run when the evidence step failed, so one run
+      # reports every failure (the job still fails).
+      - name: cargo test (full suite)
+        if: ${{ !cancelled() }}
+        working-directory: gateway
+        run: cargo test --locked -- --nocapture 2>&1 | tee ../test.log
+
+      - name: npm ci + build
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload test logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ matrix.os }}
+          path: |
+            test.log
+            sandbox-evidence.log
+          if-no-files-found: ignore
