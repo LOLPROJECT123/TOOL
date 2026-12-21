@@ -459,6 +459,8 @@ impl Database {
         crate::worktrees::agent_lifecycle::migrate(&conn)?;
         crate::workspace_collab::openspec::migrate(&conn)?;
         model_files::migrate(&conn)?;
+        // Spend gate, price rows, utility slots, verified runs (#71).
+        crate::spend::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [
@@ -913,16 +915,6 @@ impl Database {
             ],
         )?;
         Ok(())
-    }
-
-    pub fn sum_provider_spend(&self, provider: &str) -> Result<f64> {
-        let conn = self.conn.lock().unwrap();
-        let total: f64 = conn.query_row(
-            "SELECT COALESCE(SUM(est_cost_usd), 0.0) FROM usage_ledger WHERE provider = ?1",
-            params![provider],
-            |row| row.get(0),
-        )?;
-        Ok(total)
     }
 
     pub fn list_usage(&self, session_id: Option<&str>) -> Result<Vec<UsageRecord>> {

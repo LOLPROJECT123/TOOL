@@ -151,6 +151,8 @@ async fn run_participant_turn(
     privacy_class: &str,
     prompt: &str,
     vault: &SecretVault,
+    db: &crate::db::Database,
+    run: &crate::spend::Run,
 ) -> Result<(String, i64, i64, f64, f64, String)> {
     let gen_req = GenerationRequest {
         provider: p.provider.clone(),
@@ -180,22 +182,26 @@ async fn run_participant_turn(
         );
         let in_t = approx_tokens(prompt);
         let out_t = approx_tokens(&sim_text);
+        // Nothing was sent, so nothing was spent (#71: no made-up cost).
         return Ok((
             sim_text,
             in_t,
             out_t,
-            0.00042,
-            24.0,
+            0.0,
+            0.0,
             "Third-party API (dry-run)".into(),
         ));
     }
 
-    let resp = generate_completion(&gen_req, vault, true, 0.0).await?;
+    // Spend gate (#71): every turn reserves within the team's run.
+    let permit = crate::spend::reserve(db, run, &gen_req).map_err(|e| anyhow!(e.to_string()))?;
+    let mut resp = generate_completion(&gen_req, &permit, vault, true, 0.0).await?;
+    let cost = permit.settle(&mut resp.metrics);
     Ok((
         resp.text,
         resp.metrics.input_tokens,
         resp.metrics.output_tokens,
-        resp.metrics.est_cost_usd,
+        cost,
         resp.metrics.ttft_ms,
         resp.metrics.residency,
     ))
@@ -209,11 +215,15 @@ async fn run_participant_turn(
 pub async fn run_team_project(
     req: &TeamProjectRequest,
     vault: &SecretVault,
+    db: &crate::db::Database,
+    run: &crate::spend::Run,
     usable_local_gb: f64,
 ) -> Result<TeamProjectResult> {
     let admission = check_team_admission(req, usable_local_gb)?;
     let active: Vec<&TeamParticipant> = req.participants.iter().filter(|p| !p.muted).collect();
-    let budget_cap = req.max_budget_usd.unwrap_or(2.0);
+    // Server-side run cap (#71); the request's max_budget_usd can only
+    // have lowered it when the run was started.
+    let budget_cap = run.limits().max_usd;
 
     let mut turns = Vec::new();
     let mut seq = 1usize;
@@ -254,7 +264,7 @@ pub async fn run_team_project(
             task = req.task
         );
         let (text, in_t, out_t, cost, lat, res) =
-            run_participant_turn(p, &req.privacy_class, &role_prompt, vault).await?;
+            run_participant_turn(p, &req.privacy_class, &role_prompt, vault, db, run).await?;
         total_tokens += in_t + out_t;
         total_cost += cost;
         blind_proposals.push((p.display_name.clone(), text.clone()));
@@ -298,7 +308,7 @@ pub async fn run_team_project(
             req.task, anonymized
         );
         let (text, in_t, out_t, cost, lat, res) =
-            run_participant_turn(critic, &req.privacy_class, &challenge_prompt, vault).await?;
+            run_participant_turn(critic, &req.privacy_class, &challenge_prompt, vault, db, run).await?;
         total_tokens += in_t + out_t;
         total_cost += cost;
         dissent_notes.push(format!("{}: {}", critic.display_name, text.lines().next().unwrap_or(&text)));
@@ -415,7 +425,12 @@ mod tests {
     /// challenge round, and decision log; and a local_only workspace refuses a paid participant.
     #[tokio::test]
     async fn phase2_mixed_team_and_local_only_refusal() {
-        let vault = SecretVault::default();
+        // Memory-only vault: no BYOK key, so the paid participant is a dry run
+        // and no real provider is ever called from tests.
+        let vault = SecretVault::with_backend(std::sync::Arc::new(crate::providers::keychain::MemoryFallbackKeychain::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("t.db")).unwrap();
+        let run = crate::spend::Run::start("owner", crate::spend::RunLimits { max_usd: 0.5, max_steps: 8 });
         let participants = vec![
             TeamParticipant {
                 id: "p_local".into(),
@@ -451,6 +466,8 @@ mod tests {
                 human_steering: None,
             },
             &vault,
+            &db,
+            &run,
             16.0,
         )
         .await;
@@ -469,6 +486,8 @@ mod tests {
                 human_steering: Some("Keep memory under 256MB".into()),
             },
             &vault,
+            &db,
+            &run,
             16.0,
         )
         .await

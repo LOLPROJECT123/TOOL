@@ -394,13 +394,35 @@ pub struct CompletionOutcome {
     pub reasoning: Option<replay::ReasoningRecord>,
 }
 
+/// The output-token limit actually sent upstream (every provider path asks
+/// for at least 512). The spend gate reserves against this number.
+pub fn effective_max_tokens(req: &GenerationRequest) -> u32 {
+    req.max_tokens.max(512)
+}
+
+/// Default base URL of a local OpenAI-compatible engine.
+pub fn default_local_endpoint(provider: &str) -> Option<String> {
+    Some(match provider {
+        "ollama" => "http://127.0.0.1:11434/v1".into(),
+        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
+        "vllm" => "http://127.0.0.1:8000/v1".into(),
+        "llamacpp" => "http://127.0.0.1:8080/v1".into(),
+        "basalt" => std::env::var("BASALT_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
+        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
+        _ => return None,
+    })
+}
+
+/// Every call needs a `spend::Permit` for exactly this request (#71), so a
+/// caller that skipped the spend gate does not compile.
 pub async fn generate_completion(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<GenerationResponse> {
-    generate_completion_with_replay(req, &replay::ReplayHistory::default(), vault, warm_start, cold_load_ms)
+    generate_completion_with_replay(req, permit, &replay::ReplayHistory::default(), vault, warm_start, cold_load_ms)
         .await
         .map(|o| o.response)
 }
@@ -410,12 +432,13 @@ pub async fn generate_completion(
 /// returns the reasoning of this turn for storage.
 pub async fn generate_completion_with_replay(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    dispatch(req, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
+    dispatch(req, permit, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
 }
 
 /// Session chat (#68): like `generate_completion_with_replay`, plus Claude
@@ -425,12 +448,13 @@ pub async fn generate_completion_with_replay(
 pub async fn generate_session_completion(
     session_id: &str,
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    let (mut outcome, fp) = dispatch(req, history, true, vault, warm_start, cold_load_ms).await?;
+    let (mut outcome, fp) = dispatch(req, permit, history, true, vault, warm_start, cold_load_ms).await?;
     if let Some(fp) = fp {
         outcome.response.metrics.prefix = Some(prefix::observe(session_id, fp));
     }
@@ -439,14 +463,53 @@ pub async fn generate_session_completion(
 
 type Sent = (CompletionOutcome, Option<prefix::Fingerprint>);
 
+/// Test seam: send a paid OpenAI-compatible provider's calls for one model
+/// id to a loopback mock instead of the real API. Test builds only.
+#[cfg(test)]
+pub(crate) fn set_test_base_url(model_id: &str, base: Option<String>) {
+    let mut m = test_base_urls().lock().unwrap();
+    match base {
+        Some(b) => {
+            m.insert(model_id.to_string(), b);
+        }
+        None => {
+            m.remove(model_id);
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_base_urls() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn remote_base<'a>(req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
+    match test_base_urls().lock().unwrap().get(&req.model_id) {
+        Some(b) => std::borrow::Cow::Owned(b.clone()),
+        None => std::borrow::Cow::Borrowed(default),
+    }
+}
+
+#[cfg(not(test))]
+fn remote_base<'a>(_req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
+    std::borrow::Cow::Borrowed(default)
+}
+
 async fn dispatch(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     session_cache: bool,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<Sent> {
+    // Spend gate (#71): the permit must have been reserved for exactly
+    // this provider, model, endpoint class and output limit.
+    permit.check_request(req)?;
+
     // Hard privacy-class gate: local_only workspaces NEVER route to third-party APIs
     if req.privacy_class == "local_only" && is_third_party_api(&req.provider) {
         return Err(anyhow!(
@@ -463,6 +526,16 @@ async fn dispatch(
     }
     let redacted = egress_gate(req)?;
     let req = &redacted;
+
+    // A paid provider without a key fails here, before the permit counts
+    // the call as sent (so its reservation is released, not kept).
+    if is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none() {
+        return Err(anyhow!(
+            "{} API key not configured. Add your BYOK key in Settings -> Providers.",
+            req.provider
+        ));
+    }
+    permit.mark_sent();
 
     match req.provider.as_str() {
         "claude" => call_anthropic_claude(req, history, session_cache, vault, warm_start, cold_load_ms).await,
@@ -560,7 +633,7 @@ pub(crate) fn anthropic_body(req: &GenerationRequest, history: &replay::ReplayHi
     let chosen = replay::select_replay(&req.messages, history, &target);
     let body = serde_json::json!({
         "model": req.model_id,
-        "max_tokens": req.max_tokens.max(512),
+        "max_tokens": effective_max_tokens(req),
         "system": system,
         "messages": replay::anthropic_messages(&req.messages, &chosen)
     });
@@ -792,7 +865,7 @@ async fn call_google_gemini(
         },
         "contents": contents,
         "generationConfig": {
-            "maxOutputTokens": req.max_tokens.max(512)
+            "maxOutputTokens": effective_max_tokens(req)
         }
     });
 
@@ -887,33 +960,6 @@ async fn call_google_gemini(
     }}, Some(fp)))
 }
 
-pub fn provider_budget_cap_usd(provider: &str) -> Option<f64> {
-    let env_key = match provider {
-        "gemini" => "HARNESS_BUDGET_CAP_GEMINI",
-        "openrouter" => "HARNESS_BUDGET_CAP_OPENROUTER",
-        "claude" => "HARNESS_BUDGET_CAP_CLAUDE",
-        "openai" => "HARNESS_BUDGET_CAP_OPENAI",
-        "deepseek" => "HARNESS_BUDGET_CAP_DEEPSEEK",
-        "minimax" => "HARNESS_BUDGET_CAP_MINIMAX",
-        "qwen" => "HARNESS_BUDGET_CAP_QWEN",
-        "bedrock" => "HARNESS_BUDGET_CAP_BEDROCK",
-        "azure_foundry" => "HARNESS_BUDGET_CAP_AZURE_FOUNDRY",
-        "databricks" => "HARNESS_BUDGET_CAP_DATABRICKS",
-        "opencode" => "HARNESS_BUDGET_CAP_OPENCODE",
-        _ => return None,
-    };
-    if let Ok(v) = std::env::var(env_key) {
-        if let Ok(parsed) = v.trim().parse::<f64>() {
-            return if parsed > 0.0 { Some(parsed) } else { None };
-        }
-    }
-    // Default user-requested $5.00 hard cap for Gemini and OpenRouter
-    match provider {
-        "gemini" | "openrouter" => Some(5.0),
-        _ => None,
-    }
-}
-
 async fn call_remote_openai_compat(
     req: &GenerationRequest,
     vault: &SecretVault,
@@ -929,6 +975,7 @@ async fn call_remote_openai_compat(
         )
     })?;
 
+    let base_url = remote_base(req, base_url);
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let msgs = openai_messages(req);
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
@@ -953,7 +1000,7 @@ async fn call_remote_openai_compat(
         "model": req.model_id,
         "messages": msgs,
         "temperature": req.temperature,
-        "max_tokens": req.max_tokens.max(512),
+        "max_tokens": effective_max_tokens(req),
         "stream": false
     });
     if provider_id == "openrouter" {
@@ -1064,14 +1111,11 @@ async fn call_local_openai_compat(
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<Sent> {
-    let base = req.endpoint.clone().unwrap_or_else(|| match req.provider.as_str() {
-        "ollama" => "http://127.0.0.1:11434/v1".into(),
-        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
-        "vllm" => "http://127.0.0.1:8000/v1".into(),
-        "basalt" => std::env::var("BASALT_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
-        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
-        _ => "http://127.0.0.1:8080/v1".into(),
-    });
+    let base = req
+        .endpoint
+        .clone()
+        .or_else(|| default_local_endpoint(&req.provider))
+        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into());
     validate_endpoint(&req.provider, &base, req.privacy_class == "local_only")?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
@@ -1089,7 +1133,7 @@ async fn call_local_openai_compat(
             "model": req.model_id,
             "messages": msgs,
             "temperature": req.temperature,
-            "max_tokens": req.max_tokens.max(512),
+            "max_tokens": effective_max_tokens(req),
             "stream": false
         }))
         .send()
@@ -1266,12 +1310,12 @@ mod security_tests {
             max_tokens: 16,
             context_limit: 8192,
         };
-        assert!(generate_completion(&req, &vault, true, 0.0).await.is_err());
+        assert!(generate_completion(&req, &crate::spend::Permit::unmetered_for_test(&req), &vault, true, 0.0).await.is_err());
 
         let mut canary_req = req.clone();
         canary_req.provider = "local_builtin".into();
         canary_req.messages[0].content = crate::egress::WORKSPACE_CANARY_TOKEN.into();
-        assert!(generate_completion(&canary_req, &vault, true, 0.0).await.is_err());
+        assert!(generate_completion(&canary_req, &crate::spend::Permit::unmetered_for_test(&canary_req), &vault, true, 0.0).await.is_err());
     }
 
     #[test]

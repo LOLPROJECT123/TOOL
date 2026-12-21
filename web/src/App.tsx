@@ -9,6 +9,7 @@ import type {
 } from './types';
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
+import { ImprovePromptButton } from './components/ImprovePromptButton';
 import { cacheLabel, prefixLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
@@ -1246,6 +1247,7 @@ export default function App() {
                       + Attach
                       <input type="file" accept=".txt,.md,.json,.csv,.rs,.ts,.tsx,.py" hidden onChange={async (e) => { const f=e.target.files?.[0]; if(f){ const t=await f.text(); handlePromptChange((prompt?prompt+'\n\n':'')+'File: '+f.name+'\n'+t.slice(0,20000)); } e.target.value=''; }} />
                     </label>
+                    <ImprovePromptButton text={prompt} sessionId={activeSessionId} onAccept={handlePromptChange} />
                     <select
                       id="model-picker"
                       className="select-pill"
