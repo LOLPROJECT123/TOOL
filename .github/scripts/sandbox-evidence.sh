@@ -69,6 +69,9 @@ run_group "code verifier" "api::code_verify::tests::real_run_escape_attempts_are
 # ends the process, session isolation, GateLog, HEAD binding, forks. The
 # tests that run a program need the OS sandbox (SKIPPED/panic otherwise).
 run_group "background commands" "sandbox::lifecycle::tests::" 29
+# Pi availability probe (#77): the probe's environment, dumped inside the
+# OS sandbox, holds no secret, token or model-routing variable.
+run_group "Pi probe environment" "agents::external::tests::probe_environment_has_no_secret_or_token" 1
 
 case "$os" in
   linux | macos)

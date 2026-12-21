@@ -93,6 +93,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::principal::routes())
         // Background commands (#73): spawn, list, stop.
         .merge(crate::sandbox::lifecycle::routes())
+        // External agent backends (#77, availability only).
+        .merge(crate::agents::external::routes())
         // OpenSpec change folders (#40): owner-only, approval before "applied".
         .merge(crate::workspace_collab::openspec::routes())
         // Curated memory notes (#35): owner review before any prompt use.
