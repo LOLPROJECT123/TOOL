@@ -1266,7 +1266,17 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    const T: Duration = Duration::from_secs(20);
+    /// Per-launch timeout: 20 s, tripled on CI runners (`CI=true`), which
+    /// are slower and shared.
+    static T: std::sync::LazyLock<Duration> =
+        std::sync::LazyLock::new(|| Duration::from_secs(if std::env::var("CI").as_deref() == Ok("true") { 60 } else { 20 }));
+
+    /// These tests change ACLs, create and delete AppContainer profiles and
+    /// run recovery; they run one at a time so none sees another's state.
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn new_profile() -> String {
         new_run_name()
@@ -1311,7 +1321,7 @@ mod tests {
     }
 
     fn run(profile: &str, mode: SandboxMode, ws: &Path, parts: &[&str]) -> LaunchOutput {
-        let out = launch_in_appcontainer(&journal_of(ws), profile, &mode, ws, parts, T).expect("launch");
+        let out = launch_in_appcontainer(&journal_of(ws), profile, &mode, ws, parts, *T).expect("launch");
         assert_cleaned(profile, ws);
         out
     }
@@ -1323,6 +1333,7 @@ mod tests {
 
     #[test]
     fn appcontainer_blocks_reads_outside_workspace() {
+        let _serial = serial_guard();
         let f = fixture();
         let secret = f.secret.to_string_lossy().to_string();
 
@@ -1355,6 +1366,7 @@ mod tests {
 
     #[test]
     fn appcontainer_confines_writes_to_workspace() {
+        let _serial = serial_guard();
         let f = fixture();
         let escaped = f.outside.join("escaped_dir");
         let escaped_s = escaped.to_string_lossy().to_string();
@@ -1382,6 +1394,7 @@ mod tests {
 
     #[test]
     fn appcontainer_has_no_loopback_network() {
+        let _serial = serial_guard();
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let curl = PathBuf::from(&root).join(r"System32\curl.exe");
         assert!(curl.is_file(), "curl.exe ships with Windows 10 1803+ and 11; needed for this test");
@@ -1406,11 +1419,12 @@ mod tests {
 
     #[test]
     fn appcontainer_setup_failure_fails_closed() {
+        let _serial = serial_guard();
         let f = fixture();
         let before = acl_sddl(&f.ws);
         // A name that is not a run name: refused, nothing runs.
         let bad = format!("{}{}", "x".repeat(70), "\\bad");
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &bad, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &bad, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], *T);
         assert!(res.is_err(), "launch with an unusable profile must fail");
         assert!(res.unwrap_err().starts_with("Not run:"));
         assert!(!f.ws.join("must_not_exist").exists());
@@ -1419,7 +1433,7 @@ mod tests {
         // this run): refused rather than reused, and left alone.
         let p = new_profile();
         let squatter = AppContainer::create_new(&p).expect("pre-create profile");
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], *T);
         let err = res.expect_err("an existing profile must not be reused");
         assert!(err.contains("already exists"), "{}", err);
         assert!(!f.ws.join("must_not_exist").exists());
@@ -1430,20 +1444,21 @@ mod tests {
 
         // cmd.exe metacharacters in builtin arguments are refused, not run.
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["echo", "hi", "&", "mkdir", "chained"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["echo", "hi", "&", "mkdir", "chained"], *T);
         assert!(res.is_err());
         assert!(!f.ws.join("chained").exists());
         assert!(!profile_exists(&p));
 
         // Unknown program: refused.
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["no-such-program-xyz"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["no-such-program-xyz"], *T);
         assert!(res.is_err());
         assert!(!profile_exists(&p));
     }
 
     #[test]
     fn appcontainer_timeout_kills_process() {
+        let _serial = serial_guard();
         let f = fixture();
         let p = new_profile();
         let start = Instant::now();
@@ -1504,6 +1519,7 @@ mod tests {
     /// run created still carries the run's SID.
     #[test]
     fn workspace_acl_restored_after_success_failure_and_timeout() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let original = tree_sddl(&f.ws);
         let fake_exe = f.outside.join("not_a_program.exe");
@@ -1511,9 +1527,9 @@ mod tests {
         let fake_exe = fake_exe.to_string_lossy().to_string();
 
         let cases: Vec<(&str, SandboxMode, Vec<&str>, Duration)> = vec![
-            ("success", SandboxMode::WorkspaceWrite, vec!["mkdir", "created_by_run"], T),
-            ("failure", SandboxMode::WorkspaceWrite, vec!["cmd.exe", "/D", "/C", "exit", "7"], T),
-            ("launch error", SandboxMode::ReadOnly, vec![fake_exe.as_str()], T),
+            ("success", SandboxMode::WorkspaceWrite, vec!["mkdir", "created_by_run"], *T),
+            ("failure", SandboxMode::WorkspaceWrite, vec!["cmd.exe", "/D", "/C", "exit", "7"], *T),
+            ("launch error", SandboxMode::ReadOnly, vec![fake_exe.as_str()], *T),
             (
                 "timeout",
                 SandboxMode::WorkspaceWrite,
@@ -1549,6 +1565,7 @@ mod tests {
     /// is exactly the original (no revoked entry restored).
     #[test]
     fn concurrent_acl_changes_do_not_clobber_each_other() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         for i in 0..40 {
             std::fs::write(f.ws.join(format!("f{}.txt", i)), "x").unwrap();
@@ -1591,6 +1608,7 @@ mod tests {
     /// leaves everything that is not provably from a harnessd run alone.
     #[test]
     fn crashed_run_is_recovered_without_touching_others() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let journal = tempfile::tempdir().unwrap();
         let original = tree_sddl(&f.ws);
@@ -1643,6 +1661,7 @@ mod tests {
     /// the test cannot affect a gateway installed on this machine.)
     #[test]
     fn legacy_fixed_profile_entries_are_removed() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let original = tree_sddl(&f.ws);
         let legacy = [
@@ -1682,6 +1701,55 @@ mod tests {
             len: *mut u32,
         ) -> Bool;
         fn SetFileSecurityW(path: *const u16, info: u32, sd: *mut c_void) -> Bool;
+        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> Bool;
+        fn AdjustTokenPrivileges(token: Handle, disable_all: Bool, new: *const TokenPrivilege1, len: u32, prev: *mut c_void, ret: *mut u32) -> Bool;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    #[repr(C, packed(4))]
+    struct TokenPrivilege1 {
+        count: u32,
+        luid: u64,
+        attributes: u32,
+    }
+
+    /// Disable the privileges that let an administrator rewrite any DACL
+    /// (restore, backup, take ownership, security) in this test process.
+    /// The Windows CI runner is an elevated admin and its Git Bash (MSYS2)
+    /// enables backup/restore for the processes it starts, so the "entry
+    /// that cannot be removed" this test builds was removable there. The
+    /// gateway itself never enables them; the test now runs as it would.
+    /// Returns the names that were enabled before, for the failure message.
+    fn disable_override_privileges() -> Vec<&'static str> {
+        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+        const TOKEN_QUERY: u32 = 0x0008;
+        let mut was = Vec::new();
+        unsafe {
+            let mut tok: Handle = ptr::null_mut();
+            assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) != 0);
+            let tok = OwnedHandle(tok);
+            for name in ["SeRestorePrivilege", "SeBackupPrivilege", "SeTakeOwnershipPrivilege", "SeSecurityPrivilege"] {
+                let w = wide_str(name);
+                let mut luid = 0u64;
+                if LookupPrivilegeValueW(ptr::null(), w.as_ptr(), &mut luid) == 0 {
+                    continue;
+                }
+                let tp = TokenPrivilege1 { count: 1, luid, attributes: 0 };
+                let mut prev = TokenPrivilege1 { count: 0, luid: 0, attributes: 0 };
+                let mut len = 0u32;
+                if AdjustTokenPrivileges(tok.0, 0, &tp, std::mem::size_of::<TokenPrivilege1>() as u32, &mut prev as *mut _ as *mut c_void, &mut len) != 0
+                    && prev.count == 1
+                    && prev.attributes & 0x2 != 0
+                {
+                    was.push(name);
+                }
+            }
+        }
+        was
     }
 
     /// Set `path`'s DACL to exactly `sddl` with the low-level call that does
@@ -1725,6 +1793,7 @@ mod tests {
     #[test]
     #[ignore = "helper; only run as a child process by other tests"]
     fn child_process_helper() {
+        let _serial = serial_guard();
         use std::io::Write;
         let Ok(role) = std::env::var(CHILD_ENV) else { return };
         let journal = PathBuf::from(std::env::var("HARNESSD_TEST_JOURNAL").unwrap_or_default());
@@ -1796,6 +1865,7 @@ mod tests {
     /// before the grant and while the run is active.
     #[test]
     fn second_gateway_recovery_leaves_live_runs_alone() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let journal = journal_of(&f.ws);
         let original = tree_sddl(&f.ws);
@@ -1838,6 +1908,7 @@ mod tests {
     /// cleans the run up. Uses a real second process and TerminateProcess.
     #[test]
     fn killed_gateway_process_run_is_recovered() {
+        let _serial = serial_guard();
         use std::io::BufRead;
         let f = lifecycle_fixture();
         let journal = journal_of(&f.ws);
@@ -1874,6 +1945,7 @@ mod tests {
     /// come back, and the ACL ends where it started.
     #[test]
     fn concurrent_processes_do_not_lose_acl_updates() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         for i in 0..40 {
             std::fs::write(f.ws.join(format!("f{}.txt", i)), "x").unwrap();
@@ -1904,6 +1976,7 @@ mod tests {
     /// have inherited copies. Recovery must still clean the whole tree.
     #[test]
     fn recovery_repairs_children_when_root_has_no_entry() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let journal = journal_of(&f.ws);
         let original = tree_sddl(&f.ws);
@@ -1937,6 +2010,9 @@ mod tests {
     /// later attempt finishes once the obstacle is gone.
     #[test]
     fn incomplete_removal_keeps_journal_entry() {
+        let _serial = serial_guard();
+        let had = disable_override_privileges();
+        eprintln!("override privileges enabled before this test (now disabled): {:?}", had);
         // Part A: observe propagation order and error reporting.
         let f = lifecycle_fixture();
         let locked = f.ws.join("locked.txt");
@@ -1973,8 +2049,18 @@ mod tests {
         scope.simulate_crash();
 
         let entry = journal.join(format!("{}.run", p));
+        let before = dacl_sddl(&stuck);
+        let owner = std::process::Command::new("icacls").arg(&stuck).output().map(|o| text(&o.stdout)).unwrap_or_default();
         let log = recover_stale_runs(&journal);
-        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))), "{:?}", log);
+        assert!(
+            log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))),
+            "{:?}\noverride privileges that were enabled: {:?}\nstuck DACL before recovery: {:?}\nafter: {:?}\nicacls before: {}",
+            log,
+            had,
+            before,
+            dacl_sddl(&stuck),
+            owner
+        );
         assert!(entry.exists(), "journal entry removed although an entry for the SID remains");
         let c = AppContainer::derive(&p).unwrap();
         assert_eq!(c.items_with_sid(&f.ws), vec![stuck.clone()]);
@@ -2018,6 +2104,7 @@ mod tests {
     /// to the folder it points at.
     #[test]
     fn junction_in_workspace_is_not_followed() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let target = f.outside.join("target_dir");
         std::fs::create_dir_all(&target).unwrap();
@@ -2054,7 +2141,9 @@ mod tests {
     }
 
     #[test]
-    fn run_names_are_random_and_recognised() {        let a = new_run_name();
+    fn run_names_are_random_and_recognised() {
+        let _serial = serial_guard();
+        let a = new_run_name();
         let b = new_run_name();
         assert_ne!(a, b);
         assert!(is_run_name(&a) && is_run_name(&b));
@@ -2067,6 +2156,7 @@ mod tests {
     /// Windows: resolved from PATH and actually run inside the container.
     #[test]
     fn git_runs_inside_appcontainer() {
+        let _serial = serial_guard();
         let f = fixture();
         let ws = std::fs::canonicalize(&f.ws).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap();
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -2074,6 +2164,11 @@ mod tests {
         let git = match resolve_program("git", &dirs) {
             Ok(g) => g,
             Err(e) => {
+                assert!(
+                    !super::super::sandbox_required_for_test(),
+                    "HARNESS_REQUIRE_SANDBOX=1 but git was not found for the AppContainer git test ({})",
+                    e
+                );
                 eprintln!("SKIPPED: git is not installed on this machine ({})", e);
                 return;
             }
@@ -2096,7 +2191,30 @@ mod tests {
         assert_system_wide_advice(&text(&ver.stderr));
             return;
         }
-        assert_eq!(ver.exit_code, Some(0), "git --version in container: {} {}", text(&ver.stdout), text(&ver.stderr));
+        if ver.exit_code != Some(0) {
+            // Diagnostics for the failure report: can the container open
+            // the NUL device at all (git opens /dev/null, i.e. NUL, at start)?
+            let mut probes = Vec::new();
+            for parts in [
+                ["cmd.exe", "/D", "/C", "type nul"],
+                ["cmd.exe", "/D", "/C", "echo x> nul"],
+                ["cmd.exe", "/D", "/C", r"echo x> \\.\nul"],
+                ["cmd.exe", "/D", "/C", r"echo x> \\?\GLOBALROOT\Device\Null"],
+                ["cmd.exe", "/D", "/C", "echo x> con"],
+            ] {
+                let p = new_profile();
+                let o = run(&p, SandboxMode::ReadOnly, &f.ws, &parts);
+                probes.push(format!("{:?} -> {:?} {}", parts, o.exit_code, text(&o.stderr).trim()));
+            }
+            panic!(
+                "git --version in container (git at {}): exit {:?}: {} {}\nNUL probes: {:?}",
+                git.display(),
+                ver.exit_code,
+                text(&ver.stdout),
+                text(&ver.stderr),
+                probes
+            );
+        }
         assert!(text(&ver.stdout).contains("git version"));
 
         let p = new_profile();
@@ -2109,6 +2227,7 @@ mod tests {
     /// working directory, and relative program paths are refused.
     #[test]
     fn program_lookup_never_uses_workspace_or_cwd() {
+        let _serial = serial_guard();
         let f = fixture();
         let ws = std::fs::canonicalize(&f.ws).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap();
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -2139,7 +2258,7 @@ mod tests {
         assert!(resolve_program("whoami", &dirs).is_ok());
 
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &["planted"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &["planted"], *T);
         assert!(res.is_err(), "bare name resolved from the workspace");
         assert!(!profile_exists(&p));
     }
@@ -2148,6 +2267,7 @@ mod tests {
     /// plain-language user-folder explanation appended to its error output.
     #[test]
     fn user_folder_program_failure_says_why() {
+        let _serial = serial_guard();
         let f = fixture(); // lives under %TEMP%, inside the user profile
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let exe = f.outside.join("tool.exe");
@@ -2155,7 +2275,7 @@ mod tests {
         let exe_s = std::fs::canonicalize(&exe).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap().to_string_lossy().to_string();
 
         let p = new_profile();
-        let out = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], T).expect("launch");
+        let out = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], *T).expect("launch");
         assert_ne!(out.exit_code, Some(0));
         assert!(text(&out.stderr).contains("user folder"), "{}", text(&out.stderr));
         assert_system_wide_advice(&text(&out.stderr));
@@ -2163,6 +2283,7 @@ mod tests {
     }
     #[test]
     fn null_dacl_workspace_is_refused() {
+        let _serial = serial_guard();
         let f = fixture();
         let ws_w = wide(f.ws.as_os_str());
         let rc = unsafe {
@@ -2170,7 +2291,7 @@ mod tests {
         };
         assert_eq!(rc, 0, "could not set a null DACL on the temp workspace");
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "x"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "x"], *T);
         let err = res.expect_err("null-DACL workspace must be refused");
         assert!(err.contains("null DACL"), "{}", err);
         assert!(!f.ws.join("x").exists());
@@ -2179,6 +2300,7 @@ mod tests {
 
     #[test]
     fn quoting_round_trips_simple_args() {
+        let _serial = serial_guard();
         assert_eq!(quote_arg("abc"), "abc");
         assert_eq!(quote_arg("a b"), "\"a b\"");
         assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
