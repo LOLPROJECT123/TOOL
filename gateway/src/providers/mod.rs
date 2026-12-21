@@ -1796,8 +1796,8 @@ mod security_tests {
         assert!(!err.contains(key), "key echoed: {}", err);
         assert!(!err.contains("sk-test-echo"), "key prefix echoed: {}", err);
         // A different token after "Bearer" is removed too.
-        let s = scrub_upstream_error("got Authorization: Bearer other-token-xyz, rejected", "sk-x");
-        assert!(!s.contains("other-token-xyz"), "{}", s);
+        let s = scrub_upstream_error("rejected bearer othertok9, try again", "sk-x");
+        assert!(!s.contains("othertok9"), "{}", s);
         let s = scrub_upstream_error("key plainkey0987zyx is invalid", "plainkey0987zyx");
         assert!(!s.contains("plainkey0987zyx"), "{}", s);
     }
