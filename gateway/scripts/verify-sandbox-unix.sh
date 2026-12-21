@@ -25,9 +25,9 @@
 #     to the workspace HEAD (#27), spawn/stop charged to the call budget,
 #     a helper stays in its parent's fork and session
 #
-# NOTE: these tests were written on Windows and have NEVER been compiled or
-# run on Linux or macOS. Compile errors or failures here are real findings;
-# please post the log either way.
+# CI runs the same tests on every push (.github/scripts/sandbox-evidence.sh,
+# Ubuntu + macOS arm64/Intel). This script is for checking another Linux
+# distribution or macOS version locally; please post the log either way.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

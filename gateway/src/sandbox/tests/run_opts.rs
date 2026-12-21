@@ -331,10 +331,11 @@ mod windows {
 
 /// Linux (bubblewrap) and macOS (Seatbelt) evidence for `RunOptions`.
 ///
-/// NEVER COMPILED OR RUN: written on Windows, where `cfg(unix)` code is not
-/// built. `gateway/scripts/verify-sandbox-unix.sh` runs these with
-/// `HARNESS_REQUIRE_UNIX_SANDBOX=1`, which turns a missing sandbox tool
-/// (bwrap / sandbox-exec) into a failure instead of a skip.
+/// Run in CI on Ubuntu (bubblewrap) and macOS arm64/Intel (Seatbelt) by
+/// `.github/scripts/sandbox-evidence.sh` (group "RunOptions", at least 7
+/// must pass) with `HARNESS_REQUIRE_SANDBOX=1`, which turns a missing
+/// sandbox into a failure instead of a skip. `gateway/scripts/
+/// verify-sandbox-unix.sh` does the same on a local machine.
 #[cfg(unix)]
 mod unix {
     use super::*;

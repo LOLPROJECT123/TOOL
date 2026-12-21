@@ -1407,7 +1407,9 @@ async fn drain_async<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: Arc<Mutex<C
 }
 
 /// Process-group kill for the Command-based tiers (bwrap, Seatbelt,
-/// fallback). Not run on Linux or macOS yet. Limit: a process that calls
+/// fallback). Tree kill on cancel, timeout, dropped run and after exit is
+/// tested in CI on Linux (bwrap) and macOS (Seatbelt): `run_opts::unix`
+/// tests, checked with pgrep. Limit: a process that calls
 /// setsid()/setpgid() leaves the group and is not reached by `killpg`. Under
 /// bwrap (`--unshare-pid --die-with-parent`) the kernel still ends it with
 /// the sandbox's PID namespace; under Seatbelt or the fallback it can escape.
