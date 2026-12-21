@@ -1021,6 +1021,8 @@ async fn send_message(
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
+    // Curated memory (#35): remember the strictest privacy this chat was sent with.
+    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
     crate::memory::curated::inject_reference_notes(
         state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
@@ -1513,6 +1515,8 @@ async fn send_message_stream(
                     .into_response();
             }
         };
+    // Curated memory (#35): remember the strictest privacy this chat was sent with.
+    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
     crate::memory::curated::inject_reference_notes(
         state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),

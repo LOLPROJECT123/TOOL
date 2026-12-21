@@ -73,11 +73,32 @@ struct ProposeReq {
     ttl_days: Option<i64>,
 }
 
-/// The chat's own privacy class; an unknown chat counts as Local Only.
+/// The strictest privacy class that applies to a chat's content: its own
+/// class, the strictest class it has actually been sent with (request
+/// toggle and gateway lock included, recorded by both send routes), and the
+/// gateway lock now. An unknown chat, or a store error, counts as Local Only.
 fn chat_privacy(state: &AppState, session_id: &str) -> String {
-    match state.db.get_session(session_id) {
-        Ok(Some(s)) => crate::privacy::normalize(&s.privacy_class).to_string(),
-        _ => crate::privacy::LOCAL_ONLY.to_string(),
+    let Ok(Some(s)) = state.db.get_session(session_id) else {
+        return crate::privacy::LOCAL_ONLY.to_string();
+    };
+    let Ok(floor) = state.durable.memory_store().chat_privacy_floor(session_id) else {
+        return crate::privacy::LOCAL_ONLY.to_string();
+    };
+    crate::privacy::effective(&state.db, &[&s.privacy_class, floor.as_deref().unwrap_or(crate::privacy::API_OK)])
+}
+
+/// For owner notes written outside any chat: Local Only while the gateway
+/// lock is on, otherwise API Allowed.
+fn chatless_privacy(state: &AppState) -> String {
+    crate::privacy::effective(&state.db, &[])
+}
+
+/// Called by both send routes with the request's effective privacy class.
+/// A failure is logged; proposals from that chat then fall back to the
+/// chat's own class and the gateway lock.
+pub fn record_send_privacy(state: &AppState, session_id: &str, effective_class: &str) {
+    if let Err(e) = state.durable.memory_store().record_chat_privacy(session_id, effective_class, Utc::now().timestamp()) {
+        tracing::warn!(error = %e, "could not record the chat's privacy class for curated memory");
     }
 }
 
@@ -111,6 +132,7 @@ async fn propose_handler(principal: Principal, State(state): State<AppState>, Js
                 ttl_secs: None,
                 max_pending_for_session: Some(AGENT_PENDING_CAP),
                 origin_privacy: chat_privacy(&state, &a.session_id),
+                supersede_own_chat_only: true,
             }
         }
         Principal::Owner(_) => {
@@ -134,7 +156,7 @@ async fn propose_handler(principal: Principal, State(state): State<AppState>, Js
             let origin_privacy = if req.session_id.is_some() {
                 chat_privacy(&state, &source_session_id)
             } else {
-                crate::privacy::API_OK.to_string()
+                chatless_privacy(&state)
             };
             Proposal {
                 origin_privacy,
@@ -148,6 +170,7 @@ async fn propose_handler(principal: Principal, State(state): State<AppState>, Js
                 supersedes: req.supersedes,
                 ttl_secs: req.ttl_days.map(|d| d.saturating_mul(86_400)),
                 max_pending_for_session: None,
+                supersede_own_chat_only: false,
             }
         }
     };

@@ -70,7 +70,15 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             origin_privacy TEXT NOT NULL DEFAULT 'local_only'
         );
         CREATE INDEX IF NOT EXISTS idx_curation_owner ON memory_curation(owner_id, state);
-        CREATE INDEX IF NOT EXISTS idx_curation_session ON memory_curation(source_session_id, state);",
+        CREATE INDEX IF NOT EXISTS idx_curation_session ON memory_curation(source_session_id, state);
+        -- Strictest effective privacy class each chat has actually been sent
+        -- with (request toggle and gateway lock included). Proposals from a
+        -- chat are stamped with at least this class.
+        CREATE TABLE IF NOT EXISTS memory_chat_privacy (
+            session_id TEXT PRIMARY KEY,
+            class TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );",
     )
 }
 
@@ -157,6 +165,8 @@ pub struct Proposal {
     /// than `api_ok` keeps the note in that chat, and it is sent only on
     /// requests at least as strict.
     pub origin_privacy: String,
+    /// Agents: `supersedes` must name a note from the same chat.
+    pub supersede_own_chat_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -246,7 +256,8 @@ const INJECTION_MARKERS: &[&str] = &[
 /// Characters the owner cannot see on the review card: control characters
 /// other than newline and tab, format / zero-width / joiner characters,
 /// bidirectional overrides and isolates, invisible fillers, variation
-/// selectors and Unicode tag characters (U+E0000-E007F). A note with any of
+/// selectors, and the whole plane-14 special-purpose block U+E0000-E0FFF
+/// (tag characters, variation selectors supplement). A note with any of
 /// these could show the owner one text and send the model another.
 pub fn hidden_char(text: &str) -> Option<char> {
     text.chars().find(|&c| {
@@ -270,8 +281,7 @@ pub fn hidden_char(text: &str) -> Option<char> {
                     | 0xFFF0..=0xFFFB
                     | 0x1BCA0..=0x1BCA3
                     | 0x1D173..=0x1D17A
-                    | 0xE0000..=0xE007F
-                    | 0xE0100..=0xE01EF
+                    | 0xE0000..=0xE0FFF
             )
     })
 }
@@ -346,7 +356,7 @@ impl MemoryStore {
         }
         if crate::privacy::normalize(&p.origin_privacy) != crate::privacy::API_OK && p.tier == CurationTier::Accepted {
             return Err(CurationError::Invalid(
-                "This note comes from a Local Only chat, so it can only be used in that chat.".into(),
+                "This note was written under a stricter privacy setting than API Allowed (a Local Only, Fleet or Self-hosted chat, or while Local Only was on), so it can only be used in its own chat.".into(),
             ));
         }
         if content.is_empty() || content.len() > MAX_NOTE_BYTES {
@@ -396,15 +406,20 @@ impl MemoryStore {
             }
         }
         if let Some(s) = &p.supersedes {
-            let target: Option<(String, String)> = tx
+            let target: Option<(String, String, String)> = tx
                 .query_row(
-                    "SELECT state, owner_id FROM memory_curation WHERE item_id = ?1",
+                    "SELECT state, owner_id, source_session_id FROM memory_curation WHERE item_id = ?1",
                     params![s],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
             match target {
-                Some((state, owner)) if state == "approved" && owner == p.owner_id => {}
+                Some((_, _, source)) if p.supersede_own_chat_only && source != p.source_session_id => {
+                    return Err(CurationError::Invalid(
+                        "Agents can only replace notes from their own chat.".into(),
+                    ))
+                }
+                Some((state, owner, _)) if state == "approved" && owner == p.owner_id => {}
                 _ => {
                     return Err(CurationError::Invalid(
                         "'supersedes' must be the id of an approved note.".into(),
@@ -523,7 +538,7 @@ impl MemoryStore {
         };
         if new_tier == Some(CurationTier::Accepted) && origin_privacy != crate::privacy::API_OK {
             return Err(CurationError::Conflict(
-                "This note comes from a Local Only chat, so it can only be used in that chat.".into(),
+                "This note was written under a stricter privacy setting than API Allowed (a Local Only, Fleet or Self-hosted chat, or while Local Only was on), so it can only be used in its own chat.".into(),
             ));
         }
         // Owner notes written outside any chat use the owner id as their
@@ -574,6 +589,33 @@ impl MemoryStore {
                 |r| r.get(0),
             )?;
             if let Some(old) = supersedes {
+                // A replacement must reach at least everywhere the old note
+                // did: a chat-only (or stricter-privacy) note cannot retire a
+                // note that other chats or wider requests still rely on.
+                let old_row: Option<(String, String, String)> = tx
+                    .query_row(
+                        "SELECT tier, source_session_id, origin_privacy FROM memory_curation \
+                         WHERE item_id = ?1 AND state = 'approved'",
+                        params![old],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((old_tier, old_source, old_origin)) = old_row {
+                    let new_final = new_tier.unwrap_or(CurationTier::parse(&tier));
+                    let tier_ok = match (CurationTier::parse(&old_tier), new_final) {
+                        (CurationTier::Accepted, CurationTier::Personal) => false,
+                        (CurationTier::Personal, CurationTier::Personal) => old_source == source_session_id,
+                        _ => true,
+                    };
+                    let privacy_ok = crate::privacy::stricter(&origin_privacy, &old_origin)
+                        == crate::privacy::normalize(&old_origin);
+                    if !(tier_ok && privacy_ok) {
+                        return Err(CurationError::Conflict(
+                            "This note would replace one that is used in more places (other chats, or less strict privacy settings). Approve it for all chats, or reject it and keep the old note."
+                                .into(),
+                        ));
+                    }
+                }
                 tx.execute(
                     "UPDATE memory_curation SET state = 'superseded' WHERE item_id = ?1 AND state = 'approved'",
                     params![old],
@@ -582,6 +624,37 @@ impl MemoryStore {
         }
         tx.commit()?;
         Ok(if approve { CurationState::Approved } else { CurationState::Rejected })
+    }
+
+    /// Record that chat `session_id` was sent with effective privacy class
+    /// `class`. Only ever tightens the stored class.
+    pub fn record_chat_privacy(&self, session_id: &str, class: &str, now: i64) -> Result<(), CurationError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old: Option<String> = tx
+            .query_row("SELECT class FROM memory_chat_privacy WHERE session_id = ?1", params![session_id], |r| r.get(0))
+            .optional()?;
+        let new = match &old {
+            Some(o) => crate::privacy::stricter(o, class),
+            None => crate::privacy::normalize(class),
+        };
+        if old.as_deref() != Some(new) {
+            tx.execute(
+                "INSERT INTO memory_chat_privacy (session_id, class, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(session_id) DO UPDATE SET class = excluded.class, updated_at = excluded.updated_at",
+                params![session_id, new, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The strictest class chat `session_id` has been sent with, if any.
+    pub fn chat_privacy_floor(&self, session_id: &str) -> Result<Option<String>, CurationError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT class FROM memory_chat_privacy WHERE session_id = ?1", params![session_id], |r| r.get(0))
+            .optional()?)
     }
 
     /// Approved notes whose expiry has passed become `quarantined`.
