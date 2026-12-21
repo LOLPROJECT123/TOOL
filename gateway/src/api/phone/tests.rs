@@ -207,6 +207,7 @@ fn an_agent() -> Principal {
         caps: vec![],
         max_sandbox_mode: crate::sandbox::SandboxMode::ReadOnly,
         expires_at: i64::MAX,
+        lineage: Default::default(),
     })
 }
 
@@ -835,4 +836,56 @@ async fn hidden_characters_are_approved_only_on_this_computer() {
         assert!(!shown.contains(c), "U+{:04X} sent to the phone: {shown:?}", c as u32);
         approve_refused_then_deny(&e, &tok, &id, &code).await;
     }
+}
+
+/// #27: sandbox approvals in a git workspace end with ` @ HEAD <12 hex>`.
+/// Such a summary is shown exactly and stays approvable from the phone;
+/// after a commit, the approved request no longer matches and nothing runs.
+#[tokio::test]
+async fn head_bound_approval_is_approvable_from_the_phone() {
+    let e = env();
+    let ws = e.state.config.data_dir.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let git = |args: &[&str]| {
+        let out = crate::sandbox::scrubbed_host_command("git").arg("-C").arg(&ws).args(args).output().expect("git installed");
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@local"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(ws.join("a.txt"), "a").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "a"]);
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let (tok, _) = phone(&e, BOTH).await;
+    let (id, code, stored) = sandbox_approval(&e, "s1", "shell_exec", "echo hi").await;
+    assert!(stored.ends_with(&format!(" @ HEAD {}", &head[..12])), "{stored}");
+    assert!(phone_text(&stored).1, "{stored}");
+    let cards = list(&e, &tok).await;
+    let card = cards.iter().find(|c| c["id"] == id.as_str()).unwrap();
+    assert_eq!(card["can_approve_here"], true, "{card}");
+    assert!(card["summary"].as_str().unwrap().contains(&head[..12]), "{card}");
+    let h = hash_in(&cards, &id);
+    let (st, resp) = decide(&e, &tok, &id, json!({ "payload_hash": h, "code": code, "decision": "approved" })).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(status_of(&e, &id).0, "approved");
+
+    // A commit after the phone approved: the same request with the
+    // approval id is refused and the approval stays unused.
+    std::fs::write(ws.join("b.txt"), "b").unwrap();
+    git(&["add", "b.txt"]);
+    git(&["commit", "-q", "-m", "b"]);
+    let body = json!({ "session_id": "s1", "actor": "owner", "tool_name": "shell_exec", "command": "echo hi", "source_trust": "user",
+                       "sandbox_mode": "workspace_write", "approval_policy": "untrusted", "approval_id": id });
+    let (st, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(j(&resp)["status"], "approval_required", "{resp}");
+    let consumed: Option<String> = e
+        .state
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT consumed_at FROM approvals WHERE id = ?1", params![id], |r| r.get(0))?))
+        .unwrap();
+    assert!(consumed.is_none());
 }

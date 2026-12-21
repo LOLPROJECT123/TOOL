@@ -634,6 +634,7 @@ async fn owner_only_handlers_refuse_agents_without_the_middleware() {
         caps: vec![],
         max_sandbox_mode: crate::sandbox::SandboxMode::ReadOnly,
         expires_at: i64::MAX,
+        lineage: Default::default(),
     });
     let bare: Router = Router::new().nest("/api", routes()).with_state(state);
     for (m, uri, body) in [

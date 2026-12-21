@@ -539,6 +539,7 @@ fn inserted_reference_block_keeps_replay_records_aligned() {
         caps: vec![],
         max_sandbox_mode: crate::sandbox::SandboxMode::ReadOnly,
         expires_at: now + 60,
+        lineage: Default::default(),
     });
     let mut messages = vec![msg("user", "q")];
     let mut history = ReplayHistory::default();

@@ -269,6 +269,13 @@ pub async fn auth_middleware(
                     Err(resp) => return resp,
                 };
             }
+            // #27: charge the token and every ancestor, in one transaction,
+            // before anything runs. Out of calls or a database error: 429.
+            if route.metered {
+                if let Err(e) = crate::principal::delegation::charge_call(&state.db, agent) {
+                    return crate::principal::delegation::charge_refusal(agent, &e);
+                }
+            }
         }
         Principal::Device(device) => {
             // Deny by default: phones reach only DEVICE_ROUTES, each with its scope.

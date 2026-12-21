@@ -220,6 +220,16 @@ pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>
     let (agent_id, _session_id) = active_agent(db, principal_id)?.ok_or_else(|| {
         LeaseError::NotFound("No active agent token has this principal_id (it may be revoked or expired). No worktree was made.".into())
     })?;
+    // #27: helpers share their parent's copy; a copy of their own would let
+    // a helper of a leased agent leave the parent's copy.
+    let parent: Option<String> = db.with_conn(|c| {
+        Ok(c.query_row("SELECT parent_id FROM principals WHERE id = ?1", params![principal_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+    })?;
+    if parent.is_some() {
+        return Err(LeaseError::Forbidden(
+            "This is a helper made by another agent. Helpers work in their parent's copy; make the copy for the parent instead. No worktree was made.".into(),
+        ));
+    }
     if let Some(b) = base_ref {
         if b.is_empty() || b.starts_with('-') || b.len() > 200 || b.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(LeaseError::Bad("base_ref must be a branch, tag or commit name that does not start with '-'. No worktree was made.".into()));
@@ -302,11 +312,20 @@ pub fn exec_workspace(db: &Database, ws: &Path, principal: &Principal) -> Result
         Principal::Owner(_) => Ok(ws.to_path_buf()),
         // The extractor already refuses phones; never give one a workspace.
         Principal::Device(_) => Err(json_error(StatusCode::FORBIDDEN, "Phone tokens cannot run tools.")),
-        Principal::Agent(a) => match lease_path(db, ws, &a.id) {
-            Ok(Some(p)) => Ok(p),
-            Ok(None) => Ok(ws.to_path_buf()),
-            Err(e) => Err(e.into_response()),
-        },
+        // #27: a helper has no copy of its own (fork refuses helpers); it
+        // works in the nearest ancestor's copy. If that copy was deleted or
+        // is broken, the helper is refused like its parent, never sent to
+        // the main workspace.
+        Principal::Agent(a) => {
+            for pid in std::iter::once(&a.id).chain(a.lineage.ancestors.iter()) {
+                match lease_path(db, ws, pid) {
+                    Ok(Some(p)) => return Ok(p),
+                    Ok(None) => continue,
+                    Err(e) => return Err(e.into_response()),
+                }
+            }
+            Ok(ws.to_path_buf())
+        }
     }
 }
 

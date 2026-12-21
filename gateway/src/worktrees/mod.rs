@@ -473,6 +473,97 @@ pub fn create_worktree(
     })
 }
 
+/// The git state an approval is bound to (#27, approval hash v3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadState {
+    /// The workspace has no `.git` of its own. Parent folders are not
+    /// searched: a repository above the workspace is not the workspace's.
+    NotARepo,
+    /// A repository whose current branch has no commit yet (the ref name).
+    Unborn(String),
+    /// Full object id of the commit HEAD points at.
+    Commit(String),
+}
+
+impl HeadState {
+    /// What goes into the approval hash. Distinct prefixes, so the three
+    /// cases can never collide.
+    pub fn hash_marker(&self) -> String {
+        match self {
+            HeadState::NotARepo => "no-git".into(),
+            HeadState::Unborn(r) => format!("git-unborn:{}", r),
+            HeadState::Commit(sha) => format!("git:{}", sha),
+        }
+    }
+    /// What approval summaries show: the short commit, or a plain marker.
+    pub fn display(&self) -> Option<String> {
+        match self {
+            HeadState::NotARepo => None,
+            HeadState::Unborn(_) => Some("HEAD (no commits yet)".into()),
+            HeadState::Commit(sha) => Some(format!("HEAD {}", &sha[..12.min(sha.len())])),
+        }
+    }
+}
+
+/// Read the workspace's HEAD with the same hardened host git the worktree
+/// code uses (no hooks, filters, fsmonitor, global config or transports).
+/// `Err` (the caller refuses to run) when the workspace is a repository but
+/// HEAD cannot be read, or its `.git` is a link or a `.git` file this
+/// gateway did not make.
+pub fn workspace_head(ws: &Path) -> std::result::Result<HeadState, String> {
+    let dotgit = ws.join(".git");
+    let meta = match std::fs::symlink_metadata(&dotgit) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HeadState::NotARepo),
+        Err(e) => return Err(format!("the workspace's .git could not be checked ({})", e)),
+        Ok(m) => m,
+    };
+    let at = if meta.file_type().is_symlink() {
+        return Err("the workspace's .git is a link".into());
+    } else if meta.is_dir() {
+        // Explicit git dir: a broken `.git` must fail here, not make git
+        // search the parent folders and read some other repository's HEAD.
+        GitAt { dir: ws.to_path_buf(), git_dir: Some(dotgit.clone()) }
+    } else if meta.is_file() {
+        // Only agent worktrees made here (`<repo>/.harness-worktrees/<id>`),
+        // read through their trusted git dir.
+        let repo = ws
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == ".harness-worktrees"))
+            .and_then(|p| p.parent())
+            .ok_or_else(|| "the workspace's .git is a file this gateway did not make".to_string())?;
+        worktree_git_at(repo, ws).map_err(|e| e.to_string())?
+    } else {
+        return Err("the workspace's .git is neither a folder nor a file".into());
+    };
+    let run = |args: &[&str]| -> std::result::Result<std::process::Output, String> {
+        hardened_git(&at)
+            .map_err(|e| e.to_string())?
+            .args(args)
+            .output()
+            .map_err(|e| format!("git could not be started ({})", e))
+    };
+    let o = run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    if o.status.success() {
+        let sha = String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase();
+        if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(HeadState::Commit(sha));
+        }
+        return Err("git returned something that is not a commit id for HEAD".into());
+    }
+    // Unborn: HEAD names a branch that does not exist yet.
+    let s = run(&["symbolic-ref", "--quiet", "HEAD"])?;
+    if s.status.success() {
+        let refname = String::from_utf8_lossy(&s.stdout).trim().to_string();
+        if refname.starts_with("refs/heads/") && !refname.chars().any(|c| c.is_control()) {
+            let exists = run(&["show-ref", "--verify", "--quiet", &refname])?;
+            if exists.status.code() == Some(1) {
+                return Ok(HeadState::Unborn(refname));
+            }
+        }
+    }
+    Err("it is a git repository but its HEAD could not be read".into())
+}
+
 fn git_rev_parse_head(at: &GitAt) -> Option<String> {
     let out = hardened_git(at).ok()?.args(["rev-parse", "--short", "HEAD"]).output().ok()?;
     if out.status.success() {
