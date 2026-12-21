@@ -147,7 +147,11 @@ impl WarmResidencyManager {
             );
         }
         let base = endpoint.trim_end_matches('/');
-        let client = crate::providers::local_http_client(Duration::from_millis(800))
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(800))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
             .map_err(|e| format!("HTTP client error: {}", e))?;
 
         let mut resident_models = Vec::new();

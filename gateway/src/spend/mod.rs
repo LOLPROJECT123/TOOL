@@ -117,25 +117,14 @@ impl SpendError {
     }
 }
 
-/// Paid = a third-party API. A custom OpenAI-compatible endpoint is paid
-/// unless it is on loopback, the private LAN, a mesh address or an mDNS
-/// name (self-hosted); with no endpoint it is treated as paid.
+/// Paid = the request's data goes to a host on the internet. Decided by the
+/// destination host (`providers::destination`), never the provider label:
+/// an `ollama` label pointing at a public host is paid (and refused unless
+/// a price row exists); `openai_compat` on loopback, LAN, mesh or an mDNS
+/// name is free. No endpoint for `openai_compat`, or one that does not
+/// parse cleanly, is paid (fail closed).
 pub fn is_paid(provider: &str, endpoint: Option<&str>) -> bool {
-    use crate::providers::{classify_host, HostClass};
-    if !crate::providers::is_third_party_api(provider) {
-        return false;
-    }
-    if provider == "openai_compat" {
-        // Parsed like reqwest; an endpoint that does not parse cleanly
-        // ('?', '#', '\', userinfo) stays paid (fail closed).
-        if let Some(Ok(host)) = endpoint.filter(|e| !e.trim().is_empty()).map(crate::auth::endpoint_host) {
-            return !matches!(
-                classify_host(&host),
-                HostClass::Loopback | HostClass::PrivateLan | HostClass::Mesh | HostClass::LocalName
-            );
-        }
-    }
-    true
+    crate::providers::destination(provider, endpoint).is_paid()
 }
 
 pub fn cap_env_var(provider: &str) -> String {
@@ -420,17 +409,28 @@ pub(crate) fn reserve_ask(
         db: Some(db.clone()),
         provider: ask.provider.to_string(),
         model: ask.model.to_string(),
+        endpoint: normalized_endpoint(ask.endpoint),
         max_out: ask.max_output_tokens,
         max_in: ask.est_input_tokens,
         paid,
         reserved_usd,
         price,
         done: false,
-        sent: std::sync::atomic::AtomicBool::new(false),
+        state: std::sync::atomic::AtomicU8::new(UNUSED),
     })
 }
 
-/// Permission for one model call, made only by `reserve`. Not `Clone`.
+const UNUSED: u8 = 0;
+const CLAIMED: u8 = 1;
+const SENT: u8 = 2;
+
+fn normalized_endpoint(endpoint: Option<&str>) -> Option<String> {
+    endpoint.map(str::trim).filter(|e| !e.is_empty()).map(str::to_string)
+}
+
+/// Permission for exactly one model call, made only by `reserve`. Not
+/// `Clone` or `Copy`; `claim` lets it be used once, for the provider,
+/// model, endpoint and output limit it was reserved for.
 /// Dropped without `settle` (error, cancel, panic): the reservation stays
 /// counted and is marked unconfirmed.
 pub struct Permit {
@@ -438,6 +438,8 @@ pub struct Permit {
     db: Option<Database>,
     provider: String,
     model: String,
+    /// The endpoint as reserved (trimmed; `None` = the provider default).
+    endpoint: Option<String>,
     max_out: u32,
     /// Prompt-token bound the reservation was priced for.
     max_in: i64,
@@ -445,10 +447,10 @@ pub struct Permit {
     reserved_usd: f64,
     price: Option<prices::PriceRow>,
     done: bool,
-    /// Set by `providers::dispatch` once every local gate passed, just
-    /// before the request goes out. A permit dropped before that is
-    /// released (nothing was sent); after it, the reservation stays.
-    sent: std::sync::atomic::AtomicBool,
+    /// UNUSED -> CLAIMED (first `claim`; local gates running) -> SENT (just
+    /// before the request goes out). Dropped before SENT: released, nothing
+    /// was sent. After SENT the reservation stays.
+    state: std::sync::atomic::AtomicU8,
 }
 
 impl std::fmt::Debug for Permit {
@@ -464,8 +466,22 @@ impl std::fmt::Debug for Permit {
 }
 
 impl Permit {
+    /// Use this permit for `req`. Atomic and single-use: the first claim
+    /// wins, every later one (same or another request, any thread) is
+    /// refused before anything is sent. The request must match the
+    /// reservation (`check_request`).
+    pub(crate) fn claim(&self, req: &GenerationRequest) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.state.compare_exchange(UNUSED, CLAIMED, SeqCst, SeqCst).is_err() {
+            anyhow::bail!(
+                "Spend gate: this reservation was already used for a call; each call needs its own. Nothing was sent."
+            );
+        }
+        self.check_request(req)
+    }
+
     pub(crate) fn mark_sent(&self) {
-        self.sent.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state.store(SENT, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[allow(dead_code)] // read by tests and future callers
@@ -500,6 +516,9 @@ impl Permit {
         }
         if crate::providers::effective_max_tokens(req) > self.max_out {
             anyhow::bail!("Spend gate: this call asks for more output than was reserved. Nothing was sent.");
+        }
+        if normalized_endpoint(req.endpoint.as_deref()) != self.endpoint {
+            anyhow::bail!("Spend gate: this call goes to a different endpoint than was reserved. Nothing was sent.");
         }
         if is_paid(&req.provider, req.endpoint.as_deref()) != self.paid {
             anyhow::bail!("Spend gate: the endpoint changed after the reservation. Nothing was sent.");
@@ -564,13 +583,14 @@ impl Permit {
             db: None,
             provider: req.provider.clone(),
             model: req.model_id.clone(),
+            endpoint: normalized_endpoint(req.endpoint.as_deref()),
             max_out: crate::providers::effective_max_tokens(req),
             max_in: i64::MAX,
             paid: is_paid(&req.provider, req.endpoint.as_deref()),
             reserved_usd: 0.0,
             price: None,
             done: true,
-            sent: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::atomic::AtomicU8::new(UNUSED),
         }
     }
 }
@@ -581,7 +601,7 @@ impl Drop for Permit {
             return;
         }
         let Some(db) = &self.db else { return };
-        let sql = if self.sent.load(std::sync::atomic::Ordering::SeqCst) {
+        let sql = if self.state.load(std::sync::atomic::Ordering::SeqCst) == SENT {
             // Sent, then failed or cancelled: the provider may have billed it.
             "UPDATE spend_ledger SET status = 'unconfirmed' WHERE id = ?1 AND status = 'reserved'"
         } else {

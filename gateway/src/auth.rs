@@ -90,37 +90,13 @@ fn presented_token(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// Host part of a URL, lowercased, without port/brackets. Parsed with the
-/// same WHATWG parser reqwest uses (`reqwest::Url`), so the host checked is
-/// the host a request would be sent to: `\`, `?` and `#` end the authority
-/// exactly as they do for reqwest (`https://paid.example\v1#.local` is
-/// `paid.example`, not `….local`).
+/// Host part of a URL, lowercased, without port/brackets. Parsed with
+/// `reqwest::Url` (the parser reqwest sends with), so the authority also ends
+/// at '?', '#' and '\'. Unparseable or host-less input gives `None`.
 pub fn url_host(url: &str) -> Option<String> {
-    let u = reqwest::Url::parse(url.trim()).ok()?;
-    let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
-}
-
-/// Host of a model endpoint, or why it is not acceptable. Stricter than
-/// `url_host`: only http(s), and no `?`, `#`, `\` or user:password@ part
-/// anywhere, so what is checked, what is shown and what reqwest connects
-/// to cannot disagree.
-pub fn endpoint_host(url: &str) -> Result<String, String> {
-    let raw = url.trim();
-    if raw.contains(['?', '#', '\\']) {
-        return Err(format!("Endpoint '{}' must not contain '?', '#' or '\\'.", raw));
-    }
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("Endpoint '{}' must not contain spaces or control characters.", raw));
-    }
-    let u = reqwest::Url::parse(raw).map_err(|e| format!("Endpoint '{}' is not a valid URL ({}).", raw, e))?;
-    if u.scheme() != "http" && u.scheme() != "https" {
-        return Err(format!("Endpoint '{}' must use http or https.", raw));
-    }
-    if !u.username().is_empty() || u.password().is_some() || raw.split("://").nth(1).map_or(false, |r| r.split('/').next().unwrap_or("").contains('@')) {
-        return Err(format!("Endpoint '{}' must not embed credentials.", raw));
-    }
-    url_host(raw).ok_or_else(|| format!("Endpoint '{}' has no host.", raw))
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    Some(host.trim_start_matches('[').trim_end_matches(']').to_lowercase())
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
