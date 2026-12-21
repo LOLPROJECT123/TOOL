@@ -69,6 +69,8 @@ pub struct AppState {
     pub ecosystem: crate::local_engines::EcosystemState,
     pub collab: crate::workspace_collab::CollabStore,
     pub inbox: crate::inbox::InboxState,
+    /// Background commands (`sandbox::lifecycle`).
+    pub bg_procs: crate::sandbox::lifecycle::BgProcessManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -89,6 +91,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
         // Server-derived identity: pairing, agent tokens, revocation.
         .merge(crate::principal::routes())
+        // Background commands (#73): spawn, list, stop.
+        .merge(crate::sandbox::lifecycle::routes())
+        // External agent backends (#77, availability only).
+        .merge(crate::agents::external::routes())
         // OpenSpec change folders (#40): owner-only, approval before "applied".
         .merge(crate::workspace_collab::openspec::routes())
         // Curated memory notes (#35): owner review before any prompt use.
@@ -4792,6 +4798,7 @@ mod security_tests {
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
             inbox: crate::inbox::InboxState::open(&dir.join("test.db"), "test-token-0123456789abcdef0123456789").unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         }
     }
 

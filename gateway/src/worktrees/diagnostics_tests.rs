@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn out(stdout: &str, stderr: &str, code: Option<i32>, timed_out: bool) -> LaunchOutput {
-    LaunchOutput { exit_code: code, stdout: stdout.as_bytes().to_vec(), stderr: stderr.as_bytes().to_vec(), timed_out }
+    LaunchOutput { exit_code: code, stdout: stdout.as_bytes().to_vec(), stderr: stderr.as_bytes().to_vec(), timed_out, cancelled: false }
 }
 
 fn rust_project(dir: &Path, outside_marker: &Path) {

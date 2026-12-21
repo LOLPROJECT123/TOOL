@@ -55,6 +55,7 @@ fn state_for(data_dir: &Path) -> crate::api::AppState {
         offline: crate::offline::OfflineState::default(),
         engine: crate::harness_engine::EngineRuntimeState::default(),
         ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     }
 }
 

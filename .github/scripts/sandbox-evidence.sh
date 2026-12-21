@@ -65,11 +65,22 @@ run_group "data dir token" "principal::tests::real_sandbox_cannot_read_data_dir_
 run_group "agent fork isolation" "worktrees::agent_lifecycle::tests::os_sandbox_keeps_a_leased_agent_out_of_another_fork" 1
 # Model-written Python: no write outside its folder, no loopback.
 run_group "code verifier" "api::code_verify::tests::real_run_escape_attempts_are_contained_or_not_verified" 1
+# Background commands through the real router (#73): approval, stop really
+# ends the process, session isolation, GateLog, HEAD binding, forks. The
+# tests that run a program need the OS sandbox (SKIPPED/panic otherwise).
+run_group "background commands" "sandbox::lifecycle::tests::" 29
+# Pi availability probe (#77): the probe's environment, dumped inside the
+# OS sandbox, holds no secret, token or model-routing variable.
+run_group "Pi probe environment" "agents::external::tests::probe_environment_has_no_secret_or_token" 1
 
 case "$os" in
   linux | macos)
     # Read/write/network/env/timeout confinement through run_isolated.
     run_group "run_isolated confinement" "sandbox::tests::os_confinement::unix::" 5
+    # RunOptions (#73): process-tree kill on cancel/timeout/drop/exit,
+    # caller env (bwrap --setenv / Seatbelt), gateway-owned HOME,
+    # home and workspace writes follow the mode.
+    run_group "RunOptions" "sandbox::tests::run_opts::unix::" 7
     ;;
   windows)
     # AppContainer confinement and ACL lifecycle (the helper is #[ignore]d
@@ -78,6 +89,9 @@ case "$os" in
     # git --version, git's and cmd's working-directory lookup inside the
     # AppContainer through run_isolated (prints APPCONTAINER_PROBE lines).
     run_group "AppContainer git/cwd probe" "sandbox::tests::os_confinement::windows::" 1
+    # RunOptions (#73) in the AppContainer: env, home ACE lifecycle,
+    # job-object tree kill on cancel and drop, output cap, crash recovery.
+    run_group "RunOptions" "sandbox::tests::run_opts::windows::" 6
     ;;
 esac
 
