@@ -144,7 +144,7 @@ function Get-AceKeys($rawAcl) {
 }
 
 # Merge-only grant on one device. Returns a one-line description.
-function Grant-Device($name, $path, $mask) {
+function Grant-Device([string]$name, [string]$path, [int]$mask) {
     $hex = '0x{0:x}' -f $mask
     $before = Read-DeviceSd $path
     $original = Read-DeviceSd $path  # untouched copy for the "nothing removed" check
