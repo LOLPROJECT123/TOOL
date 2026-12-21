@@ -341,6 +341,10 @@ pub enum HostClass {
 /// spelling (`fd00:0ec2:0:0:0:0:0:254`, upper case, ...) matches.
 const AWS_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
+/// GCP metadata over IPv6 (fd20:ce::254; `metadata.google.internal` resolves to
+/// it on IPv6), compared as an address like `AWS_IMDS_V6`.
+const GCP_METADATA_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254);
+
 /// Classify a host the way the sending client will connect to it. Addresses
 /// are parsed (never string-matched): a bracketed or bare IPv6, dotted IPv4,
 /// and the numeric IPv4 forms reqwest's URL parser accepts (`0xa9fea9fe`,
@@ -439,7 +443,7 @@ fn classify_v6(ip: std::net::Ipv6Addr) -> HostClass {
     if ip.is_loopback() {
         return HostClass::Loopback;
     }
-    if ip == AWS_IMDS_V6 {
+    if ip == AWS_IMDS_V6 || ip == GCP_METADATA_V6 {
         return HostClass::Metadata;
     }
     // IPv4-mapped (::ffff:a.b.c.d): the socket connects to that IPv4 address.
@@ -1619,6 +1623,10 @@ mod security_tests {
             ("fd00:0ec2:0000:0000:0000:0000:0000:0254", Metadata),
             ("[fd00:ec2:0::0:254]", Metadata),
             ("fd00:ec2::253", PrivateLan),
+            ("fd20:ce::254", Metadata),
+            ("FD20:00CE:0:0:0:0:0:0254", Metadata),
+            ("[fd20:ce:0::0:254]", Metadata),
+            ("fd20:ce::253", PrivateLan),
             ("fe80::1", Metadata),
             ("foo.localhost", LocalName),
             ("FOO.LOCALHOST.", LocalName),
@@ -1665,6 +1673,8 @@ mod security_tests {
             "metadata.google.internal.",
             "[fd00:ec2::254]",
             "[FD00:0EC2:0:0:0:0:0:254]",
+            "[fd20:ce::254]",
+            "[FD20:00CE:0:0:0:0:0:254]",
             "0xa9fea9fe",
         ] {
             assert!(validate_endpoint("ollama", &format!("http://{}:11434/v1", host), true).is_err(), "Local Only accepted {}", host);
