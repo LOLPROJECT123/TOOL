@@ -377,6 +377,13 @@ mod tests {
         let v = verify_python_code(&code, "assert net is False").await;
         eprintln!("real run verdict: {:?} on {:?}: {}", v.verdict, v.sandbox_tier, v.message);
         assert!(!outside.exists(), "sandboxed code wrote outside its workspace");
+        // CI (HARNESS_REQUIRE_SANDBOX=1) on Linux/macOS: the system python3
+        // must actually run in bubblewrap/Seatbelt, so "not verified" (the
+        // escape attempts never ran) is a failure there, not a skip.
+        if cfg!(unix) && crate::sandbox::sandbox_required_for_test() {
+            assert!(crate::sandbox::real_sandbox_or_skip("real_run_escape_attempts_are_contained_or_not_verified"));
+            assert_eq!(v.verdict, Verdict::Passed, "python3 did not run the escape attempts in the sandbox: {}", v.message);
+        }
         match active_sandbox_tier().tier {
             SandboxTier::PolicyOnlyFallback => assert_eq!(v.verdict, Verdict::NotVerified),
             _ => assert!(

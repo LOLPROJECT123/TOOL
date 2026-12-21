@@ -29,14 +29,11 @@ fn label_sandboxed() {
     }
 }
 
+/// True when this host's real OS sandbox works (bubblewrap that can create
+/// a sandbox, Seatbelt, AppContainer). Otherwise a loud SKIPPED line, or a
+/// panic when CI requires the sandbox (HARNESS_REQUIRE_SANDBOX=1).
 fn real_sandbox() -> bool {
-    let ok = active_sandbox_tier().filesystem_confined;
-    if !ok {
-        // verify-sandbox-unix.sh sets this: a missing sandbox is a failure there.
-        assert!(std::env::var("HARNESS_REQUIRE_UNIX_SANDBOX").is_err(), "no OS sandbox on this host, but proof was required");
-        eprintln!("SKIPPED: no OS sandbox on this host");
-    }
-    ok
+    crate::sandbox::real_sandbox_or_skip("sandbox::lifecycle::tests")
 }
 
 fn env() -> Env {
