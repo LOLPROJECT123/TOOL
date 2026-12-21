@@ -62,6 +62,10 @@ pub struct GenerationMetrics {
     pub cost_source: String, // reported | estimated
     pub residency: String,   // Local | Fleet | Self-hosted | Third-party API
     pub warm_start: bool,
+    /// True only when the provider reported both prompt and output token
+    /// counts. Spend settlement keeps the full reservation when false (#71).
+    #[serde(default)]
+    pub usage_reported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -517,15 +521,11 @@ fn raw_authority<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
     Some(rest.split('/').next().unwrap_or(""))
 }
 
-/// Validate a provider endpoint URL before any data is sent to it.
-/// - Cloud-metadata / link-local and unusable destinations are always blocked (SSRF).
-/// - Local providers under Local Only must resolve to loopback / private LAN /
-///   mesh / mDNS names — a public URL cannot masquerade as "local".
-/// - Known third-party providers must use https to a public host (an endpoint
-///   override pointing at loopback/LAN would leak the BYOK key inward).
-/// Custom OpenAI-compatible endpoints may be LAN/self-hosted (still never metadata).
-/// Error messages show the endpoint only as `endpoint_for_display`.
-pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<()> {
+/// Parse an endpoint the way `validate_endpoint` accepts it: refuses '?',
+/// '#', '\', whitespace, control characters, any '@' before the host, and
+/// schemes other than http(s). The returned URL has a non-empty host.
+/// Errors show the endpoint only as `endpoint_for_display`.
+pub fn parse_endpoint(url: &str) -> Result<reqwest::Url> {
     let shown = endpoint_for_display(url);
     // The host is taken from the parser reqwest sends with. Characters that
     // parser treats as authority ends or silently drops are refused outright,
@@ -538,14 +538,14 @@ pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<
     }
     let parsed = reqwest::Url::parse(url)
         .map_err(|_| anyhow!("Endpoint {} must be an http(s) URL.", shown))?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(anyhow!("Endpoint {} must use http or https.", shown));
     }
     // Any '@' in the authority, even with nothing before it (http://@host,
     // http://:@host): the parser drops empty userinfo, so check the raw text.
     // The text must start with exactly `{scheme}://`, so the raw authority is
     // the one the parser used.
+    let scheme = parsed.scheme();
     let Some(authority) = raw_authority(url, scheme) else {
         return Err(anyhow!("Endpoint {} must start with {}:// followed by the host.", shown, scheme));
     };
@@ -555,10 +555,24 @@ pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<
             shown
         ));
     }
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| anyhow!("Endpoint {} has no host.", shown))?;
+    if parsed.host_str().map_or(true, str::is_empty) {
+        return Err(anyhow!("Endpoint {} has no host.", shown));
+    }
+    Ok(parsed)
+}
+
+/// Validate a provider endpoint URL before any data is sent to it.
+/// - Cloud-metadata / link-local and unusable destinations are always blocked (SSRF).
+/// - Local providers under Local Only must resolve to loopback / private LAN /
+///   mesh / mDNS names — a public URL cannot masquerade as "local".
+/// - Known third-party providers must use https to a public host (an endpoint
+///   override pointing at loopback/LAN would leak the BYOK key inward).
+/// Custom OpenAI-compatible endpoints may be LAN/self-hosted (still never metadata).
+/// Error messages show the endpoint only as `endpoint_for_display`.
+pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<()> {
+    let parsed = parse_endpoint(url)?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or_default();
     let class = classify_host(host);
     if class == HostClass::Metadata {
         return Err(anyhow!(
@@ -638,13 +652,112 @@ pub struct CompletionOutcome {
     pub reasoning: Option<replay::ReasoningRecord>,
 }
 
+/// The output-token limit actually sent upstream (every provider path asks
+/// for at least 512). The spend gate reserves against this number.
+pub fn effective_max_tokens(req: &GenerationRequest) -> u32 {
+    req.max_tokens.max(512)
+}
+
+/// Default base URL of a local OpenAI-compatible engine.
+pub fn default_local_endpoint(provider: &str) -> Option<String> {
+    Some(match provider {
+        "ollama" => "http://127.0.0.1:11434/v1".into(),
+        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
+        "vllm" => "http://127.0.0.1:8000/v1".into(),
+        "llamacpp" => "http://127.0.0.1:8080/v1".into(),
+        "basalt" => std::env::var("BASALT_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
+        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
+        _ => return None,
+    })
+}
+
+/// Local OpenAI-compatible engine labels (sent over HTTP to an engine).
+pub fn is_local_engine(provider: &str) -> bool {
+    matches!(provider, "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude")
+}
+
+/// Where a request's data goes, decided by the destination host — never by
+/// the provider label. Paid/free, residency and the "$0" label all come
+/// from this one function (#101 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// Answered inside the gateway (`local_builtin` and other in-process labels).
+    InProcess,
+    /// Loopback: this computer.
+    ThisComputer,
+    /// Private LAN, mesh (100.64/10) or an mDNS / `.localhost` name.
+    LocalNetwork,
+    /// Anything else, including names we cannot place and endpoints that do
+    /// not parse cleanly (fail closed): billed as a third-party API.
+    Internet,
+}
+
+impl Destination {
+    pub fn is_paid(self) -> bool {
+        self == Destination::Internet
+    }
+    /// The `residency` label used in responses, the usage ledger and the UI.
+    pub fn residency(self) -> &'static str {
+        match self {
+            Destination::InProcess | Destination::ThisComputer => "Local",
+            Destination::LocalNetwork => "Self-hosted",
+            Destination::Internet => "Third-party API",
+        }
+    }
+}
+
+/// The destination of `provider` with `endpoint` (empty = the provider's
+/// default). Uses `validate_endpoint`'s parser and `classify_host`; there is
+/// no second classifier.
+pub fn destination(provider: &str, endpoint: Option<&str>) -> Destination {
+    let endpoint = endpoint.map(str::trim).filter(|e| !e.is_empty());
+    let base = if is_local_engine(provider) {
+        match endpoint.map(str::to_string).or_else(|| default_local_endpoint(provider)) {
+            Some(b) => b,
+            None => return Destination::Internet,
+        }
+    } else if is_third_party_api(provider) {
+        match endpoint {
+            Some(e) => e.to_string(),
+            // A vendor's own URL (openai_compat has none: fail closed).
+            None => return Destination::Internet,
+        }
+    } else {
+        // In-process: dispatch never sends these anywhere.
+        return Destination::InProcess;
+    };
+    let Ok(parsed) = parse_endpoint(&base) else {
+        return Destination::Internet;
+    };
+    match parsed.host_str().map(classify_host) {
+        Some(HostClass::Loopback) => Destination::ThisComputer,
+        Some(HostClass::PrivateLan | HostClass::Mesh | HostClass::LocalName) => Destination::LocalNetwork,
+        _ => Destination::Internet,
+    }
+}
+
+/// Set `residency` from the destination, and for a free destination the
+/// cost to $0 (`cost_source: "free_destination"`), so the reply, the usage
+/// ledger and the UI agree with the spend gate.
+pub fn label_destination(req: &GenerationRequest, metrics: &mut GenerationMetrics) {
+    let d = destination(&req.provider, req.endpoint.as_deref());
+    metrics.residency = d.residency().into();
+    if !d.is_paid() {
+        metrics.est_cost_usd = 0.0;
+        metrics.cost_source = "free_destination".into();
+    }
+}
+
+/// Every call needs a `spend::Permit` for exactly this request (#71), so a
+/// caller that skipped the spend gate does not compile.
 pub async fn generate_completion(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<GenerationResponse> {
-    generate_completion_with_replay(req, &replay::ReplayHistory::default(), vault, warm_start, cold_load_ms)
+    generate_completion_with_replay(req, permit, &replay::ReplayHistory::default(), vault, warm_start, cold_load_ms)
         .await
         .map(|o| o.response)
 }
@@ -654,12 +767,13 @@ pub async fn generate_completion(
 /// returns the reasoning of this turn for storage.
 pub async fn generate_completion_with_replay(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    dispatch(req, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
+    dispatch(req, permit, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
 }
 
 /// Session chat (#68): like `generate_completion_with_replay`, plus Claude
@@ -669,12 +783,13 @@ pub async fn generate_completion_with_replay(
 pub async fn generate_session_completion(
     session_id: &str,
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    let (mut outcome, fp) = dispatch(req, history, true, vault, warm_start, cold_load_ms).await?;
+    let (mut outcome, fp) = dispatch(req, permit, history, true, vault, warm_start, cold_load_ms).await?;
     if let Some(fp) = fp {
         outcome.response.metrics.prefix = Some(prefix::observe(session_id, fp));
     }
@@ -683,14 +798,53 @@ pub async fn generate_session_completion(
 
 type Sent = (CompletionOutcome, Option<prefix::Fingerprint>);
 
+/// Test seam: send a paid OpenAI-compatible provider's calls for one model
+/// id to a loopback mock instead of the real API. Test builds only.
+#[cfg(test)]
+pub(crate) fn set_test_base_url(model_id: &str, base: Option<String>) {
+    let mut m = test_base_urls().lock().unwrap();
+    match base {
+        Some(b) => {
+            m.insert(model_id.to_string(), b);
+        }
+        None => {
+            m.remove(model_id);
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_base_urls() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn remote_base<'a>(req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
+    match test_base_urls().lock().unwrap().get(&req.model_id) {
+        Some(b) => std::borrow::Cow::Owned(b.clone()),
+        None => std::borrow::Cow::Borrowed(default),
+    }
+}
+
+#[cfg(not(test))]
+fn remote_base<'a>(_req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
+    std::borrow::Cow::Borrowed(default)
+}
+
 async fn dispatch(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     session_cache: bool,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<Sent> {
+    // Spend gate (#71): claim the permit (one call per permit) and check it
+    // was reserved for exactly this provider, model, endpoint and output limit.
+    permit.claim(req)?;
+
     // Hard privacy-class gate: local_only workspaces NEVER route to third-party APIs
     if req.privacy_class == "local_only" && is_third_party_api(&req.provider) {
         return Err(anyhow!(
@@ -708,7 +862,19 @@ async fn dispatch(
     let redacted = egress_gate(req)?;
     let req = &redacted;
 
-    match req.provider.as_str() {
+    // A paid provider without a key fails here, before the permit counts
+    // the call as sent (so its reservation is released, not kept).
+    if is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none() {
+        return Err(anyhow!(
+            "{} API key not configured. Add your BYOK key in Settings -> Providers.",
+            req.provider
+        ));
+    }
+    // The reservation must cover the body actually sent (#101 review).
+    permit.check_input_bound(body_token_bound(req, history))?;
+    permit.mark_sent();
+
+    let mut sent = match req.provider.as_str() {
         "claude" => call_anthropic_claude(req, history, session_cache, vault, warm_start, cold_load_ms).await,
         "gemini" => call_google_gemini(req, vault, warm_start, cold_load_ms).await,
         "openai" => {
@@ -793,7 +959,38 @@ async fn dispatch(
         _ => call_local_builtin(req, warm_start, cold_load_ms)
             .await
             .map(|response| (CompletionOutcome { response, reasoning: None }, Some(openai_fingerprint(req)))),
+    }?;
+    label_destination(req, &mut sent.0.response.metrics);
+    Ok(sent)
+}
+
+/// Prompt-token upper bound of the body `dispatch` would send for `req`
+/// (egress-redacted, with the reasoning `history` would replay).
+pub fn input_token_bound(req: &GenerationRequest, history: &replay::ReplayHistory) -> i64 {
+    match egress_gate(req) {
+        Ok(redacted) => body_token_bound(&redacted, history),
+        // The call will be refused by the same gate; bound the raw request.
+        Err(_) => body_token_bound(req, history),
     }
+}
+
+/// One token per 2 bytes of the serialized body: no tokenizer packs more
+/// than 2 bytes into a token on average for English, code or CJK (UTF-8
+/// CJK is 3 bytes per character and at least 1 token per 1–2 characters),
+/// plus a few tokens of framing per message. `req` is already redacted.
+fn body_token_bound(req: &GenerationRequest, history: &replay::ReplayHistory) -> i64 {
+    let body = match req.provider.as_str() {
+        // The larger (session) Anthropic body, replayed thinking included.
+        "claude" => anthropic_session_body(req, history).0,
+        "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
+            serde_json::json!({ "model": req.model_id, "messages": local_openai_messages(req) })
+        }
+        // Gemini's body carries the same text as the OpenAI shape with a
+        // few bytes more framing per message, covered by the slack below.
+        _ => serde_json::json!({ "model": req.model_id, "messages": openai_messages(req) }),
+    };
+    let bytes = serde_json::to_vec(&body).map(|v| v.len() as i64).unwrap_or(i64::MAX / 4);
+    (bytes + 1) / 2 + 8 * (req.messages.len() as i64 + 2)
 }
 
 /// Build the Anthropic request body. `req` is the already-redacted request;
@@ -804,7 +1001,7 @@ pub(crate) fn anthropic_body(req: &GenerationRequest, history: &replay::ReplayHi
     let chosen = replay::select_replay(&req.messages, history, &target);
     let body = serde_json::json!({
         "model": req.model_id,
-        "max_tokens": req.max_tokens.max(512),
+        "max_tokens": effective_max_tokens(req),
         "system": system,
         "messages": replay::anthropic_messages(&req.messages, &chosen)
     });
@@ -887,6 +1084,82 @@ pub fn plan_local_stream(req: &GenerationRequest) -> Result<LocalStreamPlan> {
         .sum();
     let fingerprint = prefix::fingerprint_openai(&redacted.provider, &redacted.model_id, &messages);
     Ok(LocalStreamPlan { fingerprint, messages, approx_input_tokens })
+}
+
+/// Result of `start_local_stream`.
+pub enum LocalStreamStart {
+    /// The engine accepted the request (2xx); read `resp` as SSE.
+    Sent { resp: reqwest::Response, plan: LocalStreamPlan, start: Instant },
+    /// Refused by a local gate (egress, permit); nothing was sent.
+    Blocked(String),
+    /// Endpoint refused, engine unreachable or non-2xx.
+    Failed(anyhow::Error),
+}
+
+/// The streamed local-engine call (chat stream). Same gates as `dispatch`:
+/// the permit is claimed first (single use, bound to this provider, model,
+/// endpoint and output limit), the endpoint validated, the body redacted
+/// and bounded, and the request sent with `endpoint_http_client`.
+pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::Permit) -> LocalStreamStart {
+    if let Err(e) = permit.claim(req) {
+        return LocalStreamStart::Blocked(e.to_string());
+    }
+    let Some(ep) = req
+        .endpoint
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| default_local_endpoint(&req.provider))
+    else {
+        return LocalStreamStart::Failed(anyhow!("'{}' has no local engine address.", req.provider));
+    };
+    if let Err(e) = validate_endpoint(&req.provider, &ep, req.privacy_class == "local_only") {
+        return LocalStreamStart::Failed(e);
+    }
+    // Same egress gate and the same messages as the non-streamed path (#68).
+    let plan = match plan_local_stream(req) {
+        Ok(p) => p,
+        Err(e) => return LocalStreamStart::Blocked(e.to_string()),
+    };
+    if let Err(e) = permit.check_input_bound(input_token_bound(req, &replay::ReplayHistory::default())) {
+        return LocalStreamStart::Blocked(e.to_string());
+    }
+    let client = match endpoint_http_client(Duration::from_secs(90)) {
+        Ok(c) => c,
+        Err(e) => return LocalStreamStart::Blocked(e.to_string()),
+    };
+    let base = ep.trim_end_matches('/');
+    let url = if base.ends_with("/v1") {
+        format!("{}/chat/completions", base)
+    } else {
+        format!("{}/v1/chat/completions", base)
+    };
+    let start = Instant::now();
+    permit.mark_sent();
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": req.model_id,
+            "messages": plan.messages,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+            "stream": true
+        }))
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => LocalStreamStart::Sent { resp: r, plan, start },
+        // Failed BEFORE any delta was sent: an error (no silent double-generation).
+        Ok(r) => LocalStreamStart::Failed(anyhow!(
+            "Local streaming endpoint {} returned HTTP {}",
+            endpoint_for_display(&ep),
+            r.status()
+        )),
+        Err(e) => LocalStreamStart::Failed(anyhow!(
+            "Local streaming endpoint {} unreachable: {}",
+            endpoint_for_display(&ep),
+            e.without_url()
+        )),
+    }
 }
 
 /// Record a streamed session turn's prefix in its metrics.
@@ -996,6 +1269,7 @@ async fn call_anthropic_claude(
             cost_source: cost_source.into(),
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usage"]["input_tokens"].is_i64() && json["usage"]["output_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1036,7 +1310,7 @@ async fn call_google_gemini(
         },
         "contents": contents,
         "generationConfig": {
-            "maxOutputTokens": req.max_tokens.max(512)
+            "maxOutputTokens": effective_max_tokens(req)
         }
     });
 
@@ -1127,35 +1401,10 @@ async fn call_google_gemini(
             cost_source: "reported_tokens_official_rate".into(),
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usageMetadata"]["promptTokenCount"].is_i64()
+                && json["usageMetadata"]["candidatesTokenCount"].is_i64(),
         },
     }}, Some(fp)))
-}
-
-pub fn provider_budget_cap_usd(provider: &str) -> Option<f64> {
-    let env_key = match provider {
-        "gemini" => "HARNESS_BUDGET_CAP_GEMINI",
-        "openrouter" => "HARNESS_BUDGET_CAP_OPENROUTER",
-        "claude" => "HARNESS_BUDGET_CAP_CLAUDE",
-        "openai" => "HARNESS_BUDGET_CAP_OPENAI",
-        "deepseek" => "HARNESS_BUDGET_CAP_DEEPSEEK",
-        "minimax" => "HARNESS_BUDGET_CAP_MINIMAX",
-        "qwen" => "HARNESS_BUDGET_CAP_QWEN",
-        "bedrock" => "HARNESS_BUDGET_CAP_BEDROCK",
-        "azure_foundry" => "HARNESS_BUDGET_CAP_AZURE_FOUNDRY",
-        "databricks" => "HARNESS_BUDGET_CAP_DATABRICKS",
-        "opencode" => "HARNESS_BUDGET_CAP_OPENCODE",
-        _ => return None,
-    };
-    if let Ok(v) = std::env::var(env_key) {
-        if let Ok(parsed) = v.trim().parse::<f64>() {
-            return if parsed > 0.0 { Some(parsed) } else { None };
-        }
-    }
-    // Default user-requested $5.00 hard cap for Gemini and OpenRouter
-    match provider {
-        "gemini" | "openrouter" => Some(5.0),
-        _ => None,
-    }
 }
 
 async fn call_remote_openai_compat(
@@ -1173,13 +1422,14 @@ async fn call_remote_openai_compat(
         )
     })?;
 
+    let base_url = remote_base(req, base_url);
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let msgs = openai_messages(req);
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
     let owned;
-    let client = if is_fixed_vendor_base(base_url) {
+    let client = if is_fixed_vendor_base(&base_url) {
         shared_http_client()
     } else {
         owned = endpoint_http_client(Duration::from_secs(90))?;
@@ -1203,7 +1453,7 @@ async fn call_remote_openai_compat(
         "model": req.model_id,
         "messages": msgs,
         "temperature": req.temperature,
-        "max_tokens": req.max_tokens.max(512),
+        "max_tokens": effective_max_tokens(req),
         "stream": false
     });
     if provider_id == "openrouter" {
@@ -1251,7 +1501,10 @@ async fn call_remote_openai_compat(
         None
     };
 
-    let (est_cost, cost_source) = if let Some(exact_cost) = json["usage"]["cost"].as_f64() {
+    // `usage.cost` is OpenRouter's billed figure; from any other endpoint it
+    // is just a number the server chose, so it is not trusted.
+    let billed = if provider_id == "openrouter" { json["usage"]["cost"].as_f64() } else { None };
+    let (est_cost, cost_source) = if let Some(exact_cost) = billed {
         (exact_cost, "openrouter_billed".to_string())
     } else if let Some(rates) = deepseek {
         (cache_usage::cost(&rates, &usage, out_tok), "reported_tokens_official_rate".to_string())
@@ -1305,6 +1558,7 @@ async fn call_remote_openai_compat(
             cost_source,
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1314,14 +1568,11 @@ async fn call_local_openai_compat(
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<Sent> {
-    let base = req.endpoint.clone().unwrap_or_else(|| match req.provider.as_str() {
-        "ollama" => "http://127.0.0.1:11434/v1".into(),
-        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
-        "vllm" => "http://127.0.0.1:8000/v1".into(),
-        "basalt" => std::env::var("BASALT_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
-        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
-        _ => "http://127.0.0.1:8080/v1".into(),
-    });
+    let base = req
+        .endpoint
+        .clone()
+        .or_else(|| default_local_endpoint(&req.provider))
+        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into());
     validate_endpoint(&req.provider, &base, req.privacy_class == "local_only")?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
@@ -1337,7 +1588,7 @@ async fn call_local_openai_compat(
             "model": req.model_id,
             "messages": msgs,
             "temperature": req.temperature,
-            "max_tokens": req.max_tokens.max(512),
+            "max_tokens": effective_max_tokens(req),
             "stream": false
         }))
         .send()
@@ -1397,6 +1648,7 @@ async fn call_local_openai_compat(
             cost_source: "estimated".into(),
             residency: "Local".into(),
             warm_start,
+            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1467,6 +1719,7 @@ async fn call_local_builtin(
             cost_source: "estimated".into(),
             residency: "Local".into(),
             warm_start,
+            usage_reported: false,
         },
     })
 }
@@ -1736,6 +1989,11 @@ mod security_tests {
         v
     }
 
+    async fn gen_compat(endpoint: String, vault: &SecretVault) -> Result<GenerationResponse> {
+        let rq = compat_req(endpoint);
+        generate_completion(&rq, &crate::spend::Permit::unmetered_for_test(&rq), vault, true, 0.0).await
+    }
+
     fn compat_req(endpoint: String) -> GenerationRequest {
         GenerationRequest {
             provider: "openai_compat".into(),
@@ -1798,7 +2056,7 @@ mod security_tests {
         })
         .await;
         let vault = mock_vault("openai_compat", "sk-test-redirect-key-0001");
-        let r = generate_completion(&compat_req(format!("http://{}/v1", engine)), &vault, true, 0.0).await;
+        let r = gen_compat(format!("http://{}/v1", engine), &vault).await;
         assert!(r.is_err());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(engine_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1825,7 +2083,7 @@ mod security_tests {
         })
         .await;
         let vault = mock_vault("openai_compat", key);
-        let err = generate_completion(&compat_req(format!("http://{}/v1", engine)), &vault, true, 0.0)
+        let err = gen_compat(format!("http://{}/v1", engine), &vault)
             .await
             .expect_err("401 must fail")
             .to_string();
@@ -1861,7 +2119,7 @@ mod security_tests {
         local.privacy_class = "local_only".into();
         call_local_openai_compat(&local, true, 0.0).await.expect("local call");
         let vault = mock_vault("openai_compat", "sk-test-proxy-key-0002");
-        generate_completion(&compat_req(format!("http://{}/v1", engine)), &vault, true, 0.0)
+        gen_compat(format!("http://{}/v1", engine), &vault)
             .await
             .expect("openai_compat call");
         assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "request went through the proxy");
@@ -1923,12 +2181,12 @@ mod security_tests {
             max_tokens: 16,
             context_limit: 8192,
         };
-        assert!(generate_completion(&req, &vault, true, 0.0).await.is_err());
+        assert!(generate_completion(&req, &crate::spend::Permit::unmetered_for_test(&req), &vault, true, 0.0).await.is_err());
 
         let mut canary_req = req.clone();
         canary_req.provider = "local_builtin".into();
         canary_req.messages[0].content = crate::egress::WORKSPACE_CANARY_TOKEN.into();
-        assert!(generate_completion(&canary_req, &vault, true, 0.0).await.is_err());
+        assert!(generate_completion(&canary_req, &crate::spend::Permit::unmetered_for_test(&canary_req), &vault, true, 0.0).await.is_err());
     }
 
     #[test]

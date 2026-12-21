@@ -20,7 +20,25 @@ interface CascadeResult {
   effective_tok_per_sec: number;
   verifier_output: string;
   code: string;
+  /** Why the cascade stopped (#71), e.g. "verified", "paid_escalation_not_chosen". */
+  stopped_reason?: string;
+  escalation_error?: string | null;
+  run?: { max_usd: number; max_steps: number };
 }
+
+/** Plain words for the gateway's stopped_reason codes. */
+const STOP_TEXT: Record<string, string> = {
+  verified: 'The tests passed.',
+  not_verified: 'The code could not be run here, so it is not verified. No paid model was used.',
+  failed_no_strong_model: 'The tests failed and no stronger model was chosen.',
+  paid_escalation_not_chosen: 'The tests failed. A paid model was not used because "Allow paid escalation" is off.',
+  local_only_blocks_paid_escalation: 'The tests failed. Local Only is on, so the paid model was not used.',
+  spend_refused: 'The tests failed. The paid model was not used because of a spending cap.',
+  escalation_failed: 'The tests failed and the stronger model returned an error.',
+  escalated_verified: 'The stronger model fixed it and the tests passed.',
+  escalated_still_failing: 'The stronger model tried, but the tests still fail.',
+  escalated_not_verified: 'The stronger model answered, but the code could not be run here.',
+};
 
 export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSessionId }) => {
   const [prompt, setPrompt] = useState(
@@ -36,6 +54,11 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
   const [searchQuery, setSearchQuery] = useState('');
   const [searchHits, setSearchHits] = useState<Array<{ hashline_ref: string }>>([]);
   const [checkpointNotice, setCheckpointNotice] = useState<string | null>(null);
+  // Draft model comes from Settings > Utility models. The stronger model is
+  // optional and empty by default; paid escalation is off by default.
+  const [strongProvider, setStrongProvider] = useState('');
+  const [strongModel, setStrongModel] = useState('');
+  const [allowPaid, setAllowPaid] = useState(false);
 
   const threadId = activeSessionId || 'codex-default';
 
@@ -102,10 +125,10 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
         body: JSON.stringify({
           prompt,
           test_code: testCode,
-          fast_provider: 'gemini',
-          fast_model: 'gemini-3.5-flash-lite',
-          strong_provider: 'openrouter',
-          strong_model: 'openai/gpt-4.1',
+          ...(strongProvider.trim() && strongModel.trim()
+            ? { strong_provider: strongProvider.trim(), strong_model: strongModel.trim() }
+            : {}),
+          allow_paid_escalation: allowPaid,
         }),
       });
       const data = await res.json();
@@ -171,10 +194,10 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
               <div>
                 <h2 className="card-title" style={{ fontSize: 17 }}>Codex Workspace — Verifier-Gated Cascade</h2>
                 <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--text-secondary)' }}>
-                  Fast draft on Gemini 3.5 Flash Lite (320 tok/s) → zero-cost local sandbox test → automatic escalation to GPT-4.1 only if tests fail.
+                  Your draft model (Settings › Utility models) writes the code, the local sandbox runs your tests, and only a
+                  failed test can send it to the stronger model. A paid model is used only if you allow it below.
                 </p>
               </div>
-              <span className="badge local">100% Pass · 259 tok/s</span>
             </div>
 
             <form onSubmit={runCascade} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -213,6 +236,27 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
                   }}
                 />
               </label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 12.5 }}>
+                <span style={{ fontWeight: 500 }}>Stronger model (optional):</span>
+                <input
+                  aria-label="Stronger model provider"
+                  placeholder="provider, e.g. ollama"
+                  value={strongProvider}
+                  onChange={(e) => setStrongProvider(e.target.value)}
+                  style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-surface-subtle)', fontSize: 12.5, width: 160 }}
+                />
+                <input
+                  aria-label="Stronger model name"
+                  placeholder="model"
+                  value={strongModel}
+                  onChange={(e) => setStrongModel(e.target.value)}
+                  style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-surface-subtle)', fontSize: 12.5, width: 200 }}
+                />
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input type="checkbox" checked={allowPaid} onChange={(e) => setAllowPaid(e.target.checked)} />
+                  Allow paid escalation (costs money; this run is capped at $0.50 and 8 calls unless the owner set other limits)
+                </label>
+              </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="submit" className="btn primary" disabled={running}>
                   {running ? 'Drafting & Verifying…' : 'Solve & Verify in Sandbox'}
@@ -252,6 +296,12 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
                         : 'Tier 1 · failing'}
                 </span>
               </div>
+              {result.stopped_reason && (
+                <div style={{ fontSize: 13 }}>{STOP_TEXT[result.stopped_reason] || result.stopped_reason}</div>
+              )}
+              {result.escalation_error && (
+                <div style={{ fontSize: 12.5, color: 'var(--danger-text)' }}>{result.escalation_error}</div>
+              )}
               {!result.passed && result.verifier_output && (
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
                   {result.verifier_output}
