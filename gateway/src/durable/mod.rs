@@ -608,6 +608,11 @@ impl DurableStore {
         })
     }
 
+    /// The scoped memory store (#52), for curated notes (#35).
+    pub fn memory_store(&self) -> &crate::memory::MemoryStore {
+        &self.memory
+    }
+
     pub fn store_memory(
         &self,
         category: &str,

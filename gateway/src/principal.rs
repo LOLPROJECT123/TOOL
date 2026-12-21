@@ -68,6 +68,9 @@ pub enum Cap {
     SandboxExec,
     #[serde(rename = "inbox.cards")]
     InboxCards,
+    /// Propose a curated memory note for the owner to review (#35).
+    #[serde(rename = "memory.propose")]
+    MemoryPropose,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -535,6 +538,7 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::ToolCall },
     AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec },
     AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly },
+    AgentRoute { method: "POST", path: "/api/memory/curated/propose", cap: Some(Cap::MemoryPropose), body: BodyRule::SessionOnly },
 ];
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {
