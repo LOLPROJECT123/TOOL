@@ -44,8 +44,11 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
+mod cascade;
 mod code_verify;
 mod phone;
+#[cfg(test)]
+mod spend_tests;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -100,6 +103,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::egress::cred_proxy::routes())
         // Phone approvals and inbox lanes (#45, #54).
         .merge(phone::routes())
+        // Spend caps, price rows, utility slots, Pareto suggestion (#71).
+        .merge(crate::spend::routes::routes())
+        // Improve prompt, Local Only (#71).
+        .merge(crate::composer::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -187,7 +194,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pricing/catalog", get(get_pricing_catalog))
         .route("/catalog/v2", get(get_catalog_v2))
         .route("/pricing/sync", post(sync_pricing_catalog))
-        .route("/cascade/solve", post(cascade_solve))
+        .route("/cascade/solve", post(cascade::cascade_solve))
         .route("/harness/engine", get(get_harness_engine_status))
         .route("/tools/hashline/annotate", post(hashline_annotate_handler))
         .route("/tools/hashline/apply", post(hashline_apply_handler))
@@ -1054,32 +1061,6 @@ async fn send_message(
         );
     }
 
-    // 3. Enforce per-provider hard spend cap (default $5.00 for Gemini & OpenRouter)
-    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
-        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
-            if spent_usd >= cap_usd {
-                let _ = state.db.update_session_status(&session_id, "idle");
-                return (
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "Budget cap reached for {}: spent ${:.6} of ${:.2} limit. Switch to a local model or raise the cap.",
-                            provider, spent_usd, cap_usd
-                        ),
-                        "provider": provider,
-                        "spent_usd": spent_usd,
-                        "cap_usd": cap_usd
-                    })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    // 4. Check warm pool (separates cold load from warm TTFT)
-    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
-
-    // 4. Execute generation on detached Tokio task so killing the client never cancels completion
     let gen_req = GenerationRequest {
         provider: provider.clone(),
         model_id: model_id.clone(),
@@ -1092,17 +1073,32 @@ async fn send_message(
         context_limit,
     };
 
+    // 3. Spend gate (#71): reserve against the provider and run caps
+    // before anything is sent; refusals fail closed.
+    let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
+        Ok(p) => p,
+        Err(resp) => {
+            let _ = state.db.update_session_status(&session_id, "idle");
+            return resp;
+        }
+    };
+
+    // 4. Check warm pool (separates cold load from warm TTFT)
+    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
+
+    // 5. Execute generation on detached Tokio task so killing the client never cancels completion
     let db_bg = state.db.clone();
     let vault_bg = state.vault.clone();
     let sid_bg = session_id.clone();
 
     let handle = tokio::spawn(async move {
         let res = crate::providers::generate_session_completion(
-            &sid_bg, &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+            &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
         )
         .await;
         match res {
-            Ok(crate::providers::CompletionOutcome { response: gen_resp, reasoning }) => {
+            Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
+                permit.settle(&mut gen_resp.metrics);
                 let assistant_ev =
                     append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())?;
                 let usage = UsageRecord {
@@ -1155,6 +1151,35 @@ async fn send_message(
         )
             .into_response(),
     }
+}
+
+/// A spend refusal as an HTTP response (nothing was sent upstream).
+fn spend_refusal(e: &crate::spend::SpendError) -> axum::response::Response {
+    (e.status(), Json(e.to_json())).into_response()
+}
+
+/// Start a run for a server-derived principal label. Request limits may
+/// only lower the server's limits.
+fn start_run(
+    principal_label: &str,
+    req_usd: Option<f64>,
+    req_steps: Option<u32>,
+) -> Result<crate::spend::Run, axum::response::Response> {
+    let limits = crate::spend::RunLimits::from_env().map_err(|e| spend_refusal(&e))?;
+    Ok(crate::spend::Run::start(principal_label, limits.lowered(req_usd, req_steps)))
+}
+
+/// One-call run (a chat reply, a /v1 call, a bot reply): start a run and
+/// reserve for `req`.
+fn reserve_for(
+    state: &AppState,
+    principal_label: &str,
+    req: &GenerationRequest,
+    history: &crate::providers::replay::ReplayHistory,
+) -> Result<crate::spend::Permit, axum::response::Response> {
+    let run = start_run(principal_label, None, None)?;
+    // Priced on the body that will be sent, replayed reasoning included.
+    crate::spend::reserve_with_history(&state.db, &run, req, history).map_err(|e| spend_refusal(&e))
 }
 
 /// Save an assistant reply (#64). Reasoning goes to its own table, never into
@@ -1548,29 +1573,6 @@ async fn send_message_stream(
         );
     }
 
-    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
-        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
-            if spent_usd >= cap_usd {
-                hub.abandon(&session_id, &epoch);
-                let _ = state.db.update_session_status(&session_id, "idle");
-                return (
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "Budget cap reached for {}: spent ${:.6} of ${:.2} limit. Switch to a local model or raise the cap.",
-                            provider, spent_usd, cap_usd
-                        ),
-                        "provider": provider,
-                        "spent_usd": spent_usd,
-                        "cap_usd": cap_usd
-                    })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
     let gen_req = GenerationRequest {
         provider: provider.clone(),
         model_id: model_id.clone(),
@@ -1582,6 +1584,17 @@ async fn send_message_stream(
         max_tokens: 4096,
         context_limit,
     };
+    // Spend gate (#71), before anything is sent. The local streaming path
+    // below is free but still counts as the run's step.
+    let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
+        Ok(p) => p,
+        Err(resp) => {
+            hub.abandon(&session_id, &epoch);
+            let _ = state.db.update_session_status(&session_id, "idle");
+            return resp;
+        }
+    };
+    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
 
     // Subscribe this response before the task starts so it sees every frame.
     let attachment = match hub.attach(&session_id, Some(&Cursor { epoch: epoch.clone(), seq: 0 })) {
@@ -1648,68 +1661,15 @@ async fn send_message_stream(
             }
         }
 
-        // Resolve default local endpoints for local OpenAI-compatible providers (matches providers/mod.rs)
-        let local_stream_endpoint: Option<String> = match gen_req.provider.as_str() {
-            "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
-                let resolved = gen_req
-                    .endpoint
-                    .clone()
-                    .filter(|e| !e.trim().is_empty())
-                    .unwrap_or_else(|| match gen_req.provider.as_str() {
-                        "ollama" => "http://127.0.0.1:11434/v1".into(),
-                        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
-                        "vllm" => "http://127.0.0.1:8000/v1".into(),
-                        "basalt" => std::env::var("BASALT_ENDPOINT")
-                            .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
-                        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT")
-                            .unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
-                        _ => "http://127.0.0.1:8080/v1".into(),
-                    });
-                Some(resolved)
-            }
-            _ => None,
-        };
-
-        let streamed_result = if let Some(ep) = local_stream_endpoint {
+        // Local engines stream. `start_local_stream` resolves the endpoint,
+        // claims the permit (one call per permit, bound to this endpoint),
+        // validates, redacts and sends (#101 review).
+        let streamed_result = if crate::providers::is_local_engine(&gen_req.provider) {
             use futures_util::StreamExt;
-            if let Err(e) = crate::providers::validate_endpoint(
-                &gen_req.provider,
-                &ep,
-                gen_req.privacy_class == "local_only",
-            ) {
-                Some(Err(e))
-            } else {
-                // Same egress gate and the same messages as the non-streamed path (#68).
-                let plan = match crate::providers::plan_local_stream(&gen_req) {
-                    Ok(p) => p,
-                    Err(e) => return RunOutcome::Blocked(e.to_string()),
-                };
-
-                let base = ep.trim_end_matches('/');
-                let url = if base.ends_with("/v1") {
-                    format!("{}/chat/completions", base)
-                } else {
-                    format!("{}/v1/chat/completions", base)
-                };
-                let start = std::time::Instant::now();
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(90))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                let resp = client
-                    .post(&url)
-                    .json(&serde_json::json!({
-                        "model": gen_req.model_id,
-                        "messages": plan.messages,
-                        "temperature": gen_req.temperature,
-                        "max_tokens": gen_req.max_tokens,
-                        "stream": true
-                    }))
-                    .send()
-                    .await;
-
-                match resp {
-                    Ok(r) if r.status().is_success() => {
+            match crate::providers::start_local_stream(&gen_req, &permit).await {
+                    crate::providers::LocalStreamStart::Blocked(msg) => return RunOutcome::Blocked(msg),
+                    crate::providers::LocalStreamStart::Failed(e) => Some(Err(e)),
+                    crate::providers::LocalStreamStart::Sent { resp: r, plan, start } => {
                         let mut byte_stream = r.bytes_stream();
                         let mut raw_buf: Vec<u8> = Vec::new();
                         let mut full_text = String::new();
@@ -1723,7 +1683,7 @@ async fn send_message_stream(
                             let bytes = match chunk_res {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    stream_err = Some(format!("Upstream stream interrupted: {}", e));
+                                    stream_err = Some(format!("Upstream stream interrupted: {}", e.without_url()));
                                     break;
                                 }
                             };
@@ -1822,7 +1782,9 @@ async fn send_message_stream(
                                 cost_source: "estimated".into(),
                                 residency: "Local".into(),
                                 warm_start: was_warm,
+                                usage_reported: false,
                             };
+                            crate::providers::label_destination(&gen_req, &mut metrics);
                             crate::providers::observe_session_prefix(&sid_bg, &mut metrics, plan.fingerprint.clone());
                             Some(Ok(crate::providers::CompletionOutcome {
                                 response: crate::providers::GenerationResponse {
@@ -1835,18 +1797,6 @@ async fn send_message_stream(
                             }))
                         }
                     }
-                    // Connection failed BEFORE any delta was sent: return error (no silent double-generation).
-                    Ok(r) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' returned HTTP {}",
-                        url,
-                        r.status()
-                    ))),
-                    Err(e) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' unreachable: {}",
-                        url,
-                        e
-                    ))),
-                }
             }
         } else {
             None
@@ -1855,7 +1805,7 @@ async fn send_message_stream(
         let final_res = match streamed_result {
             Some(r) => r,
             None => match crate::providers::generate_session_completion(
-                &sid_bg, &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+                &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
             )
             .await
             {
@@ -1915,7 +1865,9 @@ async fn send_message_stream(
       };
       match outcome {
             RunOutcome::Cancelled => {}
-            RunOutcome::Completed(crate::providers::CompletionOutcome { response: gen_resp, reasoning }) => {
+            RunOutcome::Completed(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
+                // The call finished: record its cost even if Stop won the race.
+                permit.settle(&mut gen_resp.metrics);
                 // From here the reply is saved exactly once; Stop is too late.
                 if !hub_bg.begin_finish(&sid_bg, &epoch_bg) {
                     return;
@@ -2019,32 +1971,8 @@ async fn list_usage(
 }
 
 async fn get_usage_budgets(State(state): State<AppState>) -> impl IntoResponse {
-    let providers = [
-        "gemini",
-        "openrouter",
-        "claude",
-        "openai",
-        "deepseek",
-        "minimax",
-        "qwen",
-        "bedrock",
-        "azure_foundry",
-        "databricks",
-        "opencode",
-    ];
-    let mut rows = Vec::new();
-    for p in providers {
-        let spent = state.db.sum_provider_spend(p).unwrap_or(0.0);
-        let cap = crate::providers::provider_budget_cap_usd(p);
-        let remaining = cap.map(|c| (c - spent).max(0.0));
-        rows.push(serde_json::json!({
-            "provider": p,
-            "spent_usd": (spent * 1_000_000.0).round() / 1_000_000.0,
-            "cap_usd": cap,
-            "remaining_usd": remaining.map(|r| (r * 1_000_000.0).round() / 1_000_000.0),
-        }));
-    }
-    (StatusCode::OK, Json(serde_json::json!({ "budgets": rows }))).into_response()
+    // Same numbers the spend gate checks (#71): settled + reserved.
+    (StatusCode::OK, Json(crate::spend::budget_rows(&state.db))).into_response()
 }
 
 // ---------- Phase 2 Handlers: Auto-Router, Teams, Benchmark ----------
@@ -2134,6 +2062,7 @@ async fn list_router_decisions(State(state): State<AppState>) -> impl IntoRespon
 
 async fn teams_run(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Json(mut req): Json<TeamProjectRequest>,
 ) -> impl IntoResponse {
     req.privacy_class = crate::privacy::effective(&state.db, &[&req.privacy_class]);
@@ -2149,7 +2078,12 @@ async fn teams_run(
         .map(|d| d.recommendations.usable_compute_gb)
         .unwrap_or(12.0);
 
-    match run_team_project(&req, &state.vault, usable_gb).await {
+    // One spend run for the whole team (#71); max_budget_usd may only lower it.
+    let run = match start_run(&principal.label(), req.max_budget_usd, None) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match run_team_project(&req, &state.vault, &state.db, &run, usable_gb).await {
         Ok(res) => {
             let payload = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
             let _ = state.db.save_team_run(
@@ -2178,6 +2112,7 @@ async fn list_teams_runs(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn benchmark_run(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Json(mut req): Json<BenchmarkRequest>,
 ) -> impl IntoResponse {
     req.privacy_class = Some(crate::privacy::effective(
@@ -2187,7 +2122,12 @@ async fn benchmark_run(
     if let Some(refusal) = model_integrity_refusal(&state, "benchmark_run", &[req.model_id.as_deref().unwrap_or("")]) {
         return refusal;
     }
-    match run_matched_budget_benchmark(&req, &state.vault).await {
+    let limits = match crate::spend::RunLimits::from_env() {
+        Ok(l) => l,
+        Err(e) => return spend_refusal(&e),
+    };
+    let gate = crate::benchmark::SpendGate { db: &state.db, principal: principal.label(), limits };
+    match run_matched_budget_benchmark(&req, &state.vault, &gate).await {
         Ok(rep) => {
             let payload = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
             let _ = state.db.save_benchmark_run(&rep.id, &rep.suite, &payload);
@@ -2768,15 +2708,22 @@ async fn sync_pricing_catalog(State(state): State<AppState>) -> impl IntoRespons
         "User-triggered pricing catalog sync (opt-in).",
     );
     match state.pricing.sync_from_openrouter().await {
-        Ok(n) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "synced",
-                "models_synced": n,
-                "source": "openrouter_live_catalog"
-            })),
-        )
-            .into_response(),
+        Ok(n) => {
+            // Spend gate price rows for OpenRouter models (#71), 7-day expiry.
+            let all = state.pricing.snapshot(None, usize::MAX).models;
+            let rows = crate::spend::prices::record_openrouter_sync(&state.db, &all);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "synced",
+                    "models_synced": n,
+                    "price_rows_written": rows.as_ref().ok(),
+                    "price_rows_error": rows.as_ref().err().map(|e| e.to_string()),
+                    "source": "openrouter_live_catalog"
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -2849,6 +2796,7 @@ fn infer_provider_from_model(model: &str) -> String {
 
 async fn openai_v1_chat_completions(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Json(req): Json<OpenAiV1ChatReq>,
 ) -> impl IntoResponse {
     let provider = req
@@ -2862,24 +2810,6 @@ async fn openai_v1_chat_completions(
             Json(serde_json::json!({ "error": { "message": reason, "type": "model_integrity" } })),
         )
             .into_response();
-    }
-
-    // Enforce per-provider $5 spend cap on proxied external apps too
-    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
-        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
-            if spent_usd >= cap_usd {
-                return (
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": {
-                            "message": format!("Harness budget cap reached for {}: ${:.4} / ${:.2}", provider, spent_usd, cap_usd),
-                            "type": "budget_cap_exceeded"
-                        }
-                    })),
-                )
-                    .into_response();
-            }
-        }
     }
 
     let privacy_class = crate::privacy::effective(
@@ -2906,23 +2836,27 @@ async fn openai_v1_chat_completions(
         context_limit: 128_000,
     };
 
-    match generate_completion(&gen_req, &state.vault, was_warm, cold_load_ms).await {
+    // Spend gate (#71) for proxied external apps too.
+    let permit = match crate::spend::RunLimits::from_env()
+        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&principal.label(), l), &gen_req))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                e.status(),
+                Json(serde_json::json!({
+                    "error": { "message": e.to_string(), "type": "budget_cap_exceeded", "code": e.code() }
+                })),
+            )
+                .into_response()
+        }
+    };
+
+    match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_load_ms).await {
         Ok(mut gen_resp) => {
-            // Refine cost with live PricingRegistry if not directly billed by OpenRouter
-            if gen_resp.metrics.cost_source != "openrouter_billed" {
-                if let Some((cost, src)) = state.pricing.estimate_cost(
-                    &gen_resp.provider_used,
-                    &gen_resp.model_used,
-                    gen_resp.metrics.input_tokens,
-                    gen_resp.metrics.cached_tokens,
-                    0,
-                    gen_resp.metrics.output_tokens,
-                    0,
-                ) {
-                    gen_resp.metrics.est_cost_usd = cost;
-                    gen_resp.metrics.cost_source = src;
-                }
-            }
+            // Cost from the same price row the reservation used (or
+            // OpenRouter's billed figure).
+            permit.settle(&mut gen_resp.metrics);
 
             // Record into unified SQLite usage_ledger so external apps appear in Harness budgets & metrics
             let usage = UsageRecord {
@@ -2988,217 +2922,7 @@ async fn openai_v1_chat_completions(
     }
 }
 
-// ---------- Verifier-Gated Cascade (Fast Draft -> Local Sandbox Verify -> Surgical Escalation) ----------
-
-#[derive(Debug, Deserialize)]
-struct CascadeSolveReq {
-    prompt: String,
-    test_code: String,
-    fast_provider: Option<String>,
-    fast_model: Option<String>,
-    strong_provider: Option<String>,
-    strong_model: Option<String>,
-    /// Optional tightening; the gateway-wide Local Only lock always wins.
-    privacy_class: Option<String>,
-}
-
-fn extract_code_block(text: &str) -> String {
-    if let Some(start) = text.find("```") {
-        let after = &text[start + 3..];
-        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
-        let body = &after[body_start..];
-        if let Some(end) = body.find("```") {
-            return body[..end].to_string();
-        }
-    }
-    text.to_string()
-}
-
-async fn cascade_solve(
-    State(state): State<AppState>,
-    Json(req): Json<CascadeSolveReq>,
-) -> impl IntoResponse {
-    let t_start = std::time::Instant::now();
-    let fast_prov = req.fast_provider.unwrap_or_else(|| "gemini".to_string());
-    let fast_model = req
-        .fast_model
-        .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
-    let strong_prov = req
-        .strong_provider
-        .unwrap_or_else(|| "openrouter".to_string());
-    let strong_model = req
-        .strong_model
-        .unwrap_or_else(|| "openai/gpt-4.1".to_string());
-    let privacy_class = crate::privacy::effective(
-        &state.db,
-        &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
-    );
-
-    if let Some(refusal) = model_integrity_refusal(&state, "cascade_solve", &[&fast_model, &strong_model]) {
-        return refusal;
-    }
-
-    // Enforce $5 budget caps before dispatch
-    for p in [&fast_prov, &strong_prov] {
-        if let Some(cap) = crate::providers::provider_budget_cap_usd(p) {
-            if let Ok(spent) = state.db.sum_provider_spend(p) {
-                if spent >= cap {
-                    return (
-                        StatusCode::PAYMENT_REQUIRED,
-                        Json(serde_json::json!({
-                            "error": format!("Budget cap reached for {}: ${:.4}/${:.2}", p, spent, cap)
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-
-    // Step 1: Fast Draft (Tier 1)
-    let (was_warm1, cold1) = state.warm_pool.ensure_warm(&fast_prov, &fast_model);
-    let draft_req = GenerationRequest {
-        provider: fast_prov.clone(),
-        model_id: fast_model.clone(),
-        endpoint: None,
-        privacy_class: privacy_class.clone(),
-        explanation_level: "Technical".to_string(),
-        messages: vec![crate::providers::ChatMessage {
-            role: "user".to_string(),
-            content: req.prompt.clone(),
-        }],
-        temperature: 0.2,
-        max_tokens: 4096,
-        context_limit: 128_000,
-    };
-
-    let draft_resp = match generate_completion(&draft_req, &state.vault, was_warm1, cold1).await {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let mut total_cost = draft_resp.metrics.est_cost_usd;
-    let mut total_in = draft_resp.metrics.input_tokens;
-    let mut total_out = draft_resp.metrics.output_tokens;
-    let mut total_cached = draft_resp.metrics.cached_tokens;
-
-    let _ = state.db.record_usage(&UsageRecord {
-        id: Uuid::new_v4().to_string(),
-        session_id: "cascade-solve".to_string(),
-        provider: draft_resp.provider_used.clone(),
-        model_id: draft_resp.model_used.clone(),
-        residency: draft_resp.metrics.residency.clone(),
-        input_tokens: draft_resp.metrics.input_tokens,
-        output_tokens: draft_resp.metrics.output_tokens,
-        cached_tokens: draft_resp.metrics.cached_tokens,
-        ttft_ms: draft_resp.metrics.ttft_ms,
-        cold_load_ms: draft_resp.metrics.cold_load_ms,
-        tok_per_sec: draft_resp.metrics.tok_per_sec,
-        cache_hit_rate: draft_resp.metrics.cache_hit_rate,
-        context_used: draft_resp.metrics.context_used,
-        context_limit: draft_resp.metrics.context_limit,
-        est_cost_usd: draft_resp.metrics.est_cost_usd,
-        cost_source: draft_resp.metrics.cost_source.clone(),
-        created_at: Utc::now().to_rfc3339(),
-        cache: crate::db::UsageCacheFields::from_metrics(&draft_resp.metrics),
-    });
-
-    // Step 2: Zero-cost local verifier, only inside the OS sandbox (else "not verified")
-    let mut final_code = extract_code_block(&draft_resp.text);
-    let mut verification = code_verify::verify_python_code(&final_code, &req.test_code).await;
-    let mut escalated = false;
-    let mut final_model = draft_resp.model_used.clone();
-
-    // Step 3: Escalate ONLY on a real verifier failure with its traceback
-    if verification.verdict == code_verify::Verdict::Failed {
-        let verify_msg = verification.message.clone();
-        escalated = true;
-        let (was_warm2, cold2) = state.warm_pool.ensure_warm(&strong_prov, &strong_model);
-        let repair_prompt = format!(
-            "Fix the Python solution below so it passes the specification and eliminates the test failure.\n\nSPEC:\n{}\n\nBROKEN SOLUTION:\n```python\n{}\n```\n\nTEST FAILURE / TRACEBACK:\n{}\n\nReturn ONLY a single ```python code block.",
-            req.prompt, final_code, verify_msg
-        );
-        let repair_req = GenerationRequest {
-            provider: strong_prov.clone(),
-            model_id: strong_model.clone(),
-            endpoint: None,
-            privacy_class: privacy_class.clone(),
-            explanation_level: "Technical".to_string(),
-            messages: vec![crate::providers::ChatMessage {
-                role: "user".to_string(),
-                content: repair_prompt,
-            }],
-            temperature: 0.1,
-            max_tokens: 4096,
-            context_limit: 128_000,
-        };
-        if let Ok(rep_resp) = generate_completion(&repair_req, &state.vault, was_warm2, cold2).await {
-            total_cost += rep_resp.metrics.est_cost_usd;
-            total_in += rep_resp.metrics.input_tokens;
-            total_out += rep_resp.metrics.output_tokens;
-            total_cached += rep_resp.metrics.cached_tokens;
-            final_model = rep_resp.model_used.clone();
-
-            let _ = state.db.record_usage(&UsageRecord {
-                id: Uuid::new_v4().to_string(),
-                session_id: "cascade-solve".to_string(),
-                provider: rep_resp.provider_used.clone(),
-                model_id: rep_resp.model_used.clone(),
-                residency: rep_resp.metrics.residency.clone(),
-                input_tokens: rep_resp.metrics.input_tokens,
-                output_tokens: rep_resp.metrics.output_tokens,
-                cached_tokens: rep_resp.metrics.cached_tokens,
-                ttft_ms: rep_resp.metrics.ttft_ms,
-                cold_load_ms: rep_resp.metrics.cold_load_ms,
-                tok_per_sec: rep_resp.metrics.tok_per_sec,
-                cache_hit_rate: rep_resp.metrics.cache_hit_rate,
-                context_used: rep_resp.metrics.context_used,
-                context_limit: rep_resp.metrics.context_limit,
-                est_cost_usd: rep_resp.metrics.est_cost_usd,
-                cost_source: rep_resp.metrics.cost_source.clone(),
-                created_at: Utc::now().to_rfc3339(),
-                cache: crate::db::UsageCacheFields::from_metrics(&rep_resp.metrics),
-            });
-
-            final_code = extract_code_block(&rep_resp.text);
-            verification = code_verify::verify_python_code(&final_code, &req.test_code).await;
-        }
-    }
-
-    let wall_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    let eff_tps = if wall_ms > 0.0 {
-        ((total_out as f64) / (wall_ms / 1000.0) * 10.0).round() / 10.0
-    } else {
-        0.0
-    };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "passed": verification.passed(),
-            "verification": verification.verdict.as_str(),
-            "sandbox_tier": verification.sandbox_tier,
-            "escalated": escalated,
-            "draft_model": draft_resp.model_used,
-            "final_model": final_model,
-            "total_input_tokens": total_in,
-            "total_output_tokens": total_out,
-            "total_cached_tokens": total_cached,
-            "total_cost_usd": (total_cost * 1_000_000.0).round() / 1_000_000.0,
-            "wall_ms": wall_ms.round(),
-            "effective_tok_per_sec": eff_tps,
-            "verifier_output": verification.message,
-            "code": final_code
-        })),
-    )
-        .into_response()
-}
+// Verifier-gated cascade (#71): see cascade.rs.
 
 // ---------- Harness Engine (Pi / OMP / DeepSeek / MiniMax-MiMo) Endpoints ----------
 
@@ -3216,10 +2940,14 @@ async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoRe
     let prefix_hash = crate::harness_engine::compute_stable_prefix_hash(
         crate::providers::explanation_system_prompt("Standard"),
     );
-    let or_spent = state.db.sum_provider_spend("openrouter").unwrap_or(0.0);
-    let gem_spent = state.db.sum_provider_spend("gemini").unwrap_or(0.0);
-    let or_cap = crate::providers::provider_budget_cap_usd("openrouter");
-    let gem_cap = crate::providers::provider_budget_cap_usd("gemini");
+    // Fail closed for this status view too (#71): an unreadable ledger or an
+    // invalid / zero cap shows as "fell back", never as within budget.
+    let spent_of = |p: &str| crate::spend::provider_spent(&state.db, p).unwrap_or(f64::INFINITY);
+    let cap_of = |p: &str| Some(crate::spend::provider_cap(p).ok().filter(|c| *c > 0.0).unwrap_or(f64::MIN_POSITIVE));
+    let or_spent = spent_of("openrouter");
+    let gem_spent = spent_of("gemini");
+    let or_cap = cap_of("openrouter");
+    let gem_cap = cap_of("gemini");
     let or_route = crate::harness_engine::route_with_quota_reserve("openrouter", or_spent, or_cap, "gemini");
     let gem_route = crate::harness_engine::route_with_quota_reserve("gemini", gem_spent, gem_cap, "local_builtin");
 
@@ -4228,8 +3956,14 @@ async fn execute_bot_turn(
         context_limit: 128_000,
     };
 
-    let gen = match generate_completion(&gen_req, &state.vault, was_warm, cold_ms).await {
-        Ok(g) => {
+    // Spend gate (#71): one run per bot reply; the principal is the bot
+    // record's id (server-side), never a request field.
+    let permit = crate::spend::RunLimits::from_env()
+        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&format!("bot:{}", bot.id), l), &gen_req))
+        .map_err(|e| e.to_string())?;
+    let gen = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_ms).await {
+        Ok(mut g) => {
+            permit.settle(&mut g.metrics);
             state.ecosystem.record_provider_outcome(&bot.provider, true, None);
             g
         }
@@ -4676,8 +4410,9 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
     let channels = state.superbot.list_channels().unwrap_or_default();
     let sessions = state.db.list_sessions().unwrap_or_default();
     let themes = crate::superbot::load_theme_palettes();
-    let or_spent = state.db.sum_provider_spend("openrouter").unwrap_or(0.0);
-    let gem_spent = state.db.sum_provider_spend("gemini").unwrap_or(0.0);
+    // null when the ledger cannot be read, never a made-up 0 (#71).
+    let or_spent = crate::spend::provider_spent(&state.db, "openrouter").ok();
+    let gem_spent = crate::spend::provider_spent(&state.db, "gemini").ok();
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -5648,7 +5383,12 @@ mod security_tests {
         // Cascade solve
         let (_, body) = send(
             &app,
-            authed_json("POST", "/api/cascade/solve", serde_json::json!({ "prompt": "p", "test_code": "" })),
+            // No paid default any more (#71): name the paid draft model.
+            authed_json(
+                "POST",
+                "/api/cascade/solve",
+                serde_json::json!({ "prompt": "p", "test_code": "", "fast_provider": "gemini", "fast_model": "gemini-3.5-flash-lite" }),
+            ),
         )
         .await;
         assert!(is_local_only_block(&body), "cascade: {}", body);
@@ -5780,7 +5520,14 @@ mod security_tests {
             .unwrap();
         let ssrf_bytes = ssrf.into_body().collect().await.unwrap().to_bytes();
         let ssrf_str = String::from_utf8_lossy(&ssrf_bytes);
-        assert!(ssrf_str.contains("event: error"), "expected SSRF error event: {}", ssrf_str);
+        // A metadata host is not a free destination, so the spend gate refuses
+        // it before the stream starts (#101); either way nothing is streamed.
+        assert!(
+            ssrf_str.contains("event: error") || ssrf_str.contains("spend_refused"),
+            "expected SSRF refusal: {}",
+            ssrf_str
+        );
+        assert!(!ssrf_str.contains("event: delta"), "SSRF endpoint streamed: {}", ssrf_str);
 
         // Workspace canary token is blocked on streaming endpoint too
         let canary = app

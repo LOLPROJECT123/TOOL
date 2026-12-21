@@ -523,10 +523,34 @@ impl Database {
                 params![Utc::now().to_rfc3339()],
             )?;
         }
+        // #27: sandbox approval hashes include the workspace HEAD
+        // ("approval-v3"). A sandbox approval still pending from before can
+        // never match a v3 hash, so on upgrade it is expired (ask again)
+        // instead of lingering as an approvable card. Other approvals
+        // (egress, OpenSpec, playbooks) keep their own hashes and stay.
+        let has_head: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'workspace_head'")?
+            .exists([])?;
+        if !has_head {
+            conn.execute_batch(
+                "ALTER TABLE approvals ADD COLUMN workspace_head TEXT;
+                 UPDATE approvals SET status = 'expired'
+                  WHERE status = 'pending' AND action_hash IS NOT NULL AND (
+                        workspace IS NOT NULL
+                     OR action_summary LIKE 'shell\\_exec (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_read (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_write (%' ESCAPE '\\'
+                     OR action_summary LIKE 'network\\_fetch (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_edit (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_search (%' ESCAPE '\\');",
+            )?;
+        }
         crate::principal::migrate(&conn)?;
         crate::worktrees::agent_lifecycle::migrate(&conn)?;
         crate::workspace_collab::openspec::migrate(&conn)?;
         model_files::migrate(&conn)?;
+        // Spend gate, price rows, utility slots, verified runs (#71).
+        crate::spend::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [
@@ -981,16 +1005,6 @@ impl Database {
             ],
         )?;
         Ok(())
-    }
-
-    pub fn sum_provider_spend(&self, provider: &str) -> Result<f64> {
-        let conn = self.conn.lock().unwrap();
-        let total: f64 = conn.query_row(
-            "SELECT COALESCE(SUM(est_cost_usd), 0.0) FROM usage_ledger WHERE provider = ?1",
-            params![provider],
-            |row| row.get(0),
-        )?;
-        Ok(total)
     }
 
     pub fn list_usage(&self, session_id: Option<&str>) -> Result<Vec<UsageRecord>> {
@@ -1581,6 +1595,13 @@ impl Database {
     pub fn set_approval_workspace(&self, id: &str, workspace: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("UPDATE approvals SET workspace = ?1 WHERE id = ?2", params![workspace, id])?;
+        Ok(())
+    }
+
+    /// Record the workspace HEAD marker a sandbox approval's hash covers (#27).
+    pub fn set_approval_head(&self, id: &str, head: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE approvals SET workspace_head = ?1 WHERE id = ?2", params![head, id])?;
         Ok(())
     }
 

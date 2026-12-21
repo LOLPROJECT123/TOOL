@@ -21,7 +21,9 @@
 #   - the home is writable in workspace_write, not in read_only; a folder
 #     outside workspace and home can be neither read nor written
 #   - background commands through the real router: stop really ends the
-#     process (pgrep), GateLog outcome, session isolation
+#     process (pgrep), GateLog outcome, session isolation; approvals bound
+#     to the workspace HEAD (#27), spawn/stop charged to the call budget,
+#     a helper stays in its parent's fork and session
 #
 # NOTE: these tests were written on Windows and have NEVER been compiled or
 # run on Linux or macOS. Compile errors or failures here are real findings;
@@ -96,7 +98,7 @@ run_filter() {
 }
 
 run_filter "unix sandbox evidence" "sandbox::tests::run_opts::unix::" 7
-run_filter "background commands via the router" "sandbox::lifecycle::tests::" 20
+run_filter "background commands via the router" "sandbox::lifecycle::tests::" 29
 run_filter "GateLog" "sandbox::tests::gatelog::" 6
 
 say ""

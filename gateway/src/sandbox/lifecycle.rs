@@ -25,9 +25,9 @@
 //! an error is logged; the row stays `intent` (unknown on replay).
 
 use super::{
-    active_sandbox_tier, agent_home_dir, approval_action_hash, authorize, finish_journal, persisted_command, redact_persisted,
+    active_sandbox_tier, agent_home_dir, approval_action_hash_at, authorize, finish_journal, persisted_command, redact_persisted,
     GATELOG_UNRECORDED_NOTE,
-    run_isolated_opts, validate_command_args_confined, validate_run_env, Authz, BgCommand, OutputTail, RunOptions,
+    run_isolated_opts, validate_command_args_confined, validate_run_env, workspace_head_or_refuse, Authz, BgCommand, OutputTail, RunOptions,
     SandboxMode, SandboxTierInfo, ToolExecRequest, ApprovalPolicy,
 };
 use crate::db::Database;
@@ -583,11 +583,29 @@ pub(crate) async fn spawn(
         return err(StatusCode::TOO_MANY_REQUESTS, format!("{} Nothing was run.", e));
     }
 
-    let action_hash = approval_action_hash(&req, ws);
     let audit_cmd = persisted_command(&req);
     let mode_str = format!("{:?}", req.sandbox_mode);
+    // #27: same HEAD binding as /api/sandbox/exec. HEAD is read once; the
+    // approval check and the GateLog key both use it, so a commit made after
+    // the owner approved makes the approval not match and nothing starts.
+    let head = match workspace_head_or_refuse(db, ws, &req, &audit_cmd, &mode_str, &tier) {
+        Ok(Ok(h)) => h,
+        Ok(Err(r)) => {
+            mgr.release(&id);
+            let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                o.insert("note".into(), Value::String(NO_NETWORK_NOTE.into()));
+            }
+            return (StatusCode::OK, v);
+        }
+        Err(e) => {
+            mgr.release(&id);
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    };
+    let action_hash = approval_action_hash_at(&req, ws, &head.hash_marker());
     let (approved_id, approver) =
-        match authorize(db, ws, &req, &action_hash, &audit_cmd, &mode_str, &tier, body.approval_id.as_deref()) {
+        match authorize(db, ws, &req, &head, &audit_cmd, &mode_str, &tier, body.approval_id.as_deref()) {
             Ok(Authz::Allowed { approved_id, approver }) => (approved_id, approver),
             Ok(Authz::Refused(r)) => {
                 mgr.release(&id);

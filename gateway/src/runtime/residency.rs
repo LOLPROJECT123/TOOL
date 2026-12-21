@@ -150,6 +150,7 @@ impl WarmResidencyManager {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(800))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| format!("HTTP client error: {}", e))?;
 

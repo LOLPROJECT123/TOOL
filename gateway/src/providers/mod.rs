@@ -62,6 +62,10 @@ pub struct GenerationMetrics {
     pub cost_source: String, // reported | estimated
     pub residency: String,   // Local | Fleet | Self-hosted | Third-party API
     pub warm_start: bool,
+    /// True only when the provider reported both prompt and output token
+    /// counts. Spend settlement keeps the full reservation when false (#71).
+    #[serde(default)]
+    pub usage_reported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +236,77 @@ fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
+/// HTTP client for every user-supplied endpoint (local engines, LAN or
+/// remote `openai_compat`, and any vendor base URL the user overrode). No
+/// proxy, environment or system (HTTP_PROXY would carry Local Only data off
+/// the machine and see the BYOK key), and no redirects (a 30x would send the
+/// body and key to a host `validate_endpoint` never checked). Build failure
+/// is an error; there is no fallback client.
+pub fn endpoint_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|e| anyhow!("Could not set up the HTTP client: {}", e.without_url()))
+}
+
+pub const OPENAI_BASE: &str = "https://api.openai.com/v1";
+pub const OPENROUTER_BASE: &str = "https://openrouter.ai/api/v1";
+pub const OPENCODE_BASE: &str = "https://opencode.ai/zen/v1";
+pub const DEEPSEEK_BASE: &str = "https://api.deepseek.com/v1";
+pub const MINIMAX_BASE: &str = "https://api.minimax.io/v1";
+pub const QWEN_BASE: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+pub const BEDROCK_BASE: &str = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1";
+pub const AZURE_FOUNDRY_BASE: &str = "https://models.inference.ai.azure.com";
+pub const DATABRICKS_BASE: &str = "https://adb-gateway.azuredatabricks.net/serving-endpoints";
+
+/// Only these fixed vendor URLs use `shared_http_client` (which keeps the
+/// system proxy and reqwest's default redirect policy). Any other base URL
+/// came from the user and gets `endpoint_http_client`.
+pub fn is_fixed_vendor_base(base_url: &str) -> bool {
+    matches!(
+        base_url,
+        OPENAI_BASE
+            | OPENROUTER_BASE
+            | OPENCODE_BASE
+            | DEEPSEEK_BASE
+            | MINIMAX_BASE
+            | QWEN_BASE
+            | BEDROCK_BASE
+            | AZURE_FOUNDRY_BASE
+            | DATABRICKS_BASE
+    )
+}
+
+/// Upstream error text is shown to the user and kept in the audit log. A
+/// provider (or a hostile endpoint) can echo the request back, including
+/// the Authorization header: remove the key, any `Bearer` token, anything
+/// the egress redactor recognizes, and cap the length.
+pub fn scrub_upstream_error(msg: &str, api_key: &str) -> String {
+    let mut s = msg.to_string();
+    let key = api_key.trim();
+    if !key.is_empty() {
+        s = s.replace(key, "[REDACTED]");
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.to_ascii_lowercase().find("bearer ") {
+        out.push_str(&rest[..i + 7]);
+        let after = &rest[i + 7..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+            .unwrap_or(after.len());
+        if end > 0 {
+            out.push_str("[REDACTED]");
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    let (red, _) = crate::egress::redact_secrets_and_pii(&out);
+    red.chars().take(300).collect()
+}
+
 /// Plain-language adaptive-depth system prompt prefix (stable prefix first for KV/prompt cache hits).
 pub fn explanation_system_prompt(level: &str) -> &'static str {
     match level {
@@ -250,81 +325,264 @@ pub fn approx_tokens(text: &str) -> i64 {
 
 
 /// Host classification for endpoint validation.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostClass {
     Loopback,
     PrivateLan,
     Mesh, // CGNAT 100.64/10 (Tailscale/Headscale-style mesh addressing)
     Metadata, // cloud metadata / link-local: ALWAYS blocked
+    /// Not a usable destination: unspecified (0.0.0.0/8, ::), multicast,
+    /// broadcast, reserved, or a translated IPv6 address (NAT64, 6to4,
+    /// Teredo, IPv4-compatible) that does not plainly name a public host.
+    /// ALWAYS blocked.
+    Unusable,
     Public,
-    LocalName, // localhost / *.local (mDNS)
+    LocalName, // localhost / *.localhost / *.local (mDNS)
     UnknownName,
 }
 
+/// AWS IMDS over IPv6 (fd00:ec2::254), compared as an address, so every
+/// spelling (`fd00:0ec2:0:0:0:0:0:254`, upper case, ...) matches.
+const AWS_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// GCP metadata over IPv6 (fd20:ce::254; `metadata.google.internal` resolves to
+/// it on IPv6), compared as an address like `AWS_IMDS_V6`.
+const GCP_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254);
+
+/// Classify a host the way the sending client will connect to it. Addresses
+/// are parsed (never string-matched): a bracketed or bare IPv6, dotted IPv4,
+/// and the numeric IPv4 forms reqwest's URL parser accepts (`0xa9fea9fe`,
+/// `2852039166`, `0251.0376.0251.0376`) all normalize first. Names are
+/// lowercased and IDNA-normalized by the same parser; trailing dots are the
+/// same DNS name.
 pub fn classify_host(host: &str) -> HostClass {
-    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_lowercase();
-    if h == "localhost" || h.ends_with(".local") {
+    let h = host.trim();
+    let bare = h.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(h);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return classify_ip(ip);
+    }
+    // Anything that would change the authority if put in a URL is not a host.
+    if h.is_empty()
+        || h.contains(|c: char| matches!(c, '/' | '\\' | '?' | '#' | '@') || c.is_whitespace() || c.is_control())
+    {
+        return HostClass::UnknownName;
+    }
+    let Some(normalized) = reqwest::Url::parse(&format!("http://{}/", h))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    else {
+        return HostClass::UnknownName;
+    };
+    let n = normalized.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = n.parse::<std::net::IpAddr>() {
+        return classify_ip(ip);
+    }
+    classify_name(n)
+}
+
+fn classify_name(name: &str) -> HostClass {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    if n.is_empty() {
+        return HostClass::Unusable;
+    }
+    if n == "localhost" || n.ends_with(".localhost") || n.ends_with(".local") {
         return HostClass::LocalName;
     }
-    if h == "metadata.google.internal" || h == "metadata" || h == "instance-data" {
+    if matches!(
+        n.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data" | "instance-data.ec2.internal"
+    ) {
         return HostClass::Metadata;
-    }
-    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
-        let o = ip.octets();
-        if ip.is_loopback() {
-            return HostClass::Loopback;
-        }
-        if ip.is_link_local() || o == [100, 100, 100, 200] {
-            return HostClass::Metadata;
-        }
-        if ip.is_private() {
-            return HostClass::PrivateLan;
-        }
-        if o[0] == 100 && (64..=127).contains(&o[1]) {
-            return HostClass::Mesh;
-        }
-        return HostClass::Public;
-    }
-    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
-        if ip.is_loopback() {
-            return HostClass::Loopback;
-        }
-        let seg = ip.segments();
-        if (seg[0] & 0xffc0) == 0xfe80 || h == "fd00:ec2::254" {
-            return HostClass::Metadata;
-        }
-        if (seg[0] & 0xfe00) == 0xfc00 {
-            return HostClass::PrivateLan;
-        }
-        return HostClass::Public;
     }
     HostClass::UnknownName
 }
 
+/// Classify an address. Public under translation (NAT64 / 6to4 / IPv4-
+/// compatible) only when the embedded IPv4 is public; embedded metadata stays
+/// metadata; anything else embedded is `Unusable` (fail closed).
+pub fn classify_ip(ip: std::net::IpAddr) -> HostClass {
+    match ip {
+        std::net::IpAddr::V4(v4) => classify_v4(v4),
+        std::net::IpAddr::V6(v6) => classify_v6(v6),
+    }
+}
+
+fn classify_v4(ip: std::net::Ipv4Addr) -> HostClass {
+    let o = ip.octets();
+    if o[0] == 0 {
+        return HostClass::Unusable; // 0.0.0.0/8 "this network"; 0.0.0.0 reaches loopback on Linux/macOS
+    }
+    if ip.is_loopback() {
+        return HostClass::Loopback;
+    }
+    if ip.is_link_local() || o == [100, 100, 100, 200] {
+        return HostClass::Metadata;
+    }
+    if ip.is_private() {
+        return HostClass::PrivateLan;
+    }
+    if o[0] == 100 && (o[1] & 0xc0) == 64 {
+        return HostClass::Mesh;
+    }
+    if o[0] >= 224 {
+        return HostClass::Unusable; // multicast, reserved, broadcast
+    }
+    HostClass::Public
+}
+
+fn embedded_v4(v4: std::net::Ipv4Addr) -> HostClass {
+    match classify_v4(v4) {
+        HostClass::Public => HostClass::Public,
+        HostClass::Metadata => HostClass::Metadata,
+        _ => HostClass::Unusable,
+    }
+}
+
+fn classify_v6(ip: std::net::Ipv6Addr) -> HostClass {
+    let s = ip.segments();
+    let low_v4 = || std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    if ip.is_unspecified() {
+        return HostClass::Unusable;
+    }
+    if ip.is_loopback() {
+        return HostClass::Loopback;
+    }
+    if ip == AWS_IMDS_V6 || ip == GCP_IMDS_V6 {
+        return HostClass::Metadata;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d): the socket connects to that IPv4 address.
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return classify_v4(v4);
+    }
+    // IPv4-compatible (::a.b.c.d, deprecated).
+    if s[..6].iter().all(|&x| x == 0) {
+        return embedded_v4(low_v4());
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052).
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
+        return embedded_v4(low_v4());
+    }
+    // Local-use NAT64 64:ff9b:1::/48 (RFC 8215) and any other 64:ff9b::/32
+    // layout: the embedding depends on the operator's prefix length.
+    if s[0] == 0x64 && s[1] == 0xff9b {
+        return HostClass::Unusable;
+    }
+    // 6to4 2002:AABB:CCDD::/48 embeds IPv4 AA.BB.CC.DD.
+    if s[0] == 0x2002 {
+        return embedded_v4(std::net::Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
+    }
+    // Teredo 2001::/32 (embedded addresses are obfuscated).
+    if s[0] == 0x2001 && s[1] == 0 {
+        return HostClass::Unusable;
+    }
+    if (s[0] & 0xff00) == 0xff00 {
+        return HostClass::Unusable; // multicast
+    }
+    if (s[0] & 0xffc0) == 0xfe80 {
+        return HostClass::Metadata; // link-local
+    }
+    if (s[0] & 0xffc0) == 0xfec0 || (s[0] & 0xfe00) == 0xfc00 {
+        return HostClass::PrivateLan; // site-local (deprecated) / ULA
+    }
+    HostClass::Public
+}
+
+/// What an endpoint may be shown as in errors, logs and audit: scheme, host
+/// and port only. Never userinfo, path, query or fragment (any of them can
+/// carry a key), and nothing at all when it does not parse.
+pub fn endpoint_for_display(url: &str) -> String {
+    match reqwest::Url::parse(url.trim()) {
+        Ok(u) if u.host_str().is_some_and(|h| !h.is_empty()) => {
+            let host = u.host_str().unwrap_or_default();
+            match u.port() {
+                Some(p) => format!("{}://{}:{}", u.scheme(), host, p),
+                None => format!("{}://{}", u.scheme(), host),
+            }
+        }
+        _ => "(endpoint not shown)".to_string(),
+    }
+}
+
+/// The authority as typed: the text after a literal `{scheme}://` (any case)
+/// up to the first '/'. `None` when the input does not start that way or a
+/// third slash or a backslash follows (`http:///@host`, `http:/@host`): the
+/// URL parser skips those, so the typed text and the parsed host would
+/// differ. Used to refuse any '@' (credentials, even empty: `http://@host`).
+fn raw_authority<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix_len = scheme.len() + 3;
+    let prefix = url.get(..prefix_len)?;
+    if !prefix.eq_ignore_ascii_case(&format!("{}://", scheme)) {
+        return None;
+    }
+    let rest = &url[prefix_len..];
+    if rest.starts_with('/') || rest.starts_with('\\') {
+        return None;
+    }
+    Some(rest.split('/').next().unwrap_or(""))
+}
+
+/// Parse an endpoint the way `validate_endpoint` accepts it: refuses '?',
+/// '#', '\', whitespace, control characters, any '@' before the host, and
+/// schemes other than http(s). The returned URL has a non-empty host.
+/// Errors show the endpoint only as `endpoint_for_display`.
+pub fn parse_endpoint(url: &str) -> Result<reqwest::Url> {
+    let shown = endpoint_for_display(url);
+    // The host is taken from the parser reqwest sends with. Characters that
+    // parser treats as authority ends or silently drops are refused outright,
+    // so the string a user sees and the host data goes to cannot differ.
+    if url.contains(|c: char| matches!(c, '?' | '#' | '\\') || c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!(
+            "Endpoint {} must not contain '?', '#', '\\', spaces or control characters.",
+            shown
+        ));
+    }
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| anyhow!("Endpoint {} must be an http(s) URL.", shown))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(anyhow!("Endpoint {} must use http or https.", shown));
+    }
+    // Any '@' in the authority, even with nothing before it (http://@host,
+    // http://:@host): the parser drops empty userinfo, so check the raw text.
+    // The text must start with exactly `{scheme}://`, so the raw authority is
+    // the one the parser used.
+    let scheme = parsed.scheme();
+    let Some(authority) = raw_authority(url, scheme) else {
+        return Err(anyhow!("Endpoint {} must start with {}:// followed by the host.", shown, scheme));
+    };
+    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!(
+            "Endpoint {} must not contain a user name, password or '@' before the host.",
+            shown
+        ));
+    }
+    if parsed.host_str().map_or(true, str::is_empty) {
+        return Err(anyhow!("Endpoint {} has no host.", shown));
+    }
+    Ok(parsed)
+}
+
 /// Validate a provider endpoint URL before any data is sent to it.
-/// - Cloud-metadata / link-local destinations are always blocked (SSRF).
+/// - Cloud-metadata / link-local and unusable destinations are always blocked (SSRF).
 /// - Local providers under Local Only must resolve to loopback / private LAN /
 ///   mesh / mDNS names — a public URL cannot masquerade as "local".
 /// - Known third-party providers must use https to a public host (an endpoint
 ///   override pointing at loopback/LAN would leak the BYOK key inward).
 /// Custom OpenAI-compatible endpoints may be LAN/self-hosted (still never metadata).
+/// Error messages show the endpoint only as `endpoint_for_display`.
 pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<()> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| anyhow!("Endpoint '{}' must be an http(s) URL.", url))?;
-    if scheme != "http" && scheme != "https" {
-        return Err(anyhow!("Endpoint '{}' must use http or https.", url));
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.contains('@') {
-        return Err(anyhow!("Endpoint '{}' must not embed credentials.", url));
-    }
-    let host = crate::auth::url_host(url)
-        .ok_or_else(|| anyhow!("Endpoint '{}' has no host.", url))?;
-    let class = classify_host(&host);
+    let parsed = parse_endpoint(url)?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or_default();
+    let class = classify_host(host);
     if class == HostClass::Metadata {
         return Err(anyhow!(
             "Blocked: endpoint host '{}' is a cloud-metadata/link-local address.",
+            host
+        ));
+    }
+    if class == HostClass::Unusable {
+        return Err(anyhow!(
+            "Blocked: endpoint host '{}' is not a usable destination (unspecified, multicast, broadcast, reserved, or a translated address that hides a private one).",
             host
         ));
     }
@@ -394,13 +652,112 @@ pub struct CompletionOutcome {
     pub reasoning: Option<replay::ReasoningRecord>,
 }
 
+/// The output-token limit actually sent upstream (every provider path asks
+/// for at least 512). The spend gate reserves against this number.
+pub fn effective_max_tokens(req: &GenerationRequest) -> u32 {
+    req.max_tokens.max(512)
+}
+
+/// Default base URL of a local OpenAI-compatible engine.
+pub fn default_local_endpoint(provider: &str) -> Option<String> {
+    Some(match provider {
+        "ollama" => "http://127.0.0.1:11434/v1".into(),
+        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
+        "vllm" => "http://127.0.0.1:8000/v1".into(),
+        "llamacpp" => "http://127.0.0.1:8080/v1".into(),
+        "basalt" => std::env::var("BASALT_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
+        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
+        _ => return None,
+    })
+}
+
+/// Local OpenAI-compatible engine labels (sent over HTTP to an engine).
+pub fn is_local_engine(provider: &str) -> bool {
+    matches!(provider, "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude")
+}
+
+/// Where a request's data goes, decided by the destination host — never by
+/// the provider label. Paid/free, residency and the "$0" label all come
+/// from this one function (#101 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// Answered inside the gateway (`local_builtin` and other in-process labels).
+    InProcess,
+    /// Loopback: this computer.
+    ThisComputer,
+    /// Private LAN, mesh (100.64/10) or an mDNS / `.localhost` name.
+    LocalNetwork,
+    /// Anything else, including names we cannot place and endpoints that do
+    /// not parse cleanly (fail closed): billed as a third-party API.
+    Internet,
+}
+
+impl Destination {
+    pub fn is_paid(self) -> bool {
+        self == Destination::Internet
+    }
+    /// The `residency` label used in responses, the usage ledger and the UI.
+    pub fn residency(self) -> &'static str {
+        match self {
+            Destination::InProcess | Destination::ThisComputer => "Local",
+            Destination::LocalNetwork => "Self-hosted",
+            Destination::Internet => "Third-party API",
+        }
+    }
+}
+
+/// The destination of `provider` with `endpoint` (empty = the provider's
+/// default). Uses `validate_endpoint`'s parser and `classify_host`; there is
+/// no second classifier.
+pub fn destination(provider: &str, endpoint: Option<&str>) -> Destination {
+    let endpoint = endpoint.map(str::trim).filter(|e| !e.is_empty());
+    let base = if is_local_engine(provider) {
+        match endpoint.map(str::to_string).or_else(|| default_local_endpoint(provider)) {
+            Some(b) => b,
+            None => return Destination::Internet,
+        }
+    } else if is_third_party_api(provider) {
+        match endpoint {
+            Some(e) => e.to_string(),
+            // A vendor's own URL (openai_compat has none: fail closed).
+            None => return Destination::Internet,
+        }
+    } else {
+        // In-process: dispatch never sends these anywhere.
+        return Destination::InProcess;
+    };
+    let Ok(parsed) = parse_endpoint(&base) else {
+        return Destination::Internet;
+    };
+    match parsed.host_str().map(classify_host) {
+        Some(HostClass::Loopback) => Destination::ThisComputer,
+        Some(HostClass::PrivateLan | HostClass::Mesh | HostClass::LocalName) => Destination::LocalNetwork,
+        _ => Destination::Internet,
+    }
+}
+
+/// Set `residency` from the destination, and for a free destination the
+/// cost to $0 (`cost_source: "free_destination"`), so the reply, the usage
+/// ledger and the UI agree with the spend gate.
+pub fn label_destination(req: &GenerationRequest, metrics: &mut GenerationMetrics) {
+    let d = destination(&req.provider, req.endpoint.as_deref());
+    metrics.residency = d.residency().into();
+    if !d.is_paid() {
+        metrics.est_cost_usd = 0.0;
+        metrics.cost_source = "free_destination".into();
+    }
+}
+
+/// Every call needs a `spend::Permit` for exactly this request (#71), so a
+/// caller that skipped the spend gate does not compile.
 pub async fn generate_completion(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<GenerationResponse> {
-    generate_completion_with_replay(req, &replay::ReplayHistory::default(), vault, warm_start, cold_load_ms)
+    generate_completion_with_replay(req, permit, &replay::ReplayHistory::default(), vault, warm_start, cold_load_ms)
         .await
         .map(|o| o.response)
 }
@@ -410,12 +767,13 @@ pub async fn generate_completion(
 /// returns the reasoning of this turn for storage.
 pub async fn generate_completion_with_replay(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    dispatch(req, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
+    dispatch(req, permit, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
 }
 
 /// Session chat (#68): like `generate_completion_with_replay`, plus Claude
@@ -425,12 +783,13 @@ pub async fn generate_completion_with_replay(
 pub async fn generate_session_completion(
     session_id: &str,
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    let (mut outcome, fp) = dispatch(req, history, true, vault, warm_start, cold_load_ms).await?;
+    let (mut outcome, fp) = dispatch(req, permit, history, true, vault, warm_start, cold_load_ms).await?;
     if let Some(fp) = fp {
         outcome.response.metrics.prefix = Some(prefix::observe(session_id, fp));
     }
@@ -439,14 +798,53 @@ pub async fn generate_session_completion(
 
 type Sent = (CompletionOutcome, Option<prefix::Fingerprint>);
 
+/// Test seam: send a paid OpenAI-compatible provider's calls for one model
+/// id to a loopback mock instead of the real API. Test builds only.
+#[cfg(test)]
+pub(crate) fn set_test_base_url(model_id: &str, base: Option<String>) {
+    let mut m = test_base_urls().lock().unwrap();
+    match base {
+        Some(b) => {
+            m.insert(model_id.to_string(), b);
+        }
+        None => {
+            m.remove(model_id);
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_base_urls() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn remote_base<'a>(req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
+    match test_base_urls().lock().unwrap().get(&req.model_id) {
+        Some(b) => std::borrow::Cow::Owned(b.clone()),
+        None => std::borrow::Cow::Borrowed(default),
+    }
+}
+
+#[cfg(not(test))]
+fn remote_base<'a>(_req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
+    std::borrow::Cow::Borrowed(default)
+}
+
 async fn dispatch(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     session_cache: bool,
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<Sent> {
+    // Spend gate (#71): claim the permit (one call per permit) and check it
+    // was reserved for exactly this provider, model, endpoint and output limit.
+    permit.claim(req)?;
+
     // Hard privacy-class gate: local_only workspaces NEVER route to third-party APIs
     if req.privacy_class == "local_only" && is_third_party_api(&req.provider) {
         return Err(anyhow!(
@@ -464,7 +862,19 @@ async fn dispatch(
     let redacted = egress_gate(req)?;
     let req = &redacted;
 
-    match req.provider.as_str() {
+    // A paid provider without a key fails here, before the permit counts
+    // the call as sent (so its reservation is released, not kept).
+    if is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none() {
+        return Err(anyhow!(
+            "{} API key not configured. Add your BYOK key in Settings -> Providers.",
+            req.provider
+        ));
+    }
+    // The reservation must cover the body actually sent (#101 review).
+    permit.check_input_bound(body_token_bound(req, history))?;
+    permit.mark_sent();
+
+    let mut sent = match req.provider.as_str() {
         "claude" => call_anthropic_claude(req, history, session_cache, vault, warm_start, cold_load_ms).await,
         "gemini" => call_google_gemini(req, vault, warm_start, cold_load_ms).await,
         "openai" => {
@@ -472,7 +882,7 @@ async fn dispatch(
                 req,
                 vault,
                 "openai",
-                "https://api.openai.com/v1",
+                OPENAI_BASE,
                 warm_start,
                 cold_load_ms,
             )
@@ -483,7 +893,7 @@ async fn dispatch(
                 req,
                 vault,
                 "openrouter",
-                "https://openrouter.ai/api/v1",
+                OPENROUTER_BASE,
                 warm_start,
                 cold_load_ms,
             )
@@ -494,7 +904,7 @@ async fn dispatch(
                 .endpoint
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://opencode.ai/zen/v1");
+                .unwrap_or(OPENCODE_BASE);
             call_remote_openai_compat(req, vault, "opencode", base, warm_start, cold_load_ms).await
         }
         "deepseek" => {
@@ -502,7 +912,7 @@ async fn dispatch(
                 .endpoint
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://api.deepseek.com/v1");
+                .unwrap_or(DEEPSEEK_BASE);
             call_remote_openai_compat(req, vault, "deepseek", base, warm_start, cold_load_ms).await
         }
         "minimax" => {
@@ -510,7 +920,7 @@ async fn dispatch(
                 .endpoint
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://api.minimax.io/v1");
+                .unwrap_or(MINIMAX_BASE);
             call_remote_openai_compat(req, vault, "minimax", base, warm_start, cold_load_ms).await
         }
         "qwen" => {
@@ -518,14 +928,14 @@ async fn dispatch(
                 .endpoint
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+                .unwrap_or(QWEN_BASE);
             call_remote_openai_compat(req, vault, "qwen", base, warm_start, cold_load_ms).await
         }
         "bedrock" | "azure_foundry" | "databricks" => {
             let default_base = match req.provider.as_str() {
-                "bedrock" => "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
-                "azure_foundry" => "https://models.inference.ai.azure.com",
-                _ => "https://adb-gateway.azuredatabricks.net/serving-endpoints",
+                "bedrock" => BEDROCK_BASE,
+                "azure_foundry" => AZURE_FOUNDRY_BASE,
+                _ => DATABRICKS_BASE,
             };
             let base = req
                 .endpoint
@@ -549,7 +959,38 @@ async fn dispatch(
         _ => call_local_builtin(req, warm_start, cold_load_ms)
             .await
             .map(|response| (CompletionOutcome { response, reasoning: None }, Some(openai_fingerprint(req)))),
+    }?;
+    label_destination(req, &mut sent.0.response.metrics);
+    Ok(sent)
+}
+
+/// Prompt-token upper bound of the body `dispatch` would send for `req`
+/// (egress-redacted, with the reasoning `history` would replay).
+pub fn input_token_bound(req: &GenerationRequest, history: &replay::ReplayHistory) -> i64 {
+    match egress_gate(req) {
+        Ok(redacted) => body_token_bound(&redacted, history),
+        // The call will be refused by the same gate; bound the raw request.
+        Err(_) => body_token_bound(req, history),
     }
+}
+
+/// One token per 2 bytes of the serialized body: no tokenizer packs more
+/// than 2 bytes into a token on average for English, code or CJK (UTF-8
+/// CJK is 3 bytes per character and at least 1 token per 1–2 characters),
+/// plus a few tokens of framing per message. `req` is already redacted.
+fn body_token_bound(req: &GenerationRequest, history: &replay::ReplayHistory) -> i64 {
+    let body = match req.provider.as_str() {
+        // The larger (session) Anthropic body, replayed thinking included.
+        "claude" => anthropic_session_body(req, history).0,
+        "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
+            serde_json::json!({ "model": req.model_id, "messages": local_openai_messages(req) })
+        }
+        // Gemini's body carries the same text as the OpenAI shape with a
+        // few bytes more framing per message, covered by the slack below.
+        _ => serde_json::json!({ "model": req.model_id, "messages": openai_messages(req) }),
+    };
+    let bytes = serde_json::to_vec(&body).map(|v| v.len() as i64).unwrap_or(i64::MAX / 4);
+    (bytes + 1) / 2 + 8 * (req.messages.len() as i64 + 2)
 }
 
 /// Build the Anthropic request body. `req` is the already-redacted request;
@@ -560,7 +1001,7 @@ pub(crate) fn anthropic_body(req: &GenerationRequest, history: &replay::ReplayHi
     let chosen = replay::select_replay(&req.messages, history, &target);
     let body = serde_json::json!({
         "model": req.model_id,
-        "max_tokens": req.max_tokens.max(512),
+        "max_tokens": effective_max_tokens(req),
         "system": system,
         "messages": replay::anthropic_messages(&req.messages, &chosen)
     });
@@ -645,6 +1086,82 @@ pub fn plan_local_stream(req: &GenerationRequest) -> Result<LocalStreamPlan> {
     Ok(LocalStreamPlan { fingerprint, messages, approx_input_tokens })
 }
 
+/// Result of `start_local_stream`.
+pub enum LocalStreamStart {
+    /// The engine accepted the request (2xx); read `resp` as SSE.
+    Sent { resp: reqwest::Response, plan: LocalStreamPlan, start: Instant },
+    /// Refused by a local gate (egress, permit); nothing was sent.
+    Blocked(String),
+    /// Endpoint refused, engine unreachable or non-2xx.
+    Failed(anyhow::Error),
+}
+
+/// The streamed local-engine call (chat stream). Same gates as `dispatch`:
+/// the permit is claimed first (single use, bound to this provider, model,
+/// endpoint and output limit), the endpoint validated, the body redacted
+/// and bounded, and the request sent with `endpoint_http_client`.
+pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::Permit) -> LocalStreamStart {
+    if let Err(e) = permit.claim(req) {
+        return LocalStreamStart::Blocked(e.to_string());
+    }
+    let Some(ep) = req
+        .endpoint
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| default_local_endpoint(&req.provider))
+    else {
+        return LocalStreamStart::Failed(anyhow!("'{}' has no local engine address.", req.provider));
+    };
+    if let Err(e) = validate_endpoint(&req.provider, &ep, req.privacy_class == "local_only") {
+        return LocalStreamStart::Failed(e);
+    }
+    // Same egress gate and the same messages as the non-streamed path (#68).
+    let plan = match plan_local_stream(req) {
+        Ok(p) => p,
+        Err(e) => return LocalStreamStart::Blocked(e.to_string()),
+    };
+    if let Err(e) = permit.check_input_bound(input_token_bound(req, &replay::ReplayHistory::default())) {
+        return LocalStreamStart::Blocked(e.to_string());
+    }
+    let client = match endpoint_http_client(Duration::from_secs(90)) {
+        Ok(c) => c,
+        Err(e) => return LocalStreamStart::Blocked(e.to_string()),
+    };
+    let base = ep.trim_end_matches('/');
+    let url = if base.ends_with("/v1") {
+        format!("{}/chat/completions", base)
+    } else {
+        format!("{}/v1/chat/completions", base)
+    };
+    let start = Instant::now();
+    permit.mark_sent();
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": req.model_id,
+            "messages": plan.messages,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+            "stream": true
+        }))
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => LocalStreamStart::Sent { resp: r, plan, start },
+        // Failed BEFORE any delta was sent: an error (no silent double-generation).
+        Ok(r) => LocalStreamStart::Failed(anyhow!(
+            "Local streaming endpoint {} returned HTTP {}",
+            endpoint_for_display(&ep),
+            r.status()
+        )),
+        Err(e) => LocalStreamStart::Failed(anyhow!(
+            "Local streaming endpoint {} unreachable: {}",
+            endpoint_for_display(&ep),
+            e.without_url()
+        )),
+    }
+}
+
 /// Record a streamed session turn's prefix in its metrics.
 pub fn observe_session_prefix(session_id: &str, metrics: &mut GenerationMetrics, fp: prefix::Fingerprint) {
     metrics.prefix = Some(prefix::observe(session_id, fp));
@@ -693,9 +1210,9 @@ async fn call_anthropic_claude(
             .header("content-type", "application/json")
             .json(&body)
             .send()
-            .await?;
+            .await.map_err(reqwest::Error::without_url)?;
         let status = resp.status();
-        let json: serde_json::Value = resp.json().await?;
+        let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
         if status.is_success() {
             break json;
         }
@@ -708,7 +1225,7 @@ async fn call_anthropic_claude(
             body = build(&replay::ReplayHistory::default()).0;
             continue;
         }
-        return Err(anyhow!("Claude API error ({}): {}", status, msg));
+        return Err(anyhow!("Claude API error ({}): {}", status, scrub_upstream_error(&msg, &api_key)));
     };
     // Fingerprint the body that actually succeeded (after any retry).
     let fp = anthropic_fingerprint(req, &body);
@@ -752,6 +1269,7 @@ async fn call_anthropic_claude(
             cost_source: cost_source.into(),
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usage"]["input_tokens"].is_i64() && json["usage"]["output_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -792,25 +1310,25 @@ async fn call_google_gemini(
         },
         "contents": contents,
         "generationConfig": {
-            "maxOutputTokens": req.max_tokens.max(512)
+            "maxOutputTokens": effective_max_tokens(req)
         }
     });
 
     let resp = client
         .post(&url)
-        .header("x-goog-api-key", api_key)
+        .header("x-goog-api-key", &api_key)
         .header("content-type", "application/json")
         .json(&body)
         .send()
-        .await?;
+        .await.map_err(reqwest::Error::without_url)?;
 
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await?;
+    let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
     if !status.is_success() {
         let msg = json["error"]["message"]
             .as_str()
             .unwrap_or("Gemini API request failed");
-        return Err(anyhow!("Gemini API error ({}): {}", status, msg));
+        return Err(anyhow!("Gemini API error ({}): {}", status, scrub_upstream_error(msg, &api_key)));
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -883,35 +1401,10 @@ async fn call_google_gemini(
             cost_source: "reported_tokens_official_rate".into(),
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usageMetadata"]["promptTokenCount"].is_i64()
+                && json["usageMetadata"]["candidatesTokenCount"].is_i64(),
         },
     }}, Some(fp)))
-}
-
-pub fn provider_budget_cap_usd(provider: &str) -> Option<f64> {
-    let env_key = match provider {
-        "gemini" => "HARNESS_BUDGET_CAP_GEMINI",
-        "openrouter" => "HARNESS_BUDGET_CAP_OPENROUTER",
-        "claude" => "HARNESS_BUDGET_CAP_CLAUDE",
-        "openai" => "HARNESS_BUDGET_CAP_OPENAI",
-        "deepseek" => "HARNESS_BUDGET_CAP_DEEPSEEK",
-        "minimax" => "HARNESS_BUDGET_CAP_MINIMAX",
-        "qwen" => "HARNESS_BUDGET_CAP_QWEN",
-        "bedrock" => "HARNESS_BUDGET_CAP_BEDROCK",
-        "azure_foundry" => "HARNESS_BUDGET_CAP_AZURE_FOUNDRY",
-        "databricks" => "HARNESS_BUDGET_CAP_DATABRICKS",
-        "opencode" => "HARNESS_BUDGET_CAP_OPENCODE",
-        _ => return None,
-    };
-    if let Ok(v) = std::env::var(env_key) {
-        if let Ok(parsed) = v.trim().parse::<f64>() {
-            return if parsed > 0.0 { Some(parsed) } else { None };
-        }
-    }
-    // Default user-requested $5.00 hard cap for Gemini and OpenRouter
-    match provider {
-        "gemini" | "openrouter" => Some(5.0),
-        _ => None,
-    }
 }
 
 async fn call_remote_openai_compat(
@@ -929,12 +1422,19 @@ async fn call_remote_openai_compat(
         )
     })?;
 
+    let base_url = remote_base(req, base_url);
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let msgs = openai_messages(req);
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
-    let client = shared_http_client();
+    let owned;
+    let client = if is_fixed_vendor_base(&base_url) {
+        shared_http_client()
+    } else {
+        owned = endpoint_http_client(Duration::from_secs(90))?;
+        &owned
+    };
 
     let mut builder = client
         .post(&url)
@@ -953,7 +1453,7 @@ async fn call_remote_openai_compat(
         "model": req.model_id,
         "messages": msgs,
         "temperature": req.temperature,
-        "max_tokens": req.max_tokens.max(512),
+        "max_tokens": effective_max_tokens(req),
         "stream": false
     });
     if provider_id == "openrouter" {
@@ -963,15 +1463,15 @@ async fn call_remote_openai_compat(
     let resp = builder
         .json(&payload)
         .send()
-        .await?;
+        .await.map_err(reqwest::Error::without_url)?;
 
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await?;
+    let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
     if !status.is_success() {
         let msg = json["error"]["message"]
             .as_str()
             .unwrap_or("Remote OpenAI-compatible API request failed");
-        return Err(anyhow!("{} API error ({}): {}", provider_id, status, msg));
+        return Err(anyhow!("{} API error ({}): {}", provider_id, status, scrub_upstream_error(msg, &api_key)));
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1001,7 +1501,10 @@ async fn call_remote_openai_compat(
         None
     };
 
-    let (est_cost, cost_source) = if let Some(exact_cost) = json["usage"]["cost"].as_f64() {
+    // `usage.cost` is OpenRouter's billed figure; from any other endpoint it
+    // is just a number the server chose, so it is not trusted.
+    let billed = if provider_id == "openrouter" { json["usage"]["cost"].as_f64() } else { None };
+    let (est_cost, cost_source) = if let Some(exact_cost) = billed {
         (exact_cost, "openrouter_billed".to_string())
     } else if let Some(rates) = deepseek {
         (cache_usage::cost(&rates, &usage, out_tok), "reported_tokens_official_rate".to_string())
@@ -1055,6 +1558,7 @@ async fn call_remote_openai_compat(
             cost_source,
             residency: "Third-party API".into(),
             warm_start,
+            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1064,14 +1568,11 @@ async fn call_local_openai_compat(
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<Sent> {
-    let base = req.endpoint.clone().unwrap_or_else(|| match req.provider.as_str() {
-        "ollama" => "http://127.0.0.1:11434/v1".into(),
-        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
-        "vllm" => "http://127.0.0.1:8000/v1".into(),
-        "basalt" => std::env::var("BASALT_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
-        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
-        _ => "http://127.0.0.1:8080/v1".into(),
-    });
+    let base = req
+        .endpoint
+        .clone()
+        .or_else(|| default_local_endpoint(&req.provider))
+        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into());
     validate_endpoint(&req.provider, &base, req.privacy_class == "local_only")?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
@@ -1079,9 +1580,7 @@ async fn call_local_openai_compat(
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = endpoint_http_client(Duration::from_secs(120))?;
 
     let resp = client
         .post(&url)
@@ -1089,16 +1588,16 @@ async fn call_local_openai_compat(
             "model": req.model_id,
             "messages": msgs,
             "temperature": req.temperature,
-            "max_tokens": req.max_tokens.max(512),
+            "max_tokens": effective_max_tokens(req),
             "stream": false
         }))
         .send()
-        .await?;
+        .await.map_err(reqwest::Error::without_url)?;
 
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await?;
+    let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
     if !status.is_success() {
-        return Err(anyhow!("Local engine {} returned {}", url, status));
+        return Err(anyhow!("Local engine {} returned {}", endpoint_for_display(&base), status));
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1149,6 +1648,7 @@ async fn call_local_openai_compat(
             cost_source: "estimated".into(),
             residency: "Local".into(),
             warm_start,
+            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
     }}, Some(fp)))
 }
@@ -1219,6 +1719,7 @@ async fn call_local_builtin(
             cost_source: "estimated".into(),
             residency: "Local".into(),
             warm_start,
+            usage_reported: false,
         },
     })
 }
@@ -1247,9 +1748,423 @@ mod security_tests {
     fn third_party_endpoint_must_be_https_public() {
         assert!(validate_endpoint("openai", "http://api.openai.com/v1", false).is_err());
         assert!(validate_endpoint("openai", "https://127.0.0.1:9999/v1", false).is_err());
-        assert!(validate_endpoint("openai", "https://api.openai.com/v1", false).is_ok());
+        assert!(validate_endpoint("openai", OPENAI_BASE, false).is_ok());
         // Custom self-hosted endpoint on LAN is allowed (never metadata).
         assert!(validate_endpoint("openai_compat", "http://192.168.1.10:8000/v1", false).is_ok());
+    }
+
+    /// The host checked must be the host reqwest sends to. reqwest ends the
+    /// authority at '?', '#' and '\' too, so these all go to a public host.
+    #[test]
+    fn endpoint_host_is_the_host_reqwest_sends_to() {
+        for ep in [
+            "http://evil.example?.local",
+            "http://evil.example#.local",
+            "http://evil.example\\.local",
+            "https://paid.example\\v1\\chat#.local",
+            "http://127.0.0.1:11434/v1?x",
+            "http://127.0.0.1:11434/v1#x",
+            "http://127.0.0.1:11434/v1\n",
+            "http://127.0.0.1:11434/v1 ",
+            "http://127.0.0.1@evil.example/v1",
+            "http://evil.example:x@127.0.0.1/v1",
+            "http://",
+            "not a url",
+        ] {
+            assert!(validate_endpoint("ollama", ep, true).is_err(), "accepted {:?}", ep);
+        }
+        // Third-party: a '\' or '#' must not hide a local host from the BYOK check.
+        assert!(validate_endpoint("openai", "https://127.0.0.1\\@api.openai.com/v1", false).is_err());
+        assert!(validate_endpoint("openai", "https://api.openai.com#@127.0.0.1/v1", false).is_err());
+        // Numeric IPv4 forms are normalized by the sending parser: metadata stays blocked.
+        assert!(validate_endpoint("openai_compat", "http://0xa9fea9fe/latest", false).is_err());
+        assert!(validate_endpoint("openai_compat", "http://2852039166/latest", false).is_err());
+        // IPv4-mapped IPv6 is classified by its IPv4 address.
+        assert_eq!(classify_host("::ffff:169.254.169.254"), HostClass::Metadata);
+        assert_eq!(classify_host("[::ffff:127.0.0.1]"), HostClass::Loopback);
+        assert!(validate_endpoint("openai_compat", "http://[::ffff:169.254.169.254]/latest", false).is_err());
+        assert!(validate_endpoint("openai", "https://[::ffff:127.0.0.1]/v1", false).is_err());
+        assert!(validate_endpoint("ollama", "http://[::ffff:127.0.0.1]:11434/v1", true).is_ok());
+        // Trailing dot is the same name.
+        assert_eq!(classify_host("localhost."), HostClass::LocalName);
+        assert!(validate_endpoint("openai_compat", "http://metadata.google.internal./", false).is_err());
+        assert!(validate_endpoint("openai", "https://localhost./v1", false).is_err());
+        // Legit endpoints still pass.
+        assert!(validate_endpoint("ollama", "http://[::1]:11434/v1", true).is_ok());
+        assert!(validate_endpoint("ollama", "HTTP://LOCALHOST:11434/v1", true).is_ok());
+        assert_eq!(crate::auth::url_host("http://evil.example?.local").as_deref(), Some("evil.example"));
+        assert_eq!(crate::auth::url_host("https://paid.example\\v1#.local").as_deref(), Some("paid.example"));
+        assert_eq!(crate::auth::url_host("http://[::1]:7700").as_deref(), Some("::1"));
+    }
+
+    /// Local engines get Local Only data: a 307 from a LAN/loopback engine
+    /// must not forward the POST body to another host.
+    #[tokio::test]
+    async fn local_engine_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit2 = hit.clone();
+        tokio::spawn(async move {
+            if target.accept().await.is_ok() {
+                hit2.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let engine = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine_addr = engine.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = engine.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/v1/chat/completions\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                    target_addr
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let req = GenerationRequest {
+            provider: "ollama".into(),
+            model_id: "m".into(),
+            endpoint: Some(format!("http://{}/v1", engine_addr)),
+            privacy_class: "local_only".into(),
+            explanation_level: "Standard".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "private".into() }],
+            temperature: 0.0,
+            max_tokens: 16,
+            context_limit: 8192,
+        };
+        assert!(call_local_openai_compat(&req, true, 0.0).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "redirect was followed");
+    }
+
+    /// Addresses are classified after parsing, in every spelling.
+    #[test]
+    fn classify_host_parses_addresses() {
+        use HostClass::*;
+        for (h, want) in [
+            ("0.0.0.0", Unusable),
+            ("0.1.2.3", Unusable),
+            ("0", Unusable),
+            ("::", Unusable),
+            ("[::]", Unusable),
+            ("[0:0:0:0:0:0:0:0]", Unusable),
+            ("255.255.255.255", Unusable),
+            ("224.0.0.1", Unusable),
+            ("ff02::1", Unusable),
+            ("fec0::1", PrivateLan),
+            ("[FEC0::1]", PrivateLan),
+            ("fc00::1", PrivateLan),
+            ("64:ff9b::a9fe:a9fe", Metadata),
+            ("64:ff9b::169.254.169.254", Metadata),
+            ("[64:FF9B:0:0:0:0:A9FE:A9FE]", Metadata),
+            ("64:ff9b::7f00:1", Unusable),
+            ("64:ff9b::a00:1", Unusable),
+            ("64:ff9b::808:808", Public),
+            ("64:ff9b:1::a9fe:a9fe", Unusable),
+            ("2002:a9fe:a9fe::1", Metadata),
+            ("2002:a00:1::", Unusable),
+            ("2001:0:4136:e378::1", Unusable),
+            ("::169.254.169.254", Metadata),
+            ("::ffff:169.254.169.254", Metadata),
+            ("[::ffff:a9fe:a9fe]", Metadata),
+            ("[::ffff:127.0.0.1]", Loopback),
+            ("fd00:ec2::254", Metadata),
+            ("FD00:EC2::254", Metadata),
+            ("fd00:0ec2:0000:0000:0000:0000:0000:0254", Metadata),
+            ("[fd00:ec2:0::0:254]", Metadata),
+            ("fd00:ec2::253", PrivateLan),
+            ("fd20:ce::254", Metadata),
+            ("FD20:00CE:0:0:0:0:0:0254", Metadata),
+            ("[fd20:ce:0::0:254]", Metadata),
+            ("fd20:ce::253", PrivateLan),
+            ("fe80::1", Metadata),
+            ("foo.localhost", LocalName),
+            ("FOO.LOCALHOST.", LocalName),
+            ("localhost.", LocalName),
+            ("my-mac.local", LocalName),
+            ("metadata.google.internal.", Metadata),
+            ("METADATA.Google.Internal", Metadata),
+            ("0xa9fea9fe", Metadata),
+            ("2852039166", Metadata),
+            ("0251.0376.0251.0376", Metadata),
+            ("127.1", Loopback),
+            ("100.64.0.1", Mesh),
+            ("100.100.100.200", Metadata),
+            ("8.8.8.8", Public),
+            ("2606:4700::1111", Public),
+            ("evil.example", UnknownName),
+            ("evil.example/.local", UnknownName),
+            ("evil.example@.local", UnknownName),
+            ("evil.example@localhost", UnknownName),
+            ("", UnknownName),
+        ] {
+            assert_eq!(classify_host(h), want, "classify_host({:?})", h);
+        }
+    }
+
+    /// Every bad class is refused by both the Local Only check (local
+    /// provider) and the BYOK check (third-party provider), and the always-
+    /// blocked ones by openai_compat too.
+    #[test]
+    fn local_only_and_byok_refusals_fail_closed_for_each_class() {
+        for host in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "0",
+            "[::]",
+            "[ff02::1]",
+            "255.255.255.255",
+            "[64:ff9b::a9fe:a9fe]",
+            "[64:ff9b::7f00:1]",
+            "[64:ff9b:1::a9fe:a9fe]",
+            "[2002:a9fe:a9fe::]",
+            "[::169.254.169.254]",
+            "[::ffff:169.254.169.254]",
+            "metadata.google.internal.",
+            "[fd00:ec2::254]",
+            "[FD00:0EC2:0:0:0:0:0:254]",
+            "[fd20:ce::254]",
+            "[FD20:00CE:0:0:0:0:0:254]",
+            "0xa9fea9fe",
+        ] {
+            assert!(validate_endpoint("ollama", &format!("http://{}:11434/v1", host), true).is_err(), "Local Only accepted {}", host);
+            assert!(validate_endpoint("ollama", &format!("http://{}:11434/v1", host), false).is_err(), "ollama accepted {}", host);
+            assert!(validate_endpoint("openai_compat", &format!("http://{}/v1", host), false).is_err(), "openai_compat accepted {}", host);
+            assert!(validate_endpoint("openai", &format!("https://{}/v1", host), false).is_err(), "BYOK accepted {}", host);
+        }
+        // Local, so fine under Local Only, but never a BYOK destination.
+        for host in ["[fec0::1]", "foo.localhost", "localhost.", "[::ffff:127.0.0.1]", "127.1", "[fd00:ec2::253]"] {
+            assert!(validate_endpoint("ollama", &format!("http://{}:11434/v1", host), true).is_ok(), "Local Only refused {}", host);
+            assert!(validate_endpoint("openai", &format!("https://{}/v1", host), false).is_err(), "BYOK accepted {}", host);
+        }
+        // Public through NAT64 is not local.
+        assert!(validate_endpoint("ollama", "http://[64:ff9b::808:808]:11434/v1", true).is_err());
+    }
+
+    #[test]
+    fn empty_userinfo_is_refused_and_errors_never_echo_credentials() {
+        for ep in [
+            "http://@127.0.0.1:11434/v1",
+            "http://:@127.0.0.1:11434/v1",
+            "http://@localhost/v1",
+            "http://:@[::1]:11434/v1",
+            // Extra or missing slashes: the parser skips them and drops the
+            // empty userinfo, so the typed authority must start at "scheme://".
+            "http:///@127.0.0.1:11434/v1",
+            "http:///:@localhost/v1",
+            "http:/@127.0.0.1/v1",
+            "HTTP:///@127.0.0.1/v1",
+        ] {
+            assert!(validate_endpoint("ollama", ep, true).is_err(), "accepted {:?}", ep);
+            assert!(validate_endpoint("openai_compat", ep, false).is_err(), "accepted {:?}", ep);
+        }
+        assert!(validate_endpoint("openai", "https://@api.openai.com/v1", false).is_err());
+        assert!(validate_endpoint("openai", "https://:@api.openai.com/v1", false).is_err());
+        assert!(validate_endpoint("openai", "https:///@api.openai.com/v1", false).is_err());
+        assert!(validate_endpoint("openai", "https:/@api.openai.com/v1", false).is_err());
+        // The prefix check is case-insensitive and still lets normal URLs through.
+        assert!(validate_endpoint("ollama", "Http://127.0.0.1:11434/v1", true).is_ok());
+        assert!(validate_endpoint("openai", "HTTPS://api.openai.com/v1", false).is_ok());
+        for (ep, secret) in [
+            ("http://user:s3cretpw@127.0.0.1/v1", "s3cretpw"),
+            ("http://s3cretuser@127.0.0.1/v1", "s3cretuser"),
+            ("http://127.0.0.1/v1?api_key=s3cretq", "s3cretq"),
+            ("http://127.0.0.1/sk-pathsecret123/v1 x", "sk-pathsecret123"),
+            ("http://127.0.0.1/v1#sk-fragsecret", "sk-fragsecret"),
+            ("ftp://sk-schemesecret@127.0.0.1/", "sk-schemesecret"),
+            ("not a url sk-junksecret", "sk-junksecret"),
+        ] {
+            let err = validate_endpoint("openai_compat", ep, false).expect_err(ep).to_string();
+            assert!(!err.contains(secret), "error echoed {:?}: {}", secret, err);
+        }
+        assert_eq!(endpoint_for_display("http://u:p@127.0.0.1:8000/k/v1?x=1#y"), "http://127.0.0.1:8000");
+    }
+
+    fn mock_vault(provider: &str, key: &str) -> SecretVault {
+        let v = SecretVault::with_backend(Arc::new(keychain::MemoryFallbackKeychain::default()));
+        v.set_key(provider, key.into());
+        v
+    }
+
+    async fn gen_compat(endpoint: String, vault: &SecretVault) -> Result<GenerationResponse> {
+        let rq = compat_req(endpoint);
+        generate_completion(&rq, &crate::spend::Permit::unmetered_for_test(&rq), vault, true, 0.0).await
+    }
+
+    fn compat_req(endpoint: String) -> GenerationRequest {
+        GenerationRequest {
+            provider: "openai_compat".into(),
+            model_id: "m".into(),
+            endpoint: Some(endpoint),
+            privacy_class: "api_ok".into(),
+            explanation_level: "Standard".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "hello".into() }],
+            temperature: 0.0,
+            max_tokens: 16,
+            context_limit: 8192,
+        }
+    }
+
+    /// Loopback listener that answers every connection with `respond(request)`
+    /// and counts connections.
+    async fn loopback_server(
+        respond: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let respond = Arc::new(respond);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let respond = respond.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = s.write_all(respond(&req).as_bytes()).await;
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    fn http_json(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            body.len(),
+            body
+        )
+    }
+
+    /// A user-configured openai_compat endpoint (LAN or remote) gets the
+    /// no-redirect client: a 307 must not carry the key and body elsewhere.
+    #[tokio::test]
+    async fn user_endpoint_client_does_not_follow_redirects() {
+        let (target, target_hits) = loopback_server(|_| http_json("200 OK", "{}")).await;
+        let (engine, engine_hits) = loopback_server(move |_| {
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                target
+            )
+        })
+        .await;
+        let vault = mock_vault("openai_compat", "sk-test-redirect-key-0001");
+        let r = gen_compat(format!("http://{}/v1", engine), &vault).await;
+        assert!(r.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(engine_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "redirect was followed");
+        // Only fixed vendor URLs use the shared (proxy-honouring) client.
+        assert!(is_fixed_vendor_base(DEEPSEEK_BASE));
+        assert!(!is_fixed_vendor_base("https://deepseek.example/v1"));
+        assert!(!is_fixed_vendor_base(&format!("http://{}/v1", engine)));
+    }
+
+    /// An upstream that echoes the Authorization header back in its error
+    /// must not get the key into the error (which goes to the UI and audit).
+    #[tokio::test]
+    async fn upstream_error_echoing_authorization_is_scrubbed() {
+        let key = "sk-test-echo-key-0123456789abcdef";
+        let (engine, _) = loopback_server(|req| {
+            let auth = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("")
+                .to_string();
+            let body = serde_json::json!({ "error": { "message": format!("bad credentials, you sent {}", auth) } });
+            http_json("401 Unauthorized", &body.to_string())
+        })
+        .await;
+        let vault = mock_vault("openai_compat", key);
+        let err = gen_compat(format!("http://{}/v1", engine), &vault)
+            .await
+            .expect_err("401 must fail")
+            .to_string();
+        assert!(err.contains("bad credentials"), "{}", err);
+        assert!(!err.contains(key), "key echoed: {}", err);
+        assert!(!err.contains("sk-test-echo"), "key prefix echoed: {}", err);
+        // A different token after "Bearer" is removed too.
+        let s = scrub_upstream_error("rejected bearer othertok9, try again", "sk-x");
+        assert!(!s.contains("othertok9"), "{}", s);
+        let s = scrub_upstream_error("key plainkey0987zyx is invalid", "plainkey0987zyx");
+        assert!(!s.contains("plainkey0987zyx"), "{}", s);
+    }
+
+    /// Child half of `user_endpoint_clients_ignore_proxy_env`: runs in its own
+    /// process (so setting proxy variables races nothing).
+    #[tokio::test]
+    #[ignore]
+    async fn proxy_env_child() {
+        if std::env::var("HARNESS_PROXY_ENV_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        let ok = r#"{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+        let (proxy, proxy_hits) = loopback_server(move |_| http_json("200 OK", ok)).await;
+        let (engine, engine_hits) = loopback_server(move |_| http_json("200 OK", ok)).await;
+        for v in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::set_var(v, format!("http://{}", proxy));
+        }
+        for v in ["NO_PROXY", "no_proxy"] {
+            std::env::remove_var(v);
+        }
+        let mut local = compat_req(format!("http://{}/v1", engine));
+        local.provider = "ollama".into();
+        local.privacy_class = "local_only".into();
+        call_local_openai_compat(&local, true, 0.0).await.expect("local call");
+        let vault = mock_vault("openai_compat", "sk-test-proxy-key-0002");
+        gen_compat(format!("http://{}/v1", engine), &vault)
+            .await
+            .expect("openai_compat call");
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "request went through the proxy");
+        assert_eq!(engine_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        println!("PROXY_ENV_CHILD_OK");
+    }
+
+    #[test]
+    fn user_endpoint_clients_ignore_proxy_env() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "providers::security_tests::proxy_env_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HARNESS_PROXY_ENV_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("PROXY_ENV_CHILD_OK"),
+            "child failed:\n{}\n{}",
+            stdout,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// No code path may fall back to a default reqwest client.
+    #[test]
+    fn no_fallback_http_client() {
+        for (name, src) in [
+            ("providers/mod.rs", include_str!("mod.rs")),
+            ("api/mod.rs", include_str!("../api/mod.rs")),
+            ("detect/mod.rs", include_str!("../detect/mod.rs")),
+            ("detect/autotuner.rs", include_str!("../detect/autotuner.rs")),
+            ("runtime/residency.rs", include_str!("../runtime/residency.rs")),
+            ("local_engines/adapter.rs", include_str!("../local_engines/adapter.rs")),
+            ("search/mod.rs", include_str!("../search/mod.rs")),
+        ] {
+            let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+            for bad in [
+                concat!("Client::", "new()"),
+                concat!(".build()", ".unwrap_or_default()"),
+                concat!(".build()", ".unwrap_or_else"),
+                concat!("reqwest::", "get("),
+            ] {
+                assert!(!compact.contains(bad), "{} contains {}", name, bad);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1266,12 +2181,12 @@ mod security_tests {
             max_tokens: 16,
             context_limit: 8192,
         };
-        assert!(generate_completion(&req, &vault, true, 0.0).await.is_err());
+        assert!(generate_completion(&req, &crate::spend::Permit::unmetered_for_test(&req), &vault, true, 0.0).await.is_err());
 
         let mut canary_req = req.clone();
         canary_req.provider = "local_builtin".into();
         canary_req.messages[0].content = crate::egress::WORKSPACE_CANARY_TOKEN.into();
-        assert!(generate_completion(&canary_req, &vault, true, 0.0).await.is_err());
+        assert!(generate_completion(&canary_req, &crate::spend::Permit::unmetered_for_test(&canary_req), &vault, true, 0.0).await.is_err());
     }
 
     #[test]

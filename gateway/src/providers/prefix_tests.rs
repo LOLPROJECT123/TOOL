@@ -200,7 +200,7 @@ async fn local_paths_send_exactly_one_system_message_identically() {
     lr.endpoint = Some(ep);
     lr.privacy_class = "local_only".into();
     let vault = SecretVault::with_backend(std::sync::Arc::new(keychain::MemoryFallbackKeychain::default()));
-    generate_completion(&lr, &vault, true, 0.0).await.unwrap();
+    generate_completion(&lr, &crate::spend::Permit::unmetered_for_test(&lr), &vault, true, 0.0).await.unwrap();
     let sent = server.await.unwrap();
     assert_eq!(bytes(&sent[0]["messages"]), bytes(&Value::Array(plan.messages.clone())));
 
@@ -319,7 +319,7 @@ fn gemini_and_unreported_usage() {
 async fn builtin_engine_no_longer_invents_cache_hits() {
     let vault = SecretVault::with_backend(std::sync::Arc::new(keychain::MemoryFallbackKeychain::default()));
     let r = req("local_builtin", "diag", turn2());
-    let resp = generate_completion(&r, &vault, true, 0.0).await.unwrap();
+    let resp = generate_completion(&r, &crate::spend::Permit::unmetered_for_test(&r), &vault, true, 0.0).await.unwrap();
     assert_eq!(resp.metrics.cached_tokens, 0);
     assert_eq!(resp.metrics.cache_hit_rate, 0.0);
     assert!(!resp.metrics.cache_reported);
@@ -382,11 +382,18 @@ async fn session_turns_report_prefix_and_send_byte_identical_prefix() {
         r
     };
     let h = ReplayHistory::default();
-    let a = generate_session_completion(&sid, &mk(turn1()), &h, &vault, true, 0.0).await.unwrap();
-    let b = generate_session_completion(&sid, &mk(turn2()), &h, &vault, true, 0.0).await.unwrap();
+    let send = |r: GenerationRequest| {
+        let (sid, h, vault) = (sid.clone(), h.clone(), vault.clone());
+        async move {
+            let permit = crate::spend::Permit::unmetered_for_test(&r);
+            generate_session_completion(&sid, &r, &permit, &h, &vault, true, 0.0).await.unwrap()
+        }
+    };
+    let a = send(mk(turn1())).await;
+    let b = send(mk(turn2())).await;
     let mut edited = turn2();
     edited[1].content = "four".into();
-    let c = generate_session_completion(&sid, &mk(edited), &h, &vault, true, 0.0).await.unwrap();
+    let c = send(mk(edited)).await;
 
     let pa = a.response.metrics.prefix.clone().unwrap();
     let pb = b.response.metrics.prefix.clone().unwrap();
@@ -413,7 +420,7 @@ async fn local_only_still_blocks_session_calls_to_apis() {
     let vault = SecretVault::with_backend(std::sync::Arc::new(keychain::MemoryFallbackKeychain::default()));
     let mut r = req("claude", "claude-sonnet-5-5", turn1());
     r.privacy_class = "local_only".into();
-    let err = generate_session_completion("s", &r, &ReplayHistory::default(), &vault, true, 0.0)
+    let err = generate_session_completion("s", &r, &crate::spend::Permit::unmetered_for_test(&r), &ReplayHistory::default(), &vault, true, 0.0)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Local Only"));
