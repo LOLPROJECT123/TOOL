@@ -65,12 +65,31 @@ fn verify_extraction_output(text: &str) -> bool {
     lower.contains("inv-2048") || lower.contains("420.50") || lower.contains("local")
 }
 
+/// Spend gate for a benchmark (#71). Each (task, strategy) cell is its own
+/// run (at most 3 calls), so the server's per-run caps apply per cell and
+/// the provider cap applies to the whole benchmark.
+pub struct SpendGate<'a> {
+    pub db: &'a crate::db::Database,
+    /// Server-derived principal label.
+    pub principal: String,
+    pub limits: crate::spend::RunLimits,
+}
+
+impl SpendGate<'_> {
+    fn new_run(&self) -> crate::spend::Run {
+        crate::spend::Run::start(&self.principal, self.limits)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_single_eval_call(
     provider: &str,
     model_id: &str,
     privacy_class: &str,
     prompt: &str,
     vault: &SecretVault,
+    gate: &SpendGate<'_>,
+    run: &crate::spend::Run,
     warm: bool,
 ) -> Result<(String, i64, f64, Option<f64>, f64)> {
     let req = GenerationRequest {
@@ -87,7 +106,9 @@ async fn run_single_eval_call(
         max_tokens: 256,
         context_limit: 8192,
     };
-    let resp = generate_completion(&req, vault, warm, if warm { 0.0 } else { 42.0 }).await?;
+    let permit = crate::spend::reserve(gate.db, run, &req).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let mut resp = generate_completion(&req, &permit, vault, warm, if warm { 0.0 } else { 42.0 }).await?;
+    permit.settle(&mut resp.metrics);
     Ok((
         resp.text,
         resp.metrics.input_tokens + resp.metrics.output_tokens,
@@ -102,6 +123,7 @@ async fn run_single_eval_call(
 pub async fn run_matched_budget_benchmark(
     req: &BenchmarkRequest,
     vault: &SecretVault,
+    gate: &SpendGate<'_>,
 ) -> Result<BenchmarkReport> {
     let provider = req.provider.clone().unwrap_or_else(|| "local_builtin".into());
     let model_id = req.model_id.clone().unwrap_or_else(|| "qwen3-4b-local".into());
@@ -132,9 +154,10 @@ pub async fn run_matched_budget_benchmark(
 
         // 1. Solo (1 call)
         {
+            let run = gate.new_run();
             let t0 = Instant::now();
             let (txt, toks, tps, cache, cost) =
-                run_single_eval_call(&provider, &model_id, &privacy, prompt, vault, true).await?;
+                run_single_eval_call(&provider, &model_id, &privacy, prompt, vault, gate, &run, true).await?;
             let pass = verify(&txt);
             rows.push(StrategyEvalRow {
                 task_type: task_type.into(),
@@ -153,6 +176,7 @@ pub async fn run_matched_budget_benchmark(
 
         // 2. Vote / Self-Consistency (3 independent samples, majority vote)
         {
+            let run = gate.new_run();
             let t0 = Instant::now();
             let mut samples = Vec::new();
             let mut sum_tok = 0i64;
@@ -166,6 +190,8 @@ pub async fn run_matched_budget_benchmark(
                     &privacy,
                     prompt,
                     vault,
+                    gate,
+                    &run,
                     i > 0,
                 )
                 .await?;
@@ -197,15 +223,16 @@ pub async fn run_matched_budget_benchmark(
 
         // 3. Debate (proposer -> critic -> reviser, 2 rounds, no personas)
         {
+            let run = gate.new_run();
             let t0 = Instant::now();
             let (p1, t1, tps1, c1, cost1) =
-                run_single_eval_call(&provider, &model_id, &privacy, prompt, vault, true).await?;
+                run_single_eval_call(&provider, &model_id, &privacy, prompt, vault, gate, &run, true).await?;
             let critic_p = format!("Critique this answer against constraints (no persona):\n{}", p1);
             let (p2, t2, _, c2, cost2) =
-                run_single_eval_call(&provider, &model_id, &privacy, &critic_p, vault, true).await?;
+                run_single_eval_call(&provider, &model_id, &privacy, &critic_p, vault, gate, &run, true).await?;
             let rev_p = format!("Revise original answer using critique:\n{}", p2);
             let (p3, t3, tps3, c3, cost3) =
-                run_single_eval_call(&provider, &model_id, &privacy, &rev_p, vault, true).await?;
+                run_single_eval_call(&provider, &model_id, &privacy, &rev_p, vault, gate, &run, true).await?;
             let pass = verify(&p3);
             rows.push(StrategyEvalRow {
                 task_type: task_type.into(),
@@ -224,9 +251,10 @@ pub async fn run_matched_budget_benchmark(
 
         // 4. Cascade (cheap local first -> deterministic verifier -> escalate only on failure)
         {
+            let run = gate.new_run();
             let t0 = Instant::now();
             let (draft, t1, tps1, c1, cost1) =
-                run_single_eval_call(&provider, &model_id, &privacy, prompt, vault, true).await?;
+                run_single_eval_call(&provider, &model_id, &privacy, prompt, vault, gate, &run, true).await?;
             let mut pass = verify(&draft);
             let mut total_tok = t1;
             let mut total_cost = cost1;
@@ -235,7 +263,7 @@ pub async fn run_matched_budget_benchmark(
                 escalated = true;
                 let esc_p = format!("Previous attempt failed verification. Fix carefully:\n{}", prompt);
                 let (fix, t2, _, _, cost2) =
-                    run_single_eval_call(&provider, &model_id, &privacy, &esc_p, vault, true).await?;
+                    run_single_eval_call(&provider, &model_id, &privacy, &esc_p, vault, gate, &run, true).await?;
                 pass = verify(&fix);
                 total_tok += t2;
                 total_cost += cost2;
@@ -284,7 +312,10 @@ mod tests {
     /// Phase 2 Acceptance Test: Benchmark report on one coding + one extraction task comparing solo/vote/debate/cascade.
     #[tokio::test]
     async fn phase2_benchmark_compares_all_four_strategies() {
-        let vault = SecretVault::default();
+        let vault = SecretVault::with_backend(std::sync::Arc::new(crate::providers::keychain::MemoryFallbackKeychain::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("b.db")).unwrap();
+        let gate = SpendGate { db: &db, principal: "owner".into(), limits: crate::spend::RunLimits { max_usd: 0.5, max_steps: 8 } };
         let rep = run_matched_budget_benchmark(
             &BenchmarkRequest {
                 provider: Some("local_builtin".into()),
@@ -293,6 +324,7 @@ mod tests {
                 matched_token_budget: Some(1200),
             },
             &vault,
+            &gate,
         )
         .await
         .unwrap();

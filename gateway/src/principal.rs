@@ -84,7 +84,14 @@ pub enum Cap {
     /// manifest entry that lists this agent (#37). The agent never sees the key.
     #[serde(rename = "egress.proxy")]
     EgressProxy,
+    /// Make a helper token with at most this token's power (#27). Also
+    /// needs delegation depth left (`max_depth` when the owner issues it).
+    #[serde(rename = "agents.delegate")]
+    Delegate,
 }
+
+pub mod delegation;
+pub use delegation::Lineage;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OwnerPrincipal {
@@ -103,6 +110,9 @@ pub struct AgentPrincipal {
     pub max_sandbox_mode: SandboxMode,
     /// Unix seconds.
     pub expires_at: i64,
+    /// Parent, ancestors, delegation depth and call budget (#27).
+    #[serde(flatten)]
+    pub lineage: Lineage,
 }
 
 /// Phone tokens: 7 days by default, at most 30.
@@ -268,7 +278,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute_batch(ddl)?;
         }
     }
-    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS pairing_codes_id ON pairing_codes(code_id);")
+    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS pairing_codes_id ON pairing_codes(code_id);")?;
+    delegation::migrate(conn)
 }
 
 /// Constant-time comparison (same as `auth::token_matches`).
@@ -286,37 +297,87 @@ pub fn resolve(db: &Database, root_token: &str, token: &str) -> Option<Principal
     }
     let hash = sha256_hex(token);
     let now = now_unix();
-    type Row = (String, String, Option<String>, Option<String>, String, Option<String>, i64, Option<i64>);
-    let row: Option<Row> = db
+    struct Row {
+        id: String,
+        kind: String,
+        agent_id: Option<String>,
+        session_id: Option<String>,
+        caps_json: String,
+        max_mode: Option<String>,
+        expires_at: i64,
+        revoked_at: Option<i64>,
+        parent_id: Option<String>,
+        depth_left: i64,
+        max_calls: Option<i64>,
+        used_calls: i64,
+    }
+    // The row and its ancestor walk are read under one lock, so a revoke
+    // between the two reads cannot be missed.
+    let found: Option<(Row, Option<Vec<String>>)> = db
         .with_conn(|c| {
-            Ok(c.query_row(
-                "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, expires_at, revoked_at
-                 FROM principals WHERE token_sha256 = ?1",
-                params![hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
-            )
-            .optional()?)
+            let row = c
+                .query_row(
+                    "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, expires_at, revoked_at,
+                            parent_id, depth_left, max_calls, used_calls
+                     FROM principals WHERE token_sha256 = ?1",
+                    params![hash],
+                    |r| {
+                        Ok(Row {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            agent_id: r.get(2)?,
+                            session_id: r.get(3)?,
+                            caps_json: r.get(4)?,
+                            max_mode: r.get(5)?,
+                            expires_at: r.get(6)?,
+                            revoked_at: r.get(7)?,
+                            parent_id: r.get(8)?,
+                            depth_left: r.get(9)?,
+                            max_calls: r.get(10)?,
+                            used_calls: r.get(11)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row.map(|row| {
+                // Ancestors: `Some(vec![])` for an owner-issued token,
+                // `None` if the chain is broken (the token is refused).
+                let ancestors = match (&row.parent_id, &row.session_id) {
+                    (None, _) => Some(Vec::new()),
+                    (Some(p), Some(s)) => delegation::walk_ancestors(c, &row.id, s, p, now),
+                    (Some(_), None) => None,
+                };
+                (row, ancestors)
+            }))
         })
         .ok()
         .flatten();
-    let Some((id, kind, agent_id, session_id, caps_json, max_mode, expires_at, revoked_at)) = row else {
+    let Some((row, ancestors)) = found else {
         return resolve_device(db, &hash, now);
     };
-    if revoked_at.is_some() || expires_at <= now {
+    if row.revoked_at.is_some() || row.expires_at <= now {
         return None;
     }
-    match kind.as_str() {
-        "owner_session" => Some(Principal::Owner(OwnerPrincipal { session_id: Some(id) })),
+    match row.kind.as_str() {
+        "owner_session" => Some(Principal::Owner(OwnerPrincipal { session_id: Some(row.id) })),
         "agent" => {
-            let caps: Vec<Cap> = serde_json::from_str(&caps_json).ok()?;
+            let ancestors = ancestors?;
+            let caps: Vec<Cap> = serde_json::from_str(&row.caps_json).ok()?;
             Some(Principal::Agent(AgentPrincipal {
-                id,
-                agent_id: agent_id?,
-                session_id: session_id?,
+                id: row.id,
+                agent_id: row.agent_id?,
+                session_id: row.session_id?,
                 caps,
                 // Unknown mode in storage: fail closed to read-only.
-                max_sandbox_mode: max_mode.as_deref().and_then(parse_mode).unwrap_or(SandboxMode::ReadOnly),
-                expires_at,
+                max_sandbox_mode: row.max_mode.as_deref().and_then(parse_mode).unwrap_or(SandboxMode::ReadOnly),
+                expires_at: row.expires_at,
+                lineage: Lineage {
+                    parent_id: row.parent_id,
+                    ancestors,
+                    depth_left: row.depth_left,
+                    max_calls: row.max_calls,
+                    used_calls: row.used_calls,
+                },
             }))
         }
         _ => None,
@@ -398,6 +459,12 @@ pub struct IssueAgent {
     pub caps: Vec<Cap>,
     pub max_sandbox_mode: Option<SandboxMode>,
     pub ttl_minutes: Option<i64>,
+    /// Call budget for this agent and every helper below it (absent: unlimited).
+    #[serde(default)]
+    pub max_calls: Option<i64>,
+    /// How many levels of helpers it may make (absent: 0, none).
+    #[serde(default)]
+    pub max_depth: Option<i64>,
 }
 
 fn valid_label(s: &str, max: usize) -> bool {
@@ -415,6 +482,18 @@ pub fn issue_agent(db: &Database, req: &IssueAgent) -> Result<(AgentPrincipal, S
     if !valid_label(&req.session_id, 128) {
         return Err(anyhow!("session_id must be 1-128 characters: letters, digits, '-', '_', '.', ':'."));
     }
+    // Helper ids are made by the server only, so an owner-issued agent can
+    // never share a helper's approvals or manifest listings.
+    if req.agent_id.to_ascii_lowercase().starts_with(delegation::SUB_PREFIX) {
+        return Err(anyhow!("agent_id must not start with '{}': that prefix is reserved for helpers agents make.", delegation::SUB_PREFIX));
+    }
+    let depth_left = req.max_depth.unwrap_or(0);
+    if !(0..=delegation::MAX_DELEGATION_DEPTH).contains(&depth_left) {
+        return Err(anyhow!("max_depth must be 0 to {}.", delegation::MAX_DELEGATION_DEPTH));
+    }
+    if req.max_calls.is_some_and(|m| m < 1) {
+        return Err(anyhow!("max_calls must be at least 1 (leave it out for no limit)."));
+    }
     let ttl = req.ttl_minutes.unwrap_or(AGENT_DEFAULT_TTL_MINUTES).clamp(1, AGENT_MAX_TTL_MINUTES);
     let mut caps = req.caps.clone();
     caps.dedup();
@@ -426,9 +505,10 @@ pub fn issue_agent(db: &Database, req: &IssueAgent) -> Result<(AgentPrincipal, S
     let caps_json = serde_json::to_string(&caps)?;
     db.with_conn(|c| {
         c.execute(
-            "INSERT INTO principals (id, kind, token_sha256, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at)
-             VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, sha256_hex(&token), req.agent_id, req.session_id, caps_json, mode_str(&max_mode), now, expires_at],
+            "INSERT INTO principals (id, kind, token_sha256, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at,
+                                     depth_left, max_calls)
+             VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, sha256_hex(&token), req.agent_id, req.session_id, caps_json, mode_str(&max_mode), now, expires_at, depth_left, req.max_calls],
         )?;
         Ok(())
     })?;
@@ -440,6 +520,7 @@ pub fn issue_agent(db: &Database, req: &IssueAgent) -> Result<(AgentPrincipal, S
             caps,
             max_sandbox_mode: max_mode,
             expires_at,
+            lineage: Lineage { depth_left, max_calls: req.max_calls, ..Lineage::default() },
         },
         token,
     ))
@@ -461,20 +542,10 @@ pub fn issue_owner_session(db: &Database) -> Result<(String, String, i64)> {
     Ok((id, token, expires_at))
 }
 
-/// Revoke an agent token, owner session or phone. True if it was active.
+/// Revoke an agent token, owner session or phone, and every helper below
+/// it (#27). True if it was active.
 pub fn revoke(db: &Database, id: &str) -> Result<bool> {
-    let now = now_unix();
-    db.with_conn(|c| {
-        let p = c.execute(
-            "UPDATE principals SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-            params![now, id],
-        )?;
-        let d = c.execute(
-            "UPDATE device_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-            params![now, id],
-        )?;
-        Ok(p + d == 1)
-    })
+    delegation::revoke_tree(db, id).map(|(active, _)| active)
 }
 
 /// Issued phones, newest first. Never includes the token or its hash.
@@ -519,7 +590,8 @@ fn list_principal_rows(db: &Database) -> Result<Vec<Value>> {
     let now = now_unix();
     db.with_conn(|c| {
         let mut stmt = c.prepare(
-            "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at, revoked_at
+            "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at, revoked_at,
+                    parent_id, depth_left, max_calls, used_calls
              FROM principals ORDER BY created_at DESC LIMIT 200",
         )?;
         let rows = stmt
@@ -528,6 +600,10 @@ fn list_principal_rows(db: &Database) -> Result<Vec<Value>> {
                 let expires_at: i64 = r.get(7)?;
                 let revoked_at: Option<i64> = r.get(8)?;
                 Ok(json!({
+                    "parent_id": r.get::<_, Option<String>>(9)?,
+                    "depth_left": r.get::<_, i64>(10)?,
+                    "max_calls": r.get::<_, Option<i64>>(11)?,
+                    "used_calls": r.get::<_, i64>(12)?,
                     "id": r.get::<_, String>(0)?,
                     "kind": r.get::<_, String>(1)?,
                     "agent_id": r.get::<_, Option<String>>(2)?,
@@ -693,28 +769,38 @@ pub struct AgentRoute {
     pub path: &'static str,
     pub cap: Option<Cap>,
     pub body: BodyRule,
+    /// Charged against the call budget of the token and every ancestor
+    /// before the handler runs (#27). Every route that runs a program,
+    /// performs a tool effect or sends a request out must be metered.
+    pub metered: bool,
 }
 
 /// Everything an agent token can reach. Anything else is 403. Never add
-/// approvals, decide, secrets, answers, principals, settings, keys or
-/// routes that take host paths.
+/// approvals, decide, secrets, answers, settings, keys or routes that take
+/// host paths. The only principals route is delegate, whose parent is the
+/// token itself.
 pub const AGENT_ROUTES: &[AgentRoute] = &[
-    AgentRoute { method: "GET", path: "/api/health", cap: None, body: BodyRule::None },
-    AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::ToolCall },
-    AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec },
-    AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly },
+    AgentRoute { method: "GET", path: "/api/health", cap: None, body: BodyRule::None, metered: false },
+    AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::ToolCall, metered: true },
+    AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec, metered: true },
+    AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly, metered: false },
     // Background commands (`sandbox::lifecycle`). The handlers also scope
-    // listing and stopping to the agent's own session.
-    AgentRoute { method: "POST", path: "/api/sandbox/bg/spawn", cap: Some(Cap::SandboxExec), body: BodyRule::Exec },
-    AgentRoute { method: "GET", path: "/api/sandbox/bg", cap: Some(Cap::SandboxExec), body: BodyRule::None },
-    AgentRoute { method: "POST", path: "/api/sandbox/bg/stop", cap: Some(Cap::SandboxExec), body: BodyRule::SessionOnly },
-    AgentRoute { method: "POST", path: "/api/memory/curated/propose", cap: Some(Cap::MemoryPropose), body: BodyRule::SessionOnly },
+    // listing and stopping to the agent's own session (a helper's session
+    // is its parent's, so it sees and stops no more than its parent).
+    // Starting and stopping are effects: metered (#27). Listing only reads.
+    AgentRoute { method: "POST", path: "/api/sandbox/bg/spawn", cap: Some(Cap::SandboxExec), body: BodyRule::Exec, metered: true },
+    AgentRoute { method: "GET", path: "/api/sandbox/bg", cap: Some(Cap::SandboxExec), body: BodyRule::None, metered: false },
+    AgentRoute { method: "POST", path: "/api/sandbox/bg/stop", cap: Some(Cap::SandboxExec), body: BodyRule::SessionOnly, metered: true },
+    AgentRoute { method: "POST", path: "/api/memory/curated/propose", cap: Some(Cap::MemoryPropose), body: BodyRule::SessionOnly, metered: false },
     // The holder is the token's principal; the body has only device_id (and ttl).
-    AgentRoute { method: "POST", path: "/api/worktrees/agents/claim-device", cap: Some(Cap::Devices), body: BodyRule::None },
-    AgentRoute { method: "POST", path: "/api/worktrees/agents/release-device", cap: Some(Cap::Devices), body: BodyRule::None },
+    AgentRoute { method: "POST", path: "/api/worktrees/agents/claim-device", cap: Some(Cap::Devices), body: BodyRule::None, metered: false },
+    AgentRoute { method: "POST", path: "/api/worktrees/agents/release-device", cap: Some(Cap::Devices), body: BodyRule::None, metered: false },
     // The key is added by the gateway; the handler also checks the agent is
     // listed in the manifest entry.
-    AgentRoute { method: "POST", path: "/api/egress/proxy", cap: Some(Cap::EgressProxy), body: BodyRule::SessionOnly },
+    AgentRoute { method: "POST", path: "/api/egress/proxy", cap: Some(Cap::EgressProxy), body: BodyRule::SessionOnly, metered: true },
+    // #27: the parent is the bearer token; the body has only caps, mode,
+    // ttl and max_calls (unknown fields are refused).
+    AgentRoute { method: "POST", path: "/api/principals/agents/delegate", cap: Some(Cap::Delegate), body: BodyRule::None, metered: false },
 ];
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {
@@ -969,6 +1055,7 @@ pub fn routes() -> Router<crate::api::AppState> {
         .route("/auth/pair", post(pair_handler))
         .route("/principals", get(list_handler))
         .route("/principals/agents", post(issue_agent_handler))
+        .route("/principals/agents/delegate", post(delegation::delegate_handler))
         .route("/principals/devices", post(issue_device_handler))
         .route("/principals/{id}", delete(revoke_handler))
 }
@@ -1082,9 +1169,10 @@ async fn revoke_handler(
     State(state): State<crate::api::AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match revoke(&state.db, &id) {
-        Ok(true) => Json(json!({ "ok": true, "revoked": id })).into_response(),
-        Ok(false) => json_error(StatusCode::NOT_FOUND, "No active device or agent has this id."),
+    match delegation::revoke_tree(&state.db, &id) {
+        Ok((true, helpers)) => Json(json!({ "ok": true, "revoked": id, "helpers_revoked": helpers })).into_response(),
+        Ok((false, helpers)) if helpers > 0 => Json(json!({ "ok": true, "revoked": Value::Null, "helpers_revoked": helpers })).into_response(),
+        Ok((false, _)) => json_error(StatusCode::NOT_FOUND, "No active device or agent has this id."),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }

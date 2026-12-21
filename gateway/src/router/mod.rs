@@ -1,3 +1,5 @@
+pub mod pareto;
+
 use crate::providers::{approx_tokens, is_third_party_api};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

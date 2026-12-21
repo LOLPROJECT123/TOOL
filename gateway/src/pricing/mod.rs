@@ -13,8 +13,10 @@ pub struct ModelPricing {
     /// USD per 1,000,000 tokens
     pub input_per_m: f64,
     pub output_per_m: f64,
-    pub cache_read_per_m: f64,
-    pub cache_write_per_m: f64,
+    /// None when the source does not list a cache price (#71: never
+    /// invented as a multiple of the input price).
+    pub cache_read_per_m: Option<f64>,
+    pub cache_write_per_m: Option<f64>,
     pub reasoning_per_m: f64,
     pub context_length: i64,
     pub source: String,
@@ -81,10 +83,10 @@ impl PricingRegistry {
                 let pricing = &item["pricing"];
                 let prompt_per_tok = parse_price(pricing["prompt"].as_str());
                 let completion_per_tok = parse_price(pricing["completion"].as_str());
-                let cache_read_per_tok = parse_price(pricing["input_cache_read"].as_str())
-                    .or_else(|| prompt_per_tok.map(|p| p * 0.25));
-                let cache_write_per_tok = parse_price(pricing["input_cache_write"].as_str())
-                    .or_else(|| prompt_per_tok.map(|p| p * 1.25));
+                // Only what the catalog lists; a missing cache price stays
+                // unknown (billed at the input price by the spend gate).
+                let cache_read_per_tok = parse_price(pricing["input_cache_read"].as_str()).filter(|v| *v >= 0.0);
+                let cache_write_per_tok = parse_price(pricing["input_cache_write"].as_str()).filter(|v| *v >= 0.0);
                 let reasoning_per_tok = parse_price(pricing["internal_reasoning"].as_str())
                     .or(completion_per_tok);
 
@@ -101,8 +103,8 @@ impl PricingRegistry {
                     provider_hint,
                     input_per_m: round4(in_t * 1_000_000.0),
                     output_per_m: round4(out_t * 1_000_000.0),
-                    cache_read_per_m: round4(cache_read_per_tok.unwrap_or(in_t * 0.25) * 1_000_000.0),
-                    cache_write_per_m: round4(cache_write_per_tok.unwrap_or(in_t * 1.25) * 1_000_000.0),
+                    cache_read_per_m: cache_read_per_tok.map(|v| round4(v * 1_000_000.0)),
+                    cache_write_per_m: cache_write_per_tok.map(|v| round4(v * 1_000_000.0)),
                     reasoning_per_m: round4(reasoning_per_tok.unwrap_or(out_t) * 1_000_000.0),
                     context_length: ctx,
                     source: "openrouter_live_catalog".to_string(),
@@ -152,7 +154,9 @@ impl PricingRegistry {
     }
 
     /// Compute total USD cost accounting for uncached input, cached reads, cache writes,
-    /// output tokens, and thinking/reasoning tokens.
+    /// output tokens, and thinking/reasoning tokens. Unknown cache prices
+    /// count at the input price. (Spend caps use `crate::spend::prices`.)
+    #[allow(dead_code)]
     pub fn estimate_cost(
         &self,
         provider: &str,
@@ -172,8 +176,8 @@ impl PricingRegistry {
         let p = self.lookup(provider, model_id)?;
         let uncached_in = (input_tokens - cached_read_tokens - cache_write_tokens).max(0) as f64;
         let cost = (uncached_in * p.input_per_m
-            + (cached_read_tokens.max(0) as f64) * p.cache_read_per_m
-            + (cache_write_tokens.max(0) as f64) * p.cache_write_per_m
+            + (cached_read_tokens.max(0) as f64) * p.cache_read_per_m.unwrap_or(p.input_per_m)
+            + (cache_write_tokens.max(0) as f64) * p.cache_write_per_m.unwrap_or(p.input_per_m)
             + (output_tokens.max(0) as f64) * p.output_per_m
             + (reasoning_tokens.max(0) as f64) * p.reasoning_per_m)
             / 1_000_000.0;
@@ -226,8 +230,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "google".into(),
             input_per_m: 0.30,
             output_per_m: 2.50,
-            cache_read_per_m: 0.03,
-            cache_write_per_m: 0.30,
+            cache_read_per_m: Some(0.03),
+            cache_write_per_m: Some(0.30),
             reasoning_per_m: 2.50,
             context_length: 1_048_576,
             source: "official_google_rate".into(),
@@ -238,8 +242,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "google".into(),
             input_per_m: 0.75,
             output_per_m: 3.75,
-            cache_read_per_m: 0.075,
-            cache_write_per_m: 0.75,
+            cache_read_per_m: Some(0.075),
+            cache_write_per_m: Some(0.75),
             reasoning_per_m: 3.75,
             context_length: 1_048_576,
             source: "official_google_rate".into(),
@@ -250,8 +254,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "openai".into(),
             input_per_m: 0.40,
             output_per_m: 1.60,
-            cache_read_per_m: 0.10,
-            cache_write_per_m: 0.40,
+            cache_read_per_m: Some(0.10),
+            cache_write_per_m: Some(0.40),
             reasoning_per_m: 1.60,
             context_length: 1_048_576,
             source: "official_openai_rate".into(),
@@ -262,8 +266,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "openai".into(),
             input_per_m: 2.00,
             output_per_m: 8.00,
-            cache_read_per_m: 0.50,
-            cache_write_per_m: 2.00,
+            cache_read_per_m: Some(0.50),
+            cache_write_per_m: Some(2.00),
             reasoning_per_m: 8.00,
             context_length: 1_048_576,
             source: "official_openai_rate".into(),
@@ -274,8 +278,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "anthropic".into(),
             input_per_m: 3.00,
             output_per_m: 15.00,
-            cache_read_per_m: 0.30,
-            cache_write_per_m: 3.75,
+            cache_read_per_m: Some(0.30),
+            cache_write_per_m: Some(3.75),
             reasoning_per_m: 15.00,
             context_length: 200_000,
             source: "official_anthropic_rate".into(),
@@ -286,8 +290,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "deepseek".into(),
             input_per_m: 0.14,
             output_per_m: 0.28,
-            cache_read_per_m: 0.014,
-            cache_write_per_m: 0.14,
+            cache_read_per_m: Some(0.014),
+            cache_write_per_m: Some(0.14),
             reasoning_per_m: 0.28,
             context_length: 1_000_000,
             source: "official_deepseek_rate".into(),
@@ -298,8 +302,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "mimo".into(),
             input_per_m: 0.10,
             output_per_m: 0.30,
-            cache_read_per_m: 0.025,
-            cache_write_per_m: 0.10,
+            cache_read_per_m: Some(0.025),
+            cache_write_per_m: Some(0.10),
             reasoning_per_m: 0.30,
             context_length: 131_072,
             source: "official_mimo_rate".into(),
@@ -310,8 +314,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "minimax".into(),
             input_per_m: 0.30,
             output_per_m: 1.20,
-            cache_read_per_m: 0.03,
-            cache_write_per_m: 0.375,
+            cache_read_per_m: Some(0.03),
+            cache_write_per_m: Some(0.375),
             reasoning_per_m: 1.20,
             context_length: 1_000_000,
             source: "official_minimax_rate".into(),
@@ -322,8 +326,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "qwen".into(),
             input_per_m: 0.40,
             output_per_m: 1.60,
-            cache_read_per_m: 0.08,
-            cache_write_per_m: 0.40,
+            cache_read_per_m: Some(0.08),
+            cache_write_per_m: Some(0.40),
             reasoning_per_m: 1.60,
             context_length: 262_144,
             source: "official_qwen_rate".into(),
@@ -334,8 +338,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "amazon-bedrock".into(),
             input_per_m: 3.00,
             output_per_m: 15.00,
-            cache_read_per_m: 0.30,
-            cache_write_per_m: 3.75,
+            cache_read_per_m: Some(0.30),
+            cache_write_per_m: Some(3.75),
             reasoning_per_m: 15.00,
             context_length: 200_000,
             source: "official_aws_bedrock_rate".into(),
@@ -346,8 +350,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "azure-foundry".into(),
             input_per_m: 2.00,
             output_per_m: 8.00,
-            cache_read_per_m: 0.50,
-            cache_write_per_m: 2.00,
+            cache_read_per_m: Some(0.50),
+            cache_write_per_m: Some(2.00),
             reasoning_per_m: 8.00,
             context_length: 1_048_576,
             source: "official_azure_foundry_rate".into(),
@@ -358,8 +362,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "databricks".into(),
             input_per_m: 0.50,
             output_per_m: 1.50,
-            cache_read_per_m: 0.125,
-            cache_write_per_m: 0.50,
+            cache_read_per_m: Some(0.125),
+            cache_write_per_m: Some(0.50),
             reasoning_per_m: 1.50,
             context_length: 131_072,
             source: "official_databricks_rate".into(),
@@ -370,8 +374,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "opencode".into(),
             input_per_m: 0.0,
             output_per_m: 0.0,
-            cache_read_per_m: 0.0,
-            cache_write_per_m: 0.0,
+            cache_read_per_m: Some(0.0),
+            cache_write_per_m: Some(0.0),
             reasoning_per_m: 0.0,
             context_length: 262_144,
             source: "official_opencode_rate".into(),
@@ -382,8 +386,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "basalt".into(),
             input_per_m: 0.0,
             output_per_m: 0.0,
-            cache_read_per_m: 0.0,
-            cache_write_per_m: 0.0,
+            cache_read_per_m: Some(0.0),
+            cache_write_per_m: Some(0.0),
             reasoning_per_m: 0.0,
             context_length: 1_000_000,
             source: "local_zero_cost".into(),
@@ -394,8 +398,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "magnitude".into(),
             input_per_m: 0.0,
             output_per_m: 0.0,
-            cache_read_per_m: 0.0,
-            cache_write_per_m: 0.0,
+            cache_read_per_m: Some(0.0),
+            cache_write_per_m: Some(0.0),
             reasoning_per_m: 0.0,
             context_length: 262_144,
             source: "local_zero_cost".into(),
@@ -406,8 +410,8 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             provider_hint: "ollama".into(),
             input_per_m: 0.0,
             output_per_m: 0.0,
-            cache_read_per_m: 0.0,
-            cache_write_per_m: 0.0,
+            cache_read_per_m: Some(0.0),
+            cache_write_per_m: Some(0.0),
             reasoning_per_m: 0.0,
             context_length: 32_768,
             source: "local_zero_cost".into(),

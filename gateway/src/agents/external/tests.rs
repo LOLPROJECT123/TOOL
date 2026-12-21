@@ -114,7 +114,18 @@ fn agent_principal() -> Principal {
         caps: vec![crate::principal::Cap::ToolsCall, crate::principal::Cap::SandboxExec, crate::principal::Cap::InboxCards],
         max_sandbox_mode: SandboxMode::WorkspaceWrite,
         expires_at: i64::MAX,
+        lineage: Default::default(),
     })
+}
+
+/// A helper made by `agent_principal` (#27): an agent too, so OwnerOnly refuses it.
+fn helper_principal() -> Principal {
+    let Principal::Agent(mut a) = agent_principal() else { unreachable!() };
+    a.id = "p2".into();
+    a.agent_id = "sub:0123".into();
+    a.lineage.parent_id = Some("p1".into());
+    a.lineage.ancestors = vec!["p1".into()];
+    Principal::Agent(a)
 }
 
 fn assert_not_runnable(v: &Value) {
@@ -154,12 +165,14 @@ async fn agent_is_refused_through_the_router() {
 async fn owner_only_without_middleware() {
     let dir = tempfile::tempdir().unwrap();
     let st = state(dir.path());
-    let as_agent = routes().layer(axum::Extension(agent_principal())).with_state(st.clone());
-    let as_agent = Router::new().nest("/api", as_agent);
-    let (code, _, body) = call(&as_agent, "GET", ROUTE, None, None).await;
-    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
-    let (code, _, body) = call(&as_agent, "POST", PROBE_ROUTE, None, None).await;
-    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    for p in [agent_principal(), helper_principal()] {
+        let as_agent = routes().layer(axum::Extension(p)).with_state(st.clone());
+        let as_agent = Router::new().nest("/api", as_agent);
+        let (code, _, body) = call(&as_agent, "GET", ROUTE, None, None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+        let (code, _, body) = call(&as_agent, "POST", PROBE_ROUTE, None, None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    }
     assert!(probe_rows(&st).is_empty());
 
     let owner = Principal::Owner(OwnerPrincipal { session_id: None });

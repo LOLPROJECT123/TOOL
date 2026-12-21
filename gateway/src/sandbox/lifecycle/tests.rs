@@ -1045,3 +1045,251 @@ async fn leased_agent_background_command_runs_in_its_fork() {
     assert_eq!(e.db.list_approvals().unwrap().len(), pending_before, "an approval was created after the fork was deleted");
     assert!(!ws.join("after-delete.txt").exists());
 }
+
+// ---------------------------------------------------------------------------
+// #27 on main: HEAD-bound approvals (v3), call budgets, helpers
+// ---------------------------------------------------------------------------
+
+fn git_ws(e: &Env) -> PathBuf {
+    let ws = e._dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-q"]);
+    git(&ws, &["config", "user.email", "test@local"]);
+    git(&ws, &["config", "user.name", "Test"]);
+    std::fs::write(ws.join("base.txt"), "base\n").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-q", "-m", "initial"]);
+    ws
+}
+
+fn commit_in(ws: &Path, name: &str) {
+    std::fs::write(ws.join(name), name).unwrap();
+    git(ws, &["add", "."]);
+    git(ws, &["commit", "-q", "-m", name]);
+}
+
+/// Guard (#27): a background command goes through the same authorize path
+/// as /api/sandbox/exec, so its approval is bound to the workspace HEAD. A
+/// commit made after the owner approved makes the approval not match:
+/// nothing is journalled or started and the approval stays unused. The
+/// approval row keeps the HEAD marker and the summary names the commit. With
+/// an OS sandbox, a fresh approval at the new HEAD runs (control).
+#[tokio::test]
+async fn background_approval_is_bound_to_head() {
+    let real = real_sandbox();
+    label_sandboxed();
+    let e = env();
+    let ws = git_ws(&e);
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    let body = spawn_body(&s, &touch_argv("head-bound.txt"), "workspace_write");
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let approval = v["approval"]["id"].as_str().unwrap().to_string();
+    let row = e.db.get_pending_approval(&approval).unwrap().unwrap();
+    assert!(row.action_summary.contains(" @ HEAD "), "summary does not name the commit: {}", row.action_summary);
+    let head: Option<String> = e
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT workspace_head FROM approvals WHERE id = ?1", rusqlite::params![approval], |r| r.get(0))?))
+        .unwrap();
+    assert!(head.unwrap_or_default().starts_with("git:"), "HEAD marker not kept on the approval");
+    owner_approve(&e, &approval).await;
+
+    commit_in(&ws, "after-approval.txt");
+    let mut with_id = body.clone();
+    with_id["approval_id"] = json!(approval);
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(with_id)).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "approval given at the old HEAD started a command: {text}");
+    assert!(e.db.list_journal().unwrap().is_empty(), "a command was journalled after HEAD moved");
+    assert!(e.mgr.list(None).is_empty(), "a command was started after HEAD moved");
+    let row = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == approval.as_str()).unwrap();
+    assert!(row["consumed_at"].is_null(), "the stale approval was used up: {row}");
+
+    if real {
+        let (_, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(body.clone())).await;
+        assert_eq!(v["status"], "approval_required", "{text}");
+        let fresh = v["approval"]["id"].as_str().unwrap().to_string();
+        owner_approve(&e, &fresh).await;
+        let mut with_id = body;
+        with_id["approval_id"] = json!(fresh);
+        let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(with_id)).await;
+        assert_eq!(st, StatusCode::CREATED, "control: a fresh approval at the new HEAD did not run: {text}");
+        let id = v["command"]["id"].as_str().unwrap().to_string();
+        let done = wait_state(&e, &tok, &id, &["exited", "failed"], 90).await;
+        assert_eq!(done["state"], "exited", "{done}");
+    }
+}
+
+/// Guard (#27): a workspace whose HEAD cannot be read is refused before any
+/// approval, GateLog row or process (same as /api/sandbox/exec).
+#[tokio::test]
+async fn background_command_refused_when_head_is_unreadable() {
+    label_sandboxed();
+    let e = env();
+    let ws = git_ws(&e);
+    std::fs::write(ws.join(".git").join("HEAD"), "this is not a ref\n").unwrap();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &touch_argv("x.txt"), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "blocked_workspace_state", "{text}");
+    assert!(e.db.list_approvals().unwrap().is_empty(), "an approval was created for an unreadable HEAD");
+    assert!(e.db.list_journal().unwrap().is_empty());
+    assert!(e.mgr.list(None).is_empty(), "the reserved slot was not released");
+}
+
+fn used_calls(e: &Env, token_owner_agent: &str) -> i64 {
+    e.db.with_conn(|c| {
+        Ok(c.query_row("SELECT used_calls FROM principals WHERE agent_id = ?1", rusqlite::params![token_owner_agent], |r| r.get(0))?)
+    })
+    .unwrap()
+}
+
+/// Guard (#27): starting and stopping background commands are charged to
+/// the call budget (they are effects); listing is not. Out of calls: 429,
+/// nothing is asked for or started.
+#[tokio::test]
+async fn background_spawn_and_stop_are_metered() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let (st, _, text) = call(
+        &e.app,
+        "POST",
+        "/api/principals/agents",
+        Some(ROOT),
+        Some(json!({ "agent_id": "metered", "session_id": s, "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write", "max_calls": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    let tok = serde_json::from_str::<Value>(&text).unwrap()["token"].as_str().unwrap().to_string();
+
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(used_calls(&e, "metered"), 1, "spawn was not charged");
+    let (st, _, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(used_calls(&e, "metered"), 1, "listing was charged");
+    let (st, _, _) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok), Some(json!({ "id": "bg-x" }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(used_calls(&e, "metered"), 2, "stop was not charged");
+
+    let approvals_before = e.db.list_approvals().unwrap().len();
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert!(text.contains("Nothing was run"), "{text}");
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok), Some(json!({ "id": "bg-x" }))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert_eq!(e.db.list_approvals().unwrap().len(), approvals_before, "an out-of-calls request asked for an approval");
+    assert!(e.mgr.list(None).is_empty());
+    assert_eq!(used_calls(&e, "metered"), 2, "a refused charge changed the count");
+    // Listing still works without calls left.
+    let (st, _, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+/// Guard (#27): a helper's background access is no wider than its parent's.
+/// It works in its leased parent's fork (never the main workspace), cannot
+/// use the parent's approval, sees and stops only its parent's session
+/// (the query string does not widen it), is charged to the shared budget,
+/// and is refused (409) once the parent's fork is deleted.
+#[tokio::test]
+async fn helper_background_access_stays_within_its_parent() {
+    let real = real_sandbox();
+    label_sandboxed();
+    let e = env();
+    let ws = git_ws(&e);
+    let s = session(&e);
+    let other = session(&e);
+    let (st, v, text) = call(
+        &e.app,
+        "POST",
+        "/api/principals/agents",
+        Some(ROOT),
+        Some(json!({ "agent_id": "lead", "session_id": s, "caps": ["sandbox.exec", "agents.delegate"],
+                     "max_sandbox_mode": "workspace_write", "max_depth": 1, "max_calls": 20 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    let parent = v["token"].as_str().unwrap().to_string();
+    let pid = v["principal"]["id"].as_str().unwrap().to_string();
+    let (st, v, text) = call(
+        &e.app,
+        "POST",
+        "/api/principals/agents/delegate",
+        Some(&parent),
+        Some(json!({ "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write", "max_calls": 10 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    let child = v["token"].as_str().unwrap().to_string();
+    let child_agent = v["principal"]["agent_id"].as_str().unwrap().to_string();
+
+    let (st, v, text) = call(&e.app, "POST", "/api/worktrees/agents/fork", Some(ROOT), Some(json!({ "principal_id": pid }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    let task_id = v["worktree"]["task_id"].as_str().unwrap().to_string();
+    let fork = PathBuf::from(v["worktree"]["path"].as_str().unwrap());
+
+    // The parent's approval is not the helper's.
+    let name = format!("helper-{}.txt", marker());
+    let body = spawn_body(&s, &touch_argv(&name), "workspace_write");
+    let (_, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&parent), Some(body.clone())).await;
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let parent_approval = v["approval"]["id"].as_str().unwrap().to_string();
+    owner_approve(&e, &parent_approval).await;
+    let mut with_parent_id = body.clone();
+    with_parent_id["approval_id"] = json!(parent_approval);
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&child), Some(with_parent_id)).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "helper used its parent's approval: {text}");
+    assert!(e.db.list_journal().unwrap().is_empty());
+
+    // The helper's own request is made for the parent's fork and names the helper.
+    let (_, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&child), Some(body.clone())).await;
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let hid = v["approval"]["id"].as_str().unwrap().to_string();
+    let row = e.db.get_pending_approval(&hid).unwrap().unwrap();
+    assert_eq!(row.workspace.as_deref(), Some(task_id.as_str()), "helper's command was not made for the parent's fork");
+    let listed = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == hid.as_str()).unwrap();
+    assert_eq!(listed["requested_by"], format!("agent:{}", child_agent), "{listed}");
+
+    // Listing: only the parent's session; the query string cannot widen it.
+    let other_cmd = if real { Some(owner_spawn(&e, &other, &long_argv(marker())).await) } else { None };
+    let (_, l, _) = call(&e.app, "GET", &format!("/api/sandbox/bg?session_id={}", other), Some(&child), None).await;
+    assert!(l["commands"].as_array().unwrap().iter().all(|c| c["session_id"] == s.as_str()), "helper saw another session: {l}");
+    if let Some(oc) = other_cmd {
+        let oid = oc["command"]["id"].as_str().unwrap().to_string();
+        let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&child), Some(json!({ "id": oid }))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "helper stopped another session's command: {text}");
+        let (st, _, _) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(ROOT), Some(json!({ "id": oid }))).await;
+        assert_eq!(st, StatusCode::OK);
+        wait_state(&e, ROOT, &oid, &["stopped", "failed", "exited"], 30).await;
+
+        owner_approve(&e, &hid).await;
+        let mut with_id = body.clone();
+        with_id["approval_id"] = json!(hid);
+        let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&child), Some(with_id)).await;
+        assert_eq!(st, StatusCode::CREATED, "{text}");
+        let id = v["command"]["id"].as_str().unwrap().to_string();
+        let done = wait_state(&e, &child, &id, &["exited", "failed"], 90).await;
+        assert_eq!(done["state"], "exited", "{done}");
+        assert!(fork.join(&name).exists(), "the helper's command did not run in the parent's fork: {done}");
+        assert!(!ws.join(&name).exists(), "the helper's command ran in the main workspace");
+    }
+
+    // Charged to the helper and its parent (one shared budget).
+    let child_used = used_calls(&e, &child_agent);
+    assert!(child_used >= 2, "helper's background calls were not charged ({child_used})");
+    assert!(used_calls(&e, "lead") >= child_used, "the parent's budget did not include its helper's calls");
+
+    // Parent's fork deleted: the helper is refused, never sent to the main workspace.
+    let (st, _, text) = call(&e.app, "DELETE", &format!("/api/worktrees/agents/{}?force=true", task_id), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    let before = e.db.list_approvals().unwrap().len();
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&child), Some(spawn_body(&s, &touch_argv("after.txt"), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{text}");
+    assert_eq!(e.db.list_approvals().unwrap().len(), before);
+    assert!(!ws.join("after.txt").exists());
+}
