@@ -85,6 +85,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
         // Server-derived identity: pairing, agent tokens, revocation.
         .merge(crate::principal::routes())
+        // OpenSpec change folders (#40): owner-only, approval before "applied".
+        .merge(crate::workspace_collab::openspec::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -2386,8 +2388,13 @@ async fn decide_approval(
     let by = owner.label();
     match state.db.decide_approval(&code, &req.decision, &by, None) {
         Ok(crate::db::ApprovalOutcome::Decided(updated)) => Json(updated).into_response(),
-        // Not reachable without a binding; kept so the match stays exhaustive.
-        Ok(crate::db::ApprovalOutcome::NotFound) | Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
+        // Without a binding, only OpenSpec approvals come back BoundElsewhere.
+        Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Change proposals are approved from the Change proposals panel, which shows the exact text being approved. Nothing was approved; denying by code still works." })),
+        )
+            .into_response(),
+        Ok(crate::db::ApprovalOutcome::NotFound) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
         Ok(crate::db::ApprovalOutcome::LockedOut { retry_after_secs }) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(axum::http::header::RETRY_AFTER, retry_after_secs.to_string())],
