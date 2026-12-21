@@ -815,6 +815,16 @@ async fn tampered_or_missing_forks_can_be_deleted_and_remade() {
     let (st, resp) = call(&e.app, "DELETE", &del_uri(&tid, false), Some(ROOT), None).await;
     assert_eq!(st, StatusCode::OK, "{resp}");
 
+    // 5) .git rewritten as `gitdir:<admin>` (no space): passes our check,
+    //    but git refuses it, so delete must rewrite it anyway.
+    let (tid, fa) = owner_fork(&e.app, &pa).await;
+    let admin = std::path::absolute(e.ws.join(".git").join("worktrees").join(&tid)).unwrap();
+    std::fs::write(fa.join(".git"), format!("gitdir:{}\n", admin.to_string_lossy().replace('\\', "/"))).unwrap();
+    assert!(crate::worktrees::worktree_git_at(&e.ws, &fa).is_ok(), "precondition: accepted by our check");
+    let (st, resp) = call(&e.app, "DELETE", &del_uri(&tid, true), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert!(!fa.exists());
+
     // And a new copy can be made after all of that.
     let (_, fa) = owner_fork(&e.app, &pa).await;
     assert!(fa.join("shared.txt").exists());

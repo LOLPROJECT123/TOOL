@@ -638,13 +638,10 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
         // If its .git was replaced, put the trusted one back first: git
         // refuses to remove a worktree whose .git does not match, and the
         // worktree's own .git must never be read.
-        let wt_at = match worktree_git_at(repo_path, &wt_path) {
-            Ok(a) => a,
-            Err(_) => {
-                restore_dotgit(repo_path, &wt_path).context("could not restore the worktree's .git file")?;
-                worktree_git_at(repo_path, &wt_path)?
-            }
-        };
+        // Always rewritten, even when it passes the check: git's own parser
+        // is stricter (e.g. it rejects `gitdir:<path>` without a space).
+        restore_dotgit(repo_path, &wt_path).context("could not restore the worktree's .git file")?;
+        let wt_at = worktree_git_at(repo_path, &wt_path)?;
         // `worktree remove` checks the target worktree for changes (running
         // its clean filters), so its config is read in its context too.
         let (mut cmd, _) = hardened_git_ctx(&repo_at, &[&repo_at, &wt_at])?;
