@@ -1,3 +1,5 @@
+pub mod cred_proxy;
+
 use crate::db::Database;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

@@ -17,6 +17,9 @@ import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { EvalArenaView, TeamsAndRouterView } from './components/Phase2Views';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
+import { OpenSpecPanel } from './components/OpenSpecPanel';
+import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
+import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -1509,6 +1512,9 @@ export default function App() {
                 <CodexTerminalDrawer open={true} onClose={() => setTab('chat')} sessionId={activeSessionId} />
               </div>
               <TerminalAndSecurityView activeSessionId={activeSessionId} />
+              <OpenSpecPanel activeSessionId={activeSessionId} />
+              <CuratedMemoryPanel activeSessionId={activeSessionId} />
+              <AgentWorktreesPanel />
             </div>
           </div>
         )}

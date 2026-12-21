@@ -234,6 +234,13 @@ pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> Stri
     ])
 }
 
+/// The workspace folder's own name (no parent folders), as shown on
+/// approval cards.
+pub fn workspace_label(workspace_dir: &Path) -> String {
+    let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    ws.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "?".into())
+}
+
 /// What may be persisted (audit log, approvals, daemon log) for a request.
 /// A `file_write` payload is never persisted: only its path, size and hash.
 fn persisted_command(req: &ToolExecRequest) -> String {
@@ -257,6 +264,23 @@ fn persisted_command(req: &ToolExecRequest) -> String {
             Err(_) => format!("[malformed edit, {} bytes, sha256 {}]", req.command.len(), &digest[..16]),
         };
         return redact_persisted(&summary);
+    }
+    if req.tool_name == "shell_bg" {
+        // The canonical JSON has no spaces between fields, so the
+        // whitespace-split key redactor misses a key in `"env":{"X":"ghp_..."}`
+        // or `["prog","ghp_..."]`. Redact each argument and value on its own,
+        // then the whole text once more (registered secret values).
+        if let Ok(mut c) = serde_json::from_str::<BgCommand>(&req.command) {
+            for a in c.argv.iter_mut() {
+                *a = redact_persisted(a);
+            }
+            for v in c.env.values_mut() {
+                *v = redact_persisted(v);
+            }
+            if let Ok(s) = serde_json::to_string(&c) {
+                return redact_persisted(&s);
+            }
+        }
     }
     redact_persisted(&req.command)
 }
@@ -1785,7 +1809,7 @@ pub async fn execute_sandboxed_tool_granted(
         }
     }
 
-    let authz = authorize(db, req, &action_hash, &audit_cmd, &mode_str, &tier_info, approval_id)?;
+    let authz = authorize(db, workspace_dir, req, &action_hash, &audit_cmd, &mode_str, &tier_info, approval_id)?;
     let (approved_id, approver_name) = match authz {
         Authz::Allowed { approved_id, approver } => (approved_id, approver),
         Authz::Refused(r) => return Ok(r),
@@ -1888,6 +1912,7 @@ pub(crate) enum Authz {
 /// or a new pending approval whose code goes only to the owner's inbox).
 pub(crate) fn authorize(
     db: &Database,
+    workspace_dir: &Path,
     req: &ToolExecRequest,
     action_hash: &str,
     audit_cmd: &str,
@@ -2176,6 +2201,12 @@ pub(crate) fn authorize(
                 &expires,
                 &req.actor,
             )?;
+            // #100: where it would run, for the phone card. The folder name
+            // only ("workspace", or an agent worktree's task id), never the
+            // full path, which holds the user's home folder.
+            if let Some(id) = approval["id"].as_str() {
+                db.set_approval_workspace(id, &workspace_label(workspace_dir))?;
+            }
             // Approval separation: the code goes ONLY to the owner channel
             // (authenticated approvals inbox / daemon log), never back to the
             // requesting agent/tool caller, who could otherwise self-approve.
@@ -2602,7 +2633,7 @@ mod tests {
         b.actor = "agent:b".into();
         let run = |r: &ToolExecRequest, id: Option<&str>| {
             let cmd = persisted_command(r);
-            authorize(&db, r, &approval_action_hash(r, ws), &cmd, "WorkspaceWrite", &tier, id).unwrap()
+            authorize(&db, ws, r, &approval_action_hash(r, ws), &cmd, "WorkspaceWrite", &tier, id).unwrap()
         };
 
         let Authz::Refused(pending) = run(&a, None) else { panic!("agent A ran without approval") };

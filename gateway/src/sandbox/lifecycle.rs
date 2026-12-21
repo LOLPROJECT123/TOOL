@@ -477,8 +477,15 @@ async fn spawn_handler(
             ))
         }
     };
-    let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
+    let main_ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&main_ws);
+    // Same rule as /api/sandbox/exec and /api/tools/call (#81): an agent with
+    // its own worktree runs there; a deleted or broken one is refused, never
+    // a silent fallback to the main workspace.
+    let ws = match crate::worktrees::agent_lifecycle::exec_workspace(&state.db, &main_ws, &principal) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     let (code, v) = spawn(&state.bg_procs, &state.db, &state.config.data_dir, &ws, &principal, body).await;
     (code, Json(v)).into_response()
 }
@@ -580,7 +587,7 @@ pub(crate) async fn spawn(
     let audit_cmd = persisted_command(&req);
     let mode_str = format!("{:?}", req.sandbox_mode);
     let (approved_id, approver) =
-        match authorize(db, &req, &action_hash, &audit_cmd, &mode_str, &tier, body.approval_id.as_deref()) {
+        match authorize(db, ws, &req, &action_hash, &audit_cmd, &mode_str, &tier, body.approval_id.as_deref()) {
             Ok(Authz::Allowed { approved_id, approver }) => (approved_id, approver),
             Ok(Authz::Refused(r)) => {
                 mgr.release(&id);

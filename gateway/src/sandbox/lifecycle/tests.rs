@@ -790,3 +790,258 @@ async fn git_and_env_requests_always_need_approval() {
     let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &echo, "read_only"))).await;
     assert_eq!(st, StatusCode::CREATED, "control: {text}");
 }
+
+
+// ---------------------------------------------------------------------------
+// Merged stack (#81 agent worktrees, #99/#100 phone approvals)
+// ---------------------------------------------------------------------------
+
+/// Issue a phone token with both phone scopes (owner route).
+async fn phone_token(e: &Env) -> String {
+    let (st, v, text) = call(
+        &e.app,
+        "POST",
+        "/api/principals/devices",
+        Some(ROOT),
+        Some(json!({ "name": "Test phone", "scopes": ["read_approvals", "decide_approvals"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    v["token"].as_str().unwrap().to_string()
+}
+
+/// Ask for a background command as the owner; returns (approval id, stored summary).
+async fn bg_pending(e: &Env, body: Value) -> (String, String) {
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let id = v["approval"]["id"].as_str().unwrap().to_string();
+    let summary = e.db.get_pending_approval(&id).unwrap().unwrap().action_summary;
+    (id, summary)
+}
+
+async fn phone_card(e: &Env, phone: &str, id: &str) -> Value {
+    let (st, v, text) = call(&e.app, "GET", "/api/phone/approvals", Some(phone), None).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    v["approvals"].as_array().unwrap().iter().find(|c| c["id"] == id).expect("card listed").clone()
+}
+
+async fn phone_decide(e: &Env, phone: &str, id: &str, hash: &str, decision: &str) -> (StatusCode, String) {
+    let code = pending_code(&e.db, id);
+    let (st, _, text) = call(
+        &e.app,
+        "POST",
+        &format!("/api/phone/approvals/{}/decide", id),
+        Some(phone),
+        Some(json!({ "payload_hash": hash, "code": code, "decision": decision })),
+    )
+    .await;
+    (st, text)
+}
+
+fn approval_status(e: &Env, id: &str) -> String {
+    e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == id).unwrap()["status"].as_str().unwrap().to_string()
+}
+
+/// A `shell_bg` approval summary is `shell_bg (<Mode>): <canonical JSON of
+/// argv, timeout and env>`. A phone may approve it only when it shows that
+/// text exactly: a short one is shown whole and can be approved; one cut
+/// for length, one with a secret redacted when it was created, and one with
+/// a character that hides text are refused (409, still pending, no wrong
+/// code counted) and can be denied.
+#[tokio::test]
+async fn phone_approves_a_background_command_only_when_shown_exactly() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let phone = phone_token(&e).await;
+
+    // Shown whole: approvable from the phone.
+    let (id, stored) = bg_pending(&e, spawn_body(&s, &quick_argv(), "workspace_write")).await;
+    let canonical = serde_json::to_string(&BgCommand { argv: quick_argv(), timeout_secs: 120, env: BTreeMap::new() }).unwrap();
+    assert_eq!(stored, format!("{} (WorkspaceWrite): {}", BG_TOOL, canonical));
+    let card = phone_card(&e, &phone, &id).await;
+    assert_eq!(card["summary"], stored.as_str(), "{card}");
+    assert_eq!(card["can_approve_here"], true, "{card}");
+    assert_eq!(card["workspace"], "workspace", "{card}");
+    let (st, text) = phone_decide(&e, &phone, &id, card["payload_hash"].as_str().unwrap(), "approved").await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(approval_status(&e, &id), "approved");
+
+    let mut long = quick_argv();
+    // Longer than the phone shows (PHONE_SUMMARY_MAX_CHARS = 300).
+    long.push("a".repeat(320));
+    long.push("harmful-tail".into());
+    let mut secret_env = spawn_body(&s, &quick_argv(), "workspace_write");
+    secret_env["env"] = json!({ "GREETING": "ghp_BGPHONEabcdefghijklmnopqrstuvwxyz0123" });
+    let mut hidden = quick_argv();
+    hidden.push("a\u{202E}b".into());
+    let cases = [
+        ("cut", spawn_body(&s, &long, "workspace_write")),
+        ("redacted at creation", secret_env),
+        ("hidden character", spawn_body(&s, &hidden, "workspace_write")),
+    ];
+    for (what, body) in cases {
+        let (id, stored) = bg_pending(&e, body).await;
+        assert!(stored.starts_with("shell_bg ("), "{what}: {stored}");
+        assert!(!stored.contains("ghp_BGPHONE"), "{what}: secret stored: {stored}");
+        let card = phone_card(&e, &phone, &id).await;
+        assert_eq!(card["can_approve_here"], false, "{what}: {card}");
+        let shown = card["summary"].as_str().unwrap();
+        assert!(!shown.contains("harmful-tail") && !shown.contains('\u{202E}'), "{what}: {shown}");
+        let hash = card["payload_hash"].as_str().unwrap().to_string();
+        let failures_before = e.db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM approval_failures", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let (st, text) = phone_decide(&e, &phone, &id, &hash, "approved").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{what}: {text}");
+        assert_eq!(approval_status(&e, &id), "pending", "{what}");
+        let failures_after = e.db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM approval_failures", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!(failures_before, failures_after, "{what}: counted as a wrong code");
+        let (st, text) = phone_decide(&e, &phone, &id, &hash, "denied").await;
+        assert_eq!(st, StatusCode::OK, "{what}: {text}");
+        assert_eq!(approval_status(&e, &id), "denied", "{what}");
+    }
+    // The env value was never persisted (approvals or audit log).
+    let audit = serde_json::to_string(&e.db.list_audit_log().unwrap()).unwrap();
+    let approvals = serde_json::to_string(&e.db.list_approvals().unwrap()).unwrap();
+    assert!(!audit.contains("ghp_BGPHONE") && !approvals.contains("ghp_BGPHONE"), "secret persisted");
+}
+
+/// Guard: a key inside the compact `shell_bg` JSON (an env value, or an
+/// argument right after another) is redacted before it is persisted.
+#[test]
+fn background_command_secrets_are_redacted_before_persisting() {
+    let key = "ghp_BGREDACTabcdefghijklmnopqrstuvwxyz0";
+    let cmd = BgCommand {
+        argv: vec!["prog".into(), key.into()],
+        timeout_secs: 5,
+        env: BTreeMap::from([("GREETING".to_string(), key.to_string())]),
+    };
+    let req = ToolExecRequest {
+        session_id: "s".into(),
+        actor: "owner".into(),
+        tool_name: BG_TOOL.into(),
+        command: serde_json::to_string(&cmd).unwrap(),
+        source_trust: "user".into(),
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        approval_policy: ApprovalPolicy::Granular,
+        approval_code: None,
+        approver: None,
+    };
+    // Precondition: the plain redactor misses both in the compact JSON.
+    assert!(redact_persisted(&req.command).contains(key));
+    let stored = crate::sandbox::persisted_command(&req);
+    assert!(!stored.contains(key), "{stored}");
+    assert_eq!(stored.matches("[REDACTED").count(), 2, "{stored}");
+}
+
+/// Phone tokens (#99 `Device`) are refused on every background route, even
+/// with both phone scopes; nothing is reserved, pending or journalled.
+#[tokio::test]
+async fn phone_tokens_are_refused_on_background_routes() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let phone = phone_token(&e).await;
+    let routes: [(&str, &str, Option<Value>); 3] = [
+        ("POST", "/api/sandbox/bg/spawn", Some(spawn_body(&s, &quick_argv(), "workspace_write"))),
+        ("GET", "/api/sandbox/bg", None),
+        ("POST", "/api/sandbox/bg/stop", Some(json!({ "id": "bg-x" }))),
+    ];
+    for (m, uri, body) in routes {
+        let (st, _, text) = call(&e.app, m, uri, Some(&phone), body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{m} {uri}: {text}");
+    }
+    assert!(e.db.list_approvals().unwrap().is_empty());
+    assert!(e.db.list_journal().unwrap().is_empty());
+    assert!(e.mgr.list(None).is_empty());
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = crate::sandbox::scrubbed_host_command("git").arg("-C").arg(dir).args(args).output().expect("git installed");
+    assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+}
+
+/// A program that creates `name` in its process working folder. (Inside the
+/// AppContainer, PowerShell's own location starts at `C:\` rather than the
+/// process folder, so the file is written relative to the process folder.)
+fn touch_argv(name: &str) -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            format!("[IO.File]::WriteAllText([IO.Path]::Combine([Environment]::CurrentDirectory,'{}'),'x')", name),
+        ]
+    } else {
+        vec!["touch".into(), name.into()]
+    }
+}
+
+/// Guard (#81): a leased agent's background command runs in its own fork,
+/// never in the main workspace. The approval names the fork (workspace
+/// label = task id) and, with an OS sandbox, the file the command creates
+/// lands in the fork only. After the fork is deleted the agent is refused
+/// (409) rather than sent back to the main workspace.
+#[tokio::test]
+async fn leased_agent_background_command_runs_in_its_fork() {
+    let real = real_sandbox();
+    label_sandboxed();
+    let e = env();
+    let ws = e._dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-q"]);
+    git(&ws, &["config", "user.email", "test@local"]);
+    git(&ws, &["config", "user.name", "Test"]);
+    std::fs::write(ws.join("shared.txt"), "base\n").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-q", "-m", "initial"]);
+
+    let s = session(&e);
+    let (st, v, text) = call(
+        &e.app,
+        "POST",
+        "/api/principals/agents",
+        Some(ROOT),
+        Some(json!({ "agent_id": "coder", "session_id": s, "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    let tok = v["token"].as_str().unwrap().to_string();
+    let pid = v["principal"]["id"].as_str().unwrap().to_string();
+    let (st, v, text) = call(&e.app, "POST", "/api/worktrees/agents/fork", Some(ROOT), Some(json!({ "principal_id": pid }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    let task_id = v["worktree"]["task_id"].as_str().unwrap().to_string();
+    let fork = PathBuf::from(v["worktree"]["path"].as_str().unwrap());
+
+    let name = format!("bgmark-{}.txt", marker());
+    let body = spawn_body(&s, &touch_argv(&name), "workspace_write");
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let approval = v["approval"]["id"].as_str().unwrap().to_string();
+    let row = e.db.get_pending_approval(&approval).unwrap().unwrap();
+    assert_eq!(row.workspace.as_deref(), Some(task_id.as_str()), "approval not made for the agent's fork");
+
+    if real {
+        owner_approve(&e, &approval).await;
+        let mut with_id = body.clone();
+        with_id["approval_id"] = json!(approval);
+        let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(with_id)).await;
+        assert_eq!(st, StatusCode::CREATED, "{text}");
+        let id = v["command"]["id"].as_str().unwrap().to_string();
+        let done = wait_state(&e, &tok, &id, &["exited", "failed"], 90).await;
+        assert_eq!(done["state"], "exited", "{done}");
+        assert!(fork.join(&name).exists(), "the command did not run in the fork: {done}");
+        assert!(!ws.join(&name).exists(), "the command ran in the main workspace");
+    }
+
+    // Deleted fork: refused, never a fallback to the main workspace.
+    let (st, _, text) = call(&e.app, "DELETE", &format!("/api/worktrees/agents/{}?force=true", task_id), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    let pending_before = e.db.list_approvals().unwrap().len();
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &touch_argv("after-delete.txt"), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{text}");
+    assert_eq!(e.db.list_approvals().unwrap().len(), pending_before, "an approval was created after the fork was deleted");
+    assert!(!ws.join("after-delete.txt").exists());
+}
