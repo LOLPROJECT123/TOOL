@@ -704,6 +704,7 @@ fn paid_is_decided_by_the_destination_host_not_the_label() {
         "http://metadata.google.internal./v1",
         "http://[fd00:ec2::254]/v1",
         "http://[FD00:0EC2:0:0:0:0:0:254]/v1",
+        "http://[fd20:ce::254]/v1",
         "http://0.0.0.0:8000/v1",
         "http://[64:ff9b::a9fe:a9fe]/v1",
     ] {
