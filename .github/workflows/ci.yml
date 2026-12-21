@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bubblewrap (Linux sandbox evidence)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor;
+          # bwrap needs them. Relax for this ephemeral runner only.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --proc /proc true && echo "bwrap smoke: OK"
+
+      - name: Seatbelt smoke (macOS sandbox evidence)
+        if: runner.os == 'macOS'
+        run: |
+          which sandbox-exec
+          sandbox-exec -p '(version 1)(allow default)' true && echo "sandbox-exec smoke: OK"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gateway
+
+      - name: cargo test (gateway)
+        working-directory: gateway
+        run: cargo test -- --nocapture
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: web build
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
