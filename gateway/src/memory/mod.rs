@@ -9,6 +9,7 @@
 //! The persistent, scoped store that the gateway actually uses lives in
 //! [`store`] (#52); this in-memory index remains as the reference prototype.
 
+pub mod curated;
 mod store;
 pub use store::*;
 

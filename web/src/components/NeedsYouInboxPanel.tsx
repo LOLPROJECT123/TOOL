@@ -27,6 +27,189 @@ interface InboxSnapshot {
   unread: InboxCard[];
 }
 
+interface LaneItem {
+  id: string;
+  session_id: string;
+  kind: string;
+  title: string;
+  summary: string;
+  expires_at: string;
+}
+
+interface Lane {
+  key: 'waiting' | 'working' | 'idle';
+  label: string;
+  count: number;
+  items: LaneItem[];
+}
+
+interface Phone {
+  id: string;
+  kind: string;
+  name: string;
+  scopes: string[];
+  created_at: number;
+  expires_at: number;
+  revoked_at: number | null;
+  active: boolean;
+}
+
+const SCOPE_WORDS: Record<string, string> = {
+  read_approvals: 'see approvals',
+  decide_approvals: 'approve or deny with the code',
+};
+
+const day = (unix: number) => new Date(unix * 1000).toLocaleDateString();
+
+/// Chats grouped as Waiting for you / Working / Idle. Each item appears once.
+const LanesView: React.FC<{ lanes: Lane[] }> = ({ lanes }) => (
+  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12, marginBottom: 12 }}>
+    {lanes.map((lane) => (
+      <div key={lane.key} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 10 }}>
+        <strong>
+          {lane.label} ({lane.count})
+        </strong>
+        {lane.items.length === 0 ? (
+          <p className="muted" style={{ margin: '6px 0 0', fontSize: 12 }}>
+            Nothing here.
+          </p>
+        ) : (
+          <ul style={{ margin: '6px 0 0', paddingLeft: 16, fontSize: 12 }}>
+            {lane.items.slice(0, 8).map((i) => (
+              <li key={i.id}>
+                {i.title}
+                <span className="muted"> · {i.summary}</span>
+              </li>
+            ))}
+            {lane.items.length > 8 && <li className="muted">and {lane.items.length - 8} more</li>}
+          </ul>
+        )}
+      </div>
+    ))}
+  </div>
+);
+
+/// Phones that may see approvals and approve or deny them with the code.
+const PhonesSection: React.FC = () => {
+  const [phones, setPhones] = useState<Phone[]>([]);
+  const [name, setName] = useState('');
+  const [canDecide, setCanDecide] = useState(true);
+  const [days, setDays] = useState(7);
+  const [newToken, setNewToken] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const res = await fetch('/api/principals');
+      if (res.ok) {
+        const rows: Phone[] = await res.json();
+        setPhones(rows.filter((r) => r.kind === 'device'));
+      }
+    } catch {
+      // gateway offline
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const add = async () => {
+    setNewToken(null);
+    const scopes = canDecide ? ['read_approvals', 'decide_approvals'] : ['read_approvals'];
+    const res = await fetch('/api/principals/devices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name.trim(), scopes, ttl_days: days }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setNewToken(d.token);
+      setName('');
+      setMsg('Phone added. Copy the token now: it is shown only once.');
+    } else {
+      setMsg(d.error || 'Could not add the phone.');
+    }
+    await load();
+  };
+
+  const remove = async (p: Phone) => {
+    const res = await fetch(`/api/principals/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+    setMsg(res.ok ? `${p.name} removed. Its token stopped working now.` : 'Could not remove the phone.');
+    setNewToken(null);
+    await load();
+  };
+
+  return (
+    <div style={{ borderTop: '1px solid var(--border)', marginTop: 16, paddingTop: 12 }}>
+      <h4 style={{ margin: '0 0 4px' }}>Phones</h4>
+      <p className="muted" style={{ margin: '0 0 8px', fontSize: 12 }}>
+        A phone token can only list approvals and approve or deny one with its code. It cannot run tools, read chats
+        or see codes. This computer only accepts connections from itself, so a phone needs a forward to it (for
+        example an SSH tunnel); no phone app ships yet.
+      </p>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginBottom: 8 }}>
+        <input
+          className="input"
+          placeholder="Phone name"
+          value={name}
+          maxLength={64}
+          onChange={(e) => setName(e.target.value)}
+          style={{ flex: '1 1 140px', minHeight: 32 }}
+        />
+        <label style={{ fontSize: 12 }}>
+          <input type="checkbox" checked={canDecide} onChange={(e) => setCanDecide(e.target.checked)} /> Can approve or
+          deny
+        </label>
+        <label style={{ fontSize: 12 }}>
+          Days{' '}
+          <input
+            type="number"
+            className="input"
+            min={1}
+            max={30}
+            value={days}
+            onChange={(e) => setDays(Math.max(1, Math.min(30, Number(e.target.value) || 7)))}
+            style={{ width: 60 }}
+          />
+        </label>
+        <button className="btn sm primary" disabled={!name.trim()} onClick={add}>
+          Add phone
+        </button>
+      </div>
+      {msg && (
+        <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+          {msg}
+        </div>
+      )}
+      {newToken && (
+        <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all', marginBottom: 8 }}>
+          {newToken}
+        </div>
+      )}
+      {phones.length === 0 ? (
+        <p className="muted" style={{ fontSize: 12 }}>
+          No phones added.
+        </p>
+      ) : (
+        <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12 }}>
+          {phones.map((p) => (
+            <li key={p.id} style={{ marginBottom: 4 }}>
+              <strong>{p.name}</strong> · can {p.scopes.map((s) => SCOPE_WORDS[s] ?? s).join(', ')} ·{' '}
+              {p.active ? `works until ${day(p.expires_at)}` : p.revoked_at ? 'removed' : 'expired'}{' '}
+              {p.active && (
+                <button className="btn sm danger" onClick={() => remove(p)}>
+                  Remove
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
+
 export const NeedsYouInboxPanel: React.FC = () => {
   const [bucket, setBucket] = useState<'needs_you' | 'working' | 'unread'>('needs_you');
   const [snapshot, setSnapshot] = useState<InboxSnapshot>({
@@ -39,13 +222,19 @@ export const NeedsYouInboxPanel: React.FC = () => {
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  const [lanes, setLanes] = useState<Lane[]>([]);
+
   const loadInbox = async () => {
     try {
-      const res = await fetch('/api/inbox');
+      const [res, lr] = await Promise.all([fetch('/api/inbox'), fetch('/api/inbox/lanes')]);
       if (res.ok) {
         const data: InboxSnapshot = await res.json();
         setSnapshot(data);
         setLiveCounts(data.counts);
+      }
+      if (lr.ok) {
+        const l: { lanes: Lane[] } = await lr.json();
+        setLanes(l.lanes);
       }
     } catch {
       // gateway offline
@@ -113,7 +302,6 @@ export const NeedsYouInboxPanel: React.FC = () => {
         payload_hash: card.payload_hash,
         code: code.trim(),
         decision,
-        decided_by: 'owner-mobile-inbox',
       }),
     });
     const d = await res.json().catch(() => ({}));
@@ -158,10 +346,10 @@ export const NeedsYouInboxPanel: React.FC = () => {
     <div className="card" style={{ marginBottom: 16 }}>
       <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h3 className="card-title">Needs-You Inbox (Hash &amp; Expiry Bound)</h3>
+          <h3 className="card-title">Needs you</h3>
           <p className="muted" style={{ margin: '4px 0 0' }}>
-            Mobile-ready approval, question, and secret cards with live SSE counts. Secrets go straight to the OS
-            keychain vault — never transcripts or logs.
+            Approvals, questions and key requests from your chats. Approving needs the approval's one-time code.
+            Keys you enter go to the system keychain, never to chats or logs.
           </p>
         </div>
         <div className="control-group" style={{ flexWrap: 'wrap', gap: 8 }}>
@@ -188,6 +376,8 @@ export const NeedsYouInboxPanel: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {lanes.length > 0 && <LanesView lanes={lanes} />}
 
       {feedback && (
         <div className="muted" style={{ marginBottom: 10, fontSize: 12 }}>
@@ -292,6 +482,8 @@ export const NeedsYouInboxPanel: React.FC = () => {
           ))}
         </div>
       )}
+
+      <PhonesSection />
     </div>
   );
 };

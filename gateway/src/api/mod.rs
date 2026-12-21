@@ -45,6 +45,7 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 mod code_verify;
+mod phone;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -87,7 +88,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
         // Server-derived identity: pairing, agent tokens, revocation.
         .merge(crate::principal::routes())
+        // Background commands (#73): spawn, list, stop.
         .merge(crate::sandbox::lifecycle::routes())
+        // OpenSpec change folders (#40): owner-only, approval before "applied".
+        .merge(crate::workspace_collab::openspec::routes())
+        // Curated memory notes (#35): owner review before any prompt use.
+        .merge(crate::memory::curated::routes())
+        // One worktree per agent token, advisory device claims (#32).
+        .merge(crate::worktrees::agent_lifecycle::routes())
+        // Egress credential proxy, manifest and handoff file list (#37).
+        .merge(crate::egress::cred_proxy::routes())
+        // Phone approvals and inbox lanes (#45, #54).
+        .merge(phone::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -944,6 +956,7 @@ struct SendMessageReq {
 
 async fn send_message(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
@@ -1015,6 +1028,13 @@ async fn send_message(
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
+    // Curated memory (#35): remember the strictest privacy this chat was sent with.
+    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
+    // Owner-approved reference notes (#35), before the small-window budget.
+    crate::memory::curated::inject_reference_notes(
+        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
+    );
     let sw_report = match &sw_profile {
         Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
             &mut messages,
@@ -1402,6 +1422,7 @@ async fn cancel_session_run(State(state): State<AppState>, Path(session_id): Pat
 /// and `GET /sessions/{id}/attach` resumes watching from a cursor.
 async fn send_message_stream(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
@@ -1501,6 +1522,13 @@ async fn send_message_stream(
                     .into_response();
             }
         };
+    // Curated memory (#35): remember the strictest privacy this chat was sent with.
+    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
+    // Owner-approved reference notes (#35), before the small-window budget.
+    crate::memory::curated::inject_reference_notes(
+        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
+    );
     let sw_report = match &sw_profile {
         Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
             &mut messages,
@@ -2184,23 +2212,34 @@ async fn list_benchmark_runs(State(state): State<AppState>) -> impl IntoResponse
 
 // Canonical tool-call layer (#63): validation lives in crate::tools.
 async fn sandbox_exec(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
+    let main_ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&main_ws);
+    // An agent with its own worktree (#32) runs there; a broken one is refused.
+    let ws = match crate::worktrees::agent_lifecycle::exec_workspace(&state.db, &main_ws, &principal) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     let (code, v) = crate::tools::sandbox_exec(&state.db, &ws, &headers, &body).await;
     (code, Json(v)).into_response()
 }
 
 async fn tool_call_handler(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
+    let main_ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&main_ws);
+    let ws = match crate::worktrees::agent_lifecycle::exec_workspace(&state.db, &main_ws, &principal) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     let (code, v) = crate::tools::tool_call(&state.db, &ws, &headers, &body).await;
     (code, Json(v)).into_response()
 }
@@ -2389,8 +2428,13 @@ async fn decide_approval(
     let by = owner.label();
     match state.db.decide_approval(&code, &req.decision, &by, None) {
         Ok(crate::db::ApprovalOutcome::Decided(updated)) => Json(updated).into_response(),
-        // Not reachable without a binding; kept so the match stays exhaustive.
-        Ok(crate::db::ApprovalOutcome::NotFound) | Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
+        // Without a binding, only OpenSpec approvals come back BoundElsewhere.
+        Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Change proposals are approved from the Change proposals panel, which shows the exact text being approved. Nothing was approved; denying by code still works." })),
+        )
+            .into_response(),
+        Ok(crate::db::ApprovalOutcome::NotFound) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
         Ok(crate::db::ApprovalOutcome::LockedOut { retry_after_secs }) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(axum::http::header::RETRY_AFTER, retry_after_secs.to_string())],
