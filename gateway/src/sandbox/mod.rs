@@ -483,6 +483,59 @@ fn journal_result_json(r: &ToolExecResult) -> String {
     .to_string()
 }
 
+/// Shown (with the error) wherever an outcome could not be written to GateLog.
+pub(crate) const GATELOG_UNRECORDED_NOTE: &str =
+    "GateLog could not record this outcome. The GateLog row stays open, so a replay reports this step as unknown and never runs it again. The audit log has a 'gatelog_unrecorded' entry.";
+
+/// Close an open GateLog `intent` row with `state` and `result_json`.
+///
+/// Retries once, and only when the row can be read back and is still
+/// `intent`: the update is guarded by `state = 'intent'`, so it can never
+/// apply twice. If the first attempt did land (the row already holds exactly
+/// this state and result), that counts as recorded; anything else is an
+/// error the caller must surface (never claim a recorded outcome). Errors
+/// are logged here at `error` level.
+pub(crate) fn finish_journal(db: &Database, run_id: &str, step: i64, state: &str, result_json: &str) -> std::result::Result<(), String> {
+    let first = match journal_finish_attempt(db, run_id, step, state, result_json) {
+        Ok(()) => return Ok(()),
+        Err(e) => e.to_string(),
+    };
+    let outcome = match db.journal_get(run_id, step) {
+        Ok(Some(row)) if row.state == "intent" => journal_finish_attempt(db, run_id, step, state, result_json)
+            .map_err(|e| format!("{}; retry also failed: {}", first, e)),
+        Ok(Some(row)) if row.state == state && row.result_json.as_deref() == Some(result_json) => Ok(()),
+        Ok(Some(row)) => Err(format!("{} (the row is already '{}')", first, row.state)),
+        Ok(None) => Err(format!("{} (the row is missing)", first)),
+        Err(e) => Err(format!("{}; could not read the row back: {}", first, e)),
+    };
+    if let Err(e) = &outcome {
+        tracing::error!(error = %e, run_id = %run_id, step, "GateLog could not record a step outcome");
+    }
+    outcome.map_err(|e| redact_persisted(&e))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: make the next N GateLog finish attempts on this thread fail
+    /// before touching the database (a transient error).
+    pub(crate) static FAIL_NEXT_JOURNAL_FINISH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn journal_finish_attempt(db: &Database, run_id: &str, step: i64, state: &str, result_json: &str) -> Result<()> {
+    #[cfg(test)]
+    {
+        let fail = FAIL_NEXT_JOURNAL_FINISH.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_sub(1));
+            n > 0
+        });
+        if fail {
+            anyhow::bail!("forced transient test failure");
+        }
+    }
+    db.journal_finish(run_id, step, state, result_json)
+}
+
 fn is_dangerous_or_network_command(cmd: &str) -> bool {
     let lower = cmd.to_lowercase();
     let needles = [
@@ -1791,9 +1844,23 @@ pub async fn execute_sandboxed_tool_granted(
     }
 
     let state = if result.status == "executed" { "done" } else { "failed" };
-    if let Err(e) = db.journal_finish(&run_id, step_index, state, &journal_result_json(&result)) {
-        // The row stays `intent`, so a replay reports indeterminate and never re-runs.
-        tracing::warn!(error = %e, run_id = %run_id, step_index, "GateLog could not record the step outcome");
+    let mut result = result;
+    if let Err(e) = finish_journal(db, &run_id, step_index, state, &journal_result_json(&result)) {
+        // The row stays `intent`, so a replay reports indeterminate and never
+        // re-runs. The caller is told; the effect itself did happen.
+        let note = format!("{} ({})", GATELOG_UNRECORDED_NOTE, e);
+        let _ = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            &audit_cmd,
+            &mode_str,
+            None,
+            None,
+            "gatelog_unrecorded",
+            &format!("{} Step {}#{}.", note, run_id, step_index),
+        );
+        result.reason = if result.reason.is_empty() { note } else { format!("{} {}", result.reason, note) };
     }
     Ok(result)
 }

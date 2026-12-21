@@ -32,7 +32,9 @@ fn label_sandboxed() {
 fn real_sandbox() -> bool {
     let ok = active_sandbox_tier().filesystem_confined;
     if !ok {
-        eprintln!("skipped: no OS sandbox on this host");
+        // verify-sandbox-unix.sh sets this: a missing sandbox is a failure there.
+        assert!(std::env::var("HARNESS_REQUIRE_UNIX_SANDBOX").is_err(), "no OS sandbox on this host, but proof was required");
+        eprintln!("SKIPPED: no OS sandbox on this host");
     }
     ok
 }
@@ -135,8 +137,21 @@ fn long_argv(marker: u32) -> Vec<String> {
             .chain(std::iter::once(marker.to_string()))
             .collect()
     } else {
-        vec!["sleep".into(), format!("{}", 300 + marker % 100)]
+        // Unique per test (found with pgrep); the 120 s timeout still applies.
+        vec!["sleep".into(), format!("{}", 1_900_000 + marker)]
     }
+}
+
+/// Live processes running `sleep <1_900_000 + marker>` (pgrep -f). Never
+/// compiled or run yet (written on Windows).
+#[cfg(unix)]
+fn count_sleepers_with(marker: u32) -> usize {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", &format!("sleep {}", 1_900_000 + marker)])
+        .output()
+        .expect("pgrep is needed for the stop evidence");
+    assert!(matches!(out.status.code(), Some(0) | Some(1)), "pgrep failed: {:?}", out.status);
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count()
 }
 
 fn spawn_body(session: &str, argv: &[String], mode: &str) -> Value {
@@ -310,6 +325,7 @@ fn reservations_never_exceed_the_cap() {
                     actor: "owner".into(),
                     gatelog_run_id: String::new(),
                     gatelog_step: None,
+                    outcome_recorded: None,
                     reason: String::new(),
                     network: "none",
                 };
@@ -345,6 +361,7 @@ fn finished_commands_are_evicted() {
             actor: "owner".into(),
             gatelog_run_id: String::new(),
             gatelog_step: None,
+            outcome_recorded: None,
             reason: String::new(),
             network: "none",
         };
@@ -427,13 +444,15 @@ async fn sessions_are_isolated_and_stop_really_kills() {
     let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok_b), Some(json!({ "id": id }))).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "agent B stopped A's command: {text}");
 
-    #[cfg(target_os = "windows")]
     {
         let t = Instant::now();
         while count_sleepers_with(m) == 0 && t.elapsed() < Duration::from_secs(30) {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        assert_eq!(count_sleepers_with(m), 1, "the command is not running");
+        // Windows: the one powershell. Unix: `sleep`, plus bwrap's own
+        // processes whose command line also names it.
+        let n = count_sleepers_with(m);
+        assert!(if cfg!(windows) { n == 1 } else { n >= 1 }, "the command is not running ({n})");
     }
     let still = wait_state(&e, ROOT, &id, &["running"], 5).await;
     assert_eq!(still["state"], "running", "agent B's stop had an effect");
@@ -443,7 +462,6 @@ async fn sessions_are_isolated_and_stop_really_kills() {
     assert!(matches!(v["command"]["state"].as_str(), Some("stopping") | Some("stopped")), "{text}");
     let done = wait_state(&e, &tok_a, &id, &["stopped", "failed", "exited"], 30).await;
     assert_eq!(done["state"], "stopped", "{done}");
-    #[cfg(target_os = "windows")]
     assert_eq!(count_sleepers_with(m), 0, "the command survived its stop");
     let rows: Vec<Value> = e.db.list_journal().unwrap().into_iter().filter(|r| r["tool"] == BG_TOOL).collect();
     assert_eq!(rows.len(), 1);
@@ -477,6 +495,32 @@ async fn shutdown_stops_everything() {
 /// are left behind.
 #[test]
 fn finish_guard_closes_gatelog_on_drop() {
+    let (_dir, db, mgr, step) = guard_fixture();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = test_guard(&db, &mgr, step);
+        panic!("runner panicked");
+    }));
+    assert!(r.is_err());
+    let rows = db.list_journal().unwrap();
+    assert_eq!(rows[0]["state"], "failed");
+    let v = &mgr.list(None)[0];
+    assert_eq!(v.state, BgState::Failed);
+    assert_eq!(v.outcome_recorded, Some(true));
+    assert!(!db.list_audit_log().unwrap().iter().any(|a| a["outcome"] == "gatelog_unrecorded"));
+}
+
+/// Make every GateLog finish fail (as a full disk or a locked/corrupt
+/// database would), through a trigger on the real file.
+fn break_journal(db_path: &Path, on: &str) {
+    let c = rusqlite::Connection::open(db_path).unwrap();
+    c.execute_batch(&format!(
+        "CREATE TRIGGER test_break_journal BEFORE {} ON effect_journal BEGIN SELECT RAISE(ABORT, 'forced test failure: disk full'); END;",
+        on
+    ))
+    .unwrap();
+}
+
+fn guard_fixture() -> (tempfile::TempDir, Database, BgProcessManager, i64) {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("t.db")).unwrap();
     let mgr = BgProcessManager::new();
@@ -495,20 +539,136 @@ fn finish_guard_closes_gatelog_on_drop() {
         actor: "owner".into(),
         gatelog_run_id: "session:s".into(),
         gatelog_step: None,
+        outcome_recorded: None,
         reason: String::new(),
         network: "none",
     };
     mgr.reserve(view, Arc::new(AtomicBool::new(false)), OutputTail::new(16)).unwrap();
     mgr.update("bg-x", |j| j.view.state = BgState::Running);
     let step = db.journal_intent("session:s", None, BG_TOOL, "hash", None).unwrap();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _g = FinishGuard { db: db.clone(), mgr: mgr.clone(), id: "bg-x".into(), run_id: "session:s".into(), step, armed: true };
+    (dir, db, mgr, step)
+}
+
+fn test_guard(db: &Database, mgr: &BgProcessManager, step: i64) -> FinishGuard {
+    FinishGuard {
+        db: db.clone(),
+        mgr: mgr.clone(),
+        id: "bg-x".into(),
+        run_id: "session:s".into(),
+        step,
+        armed: true,
+        audit: AuditCtx { session_id: "s".into(), actor: "owner".into(), command: "{}".into(), mode: "ReadOnly".into() },
+    }
+}
+
+/// A GateLog finish that cannot be written is surfaced, not swallowed:
+/// `finish` returns the note, an audit row `gatelog_unrecorded` exists, the
+/// row stays `intent`, and (drop path) the job says the outcome was not
+/// recorded.
+#[test]
+fn unrecorded_outcome_is_surfaced() {
+    let (dir, db, mgr, step) = guard_fixture();
+    break_journal(&dir.path().join("t.db"), "UPDATE");
+    let mut g = test_guard(&db, &mgr, step);
+    let r = g.finish("done", &json!({ "status": "exited" }));
+    let note = r.expect_err("a failed GateLog finish was reported as recorded");
+    assert!(note.contains("GateLog could not record this outcome"), "{note}");
+    assert!(note.contains("forced test failure"), "{note}");
+    assert_eq!(db.journal_get("session:s", step).unwrap().unwrap().state, "intent");
+    let audit = db.list_audit_log().unwrap();
+    let row = audit.iter().find(|a| a["outcome"] == "gatelog_unrecorded").expect("audit row for the unrecorded outcome");
+    assert_eq!(row["tool_name"], BG_TOOL);
+    drop(g);
+
+    // Drop path (panicked runner) with the same broken journal.
+    let step2 = db.journal_intent("session:s", None, BG_TOOL, "hash2", None);
+    assert!(step2.is_ok());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = test_guard(&db, &mgr, step2.unwrap());
         panic!("runner panicked");
     }));
-    assert!(r.is_err());
-    let rows = db.list_journal().unwrap();
-    assert_eq!(rows[0]["state"], "failed");
-    assert_eq!(mgr.list(None)[0].state, BgState::Failed);
+    let v = &mgr.list(None)[0];
+    assert_eq!(v.state, BgState::Failed);
+    assert_eq!(v.outcome_recorded, Some(false), "{v:?}");
+    assert!(v.reason.contains("GateLog could not record this outcome"), "{}", v.reason);
+}
+
+/// `finish_journal` treats an earlier attempt that already landed with the
+/// same state and result as recorded, and anything else as not recorded.
+#[test]
+fn finish_journal_reads_back_before_claiming() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("t.db")).unwrap();
+    let a = db.journal_intent("r", None, BG_TOOL, "h", None).unwrap();
+    db.journal_finish("r", a, "done", "{\"x\":1}").unwrap();
+    assert!(finish_journal(&db, "r", a, "done", "{\"x\":1}").is_ok());
+    assert!(finish_journal(&db, "r", a, "done", "{\"x\":2}").is_err());
+    assert!(finish_journal(&db, "r", a, "failed", "{\"x\":1}").is_err());
+    assert!(finish_journal(&db, "r", 99, "done", "{}").unwrap_err().contains("missing"));
+}
+
+/// One transient failure while the row is still `intent` is retried once
+/// and recorded; two are reported, and the row stays `intent`.
+#[test]
+fn finish_journal_retries_once_while_intent() {
+    use crate::sandbox::FAIL_NEXT_JOURNAL_FINISH as F;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("t.db")).unwrap();
+    let a = db.journal_intent("r", None, BG_TOOL, "h", None).unwrap();
+    F.with(|c| c.set(1));
+    assert!(finish_journal(&db, "r", a, "done", "{}").is_ok());
+    assert_eq!(db.journal_get("r", a).unwrap().unwrap().state, "done");
+    let b = db.journal_intent("r", None, BG_TOOL, "h2", None).unwrap();
+    F.with(|c| c.set(2));
+    let e = finish_journal(&db, "r", b, "done", "{}").unwrap_err();
+    F.with(|c| c.set(0));
+    assert!(e.contains("retry also failed"), "{e}");
+    assert_eq!(db.journal_get("r", b).unwrap().unwrap().state, "intent");
+}
+
+/// If GateLog cannot record the intent, nothing starts: 409, no job, an
+/// audit row `blocked_journal`. Uses a read-only allowlisted command that
+/// would otherwise start without approval.
+#[tokio::test]
+async fn intent_failure_blocks_launch() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    break_journal(&e._dir.path().join("harness.db"), "INSERT");
+    let echo: Vec<String> = vec!["echo".into(), "hi".into()];
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &echo, "read_only"))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{text}");
+    assert_eq!(v["executed"], false, "{text}");
+    assert!(e.mgr.list(None).is_empty(), "a job was left behind");
+    assert!(lock(&e.mgr.jobs).is_empty(), "the slot was not released");
+    assert!(e.db.list_journal().unwrap().is_empty());
+    assert!(e.db.list_audit_log().unwrap().iter().any(|a| a["outcome"] == "blocked_journal"));
+}
+
+/// End to end: a real sandboxed command finishes while GateLog cannot be
+/// written. The owner and the session's agent both see
+/// `outcome_recorded: false` and the reason; the row stays `intent`.
+#[tokio::test]
+async fn unrecorded_outcome_is_visible_through_the_api() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    break_journal(&e._dir.path().join("harness.db"), "UPDATE");
+    let v = owner_spawn(&e, &s, &quick_argv()).await;
+    let id = v["command"]["id"].as_str().unwrap().to_string();
+    let done = wait_state(&e, ROOT, &id, &["exited", "failed"], 60).await;
+    assert_eq!(done["outcome_recorded"], false, "{done}");
+    assert!(done["reason"].as_str().unwrap().contains("GateLog could not record this outcome"), "{done}");
+    let seen = wait_state(&e, &tok, &id, &["exited", "failed"], 5).await;
+    assert_eq!(seen["outcome_recorded"], false, "{seen}");
+    let rows: Vec<Value> = e.db.list_journal().unwrap().into_iter().filter(|r| r["tool"] == BG_TOOL).collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["state"], "intent");
+    assert!(e.db.list_audit_log().unwrap().iter().any(|a| a["outcome"] == "gatelog_unrecorded"));
 }
 
 /// Without an OS sandbox, agents cannot start or stop background commands

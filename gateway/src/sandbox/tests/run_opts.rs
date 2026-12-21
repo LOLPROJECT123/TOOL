@@ -319,6 +319,222 @@ mod windows {
     }
 }
 
+/// Linux (bubblewrap) and macOS (Seatbelt) evidence for `RunOptions`.
+///
+/// NEVER COMPILED OR RUN: written on Windows, where `cfg(unix)` code is not
+/// built. `gateway/scripts/verify-sandbox-unix.sh` runs these with
+/// `HARNESS_REQUIRE_UNIX_SANDBOX=1`, which turns a missing sandbox tool
+/// (bwrap / sandbox-exec) into a failure instead of a skip.
+#[cfg(unix)]
+mod unix {
+    use super::*;
+
+    /// The OS sandbox tier for these tests. Without one: panic when proof
+    /// was asked for, otherwise a loud skip.
+    pub(crate) fn unix_tier(test: &str) -> Option<SandboxTier> {
+        let t = active_sandbox_tier();
+        let expected = if cfg!(target_os = "macos") { SandboxTier::MacosSeatbelt } else { SandboxTier::LinuxBubblewrap };
+        if t.tier == expected {
+            return Some(t.tier);
+        }
+        if std::env::var("HARNESS_REQUIRE_UNIX_SANDBOX").is_ok() {
+            panic!("{test}: expected {:?} but the active tier is {:?} ({}). Install bubblewrap (Linux) or run on macOS with /usr/bin/sandbox-exec.", expected, t.tier, t.notes);
+        }
+        eprintln!("SKIPPED {test}: no OS sandbox ({:?}); set HARNESS_REQUIRE_UNIX_SANDBOX=1 to make this a failure", t.tier);
+        None
+    }
+
+    /// Live processes whose full command line contains `pat` (pgrep -f).
+    /// Panics if pgrep cannot run, so a missing tool never reads as "0 left".
+    fn count_procs(pat: &str) -> usize {
+        let out = std::process::Command::new("pgrep").args(["-f", pat]).output().expect("pgrep is needed for the tree-kill evidence");
+        // pgrep exits 1 when nothing matches; 2/3 are real errors.
+        assert!(matches!(out.status.code(), Some(0) | Some(1)), "pgrep failed: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count()
+    }
+
+    fn unique_secs() -> u64 {
+        1_900_000 + (uuid::Uuid::new_v4().as_u128() % 90_000) as u64
+    }
+
+    fn ws() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        (dir, ws)
+    }
+
+    async fn wait_for_procs(pat: &str, at_least: usize) -> usize {
+        let t = Instant::now();
+        let mut n = 0;
+        while t.elapsed() < Duration::from_secs(30) {
+            n = count_procs(pat);
+            if n >= at_least {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        n
+    }
+
+    async fn wait_gone(pat: &str) -> usize {
+        let t = Instant::now();
+        while count_procs(pat) != 0 && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        count_procs(pat)
+    }
+
+    /// Cancel ends the command and the background children it started (a
+    /// shell plus two `sleep`s), and the run returns promptly.
+    #[tokio::test]
+    async fn unix_cancel_kills_the_whole_tree() {
+        let Some(tier) = unix_tier("unix_cancel_kills_the_whole_tree") else { return };
+        let (_d, ws) = ws();
+        let n = unique_secs();
+        let pat = format!("sleep {}", n);
+        let line = format!("sleep {n} & sleep {n} & wait");
+        let o = RunOptions::new(Duration::from_secs(120));
+        let cancel = o.cancel.clone();
+        let ws2 = ws.clone();
+        let task = tokio::spawn(async move {
+            run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws2, &["/bin/sh", "-c", &line], &o).await
+        });
+        let seen = wait_for_procs(&pat, 2).await;
+        assert!(seen >= 2, "the two sleeps did not start ({seen})");
+        let t = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        let out = task.await.unwrap().expect("launch");
+        assert!(t.elapsed() < Duration::from_secs(8), "cancel took {:?}", t.elapsed());
+        assert!(out.cancelled && !out.timed_out, "{:?}", out);
+        assert_eq!(wait_gone(&pat).await, 0, "a process of the cancelled run is still alive");
+    }
+
+    /// The timeout ends the whole tree too.
+    #[tokio::test]
+    async fn unix_timeout_kills_the_whole_tree() {
+        let Some(tier) = unix_tier("unix_timeout_kills_the_whole_tree") else { return };
+        let (_d, ws) = ws();
+        let n = unique_secs();
+        let pat = format!("sleep {}", n);
+        let line = format!("sleep {n} & sleep {n} & wait");
+        let o = RunOptions::new(Duration::from_secs(3));
+        let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/sh", "-c", &line], &o).await.expect("launch");
+        assert!(out.timed_out, "{:?}", out);
+        assert_eq!(wait_gone(&pat).await, 0, "a process of the timed-out run is still alive");
+    }
+
+    /// A command that leaves a background child behind and exits: the child
+    /// does not outlive the run (process group kill after exit; under bwrap
+    /// also the PID namespace).
+    #[tokio::test]
+    async fn unix_leftover_child_is_ended_after_exit() {
+        let Some(tier) = unix_tier("unix_leftover_child_is_ended_after_exit") else { return };
+        let (_d, ws) = ws();
+        let n = unique_secs();
+        let pat = format!("sleep {}", n);
+        let line = format!("sleep {n} >/dev/null 2>&1 </dev/null & echo started");
+        let o = RunOptions::new(Duration::from_secs(30));
+        let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/sh", "-c", &line], &o).await.expect("launch");
+        assert!(!out.timed_out && !out.cancelled, "{:?}", out);
+        assert_eq!(wait_gone(&pat).await, 0, "a child outlived its run");
+    }
+
+    /// Dropping the run future (an aborted task) still ends the command.
+    #[tokio::test]
+    async fn unix_dropping_the_run_ends_it() {
+        let Some(tier) = unix_tier("unix_dropping_the_run_ends_it") else { return };
+        let (_d, ws) = ws();
+        let n = unique_secs();
+        let pat = format!("sleep {}", n);
+        let line = format!("sleep {n} & wait");
+        let o = RunOptions::new(Duration::from_secs(120));
+        let cancel = o.cancel.clone();
+        let ws2 = ws.clone();
+        let task = tokio::spawn(async move {
+            run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws2, &["/bin/sh", "-c", &line], &o).await
+        });
+        assert!(wait_for_procs(&pat, 1).await >= 1, "the command did not start");
+        task.abort();
+        let _ = task.await;
+        assert!(cancel.load(Ordering::SeqCst), "dropping the run did not set the cancel flag");
+        assert_eq!(wait_gone(&pat).await, 0, "the command outlived its dropped run");
+    }
+
+    /// Caller variables reach the sandboxed command (bwrap: `--setenv`;
+    /// Seatbelt: the command's environment); the gateway's own environment
+    /// does not; HOME is the gateway-owned home.
+    #[tokio::test]
+    async fn unix_env_and_home_reach_only_the_command() {
+        let Some(tier) = unix_tier("unix_env_and_home_reach_only_the_command") else { return };
+        let (d, ws) = ws();
+        let data = d.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let home = agent_home_dir(&data, "unix-env").unwrap();
+        std::env::set_var("HARNESS_UNIX_PARENT_TOKEN", "parent-secret-value-5531");
+        let mut o = RunOptions::new(Duration::from_secs(30));
+        o.env = env_of(&[("BG_VISIBLE", "visible-4471")]);
+        o.home = Some(home.clone());
+        let out = run_isolated_opts(&tier, &SandboxMode::ReadOnly, &ws, &["/usr/bin/env"], &o).await.expect("launch");
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.exit_code, Some(0), "{s} {}", String::from_utf8_lossy(&out.stderr));
+        assert!(s.lines().any(|l| l == "BG_VISIBLE=visible-4471"), "{s}");
+        assert!(!s.contains("parent-secret-value-5531") && !s.contains("HARNESS_UNIX_PARENT_TOKEN"), "{s}");
+        // macOS temp folders resolve /var -> /private/var; either spelling.
+        let real = std::fs::canonicalize(&home).unwrap();
+        let ok = [home.clone(), real].iter().any(|h| s.lines().any(|l| l == format!("HOME={}", h.display())));
+        assert!(ok, "HOME is not the agent home {}: {s}", home.display());
+    }
+
+    /// The home is writable in workspace_write mode and read-only in
+    /// read_only mode; a folder outside workspace and home is neither
+    /// readable nor writable.
+    #[tokio::test]
+    async fn unix_home_is_writable_and_outside_is_not() {
+        let Some(tier) = unix_tier("unix_home_is_writable_and_outside_is_not") else { return };
+        let (d, ws) = ws();
+        let data = d.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let home = agent_home_dir(&data, "unix-home").unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside-secret-7719").unwrap();
+
+        let mut o = RunOptions::new(Duration::from_secs(30));
+        o.home = Some(home.clone());
+        let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/sh", "-c", "mkdir \"$HOME/made\" && echo ok"], &o)
+            .await
+            .expect("launch");
+        assert_eq!(out.exit_code, Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(home.join("made").is_dir(), "the command could not write its home");
+
+        let out = run_isolated_opts(&tier, &SandboxMode::ReadOnly, &ws, &["/bin/sh", "-c", "mkdir \"$HOME/ro\""], &o).await.expect("launch");
+        assert_ne!(out.exit_code, Some(0));
+        assert!(!home.join("ro").exists(), "read_only mode wrote the home");
+
+        let secret = outside.join("secret.txt").to_string_lossy().to_string();
+        let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/cat", &secret], &o).await.expect("launch");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("outside-secret-7719"), "read a file outside workspace and home");
+        let target = outside.join("written").to_string_lossy().to_string();
+        let _ = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/mkdir", &target], &o).await;
+        assert!(!outside.join("written").exists(), "wrote outside workspace and home");
+    }
+
+    /// The workspace is writable in workspace_write and not in read_only.
+    #[tokio::test]
+    async fn unix_workspace_write_follows_the_mode() {
+        let Some(tier) = unix_tier("unix_workspace_write_follows_the_mode") else { return };
+        let (_d, ws) = ws();
+        let o = RunOptions::new(Duration::from_secs(30));
+        let a = ws.join("a").to_string_lossy().to_string();
+        let b = ws.join("b").to_string_lossy().to_string();
+        let _ = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/mkdir", &a], &o).await.expect("launch");
+        assert!(ws.join("a").is_dir(), "workspace_write could not write the workspace");
+        let _ = run_isolated_opts(&tier, &SandboxMode::ReadOnly, &ws, &["/bin/mkdir", &b], &o).await.expect("launch");
+        assert!(!ws.join("b").exists(), "read_only wrote the workspace");
+    }
+}
+
 #[test]
 fn bg_readonly_rule_excludes_git_and_env() {
     let cmd = |argv: &[&str], env: &[(&str, &str)]| {
