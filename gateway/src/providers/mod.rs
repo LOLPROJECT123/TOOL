@@ -232,6 +232,17 @@ fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
+/// HTTP client for local/LAN engines. No proxy env (HTTP_PROXY would carry
+/// Local Only data off the machine) and no redirects (a 30x would send the
+/// body to a host `validate_endpoint` never checked).
+pub fn local_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?)
+}
+
 /// Plain-language adaptive-depth system prompt prefix (stable prefix first for KV/prompt cache hits).
 pub fn explanation_system_prompt(level: &str) -> &'static str {
     match level {
@@ -309,14 +320,22 @@ pub fn classify_host(host: &str) -> HostClass {
 ///   override pointing at loopback/LAN would leak the BYOK key inward).
 /// Custom OpenAI-compatible endpoints may be LAN/self-hosted (still never metadata).
 pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<()> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| anyhow!("Endpoint '{}' must be an http(s) URL.", url))?;
+    // The host is taken from the parser reqwest sends with. Characters that
+    // parser treats as authority ends or silently drops are refused outright,
+    // so the string a user sees and the host data goes to cannot differ.
+    if url.contains(|c: char| matches!(c, '?' | '#' | '\\') || c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!(
+            "Endpoint '{}' must not contain '?', '#', '\\', spaces or control characters.",
+            url.escape_debug()
+        ));
+    }
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| anyhow!("Endpoint '{}' must be an http(s) URL.", url))?;
+    let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(anyhow!("Endpoint '{}' must use http or https.", url));
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.contains('@') {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(anyhow!("Endpoint '{}' must not embed credentials.", url));
     }
     let host = crate::auth::url_host(url)
@@ -1079,9 +1098,7 @@ async fn call_local_openai_compat(
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = local_http_client(Duration::from_secs(120))?;
 
     let resp = client
         .post(&url)
@@ -1250,6 +1267,83 @@ mod security_tests {
         assert!(validate_endpoint("openai", "https://api.openai.com/v1", false).is_ok());
         // Custom self-hosted endpoint on LAN is allowed (never metadata).
         assert!(validate_endpoint("openai_compat", "http://192.168.1.10:8000/v1", false).is_ok());
+    }
+
+    /// The host checked must be the host reqwest sends to. reqwest ends the
+    /// authority at '?', '#' and '\' too, so these all go to a public host.
+    #[test]
+    fn endpoint_host_is_the_host_reqwest_sends_to() {
+        for ep in [
+            "http://evil.example?.local",
+            "http://evil.example#.local",
+            "http://evil.example\\.local",
+            "https://paid.example\\v1\\chat#.local",
+            "http://127.0.0.1:11434/v1?x",
+            "http://127.0.0.1:11434/v1#x",
+            "http://127.0.0.1:11434/v1\n",
+            "http://127.0.0.1:11434/v1 ",
+            "http://127.0.0.1@evil.example/v1",
+            "http://evil.example:x@127.0.0.1/v1",
+            "http://",
+            "not a url",
+        ] {
+            assert!(validate_endpoint("ollama", ep, true).is_err(), "accepted {:?}", ep);
+        }
+        // Third-party: a '\' or '#' must not hide a local host from the BYOK check.
+        assert!(validate_endpoint("openai", "https://127.0.0.1\\@api.openai.com/v1", false).is_err());
+        assert!(validate_endpoint("openai", "https://api.openai.com#@127.0.0.1/v1", false).is_err());
+        // Numeric IPv4 forms are normalized by the sending parser: metadata stays blocked.
+        assert!(validate_endpoint("openai_compat", "http://0xa9fea9fe/latest", false).is_err());
+        assert!(validate_endpoint("openai_compat", "http://2852039166/latest", false).is_err());
+        // Legit endpoints still pass.
+        assert!(validate_endpoint("ollama", "http://[::1]:11434/v1", true).is_ok());
+        assert!(validate_endpoint("ollama", "HTTP://LOCALHOST:11434/v1", true).is_ok());
+        assert_eq!(crate::auth::url_host("http://evil.example?.local").as_deref(), Some("evil.example"));
+        assert_eq!(crate::auth::url_host("https://paid.example\\v1#.local").as_deref(), Some("paid.example"));
+        assert_eq!(crate::auth::url_host("http://[::1]:7700").as_deref(), Some("::1"));
+    }
+
+    /// Local engines get Local Only data: a 307 from a LAN/loopback engine
+    /// must not forward the POST body to another host.
+    #[tokio::test]
+    async fn local_engine_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit2 = hit.clone();
+        tokio::spawn(async move {
+            if target.accept().await.is_ok() {
+                hit2.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let engine = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine_addr = engine.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = engine.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/v1/chat/completions\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                    target_addr
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let req = GenerationRequest {
+            provider: "ollama".into(),
+            model_id: "m".into(),
+            endpoint: Some(format!("http://{}/v1", engine_addr)),
+            privacy_class: "local_only".into(),
+            explanation_level: "Standard".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "private".into() }],
+            temperature: 0.0,
+            max_tokens: 16,
+            context_limit: 8192,
+        };
+        assert!(call_local_openai_compat(&req, true, 0.0).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "redirect was followed");
     }
 
     #[tokio::test]

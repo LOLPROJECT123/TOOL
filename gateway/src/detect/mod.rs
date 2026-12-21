@@ -590,6 +590,8 @@ async fn detect_runtimes_and_models(
 ) -> (Vec<DetectedRuntime>, Vec<DetectedLocalModel>) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .unwrap_or_default();
 

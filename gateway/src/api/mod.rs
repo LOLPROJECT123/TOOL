@@ -1661,10 +1661,12 @@ async fn send_message_stream(
                     format!("{}/v1/chat/completions", base)
                 };
                 let start = std::time::Instant::now();
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(90))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
+                let client = match crate::providers::local_http_client(
+                    std::time::Duration::from_secs(90),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return RunOutcome::Blocked(e.to_string()),
+                };
                 let resp = client
                     .post(&url)
                     .json(&serde_json::json!({
