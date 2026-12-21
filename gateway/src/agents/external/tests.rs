@@ -256,13 +256,16 @@ async fn probe_environment_has_no_secret_or_token() {
     let argv: &[&str] = &["cmd", "/C", "set"];
     #[cfg(not(target_os = "windows"))]
     let argv: &[&str] = &["env"];
+    // In CI (HARNESS_REQUIRE_SANDBOX=1) a host without its OS sandbox
+    // fails here instead of passing through the refusal branch below.
+    let real = crate::sandbox::real_sandbox_or_skip("agents::external::tests::probe_environment_has_no_secret_or_token");
     let res = run_probe_raw(dir.path(), argv).await;
     if !active_sandbox_tier().filesystem_confined {
         let e = res.err().expect("no OS sandbox: nothing runs");
         assert!(e.contains("no OS sandbox"), "{e}");
-        eprintln!("skipped environment dump: no OS sandbox on this host");
         return;
     }
+    assert!(real, "the active tier claims confinement but the host's OS sandbox is not usable");
     let out = res.expect("env dump runs in the sandbox");
     assert_eq!(out.exit_code, Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_string();
