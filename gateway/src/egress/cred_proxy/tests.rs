@@ -479,7 +479,9 @@ async fn private_addresses_and_rebinding_are_refused_before_the_key() {
     }
     let sid = session(&e.db, "api_ok");
     let tok = agent(&e.app, "alpha", &sid, &["egress.proxy"]).await;
-    e.vault.set_key("egress:demo", SECRET.into());
+    // No key is stored, so even with a broken check nothing could be sent
+    // anywhere; the order (address check before key) is tested below with
+    // `proxy` directly.
     register_via_router(&e.app, &entry("api.example.test")).await;
     let url = "https://api.example.test/v1/x";
     for answers in [
@@ -512,8 +514,24 @@ async fn private_addresses_and_rebinding_are_refused_before_the_key() {
         register_via_router(&e.app, &x).await;
         let (st, b) = proxy_call(&e.app, &tok, &sid, "GET", &format!("https://{}/v1/x", host), None).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{host}: {b}");
+        assert!(b.contains("private, local or reserved") || b.contains("metadata"), "{host}: {b}");
     }
     net::TEST_RESOLVER.with(|t| *t.borrow_mut() = None);
+
+    // Order: the address is refused before the key is read.
+    register_via_router(&e.app, &entry("api.example.test")).await;
+    let reads = AtomicUsize::new(0);
+    let secret = |_: &str| {
+        reads.fetch_add(1, Ordering::SeqCst);
+        None
+    };
+    let r = FakeResolver { answers: vec!["192.168.1.10".parse().unwrap()], calls: AtomicUsize::new(0) };
+    let penv = ProxyEnv { db: &e.db, gateway_port: GATEWAY_PORT, resolver: &r, secret: &secret };
+    let who = Principal::Owner(crate::principal::OwnerPrincipal { session_id: None });
+    let req = EgressProxyRequest { session_id: sid.clone(), manifest_id: "api".into(), method: "GET".into(), url: url.into(), body: None, content_type: None };
+    let res = proxy(&penv, &who, &req).await;
+    assert!(res.is_err());
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "key read before the address check");
 }
 
 /// Guard: redirects are not followed.
@@ -569,13 +587,14 @@ async fn proxy_environment_is_ignored() {
 #[tokio::test]
 async fn local_only_refuses_before_lookup_for_both_kinds() {
     let e = env();
+    // No key stored and a private answer: with a broken gate the request
+    // still could not leave this computer.
     register_via_router(&e.app, &entry("api.example.test")).await;
-    e.vault.set_key("egress:demo", SECRET.into());
     let url = "https://api.example.test/v1/x";
 
     let lo = session(&e.db, "local_only");
     let tok = agent(&e.app, "alpha", &lo, &["egress.proxy"]).await;
-    let r = install_resolver(&["93.184.216.34"]);
+    let r = install_resolver(&["10.0.0.5"]);
     let (st, b) = proxy_call(&e.app, &tok, &lo, "GET", url, None).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
     assert!(b.contains("Local Only"), "{b}");
@@ -593,6 +612,7 @@ async fn local_only_refuses_before_lookup_for_both_kinds() {
     net::TEST_RESOLVER.with(|t| *t.borrow_mut() = None);
 
     // Loopback stays allowed under Local Only.
+    e.vault.set_key("egress:demo", SECRET.into());
     let (addr, seen) = server(|_| http_ok("ok", "")).await;
     let mut lx = entry(&addr.to_string());
     lx.id = "api".into();
