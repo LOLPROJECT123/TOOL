@@ -244,13 +244,13 @@ fn update(db: &Database, f: impl FnOnce(&mut Vec<EgressManifestEntry>) -> bool) 
 }
 
 /// Open an approval for `e`. Returns the public record (never the code).
-pub fn request_approval(db: &Database, e: &EgressManifestEntry, gateway_port: u16) -> R<(Value, String)> {
+pub fn request_approval(db: &Database, e: &EgressManifestEntry, gateway_port: u16, requested_by: &str) -> R<(Value, String)> {
     validate_entry(e, gateway_port)?;
     let hash = manifest_hash(e);
     let expires = (chrono::Utc::now() + chrono::Duration::minutes(APPROVAL_TTL_MINUTES)).to_rfc3339();
     // The code is dropped here: the owner reads it from the approvals list.
     let (public, _code) = db
-        .create_pending_bound_approval(APPROVAL_SESSION, &approval_summary(e, &hash), Some(&hash), APPROVAL_RISK, &expires)
+        .create_pending_requested_approval(APPROVAL_SESSION, &approval_summary(e, &hash), Some(&hash), APPROVAL_RISK, &expires, requested_by)
         .map_err(internal)?;
     Ok((public, hash))
 }
@@ -499,8 +499,9 @@ struct RequestReq {
     entry: EgressManifestEntry,
 }
 
-async fn request_handler(_o: OwnerOnly, State(state): State<crate::api::AppState>, Json(req): Json<RequestReq>) -> Response {
-    match request_approval(&state.db, &req.entry, state.config.port) {
+async fn request_handler(OwnerOnly(owner): OwnerOnly, State(state): State<crate::api::AppState>, Json(req): Json<RequestReq>) -> Response {
+    // Server-derived requester (always `owner` here: the route is owner-only).
+    match request_approval(&state.db, &req.entry, state.config.port, &owner.binding_actor()) {
         Ok((approval, hash)) => (
             StatusCode::CREATED,
             Json(json!({
