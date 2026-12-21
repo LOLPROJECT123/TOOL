@@ -20,7 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macos-15-intel: on the first two runs no macos-latest (arm64)
+        # runner picked the job up within 15 minutes ("not acquired ...
+        # capacity constraints"). Seatbelt is the same on Intel, so the Intel
+        # image is a second chance at macOS evidence.
+        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -99,20 +103,37 @@ jobs:
       # the tests run with (an elevated runner can override some ACLs).
       - name: Runner account and privileges (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
           whoami
           whoami /priv
           whoami /groups | Select-String 'Mandatory Label|Administrators'
+          "session id: $((Get-Process -Id $PID).SessionId)"
+          # Can this account rewrite a DACL that denies WRITE_DAC to
+          # Everyone and limits owner rights to read? (The AppContainer
+          # cleanup test relies on "no".)
+          $f = Join-Path $env:TEMP "dacl-probe.txt"; Set-Content $f x
+          "owner: $((Get-Acl $f).Owner)"
+          $sd = New-Object System.Security.AccessControl.FileSecurity
+          $sd.SetSecurityDescriptorSddlForm('D:P(D;;WD;;;WD)(A;;FR;;;OW)', 'Access')
+          [System.IO.File]::SetAccessControl($f, $sd)
+          "probe DACL: $((Get-Acl $f).Sddl)"
+          icacls $f /grant '*S-1-1-0:(R)'
+          "icacls rewrite exit code: $LASTEXITCODE (0 = this account can override the deny)"
+          $global:LASTEXITCODE = 0
 
       - name: Sandbox evidence (must run, never skip)
         run: bash .github/scripts/sandbox-evidence.sh
 
+      # The next steps also run when the evidence step failed, so one run
+      # reports every failure (the job still fails).
       - name: cargo test (full suite)
+        if: ${{ !cancelled() }}
         working-directory: gateway
         run: cargo test --locked
 
       - name: npm ci + build
+        if: ${{ !cancelled() }}
         working-directory: web
         run: |
           npm ci
