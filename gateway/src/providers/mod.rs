@@ -273,7 +273,11 @@ pub enum HostClass {
 }
 
 pub fn classify_host(host: &str) -> HostClass {
-    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_lowercase();
+    // A trailing dot is the same DNS name ("localhost." == "localhost").
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_lowercase();
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d) connects to the IPv4 address: classify that.
+    let mapped = h.parse::<std::net::Ipv6Addr>().ok().and_then(|ip| ip.to_ipv4_mapped());
+    let h = mapped.map(|ip| ip.to_string()).unwrap_or(h);
     if h == "localhost" || h.ends_with(".local") {
         return HostClass::LocalName;
     }
@@ -1295,6 +1299,16 @@ mod security_tests {
         // Numeric IPv4 forms are normalized by the sending parser: metadata stays blocked.
         assert!(validate_endpoint("openai_compat", "http://0xa9fea9fe/latest", false).is_err());
         assert!(validate_endpoint("openai_compat", "http://2852039166/latest", false).is_err());
+        // IPv4-mapped IPv6 is classified by its IPv4 address.
+        assert_eq!(classify_host("::ffff:169.254.169.254"), HostClass::Metadata);
+        assert_eq!(classify_host("[::ffff:127.0.0.1]"), HostClass::Loopback);
+        assert!(validate_endpoint("openai_compat", "http://[::ffff:169.254.169.254]/latest", false).is_err());
+        assert!(validate_endpoint("openai", "https://[::ffff:127.0.0.1]/v1", false).is_err());
+        assert!(validate_endpoint("ollama", "http://[::ffff:127.0.0.1]:11434/v1", true).is_ok());
+        // Trailing dot is the same name.
+        assert_eq!(classify_host("localhost."), HostClass::LocalName);
+        assert!(validate_endpoint("openai_compat", "http://metadata.google.internal./", false).is_err());
+        assert!(validate_endpoint("openai", "https://localhost./v1", false).is_err());
         // Legit endpoints still pass.
         assert!(validate_endpoint("ollama", "http://[::1]:11434/v1", true).is_ok());
         assert!(validate_endpoint("ollama", "HTTP://LOCALHOST:11434/v1", true).is_ok());
