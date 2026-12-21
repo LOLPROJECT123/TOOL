@@ -547,3 +547,43 @@ async fn background_routes_need_sandbox_exec() {
         assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {text}");
     }
 }
+
+/// Read-only auto-approval cannot be steered: git (config from the
+/// workspace or the persistent home can name commands to run) and any
+/// request that sets environment variables always need the owner's
+/// approval. Control: a plain allowlisted command still starts without one.
+#[tokio::test]
+async fn git_and_env_requests_always_need_approval() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
+    let git_status: Vec<String> = vec!["git".into(), "status".into()];
+    let echo: Vec<String> = vec!["echo".into(), "hi".into()];
+    let mut fsmonitor = spawn_body(&s, &git_status, "workspace_write");
+    fsmonitor["env"] = json!({ "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "evil" });
+    let mut ext_diff = spawn_body(&s, &vec!["git".into(), "diff".into()], "workspace_write");
+    ext_diff["env"] = json!({ "GIT_EXTERNAL_DIFF": "evil" });
+    let mut echo_env = spawn_body(&s, &echo, "workspace_write");
+    echo_env["env"] = json!({ "FOO": "bar" });
+    let mut echo_env_ro = spawn_body(&s, &echo, "read_only");
+    echo_env_ro["env"] = json!({ "FOO": "bar" });
+    // workspace_write: the owner must approve. read_only: a command that is
+    // not auto-allowed is refused outright (nothing to approve there).
+    for (name, body, want) in [
+        ("git status + GIT_CONFIG fsmonitor", fsmonitor, "approval_required"),
+        ("git diff + GIT_EXTERNAL_DIFF", ext_diff, "approval_required"),
+        ("plain git status, workspace_write", spawn_body(&s, &git_status, "workspace_write"), "approval_required"),
+        ("echo with env, workspace_write", echo_env, "approval_required"),
+        ("plain git status, read_only", spawn_body(&s, &git_status, "read_only"), "blocked_policy"),
+        ("echo with env, read_only", echo_env_ro, "blocked_policy"),
+    ] {
+        let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{name}: {text}");
+        assert_eq!(v["status"], want, "{name} ran without approval: {text}");
+    }
+    assert!(e.db.list_journal().unwrap().is_empty(), "something started");
+    // Control: the read-only allowlist itself still works.
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &echo, "read_only"))).await;
+    assert_eq!(st, StatusCode::CREATED, "control: {text}");
+}

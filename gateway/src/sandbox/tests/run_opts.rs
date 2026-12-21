@@ -318,3 +318,22 @@ mod windows {
         assert!(!profile_exists(&p));
     }
 }
+
+#[test]
+fn bg_readonly_rule_excludes_git_and_env() {
+    let cmd = |argv: &[&str], env: &[(&str, &str)]| {
+        serde_json::to_string(&BgCommand {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            timeout_secs: 10,
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        })
+        .unwrap()
+    };
+    assert!(bg_command_is_readonly(&cmd(&["echo", "hi"], &[])));
+    assert!(bg_command_is_readonly(&cmd(&["ls"], &[])));
+    for argv in [&["git", "status"][..], &["git", "log"], &["git", "diff"], &["GIT", "status"]] {
+        assert!(!bg_command_is_readonly(&cmd(argv, &[])), "{argv:?}");
+    }
+    assert!(!bg_command_is_readonly(&cmd(&["echo", "hi"], &[("FOO", "1")])));
+    assert!(!bg_command_is_readonly(&cmd(&["git", "status"], &[("GIT_CONFIG_COUNT", "1")])));
+}

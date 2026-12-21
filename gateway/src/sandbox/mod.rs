@@ -2158,12 +2158,27 @@ pub(crate) struct BgCommand {
     pub env: std::collections::BTreeMap<String, String>,
 }
 
-/// A `shell_bg` command counts as read-only only under the same rule as
-/// `shell_exec` (safe-command allowlist), and only when no argument has
-/// whitespace (so the joined form is exactly the argv).
+/// A `shell_bg` command counts as read-only (runs without approval) only
+/// under the same rule as `shell_exec` (safe-command allowlist), only when
+/// no argument has whitespace (so the joined form is exactly the argv), and
+/// never when:
+/// - any environment variable is set: variables can steer a program into
+///   running other code (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0=core.fsmonitor`,
+///   `GIT_EXTERNAL_DIFF`, ...), so a request with `env` always needs approval;
+/// - the program is git: git runs commands named in its config (fsmonitor,
+///   hooks, external diff/textconv, filters), and that config can come from
+///   the workspace or from the persistent agent home (a `.gitconfig` left by
+///   an earlier approved run), so background git always needs approval.
 fn bg_command_is_readonly(command: &str) -> bool {
     let Ok(c) = serde_json::from_str::<BgCommand>(command) else { return false };
+    if !c.env.is_empty() {
+        return false;
+    }
     if c.argv.is_empty() || c.argv.iter().any(|a| a.is_empty() || a.chars().any(char::is_whitespace)) {
+        return false;
+    }
+    let program = c.argv[0].to_ascii_lowercase();
+    if program == "git" || program.ends_with("git") || program.ends_with("git.exe") {
         return false;
     }
     is_safe_readonly_command(&c.argv.join(" "))
