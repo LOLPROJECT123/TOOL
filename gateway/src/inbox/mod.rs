@@ -500,7 +500,12 @@ impl InboxState {
                     let id = a["id"].as_str().unwrap_or("").to_string();
                     let sid = a["session_id"].as_str().unwrap_or("").to_string();
                     let summary = a["action_summary"].as_str().unwrap_or("Pending approval").to_string();
-                    let title = format!("Approval ({})", a["risk_level"].as_str().unwrap_or("medium"));
+                    // Who asked (server-derived), so the owner sees which
+                    // agent an approval is for; only that requester can use it.
+                    let title = match a["requested_by"].as_str() {
+                        Some(who) => format!("Approval ({}) · asked by {}", a["risk_level"].as_str().unwrap_or("medium"), who),
+                        None => format!("Approval ({})", a["risk_level"].as_str().unwrap_or("medium")),
+                    };
                     let expires_at = a["expires_at"].as_str().unwrap_or("").to_string();
                     let created_at = a["created_at"].as_str().unwrap_or("").to_string();
                     let payload_hash = compute_keyed_card_hash(

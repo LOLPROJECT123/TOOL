@@ -265,19 +265,29 @@ mod windows {
             let parts = [cmd.as_str(), "/C", line.as_str()];
             run_isolated_opts(&SandboxTier::WindowsAppContainer, &SandboxMode::WorkspaceWrite, &ws, &parts, &o).await
         });
+        // Under load the process query itself can fail (WMI busy: no number,
+        // usize::MAX); such a reading proves nothing either way, so it is
+        // retried rather than taken as "started" or "gone". Startup may take
+        // long under load (AppContainer setup); only the kill is timed.
+        let mut seen = 0;
         let t = Instant::now();
-        while count_cmd_with(&marker) == 0 && t.elapsed() < Duration::from_secs(30) {
+        while seen != 1 && t.elapsed() < Duration::from_secs(90) {
             tokio::time::sleep(Duration::from_millis(200)).await;
+            seen = count_cmd_with(&marker);
         }
-        assert_eq!(count_cmd_with(&marker), 1, "the command did not start");
+        assert_eq!(seen, 1, "the command did not start");
         task.abort();
         let _ = task.await;
         assert!(cancel.load(Ordering::SeqCst), "dropping the run did not set the cancel flag");
+        // 30 s is far below the 120 s run timeout, so a pass still proves
+        // the drop (not the timeout) stopped the command.
         let t = Instant::now();
-        while count_cmd_with(&marker) != 0 && t.elapsed() < Duration::from_secs(20) {
+        let mut left = count_cmd_with(&marker);
+        while left != 0 && t.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(200));
+            left = count_cmd_with(&marker);
         }
-        assert_eq!(count_cmd_with(&marker), 0, "the command outlived its dropped run");
+        assert_eq!(left, 0, "the command outlived its dropped run (usize::MAX = the process query kept failing)");
     }
 
     /// Output beyond the limit is dropped (oldest first) while the pipe keeps

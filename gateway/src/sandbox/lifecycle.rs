@@ -530,10 +530,14 @@ pub(crate) async fn spawn(
     let timeout_secs = body.timeout_secs.unwrap_or(DEFAULT_BG_TIMEOUT_SECS).clamp(1, MAX_BG_TIMEOUT_SECS);
     let command = serde_json::to_string(&BgCommand { argv: body.argv.clone(), timeout_secs, env: body.env.clone() })
         .unwrap_or_default();
+    // `actor` (the label) is what the audit log and the list show;
+    // `req.actor` is the server-derived requester the approval is bound to
+    // (`owner` / `agent:<id>`, part of the approval action hash), so agent B
+    // in the same chat cannot use an approval agent A asked for.
     let actor = principal.label();
     let req = ToolExecRequest {
         session_id: session_id.clone(),
-        actor: actor.clone(),
+        actor: principal.binding_actor(),
         tool_name: BG_TOOL.into(),
         command,
         source_trust: derived_trust(principal, body.source_trust.as_deref()),

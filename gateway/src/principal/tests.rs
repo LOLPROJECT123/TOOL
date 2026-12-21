@@ -84,14 +84,43 @@ fn j(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or(Value::Null)
 }
 
+/// `POST /api/auth/pair` with a given peer address (`None`: no ConnectInfo,
+/// as from a server built without `into_make_service_with_connect_info`).
+async fn pair_from(app: &Router, code: &str, peer: Option<std::net::SocketAddr>) -> (StatusCode, String) {
+    let mut req = Request::post("/api/auth/pair")
+        .header("host", "127.0.0.1:7700")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "code": code }).to_string()))
+        .unwrap();
+    if let Some(p) = peer {
+        req.extensions_mut().insert(axum::extract::ConnectInfo(p));
+    }
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn loopback() -> Option<std::net::SocketAddr> {
+    Some(std::net::SocketAddr::from(([127, 0, 0, 1], 50_000)))
+}
+
+async fn pair(app: &Router, code: &str) -> (StatusCode, String) {
+    pair_from(app, code, loopback()).await
+}
+
 /// Issue an agent token through the owner route.
 async fn agent(e: &Env, session: &str, caps: &[&str], max_mode: &str) -> (String, String) {
+    agent_named(e, "coder", session, caps, max_mode).await
+}
+
+async fn agent_named(e: &Env, agent_id: &str, session: &str, caps: &[&str], max_mode: &str) -> (String, String) {
     let (st, body) = call(
         &e.app,
         "POST",
         "/api/principals/agents",
         Some(ROOT),
-        Some(json!({ "agent_id": "coder", "session_id": session, "caps": caps, "max_sandbox_mode": max_mode })),
+        Some(json!({ "agent_id": agent_id, "session_id": session, "caps": caps, "max_sandbox_mode": max_mode })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
@@ -517,7 +546,7 @@ async fn database_never_holds_raw_tokens_or_pairing_codes() {
     let e = env();
     let (tok, _) = agent(&e, "s1", ALL_CAPS, "read_only").await;
     let (code, _) = mint_pairing_code(&e.db).unwrap();
-    let (_, paired) = call(&e.app, "POST", "/api/auth/pair", None, Some(json!({ "code": code }))).await;
+    let (_, paired) = pair(&e.app, &code).await;
     let owner_tok = j(&paired)["token"].as_str().unwrap().to_string();
     let unused = mint_pairing_code(&e.db).unwrap().0;
     let mut all = Vec::new();
@@ -539,14 +568,14 @@ async fn database_never_holds_raw_tokens_or_pairing_codes() {
 async fn pairing_is_single_use_and_expires() {
     let e = env();
     let (code, _) = mint_pairing_code(&e.db).unwrap();
-    let (st, body) = call(&e.app, "POST", "/api/auth/pair", None, Some(json!({ "code": code }))).await;
+    let (st, body) = pair(&e.app, &code).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let owner_tok = j(&body)["token"].as_str().unwrap().to_string();
     assert_ne!(owner_tok, ROOT);
     let (st, _) = call(&e.app, "GET", "/api/approvals", Some(&owner_tok), None).await;
     assert_eq!(st, StatusCode::OK, "paired session is an owner");
 
-    let (st, _) = call(&e.app, "POST", "/api/auth/pair", None, Some(json!({ "code": code }))).await;
+    let (st, _) = pair(&e.app, &code).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "reuse");
 
     let (code2, _) = mint_pairing_code(&e.db).unwrap();
@@ -555,9 +584,9 @@ async fn pairing_is_single_use_and_expires() {
         Ok(())
     })
     .unwrap();
-    let (st, _) = call(&e.app, "POST", "/api/auth/pair", None, Some(json!({ "code": code2 }))).await;
+    let (st, _) = pair(&e.app, &code2).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "expired");
-    let (st, _) = call(&e.app, "POST", "/api/auth/pair", None, Some(json!({ "code": "" }))).await;
+    let (st, _) = pair(&e.app, "").await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     let (st, body) = call(&e.app, "GET", "/api/auth/bootstrap", None, None).await;
@@ -813,4 +842,264 @@ async fn agent_floods_are_capped() {
     let card = json!({"session_id": "s1", "kind": "question", "title": "owner", "summary": "s"});
     let (st, _) = call(&e.app, "POST", "/api/inbox/cards", Some(ROOT), Some(card)).await;
     assert_eq!(st, StatusCode::CREATED);
+}
+
+// ---------------------------------------------------------------------------
+// Owner review: pairing fail-closed + rate limit, startup link, approvals
+// bound to the requesting actor
+// ---------------------------------------------------------------------------
+
+/// Guard: pairing is loopback-only and fails closed. No peer address
+/// (ConnectInfo missing) is 403, never assumed local; a LAN peer is 403.
+/// Refused attempts do not use up the code.
+#[tokio::test]
+async fn pairing_fails_closed_without_peer_and_refuses_non_loopback() {
+    let e = env();
+    let (code, _) = mint_pairing_code(&e.db).unwrap();
+    let (st, body) = pair_from(&e.app, &code, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "no ConnectInfo: {body}");
+    for peer in [
+        std::net::SocketAddr::from(([192, 168, 1, 20], 50_000)),
+        std::net::SocketAddr::from(([10, 0, 0, 2], 50_000)),
+        "[fe80::1]:50000".parse().unwrap(),
+    ] {
+        let (st, body) = pair_from(&e.app, &code, Some(peer)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{peer}: {body}");
+        assert!(!body.contains("hpo_"), "{body}");
+    }
+    // IPv4-mapped loopback and ::1 are local.
+    let (st, body) = pair_from(&e.app, &code, Some("[::ffff:127.0.0.1]:50000".parse().unwrap())).await;
+    assert_eq!(st, StatusCode::OK, "the refused attempts must not have used the code: {body}");
+    let (code2, _) = mint_pairing_code(&e.db).unwrap();
+    let (st, _) = pair_from(&e.app, &code2, Some("[::1]:50000".parse().unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+/// Guard: pairing attempts are rate limited. Wrong secrets for a live code
+/// burn it after `PAIRING_MAX_FAILED_PER_CODE`; attempts naming no live code
+/// are refused (429) after `PAIRING_MAX_FAILED_GLOBAL`, and that limit cannot
+/// lock the owner out: a fresh `harnessd pair` link still works at once.
+#[tokio::test]
+async fn pairing_attempts_are_rate_limited_without_locking_out_the_owner() {
+    let e = env();
+    // Per code.
+    let (code, _) = mint_pairing_code(&e.db).unwrap();
+    let wrong = format!("{}{}", &code[..PAIRING_ID_LEN], "0".repeat(PAIRING_CODE_LEN - PAIRING_ID_LEN));
+    for _ in 0..PAIRING_MAX_FAILED_PER_CODE {
+        assert_eq!(pair(&e.app, &wrong).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (st, body) = pair(&e.app, &code).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "burned after too many wrong secrets: {body}");
+
+    // Global: junk that names no live code.
+    let (unused, _) = mint_pairing_code(&e.db).unwrap();
+    let junk = |i: i64| format!("{:096x}", i + 1);
+    let mut n = 0;
+    loop {
+        let (st, _) = pair(&e.app, &junk(n)).await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        n += 1;
+        assert!(n <= PAIRING_MAX_FAILED_GLOBAL + PAIRING_MAX_FAILED_PER_CODE, "never limited");
+    }
+    // The wrong secrets went to the per-code counter only; the one global
+    // failure so far is the burned code's correct secret (no longer live).
+    assert_eq!(n, PAIRING_MAX_FAILED_GLOBAL - 1, "limit hit after exactly the global budget");
+    // Malformed and empty codes are limited too; nothing resets the limit over HTTP.
+    assert_eq!(pair(&e.app, "abc").await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(pair(&e.app, "").await.0, StatusCode::TOO_MANY_REQUESTS);
+    // A live code still works while limited: an earlier one, and a new one
+    // from `harnessd pair` (which is `mint_pairing_code` on the same DB).
+    assert_eq!(pair(&e.app, &unused).await.0, StatusCode::OK);
+    let (fresh, _) = mint_pairing_code(&e.db).unwrap();
+    let (st, body) = pair(&e.app, &fresh).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    // The window is bounded: once the failures age out, unknown codes are
+    // checked again (401, not 429).
+    e.db.with_conn(|c| {
+        c.execute("UPDATE pairing_failures SET at_unix = at_unix - ?1", params![PAIRING_FAILURE_WINDOW_SECS + 1])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pair(&e.app, &junk(999)).await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// Guard: the startup link is minted only while no browser is paired. An
+/// owner who lost the browser session still gets in with `harnessd pair`.
+#[tokio::test]
+async fn startup_pairing_link_only_until_a_browser_is_paired() {
+    let e = env();
+    let (first, _) = startup_pairing_code(&e.db).unwrap().expect("first run prints a link");
+    let (st, body) = pair(&e.app, &first).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let pid = j(&body)["principal_id"].as_str().unwrap().to_string();
+    assert!(startup_pairing_code(&e.db).unwrap().is_none(), "no link once a browser is paired");
+    let codes_before: i64 = e.db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM pairing_codes", [], |r| r.get(0))?)).unwrap();
+    assert!(startup_pairing_code(&e.db).unwrap().is_none());
+    let codes_after: i64 = e.db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM pairing_codes", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(codes_before, codes_after, "a restart with a paired browser mints nothing");
+    // Lost the browser (its session is still active): `harnessd pair` works.
+    let (again, _) = mint_pairing_code(&e.db).unwrap();
+    let (st, _) = pair(&e.app, &again).await;
+    assert_eq!(st, StatusCode::OK);
+    // All browsers revoked: the next start prints a link again.
+    for p in list(&e.db).unwrap() {
+        if p["kind"] == "owner_session" {
+            revoke(&e.db, p["id"].as_str().unwrap()).unwrap();
+        }
+    }
+    let _ = pid;
+    assert!(startup_pairing_code(&e.db).unwrap().is_some());
+}
+
+fn sandbox_req(actor: &str, session: &str, file: &str, code: Option<String>) -> crate::sandbox::ToolExecRequest {
+    crate::sandbox::ToolExecRequest {
+        session_id: session.into(),
+        actor: actor.into(),
+        tool_name: "file_write".into(),
+        command: format!("{} hello", file),
+        source_trust: "agent".into(),
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        approval_policy: crate::sandbox::ApprovalPolicy::Granular,
+        approval_code: code,
+        approver: None,
+    }
+}
+
+/// Guard: an approval is bound to the server-derived requester. Agent B in
+/// the SAME session cannot use agent A's approval, by approval_id or by code
+/// (in-process, or the owner sending A's code with a spoofed `actor`); A can.
+/// `list_approvals` and the inbox card show who asked.
+#[tokio::test]
+async fn approvals_are_bound_to_the_requesting_agent() {
+    let e = env();
+    let ws = e.data_dir.join("workspace");
+    let (tok_a, _) = agent_named(&e, "coder", "s1", ALL_CAPS, "workspace_write").await;
+    let (tok_b, _) = agent_named(&e, "other", "s1", ALL_CAPS, "workspace_write").await;
+
+    // By id.
+    let id = agent_request_approval(&e, &tok_a, write_req("s1", "a.txt")).await;
+    let row = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == id.as_str()).unwrap();
+    assert_eq!(row["requested_by"], "agent:coder", "{row}");
+    owner_approve(&e, &id, json!({})).await;
+    let mut retry = write_req("s1", "a.txt");
+    retry["approval_id"] = json!(id);
+    let (st, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&tok_b), Some(retry.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(j(&resp)["status"], "approval_required", "agent B used A's approval: {resp}");
+    assert!(!ws.join("a.txt").exists());
+    let row = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == id.as_str()).unwrap();
+    assert!(row["consumed_at"].is_null(), "B's attempt must not use it up: {row}");
+    // Also via /api/tools/call.
+    let tc = json!({"tool": "write", "args": {"path": "a.txt", "content": "hello"}, "session_id": "s1", "actor": "x",
+        "source_trust": "agent", "sandbox_mode": "workspace_write", "approval_policy": "granular", "approval_id": id});
+    let (_, resp) = call(&e.app, "POST", "/api/tools/call", Some(&tok_b), Some(tc)).await;
+    assert_ne!(j(&resp)["status"], "executed", "{resp}");
+    // A can.
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&tok_a), Some(retry)).await;
+    assert_eq!(j(&resp)["status"], "executed", "{resp}");
+
+    // By code. A asks; B (in-process, actor agent:other) brings A's code.
+    let id2 = agent_request_approval(&e, &tok_a, write_req("s1", "b.txt")).await;
+    let code2 = pending_code(&e.db, &id2);
+    let r = crate::sandbox::execute_sandboxed_tool_at(&e.db, &ws, &sandbox_req("agent:other", "s1", "b.txt", Some(code2.clone())), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status, "blocked_approval_mismatch", "{}", r.reason);
+    // The owner sending A's code with `actor: agent:coder` is stamped as `owner`.
+    let mut owner_body = write_req("s1", "b.txt");
+    owner_body["actor"] = json!("agent:coder");
+    owner_body["approval_code"] = json!(code2);
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(owner_body)).await;
+    assert_eq!(j(&resp)["status"], "blocked_approval_mismatch", "{resp}");
+    assert!(!ws.join("b.txt").exists());
+    let row = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == id2.as_str()).unwrap();
+    assert_eq!(row["status"], "pending", "a mismatched code is not used up: {row}");
+    // A's own in-process request with the code runs.
+    let r = crate::sandbox::execute_sandboxed_tool_at(&e.db, &ws, &sandbox_req("agent:coder", "s1", "b.txt", Some(code2)), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status, "executed", "{}", r.reason);
+
+    // The inbox card names the requester.
+    let id3 = agent_request_approval(&e, &tok_b, write_req("s1", "c.txt")).await;
+    let inbox = crate::inbox::InboxState::open(&e.data_dir.join("harness.db"), ROOT).unwrap();
+    let snap = serde_json::to_value(inbox.snapshot(&e.db)).unwrap().to_string();
+    assert!(snap.contains("asked by agent:other"), "{snap}");
+    let _ = id3;
+}
+
+/// Guard: owner approvals are bound to the stable `owner` actor, not to one
+/// browser session: an owner who re-pairs (new browser, old one revoked)
+/// can still use an approval asked from the old browser, by id and by code.
+#[tokio::test]
+async fn owner_approvals_survive_re_pairing() {
+    let e = env();
+    let ws = e.data_dir.join("workspace");
+    let (c1, _) = mint_pairing_code(&e.db).unwrap();
+    let v1 = j(&pair(&e.app, &c1).await.1);
+    let (t1, p1) = (v1["token"].as_str().unwrap().to_string(), v1["principal_id"].as_str().unwrap().to_string());
+
+    let mut body = write_req("s1", "o1.txt");
+    body["actor"] = json!("web_reader_agent");
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&t1), Some(body.clone())).await;
+    let id = j(&resp)["approval"]["id"].as_str().unwrap().to_string();
+    let mut body2 = write_req("s1", "o2.txt");
+    body2["actor"] = json!("someone");
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&t1), Some(body2.clone())).await;
+    let id2 = j(&resp)["approval"]["id"].as_str().unwrap().to_string();
+    for i in [&id, &id2] {
+        let row = e.db.list_approvals().unwrap().into_iter().find(|a| a["id"] == i.as_str()).unwrap();
+        assert_eq!(row["requested_by"], "owner", "{row}");
+    }
+
+    // Browser 1 is lost (revoked); browser 2 pairs with `harnessd pair`.
+    assert!(revoke(&e.db, &p1).unwrap());
+    let (c2, _) = mint_pairing_code(&e.db).unwrap();
+    let t2 = j(&pair(&e.app, &c2).await.1)["token"].as_str().unwrap().to_string();
+
+    // By id: decide from browser 2, then resend.
+    let code = pending_code(&e.db, &id);
+    let (st, _) = call(&e.app, "POST", &format!("/api/approvals/{}/decide", code), Some(&t2), Some(json!({"decision": "approved"}))).await;
+    assert_eq!(st, StatusCode::OK);
+    body["approval_id"] = json!(id);
+    body["actor"] = json!("anything");
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(&t2), Some(body)).await;
+    assert_eq!(j(&resp)["status"], "executed", "{resp}");
+    // By code, from browser 2 and from the root token alike.
+    body2["approval_code"] = json!(pending_code(&e.db, &id2));
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(body2)).await;
+    assert_eq!(j(&resp)["status"], "executed", "{resp}");
+    assert!(ws.join("o1.txt").exists() && ws.join("o2.txt").exists());
+    let row = &e.db.list_audit_log().unwrap()[0];
+    assert_eq!(row["actor"], "owner", "owner actor is server-derived: {row}");
+}
+
+/// Guard: approvals pending across the upgrade fail closed. Rows from before
+/// `requested_by` existed are expired (pending) or marked used (approved),
+/// and cannot be used by id afterwards.
+#[tokio::test]
+async fn approvals_from_before_the_upgrade_fail_closed() {
+    let e = env();
+    let exp = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    let (pending, _) = e.db.create_pending_bound_approval("s1", "x", Some("h1"), "medium", &exp).unwrap();
+    let (approved, code) = e.db.create_pending_bound_approval("s1", "y", Some("h2"), "medium", &exp).unwrap();
+    assert!(matches!(e.db.decide_approval(&code, "approved", "owner", None).unwrap(), crate::db::ApprovalOutcome::Decided(_)));
+    // Roll the schema back to before this change, then reopen (migrates).
+    e.db.with_conn(|c| {
+        c.execute_batch("ALTER TABLE approvals DROP COLUMN requested_by;")?;
+        Ok(())
+    })
+    .unwrap();
+    let db = Database::open(&e.data_dir.join("harness.db")).unwrap();
+    let rows = db.list_approvals().unwrap();
+    let get = |id: &Value| rows.iter().find(|a| a["id"] == *id).unwrap().clone();
+    assert_eq!(get(&pending["id"])["status"], "expired");
+    assert!(!get(&approved["id"])["consumed_at"].is_null());
+    assert_eq!(
+        db.consume_granted_approval(approved["id"].as_str().unwrap(), "s1", "h2").unwrap(),
+        crate::db::GrantOutcome::AlreadyUsed
+    );
 }
