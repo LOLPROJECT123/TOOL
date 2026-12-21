@@ -495,11 +495,22 @@ pub fn endpoint_for_display(url: &str) -> String {
     }
 }
 
-/// The text between "scheme://" and the first '/', as typed. Used to refuse
-/// any '@' (credentials, including empty ones like `http://@host`).
-fn raw_authority(url: &str) -> &str {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    rest.split('/').next().unwrap_or("")
+/// The authority as typed: the text after a literal `{scheme}://` (any case)
+/// up to the first '/'. `None` when the input does not start that way or a
+/// third slash or a backslash follows (`http:///@host`, `http:/@host`): the
+/// URL parser skips those, so the typed text and the parsed host would
+/// differ. Used to refuse any '@' (credentials, even empty: `http://@host`).
+fn raw_authority<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix_len = scheme.len() + 3;
+    let prefix = url.get(..prefix_len)?;
+    if !prefix.eq_ignore_ascii_case(&format!("{}://", scheme)) {
+        return None;
+    }
+    let rest = &url[prefix_len..];
+    if rest.starts_with('/') || rest.starts_with('\\') {
+        return None;
+    }
+    Some(rest.split('/').next().unwrap_or(""))
 }
 
 /// Validate a provider endpoint URL before any data is sent to it.
@@ -529,7 +540,12 @@ pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<
     }
     // Any '@' in the authority, even with nothing before it (http://@host,
     // http://:@host): the parser drops empty userinfo, so check the raw text.
-    if raw_authority(url).contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
+    // The text must start with exactly `{scheme}://`, so the raw authority is
+    // the one the parser used.
+    let Some(authority) = raw_authority(url, scheme) else {
+        return Err(anyhow!("Endpoint {} must start with {}:// followed by the host.", shown, scheme));
+    };
+    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(anyhow!(
             "Endpoint {} must not contain a user name, password or '@' before the host.",
             shown
@@ -1672,12 +1688,23 @@ mod security_tests {
             "http://:@127.0.0.1:11434/v1",
             "http://@localhost/v1",
             "http://:@[::1]:11434/v1",
+            // Extra or missing slashes: the parser skips them and drops the
+            // empty userinfo, so the typed authority must start at "scheme://".
+            "http:///@127.0.0.1:11434/v1",
+            "http:///:@localhost/v1",
+            "http:/@127.0.0.1/v1",
+            "HTTP:///@127.0.0.1/v1",
         ] {
             assert!(validate_endpoint("ollama", ep, true).is_err(), "accepted {:?}", ep);
             assert!(validate_endpoint("openai_compat", ep, false).is_err(), "accepted {:?}", ep);
         }
         assert!(validate_endpoint("openai", "https://@api.openai.com/v1", false).is_err());
         assert!(validate_endpoint("openai", "https://:@api.openai.com/v1", false).is_err());
+        assert!(validate_endpoint("openai", "https:///@api.openai.com/v1", false).is_err());
+        assert!(validate_endpoint("openai", "https:/@api.openai.com/v1", false).is_err());
+        // The prefix check is case-insensitive and still lets normal URLs through.
+        assert!(validate_endpoint("ollama", "Http://127.0.0.1:11434/v1", true).is_ok());
+        assert!(validate_endpoint("openai", "HTTPS://api.openai.com/v1", false).is_ok());
         for (ep, secret) in [
             ("http://user:s3cretpw@127.0.0.1/v1", "s3cretpw"),
             ("http://s3cretuser@127.0.0.1/v1", "s3cretuser"),
