@@ -491,7 +491,13 @@ impl InboxState {
 
     /// The Needs-you card for a pending approval, with its keyed hash.
     pub fn approval_card(&self, a: &crate::db::PendingApproval) -> InboxCard {
-        let title = format!("Approval ({})", a.risk_level);
+        // Who asked (server-derived), so the owner sees which agent an
+        // approval is for; only that requester can use it. Part of the keyed
+        // payload hash below.
+        let title = match a.requested_by.as_deref() {
+            Some(who) => format!("Approval ({}) · asked by {}", a.risk_level, who),
+            None => format!("Approval ({})", a.risk_level),
+        };
         let payload_hash = compute_keyed_card_hash(
             &self.binding_key,
             &a.id,

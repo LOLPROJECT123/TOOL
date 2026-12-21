@@ -209,14 +209,20 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Full SHA-256 over length-prefixed (session, tool, mode, canonical
-/// workspace, command). This, not the human-readable summary, binds an
-/// approval to one action and keys the effect journal.
+/// Full SHA-256 over length-prefixed (session, requesting actor, tool, mode,
+/// canonical workspace, command). This, not the human-readable summary,
+/// binds an approval to one action by one requester and keys the effect
+/// journal. Over HTTP `actor` is always server-derived (`owner` for any
+/// owner credential, `agent:<agent_id>` for an agent token; see
+/// `crate::principal`), so agent B in the same session cannot use an
+/// approval agent A asked for, by id or by code.
 pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> String {
     let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let mode = format!("{:?}", req.sandbox_mode);
     sha256_hex(&[
+        b"approval-v2",
         req.session_id.as_bytes(),
+        req.actor.as_bytes(),
         req.tool_name.as_bytes(),
         mode.as_bytes(),
         ws.to_string_lossy().as_bytes(),
@@ -1563,12 +1569,13 @@ pub async fn execute_sandboxed_tool_granted(
             } else {
                 "medium"
             };
-            let (approval, code) = db.create_pending_bound_approval(
+            let (approval, code) = db.create_pending_requested_approval(
                 &req.session_id,
                 &expected_summary,
                 Some(&action_hash),
                 risk,
                 &expires,
+                &req.actor,
             )?;
             // #100: where it would run, for the phone card. The folder name
             // only ("workspace", or an agent worktree's task id), never the

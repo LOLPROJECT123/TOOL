@@ -774,13 +774,51 @@ async fn cards_show_session_and_workspace_without_full_paths() {
     assert_eq!(card["session"]["id"], chat.id.as_str());
     assert_eq!(card["session"]["title"], "Fix the build");
     assert_eq!(card["workspace"], "workspace");
+    // Server-derived requester: the owner token asked (body actor ignored).
+    assert_eq!(card["requested_by"], "owner", "{card}");
     let card = cards.iter().find(|c| c["id"] == other.as_str()).unwrap();
     assert_eq!(card["session"]["id"], "egress-manifest");
-    assert!(card["session"]["title"].is_null() && card["workspace"].is_null(), "{card}");
+    assert!(card["session"]["title"].is_null() && card["workspace"].is_null() && card["requested_by"].is_null(), "{card}");
     // No part of the data folder path above the workspace is sent.
     let data_dir = e.state.config.data_dir.to_string_lossy().to_string();
     let parent = e.state.config.data_dir.file_name().unwrap().to_string_lossy().to_string();
     assert!(!body.contains(&data_dir) && !body.contains(&data_dir.replace('\\', "\\\\")) && !body.contains(&parent), "{body}");
+}
+
+/// An approval an agent asked for shows that agent on the phone card and in
+/// the inbox card title ("asked by"), whose keyed hash covers it; the phone
+/// approves it with that hash. A hash of the card without "asked by" (what
+/// a client built before #99 would send) is refused.
+#[tokio::test]
+async fn agent_requested_approval_names_the_agent_on_the_phone() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let exp = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+    let (rec, code) = e
+        .state
+        .db
+        .create_pending_requested_approval("s1", "shell_exec: echo from coder", Some("h-coder"), "low", &exp, "agent:coder")
+        .unwrap();
+    let id = rec["id"].as_str().unwrap().to_string();
+    let cards = list(&e, &tok).await;
+    let card = cards.iter().find(|c| c["id"] == id.as_str()).unwrap();
+    assert_eq!(card["requested_by"], "agent:coder", "{card}");
+    let row = e.state.db.get_pending_approval(&id).unwrap().unwrap();
+    assert_eq!(row.requested_by.as_deref(), Some("agent:coder"));
+    let inbox = e.state.inbox.approval_card(&row);
+    assert!(inbox.title.contains("asked by agent:coder"), "{}", inbox.title);
+    assert_eq!(card["payload_hash"], inbox.payload_hash.as_str());
+    let mut old = row.clone();
+    old.requested_by = None;
+    let stale = e.state.inbox.approval_card(&old).payload_hash;
+    assert_ne!(stale, inbox.payload_hash);
+    let (st, resp) = decide(&e, &tok, &id, json!({ "payload_hash": stale, "code": code, "decision": "approved" })).await;
+    assert_ne!(st, StatusCode::OK, "a hash without the requester was accepted: {resp}");
+    assert_eq!(status_of(&e, &id).0, "pending");
+    let h = hash_in(&list(&e, &tok).await, &id);
+    let (st, resp) = decide(&e, &tok, &id, json!({ "payload_hash": h, "code": code, "decision": "approved" })).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(status_of(&e, &id).0, "approved");
 }
 
 /// Guard: characters that hide or reorder text (newlines, bidi overrides

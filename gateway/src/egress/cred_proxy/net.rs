@@ -387,7 +387,7 @@ pub fn url_scan_text(path: &str, query: Option<&str>) -> Result<String> {
             cur = next;
         }
     }
-    let split: Vec<String> = forms.iter().map(|f| f.replace(['/', '&', '=', '?', ';', ',', '+'], " ")).collect();
+    let split: Vec<String> = forms.iter().map(|f| f.replace(['/', '&', '=', '?', ';', ',', '+', ':', '@', '|'], " ")).collect();
     forms.extend(split);
     Ok(forms.join("\n"))
 }

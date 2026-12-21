@@ -70,6 +70,9 @@ pub struct PhoneApprovalCard {
     /// ("workspace", or an agent worktree's task id). `None` for approvals
     /// that are not sandbox commands. Never a full path.
     pub workspace: Option<String>,
+    /// Who asked (server-derived: `owner` / `agent:<id>`); only that
+    /// requester can use the approval. `None` when none was recorded.
+    pub requested_by: Option<String>,
     /// False when the phone cannot show exactly what would be approved
     /// (OpenSpec changes; summaries that are cut, redacted, hold hidden
     /// characters, or name an action without its content). Approve those on
@@ -208,6 +211,7 @@ pub fn phone_cards(state: &AppState, pending: &[PendingApproval], now: DateTime<
                 payload_hash: card.payload_hash,
                 session: PhoneSession { id: label(&a.session_id), title },
                 workspace: a.workspace.as_deref().map(label),
+                requested_by: a.requested_by.as_deref().map(label),
                 can_approve_here: block.is_none(),
                 note: block,
             }

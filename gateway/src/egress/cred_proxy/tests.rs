@@ -121,15 +121,9 @@ async fn approve(app: &Router, e: &EgressManifestEntry) -> String {
     assert_eq!(st, StatusCode::CREATED, "{body}");
     let id = j(&body)["approval"]["id"].as_str().unwrap().to_string();
     let (_, list) = call(app, "GET", "/api/approvals", Some(ROOT), None).await;
-    let code = j(&list)
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["id"] == id.as_str())
-        .unwrap()["code"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let row = j(&list).as_array().unwrap().iter().find(|a| a["id"] == id.as_str()).unwrap().clone();
+    assert_eq!(row["requested_by"], "owner", "server-derived requester: {row}");
+    let code = row["code"].as_str().unwrap().to_string();
     assert!(!body.contains(&code), "the requester must never get the code");
     let (st, b) = call(app, "POST", &format!("/api/approvals/{}/decide", code), Some(ROOT), Some(json!({ "decision": "approved" }))).await;
     assert_eq!(st, StatusCode::OK, "{b}");
@@ -716,6 +710,13 @@ async fn url_path_and_encoded_query_are_scanned_and_never_persisted() {
         ("/v1/x?k=Bearer+TOKPLUSabcdefghijklmnopqrstuvwxyz".into(), "TOKPLUSabcdefghijklmnop"),
         ("/v1/x?m=dave.enc%40example.org".into(), "dave.enc"),
         ("/v1/x?m=erin.dbl%2540example.org".into(), "erin.dbl"),
+        // A secret glued to a word by ':', '@' or '|' (detectors match at a
+        // word start), in the path and in the query.
+        ("/v1/token:ghp_COLONPATHabcdefghijklmnopqrstuvwxyz".into(), "COLONPATHabcdefghij"),
+        ("/v1/x?q=a:sk-ant-api03-COLONQRYabcdefghijklmnop".into(), "COLONQRYabcdefghijklmnop"),
+        ("/v1/user@ghp_ATPATHabcdefghijklmnopqrstuvwxyz0123".into(), "ATPATHabcdefghijklmnop"),
+        ("/v1/x?q=a|ghp_PIPEQRYabcdefghijklmnopqrstuvwxyz0".into(), "PIPEQRYabcdefghijklmnop"),
+        ("/v1/x?q=a%7Cghp_PIPEENCabcdefghijklmnopqrstuvwxyz".into(), "PIPEENCabcdefghijklmnop"),
         // Five layers: more than MAX_DECODE_ROUNDS, refused unread.
         ("/v1/x?q=FIVELAYERS%2525252541".into(), "FIVELAYERS"),
     ];
@@ -757,6 +758,9 @@ fn url_scan_text_decodes_each_layer() {
     assert!(t.contains("ghp%5Fx") && t.contains("ghp_x"), "{t}");
     assert!(t.contains("a@b.c"), "{t}");
     assert!(t.contains(" v1 a"), "path split into words: {t}");
+    let t = net::url_scan_text("/v1/token:ghp_x", Some("q=a|b@c")).unwrap();
+    assert!(t.contains("token ghp_x") && t.contains("a b c"), "':', '@', '|' split: {t}");
+    assert!(t.contains("token:ghp_x") && t.contains("b@c"), "unsplit forms kept: {t}");
     assert!(net::url_scan_text("/v1", Some("q=%2525252541")).is_err());
     assert!(net::url_scan_text("/v1", Some("q=%25252541")).is_ok());
 }
