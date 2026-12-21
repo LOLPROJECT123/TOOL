@@ -189,3 +189,95 @@ mod unix {
         assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
     }
 }
+
+/// Windows: what git needs at start inside the AppContainer, through
+/// `run_isolated` (the product path). Each line is printed as
+/// `APPCONTAINER_PROBE <command> -> exit <code>: <output>` for the CI
+/// evidence, then asserted: `git --version`, `git --exec-path` (which git
+/// install ran), git's working-directory lookup (`git rev-parse
+/// --show-toplevel`, which resolves the real path of the folder and may need
+/// the mount point manager) and cmd's (`cd`).
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn text(v: &[u8]) -> String {
+        String::from_utf8_lossy(v).trim().to_string()
+    }
+
+    /// Lower case, `\` separators, no trailing separator.
+    fn norm(p: &str) -> String {
+        p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    }
+
+    #[tokio::test]
+    async fn appcontainer_git_and_cwd_probe() {
+        if !real_sandbox_or_skip("appcontainer_git_and_cwd_probe") {
+            return;
+        }
+        let t = Duration::from_secs(if std::env::var("CI").as_deref() == Ok("true") { 60 } else { 20 });
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("inside.txt"), "INSIDE_OK").unwrap();
+        let ws = crate::sandbox::strip_verbatim_prefix(&std::fs::canonicalize(&ws).unwrap());
+        // Control: an ordinary git outside the sandbox makes the repository.
+        let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(&ws).output().expect("git is needed for this test");
+        assert!(init.status.success(), "control git init failed: {}", text(&init.stderr));
+
+        let tier = active_sandbox_tier().tier;
+        let mut failures = Vec::new();
+        let mut probe = |parts: &[&str], out: &LaunchOutput| {
+            let shown = if out.exit_code == Some(0) { text(&out.stdout) } else { format!("{} {}", text(&out.stdout), text(&out.stderr)) };
+            let code = out.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into());
+            let line = format!("APPCONTAINER_PROBE {} -> exit {}: {}", parts.join(" "), code, shown.trim());
+            println!("{}", line);
+            if out.exit_code != Some(0) {
+                failures.push(line);
+            }
+        };
+        let launch = |parts: &'static [&'static str], ws: &Path| {
+            let tier = tier.clone();
+            let ws = ws.to_path_buf();
+            async move { run_isolated(&tier, &SandboxMode::ReadOnly, &ws, parts, t).await.expect("the sandbox must launch the command") }
+        };
+
+        // The git the sandbox will run (same lookup as `run_isolated`).
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let git = crate::sandbox::win_appcontainer::resolve_program("git", &crate::sandbox::sandbox_search_dirs(&root, &ws))
+            .expect("git must be on PATH for this test");
+        println!("APPCONTAINER_PROBE git resolved to {}", git.display());
+
+        let ver = launch(&["git", "--version"], &ws).await;
+        if crate::sandbox::user_profile_dir().is_some_and(|home| git.starts_with(home)) {
+            // Per-user Git (as on the machine this was written on): it cannot
+            // run in the AppContainer, by design, and must say why (the same
+            // case `git_runs_inside_appcontainer` covers). CI installs Git
+            // for all users, and its evidence script requires the git lines
+            // below, so this branch cannot stand in for them there.
+            println!("APPCONTAINER_PROBE git is a per-user install; checked that it is refused with the reason");
+            assert_ne!(ver.exit_code, Some(0), "per-user git unexpectedly ran: {}", text(&ver.stdout));
+            assert!(text(&ver.stderr).contains("user folder"), "{}", text(&ver.stderr));
+            let cd = launch(&["cmd.exe", "/D", "/C", "cd"], &ws).await;
+            probe(&["cmd.exe", "/D", "/C", "cd"], &cd);
+            assert!(failures.is_empty(), "inside the AppContainer: {:#?}", failures);
+            assert_eq!(norm(&text(&cd.stdout)), norm(&ws.to_string_lossy()), "cmd's working directory inside the AppContainer");
+            return;
+        }
+        probe(&["git", "--version"], &ver);
+        let exec = launch(&["git", "--exec-path"], &ws).await;
+        probe(&["git", "--exec-path"], &exec);
+        let top = launch(&["git", "rev-parse", "--show-toplevel"], &ws).await;
+        probe(&["git", "rev-parse", "--show-toplevel"], &top);
+        let cd = launch(&["cmd.exe", "/D", "/C", "cd"], &ws).await;
+        probe(&["cmd.exe", "/D", "/C", "cd"], &cd);
+
+        assert!(failures.is_empty(), "inside the AppContainer: {:#?}", failures);
+        assert!(text(&ver.stdout).starts_with("git version "), "{}", text(&ver.stdout));
+        let want = norm(&ws.to_string_lossy());
+        assert_eq!(norm(&text(&top.stdout)), want, "git's working-directory lookup inside the AppContainer");
+        assert_eq!(norm(&text(&cd.stdout)), want, "cmd's working directory inside the AppContainer");
+    }
+}

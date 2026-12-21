@@ -32,9 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # windows-2022 next to windows-latest (Server 2025): the AppContainer
-        # is denied the NUL device on Server 2025, so git cannot start in it;
-        # 2022 shows whether that is specific to the newer Windows.
+        # windows-latest is Server 2025, windows-2022 Server 2022. Neither lets
+        # an AppContainer open the NUL device as shipped; both get the CI-only
+        # NUL grant below (24H2-class DACL), so both are evidence for that.
         os: [ubuntu-latest, windows-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -61,6 +61,34 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
+
+      # The AppContainer tests run git from C:\Program Files\Git (the sandbox
+      # cannot run a per-user git). Pin the newest official Git for Windows
+      # release, verify its SHA-256 (from the release page), install it over
+      # the image's copy, and check that git on PATH is that version. The
+      # evidence script checks the version again inside the AppContainer.
+      - name: Install pinned Git for Windows (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          GFW_TAG: v2.56.1.windows.2
+          GFW_FILE: Git-2.56.1.2-64-bit.exe
+          GFW_SHA256: 4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "image git: $(git --version)"
+          $exe = Join-Path $env:RUNNER_TEMP $env:GFW_FILE
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/git-for-windows/git/releases/download/$env:GFW_TAG/$env:GFW_FILE" -OutFile $exe
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          if ($hash -ne $env:GFW_SHA256) { throw "checksum mismatch for $env:GFW_FILE`: $hash" }
+          "sha256 ok: $hash"
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-', '/SUPPRESSMSGBOXES', '/CLOSEAPPLICATIONS', '/DIR="C:\Program Files\Git"'
+          if ($p.ExitCode -ne 0) { throw "Git for Windows installer exit code $($p.ExitCode)" }
+          $want = $env:GFW_TAG.TrimStart('v')
+          $got = & 'C:\Program Files\Git\cmd\git.exe' --version
+          "installed: $got"
+          if ($got -ne "git version $want") { throw "expected git version $want, got $got" }
+          "GIT_FOR_WINDOWS_VERSION=$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
 
       - name: Install bubblewrap (Linux)
         if: runner.os == 'Linux'
@@ -116,6 +144,20 @@ jobs:
           whoami /groups | Select-String 'Mandatory Label|Administrators'
           "session id: $((Get-Process -Id $PID).SessionId)"
           [Environment]::OSVersion.VersionString
+
+      # CI-ONLY FIXTURE, Windows. Windows Server 2022/2025 (these runners)
+      # ship a NUL device DACL with no entry for AppContainers (S-1-15-2-1,
+      # S-1-15-2-2), so git, which opens /dev/null at start, cannot run in
+      # the sandbox. Windows 11 24H2 allows both by default. This adds the
+      # same two allow ACEs (mask 0x1201bf), keeping every existing entry,
+      # and fails if it cannot. It is job-wide: the Windows evidence below
+      # is for a 24H2-class NUL DACL, NOT for stock Windows Server. The
+      # product-side probe and opt-in setup are issue #111.
+      - name: Grant AppContainers the NUL device, as on Windows 11 24H2 (Windows, CI only)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & ./.github/scripts/grant-nul-appcontainer.ps1
 
       - name: Sandbox evidence (must run, never skip)
         run: bash .github/scripts/sandbox-evidence.sh 2>&1 | tee sandbox-evidence.log
