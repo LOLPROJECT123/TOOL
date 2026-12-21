@@ -562,6 +562,11 @@ const HOST_ENV_ALLOW: &[&str] = &[
     "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR",
     "VSINSTALLDIR", "WINDOWSSDKDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    // Where Windows PowerShell keeps its module analysis cache (a path, not
+    // a secret). Without it the SAPI voice PowerShell rebuilt the cache on
+    // every start: 11-16 s instead of 0.2 s on the Windows CI runner, which
+    // set it, so the voice tests timed out.
+    "PSMODULEANALYSISCACHEPATH",
 ];
 
 /// Filter `vars` down to the toolchain allowlist (case-insensitive, as on

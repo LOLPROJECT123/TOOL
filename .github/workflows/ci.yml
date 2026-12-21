@@ -32,7 +32,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # windows-2022 next to windows-latest (Server 2025): the AppContainer
+        # is denied the NUL device on Server 2025, so git cannot start in it;
+        # 2022 shows whether that is specific to the newer Windows.
+        os: [ubuntu-latest, windows-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -103,8 +106,7 @@ jobs:
             echo "bwrap works with the AppArmor profile"
           fi
 
-      # Context for the AppContainer ACL tests: which account and privileges
-      # the tests run with (an elevated runner can override some ACLs).
+      # Context for the AppContainer tests: account, privileges, session.
       - name: Runner account and privileges (Windows)
         if: runner.os == 'Windows'
         shell: powershell
@@ -113,53 +115,7 @@ jobs:
           whoami /priv
           whoami /groups | Select-String 'Mandatory Label|Administrators'
           "session id: $((Get-Process -Id $PID).SessionId)"
-          # Can this account rewrite a DACL that denies WRITE_DAC to
-          # Everyone and limits owner rights to read? (The AppContainer
-          # cleanup test relies on "no".)
-          $f = Join-Path $env:TEMP "dacl-probe.txt"; Set-Content $f x
-          "owner: $((Get-Acl $f).Owner)"
-          $sd = New-Object System.Security.AccessControl.FileSecurity
-          $sd.SetSecurityDescriptorSddlForm('D:P(D;;WD;;;WD)(A;;FR;;;OW)', 'Access')
-          [System.IO.File]::SetAccessControl($f, $sd)
-          "probe DACL: $((Get-Acl $f).Sddl)"
-          icacls $f /grant '*S-1-1-0:(R)'
-          "icacls rewrite exit code: $LASTEXITCODE (0 = this account can override the deny)"
-          # Same, the way the AppContainer cleanup does it (.NET persists by
-          # name through SetNamedSecurityInfoW), on a protected file that
-          # also carries an extra ACE to remove.
-          $d = Join-Path $env:TEMP "dacl-probe-dir"; New-Item -ItemType Directory -Force $d | Out-Null
-          $g = Join-Path $d "stuck.txt"; Set-Content $g x
-          $sd = New-Object System.Security.AccessControl.FileSecurity
-          $sd.SetSecurityDescriptorSddlForm('D:P(D;;WD;;;WD)(A;;FR;;;OW)(A;;FA;;;S-1-15-2-1)', 'Access')
-          [System.IO.File]::SetAccessControl($g, $sd)
-          "probe2 DACL: $((Get-Acl $g).Sddl)"
-          $sd2 = New-Object System.Security.AccessControl.FileSecurity
-          $sd2.SetSecurityDescriptorSddlForm('D:P(D;;WD;;;WD)(A;;FR;;;OW)', 'Access')
-          try { [System.IO.File]::SetAccessControl($g, $sd2); "probe2 rewrite by name: SUCCEEDED" } catch { "probe2 rewrite by name: $($_.Exception.Message)" }
-          "probe2 DACL after: $((Get-Acl $g).Sddl)"
-          # Windows PowerShell start time with the gateway's scrubbed env
-          # allowlist (the SAPI voice tests time out on this runner): bisect
-          # the other variables for the one whose absence makes it slow.
-          $keep = 'PATH','PATHEXT','SYSTEMROOT','SYSTEMDRIVE','WINDIR','COMSPEC','TEMP','TMP','HOME','USERPROFILE','HOMEDRIVE','HOMEPATH','APPDATA','LOCALAPPDATA','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','OS','USER','USERNAME','LOGNAME','LANG','LC_ALL','LC_CTYPE','TERM'
-          function Time-PS($add) {
-            $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -NonInteractive -Command "Write-Output hi"'
-            $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardInput = $true
-            foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($keep -notcontains $k.ToUpper() -and $add -notcontains $k) { $psi.EnvironmentVariables.Remove($k) } }
-            $sw = [Diagnostics.Stopwatch]::StartNew(); $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
-            if (-not $p.WaitForExit(45000)) { $p.Kill() }
-            $sw.ElapsedMilliseconds
-          }
-          $extra = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $keep -notcontains $_.ToUpper() } | Sort-Object)
-          "scrubbed only: $(Time-PS @()) ms; scrubbed + all $($extra.Count) others: $(Time-PS $extra) ms"
-          $s = $extra
-          while ($s.Count -gt 1) {
-            $half = [int][Math]::Floor($s.Count / 2); $a = $s[0..($half - 1)]; $b = $s[$half..($s.Count - 1)]
-            $ta = Time-PS $a
-            "with $($a.Count) of $($s.Count) candidates ($($a[0])..$($a[-1])): $ta ms"
-            if ($ta -lt 5000) { $s = $a } else { $s = $b }
-          }
-          "candidate: $s -> scrubbed + it: $(Time-PS $s) ms"
-          $global:LASTEXITCODE = 0
+          [Environment]::OSVersion.VersionString
 
       - name: Sandbox evidence (must run, never skip)
         run: bash .github/scripts/sandbox-evidence.sh 2>&1 | tee sandbox-evidence.log
