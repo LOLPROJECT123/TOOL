@@ -30,6 +30,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
         engine: crate::harness_engine::EngineRuntimeState::default(),
         ecosystem: crate::local_engines::EcosystemState::default(),
         inbox: crate::inbox::InboxState::open(&dir.join("test.db"), TOKEN).unwrap(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     }
 }
 

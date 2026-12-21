@@ -46,6 +46,7 @@ fn env() -> Env {
         offline: crate::offline::OfflineState::default(),
         engine: crate::harness_engine::EngineRuntimeState::default(),
         ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
     let db = state.db.clone();
     let store = state.durable.memory_store().clone();
