@@ -19,8 +19,11 @@
 //! - Each request: agent must hold `egress.proxy` and be listed in the
 //!   entry; the session must exist; Local Only (gateway lock or the
 //!   session's class) refuses every non-loopback host before any lookup or
-//!   key read; the egress check logs the request and refuses secrets, the
-//!   canary, or e-mail addresses in the query or body; the host name is
+//!   key read; secrets, the canary and e-mail addresses in the URL path,
+//!   the query (raw and every percent-decoded layer, at most 4; more is
+//!   refused) or the body are refused before anything is logged, and the
+//!   refusal never quotes them; the egress check logs the attempt (host
+//!   only); the host name is
 //!   looked up once, every address must be public, and the answer is pinned;
 //!   no proxy, no redirects, https unless a literal loopback address.
 //!   The response is capped at 1 MiB, every form of the key is removed and
@@ -28,8 +31,9 @@
 //!   without body or key.
 //!
 //! Limits: a key the upstream echoes in some other encoding (e.g. split,
-//! hex, inside a larger base64 blob) is not caught. The e-mail check is
-//! a simple pattern.
+//! hex, inside a larger base64 blob) is not caught. The same holds for
+//! outbound text: a secret the agent base64- or hex-encodes into the URL
+//! or body is not recognized. The e-mail check is a simple pattern.
 
 pub mod handoff;
 pub mod net;
@@ -325,7 +329,13 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
         .get_session(&req.session_id)
         .map_err(internal)?
         .ok_or_else(|| forbid("session_id is not a known chat session."))?;
-    let what = format!("{} manifest={}", req.method, req.manifest_id);
+    let entries = load(env.db).map_err(internal)?;
+    let found = entries.into_iter().find(|x| x.id == req.manifest_id);
+    // Only fixed or owner-registered values are written to the audit log;
+    // the request's own text could carry a secret.
+    let method_label = if ALLOWED_METHODS.contains(&req.method.as_str()) { req.method.as_str() } else { "(other method)" };
+    let manifest_label = if found.is_some() { req.manifest_id.as_str() } else { "(unknown id)" };
+    let what = format!("{} manifest={}", method_label, manifest_label);
     let deny = |status: StatusCode, msg: String| {
         audit(env.db, &session.id, &actor, &what, "denied", &msg);
         (status, msg)
@@ -340,8 +350,7 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
             return Err(deny(StatusCode::FORBIDDEN, "This agent token lacks the egress.proxy permission.".into()));
         }
     }
-    let entries = load(env.db).map_err(internal)?;
-    let Some(entry) = entries.into_iter().find(|x| x.id == req.manifest_id) else {
+    let Some(entry) = found else {
         return Err(deny(StatusCode::FORBIDDEN, "No registered manifest entry has this id.".into()));
     };
     if let Principal::Agent(a) = who {
@@ -376,16 +385,29 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
         Some(_) => return Err(deny(StatusCode::BAD_REQUEST, "content_type must be application/json, text/plain or application/x-www-form-urlencoded.".into())),
     };
 
+    // Outbound content check, before anything about this request is logged
+    // or sent: the path and query (raw and every percent-decoded layer)
+    // and the body must hold no secret, canary or e-mail address. The
+    // refusal messages and audit rows never quote the request's text.
+    let url_text = net::url_scan_text(&c.path, c.query.as_deref()).map_err(|e| deny(StatusCode::FORBIDDEN, e.to_string()))?;
+    let outbound = format!("{}\n{}\n{}", url_text, body, body.replace(['&', '=', '?'], " "));
+    if crate::egress::contains_canary(&outbound) {
+        return Err(deny(StatusCode::FORBIDDEN, "The request contains the workspace canary secret. Nothing was sent.".into()));
+    }
+    if crate::egress::redact_secrets_and_pii(&outbound).1 > 0 || crate::sandbox::redact_persisted(&outbound) != outbound {
+        return Err(deny(StatusCode::FORBIDDEN, "The URL, query or body contains something that looks like a secret. Nothing was sent.".into()));
+    }
+    if net::has_email(&outbound) {
+        return Err(deny(StatusCode::FORBIDDEN, "The URL, query or body contains an e-mail address. Nothing was sent.".into()));
+    }
+
     // Local Only: the gateway lock or this session's class, before any
     // lookup or key read. Loopback stays allowed (it is this computer).
     let local_only = crate::privacy::effective(env.db, &[&session.privacy_class]) == crate::privacy::LOCAL_ONLY;
     let local_blocked = local_only && !loopback;
 
-    // The egress check logs every attempt (egress_log) and finds secrets
-    // and the canary in what would be sent.
-    // Query separators become spaces so `k=ghp_...` is seen as a token by
-    // the word-based secret patterns.
-    let outbound = format!("{}\n{}", c.query.clone().unwrap_or_default(), body).replace(['&', '=', '?'], " ");
+    // The egress check logs every attempt (egress_log: host, size and
+    // reason only) and re-checks the canary and the host.
     let check = crate::egress::check_egress(
         env.db,
         &crate::egress::EgressCheckRequest {
@@ -407,11 +429,8 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
     if !check.allowed {
         return Err(deny(StatusCode::FORBIDDEN, check.reason));
     }
-    if check.redactions_applied > 0 || crate::sandbox::redact_persisted(&outbound) != outbound {
-        return Err(deny(StatusCode::FORBIDDEN, "The query or body contains something that looks like a secret. Nothing was sent.".into()));
-    }
-    if net::has_email(&outbound) {
-        return Err(deny(StatusCode::FORBIDDEN, "The query or body contains an e-mail address. Nothing was sent.".into()));
+    if check.redactions_applied > 0 {
+        return Err(deny(StatusCode::FORBIDDEN, "The URL, query or body contains something that looks like a secret. Nothing was sent.".into()));
     }
 
     let addrs = net::allowed_addrs(&c, env.resolver, env.gateway_port).map_err(|e| deny(StatusCode::FORBIDDEN, e.to_string()))?;
