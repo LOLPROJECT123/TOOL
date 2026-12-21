@@ -520,6 +520,20 @@ mod unix {
         assert_ne!(out.exit_code, Some(0));
         assert!(!home.join("ro").exists(), "read_only mode wrote the home");
 
+        // Files in the home can be read in both modes (on macOS the home is
+        // under the denied /private/var/folders and the data dir; the
+        // Seatbelt rule re-allows file-read-data for it).
+        std::fs::write(home.join("note.txt"), "home-note-3381").unwrap();
+        for mode in [SandboxMode::WorkspaceWrite, SandboxMode::ReadOnly] {
+            let out = run_isolated_opts(&tier, &mode, &ws, &["/bin/sh", "-c", "cat \"$HOME/note.txt\""], &o).await.expect("launch");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("home-note-3381"),
+                "{:?}: could not read a file in its home: {}",
+                mode,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
         let secret = outside.join("secret.txt").to_string_lossy().to_string();
         let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/cat", &secret], &o).await.expect("launch");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("outside-secret-7719"), "read a file outside workspace and home");
