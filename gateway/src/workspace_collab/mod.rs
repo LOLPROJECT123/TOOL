@@ -1,3 +1,5 @@
+pub mod openspec;
+
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};

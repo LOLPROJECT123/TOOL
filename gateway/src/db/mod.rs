@@ -65,6 +65,29 @@ pub struct UsageRecord {
     pub est_cost_usd: f64,
     pub cost_source: String, // estimated | reported
     pub created_at: String,
+    /// Cache writes and prefix stability (#68). Flattened in the API JSON.
+    #[serde(flatten, default)]
+    pub cache: UsageCacheFields,
+}
+
+/// Prompt-cache fields of a usage row (#68). `cached_tokens` stays the
+/// cache-read count; `input_tokens` includes reads and writes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageCacheFields {
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    /// False when the provider said nothing about its cache ("not reported").
+    #[serde(default)]
+    pub cache_reported: bool,
+    /// first_request | stable | diverged; None for one-shot calls.
+    #[serde(default)]
+    pub prefix_status: Option<String>,
+    #[serde(default)]
+    pub prefix_stable_messages: Option<i64>,
+    #[serde(default)]
+    pub prefix_divergence_index: Option<i64>,
+    #[serde(default)]
+    pub prefix_divergence_reason: Option<String>,
 }
 
 /// Length of a single-use approval code, in hex characters (32 bits).
@@ -93,6 +116,22 @@ pub enum ApprovalOutcome {
     /// Too many failed attempts recently; nothing is redeemed, not even a
     /// correct code, until the window passes.
     LockedOut { retry_after_secs: i64 },
+}
+
+/// Result of an agent trying to use an owner-approved approval by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantOutcome {
+    /// Used up now; `decided_by` is the owner who approved it.
+    Consumed { decided_by: String },
+    NotFound,
+    /// The owner has not decided yet.
+    Pending,
+    Denied,
+    Expired,
+    /// Already used once (approvals are single-use).
+    AlreadyUsed,
+    /// Issued for a different session or action.
+    Mismatch,
 }
 
 /// What an approval must have been issued for, for a redemption to count.
@@ -408,7 +447,34 @@ impl Database {
         if !has_hash {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN action_hash TEXT;")?;
         }
+        // Server-identity: an owner-approved approval is consumed exactly
+        // once by the agent that requested it (see `consume_granted_approval`).
+        let has_consumed: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'consumed_at'")?
+            .exists([])?;
+        if !has_consumed {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")?;
+        }
+        crate::principal::migrate(&conn)?;
+        crate::workspace_collab::openspec::migrate(&conn)?;
         model_files::migrate(&conn)?;
+        // #68: cache writes, "reported" flag and prefix stability. Old rows
+        // read as not reported (the old built-in echo engine invented hits).
+        for (col, ddl) in [
+            ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cache_reported", "INTEGER NOT NULL DEFAULT 0"),
+            ("prefix_status", "TEXT"),
+            ("prefix_stable_messages", "INTEGER"),
+            ("prefix_divergence_index", "INTEGER"),
+            ("prefix_divergence_reason", "TEXT"),
+        ] {
+            let exists: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('usage_ledger') WHERE name = ?1")?
+                .exists(params![col])?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE usage_ledger ADD COLUMN {} {};", col, ddl))?;
+            }
+        }
         Ok(())
     }
 
@@ -816,8 +882,9 @@ impl Database {
     pub fn record_usage(&self, rec: &UsageRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 rec.id,
                 rec.session_id,
@@ -835,7 +902,13 @@ impl Database {
                 rec.context_limit,
                 rec.est_cost_usd,
                 rec.cost_source,
-                rec.created_at
+                rec.created_at,
+                rec.cache.cache_write_tokens,
+                rec.cache.cache_reported,
+                rec.cache.prefix_status,
+                rec.cache.prefix_stable_messages,
+                rec.cache.prefix_divergence_index,
+                rec.cache.prefix_divergence_reason
             ],
         )?;
         Ok(())
@@ -855,12 +928,14 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let (sql, param_val): (&str, Option<&str>) = match session_id {
             Some(sid) => (
-                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
                  FROM usage_ledger WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200",
                 Some(sid),
             ),
             None => (
-                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
                  FROM usage_ledger ORDER BY created_at DESC LIMIT 200",
                 None,
             ),
@@ -885,6 +960,14 @@ impl Database {
                 est_cost_usd: row.get(14)?,
                 cost_source: row.get(15)?,
                 created_at: row.get(16)?,
+                cache: UsageCacheFields {
+                    cache_write_tokens: row.get(17)?,
+                    cache_reported: row.get(18)?,
+                    prefix_status: row.get(19)?,
+                    prefix_stable_messages: row.get(20)?,
+                    prefix_divergence_index: row.get(21)?,
+                    prefix_divergence_reason: row.get(22)?,
+                },
             })
         };
         let rows = if let Some(sid) = param_val {
@@ -1150,9 +1233,11 @@ impl Database {
     /// unexpired code is recorded. Once `APPROVAL_MAX_FAILED_ATTEMPTS`
     /// failures fall inside the last `APPROVAL_LOCKOUT_WINDOW_SECS`, all
     /// redemption (approve AND deny, correct code or not) is refused until
-    /// the window slides past them. The counter is global, not per caller:
-    /// the gateway cannot tell owner from requester (they share one bearer
-    /// token), so a requester can deliberately lock the owner out. The lock
+    /// the window slides past them. The counter is global, not per caller.
+    /// Agent principals cannot submit codes at all (the auth middleware
+    /// refuses them, see `crate::principal`), so only owner principals and
+    /// in-process callers reach this; before server-derived identity a
+    /// requester sharing the owner's token could lock the owner out. The lock
     /// is NOT bounded to one window: attempts made while locked are refused
     /// without being counted, but as soon as the oldest failure ages out the
     /// count drops below the threshold and a single junk guess re-locks it.
@@ -1272,10 +1357,13 @@ impl Database {
         }
 
         // `status = 'pending'` in the WHERE keeps this single-use even if
-        // two redemptions race.
+        // two redemptions race. Redeeming a code inside the sandbox (hash
+        // binding) uses the approval up on the spot, so it is also marked
+        // consumed and can never be used again by approval id.
+        let consumed_at: Option<String> = hash_binding.map(|_| now.to_rfc3339());
         let changed = conn.execute(
-            "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3 AND status = 'pending'",
-            params![decision, decided_by, id],
+            "UPDATE approvals SET status = ?1, decided_by = ?2, consumed_at = ?4 WHERE id = ?3 AND status = 'pending'",
+            params![decision, decided_by, id, consumed_at],
         )?;
         if changed == 0 {
             return record_failure(&conn);
@@ -1293,7 +1381,7 @@ impl Database {
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at
              FROM approvals ORDER BY created_at DESC LIMIT 50",
         )?;
         let rows = stmt
@@ -1307,11 +1395,96 @@ impl Database {
                     "status": r.get::<_, String>(5)?,
                     "decided_by": r.get::<_, Option<String>>(6)?,
                     "expires_at": r.get::<_, String>(7)?,
-                    "created_at": r.get::<_, String>(8)?
+                    "created_at": r.get::<_, String>(8)?,
+                    "consumed_at": r.get::<_, Option<String>>(9)?
                 }))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Pending, unexpired approvals for one session (flood limit for agents).
+    pub fn count_open_approvals(&self, session_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = conn.prepare("SELECT expires_at FROM approvals WHERE session_id = ?1 AND status = 'pending'")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut n = 0;
+        for exp in rows {
+            let open = chrono::DateTime::parse_from_rfc3339(&exp?)
+                .map(|e| now <= e.with_timezone(&Utc))
+                .unwrap_or(false);
+            if open {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Use up an approval the OWNER has already approved, by its public id.
+    ///
+    /// This is how agents run an approved action: they never see or send the
+    /// secret code. The approval must be `approved` (not pending, denied or
+    /// expired), not yet consumed, unexpired, and issued for exactly this
+    /// session and SHA-256 action hash. Expiry is judged in Rust (stored
+    /// RFC 3339 text does not compare reliably in SQL); the final UPDATE then
+    /// repeats status, consumed_at, session and hash and pins `expires_at`
+    /// to the exact value just judged unexpired, so two racing requests (in
+    /// this process or another one on the same database) cannot both consume
+    /// it, and a row whose expiry was changed in between is not consumed.
+    pub fn consume_granted_approval(
+        &self,
+        approval_id: &str,
+        session_id: &str,
+        action_hash: &str,
+    ) -> Result<GrantOutcome> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let row: Option<(String, String, Option<String>, String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT status, session_id, action_hash, expires_at, consumed_at, decided_by FROM approvals WHERE id = ?1",
+                params![approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        let Some((status, sid, hash, expires_at, consumed_at, decided_by)) = row else {
+            return Ok(GrantOutcome::NotFound);
+        };
+        if consumed_at.is_some() {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        if sid != session_id || hash.as_deref() != Some(action_hash) {
+            return Ok(GrantOutcome::Mismatch);
+        }
+        let expired = match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+            Ok(exp) => now > exp.with_timezone(&Utc),
+            Err(_) => true,
+        };
+        if expired {
+            return Ok(GrantOutcome::Expired);
+        }
+        match status.as_str() {
+            "approved" => {}
+            "pending" => return Ok(GrantOutcome::Pending),
+            "denied" => return Ok(GrantOutcome::Denied),
+            _ => return Ok(GrantOutcome::Expired),
+        }
+        let changed = conn.execute(
+            "UPDATE approvals SET consumed_at = ?1
+             WHERE id = ?2 AND status = 'approved' AND consumed_at IS NULL AND session_id = ?3 AND action_hash = ?4 AND expires_at = ?5",
+            params![now.to_rfc3339(), approval_id, session_id, action_hash, expires_at],
+        )?;
+        if changed != 1 {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        Ok(GrantOutcome::Consumed { decided_by: decided_by.unwrap_or_else(|| "owner".into()) })
+    }
+
+    /// Run `f` with the database connection held (for modules that own
+    /// their own tables, such as `crate::principal`).
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
     }
 
     pub fn record_audit(

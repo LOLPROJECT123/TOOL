@@ -9,12 +9,15 @@ import type {
 } from './types';
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
+import { cacheLabel, prefixLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { EvalArenaView, TeamsAndRouterView } from './components/Phase2Views';
 import { TerminalAndSecurityView } from './components/Phase3Views';
+import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
+import { OpenSpecPanel } from './components/OpenSpecPanel';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -1161,7 +1164,8 @@ export default function App() {
                         <span className="metrics-chip">
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
                           {ev.payload.metrics.warm_start ? ' (warm)' : ` (cold +${ev.payload.metrics.cold_load_ms}ms)`}
-                          {' · '}cache {Math.round(ev.payload.metrics.cache_hit_rate * 100)}%
+                          {' · '}{cacheLabel(ev.payload.metrics)}
+                          {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
                           {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
                         </span>
                       )}
@@ -1399,6 +1403,7 @@ export default function App() {
                         <th>Model</th>
                         <th>Residency</th>
                         <th>In / Out / Cached</th>
+                        <th>Prompt cache</th>
                         <th>Speed</th>
                         <th>TTFT / Cold</th>
                         <th>Cost</th>
@@ -1413,7 +1418,15 @@ export default function App() {
                               {u.residency}
                             </span>
                           </td>
-                          <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cached_tokens}</td>
+                          <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cache_reported ? u.cached_tokens : 'not reported'}</td>
+                          <td>
+                            {cacheLabel(u)}
+                            {prefixLabel({ status: u.prefix_status, divergence_index: u.prefix_divergence_index, reason: u.prefix_divergence_reason }) && (
+                              <div className="muted">
+                                {prefixLabel({ status: u.prefix_status, divergence_index: u.prefix_divergence_index, reason: u.prefix_divergence_reason })}
+                              </div>
+                            )}
+                          </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
                           <td className="mono">{u.ttft_ms}ms / {u.cold_load_ms}ms</td>
                           <td className="mono">${u.est_cost_usd.toFixed(5)}</td>
@@ -1469,6 +1482,7 @@ export default function App() {
         {tab === 'settings' && (
           <div className="content-scroll"><div className="container-narrow">
             <section className="summary-banner"><div><h2>Settings</h2><p>Plain controls for privacy, explanations, speed and appearance. Everything runs locally by default; paid models are optional.</p></div></section>
+            <VoiceSettingsPanel />
             <div className="card"><div className="kv-list">
               <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
               <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
@@ -1496,6 +1510,7 @@ export default function App() {
                 <CodexTerminalDrawer open={true} onClose={() => setTab('chat')} sessionId={activeSessionId} />
               </div>
               <TerminalAndSecurityView activeSessionId={activeSessionId} />
+              <OpenSpecPanel activeSessionId={activeSessionId} />
             </div>
           </div>
         )}

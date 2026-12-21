@@ -47,16 +47,23 @@ cd gateway
 # export OPENROUTER_API_KEY="sk-or-v1-..."
 cargo run --release
 ```
-Then open **http://127.0.0.1:7700** in your browser.
+Then open the sign-in link the gateway prints (`http://127.0.0.1:7700/#pair=...`) in your browser.
 
-### Authentication (per-install token)
-Every `/api` and `/v1` route requires a per-install bearer token — loopback alone is not authentication, since any website could otherwise POST to `127.0.0.1:7700`. On first run the gateway generates a token, stores it in `<data_dir>/auth-token` (mode 0600), and prints it once. The local web UI fetches it automatically via loopback-only `GET /api/auth/bootstrap`. For scripts/CLI:
+### Sign-in: owner, browser and agents
+Every `/api` and `/v1` route requires a bearer token — loopback alone is not authentication, since any website could otherwise POST to `127.0.0.1:7700`. The gateway decides who is calling from the token, never from the request body.
+
+- **Browser (owner):** at startup the gateway prints a one-time sign-in link. Opening it signs that browser in as the owner (the link works once, for 10 minutes). Need another? Run `harnessd pair` (or `cargo run --release -- pair`) and open the new link. Signed-in browsers can be removed with `DELETE /api/principals/<id>`.
+- **Scripts/CLI (owner):** the owner token lives in `<data_dir>/auth-token` (mode 0600). It is never printed and never handed out over HTTP.
 
 ```bash
 export HARNESS_TOKEN="$(cat ~/.local/share/harness/auth-token)"   # path varies by OS/data dir
 curl -H "Authorization: Bearer $HARNESS_TOKEN" http://127.0.0.1:7700/api/health
 # or pin your own token:  HARNESS_TOKEN=... cargo run --release
 ```
+
+- **Agents:** the owner issues each agent its own token for one chat session (`POST /api/principals/agents`). Agent tokens can only run tools and sandbox commands in that session and post inbox cards; they cannot see or decide approvals, secrets, settings or keys. When an action needs approval, the agent gets an approval id, you approve it, and the agent's next identical request runs it once.
+
+Limits: a program running as your own OS user can read `<data_dir>/auth-token` and the database, so this protects you from agents that only hold their own token and from commands in the sandbox (which cannot read the data folder), not from an unsandboxed program running as you.
 
 State-changing requests with a foreign `Origin`/`Referer` are rejected (CSRF defense), and CORS is limited to the gateway UI and Vite dev origins.
 

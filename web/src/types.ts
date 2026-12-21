@@ -170,6 +170,20 @@ export interface GenerationMetrics {
   cost_source: string;
   residency: string;
   warm_start: boolean;
+  /** Prompt tokens written to the provider cache (#68). */
+  cache_write_tokens?: number;
+  /** False/missing: the provider did not report cache use. */
+  cache_reported?: boolean;
+  /** Session chat: did this request keep the last request's prefix? */
+  prefix?: PrefixReport;
+}
+
+export interface PrefixReport {
+  status: 'first_request' | 'stable' | 'diverged';
+  stable_messages: number;
+  divergence_index?: number | null;
+  reason?: 'model_changed' | 'system_changed' | 'message_changed' | 'history_shortened' | null;
+  sent_messages: number;
 }
 
 export interface EventRecord {
@@ -212,6 +226,12 @@ export interface UsageRecord {
   est_cost_usd: number;
   cost_source: string;
   created_at: string;
+  cache_write_tokens?: number;
+  cache_reported?: boolean;
+  prefix_status?: PrefixReport['status'] | null;
+  prefix_stable_messages?: number | null;
+  prefix_divergence_index?: number | null;
+  prefix_divergence_reason?: PrefixReport['reason'];
 }
 
 export interface RuntimeAdapterInfo {

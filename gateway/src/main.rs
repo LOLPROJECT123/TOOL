@@ -21,13 +21,16 @@ mod offline;
 mod packages;
 mod policy;
 mod pricing;
+mod principal;
 mod privacy;
 mod providers;
 mod router;
 mod runtime;
 mod sandbox;
+mod search;
 mod superbot;
 mod tools;
+mod voice;
 mod workspace_collab;
 mod worktrees;
 
@@ -50,8 +53,30 @@ use crate::workspace_collab::CollabStore;
 use std::sync::{Arc, RwLock};
 use tracing_subscriber::{fmt, EnvFilter};
 
+/// Pairing link for the web UI. The code is in the URL fragment, so the
+/// browser never sends it in a request line, Referer or server log.
+fn pair_url(bind: &str, code: &str) -> String {
+    format!("http://{}/#pair={}", bind, code)
+}
+
+/// `harnessd pair`: print a new one-time pairing link (works while the
+/// gateway is running; both use the same database).
+fn run_pair_command() -> anyhow::Result<()> {
+    let cfg = GatewayConfig::default();
+    let db = Database::open(&cfg.db_path)?;
+    let (code, _) = principal::mint_pairing_code(&db)?;
+    println!("Open this link on this computer to sign in to Harness as the owner.");
+    println!("It works once, within {} minutes:", principal::PAIRING_TTL_SECS / 60);
+    println!("  {}", pair_url(&cfg.bind_addr(), &code));
+    println!("(Using the Vite dev server? Open http://127.0.0.1:5173/#pair={} instead.)", code);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("pair") {
+        return run_pair_command();
+    }
     fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -112,17 +137,22 @@ async fn main() -> anyhow::Result<()> {
         collab,
     };
 
-    let app = build_router(state);
     let addr = cfg.bind_addr();
+    // The root token is never printed. Scripts read it from the file; the
+    // web UI pairs with a one-time code instead.
+    let (pair_code, _) = principal::mint_pairing_code(&state.db)?;
+    let app = build_router(state);
     if cfg.auth_token_source == "generated" {
-        // Printed once on first run so the operator can script against the
-        // API; afterwards it lives in <data_dir>/auth-token (0600).
         eprintln!(
-            "harnessd: generated per-install auth token (stored in {}): {}",
-            cfg.data_dir.join("auth-token").display(),
-            cfg.auth_token
+            "harnessd: created the owner token for scripts in {} (readable only by you; it is not shown here).",
+            cfg.data_dir.join("auth-token").display()
         );
     }
+    eprintln!(
+        "harnessd: to sign in from your browser, open {}  (works once, for {} minutes; run `harnessd pair` for a new link)",
+        pair_url(&addr, &pair_code),
+        principal::PAIRING_TTL_SECS / 60
+    );
     tracing::info!(
         bind = %addr,
         db = %cfg.db_path.display(),
