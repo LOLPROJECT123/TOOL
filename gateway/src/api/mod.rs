@@ -91,6 +91,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::memory::curated::routes())
         // One worktree per agent token, advisory device claims (#32).
         .merge(crate::worktrees::agent_lifecycle::routes())
+        // Egress credential proxy, manifest and handoff file list (#37).
+        .merge(crate::egress::cred_proxy::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))

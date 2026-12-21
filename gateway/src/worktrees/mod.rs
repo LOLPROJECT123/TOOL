@@ -398,7 +398,8 @@ fn hardened_git_ctx(run: &GitAt, ctx: &[&GitAt]) -> Result<(Command, Vec<String>
 }
 
 /// `hardened_git_ctx` for a command whose config context is `dir` itself.
-fn hardened_git(at: &GitAt) -> Result<Command> {
+/// Also used by the egress handoff file list (#37).
+pub(crate) fn hardened_git(at: &GitAt) -> Result<Command> {
     hardened_git_ctx(at, &[at]).map(|(c, _)| c)
 }
 

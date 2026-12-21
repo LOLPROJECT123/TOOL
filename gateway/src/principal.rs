@@ -74,6 +74,10 @@ pub enum Cap {
     /// Claim and release advisory device claims (GPU, simulator; #32).
     #[serde(rename = "devices")]
     Devices,
+    /// Call an outside API through the egress credential proxy, using a
+    /// manifest entry that lists this agent (#37). The agent never sees the key.
+    #[serde(rename = "egress.proxy")]
+    EgressProxy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -545,6 +549,9 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     // The holder is the token's principal; the body has only device_id (and ttl).
     AgentRoute { method: "POST", path: "/api/worktrees/agents/claim-device", cap: Some(Cap::Devices), body: BodyRule::None },
     AgentRoute { method: "POST", path: "/api/worktrees/agents/release-device", cap: Some(Cap::Devices), body: BodyRule::None },
+    // The key is added by the gateway; the handler also checks the agent is
+    // listed in the manifest entry.
+    AgentRoute { method: "POST", path: "/api/egress/proxy", cap: Some(Cap::EgressProxy), body: BodyRule::SessionOnly },
 ];
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {
