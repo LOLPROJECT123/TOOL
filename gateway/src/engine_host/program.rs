@@ -327,7 +327,7 @@ pub(crate) fn split_name(file_name: &str) -> bool {
 
 /// The `split.count` in the file's header, if it has one. Reads the metadata
 /// only, and no more entries than a real model has.
-pub(crate) fn split_count(path: &Path) -> std::io::Result<Option<u64>> {
+pub(super) fn split_count(path: &Path) -> std::io::Result<Option<u64>> {
     const MAX_KV: u64 = 4096;
     let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
     let mut r = GgufReader::open(path)?;

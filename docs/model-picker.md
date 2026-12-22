@@ -21,7 +21,8 @@ API models: it counts as paid with no known price, and Local Only does not
 allow it. If Ollama does not say where a model runs, it is treated the same
 way and shown as unknown. TOOL does not send to a model that runs elsewhere,
 including one whose name asks Ollama to forward it, so it cannot be chosen.
-Models split over several files cannot be chosen either.
+Models split over several files cannot be chosen either. If a file header is
+too long to tell, the picker says so and does not suggest that model.
 
 No linked device reports models yet, so the Fleet group is empty.
 

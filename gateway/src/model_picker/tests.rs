@@ -22,6 +22,7 @@ fn entry(provider: &str, model: &str, dest: Destination) -> Entry {
         provider: provider.into(),
         model_id: model.into(),
         hosted: false,
+        split_unknown: false,
         aka: Vec::new(),
         endpoint: None,
         name: model.into(),
@@ -975,7 +976,7 @@ fn paid_model_ids_match_the_chat() {
 #[tokio::test]
 async fn one_slow_file_does_not_use_up_the_time_for_the_others() {
     let paths = [("a-slow", false), ("b", false), ("c", false)].map(|(p, h)| (p.to_string(), h)).into();
-    let got = gather::look_at(paths, std::time::Duration::from_millis(500), |path, _| {
+    let got = gather::look_at(&gather::Reads::new(8), paths, std::time::Duration::from_millis(500), |path, _| {
         if path == "a-slow" {
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
@@ -1099,4 +1100,139 @@ async fn split_models_cannot_be_chosen() {
         let body = json!({"session_id": sid, "model": {"provider": "llamacpp", "model_id": id}});
         assert_eq!(call(&s, closed(), owner(&s), "PUT", "/model-picker/pin", body).await.0, StatusCode::CONFLICT);
     }
+}
+
+#[test]
+fn stuck_reads_hold_up_only_themselves() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(10).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (started, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let stuck = || {
+            let (started, release) = (started.clone(), release.clone());
+            move |path: &str, _: bool| {
+                if path.starts_with("stuck") {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                1
+            }
+        };
+        let many = || (0..40).map(|i| (format!("stuck-{i:02}"), false)).collect();
+        let wait = Duration::from_millis(300);
+        let reads = gather::Reads::new(8);
+        let first = gather::look_at(&reads, many(), wait, stuck()).await;
+        // Other blocking work still gets a thread.
+        let other = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 1)).await;
+        gather::look_at(&reads, many(), wait, stuck()).await;
+        let begun = started.load(Ordering::SeqCst);
+
+        // A path still being read is not read a second time.
+        let reads = gather::Reads::new(8);
+        let one = [("stuck-a".to_string(), false)];
+        gather::look_at(&reads, one.clone().into(), wait, stuck()).await;
+        let both = [one[0].clone(), ("b".to_string(), false)].into();
+        let second = gather::look_at(&reads, both, wait, stuck()).await;
+        let again = started.load(Ordering::SeqCst) - begun;
+        release.store(true, Ordering::SeqCst);
+
+        assert!(first.is_empty());
+        assert!(other.is_ok(), "an unrelated job was held up");
+        assert_eq!(begun, 8, "one limit for all calls");
+        assert_eq!(again, 1, "the stuck path was not started again");
+        assert_eq!(second.keys().collect::<Vec<_>>(), ["b"]);
+    });
+}
+
+/// A GGUF header: `filler` entries of `size` bytes, then `split.count`.
+fn split_header(filler: usize, size: usize, count: Option<(u32, Vec<u8>)>) -> Vec<u8> {
+    let text = |b: &mut Vec<u8>, s: &[u8]| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s);
+    };
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend((filler as u64 + count.is_some() as u64).to_le_bytes());
+    for i in 0..filler {
+        text(&mut b, format!("general.filler{i}").as_bytes());
+        b.extend(8u32.to_le_bytes());
+        text(&mut b, &vec![b'x'; size]);
+    }
+    if let Some((kind, value)) = count {
+        text(&mut b, b"split.count");
+        b.extend(kind.to_le_bytes());
+        b.extend(value);
+    }
+    b
+}
+
+#[tokio::test]
+async fn split_is_read_in_any_width_and_unknown_is_never_not_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: Vec<u8>| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    };
+    let plain = split_header(1, 4, None);
+    let files = [
+        write("whole-of-000x.gguf", plain.clone()),
+        write("big-00001-of-00120.gguf", plain),
+        write("eight.gguf", split_header(0, 0, Some((0, vec![3])))),
+        write("many.gguf", split_header(600, 1, Some((2, 3u16.to_le_bytes().to_vec())))),
+        write("long.gguf", split_header(17, 1 << 20, Some((2, 3u16.to_le_bytes().to_vec())))),
+    ];
+    let s = state(dir.path(), discovery(&files.iter().map(|p| p.as_path()).collect::<Vec<_>>(), &[]));
+    let engines = Engines { file_deadline: std::time::Duration::from_secs(60), ..closed() };
+    let got = gather::gather(&s, &engines, 8192).await;
+    let seen: Vec<(bool, bool)> = files
+        .iter()
+        .map(|p| {
+            let e = got.entries.iter().find(|e| e.model_id == p.to_str().unwrap()).unwrap();
+            (e.not_for_chat.is_some_and(|w| w.contains("split")), e.split_unknown)
+        })
+        .collect();
+    // (split, unknown)
+    assert_eq!(seen, [(false, false), (true, false), (true, false), (true, false), (false, true)]);
+    let mut unknown = local("u");
+    unknown.split_unknown = true;
+    assert_eq!(pick(&[unknown], "api_ok", false, None, None).pick, None);
+}
+
+#[tokio::test]
+async fn use_and_pin_ask_what_the_send_path_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let tags = json!({"models":[{"name":"odd:1b","size":1u64}]});
+    // An answer that is not an object says nothing about where it runs.
+    let odd = fake_ollama_with(tags, Some(json!([]))).await;
+    // LM Studio's address, answering that the model runs elsewhere.
+    let remote = fake_ollama_with(json!({"models":[]}), Some(json!({"remote_host":"https://example.com"}))).await;
+    let mut report = discovery(&[], &[]);
+    let model = |name: &str| {
+        json!({"id": name, "name": name, "source_runtime": "lmstudio", "format": "GGUF", "quant": "Q4_K_M", "size_gb": 0.0,
+               "est_params_b": 4.0, "path_or_ref": name, "license_hint": "", "endpoint": format!("{}/v1", remote.ollama)})
+    };
+    report["local_models"] = json!([model("far"), model("m:cloud")]);
+    report["runtimes"] = json!([{"id":"lmstudio","name":"LM Studio","license":"","status":"running","endpoint":null,"version":null,
+                                 "note":""}]);
+    let s = state(dir.path(), report);
+    let sid = session(&s, "api_ok");
+    for (provider, model_id, engines) in [("ollama", "odd:1b", odd), ("lmstudio", "far", closed())] {
+        let body = json!({"session_id": sid, "privacy_class": "api_ok", "provider": provider, "model_id": model_id});
+        let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{model_id}: {v}");
+        let body = json!({"session_id": sid, "privacy_class": "api_ok", "model": {"provider": provider, "model_id": model_id}});
+        assert_eq!(call(&s, engines, owner(&s), "PUT", "/model-picker/pin", body).await.0, StatusCode::CONFLICT, "{model_id}");
+    }
+    // A forwarding name is not suggested under any local label.
+    let got = gather::gather(&s, &closed(), 8192).await;
+    let cloud = got.entries.iter().find(|e| e.model_id == "m:cloud").unwrap().clone();
+    assert!(cloud.running);
+    let mut loaded = cloud;
+    loaded.loaded = Field::of(Source::Reported, Some(true));
+    assert_eq!(pick(&[loaded], "api_ok", false, None, None).pick, None);
 }

@@ -29,7 +29,7 @@ use axum::{
     Extension, Json, Router,
 };
 use process::{Process, Tail};
-pub(crate) use program::{split_count, split_name};
+pub(crate) use program::split_name;
 pub use program::StartRequest;
 use serde::Serialize;
 use serde_json::json;

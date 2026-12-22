@@ -6,11 +6,11 @@ use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Sour
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
-use crate::engine_host::{split_count, split_name, Running};
+use crate::engine_host::{split_name, Running};
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le};
 use crate::providers::model_origin::{is_forwarded_name, names_a_remote};
 use crate::providers::{destination, Destination};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,6 +25,10 @@ const MAX_REPLY_BYTES: usize = 4 << 20;
 /// All the file reading for one list together. Files are read side by side,
 /// so a slow one holds up only itself.
 const FILE_DEADLINE: Duration = Duration::from_secs(2);
+/// Files read at the same time, over all requests.
+const READS_AT_ONCE: usize = 8;
+/// As many header keys as the server TOOL starts reads.
+const MAX_HEADER_KEYS: u64 = 4096;
 /// Most bytes of one file header that are read.
 const HEADER_BUDGET: u64 = 16 << 20;
 const MAX_LICENCE_BYTES: u64 = 256;
@@ -84,8 +88,8 @@ pub struct Arch {
     pub kv_unusable: bool,
     pub ctx: Option<u64>,
     pub licence: Option<String>,
-    /// The model is split over several files.
-    pub split: bool,
+    /// Split over several files. None: the header was not read far enough.
+    pub split: Option<bool>,
 }
 
 impl Arch {
@@ -186,8 +190,22 @@ fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Opti
     Some(())
 }
 
-/// Read the shape, context length and licence from a GGUF header. At most
-/// 512 keys and 16 MiB are read.
+/// `split.count`, in any integer width. None if it is not an integer.
+fn read_count<R: Read>(r: &mut R, kind: u32) -> Option<u64> {
+    let width = match kind {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4 | 5 => 4,
+        10 | 11 => 8,
+        _ => return None,
+    };
+    let mut value = [0u8; 8];
+    r.read_exact(&mut value[..width]).ok()?;
+    Some(u64::from_le_bytes(value))
+}
+
+/// Read the shape, context length, licence and split count from a GGUF
+/// header. At most 4096 keys and 16 MiB are read.
 pub fn read_arch(path: &Path) -> Option<Arch> {
     let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?).take(HEADER_BUDGET);
     let mut magic = [0u8; 4];
@@ -197,18 +215,23 @@ pub fn read_arch(path: &Path) -> Option<Arch> {
     }
     let _version = read_u32_le(&mut f).ok()?;
     let _tensors = read_u64_le(&mut f).ok()?;
-    let count = read_u64_le(&mut f).ok()?.min(512);
+    let count = read_u64_le(&mut f).ok()?;
     let mut arch = Arch::default();
-    for _ in 0..count {
+    let mut parts = None;
+    let mut seen = 0;
+    while seen < count.min(MAX_HEADER_KEYS) {
         let Ok(Some(key)) = read_gguf_string(&mut f, 4096) else { break };
-        if key.starts_with("tokenizer.") {
-            break; // the shape comes first, and these lists are long
-        }
         let Ok(kind) = read_u32_le(&mut f) else { break };
-        if read_value(&mut f, &key, kind, &mut arch).is_none() {
+        if key == "split.count" {
+            let Some(n) = read_count(&mut f, kind) else { break };
+            parts = Some(n);
+        } else if read_value(&mut f, &key, kind, &mut arch).is_none() {
             break;
         }
+        seen += 1;
     }
+    // Without the key, "not split" is only known once every key was read.
+    arch.split = parts.map(|n| n > 1).or((seen == count).then_some(false));
     Some(arch)
 }
 
@@ -233,9 +256,13 @@ fn cached_arch(path: &Path, size: u64, modified: Option<std::time::SystemTime>) 
         }
     }
     let mut arch = read_arch(path).unwrap_or_default();
-    // The same rule as the server TOOL starts.
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    arch.split = split_name(&name) || matches!(split_count(path), Ok(Some(n)) if n > 1);
+    // The same name rule as the server TOOL starts.
+    if split_name(&name) {
+        arch.split = Some(true);
+    } else if !name.to_ascii_lowercase().ends_with(".gguf") {
+        arch.split = Some(false);
+    }
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 1000 {
         cache.clear();
@@ -257,9 +284,40 @@ fn look(path: &str, header: bool) -> FileFacts {
     facts
 }
 
-/// Look at files off the async workers, each on its own, within one deadline.
-/// A file that was not reached in time is not in the result.
+/// The limit on file reads and the paths being read now.
+pub(super) struct Reads {
+    permits: Arc<tokio::sync::Semaphore>,
+    busy: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Reads {
+    pub(super) fn new(at_once: usize) -> Reads {
+        Reads { permits: Arc::new(tokio::sync::Semaphore::new(at_once)), busy: Arc::default() }
+    }
+
+    fn shared() -> &'static Reads {
+        static SHARED: OnceLock<Reads> = OnceLock::new();
+        SHARED.get_or_init(|| Reads::new(READS_AT_ONCE))
+    }
+}
+
+/// Marks a path as being read until the read really ends.
+struct Reading {
+    busy: Arc<Mutex<HashSet<String>>>,
+    path: String,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path);
+    }
+}
+
+/// Look at files off the async workers, a few at a time, within one deadline.
+/// A file that was not reached in time, or that an earlier call is still
+/// reading, is not in the result.
 pub(super) async fn look_at<T: Send + 'static>(
+    reads: &Reads,
     paths: BTreeMap<String, bool>,
     deadline: Duration,
     read: impl Fn(&str, bool) -> T + Send + Sync + 'static,
@@ -268,8 +326,20 @@ pub(super) async fn look_at<T: Send + 'static>(
     let read = Arc::new(read);
     let mut tasks = tokio::task::JoinSet::new();
     for (path, header) in paths {
-        let read = read.clone();
-        tasks.spawn_blocking(move || (Instant::now() < until).then(|| (path.clone(), read(&path, header))));
+        let (read, permits, busy) = (read.clone(), reads.permits.clone(), reads.busy.clone());
+        tasks.spawn(async move {
+            let permit = tokio::time::timeout_at(until.into(), permits.acquire_owned()).await.ok()?.ok()?;
+            if !busy.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
+                return None;
+            }
+            let reading = Reading { busy, path };
+            let job = tokio::task::spawn_blocking(move || {
+                // Held by the thread that reads, however long it takes.
+                let _permit = permit;
+                (Instant::now() < until).then(|| (reading.path.clone(), read(&reading.path, header)))
+            });
+            job.await.ok().flatten()
+        });
     }
     let mut found = HashMap::new();
     while let Ok(Some(done)) = tokio::time::timeout_at(until.into(), tasks.join_next()).await {
@@ -470,6 +540,9 @@ async fn ollama_models(root: &str, asked: Option<&str>) -> Option<Vec<OllamaMode
     let deadline = tokio::time::Instant::now() + DETAIL_DEADLINE;
     while let Ok(Some(done)) = tokio::time::timeout_at(deadline, calls.join_next()).await {
         let Ok(Some((i, show))) = done else { continue };
+        if !show.is_object() {
+            continue;
+        }
         if names_a_remote(&show) {
             models[i].runs = Runs::Elsewhere;
         } else if models[i].runs == Runs::NotSaid {
@@ -513,6 +586,7 @@ fn blank(provider: &str, model_id: &str, endpoint: Option<String>, name: &str) -
         provider: provider.into(),
         model_id: model_id.into(),
         hosted: false,
+        split_unknown: false,
         aka: Vec::new(),
         endpoint,
         name: name.chars().take(200).collect(),
@@ -661,7 +735,7 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
         paths.insert(p.to_string(), true);
     }
     let wanted: Vec<String> = paths.keys().cloned().collect();
-    let facts = look_at(paths, engines.file_deadline, look).await;
+    let facts = look_at(Reads::shared(), paths, engines.file_deadline, look).await;
     let missed = |path: &str| wanted.iter().any(|w| w == path) && !facts.contains_key(path);
     let hw = hardware(&report);
     let mut entries: Vec<Entry> = Vec::new();
@@ -775,9 +849,11 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
             e.file_check = Some(unreadable("The file could not be looked at in time."));
         }
         // A part of several files cannot be chosen.
-        let split = e.provider != "ollama" && facts.get(own_file).is_some_and(|f| f.arch.split);
+        let split = facts.get(own_file).filter(|f| f.is_file && e.provider != "ollama").map(|f| f.arch.split);
+        // The server TOOL started refuses split files itself.
+        e.split_unknown = !e.hosted && split == Some(None);
         mark_embedding(e);
-        if split {
+        if split == Some(Some(true)) {
             e.not_for_chat = Some("Models split over several files are not supported yet.");
         }
     }
@@ -862,6 +938,6 @@ fn file_facts(e: &mut Entry, facts: &FileFacts) -> (Arch, Option<f64>, f64) {
     e.disk_gb = Field::of(Source::Measured, size);
     apply_arch(e, &facts.arch, Source::Reported);
     // One part's size is not the model's size.
-    let weights = size.filter(|_| !facts.arch.split);
+    let weights = size.filter(|_| facts.arch.split != Some(true));
     (facts.arch.clone(), weights, facts.projector_gb)
 }

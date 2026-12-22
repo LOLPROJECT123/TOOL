@@ -97,6 +97,8 @@ pub struct Entry {
     pub model_id: String,
     /// The server TOOL started. It is chosen by its own kind of key.
     pub hosted: bool,
+    /// The file header was not read far enough to tell whether it is split.
+    pub split_unknown: bool,
     /// Other names this same entry has (a file that a server is serving).
     pub aka: Vec<Key>,
     pub endpoint: Option<String>,
@@ -134,6 +136,7 @@ impl Entry {
 /// The device label of a model whose engine did not say where it runs.
 pub const LOCATION_UNKNOWN: &str = "Location unknown";
 pub const NOT_SAID: &str = "Ollama did not say where it runs.";
+pub const SPLIT_UNKNOWN: &str = "TOOL could not tell whether this model is split over several files.";
 pub const NOT_SENT: &str = "TOOL does not send to models that run on another computer.";
 
 /// May anything be sent to this entry at this privacy class?
@@ -210,6 +213,12 @@ fn excluded(input: &Input, e: &Entry) -> Option<String> {
     }
     if let Some(why) = e.not_for_chat {
         return Some(why.into());
+    }
+    if e.split_unknown {
+        return Some(SPLIT_UNKNOWN.into());
+    }
+    if crate::providers::is_local_engine(&e.provider) && crate::providers::model_origin::is_forwarded_name(&e.model_id) {
+        return Some("Its name asks Ollama to run it on another computer.".into());
     }
     if e.group == Group::Fleet {
         return Some("Using another device needs that device's consent, which is not available yet.".into());

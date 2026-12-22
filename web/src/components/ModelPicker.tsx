@@ -47,6 +47,7 @@ interface Entry {
   running: boolean;
   paid: boolean;
   not_for_chat: string | null;
+  split_unknown: boolean;
   price: { input_per_m: number; output_per_m: number } | null;
   allowed_by_privacy: boolean;
 }
@@ -399,6 +400,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                         </p>
                       )}
                       {e.not_for_chat && <p className="muted-sm">{e.not_for_chat}</p>}
+                      {e.split_unknown && <p className="muted-sm">TOOL could not tell whether this model is split over several files.</p>}
                       {!e.running && <p className="muted-sm">Start it in your engine first.</p>}
                       {!e.allowed_by_privacy && (
                         <p className="muted-sm">

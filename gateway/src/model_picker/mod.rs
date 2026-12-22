@@ -249,7 +249,7 @@ async fn usable(state: &AppState, engines: &Engines, req: &UseReq) -> Result<cho
         return Err(fail(StatusCode::CONFLICT, "Using another device is not available yet."));
     }
     // The same question the send path asks, so the two cannot disagree.
-    if e.provider == "ollama" {
+    if e.running && crate::providers::is_local_engine(&e.provider) {
         if let Some(base) = &e.endpoint {
             if let Err(why) = crate::providers::model_origin::check(&e.provider, base, &e.model_id).await {
                 return Err(fail(StatusCode::CONFLICT, why.to_string()));
