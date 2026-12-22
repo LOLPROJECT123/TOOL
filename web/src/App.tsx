@@ -314,13 +314,16 @@ export default function App() {
     } catch {
       return { error: "Could not check this chat's pinned model, so nothing was sent." };
     }
-    setPinned(pin ? { sessionId: sid, model: pin } : null);
+    // What is on screen changes only if this chat is still the one shown.
+    const shown = () => (activeSessionRef.current ?? sid) === sid;
+    if (shown()) setPinned(pin ? { sessionId: sid, model: pin } : null);
     const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
     const options = [...modelOptions, ...hostedModelEntries(hosted, keyOf(want))];
     const found = resolveSelection(options, want, null);
     if (found.problem === 'stopped') return { error: HOSTED_STOPPED_MESSAGE };
     if (found.problem) return { error: UNAVAILABLE_MESSAGE };
-    if (!pin && found.listed) return { model: found.model };
+    // A choice from the picker is checked again, even if the chat lists it too.
+    if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
     const res = await fetch('/api/model-picker/use', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -328,11 +331,11 @@ export default function App() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      setRefused(keyOf(want));
+      if (shown()) setRefused(keyOf(want));
       const why = data.error || UNAVAILABLE_MESSAGE;
       return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
     }
-    setRefused(null);
+    if (shown()) setRefused(null);
     const picked = data as PickedModel;
     return {
       model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: picked.endpoint ?? undefined },

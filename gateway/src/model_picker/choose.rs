@@ -129,6 +129,10 @@ impl Entry {
     }
 }
 
+/// The device label of a model whose engine did not say where it runs.
+pub const LOCATION_UNKNOWN: &str = "Location unknown";
+pub const NOT_SAID: &str = "Ollama did not say where it runs.";
+
 /// May anything be sent to this entry at this privacy class?
 /// Unknown classes count as Local Only.
 pub fn privacy_allows(privacy_class: &str, e: &Entry) -> bool {
@@ -326,6 +330,9 @@ pub fn choose(input: &Input) -> Choice {
             return unavailable(format!("The pinned model {} failed the file check.", e.name));
         }
         if !allowed.iter().any(|a| pin.is(a)) {
+            if e.device == LOCATION_UNKNOWN {
+                return unavailable(format!("{} That is why the pinned model {} cannot be used here.", NOT_SAID, e.name));
+            }
             return unavailable(format!("The privacy level does not allow the pinned model {}.", e.name));
         }
         let mut reasons = vec!["You pinned this model to this chat.".to_string()];
@@ -345,13 +352,18 @@ pub fn choose(input: &Input) -> Choice {
     }
     eligible.sort_by(|a, b| compare(input, a, b).0);
 
-    let others = |winner: Option<&Entry>| -> Vec<RunnerUp> {
+    // `kept`: the winner is the current model, not the best of a ranking.
+    let others = |winner: Option<&Entry>, kept: bool| -> Vec<RunnerUp> {
         let ranked = eligible
             .iter()
             .filter(|e| winner.map_or(true, |w| Key::of(w) != Key::of(e)))
             .map(|e| RunnerUp {
                 model: Key::of(e),
-                why_not: winner.map_or_else(|| "Not enough is known about it.".into(), |w| compare(input, w, e).1.into()),
+                why_not: match winner {
+                    Some(_) if kept => "Your current model was kept.".into(),
+                    Some(w) => compare(input, w, e).1.into(),
+                    None => "Not enough is known about it.".into(),
+                },
             });
         ranked
             .chain(skipped.iter().map(|(e, why)| RunnerUp { model: Key::of(e), why_not: why.clone() }))
@@ -364,7 +376,7 @@ pub fn choose(input: &Input) -> Choice {
             status: "chosen",
             pick: Some(Key::of(best)),
             reasons: describe(input, best),
-            runners_up: others(Some(best)),
+            runners_up: others(Some(best), false),
         },
         _ => {
             let fallback = input.default.and_then(|d| eligible.iter().find(|e| d.is(e)));
@@ -381,7 +393,7 @@ pub fn choose(input: &Input) -> Choice {
                 status: if fallback.is_some() { "default" } else { "none" },
                 pick: fallback.map(|e| Key::of(e)),
                 reasons,
-                runners_up: others(fallback.copied()),
+                runners_up: others(fallback.copied(), true),
             }
         }
     }

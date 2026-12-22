@@ -148,7 +148,7 @@ const CHECK: Record<string, string> = {
   suspicious: 'File looks suspicious',
   changed: 'File changed',
   not_checked: 'File not checked',
-  unreadable: 'File check unreadable',
+  unreadable: 'File check unknown',
 };
 
 const GROUPS: { id: Entry['group']; title: string }[] = [
@@ -181,7 +181,9 @@ async function errorText(res: Response): Promise<string> {
 }
 
 export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose, onPinChange }: Props) {
-  const [data, setData] = useState<PickerList | null>(null);
+  // A list belongs to the chat it was asked for.
+  const [loaded, setLoaded] = useState<{ chat: string | null; list: PickerList } | null>(null);
+  const data = loaded && loaded.chat === sessionId ? loaded.list : null;
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState('');
@@ -219,32 +221,45 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
     const request = { session_id: sessionId, privacy_class: privacyClass, prompt, current };
     const d = await send('/api/model-picker', 'POST', request, wanted);
     if (!wanted()) return;
-    if (d) setData(d as PickerList);
+    if (d) setLoaded({ chat: sessionId, list: d as PickerList });
     setBusy(false);
     // The prompt and current model are read when asked, not on each keystroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [send, sessionId, privacyClass]);
 
+  // The chat shown now and its loader, for replies that arrive after a switch.
+  const shownChat = useRef(sessionId);
+  const latestLoad = useRef(load);
+
   useEffect(() => {
-    setData(null);
+    shownChat.current = sessionId;
+    latestLoad.current = load;
+    setLoaded(null);
     load();
-  }, [load]);
+  }, [load, sessionId]);
+
+  const stillShown = () => {
+    const chat = sessionId;
+    return () => shownChat.current === chat;
+  };
 
   const pin = async (model: Key | null) => {
-    if (await send('/api/model-picker/pin', 'PUT', { session_id: sessionId, privacy_class: privacyClass, model })) {
+    const request = { session_id: sessionId, privacy_class: privacyClass, model };
+    if (await send('/api/model-picker/pin', 'PUT', request, stillShown())) {
       onPinChange?.();
-      await load();
+      await latestLoad.current();
     }
   };
 
   const use = async (model: Key) => {
     const { provider, model_id } = model;
-    const d = await send('/api/model-picker/use', 'POST', { session_id: sessionId, privacy_class: privacyClass, provider, model_id });
+    const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id };
+    const d = await send('/api/model-picker/use', 'POST', request, stillShown());
     if (d) onChoose?.(d as PickedModel);
   };
 
   const allowPaid = async (allow: boolean) => {
-    if (await send('/api/model-picker/allow-paid', 'PUT', { allow })) await load();
+    if (await send('/api/model-picker/allow-paid', 'PUT', { allow })) await latestLoad.current();
   };
 
   const entries = data?.entries ?? [];
@@ -378,7 +393,11 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                         </p>
                       )}
                       {!e.running && <p className="muted-sm">Start it in your engine first.</p>}
-                      {!e.allowed_by_privacy && <p className="muted-sm">The privacy level does not allow this model.</p>}
+                      {!e.allowed_by_privacy && (
+                        <p className="muted-sm">
+                          {e.device === 'Location unknown' ? 'Ollama did not say where it runs.' : 'The privacy level does not allow this model.'}
+                        </p>
+                      )}
                       {onChoose && (
                         <button type="button" className="btn sm" disabled={!usable || !e.running} onClick={() => use(e)}>
                           Use

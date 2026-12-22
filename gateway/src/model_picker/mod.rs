@@ -157,7 +157,7 @@ async fn list(
         .context_needed
         .unwrap_or_else(|| (crate::providers::approx_tokens(&prompt).max(0) as u64).saturating_add(REPLY_RESERVE).saturating_add(history))
         .clamp(1, 10_000_000);
-    let got = gather::gather(&state, &engines, needed.max(DEFAULT_CONTEXT)).await;
+    let got = gather::gather_for(&state, &engines, needed.max(DEFAULT_CONTEXT), pin.as_ref()).await;
     let task = crate::router::classify_task(&prompt, None);
     let results: BTreeMap<(String, String), (u32, u32)> = crate::router::pareto::candidates(&state.db, "python_tests")
         .unwrap_or_default()
@@ -221,7 +221,7 @@ struct UseReq {
 async fn usable(state: &AppState, engines: &Engines, req: &UseReq) -> Result<choose::Entry, Response> {
     let privacy = privacy_for(state, req.session_id.as_deref(), req.privacy_class.as_deref())?;
     let key = Key { provider: req.provider.clone(), model_id: req.model_id.clone() };
-    let got = gather::gather(state, engines, DEFAULT_CONTEXT).await;
+    let got = gather::gather_for(state, engines, DEFAULT_CONTEXT, Some(&key)).await;
     let why_missing = unchecked(&got, &key);
     let Some(e) = got.entries.into_iter().find(|e| key.is(e)) else {
         return Err(fail(StatusCode::NOT_FOUND, why_missing.unwrap_or_else(|| "That model is not available.".into())));
@@ -233,6 +233,9 @@ async fn usable(state: &AppState, engines: &Engines, req: &UseReq) -> Result<cho
         return Err(fail(StatusCode::CONFLICT, check.detail.clone()));
     }
     if !privacy_allows(&privacy, &e) {
+        if e.device == choose::LOCATION_UNKNOWN {
+            return Err(fail(StatusCode::CONFLICT, choose::NOT_SAID));
+        }
         return Err(fail(StatusCode::CONFLICT, "The privacy level does not allow this model."));
     }
     if let Some(why) = e.not_for_chat {

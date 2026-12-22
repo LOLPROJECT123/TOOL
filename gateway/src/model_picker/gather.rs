@@ -2,7 +2,7 @@
 //! from the local engines, with short deadlines. Nothing here guesses: a
 //! value we cannot get is "unknown".
 
-use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Sum};
+use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Sum, LOCATION_UNKNOWN, NOT_SAID};
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
@@ -21,7 +21,8 @@ const DETAIL_DEADLINE: Duration = Duration::from_millis(1500);
 const MAX_DETAIL_MODELS: usize = 40;
 /// Largest answer read from an engine.
 const MAX_REPLY_BYTES: usize = 4 << 20;
-/// All the file reading for one list together.
+/// All the file reading for one list together. Files are read side by side,
+/// so a slow one holds up only itself.
 const FILE_DEADLINE: Duration = Duration::from_secs(2);
 /// Most bytes of one file header that are read.
 const HEADER_BUDGET: u64 = 16 << 20;
@@ -60,11 +61,13 @@ pub struct Engines {
     pub llamacpp: String,
     /// The server host to ask; `None` is the gateway's own.
     pub host: Option<crate::engine_host::Host>,
+    /// Time allowed for looking at model files.
+    pub file_deadline: Duration,
 }
 
 impl Default for Engines {
     fn default() -> Self {
-        Engines { ollama: "http://127.0.0.1:11434".into(), llamacpp: "http://127.0.0.1:8080".into(), host: None }
+        Engines { ollama: "http://127.0.0.1:11434".into(), llamacpp: "http://127.0.0.1:8080".into(), host: None, file_deadline: FILE_DEADLINE }
     }
 }
 
@@ -248,24 +251,29 @@ fn look(path: &str, header: bool) -> FileFacts {
     facts
 }
 
-/// Look at files off the async workers, within one deadline. A file that was
-/// not reached in time is not in the result.
-async fn look_at(paths: BTreeMap<String, bool>) -> HashMap<String, FileFacts> {
-    let found: Arc<Mutex<HashMap<String, FileFacts>>> = Arc::default();
-    let out = found.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let until = Instant::now() + FILE_DEADLINE;
-        for (path, header) in paths {
-            if Instant::now() >= until {
-                break;
-            }
-            let facts = look(&path, header);
-            out.lock().unwrap_or_else(|e| e.into_inner()).insert(path, facts);
+/// Look at files off the async workers, each on its own, within one deadline.
+/// A file that was not reached in time is not in the result.
+pub(super) async fn look_at<T: Send + 'static>(
+    paths: BTreeMap<String, bool>,
+    deadline: Duration,
+    read: impl Fn(&str, bool) -> T + Send + Sync + 'static,
+) -> HashMap<String, T> {
+    let until = Instant::now() + deadline;
+    let read = Arc::new(read);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (path, header) in paths {
+        let read = read.clone();
+        tasks.spawn_blocking(move || (Instant::now() < until).then(|| (path.clone(), read(&path, header))));
+    }
+    let mut found = HashMap::new();
+    while let Ok(Some(done)) = tokio::time::timeout_at(until.into(), tasks.join_next()).await {
+        if let Ok(Some((path, facts))) = done {
+            found.insert(path, facts);
         }
-    });
-    let _ = tokio::time::timeout(FILE_DEADLINE, task).await;
-    let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut *found)
+    }
+    // What is still running finishes on its own and is ignored.
+    tasks.detach_all();
+    found
 }
 
 /// Memory readings used by the fit badge.
@@ -425,8 +433,9 @@ async fn bounded_json(mut reply: reqwest::Response) -> Option<serde_json::Value>
     serde_json::from_slice(&body).ok()
 }
 
-/// Ollama's installed models, or None if it does not answer.
-async fn ollama_models(root: &str) -> Option<Vec<OllamaModel>> {
+/// Ollama's installed models, or None if it does not answer. The model
+/// asked about gets its detail call first, however many there are.
+async fn ollama_models(root: &str, asked: Option<&str>) -> Option<Vec<OllamaModel>> {
     let client = crate::providers::endpoint_http_client(PROBE_TIMEOUT).ok()?;
     let tags = bounded_json(client.get(format!("{}/api/tags", root)).send().await.ok()?.error_for_status().ok()?).await?;
     let mut models: Vec<OllamaModel> = tags["models"]
@@ -446,7 +455,9 @@ async fn ollama_models(root: &str) -> Option<Vec<OllamaModel>> {
         .collect();
 
     let mut calls = tokio::task::JoinSet::new();
-    for (i, m) in models.iter().enumerate().take(MAX_DETAIL_MODELS) {
+    let mut order: Vec<usize> = (0..models.len()).collect();
+    order.sort_by_key(|i| asked != Some(models[*i].name.as_str()));
+    for (i, m) in order.into_iter().take(MAX_DETAIL_MODELS).map(|i| (i, &models[i])) {
         let req = client.post(format!("{}/api/show", root)).json(&serde_json::json!({ "model": m.name }));
         calls.spawn(async move {
             let reply = req.send().await.ok()?.error_for_status().ok()?;
@@ -601,6 +612,11 @@ pub struct Gathered {
 pub const NO_FLEET: &str = "No linked device has reported models.";
 
 pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) -> Gathered {
+    gather_for(state, engines, context_needed, None).await
+}
+
+/// `gather` with one model the caller is asking about.
+pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64, asked: Option<&Key>) -> Gathered {
     let report = state.discovery.read().unwrap().clone();
     let mut notes = Vec::new();
     let (records, records_read) = match state.db.list_model_files() {
@@ -612,7 +628,7 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
     };
     let residency = crate::runtime::residency::global_warm_residency_manager();
     let (ollama, ollama_ps, llama) = tokio::join!(
-        ollama_models(&engines.ollama),
+        ollama_models(&engines.ollama, asked.filter(|k| k.provider == "ollama").map(|k| k.model_id.as_str())),
         residency.probe_engine_residency("ollama", &engines.ollama, None),
         residency.probe_engine_residency("llamacpp", &engines.llamacpp, None),
     );
@@ -646,7 +662,9 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
     if let Some(p) = hosted_file {
         paths.insert(p.to_string(), true);
     }
-    let facts = look_at(paths).await;
+    let wanted: Vec<String> = paths.keys().cloned().collect();
+    let facts = look_at(paths, engines.file_deadline, look).await;
+    let missed = |path: &str| wanted.iter().any(|w| w == path) && !facts.contains_key(path);
     let hw = hardware(&report);
     let mut entries: Vec<Entry> = Vec::new();
     let llama_endpoint = format!("{}/v1", engines.llamacpp);
@@ -750,6 +768,14 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
                 })
             })
         };
+        // The server's entry is named for the model, not for its file.
+        let own_file = match hosted_file {
+            Some(file) if e.aka.iter().any(|k| k.model_id == file) => file,
+            _ => e.model_id.as_str(),
+        };
+        if e.group == Group::Device && e.provider != "ollama" && !e.blocked() && missed(own_file) {
+            e.file_check = Some(unreadable("The file could not be looked at in time."));
+        }
         mark_embedding(e);
     }
 
@@ -794,7 +820,7 @@ fn not_on_this_computer(e: &mut Entry, runs: Runs) {
     e.disk_gb = Field::unknown();
     let (device, badge, reason) = match runs {
         Runs::Elsewhere => ("Third-party API", Badge::NotHere, "Ollama runs it on another computer."),
-        _ => ("Location unknown", Badge::Unknown, "Ollama did not say where it runs."),
+        _ => (LOCATION_UNKNOWN, Badge::Unknown, NOT_SAID),
     };
     e.device = device.into();
     e.fit = Fit { badge, reason: reason.into(), sum: None };

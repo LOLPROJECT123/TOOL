@@ -302,7 +302,7 @@ fn discovery(files: &[&Path], api: &[&str]) -> serde_json::Value {
 
 /// An address nothing listens on.
 fn closed() -> Engines {
-    Engines { ollama: "http://127.0.0.1:1".into(), llamacpp: "http://127.0.0.1:1".into(), host: None }
+    Engines { ollama: "http://127.0.0.1:1".into(), llamacpp: "http://127.0.0.1:1".into(), host: None, ..Engines::default() }
 }
 
 /// A fake Ollama with one model.
@@ -341,7 +341,7 @@ async fn fake_ollama_with(tags: serde_json::Value, show: Option<serde_json::Valu
             });
         }
     });
-    Engines { ollama: root, llamacpp: "http://127.0.0.1:1".into(), host: None }
+    Engines { ollama: root, llamacpp: "http://127.0.0.1:1".into(), host: None, ..Engines::default() }
 }
 
 fn gguf(dir: &Path, name: &str, template: &str) -> std::path::PathBuf {
@@ -524,7 +524,7 @@ async fn an_engine_that_never_answers_does_not_hold_up_the_list() {
     // Accepts connections and says nothing.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
-    let engines = Engines { ollama: root.clone(), llamacpp: root, host: None };
+    let engines = Engines { ollama: root.clone(), llamacpp: root, host: None, ..Engines::default() };
     let start = std::time::Instant::now();
     let got = gather::gather(&s, &engines, 8192).await;
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
@@ -661,10 +661,50 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     assert_eq!((status, v["model_id"].as_str()), (StatusCode::OK, Some("tiny-q4.gguf")), "{}", v);
     assert!(!v.to_string().contains(&key));
 
+    // Its file not looked at in time: the check is unknown and it is not
+    // suggested.
+    let slow = Engines { file_deadline: std::time::Duration::ZERO, ..engines.clone() };
+    let body = json!({"current": {"provider": "llamacpp", "model_id": "tiny-q4.gguf"}});
+    let (_, v) = call(&s, slow.clone(), owner(&s), "POST", "/model-picker", body).await;
+    let ours = v["entries"].as_array().unwrap().iter().find(|e| e["model_id"] == "tiny-q4.gguf").unwrap();
+    assert_eq!(ours["file_check"]["status"], "unreadable", "{v}");
+    assert_eq!(v["choice"]["pick"], serde_json::Value::Null, "{v}");
+    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf"});
+    assert_eq!(call(&s, slow, owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::CONFLICT);
+
     host.stop(&s.db, "owner");
     assert_eq!(running(Some(&host)), None, "stopped");
     let got = gather::gather(&s, &engines, 8192).await;
     assert!(got.entries.iter().any(|e| e.model_id == path && !e.running));
+    // A process that ends by itself is not offered, even before the host has
+    // noticed. Nothing below yields to the host's own watcher.
+    let req = StartRequest {
+        program: program.to_string_lossy().into_owned(),
+        model_id: model_id_of(&path),
+        context: Some(8192),
+        parallel: Some(2),
+        ..Default::default()
+    };
+    host.start(s.db.clone(), data.clone(), "owner".into(), req).await.expect("start again");
+    for _ in 0..600 {
+        if host.status().await.state == Phase::Ready {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let url = reqwest::Url::parse(&running(Some(&host)).expect("ready again").base_url).unwrap();
+    std::fs::write(bin.join("quit"), "now").unwrap();
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], url.port().unwrap()));
+    let ended = (0..600).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200)).is_err()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let after = running(Some(&host));
+    host.stop(&s.db, "owner");
+    assert!(ended, "the fake server ended");
+    assert_eq!(after, None, "a dead process");
+
     // The server's name is gone: a choice of it is refused, not replaced.
     let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf"});
     assert_eq!(call(&s, engines, owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::NOT_FOUND);
@@ -916,4 +956,61 @@ fn paid_model_ids_match_the_chat() {
     let picker: std::collections::BTreeSet<(String, String)> =
         gather::API_MODELS.iter().map(|(p, m, _)| (p.to_string(), m.to_string())).collect();
     assert_eq!(chat, picker);
+}
+
+#[tokio::test]
+async fn one_slow_file_does_not_use_up_the_time_for_the_others() {
+    let paths = [("a-slow", false), ("b", false), ("c", false)].map(|(p, h)| (p.to_string(), h)).into();
+    let got = gather::look_at(paths, std::time::Duration::from_millis(500), |path, _| {
+        if path == "a-slow" {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        1
+    })
+    .await;
+    let mut names: Vec<_> = got.keys().map(String::as_str).collect();
+    names.sort();
+    assert_eq!(names, ["b", "c"]);
+}
+
+#[test]
+fn a_kept_model_is_the_reason_the_others_were_not_picked() {
+    let mut unknown = local("a");
+    unknown.fit.badge = Badge::Unknown;
+    let mut other = local("b");
+    other.fit.badge = Badge::Unknown;
+    let paid = api("p", Some(2.0));
+    let current = Key::of(&paid);
+    // A paid current model with a local one beside it, then two equal local ones.
+    let mut unrankable = unknown.clone();
+    unrankable.model_id = "u".into();
+    for (list, current, paid_ok) in [(vec![paid, unrankable], current, true), (vec![unknown.clone(), other], Key::of(&unknown), false)] {
+        let c = pick(&list, "api_ok", paid_ok, None, Some(&current));
+        if c.status == "default" {
+            assert!(c.runners_up.iter().all(|r| r.why_not == "Your current model was kept."), "{:?}", c.runners_up);
+        }
+        assert_eq!((c.status, c.runners_up.len()), ("default", 1), "{:?}", c);
+    }
+}
+
+#[tokio::test]
+async fn a_chosen_model_past_the_detail_limit_is_still_asked_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let sid = session(&s, "local_only");
+    let models: Vec<_> = (0..60).map(|i| json!({"name": format!("m{i}:1b"), "size": 1u64})).collect();
+    let engines = fake_ollama_with(json!({ "models": models }), Some(json!({"capabilities":["completion"]}))).await;
+    let body = json!({"session_id": sid, "provider": "ollama", "model_id": "m59:1b"});
+    let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let body = json!({"session_id": sid, "model": {"provider": "ollama", "model_id": "m59:1b"}});
+    assert_eq!(call(&s, engines.clone(), owner(&s), "PUT", "/model-picker/pin", body).await.0, StatusCode::OK);
+    let (_, v) = call(&s, engines, owner(&s), "POST", "/model-picker", json!({"session_id": sid})).await;
+    assert_eq!(v["choice"]["status"], "pinned", "{v}");
+
+    // When nothing says where it runs, that is the reason given.
+    let silent = fake_ollama_with(json!({"models":[{"name":"q:1b","size":1u64}]}), None).await;
+    let body = json!({"session_id": sid, "provider": "ollama", "model_id": "q:1b"});
+    let (status, v) = call(&s, silent, owner(&s), "POST", "/model-picker/use", body).await;
+    assert_eq!((status, v["error"].as_str()), (StatusCode::CONFLICT, Some("Ollama did not say where it runs.")));
 }
