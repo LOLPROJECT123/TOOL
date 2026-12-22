@@ -71,7 +71,7 @@ pub struct Fit {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FileCheck {
-    /// checked | suspicious | changed | not_checked
+    /// checked | suspicious | changed | not_checked | unreadable
     pub status: &'static str,
     pub detail: String,
     pub blocked: bool,
@@ -158,12 +158,15 @@ impl Key {
 pub struct Input<'a> {
     pub entries: &'a [Entry],
     pub task: TaskType,
+    /// What the request really needs: prompt, room for the reply, history.
     pub context_needed: u64,
     pub privacy_class: &'a str,
     pub allow_paid: bool,
     /// (provider, model_id) -> (passes, attempts) from sandbox-judged runs.
     pub results: &'a BTreeMap<(String, String), (u32, u32)>,
     pub pin: Option<&'a Key>,
+    /// Why a pinned model that is not listed cannot be checked right now.
+    pub pin_unchecked: Option<String>,
     /// The model the chat would use anyway.
     pub default: Option<&'a Key>,
 }
@@ -187,6 +190,9 @@ pub struct Choice {
 fn excluded(input: &Input, e: &Entry) -> Option<String> {
     if e.blocked() {
         return Some("Its file failed the file check.".into());
+    }
+    if let Some(check) = e.file_check.as_ref().filter(|c| c.status == "unreadable") {
+        return Some(check.detail.clone());
     }
     if let Some(why) = e.not_for_chat {
         return Some(why.into());
@@ -296,7 +302,7 @@ fn describe(input: &Input, e: &Entry) -> Vec<String> {
         }
     }
     if let Some(s) = e.tok_per_sec.value {
-        r.push(format!("Measured here at {} tokens per second.", s));
+        r.push(format!("About {} tokens per second here (estimate).", s));
     }
     r
 }
@@ -313,7 +319,8 @@ pub fn choose(input: &Input) -> Choice {
             runners_up: vec![],
         };
         let Some(e) = input.entries.iter().find(|e| pin.is(e)) else {
-            return unavailable(format!("The pinned model {} is not available any more.", pin.model_id));
+            let gone = format!("The pinned model {} is not available any more.", pin.model_id);
+            return unavailable(input.pin_unchecked.clone().unwrap_or(gone));
         };
         if e.blocked() {
             return unavailable(format!("The pinned model {} failed the file check.", e.name));
@@ -361,14 +368,19 @@ pub fn choose(input: &Input) -> Choice {
         },
         _ => {
             let fallback = input.default.and_then(|d| eligible.iter().find(|e| d.is(e)));
+            let reasons = match fallback {
+                Some(e) => {
+                    let mut r = vec!["Your current model was kept.".to_string()];
+                    r.extend(describe(input, e));
+                    r
+                }
+                None if eligible.is_empty() => vec!["Nothing usable is running.".to_string()],
+                None => vec!["Not enough data to choose, and there is no default that can be used. Choose a model yourself.".to_string()],
+            };
             Choice {
                 status: if fallback.is_some() { "default" } else { "none" },
                 pick: fallback.map(|e| Key::of(e)),
-                reasons: vec![if fallback.is_some() {
-                    "Not enough data, using the default.".into()
-                } else {
-                    "Not enough data to choose, and there is no default that can be used. Choose a model yourself.".into()
-                }],
+                reasons,
                 runners_up: others(fallback.copied()),
             }
         }

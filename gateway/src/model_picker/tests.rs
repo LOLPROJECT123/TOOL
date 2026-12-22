@@ -72,6 +72,7 @@ fn pick(entries: &[Entry], privacy: &str, allow_paid: bool, pin: Option<&Key>, d
         allow_paid,
         results: &Default::default(),
         pin,
+        pin_unchecked: None,
         default,
     })
 }
@@ -171,7 +172,7 @@ fn too_little_data_uses_the_default_and_says_so() {
     b.fit.badge = Badge::Unknown;
     let c = pick(&[a.clone(), b.clone()], "api_ok", false, None, Some(&key(&b)));
     assert_eq!((c.status, c.pick.unwrap().model_id.as_str()), ("default", "b"));
-    assert_eq!(c.reasons, vec!["Not enough data, using the default.".to_string()]);
+    assert_eq!(c.reasons[0], "Your current model was kept.");
     assert_eq!(pick(&[a, b], "api_ok", false, None, None).status, "none");
 }
 
@@ -201,6 +202,7 @@ fn measured_code_tests_count_only_with_enough_runs() {
             allow_paid: false,
             results: &results,
             pin: None,
+            pin_unchecked: None,
             default: None,
         })
     };
@@ -211,7 +213,7 @@ fn measured_code_tests_count_only_with_enough_runs() {
 // ---------- fit ----------
 
 fn hw(ram: f64, gpu: Option<f64>) -> Hardware {
-    Hardware { free_ram_gb: ram, free_gpu_gb: gpu, gpu_reading_reliable: true }
+    Hardware { free_ram_gb: ram, free_gpu_gb: gpu, gpu_reading_reliable: true, cards: gpu.is_some() as usize }
 }
 
 #[test]
@@ -305,25 +307,33 @@ fn closed() -> Engines {
 
 /// A fake Ollama with one model.
 async fn fake_ollama() -> Engines {
+    let tags = json!({"models":[{"name":"tiny:1b","size":1073741824u64,"details":{"quantization_level":"Q8_0"}}]});
+    let show = json!({"model_info":{"llama.block_count":10,"llama.attention.head_count":8,"llama.attention.head_count_kv":8,
+                                    "llama.embedding_length":512,"llama.context_length":32768},"capabilities":["completion"]});
+    fake_ollama_with(tags, Some(show)).await
+}
+
+/// `show` None: `/api/show` fails.
+async fn fake_ollama_with(tags: serde_json::Value, show: Option<serde_json::Value>) -> Engines {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
+            let (tags, show) = (tags.clone(), show.clone());
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = if head.starts_with("GET /api/tags") {
-                    json!({"models":[{"name":"tiny:1b","size":1073741824u64,"details":{"quantization_level":"Q8_0"}}]})
+                let (status, body) = if head.starts_with("GET /api/tags") {
+                    ("200 OK", tags.to_string())
                 } else if head.starts_with("POST /api/show") {
-                    json!({"model_info":{"llama.block_count":10,"llama.attention.head_count":8,"llama.attention.head_count_kv":8,
-                                         "llama.embedding_length":512,"llama.context_length":32768},"capabilities":["completion"]})
+                    show.map_or(("500 Internal Server Error", String::new()), |v| ("200 OK", v.to_string()))
                 } else {
-                    json!({"models":[]})
-                }
-                .to_string();
+                    ("200 OK", json!({"models":[]}).to_string())
+                };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
                     body.len(),
                     body
                 );
@@ -658,4 +668,252 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     // The server's name is gone: a choice of it is refused, not replaced.
     let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf"});
     assert_eq!(call(&s, engines, owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---------- where a model runs ----------
+
+#[tokio::test]
+async fn an_ollama_model_that_runs_elsewhere_is_not_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let sid = session(&s, "local_only");
+    let show = json!({"capabilities":["completion"]});
+    let tags = |extra: serde_json::Value| {
+        let mut m = json!({"name":"far:1b","size":100u64});
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        json!({ "models": [m] })
+    };
+    let mut remote_show = show.clone();
+    remote_show["remote_model"] = json!("far");
+    let cases = [
+        ("host in tags", tags(json!({"remote_host":"https://example.com"})), Some(show.clone()), "not_here"),
+        ("model in show", tags(json!({})), Some(remote_show), "not_here"),
+        ("host in tags, no show", tags(json!({"remote_host":"https://example.com"})), None, "not_here"),
+        ("nothing says", tags(json!({})), None, "unknown"),
+    ];
+    for (case, tags, show, badge) in cases {
+        let engines = fake_ollama_with(tags, show).await;
+        let current = json!({"session_id": sid, "current": {"provider": "ollama", "model_id": "far:1b"}});
+        let (_, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker", current).await;
+        let e = v["entries"].as_array().unwrap().iter().find(|e| e["model_id"] == "far:1b").unwrap();
+        assert_eq!(
+            (e["group"].as_str(), e["paid"].as_bool(), e["allowed_by_privacy"].as_bool(), e["fit"]["badge"].as_str()),
+            (Some("api"), Some(true), Some(false), Some(badge)),
+            "{case}: {e}"
+        );
+        assert_eq!(e["price"], serde_json::Value::Null);
+        assert_eq!(v["choice"]["pick"], serde_json::Value::Null, "{case}: {v}");
+        let body = json!({"session_id": sid, "provider": "ollama", "model_id": "far:1b"});
+        assert_eq!(call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::CONFLICT, "{case}");
+        let body = json!({"session_id": sid, "model": {"provider": "ollama", "model_id": "far:1b"}});
+        assert_eq!(call(&s, engines, owner(&s), "PUT", "/model-picker/pin", body).await.0, StatusCode::CONFLICT, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_over_long_engine_answer_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let tags = json!({"models":[{"name":"big:1b","size":1u64,"filler":"x".repeat(5 << 20)}]});
+    let got = gather::gather(&s, &fake_ollama_with(tags, None).await, 8192).await;
+    assert!(!got.entries.iter().any(|e| e.provider == "ollama"));
+    assert!(got.silent.contains(&"ollama"));
+}
+
+// ---------- the graphics reading ----------
+
+fn report(source: &str, cards: &[(f64, f64)]) -> crate::detect::SystemDiscoveryReport {
+    let mut v = discovery(&[], &[]);
+    let cards: Vec<_> = cards
+        .iter()
+        .map(|(total, free)| {
+            json!({"vendor":"AMD","name":"g","vram_total_gb":total,"vram_free_gb":free,"unified":false,
+                   "primary_backend":"","fallback_backend":"","driver_version":null,"est_bandwidth_gbps":0.0})
+        })
+        .collect();
+    v["gpus"]["value"] = json!(cards);
+    v["gpus"]["source"] = json!(source);
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn a_doubtful_graphics_reading_never_says_too_large() {
+    let h = gather::hardware(&report("windows-cim", &[(4.0, 4.0)]));
+    assert!(!h.gpu_reading_reliable);
+    let mut shaky = hw(2.0, Some(4.0));
+    shaky.gpu_reading_reliable = false;
+    assert_eq!(fit(&shaky, Some(40.0), Some(1.0), 0.0, 8192, false).badge, Badge::Unknown);
+    assert_eq!(fit(&shaky, Some(40.0), None, 0.0, 8192, false).badge, Badge::Unknown);
+
+    // Unreadable is not 0 GB.
+    let h = gather::hardware(&report("amd-sysfs", &[(0.0, 0.0)]));
+    assert_eq!((h.free_gpu_gb, h.gpu_reading_reliable), (None, false));
+
+    // Two cards: the freer one, not the sum, and it is said.
+    let h = gather::hardware(&report("nvidia-smi", &[(8.0, 6.0), (8.0, 7.0)]));
+    assert_eq!((h.free_gpu_gb, h.cards), (Some(7.0), 2));
+    let f = fit(&hw(16.0, Some(7.0)), Some(4.0), Some(1.0), 0.0, 8192, false);
+    assert!(!f.reason.contains("graphics cards"));
+    let two = Hardware { cards: 2, ..hw(16.0, Some(7.0)) };
+    assert!(fit(&two, Some(4.0), Some(1.0), 0.0, 8192, false).reason.contains("2 graphics cards"));
+}
+
+// ---------- context, reasons, pins ----------
+
+#[tokio::test]
+async fn context_is_excluded_on_the_real_need_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let sid = session(&s, "local_only");
+    let tags = json!({"models":[{"name":"small:1b","size":1073741824u64}]});
+    let show = json!({"model_info":{"llama.block_count":2,"llama.attention.head_count":2,"llama.embedding_length":64,"llama.context_length":4096},
+                      "capabilities":["completion"]});
+    let engines = fake_ollama_with(tags, Some(show)).await;
+    let ask = json!({"session_id": sid, "prompt": "hi"});
+    let (_, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker", ask.clone()).await;
+    assert_eq!(v["choice"]["pick"]["model_id"], "small:1b", "{v}");
+
+    // The chat so far now takes the room.
+    s.db.append_event(&sid, "user", "owner", "message", json!({"text": "word ".repeat(3000)}), false).unwrap();
+    let (_, v) = call(&s, engines, owner(&s), "POST", "/model-picker", ask).await;
+    assert_eq!(v["choice"]["pick"], serde_json::Value::Null, "{v}");
+    assert!(v["choice"]["runners_up"].to_string().contains("context window"), "{v}");
+}
+
+#[test]
+fn reasons_match_the_cause() {
+    let mut unknown = local("u");
+    unknown.fit.badge = Badge::Unknown;
+    let current = Key::of(&unknown);
+    let c = pick(&[unknown.clone()], "api_ok", false, None, Some(&current));
+    assert_eq!((c.status, c.reasons[0].as_str()), ("default", "Your current model was kept."));
+
+    let paid = api("p", Some(2.0));
+    let current = Key::of(&paid);
+    let mut off = local("off");
+    off.running = false;
+    let c = pick(&[off.clone()], "api_ok", false, None, None);
+    assert_eq!(c.reasons, vec!["Nothing usable is running.".to_string()]);
+    let c = pick(&[paid], "api_ok", true, None, Some(&current));
+    assert!(c.reasons.iter().any(|r| r.contains("$2 per million")), "{:?}", c.reasons);
+
+    let mut no_records = local("n");
+    no_records.file_check = Some(FileCheck { status: "unreadable", detail: "could not be read".into(), blocked: false });
+    let c = pick(&[no_records], "api_ok", false, None, None);
+    assert_eq!(c.pick, None);
+}
+
+#[tokio::test]
+async fn a_pin_that_cannot_be_checked_or_read_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let sid = session(&s, "local_only");
+    let key = format!("model_picker.pin.{sid}");
+    let list = json!({"session_id": sid, "current": {"provider": "ollama", "model_id": "tiny:1b"}});
+
+    s.db.set_setting(&key, &json!({"provider": "ollama", "model_id": "gone:1b"}), true).unwrap();
+    let (_, v) = call(&s, closed(), owner(&s), "POST", "/model-picker", list.clone()).await;
+    assert!(v["choice"]["reasons"][0].as_str().unwrap().contains("Ollama is not answering"), "{v}");
+    *s.discovery.write().unwrap() = None;
+    let (_, v) = call(&s, closed(), owner(&s), "POST", "/model-picker", list.clone()).await;
+    assert!(v["choice"]["reasons"][0].as_str().unwrap().contains("scan has not finished"), "{v}");
+    *s.discovery.write().unwrap() = Some(serde_json::from_value(discovery(&[], &[])).unwrap());
+
+    s.db.set_setting(&key, &json!({"provider": 7}), true).unwrap();
+    let engines = fake_ollama().await;
+    let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker", list).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((v["choice"]["status"].as_str(), v["choice"]["pick"].clone()), (Some("pinned_unavailable"), serde_json::Value::Null), "{v}");
+    assert!(v["pin_error"].is_string());
+    let uri = format!("/model-picker/pin?session_id={sid}");
+    let (status, _) = call(&s, engines.clone(), owner(&s), "GET", &uri, json!({})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    // Removing it works.
+    call(&s, engines.clone(), owner(&s), "PUT", "/model-picker/pin", json!({"session_id": sid})).await;
+    assert_eq!(call(&s, engines, owner(&s), "GET", &uri, json!({})).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_a_running_chat_model_is_taken_into_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let engines = fake_ollama_with(json!({"models":[{"name":"nomic-embed:1b","size":1u64}]}), Some(json!({"capabilities":["embedding"]}))).await;
+    let body = json!({"provider": "ollama", "model_id": "nomic-embed:1b"});
+    let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("embedding"), "{v}");
+    // The stand-in that only echoes is refused too.
+    let body = json!({"provider": "local_builtin", "model_id": "qwen3-4b-local"});
+    assert_eq!(call(&s, engines, owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn basalt_files_are_not_offered_as_llama_cpp_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.basalt");
+    std::fs::write(&file, b"x").unwrap();
+    let mut report = discovery(&[&file], &[]);
+    report["local_models"][0]["source_runtime"] = json!("basalt");
+    let s = state(dir.path(), report);
+    let got = gather::gather(&s, &closed(), 8192).await;
+    let e = got.entries.iter().find(|e| e.model_id == file.to_str().unwrap()).unwrap();
+    assert_eq!((e.provider.as_str(), e.running), ("basalt", false));
+}
+
+#[test]
+fn header_values_that_cannot_be_used_are_unknown() {
+    let text = |b: &mut Vec<u8>, s: &str| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    };
+    let number = |b: &mut Vec<u8>, key: &str, v: u32| {
+        text(b, key);
+        b.extend(4u32.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    };
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(6u64.to_le_bytes());
+    text(&mut b, "general.license");
+    b.extend(8u32.to_le_bytes());
+    text(&mut b, &"l".repeat(1000));
+    number(&mut b, "llama.block_count", 0);
+    number(&mut b, "llama.attention.head_count", 8);
+    text(&mut b, "llama.attention.head_count_kv");
+    b.extend(9u32.to_le_bytes());
+    b.extend(4u32.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    b.extend([1u32.to_le_bytes(), 1u32.to_le_bytes()].concat());
+    number(&mut b, "llama.embedding_length", 512);
+    number(&mut b, "llama.context_length", 4096);
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("h.gguf");
+    std::fs::write(&p, &b).unwrap();
+    let mut a = gather::read_arch(&p).unwrap();
+    // What follows the long licence is still read.
+    assert_eq!((a.licence.clone(), a.layers, a.ctx), (None, None, Some(4096)));
+    assert_eq!(a.context_gb(8192, "f16"), None);
+    a.layers = Some(10);
+    assert_eq!(a.context_gb(8192, "f16"), None, "a list of counts is not one count");
+    a.kv_unusable = false;
+    assert!(a.context_gb(8192, "f16").is_some());
+}
+
+/// The chat's own list of paid models and the picker's must not drift.
+#[test]
+fn paid_model_ids_match_the_chat() {
+    let app = include_str!("../../../web/src/App.tsx");
+    let list = app.split("const BUILTIN_MODELS = [").nth(1).unwrap().split("\n];").next().unwrap();
+    let value = |line: &str, key: &str| line.split(&format!("{key}: '")).nth(1).map(|r| r.split('\'').next().unwrap().to_string());
+    let chat: std::collections::BTreeSet<(String, String)> = list
+        .lines()
+        .filter(|l| l.contains("'Third-party API'"))
+        .map(|l| (value(l, "provider").unwrap(), value(l, "model_id").unwrap()))
+        .collect();
+    let picker: std::collections::BTreeSet<(String, String)> =
+        gather::API_MODELS.iter().map(|(p, m, _)| (p.to_string(), m.to_string())).collect();
+    assert_eq!(chat, picker);
 }

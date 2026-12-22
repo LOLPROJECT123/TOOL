@@ -7,23 +7,32 @@ use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
 use crate::engine_host::Running;
-use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le, skip_gguf_value, GgufReader};
+use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le};
 use crate::providers::{destination, Destination};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// All the per-model detail calls together.
 const DETAIL_DEADLINE: Duration = Duration::from_millis(1500);
 const MAX_DETAIL_MODELS: usize = 40;
+/// Largest answer read from an engine.
+const MAX_REPLY_BYTES: usize = 4 << 20;
+/// All the file reading for one list together.
+const FILE_DEADLINE: Duration = Duration::from_secs(2);
+/// Most bytes of one file header that are read.
+const HEADER_BUDGET: u64 = 16 << 20;
+const MAX_LICENCE_BYTES: u64 = 256;
+const RECORDS_UNREADABLE: &str = "The file check records could not be read.";
 /// The engine's own working memory, the figure `detect::fit` uses.
 const ENGINE_OVERHEAD_GB: f64 = 0.65;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// The paid models the chat offers. Prices come from the spend price table.
-const API_MODELS: &[(&str, &str, &str)] = &[
+pub(super) const API_MODELS: &[(&str, &str, &str)] = &[
     ("claude", "claude-sonnet-4-20250514", "Claude Sonnet"),
     ("gemini", "gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
     ("gemini", "gemini-3.6-flash", "Gemini 3.6 Flash"),
@@ -67,6 +76,8 @@ pub struct Arch {
     pub heads: Option<u64>,
     pub embedding: Option<u64>,
     pub key_length: Option<u64>,
+    /// A key-value head count is written but is not a usable number.
+    pub kv_unusable: bool,
     pub ctx: Option<u64>,
     pub licence: Option<String>,
 }
@@ -78,10 +89,15 @@ impl Arch {
             return;
         }
         let Some((_, rest)) = key.split_once('.') else { return };
+        // A count of zero says nothing.
+        let n = n.filter(|n| *n > 0);
         match rest {
             "block_count" => self.layers = n,
             "attention.head_count" => self.heads = n,
-            "attention.head_count_kv" => self.kv_heads = n,
+            "attention.head_count_kv" => {
+                self.kv_heads = n;
+                self.kv_unusable = n.is_none();
+            }
             "embedding_length" => self.embedding = n,
             "attention.key_length" => self.key_length = n,
             "context_length" => self.ctx = n,
@@ -91,18 +107,83 @@ impl Arch {
 
     /// GB of context memory for `tokens`, or None if the shape is unknown.
     pub fn context_gb(&self, tokens: u64, kv_type: &str) -> Option<f64> {
+        if self.kv_unusable {
+            return None;
+        }
         let layers = self.layers?;
         let kv_heads = self.kv_heads.or(self.heads)?;
-        let head_dim = self.key_length.or_else(|| self.embedding?.checked_div(self.heads?))?;
+        let head_dim = self.key_length.or_else(|| self.embedding?.checked_div(self.heads?)).filter(|d| *d > 0)?;
         let bytes = 2.0 * layers as f64 * kv_heads as f64 * head_dim as f64 * crate::detect::fit::kv_bytes_per_elem(kv_type);
         Some(round2(bytes * tokens as f64 / GIB))
     }
 }
 
-/// Read the shape, context length and licence from a GGUF header. Bounded:
-/// lengths are checked against the file and at most 512 keys are read.
+fn skip_bytes<R: Read>(r: &mut R, n: u64) -> Option<()> {
+    (std::io::copy(&mut r.by_ref().take(n), &mut std::io::sink()).ok()? == n).then_some(())
+}
+
+/// Step over one metadata value.
+fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
+    let size = |kind: u32| match kind {
+        0 | 1 | 7 => Some(1u64),
+        2 | 3 => Some(2),
+        4 | 5 | 6 => Some(4),
+        10 | 11 | 12 => Some(8),
+        _ => None,
+    };
+    if let Some(n) = size(kind) {
+        return skip_bytes(r, n);
+    }
+    match kind {
+        8 => {
+            let len = read_u64_le(r).ok()?;
+            skip_bytes(r, len)
+        }
+        9 if depth < 2 => {
+            let element = read_u32_le(r).ok()?;
+            let count = read_u64_le(r).ok()?;
+            match size(element) {
+                Some(n) => skip_bytes(r, count.checked_mul(n)?),
+                // Each turn reads bytes or fails, so the budget bounds this.
+                None => (0..count).try_for_each(|_| skip_value(r, element, depth + 1)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// One header value into `arch`. None ends the reading.
+fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Option<()> {
+    match kind {
+        4 | 5 => {
+            let v = read_u32_le(r).ok()?;
+            arch.set(key, (kind == 4 || v <= i32::MAX as u32).then_some(v as u64), None);
+        }
+        10 | 11 => {
+            let v = read_u64_le(r).ok()?;
+            arch.set(key, (kind == 10 || v <= i64::MAX as u64).then_some(v), None);
+        }
+        8 if key == "general.license" => {
+            let len = read_u64_le(r).ok()?;
+            if len > MAX_LICENCE_BYTES {
+                return skip_bytes(r, len);
+            }
+            let mut text = vec![0u8; len as usize];
+            r.read_exact(&mut text).ok()?;
+            arch.set(key, None, Some(&String::from_utf8_lossy(&text)));
+        }
+        other => {
+            arch.set(key, None, None);
+            skip_value(r, other, 0)?;
+        }
+    }
+    Some(())
+}
+
+/// Read the shape, context length and licence from a GGUF header. At most
+/// 512 keys and 16 MiB are read.
 pub fn read_arch(path: &Path) -> Option<Arch> {
-    let mut f = GgufReader::open(path).ok()?;
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?).take(HEADER_BUDGET);
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic).ok()?;
     if &magic != b"GGUF" {
@@ -118,39 +199,98 @@ pub fn read_arch(path: &Path) -> Option<Arch> {
             break; // the shape comes first, and these lists are long
         }
         let Ok(kind) = read_u32_le(&mut f) else { break };
-        let ok = match kind {
-            4 => read_u32_le(&mut f).map(|v| arch.set(&key, Some(v as u64), None)).is_ok(),
-            10 => read_u64_le(&mut f).map(|v| arch.set(&key, Some(v), None)).is_ok(),
-            8 if key == "general.license" => {
-                read_gguf_string(&mut f, 256).map(|v| arch.set(&key, None, v.as_deref())).is_ok()
-            }
-            other => skip_gguf_value(&mut f, other).is_ok(),
-        };
-        if !ok {
+        if read_value(&mut f, &key, kind, &mut arch).is_none() {
             break;
         }
     }
     Some(arch)
 }
 
+/// What one look at a file found.
+#[derive(Debug, Clone, Default)]
+struct FileFacts {
+    is_file: bool,
+    size: u64,
+    mtime_unix: i64,
+    arch: Arch,
+    projector_gb: f64,
+}
+
+/// Headers already read, by path, size and modification time.
+fn cached_arch(path: &Path, size: u64, modified: Option<std::time::SystemTime>) -> Arch {
+    type Cache = Mutex<HashMap<PathBuf, (u64, Option<std::time::SystemTime>, Arch)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((s, m, arch)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        if (*s, *m) == (size, modified) {
+            return arch.clone();
+        }
+    }
+    let arch = read_arch(path).unwrap_or_default();
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 1000 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (size, modified, arch.clone()));
+    arch
+}
+
+fn look(path: &str, header: bool) -> FileFacts {
+    let path = Path::new(path);
+    let Some(md) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else { return FileFacts::default() };
+    let modified = md.modified().ok();
+    let mtime_unix = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+    let mut facts = FileFacts { is_file: true, size: md.len(), mtime_unix, ..Default::default() };
+    if header {
+        facts.arch = cached_arch(path, md.len(), modified);
+        facts.projector_gb = projector_gb(path);
+    }
+    facts
+}
+
+/// Look at files off the async workers, within one deadline. A file that was
+/// not reached in time is not in the result.
+async fn look_at(paths: BTreeMap<String, bool>) -> HashMap<String, FileFacts> {
+    let found: Arc<Mutex<HashMap<String, FileFacts>>> = Arc::default();
+    let out = found.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let until = Instant::now() + FILE_DEADLINE;
+        for (path, header) in paths {
+            if Instant::now() >= until {
+                break;
+            }
+            let facts = look(&path, header);
+            out.lock().unwrap_or_else(|e| e.into_inner()).insert(path, facts);
+        }
+    });
+    let _ = tokio::time::timeout(FILE_DEADLINE, task).await;
+    let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *found)
+}
+
 /// Memory readings used by the fit badge.
 #[derive(Debug, Clone, Default)]
 pub struct Hardware {
     pub free_ram_gb: f64,
-    /// Free memory of a separate graphics card, if there is one.
+    /// Free memory of one separate graphics card, if it could be read.
     pub free_gpu_gb: Option<f64>,
-    /// False where the reading is known to be unreliable.
+    /// False where the graphics reading is missing or known to be unreliable.
     pub gpu_reading_reliable: bool,
+    /// Separate graphics cards. Their memory is not added up.
+    pub cards: usize,
 }
 
-fn hardware(report: &SystemDiscoveryReport) -> Hardware {
+pub(super) fn hardware(report: &SystemDiscoveryReport) -> Hardware {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
-    let gpu = report.gpus.value.iter().find(|g| !g.unified);
+    let cards: Vec<_> = report.gpus.value.iter().filter(|g| !g.unified).collect();
+    // A card with no total could not be read; that is not the same as 0 GB.
+    let free_gpu_gb = cards.iter().filter(|g| g.vram_total_gb > 0.0).map(|g| g.vram_free_gb).max_by(f64::total_cmp);
     Hardware {
         free_ram_gb: round2(sys.available_memory() as f64 / GIB),
-        free_gpu_gb: gpu.map(|g| g.vram_free_gb),
-        gpu_reading_reliable: !report.gpus.source.contains("windows-cim"),
+        free_gpu_gb,
+        gpu_reading_reliable: !report.gpus.source.contains("windows-cim") && cards.iter().all(|g| g.vram_total_gb > 0.0),
+        cards: cards.len(),
     }
 }
 
@@ -171,7 +311,12 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
         free_gpu_gb: hw.free_gpu_gb,
         free_ram_gb: hw.free_ram_gb,
     });
-    let done = |badge, reason: String| Fit { badge, reason, sum: sum.clone() };
+    let done = |badge, mut reason: String| {
+        if hw.cards > 1 && !loaded {
+            reason.push_str(&format!(" Only one of the {} graphics cards is counted.", hw.cards));
+        }
+        Fit { badge, reason, sum: sum.clone() }
+    };
     if loaded {
         return done(Badge::Fits, "It is loaded right now.".into());
     }
@@ -186,39 +331,47 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
             None => done(Badge::Unknown, "Its size is unknown.".into()),
         };
     };
+    let gpu_free = |gpu: f64| format!("{} GB free on the graphics card at the last scan", gpu);
     match hw.free_gpu_gb {
-        Some(gpu) if total <= gpu => done(Badge::Fits, format!("About {} GB needed, {} GB free on the graphics card (estimate).", total, gpu)),
-        _ if total > all_free => done(Badge::TooLarge, format!("About {} GB needed, about {} GB free (estimate).", total, round2(all_free))),
+        Some(gpu) if total <= gpu => done(Badge::Fits, format!("About {} GB needed, {} (estimate).", total, gpu_free(gpu))),
+        None if total <= hw.free_ram_gb => done(Badge::Fits, format!("About {} GB needed, {} GB of memory free (estimate).", total, hw.free_ram_gb)),
+        // More than a doubtful reading says: nothing can be concluded.
         Some(gpu) if !hw.gpu_reading_reliable => done(
             Badge::Unknown,
             format!("About {} GB needed. This computer reports {} GB of graphics memory, which may be wrong.", total, gpu),
         ),
-        Some(gpu) => done(
+        None if !hw.gpu_reading_reliable => {
+            done(Badge::Unknown, format!("About {} GB needed. The graphics memory could not be read.", total))
+        }
+        Some(gpu) if total <= all_free => done(
             Badge::PartlyOnGpu,
-            format!("About {} GB needed, {} GB free on the graphics card; the rest uses RAM and is slower (estimate).", total, gpu),
+            format!("About {} GB needed, {}; the rest uses RAM and is slower (estimate).", total, gpu_free(gpu)),
         ),
-        None => done(Badge::Fits, format!("About {} GB needed, {} GB of memory free (estimate).", total, hw.free_ram_gb)),
+        _ => done(Badge::TooLarge, format!("About {} GB needed, about {} GB free (estimate).", total, round2(all_free))),
     }
 }
 
+fn unreadable(detail: &str) -> FileCheck {
+    FileCheck { status: "unreadable", detail: detail.into(), blocked: false }
+}
+
 /// The worst file check among the records this model id names.
-fn file_check(records: &[ModelFileRecord], model_id: &str, is_file: bool) -> Option<FileCheck> {
+fn file_check(records: &[ModelFileRecord], facts: &HashMap<String, FileFacts>, model_id: &str, is_file: bool) -> Option<FileCheck> {
     use crate::model_integrity as mi;
     let mut worst: Option<(u8, FileCheck)> = None;
     for rec in records.iter().filter(|r| mi::request_names_file(model_id, r)) {
         // The same cheap check the chat gate makes before a request.
-        let touched = std::fs::metadata(&rec.path).is_ok_and(|m| {
-            let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
-            m.len() as i64 != rec.size || mtime != rec.mtime_unix
-        });
+        let seen = facts.get(&rec.path);
+        let touched = seen.is_some_and(|f| f.is_file && (f.size as i64 != rec.size || f.mtime_unix != rec.mtime_unix));
         let status = if mi::is_blocking(&rec.status) { rec.status.as_str() } else if touched { mi::STATUS_CHANGED } else { rec.status.as_str() };
         let (rank, plain, detail) = match status {
-            mi::STATUS_QUARANTINED | mi::STATUS_MISMATCH | mi::STATUS_NOT_GGUF => (3, "suspicious", rec.detail.clone()),
-            mi::STATUS_CHANGED => (2, "changed", "The file changed since it was recorded.".to_string()),
+            mi::STATUS_QUARANTINED | mi::STATUS_MISMATCH | mi::STATUS_NOT_GGUF => (4, "suspicious", rec.detail.clone()),
+            mi::STATUS_CHANGED => (3, "changed", "The file changed since it was recorded.".to_string()),
+            _ if seen.is_none() => (2, "unreadable", "The file could not be looked at in time.".to_string()),
             mi::STATUS_VERIFIED => (0, "checked", rec.detail.clone()),
             _ => (1, "not_checked", rec.detail.clone()),
         };
-        let check = FileCheck { status: plain, detail, blocked: rank >= 2 };
+        let check = FileCheck { status: plain, detail, blocked: rank >= 3 };
         if worst.as_ref().map_or(true, |(r, _)| rank > *r) {
             worst = Some((rank, check));
         }
@@ -234,18 +387,48 @@ fn quant_in_name(name: &str) -> Option<String> {
     name.to_uppercase().contains(&q).then_some(q)
 }
 
+/// Where Ollama says a model runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Runs {
+    Here,
+    Elsewhere,
+    NotSaid,
+}
+
+/// Does this answer name another computer for the model?
+fn names_a_remote(v: &serde_json::Value) -> bool {
+    ["remote_model", "remote_host"].iter().any(|k| match &v[*k] {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.is_empty(),
+        _ => true,
+    })
+}
+
 struct OllamaModel {
     name: String,
     size_gb: Option<f64>,
     quant: Option<String>,
     arch: Arch,
     capabilities: Option<Vec<String>>,
+    runs: Runs,
+}
+
+/// A JSON answer, read only up to the byte limit.
+async fn bounded_json(mut reply: reqwest::Response) -> Option<serde_json::Value> {
+    let mut body = Vec::new();
+    while let Some(chunk) = reply.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_REPLY_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).ok()
 }
 
 /// Ollama's installed models, or None if it does not answer.
 async fn ollama_models(root: &str) -> Option<Vec<OllamaModel>> {
     let client = crate::providers::endpoint_http_client(PROBE_TIMEOUT).ok()?;
-    let tags: serde_json::Value = client.get(format!("{}/api/tags", root)).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+    let tags = bounded_json(client.get(format!("{}/api/tags", root)).send().await.ok()?.error_for_status().ok()?).await?;
     let mut models: Vec<OllamaModel> = tags["models"]
         .as_array()?
         .iter()
@@ -257,6 +440,7 @@ async fn ollama_models(root: &str) -> Option<Vec<OllamaModel>> {
                 quant: m["details"]["quantization_level"].as_str().filter(|q| !q.is_empty()).map(str::to_string),
                 arch: Arch::default(),
                 capabilities: None,
+                runs: if names_a_remote(m) { Runs::Elsewhere } else { Runs::NotSaid },
             })
         })
         .collect();
@@ -266,12 +450,17 @@ async fn ollama_models(root: &str) -> Option<Vec<OllamaModel>> {
         let req = client.post(format!("{}/api/show", root)).json(&serde_json::json!({ "model": m.name }));
         calls.spawn(async move {
             let reply = req.send().await.ok()?.error_for_status().ok()?;
-            Some((i, reply.json::<serde_json::Value>().await.ok()?))
+            Some((i, bounded_json(reply).await?))
         });
     }
     let deadline = tokio::time::Instant::now() + DETAIL_DEADLINE;
     while let Ok(Some(done)) = tokio::time::timeout_at(deadline, calls.join_next()).await {
         let Ok(Some((i, show))) = done else { continue };
+        if names_a_remote(&show) {
+            models[i].runs = Runs::Elsewhere;
+        } else if models[i].runs == Runs::NotSaid {
+            models[i].runs = Runs::Here;
+        }
         if let Some(info) = show["model_info"].as_object() {
             for (k, v) in info {
                 models[i].arch.set(k, v.as_u64(), v.as_str());
@@ -401,6 +590,10 @@ fn speeds(state: &AppState) -> HashMap<(String, String), f64> {
 pub struct Gathered {
     pub entries: Vec<Entry>,
     pub notes: Vec<String>,
+    /// The hardware scan has finished.
+    pub scanned: bool,
+    /// Engines that did not answer.
+    pub silent: Vec<&'static str>,
 }
 
 /// No linked device reports models to the gateway yet, so the Fleet group is
@@ -410,11 +603,11 @@ pub const NO_FLEET: &str = "No linked device has reported models.";
 pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) -> Gathered {
     let report = state.discovery.read().unwrap().clone();
     let mut notes = Vec::new();
-    let records = match state.db.list_model_files() {
-        Ok(r) => r,
+    let (records, records_read) = match state.db.list_model_files() {
+        Ok(r) => (r, true),
         Err(_) => {
-            notes.push("File check records could not be read.".to_string());
-            Vec::new()
+            notes.push(RECORDS_UNREADABLE.to_string());
+            (Vec::new(), false)
         }
     };
     let residency = crate::runtime::residency::global_warm_residency_manager();
@@ -425,11 +618,35 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
     );
     let ollama_ps = ollama_ps.ok().filter(|s| s.status == "running");
     let llama = llama.ok().filter(|s| s.status == "running");
+    let mut silent = Vec::new();
+    if ollama.is_none() {
+        silent.push("ollama");
+    }
+    if llama.is_none() {
+        silent.push("llamacpp");
+    }
 
     let Some(report) = report else {
         notes.push("The hardware scan has not finished. Open Hardware & Models, then refresh.".into());
-        return Gathered { entries: Vec::new(), notes };
+        return Gathered { entries: Vec::new(), notes, scanned: false, silent };
     };
+    let run_of = |id: &str| report.runtimes.iter().any(|r| r.id == id && r.status == "running");
+    if !run_of("lmstudio") {
+        silent.push("lmstudio");
+    }
+    let run = crate::engine_host::running(engines.host.as_ref());
+    // Every file needed below, read once: true where the header is wanted.
+    let mut paths: BTreeMap<String, bool> = records.iter().map(|r| (r.path.clone(), false)).collect();
+    for m in report.local_models.iter().filter(|m| m.source_runtime != "ollama" && m.endpoint.is_none()) {
+        paths.insert(if m.path_or_ref.is_empty() { m.name.clone() } else { m.path_or_ref.clone() }, true);
+    }
+    let hosted_file = run.as_ref().and_then(|run| {
+        records.iter().map(|r| r.path.as_str()).find(|p| crate::engine_host::model_id_of(p) == run.model_file)
+    });
+    if let Some(p) = hosted_file {
+        paths.insert(p.to_string(), true);
+    }
+    let facts = look_at(paths).await;
     let hw = hardware(&report);
     let mut entries: Vec<Entry> = Vec::new();
     let llama_endpoint = format!("{}/v1", engines.llamacpp);
@@ -442,6 +659,11 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
         e.quant = Field::of(Source::Reported, m.quant.clone());
         e.capabilities = Field::of(Source::Reported, m.capabilities.clone());
         apply_arch(&mut e, &m.arch, Source::Reported);
+        if m.runs != Runs::Here {
+            not_on_this_computer(&mut e, m.runs);
+            entries.push(e);
+            continue;
+        }
         if let Some(ps) = &ollama_ps {
             let resident = ps.resident_models.iter().find(|r| r.model_id == m.name);
             e.loaded = Field::of(Source::Reported, Some(resident.is_some()));
@@ -452,27 +674,34 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
     }
 
     // Model files and LM Studio, from the last scan.
-    let lmstudio_up = report.runtimes.iter().any(|r| r.id == "lmstudio" && r.status == "running");
     let mut llama_matched = false;
     for m in report.local_models.iter().filter(|m| m.source_runtime != "ollama") {
         let is_file = m.endpoint.is_none();
-        if is_file && !Path::new(&m.path_or_ref).is_file() {
+        let model_id = if m.path_or_ref.is_empty() { &m.name } else { &m.path_or_ref };
+        let seen = facts.get(model_id).filter(|_| is_file);
+        if seen.is_some_and(|f| !f.is_file) {
             continue; // removed since the scan
         }
-        // Named as the chat names it: the LM Studio folder is `lmstudio`.
-        let provider = if m.source_runtime == "lmstudio" { "lmstudio" } else { "llamacpp" };
-        let model_id = if m.path_or_ref.is_empty() { &m.name } else { &m.path_or_ref };
+        // Named as the chat names it.
+        let provider = match m.source_runtime.as_str() {
+            "lmstudio" => "lmstudio",
+            "basalt" => "basalt",
+            _ => "llamacpp",
+        };
         let mut e = blank(provider, model_id, m.endpoint.clone(), &m.name);
-        let resident = llama.as_ref().and_then(|s| s.resident_models.iter().find(|r| same_file(&r.model_id, model_id)));
+        let resident = llama
+            .as_ref()
+            .filter(|_| provider != "basalt")
+            .and_then(|s| s.resident_models.iter().find(|r| same_file(&r.model_id, model_id)));
         e.quant = Field::of(Source::Estimated, quant_in_name(&m.name));
-        let (arch, weights, projector) = if is_file { file_facts(&mut e, &m.path_or_ref, &m.name) } else { Default::default() };
+        let (arch, weights, projector) = seen.map_or_else(Default::default, |f| file_facts(&mut e, f, &m.name));
         if is_file {
             e.running = resident.is_some();
             if llama.is_some() {
                 e.loaded = Field::of(Source::Reported, Some(resident.is_some()));
             }
         } else {
-            e.running = lmstudio_up;
+            e.running = run_of(&m.source_runtime);
         }
         if let Some(r) = resident {
             llama_matched = true;
@@ -501,14 +730,26 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
         }
     }
 
-    if let Some(run) = crate::engine_host::running(engines.host.as_ref()) {
-        add_hosted(&mut entries, &records, &hw, &run, context_needed);
+    if let Some((run, file)) = run.as_ref().zip(hosted_file) {
+        let seen = facts.get(file).cloned().unwrap_or_default();
+        add_hosted(&mut entries, &seen, file, &hw, run, context_needed);
     }
 
     for e in entries.iter_mut() {
-        let path = Path::new(&e.model_id);
-        let is_file = e.provider != "ollama" && path.is_absolute() && path.is_file();
-        e.file_check = file_check(&records, &e.model_id, is_file);
+        let is_file = e.provider != "ollama" && facts.get(&e.model_id).is_some_and(|f| f.is_file);
+        e.file_check = if e.group != Group::Device {
+            None
+        } else if !records_read {
+            Some(unreadable(RECORDS_UNREADABLE))
+        } else {
+            file_check(&records, &facts, &e.model_id, is_file).or_else(|| {
+                (e.provider == "ollama").then(|| FileCheck {
+                    status: "not_checked",
+                    detail: "TOOL has not checked Ollama's copy of this model.".into(),
+                    blocked: false,
+                })
+            })
+        };
         mark_embedding(e);
     }
 
@@ -535,19 +776,34 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
 
     let speeds = speeds(state);
     for e in entries.iter_mut() {
-        e.tok_per_sec = Field::of(Source::Measured, speeds.get(&(e.provider.clone(), e.model_id.clone())).copied());
+        // The ledger does not say whether the token count was reported.
+        e.tok_per_sec = Field::of(Source::Estimated, speeds.get(&(e.provider.clone(), e.model_id.clone())).copied());
     }
     // The same model can be found twice (two scan folders).
     let mut seen = BTreeMap::new();
     entries.retain(|e| seen.insert((e.provider.clone(), e.model_id.clone()), ()).is_none());
-    Gathered { entries, notes }
+    Gathered { entries, notes, scanned: true, silent }
+}
+
+/// An Ollama model that is not known to run on this computer. It is treated
+/// as a paid service on the internet with no known price.
+fn not_on_this_computer(e: &mut Entry, runs: Runs) {
+    e.destination = Destination::Internet;
+    e.group = Group::Api;
+    e.paid = true;
+    e.disk_gb = Field::unknown();
+    let (device, badge, reason) = match runs {
+        Runs::Elsewhere => ("Third-party API", Badge::NotHere, "Ollama runs it on another computer."),
+        _ => ("Location unknown", Badge::Unknown, "Ollama did not say where it runs."),
+    };
+    e.device = device.into();
+    e.fit = Fit { badge, reason: reason.into(), sum: None };
 }
 
 /// The server TOOL started and the file it serves are one entry, named as the
 /// chat names the server.
-fn add_hosted(entries: &mut Vec<Entry>, records: &[ModelFileRecord], hw: &Hardware, run: &Running, needed: u64) {
+fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardware, run: &Running, needed: u64) {
     let serves = |file: &str| crate::engine_host::model_id_of(file) == run.model_file;
-    let Some(file) = records.iter().map(|r| r.path.as_str()).find(|p| serves(p)) else { return };
     let mut aka = vec![Key { provider: "llamacpp".into(), model_id: file.into() }];
     entries.retain(|e| {
         let same = e.provider != "ollama" && serves(&e.model_id);
@@ -557,7 +813,7 @@ fn add_hosted(entries: &mut Vec<Entry>, records: &[ModelFileRecord], hw: &Hardwa
         !same
     });
     let mut e = blank("llamacpp", &run.model_id, Some(run.base_url.clone()), &run.model_id);
-    let (arch, weights, projector) = file_facts(&mut e, file, &run.model_id);
+    let (arch, weights, projector) = file_facts(&mut e, seen, &run.model_id);
     e.quant = Field::of(Source::Estimated, quant_in_name(&run.model_id));
     e.aka = aka;
     e.running = run.ready;
@@ -570,12 +826,10 @@ fn add_hosted(entries: &mut Vec<Entry>, records: &[ModelFileRecord], hw: &Hardwa
 }
 
 /// Size, shape and projector of a model file.
-fn file_facts(e: &mut Entry, file: &str, name: &str) -> (Arch, Option<f64>, f64) {
-    let path = Path::new(file);
-    let size = std::fs::metadata(path).ok().map(|md| round2(md.len() as f64 / GIB));
+fn file_facts(e: &mut Entry, facts: &FileFacts, name: &str) -> (Arch, Option<f64>, f64) {
+    let size = facts.is_file.then(|| round2(facts.size as f64 / GIB));
     e.disk_gb = Field::of(Source::Measured, size);
-    let arch = read_arch(path).unwrap_or_default();
-    apply_arch(e, &arch, Source::Reported);
+    apply_arch(e, &facts.arch, Source::Reported);
     let weights = size.filter(|_| !is_split_part(name));
-    (arch, weights, projector_gb(path))
+    (facts.arch.clone(), weights, facts.projector_gb)
 }

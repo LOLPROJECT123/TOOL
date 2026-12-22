@@ -74,7 +74,7 @@ const BUILTIN_MODELS = [
 ];
 
 /** The provider name the chat uses for a model found on this computer. */
-const chatProvider = (runtime: string) => (runtime === 'ollama' ? 'ollama' : runtime === 'lmstudio' ? 'lmstudio' : 'llamacpp');
+const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
 
 /** The chat's pinned model, or null. Throws when it cannot be read. */
 async function readPin(sessionId: string): Promise<Key | null> {

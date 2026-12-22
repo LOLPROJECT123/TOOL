@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 // Model picker (#117). Owner-only. Shows what the gateway reports about each
 // model, with the source of every value, and the automatic choice with its
@@ -40,9 +40,10 @@ interface Entry {
   capabilities: Field<string[]>;
   fit: { badge: 'fits' | 'partly_on_gpu' | 'too_large' | 'unknown' | 'not_here'; reason: string; sum: Sum | null };
   memory_gb: Field<number>;
-  file_check: { status: 'checked' | 'suspicious' | 'changed' | 'not_checked'; detail: string; blocked: boolean } | null;
+  file_check: { status: 'checked' | 'suspicious' | 'changed' | 'not_checked' | 'unreadable'; detail: string; blocked: boolean } | null;
   running: boolean;
   paid: boolean;
+  not_for_chat: string | null;
   price: { input_per_m: number; output_per_m: number } | null;
   allowed_by_privacy: boolean;
 }
@@ -58,6 +59,7 @@ interface PickerList {
   fleet_note: string;
   notes: string[];
   pin: Key | null;
+  pin_error: string | null;
   allow_paid: boolean;
   choice: {
     status: 'pinned' | 'pinned_unavailable' | 'chosen' | 'default' | 'none';
@@ -136,7 +138,7 @@ interface Props {
 const BADGE: Record<Entry['fit']['badge'], string> = {
   fits: 'Fits',
   partly_on_gpu: 'Partly on the graphics card',
-  too_large: 'Too large',
+  too_large: 'Too large for the memory free now',
   unknown: 'Fit unknown',
   not_here: 'Runs elsewhere',
 };
@@ -146,6 +148,7 @@ const CHECK: Record<string, string> = {
   suspicious: 'File looks suspicious',
   changed: 'File changed',
   not_checked: 'File not checked',
+  unreadable: 'File check unreadable',
 };
 
 const GROUPS: { id: Entry['group']; title: string }[] = [
@@ -163,7 +166,7 @@ function show<T>(label: string, f: Field<T>, format: (v: T) => string = String) 
 
 function sumText(s: Sum) {
   const gb = (n: number | null) => (n === null ? 'unknown' : `${n} GB`);
-  const free = s.free_gpu_gb === null ? `${s.free_ram_gb} GB of memory free` : `${s.free_gpu_gb} GB free on the graphics card, ${s.free_ram_gb} GB of RAM free`;
+  const free = s.free_gpu_gb === null ? `${s.free_ram_gb} GB of memory free` : `${s.free_gpu_gb} GB free on the graphics card at the last scan, ${s.free_ram_gb} GB of RAM free`;
   return `Estimate: model ${gb(s.weights_gb)} + context memory for ${s.context_tokens} tokens ${gb(s.context_gb)} + extra ${s.extra_gb} GB = ${gb(s.total_gb)}, against ${free}.`;
 }
 
@@ -189,29 +192,33 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
   const [minContext, setMinContext] = useState('');
   const [onlyFits, setOnlyFits] = useState(false);
 
-  const send = useCallback(async (url: string, method: string, body: unknown): Promise<unknown> => {
+  // Only the newest request for the list may change the panel.
+  const newest = useRef(0);
+
+  const send = useCallback(async (url: string, method: string, body: unknown, wanted: () => boolean = () => true): Promise<unknown> => {
     setError('');
     try {
       const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok) {
-        setError(await errorText(res));
+        const why = await errorText(res);
+        if (wanted()) setError(why);
         return null;
       }
-      return await res.json();
+      const reply = await res.json();
+      return wanted() ? reply : null;
     } catch {
-      setError('The gateway could not be reached.');
+      if (wanted()) setError('The gateway could not be reached.');
       return null;
     }
   }, []);
 
   const load = useCallback(async () => {
+    const mine = ++newest.current;
+    const wanted = () => mine === newest.current;
     setBusy(true);
-    const d = await send('/api/model-picker', 'POST', {
-      session_id: sessionId,
-      privacy_class: privacyClass,
-      prompt,
-      current,
-    });
+    const request = { session_id: sessionId, privacy_class: privacyClass, prompt, current };
+    const d = await send('/api/model-picker', 'POST', request, wanted);
+    if (!wanted()) return;
     if (d) setData(d as PickerList);
     setBusy(false);
     // The prompt and current model are read when asked, not on each keystroke.
@@ -304,7 +311,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                 Use this model
               </button>
             )}
-            {data.pin && (
+            {(data.pin || data.pin_error) && (
               <button type="button" className="btn sm" onClick={() => pin(null)}>
                 Remove the pin
               </button>
@@ -341,13 +348,14 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                 .filter((e) => e.group === g.id)
                 .map((e) => {
                   const blocked = !!e.file_check?.blocked;
-                  const usable = !blocked && e.allowed_by_privacy && e.group !== 'fleet';
+                  const usable =
+                    !blocked && e.file_check?.status !== 'unreadable' && !e.not_for_chat && e.allowed_by_privacy && e.group !== 'fleet';
                   const pinned = same(data.pin, e);
                   return (
                     <div className="card" key={`${e.provider}::${e.model_id}`} style={{ overflowWrap: 'anywhere' }}>
                       <div className="card-header">
                         <strong>{e.name}</strong>
-                        <span className="badge">{BADGE[e.fit.badge]}</span>
+                        <span className="badge">{e.loaded.value === true && e.fit.badge === 'fits' ? 'Loaded' : BADGE[e.fit.badge]}</span>
                       </div>
                       <p className="muted-sm">
                         {e.provider} · {e.device} · {show('size on disk', e.disk_gb, (v) => `${v} GB`)} · {show('memory needed', e.memory_gb, (v) => `${v} GB`)} ·{' '}
