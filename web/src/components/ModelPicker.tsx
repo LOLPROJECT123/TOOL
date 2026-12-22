@@ -1,0 +1,334 @@
+import { useCallback, useEffect, useState } from 'react';
+
+// Model picker (#117). Owner-only. Shows what the gateway reports about each
+// model, with the source of every value, and the automatic choice with its
+// reasons. Names and details from engines and files are shown as plain text.
+
+type Source = 'measured' | 'reported' | 'estimated' | 'unknown';
+
+interface Field<T> {
+  value: T | null;
+  source: Source;
+}
+
+interface Sum {
+  weights_gb: number | null;
+  context_gb: number | null;
+  extra_gb: number;
+  context_tokens: number;
+  total_gb: number | null;
+  free_gpu_gb: number | null;
+  free_ram_gb: number;
+}
+
+interface Entry {
+  provider: string;
+  model_id: string;
+  endpoint: string | null;
+  name: string;
+  group: 'device' | 'fleet' | 'api';
+  device: string;
+  disk_gb: Field<number>;
+  quant: Field<string>;
+  declared_ctx: Field<number>;
+  loaded_ctx: Field<number>;
+  loaded: Field<boolean>;
+  licence: Field<string>;
+  tok_per_sec: Field<number>;
+  capabilities: Field<string[]>;
+  fit: { badge: 'fits' | 'partly_on_gpu' | 'too_large' | 'unknown' | 'not_here'; reason: string; sum: Sum | null };
+  memory_gb: Field<number>;
+  file_check: { status: 'checked' | 'suspicious' | 'changed' | 'not_checked'; detail: string; blocked: boolean } | null;
+  running: boolean;
+  paid: boolean;
+  price: { input_per_m: number; output_per_m: number } | null;
+  allowed_by_privacy: boolean;
+}
+
+interface Key {
+  provider: string;
+  model_id: string;
+}
+
+interface PickerList {
+  privacy_class: string;
+  entries: Entry[];
+  fleet_note: string;
+  notes: string[];
+  pin: Key | null;
+  allow_paid: boolean;
+  choice: {
+    status: 'pinned' | 'pinned_unavailable' | 'chosen' | 'default' | 'none';
+    pick: Key | null;
+    reasons: string[];
+    runners_up: { model: Key; why_not: string }[];
+  };
+}
+
+export interface PickedModel {
+  provider: string;
+  model_id: string;
+  endpoint: string | null;
+}
+
+interface Props {
+  sessionId: string | null;
+  privacyClass: string;
+  prompt?: string;
+  current?: Key;
+  /** Called after the gateway has accepted the choice. */
+  onChoose?: (model: PickedModel) => void;
+}
+
+const BADGE: Record<Entry['fit']['badge'], string> = {
+  fits: 'Fits',
+  partly_on_gpu: 'Partly on the graphics card',
+  too_large: 'Too large',
+  unknown: 'Fit unknown',
+  not_here: 'Runs elsewhere',
+};
+
+const CHECK: Record<string, string> = {
+  checked: 'File checked',
+  suspicious: 'File looks suspicious',
+  changed: 'File changed',
+  not_checked: 'File not checked',
+};
+
+const GROUPS: { id: Entry['group']; title: string }[] = [
+  { id: 'device', title: 'On this device' },
+  { id: 'fleet', title: 'Fleet' },
+  { id: 'api', title: 'API' },
+];
+
+const same = (a: Key | null | undefined, b: Key) => !!a && a.provider === b.provider && a.model_id === b.model_id;
+
+function show<T>(label: string, f: Field<T>, format: (v: T) => string = String) {
+  return f.value === null ? `${label}: unknown` : `${label}: ${format(f.value)} (${f.source})`;
+}
+
+function sumText(s: Sum) {
+  const gb = (n: number | null) => (n === null ? 'unknown' : `${n} GB`);
+  const free = s.free_gpu_gb === null ? `${s.free_ram_gb} GB of memory free` : `${s.free_gpu_gb} GB free on the graphics card, ${s.free_ram_gb} GB of RAM free`;
+  return `Estimate: model ${gb(s.weights_gb)} + context memory for ${s.context_tokens} tokens ${gb(s.context_gb)} + extra ${s.extra_gb} GB = ${gb(s.total_gb)}, against ${free}.`;
+}
+
+async function errorText(res: Response): Promise<string> {
+  try {
+    const d = await res.json();
+    if (d && typeof d.error === 'string') return d.error;
+  } catch {
+    /* not JSON */
+  }
+  return `Request failed (HTTP ${res.status}).`;
+}
+
+export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose }: Props) {
+  const [data, setData] = useState<PickerList | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState('');
+  const [quant, setQuant] = useState('');
+  const [licence, setLicence] = useState('');
+  const [capability, setCapability] = useState('');
+  const [maxSize, setMaxSize] = useState('');
+  const [minContext, setMinContext] = useState('');
+  const [onlyFits, setOnlyFits] = useState(false);
+
+  const send = useCallback(async (url: string, method: string, body: unknown): Promise<unknown> => {
+    setError('');
+    try {
+      const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!res.ok) {
+        setError(await errorText(res));
+        return null;
+      }
+      return await res.json();
+    } catch {
+      setError('The gateway could not be reached.');
+      return null;
+    }
+  }, []);
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    const d = await send('/api/model-picker', 'POST', {
+      session_id: sessionId,
+      privacy_class: privacyClass,
+      prompt,
+      current,
+    });
+    if (d) setData(d as PickerList);
+    setBusy(false);
+    // The prompt and current model are read when asked, not on each keystroke.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [send, sessionId, privacyClass]);
+
+  useEffect(() => {
+    setData(null);
+    load();
+  }, [load]);
+
+  const pin = async (model: Key | null) => {
+    if (await send('/api/model-picker/pin', 'PUT', { session_id: sessionId, privacy_class: privacyClass, model })) await load();
+  };
+
+  const use = async (model: Key) => {
+    const d = await send('/api/model-picker/use', 'POST', { session_id: sessionId, privacy_class: privacyClass, ...model });
+    if (d) onChoose?.(d as PickedModel);
+  };
+
+  const allowPaid = async (allow: boolean) => {
+    if (await send('/api/model-picker/allow-paid', 'PUT', { allow })) await load();
+  };
+
+  const entries = data?.entries ?? [];
+  const options = (values: (string | null | undefined)[]) => [...new Set(values.filter((v): v is string => !!v))].sort();
+  const visible = entries.filter((e) => {
+    const ctx = e.loaded_ctx.value ?? e.declared_ctx.value;
+    return (
+      `${e.name} ${e.provider}`.toLowerCase().includes(search.toLowerCase()) &&
+      (!quant || e.quant.value === quant) &&
+      (!licence || e.licence.value === licence) &&
+      (!capability || !!e.capabilities.value?.includes(capability)) &&
+      (!maxSize || (e.disk_gb.value !== null && e.disk_gb.value <= Number(maxSize))) &&
+      (!minContext || (ctx !== null && ctx >= Number(minContext))) &&
+      (!onlyFits || e.fit.badge === 'fits')
+    );
+  });
+  const nameOf = (k: Key) => entries.find((e) => same(k, e))?.name ?? k.model_id;
+
+  const filter = (label: string, value: string, set: (v: string) => void, values: string[]) => (
+    <select className="select-pill" aria-label={label} value={value} onChange={(e) => set(e.target.value)}>
+      <option value="">{label}: any</option>
+      {values.map((v) => (
+        <option key={v} value={v}>
+          {v}
+        </option>
+      ))}
+    </select>
+  );
+
+  return (
+    <div className="card">
+      <div className="card-header">
+        <h3 className="card-title">Choose a model</h3>
+        <button type="button" className="btn sm" onClick={load} disabled={busy}>
+          {busy ? 'Looking…' : 'Refresh'}
+        </button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {data && (
+        <>
+          <section aria-label="Automatic choice">
+            <p>
+              <strong>
+                {data.choice.status === 'pinned' && 'Pinned: '}
+                {data.choice.status === 'pinned_unavailable' && 'The pinned model cannot be used.'}
+                {data.choice.status === 'chosen' && 'Suggested: '}
+                {data.choice.status === 'default' && 'Default: '}
+                {data.choice.status === 'none' && 'No suggestion.'}
+                {data.choice.pick && nameOf(data.choice.pick)}
+              </strong>
+            </p>
+            <ul>
+              {data.choice.reasons.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+            {data.choice.runners_up.map((r) => (
+              <p className="muted-sm" key={`${r.model.provider}::${r.model.model_id}`}>
+                Not {nameOf(r.model)}: {r.why_not}
+              </p>
+            ))}
+            {data.choice.pick && onChoose && (
+              <button type="button" className="btn sm" onClick={() => use(data.choice.pick!)}>
+                Use this model
+              </button>
+            )}
+            {data.pin && (
+              <button type="button" className="btn sm" onClick={() => pin(null)}>
+                Remove the pin
+              </button>
+            )}
+            <label className="kv-row">
+              <span>Let the automatic choice pick paid models</span>
+              <input type="checkbox" checked={data.allow_paid} onChange={(e) => allowPaid(e.target.checked)} />
+            </label>
+          </section>
+
+          <div className="control-group" style={{ flexWrap: 'wrap' }}>
+            <input className="select-pill" aria-label="Search models" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
+            <input className="select-pill" aria-label="Largest size in GB" type="number" min="0" placeholder="Max size GB" value={maxSize} onChange={(e) => setMaxSize(e.target.value)} />
+            <input className="select-pill" aria-label="Smallest context in tokens" type="number" min="0" placeholder="Min context" value={minContext} onChange={(e) => setMinContext(e.target.value)} />
+            {filter('Quantisation', quant, setQuant, options(entries.map((e) => e.quant.value)))}
+            {filter('Licence', licence, setLicence, options(entries.map((e) => e.licence.value)))}
+            {filter('Capability', capability, setCapability, options(entries.flatMap((e) => e.capabilities.value ?? [])))}
+            <label>
+              <input type="checkbox" checked={onlyFits} onChange={(e) => setOnlyFits(e.target.checked)} /> Fits this computer
+            </label>
+          </div>
+
+          {data.notes.map((n) => (
+            <p className="muted-sm" key={n}>
+              {n}
+            </p>
+          ))}
+
+          {GROUPS.map((g) => (
+            <section key={g.id} aria-label={g.title}>
+              <h4>{g.title}</h4>
+              {g.id === 'fleet' && <p className="muted-sm">{data.fleet_note}</p>}
+              {visible
+                .filter((e) => e.group === g.id)
+                .map((e) => {
+                  const blocked = !!e.file_check?.blocked;
+                  const usable = !blocked && e.allowed_by_privacy && e.group !== 'fleet';
+                  return (
+                    <div className="card" key={`${e.provider}::${e.model_id}`} style={{ overflowWrap: 'anywhere' }}>
+                      <div className="card-header">
+                        <strong>{e.name}</strong>
+                        <span className="badge">{BADGE[e.fit.badge]}</span>
+                      </div>
+                      <p className="muted-sm">
+                        {e.provider} · {e.device} · {show('size on disk', e.disk_gb, (v) => `${v} GB`)} · {show('memory needed', e.memory_gb, (v) => `${v} GB`)} ·{' '}
+                        {show('quantisation', e.quant)} · {show('context the model allows', e.declared_ctx)} · {show('context loaded', e.loaded_ctx)} ·{' '}
+                        {show('loaded', e.loaded, (v) => (v ? 'yes' : 'no'))} · {show('licence', e.licence)} · {show('speed', e.tok_per_sec, (v) => `${v} tokens/s`)} ·{' '}
+                        {show('can', e.capabilities, (v) => v.join(', '))}
+                      </p>
+                      <p className="muted-sm">
+                        {e.fit.reason}
+                        {e.fit.sum && ` ${sumText(e.fit.sum)}`}
+                      </p>
+                      {e.paid && (
+                        <p className="muted-sm">
+                          {e.price ? `Price: $${e.price.input_per_m} in / $${e.price.output_per_m} out per million tokens.` : 'Price: unknown.'}
+                        </p>
+                      )}
+                      {e.file_check && (
+                        <p className="muted-sm">
+                          {CHECK[e.file_check.status]}: {e.file_check.detail}
+                        </p>
+                      )}
+                      {!e.running && <p className="muted-sm">Start it in your engine first.</p>}
+                      {!e.allowed_by_privacy && <p className="muted-sm">The privacy level does not allow this model.</p>}
+                      {onChoose && (
+                        <button type="button" className="btn sm" disabled={!usable} onClick={() => use(e)}>
+                          Use
+                        </button>
+                      )}
+                      {sessionId && (
+                        <button type="button" className="btn sm" disabled={!usable && !same(data.pin, e)} onClick={() => pin(same(data.pin, e) ? null : { provider: e.provider, model_id: e.model_id })}>
+                          {same(data.pin, e) ? 'Unpin' : 'Pin to this chat'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+            </section>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}

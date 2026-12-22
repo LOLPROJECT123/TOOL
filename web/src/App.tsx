@@ -17,6 +17,7 @@ import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
+import { ModelPicker } from './components/ModelPicker';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
@@ -1027,6 +1028,8 @@ export default function App() {
                         </div>
                       )}
                     </div>
+
+                    <ModelPicker sessionId={activeSessionId} privacyClass={privacyClass} />
 
                     <div className="card">
                       <div className="card-header">

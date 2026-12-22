@@ -119,6 +119,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::skill_packs::routes())
         // LoRA adapter manifest (#41): owner only.
         .merge(crate::lora_adapters::routes())
+        // Model picker (#117): owner only.
+        .merge(crate::model_picker::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))

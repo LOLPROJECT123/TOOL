@@ -1,0 +1,234 @@
+//! One model picker (#117): what can be used, whether it fits, and an
+//! automatic choice that explains itself.
+//!
+//! All routes are owner only. The picker only reads and records a
+//! preference; chat requests still pass the privacy, spend and file-check
+//! gates when the model is used.
+
+pub mod choose;
+pub mod gather;
+#[cfg(test)]
+mod tests;
+
+use crate::api::AppState;
+use crate::principal::OwnerOnly;
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{post, put},
+    Extension, Json, Router,
+};
+use choose::{choose, privacy_allows, Input, Key};
+use gather::Engines;
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+const ALLOW_PAID_KEY: &str = "model_picker.allow_paid";
+const DEFAULT_CONTEXT: u64 = 8192;
+
+fn pin_key(session_id: &str) -> String {
+    format!("model_picker.pin.{}", session_id)
+}
+
+pub fn routes() -> Router<AppState> {
+    routes_with(Engines::default())
+}
+
+fn routes_with(engines: Engines) -> Router<AppState> {
+    Router::new()
+        .route("/model-picker", post(list))
+        .route("/model-picker/use", post(use_model))
+        .route("/model-picker/pin", put(set_pin))
+        .route("/model-picker/allow-paid", put(set_allow_paid))
+        .layer(Extension(engines))
+}
+
+fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+/// The chat's class and the caller's, the stricter one. With neither, Local Only.
+fn privacy_for(state: &AppState, session_id: Option<&str>, requested: Option<&str>) -> Result<String, Response> {
+    let mut classes: Vec<String> = requested.map(str::to_string).into_iter().collect();
+    if let Some(id) = session_id {
+        match state.db.get_session(id) {
+            Ok(Some(s)) => classes.push(s.privacy_class),
+            Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "That chat was not found.")),
+            Err(_) => return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "The chat could not be read.")),
+        }
+    }
+    if classes.is_empty() {
+        classes.push(crate::privacy::LOCAL_ONLY.into());
+    }
+    let refs: Vec<&str> = classes.iter().map(String::as_str).collect();
+    Ok(crate::privacy::effective(&state.db, &refs))
+}
+
+fn pin_of(state: &AppState, session_id: Option<&str>) -> Result<Option<Key>, Response> {
+    let Some(id) = session_id else { return Ok(None) };
+    match state.db.get_setting(&pin_key(id)) {
+        Ok(v) => Ok(v.and_then(|(v, _)| serde_json::from_value(v).ok())),
+        Err(_) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "The pin could not be read.")),
+    }
+}
+
+fn allow_paid(state: &AppState) -> bool {
+    matches!(state.db.get_setting(ALLOW_PAID_KEY), Ok(Some((v, _))) if v == json!(true))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ListReq {
+    session_id: Option<String>,
+    privacy_class: Option<String>,
+    /// Only used to tell what kind of task this is. Not stored.
+    prompt: Option<String>,
+    context_needed: Option<u64>,
+    current: Option<Key>,
+}
+
+async fn list(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    Extension(engines): Extension<Engines>,
+    Json(req): Json<ListReq>,
+) -> Response {
+    let privacy = match privacy_for(&state, req.session_id.as_deref(), req.privacy_class.as_deref()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let pin = match pin_of(&state, req.session_id.as_deref()) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let prompt = req.prompt.unwrap_or_default();
+    let needed = req
+        .context_needed
+        .unwrap_or_else(|| (crate::providers::approx_tokens(&prompt).max(0) as u64 + 2048).max(DEFAULT_CONTEXT))
+        .clamp(1, 10_000_000);
+    let got = gather::gather(&state, &engines, needed).await;
+    let task = crate::router::classify_task(&prompt, None);
+    let results: BTreeMap<(String, String), (u32, u32)> = crate::router::pareto::candidates(&state.db, "python_tests")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| ((c.provider, c.model_id), (c.passes, c.samples)))
+        .collect();
+    let paid_ok = allow_paid(&state);
+    let choice = choose(&Input {
+        entries: &got.entries,
+        task: task.clone(),
+        context_needed: needed,
+        privacy_class: &privacy,
+        allow_paid: paid_ok,
+        results: &results,
+        pin: pin.as_ref(),
+        default: req.current.as_ref(),
+    });
+    let entries: Vec<serde_json::Value> = got
+        .entries
+        .iter()
+        .map(|e| {
+            let mut v = json!(e);
+            v["allowed_by_privacy"] = json!(privacy_allows(&privacy, e));
+            v
+        })
+        .collect();
+    Json(json!({
+        "privacy_class": privacy,
+        "task": task,
+        "context_needed": needed,
+        "entries": entries,
+        "fleet_note": gather::NO_FLEET,
+        "notes": got.notes,
+        "pin": pin,
+        "allow_paid": paid_ok,
+        "choice": choice,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct UseReq {
+    session_id: Option<String>,
+    privacy_class: Option<String>,
+    provider: String,
+    model_id: String,
+}
+
+/// The listed entry, if it may be used now.
+async fn usable(state: &AppState, engines: &Engines, req: &UseReq) -> Result<choose::Entry, Response> {
+    let privacy = privacy_for(state, req.session_id.as_deref(), req.privacy_class.as_deref())?;
+    let key = Key { provider: req.provider.clone(), model_id: req.model_id.clone() };
+    let got = gather::gather(state, engines, DEFAULT_CONTEXT).await;
+    let Some(e) = got.entries.into_iter().find(|e| key.is(e)) else {
+        return Err(fail(StatusCode::NOT_FOUND, "That model is not available."));
+    };
+    if let Some(check) = e.file_check.as_ref().filter(|c| c.blocked) {
+        return Err(fail(StatusCode::CONFLICT, format!("This model cannot be chosen: {}", check.detail)));
+    }
+    if !privacy_allows(&privacy, &e) {
+        return Err(fail(StatusCode::CONFLICT, "The privacy level does not allow this model."));
+    }
+    Ok(e)
+}
+
+/// Check a choice again at the moment it is taken.
+async fn use_model(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    Extension(engines): Extension<Engines>,
+    Json(req): Json<UseReq>,
+) -> Response {
+    match usable(&state, &engines, &req).await {
+        Ok(e) => Json(json!({ "provider": e.provider, "model_id": e.model_id, "endpoint": e.endpoint })).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PinReq {
+    session_id: String,
+    privacy_class: Option<String>,
+    /// Absent: remove the pin.
+    model: Option<Key>,
+}
+
+async fn set_pin(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    Extension(engines): Extension<Engines>,
+    Json(req): Json<PinReq>,
+) -> Response {
+    if !matches!(state.db.get_session(&req.session_id), Ok(Some(_))) {
+        return fail(StatusCode::NOT_FOUND, "That chat was not found.");
+    }
+    if let Some(model) = &req.model {
+        let check = UseReq {
+            session_id: Some(req.session_id.clone()),
+            privacy_class: req.privacy_class.clone(),
+            provider: model.provider.clone(),
+            model_id: model.model_id.clone(),
+        };
+        if let Err(r) = usable(&state, &engines, &check).await {
+            return r;
+        }
+    }
+    match state.db.set_setting(&pin_key(&req.session_id), &json!(req.model), true) {
+        Ok(()) => Json(json!({ "pin": req.model })).into_response(),
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "The pin could not be saved."),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AllowPaidReq {
+    allow: bool,
+}
+
+async fn set_allow_paid(_o: OwnerOnly, State(state): State<AppState>, Json(req): Json<AllowPaidReq>) -> Response {
+    match state.db.set_setting(ALLOW_PAID_KEY, &json!(req.allow), true) {
+        Ok(()) => Json(json!({ "allow_paid": req.allow })).into_response(),
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "The setting could not be saved."),
+    }
+}

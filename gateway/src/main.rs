@@ -20,6 +20,7 @@ mod memory;
 mod messaging;
 mod lora_adapters;
 mod model_integrity;
+mod model_picker;
 mod offline;
 mod packages;
 mod policy;
