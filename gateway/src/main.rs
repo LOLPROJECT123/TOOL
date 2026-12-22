@@ -3,7 +3,9 @@ mod auth;
 mod api;
 mod benchmark;
 mod blackboard;
+mod btw;
 mod catalog;
+mod commands;
 mod composer;
 mod config;
 mod context_view;
@@ -12,6 +14,7 @@ mod decide;
 mod detect;
 mod durable;
 mod egress;
+mod engine_host;
 mod ensemble;
 mod failure_mining;
 mod fleet;
@@ -190,5 +193,6 @@ async fn main() -> anyhow::Result<()> {
     // GateLog. (If the gateway is killed instead, Windows ends them with
     // their job object and bwrap with --die-with-parent.)
     bg_procs.shutdown(std::time::Duration::from_secs(5)).await;
+    engine_host::shutdown().await;
     Ok(())
 }

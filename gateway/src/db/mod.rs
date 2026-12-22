@@ -563,6 +563,8 @@ impl Database {
         crate::lora_adapters::store::migrate(&conn)?;
         // Measured eval runs and trials (#42).
         crate::benchmark::store::migrate(&conn)?;
+        // Side questions (#110).
+        crate::btw::store::migrate(&conn)?;
         // What each request was made of: sizes and counts only (#48).
         crate::context_view::store::migrate(&conn)?;
         // Saved regression cases (#67).

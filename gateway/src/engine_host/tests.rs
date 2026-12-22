@@ -1,0 +1,834 @@
+use super::*;
+use crate::model_integrity::{self, scanner::build_test_gguf};
+use crate::providers::{ChatMessage, GenerationRequest};
+use axum::body::Body;
+use axum::http::Request;
+use axum::Router;
+use serde_json::Value;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::RwLock;
+use tower::ServiceExt;
+
+const ROOT: &str = "root-token-for-engine-tests";
+
+/// The fake server, compiled once per test run.
+fn fake() -> &'static Path {
+    static BIN: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &BIN.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fake_llama_server.rs");
+        std::fs::write(&source, include_str!("testdata/fake_llama_server.rs")).unwrap();
+        let out = dir.path().join(program::PROGRAM_NAME);
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = std::process::Command::new(rustc)
+            .args(["--edition", "2021", "-o"])
+            .arg(&out)
+            .arg(&source)
+            .status()
+            .expect("rustc runs");
+        assert!(status.success(), "the fake server must build");
+        (dir, out)
+    })
+    .1
+}
+
+/// A folder holding the fake under llama-server's name, behaving as `mode`.
+fn install(root: &Path, mode: &str) -> PathBuf {
+    let bin = root.join(format!("bin-{mode}"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let to = bin.join(program::PROGRAM_NAME);
+    // A link, not a copy: a freshly written program can be "busy" on Linux.
+    if std::fs::hard_link(fake(), &to).is_err() {
+        std::fs::copy(fake(), &to).unwrap();
+    }
+    std::fs::write(bin.join("mode"), mode).unwrap();
+    bin
+}
+
+struct T {
+    _dir: tempfile::TempDir,
+    db: Database,
+    data: PathBuf,
+    bin: PathBuf,
+    model: PathBuf,
+    host: Host,
+}
+
+fn record_model(db: &Database, dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let model = dir.join("tiny-q4.gguf");
+    std::fs::write(&model, build_test_gguf(Some("{{ messages }}"), &[])).unwrap();
+    model_integrity::observe(db, &model).unwrap();
+    model
+}
+
+fn host_for(bin: &Path, deadline: Duration) -> Host {
+    Host::new(HostConfig {
+        search_dirs: Some(vec![bin.to_path_buf()]),
+        start_deadline: deadline,
+        probe_timeout: Duration::from_secs(20),
+        end_limit: Duration::from_secs(10),
+        system_config_dirs: Vec::new(),
+    })
+}
+
+fn setup_with(mode: &str, deadline: Duration) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let db = Database::open(&data.join("harness.db")).unwrap();
+    let model = record_model(&db, &dir.path().join("models"));
+    let bin = install(dir.path(), mode);
+    let host = host_for(&bin, deadline);
+    T { db, data, bin, model, host, _dir: dir }
+}
+
+fn setup(mode: &str) -> T {
+    setup_with(mode, Duration::from_secs(60))
+}
+
+impl T {
+    fn request(&self) -> StartRequest {
+        StartRequest {
+            program: self.bin.join(program::PROGRAM_NAME).to_string_lossy().into_owned(),
+            model_id: model_id_of(&self.model.to_string_lossy()),
+            ..Default::default()
+        }
+    }
+    async fn start_with(&self, req: StartRequest) -> Result<(), Refusal> {
+        self.host.start(self.db.clone(), self.data.clone(), "owner".into(), req).await
+    }
+    async fn start(&self) {
+        self.start_with(self.request()).await.expect("start");
+    }
+    async fn until(&self, phase: Phase) -> Status {
+        for _ in 0..600 {
+            let s = self.host.status().await;
+            if s.state == phase {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let s = self.host.status().await;
+        panic!("never became {phase:?}: {s:?}");
+    }
+    async fn ready(&self) -> (u16, String) {
+        self.start().await;
+        self.until(Phase::Ready).await;
+        self.host.secret_for_test().unwrap()
+    }
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.bin.join(name)).unwrap_or_default()
+    }
+    fn audit(&self) -> String {
+        serde_json::to_string(&self.db.list_audit_log().unwrap()).unwrap()
+    }
+}
+
+/// A process a test started itself, ended however the test ends.
+struct Own(std::process::Child);
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn open(port: u16) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).is_ok()
+}
+
+fn closes(port: u16) -> bool {
+    for _ in 0..100 {
+        if !open(port) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn read_port(path: &Path) -> u16 {
+    for _ in 0..400 {
+        if let Some(p) = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok()) {
+            return p;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("no port in {}", path.display());
+}
+
+#[tokio::test]
+async fn start_reaches_ready_on_loopback_and_stop_ends_it() {
+    let t = setup("ok");
+    let (port, key) = t.ready().await;
+    let s = t.host.status().await;
+    assert_eq!(s.endpoint.as_deref(), Some(format!("http://127.0.0.1:{port}/v1").as_str()));
+    assert_eq!(s.metrics.context_per_slot, Some(4096));
+    assert_eq!(s.metrics.slots, Some(2));
+    assert_eq!(s.metrics.tokens_per_second, Some(12.5));
+    assert!(!s.sandboxed);
+    let run = s.run.unwrap();
+    assert_eq!(run.model_name, "tiny-q4.gguf");
+    assert_eq!(run.version.as_deref(), Some("version: 4242 (fake)"));
+
+    let argv: Vec<String> = t.read("argv").lines().map(String::from).collect();
+    let after = |flag: &str| argv[argv.iter().position(|a| a == flag).expect(flag) + 1].clone();
+    assert_eq!(after("--host"), "127.0.0.1");
+    assert_eq!(after("--port"), port.to_string());
+    assert_eq!(after("--model"), t.model.to_string_lossy());
+    assert_eq!(after("--alias"), "tiny-q4.gguf");
+    for flag in ["--no-ui", "--no-agent", "--no-ui-mcp-proxy"] {
+        assert!(argv.iter().any(|a| a == flag), "{flag} missing from {argv:?}");
+    }
+    assert!(!argv.iter().any(|a| a.contains(&key) || a == "--api-key" || a == "--rpc" || a == "--tools"));
+    let env = t.read("env");
+    assert!(env.lines().any(|l| l == "LLAMA_API_KEY"));
+    assert!(!env.lines().any(|l| l.starts_with("LLAMA_ARG_") || l == "HARNESS_TOKEN"));
+
+    t.host.stop(&t.db, "owner").await;
+    assert_eq!(t.host.status().await.state, Phase::Stopped);
+    assert!(closes(port), "the server is still listening");
+    let audit = t.audit();
+    assert!(audit.contains("\\\"start\\\"") && audit.contains("\\\"stop\\\""), "{audit}");
+}
+
+#[test]
+fn the_environment_keeps_gpu_variables_and_drops_secrets_and_server_options() {
+    let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let absolute = if cfg!(windows) { r"C:\cuda\bin" } else { "/opt/cuda/lib" };
+    let out = program::environment(
+        pairs(&[
+            ("CUDA_VISIBLE_DEVICES", "0"),
+            ("LD_LIBRARY_PATH", absolute),
+            ("PATH", "relative"),
+            ("LLAMA_ARG_HOST", "0.0.0.0"),
+            ("LLAMA_ARG_TOOLS", "all"),
+            ("OPENAI_API_KEY", "x"),
+            ("HARNESS_TOKEN", "x"),
+            ("APPDATA", absolute),
+            ("ProgramData", absolute),
+            ("XDG_CONFIG_HOME", absolute),
+        ]),
+        Path::new("private-config"),
+    );
+    let mut names: Vec<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
+    names.sort();
+    let mut expected = vec!["CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH", "PATH"];
+    if !cfg!(windows) {
+        expected.push("XDG_CONFIG_HOME");
+        assert!(out.iter().any(|(k, v)| k == "XDG_CONFIG_HOME" && v == "private-config"));
+    }
+    assert_eq!(names, expected);
+    assert!(out.iter().any(|(k, v)| k == "PATH" && v.is_empty()));
+}
+
+/// The server and the version and help calls get the scrubbed environment and
+/// no config folder of the user's or the system's.
+#[tokio::test]
+async fn the_server_gets_only_the_scrubbed_environment_and_no_outside_config_folder() {
+    // Set by cargo for this process, and on no list of the server's.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let t = setup("ok");
+    t.ready().await;
+    for prefix in ["", "probe-"] {
+        let env = t.read(&format!("{prefix}env"));
+        let has = |name: &str| env.lines().any(|l| l.eq_ignore_ascii_case(name));
+        assert!(has("PATH"), "{prefix}: nothing recorded");
+        assert!(!has("CARGO_MANIFEST_DIR"), "{prefix}: the gateway's environment was passed on");
+        if cfg!(windows) {
+            assert!(!has("APPDATA") && !has("PROGRAMDATA"), "{prefix}: {env}");
+        } else {
+            let config = PathBuf::from(t.read(&format!("{prefix}config-home")));
+            assert_eq!(config, t.data.join("engine-host").join("no-config"));
+            assert_eq!(std::fs::read_dir(config).unwrap().count(), 0);
+        }
+    }
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_system_wide_config_file_means_no_start() {
+    let mut t = setup("ok");
+    let etc = t._dir.path().join("etc-llama");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::write(etc.join("config.ini"), "[*]\nhost = 0.0.0.0\n").unwrap();
+    t.host = Host::new(HostConfig {
+        search_dirs: Some(vec![t.bin.clone()]),
+        system_config_dirs: vec![etc],
+        ..HostConfig::default()
+    });
+    let (code, why) = t.start_with(t.request()).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(why.contains("config.ini") && why.contains("will not start"), "{why}");
+    assert!(t.read("argv").is_empty());
+}
+
+/// A header with `split.count` and nothing else.
+fn split_gguf(count: u16) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&11u64.to_le_bytes());
+    out.extend_from_slice(b"split.count");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn split_models_are_not_supported_by_name_or_by_header() {
+    let t = setup("ok");
+    let dir = t.model.parent().unwrap().to_path_buf();
+    let named = dir.join("big-00001-of-00003.gguf");
+    std::fs::write(&named, build_test_gguf(Some("{{ messages }}"), &[])).unwrap();
+    let renamed = dir.join("renamed-part.gguf");
+    std::fs::write(&renamed, split_gguf(3)).unwrap();
+    let whole = dir.join("one-part.gguf");
+    std::fs::write(&whole, split_gguf(1)).unwrap();
+    for path in [&named, &renamed, &whole] {
+        let rec = model_integrity::observe(&t.db, path).unwrap();
+        assert!(!model_integrity::is_blocking(&rec.status), "{}: {}", rec.file_name, rec.detail);
+    }
+    let models = t.host.options(&t.db, &t.data).unwrap().models;
+    let usable = |name: &str| models.iter().find(|m| m.name == name).unwrap().usable;
+    assert!(!usable("big-00001-of-00003.gguf") && !usable("renamed-part.gguf"));
+    assert!(usable("one-part.gguf") && usable("tiny-q4.gguf"));
+    for path in [&named, &renamed] {
+        let req = StartRequest { model_id: model_id_of(&path.to_string_lossy()), ..t.request() };
+        let (code, why) = t.start_with(req).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(why.contains("split"), "{why}");
+    }
+    assert!(t.read("argv").is_empty());
+    assert!(!program::split_name("model-q4-of-thing.gguf") && program::split_name("A-00002-OF-00002.GGUF"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_during_the_model_check_starts_nothing() {
+    let t = setup("ok");
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    *t.host.shared.pause.lock().unwrap() = Some((reached_tx, go_rx));
+    let (host, db, data, req) = (t.host.clone(), t.db.clone(), t.data.clone(), t.request());
+    let start = tokio::spawn(async move { host.start(db, data, "owner".into(), req).await });
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    let status = t.host.status().await;
+    assert!(status.state == Phase::Starting && status.can_stop);
+    t.host.stop(&t.db, "owner").await;
+    go.send(()).unwrap();
+    assert_eq!(start.await.unwrap().unwrap_err().0, StatusCode::CONFLICT);
+    assert!(t.host.secret_for_test().is_none(), "a process is live");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(t.read("argv").is_empty(), "the server was started");
+    assert_eq!(t.host.status().await.state, Phase::Stopped);
+}
+
+#[tokio::test]
+async fn a_process_that_will_not_end_is_reported_and_blocks_the_next_start() {
+    use std::sync::atomic::Ordering;
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    t.host.shared.fail_end.store(true, Ordering::SeqCst);
+    t.host.stop(&t.db, "owner").await;
+    let s = t.host.status().await;
+    assert!(s.state == Phase::Failed && s.can_stop, "{s:?}");
+    assert!(s.reason.unwrap().contains("could not end"));
+    let (code, why) = t.start_with(t.request()).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT, "{why}");
+    assert!(open(port));
+    t.host.shared.fail_end.store(false, Ordering::SeqCst);
+    t.host.stop(&t.db, "owner").await;
+    assert!(closes(port));
+    t.ready().await;
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn hidden_programs_are_counted_and_a_refused_start_can_be_restarted() {
+    let t = setup("ok");
+    install(&t.data, "planted");
+    let host = host_for(&t.data.join("bin-planted"), Duration::from_secs(5));
+    let options = host.options(&t.db, &t.data).unwrap();
+    assert!(options.programs.is_empty() && options.hidden_programs == 1);
+
+    std::fs::write(&t.model, b"GGUF-changed").unwrap();
+    assert!(!t.host.status().await.can_restart);
+    assert!(t.start_with(t.request()).await.is_err());
+    assert!(t.host.status().await.can_restart);
+    let (_, why) = t.host.restart(t.db.clone(), t.data.clone(), "owner".into()).await.unwrap_err();
+    assert!(why.contains("integrity"), "{why}");
+}
+
+#[tokio::test]
+async fn the_key_is_in_no_status_row_log_or_file() {
+    let t = setup("ok");
+    let (_, key) = t.ready().await;
+    assert_eq!(key.len(), 64);
+    let status = serde_json::to_string(&t.host.status().await).unwrap();
+    assert!(!status.contains(&key), "{status}");
+    assert!(!t.audit().contains(&key));
+    assert!(!t.read("argv").contains(&key));
+    for entry in std::fs::read_dir(&t.data).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap_or_default();
+        assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()));
+    }
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_server_that_rejects_the_key_is_never_ready() {
+    let t = setup("wrongkey");
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("did not accept the key"));
+    assert!(s.endpoint.is_none());
+}
+
+#[tokio::test]
+async fn a_server_that_answers_without_the_key_is_stopped() {
+    let t = setup("openkey");
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("had no key"));
+    let argv = t.read("argv");
+    let port: u16 = argv.lines().skip_while(|l| *l != "--port").nth(1).unwrap().parse().unwrap();
+    assert!(closes(port));
+}
+
+#[tokio::test]
+async fn a_server_that_is_never_healthy_fails_at_the_deadline() {
+    let t = setup_with("hang", Duration::from_secs(1));
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("not ready within"));
+}
+
+#[tokio::test]
+async fn a_server_that_ends_on_its_own_is_shown_as_exited() {
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    std::fs::write(t.bin.join("quit"), "").unwrap();
+    let s = t.until(Phase::Exited).await;
+    assert!(s.endpoint.is_none() && s.reason.unwrap().contains("ended on its own"));
+    assert!(key_for(&reqwest::Url::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap()).is_none());
+    assert!(t.audit().contains("\\\"exit\\\""));
+}
+
+#[tokio::test]
+async fn failure_output_is_short_and_has_no_secrets() {
+    let t = setup("die");
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    let out = s.output.expect("output");
+    assert!(out.len() <= 2048, "{}", out.len());
+    assert!(out.contains("out of memory"), "{out}");
+    assert!(!out.contains("ghp_abcdefghij"), "{out}");
+    assert!(!out.contains("api_keys"), "{out}");
+    assert!(out.contains("key was [REDACTED_SECRET]"), "{out}");
+}
+
+#[tokio::test]
+async fn stop_ends_the_processes_the_server_started() {
+    let t = setup("children");
+    let (port, _) = t.ready().await;
+    let child = read_port(&t.bin.join("child-port"));
+    assert!(open(child));
+    t.host.stop(&t.db, "owner").await;
+    assert!(closes(port), "server");
+    assert!(closes(child), "its child");
+}
+
+/// Run by the next test in a process of its own, which is then killed.
+#[tokio::test]
+async fn engine_host_parent_helper() {
+    let Ok(root) = std::env::var("TOOL_ENGINE_HELPER_DIR") else { return };
+    let root = PathBuf::from(root);
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let db = Database::open(&data.join("harness.db")).unwrap();
+    let model = record_model(&db, &root.join("models"));
+    let bin = root.join("bin-children");
+    let host = host_for(&bin, Duration::from_secs(60));
+    let req = StartRequest {
+        program: bin.join(program::PROGRAM_NAME).to_string_lossy().into_owned(),
+        model_id: model_id_of(&model.to_string_lossy()),
+        ..Default::default()
+    };
+    host.start(db, data, "owner".into(), req).await.unwrap();
+    while host.status().await.state != Phase::Ready {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (port, _) = host.secret_for_test().unwrap();
+    std::fs::write(root.join("ready.tmp"), port.to_string()).unwrap();
+    std::fs::rename(root.join("ready.tmp"), root.join("ready")).unwrap();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+}
+
+#[test]
+fn the_server_and_its_children_end_when_tool_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = install(dir.path(), "children");
+    let mut tool = Own(std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "engine_host::tests::engine_host_parent_helper", "--nocapture"])
+        .env("TOOL_ENGINE_HELPER_DIR", dir.path())
+        .spawn()
+        .unwrap());
+    let port = read_port(&dir.path().join("ready"));
+    let child = read_port(&bin.join("child-port"));
+    assert!(open(port) && open(child));
+    // No chance to clean up: TerminateProcess on Windows, SIGKILL elsewhere.
+    tool.0.kill().unwrap();
+    tool.0.wait().unwrap();
+    assert!(closes(port), "the server outlived TOOL");
+    assert!(closes(child), "the server's child outlived TOOL");
+}
+
+#[tokio::test]
+async fn a_process_tool_did_not_start_is_left_alone() {
+    let t = setup("ok");
+    let other = install(t._dir.path(), "other");
+    let port = free_port().unwrap();
+    let _foreign = Own(std::process::Command::new(other.join(program::PROGRAM_NAME))
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .spawn()
+        .unwrap());
+    for _ in 0..200 {
+        if open(port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    t.host.stop(&t.db, "owner").await;
+    t.ready().await;
+    t.host.stop(&t.db, "owner").await;
+    assert!(open(port), "a process TOOL did not start was ended");
+    assert!(key_for(&reqwest::Url::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap()).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_starts_at_once_give_one_server() {
+    let t = setup("ok");
+    let (a, b) = tokio::join!(t.start_with(t.request()), t.start_with(t.request()));
+    let refused: Vec<_> = [a, b].into_iter().filter_map(Result::err).collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, StatusCode::CONFLICT);
+    t.until(Phase::Ready).await;
+    assert_eq!(t.start_with(t.request()).await.unwrap_err().0, StatusCode::CONFLICT);
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn restart_gives_a_new_key_and_runs_the_checks_again() {
+    let t = setup("ok");
+    let (old_port, old_key) = t.ready().await;
+    t.host.restart(t.db.clone(), t.data.clone(), "owner".into()).await.unwrap();
+    t.until(Phase::Ready).await;
+    let (_, key) = t.host.secret_for_test().unwrap();
+    assert_ne!(key, old_key);
+    let old = reqwest::Url::parse(&format!("http://127.0.0.1:{old_port}/")).unwrap();
+    assert_ne!(key_for(&old).as_deref(), Some(old_key.as_str()));
+    std::fs::write(&t.model, b"GGUF-changed").unwrap();
+    assert!(t.host.restart(t.db.clone(), t.data.clone(), "owner".into()).await.is_err());
+    assert_eq!(t.host.status().await.state, Phase::Failed);
+}
+
+#[tokio::test]
+async fn settings_outside_their_ranges_and_free_arguments_are_refused() {
+    let t = setup("ok");
+    let base = t.request();
+    for bad in [
+        StartRequest { context: Some(255), ..base.clone() },
+        StartRequest { context: Some(2_000_000), ..base.clone() },
+        StartRequest { gpu_layers: Some(1000), ..base.clone() },
+        StartRequest { parallel: Some(0), ..base.clone() },
+        StartRequest { parallel: Some(17), ..base.clone() },
+    ] {
+        assert_eq!(t.start_with(bad).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+    for extra in [r#""extra_args":["--host","0.0.0.0"]"#, r#""host":"0.0.0.0""#, r#""kv_type":"f32 --tools all""#] {
+        let body = format!(r#"{{"program":"p","model_id":"m",{extra}}}"#);
+        assert!(serde_json::from_str::<StartRequest>(&body).is_err(), "{body}");
+    }
+    let all = StartRequest {
+        context: Some(8192),
+        gpu_layers: Some(0),
+        parallel: Some(4),
+        kv_type: Some(program::KvType::Q8_0),
+        ..base
+    };
+    t.start_with(all).await.unwrap();
+    t.until(Phase::Ready).await;
+    let argv = t.read("argv");
+    let joined = argv.lines().collect::<Vec<_>>().join(" ");
+    for part in [
+        "--host 127.0.0.1",
+        "--ctx-size 8192",
+        "--n-gpu-layers 0",
+        "--parallel 4",
+        "--cache-type-k q8_0",
+        "--cache-type-v q8_0",
+    ] {
+        assert!(joined.contains(part), "{part} missing: {joined}");
+    }
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_program_without_a_needed_safety_flag_is_not_started() {
+    for (mode, names) in [("noweb", "--no-webui"), ("nokeyenv", "LLAMA_API_KEY")] {
+        let t = setup(mode);
+        let (code, why) = t.start_with(t.request()).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(why.contains(names), "{why}");
+        assert!(t.read("argv").is_empty(), "{mode} was started");
+    }
+}
+
+#[tokio::test]
+async fn only_a_found_program_by_full_path_is_started() {
+    let t = setup("ok");
+    let elsewhere = install(t._dir.path(), "elsewhere").join(program::PROGRAM_NAME);
+    for program in [
+        program::PROGRAM_NAME.to_string(),
+        format!("bin-ok/{}", program::PROGRAM_NAME),
+        t.bin.join("missing").to_string_lossy().into_owned(),
+        elsewhere.to_string_lossy().into_owned(),
+    ] {
+        let req = StartRequest { program: program.clone(), ..t.request() };
+        assert!(t.start_with(req).await.is_err(), "{program}");
+    }
+    assert!(t.read("argv").is_empty());
+    // A program inside TOOL's own data folder is never offered.
+    let planted = install(&t.data, "planted");
+    let host = host_for(&planted, Duration::from_secs(5));
+    assert!(host.options(&t.db, &t.data).unwrap().programs.is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_changed_or_quarantined_model_is_refused_right_before_the_start() {
+    let t = setup("ok");
+    let unknown = StartRequest { model_id: model_id_of("/nowhere.gguf"), ..t.request() };
+    assert_eq!(t.start_with(unknown).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+    // Changed after TOOL recorded it: the stored status still says it is fine.
+    std::fs::write(&t.model, build_test_gguf(Some("{{ other messages }}"), &[])).unwrap();
+    let (code, why) = t.start_with(t.request()).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT, "{why}");
+    assert!(why.contains("changed"), "{why}");
+    assert!(t.read("argv").is_empty());
+
+    let poisoned = t.model.with_file_name("poisoned.gguf");
+    std::fs::write(&poisoned, build_test_gguf(Some("{{ ''.__class__.__mro__[1].__subclasses__() }}"), &[])).unwrap();
+    model_integrity::observe(&t.db, &poisoned).unwrap();
+    let req = StartRequest { model_id: model_id_of(&poisoned.to_string_lossy()), ..t.request() };
+    let (code, why) = t.start_with(req).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(why.contains("quarantined"), "{why}");
+    assert!(t.read("argv").is_empty());
+    assert!(t.audit().contains("refused"));
+}
+
+#[tokio::test]
+async fn a_model_that_changes_while_served_refuses_the_next_chat() {
+    let t = setup("ok");
+    t.ready().await;
+    let name = t.host.status().await.run.unwrap().model_name;
+    assert!(model_integrity::gate_chat_request(&t.db, "s", &[&name]).is_ok());
+    std::fs::write(&t.model, build_test_gguf(Some("{{ a different, longer template }}"), &[])).unwrap();
+    assert!(model_integrity::gate_chat_request(&t.db, "s", &[&name]).is_err());
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn the_key_is_only_for_our_port_on_127_0_0_1() {
+    let t = setup("ok");
+    let (port, key) = t.ready().await;
+    let url = |s: String| reqwest::Url::parse(&s).unwrap();
+    let ours = url(format!("http://127.0.0.1:{port}/v1/chat/completions"));
+    assert!(key_for(&ours).as_ref() == Some(&key), "no key for our own server");
+    // The cases are numbered: nothing from `secret_for_test` is printed.
+    for (case, other) in [
+        format!("http://localhost:{port}/v1"),
+        format!("http://[::1]:{port}/v1"),
+        format!("http://127.0.0.2:{port}/v1"),
+        format!("https://127.0.0.1:{port}/v1"),
+        format!("http://user@127.0.0.1:{port}/v1"),
+        "http://127.0.0.1/v1".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(key_for(&url(other)).is_none(), "a key was given in case {case}");
+    }
+    // The next port may belong to another test's server, which has its own key.
+    let next = url(format!("http://127.0.0.1:{}/v1", port.wrapping_add(1)));
+    assert!(key_for(&next) != Some(key), "our key was given for another port");
+    t.host.stop(&t.db, "owner").await;
+}
+
+/// The test runtime has one thread, so the watcher cannot run while this
+/// test sleeps: only `key_for`'s own look at the process can notice.
+#[tokio::test]
+async fn no_key_is_given_once_the_process_has_exited() {
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    let url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap();
+    assert!(key_for(&url).is_some());
+    std::fs::write(t.bin.join("quit"), "").unwrap();
+    assert!(closes(port));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(key_for(&url), None);
+}
+
+fn chat(provider: &str, endpoint: String) -> GenerationRequest {
+    GenerationRequest {
+        provider: provider.into(),
+        model_id: "tiny-q4.gguf".into(),
+        endpoint: Some(endpoint),
+        privacy_class: "local_only".into(),
+        explanation_level: "Standard".into(),
+        messages: vec![ChatMessage { role: "user".into(), content: "hi".into() }],
+        temperature: 0.0,
+        max_tokens: 512,
+        context_limit: 4096,
+    }
+}
+
+/// Both local chat paths, each with its own permit. Returns what arrived.
+async fn send_both(t: &T, req: &GenerationRequest) -> [String; 2] {
+    let run = crate::spend::Run::start("owner", crate::spend::RunLimits { max_usd: 1.0, max_steps: 8 });
+    let vault = crate::providers::SecretVault::with_backend(Arc::new(
+        crate::providers::keychain::MemoryFallbackKeychain::default(),
+    ));
+    let seen = || {
+        let s = t.read("chat-auth");
+        let _ = std::fs::rename(t.bin.join("chat-auth"), t.bin.join("chat-auth.old"));
+        s
+    };
+    let permit = crate::spend::reserve(&t.db, &run, req).unwrap();
+    let _ = crate::providers::generate_completion(req, &permit, &vault, true, 0.0).await;
+    let plain = seen();
+    let permit = crate::spend::reserve(&t.db, &run, req).unwrap();
+    let _ = crate::providers::start_local_stream(req, &permit).await;
+    [plain, seen()]
+}
+
+#[tokio::test]
+async fn chats_carry_the_key_only_to_our_llama_server() {
+    let t = setup("ok");
+    let (port, key) = t.ready().await;
+    let endpoint = t.host.status().await.endpoint.unwrap();
+    let bearer = format!("Bearer {key}");
+    assert_eq!(send_both(&t, &chat("llamacpp", endpoint.clone())).await, [bearer.clone(), bearer]);
+    // The model is asked about before the chat, without the key.
+    assert_eq!(t.read("other-auth"), "none", "the server was not asked, or got the key");
+    let local = chat("llamacpp", format!("http://localhost:{port}/v1"));
+    assert_eq!(send_both(&t, &local).await, ["none".to_string(), "none".to_string()]);
+    // Labelled as Ollama, this server cannot be checked: no chat is sent.
+    assert_eq!(send_both(&t, &chat("ollama", endpoint)).await, [String::new(), String::new()]);
+    assert_eq!(t.read("other-auth"), "none", "the key went with another request");
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn the_key_does_not_follow_a_redirect() {
+    let t = setup("ok");
+    let (_, _) = t.ready().await;
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let to = format!("http://{}/v1/chat/completions", elsewhere.local_addr().unwrap());
+    std::fs::write(t.bin.join("redirect-to"), to).unwrap();
+    let endpoint = t.host.status().await.endpoint.unwrap();
+    let [plain, stream] = send_both(&t, &chat("llamacpp", endpoint)).await;
+    assert!(plain.starts_with("Bearer ") && stream.starts_with("Bearer "));
+    assert!(elsewhere.accept().is_err(), "a request followed the redirect");
+    t.host.stop(&t.db, "owner").await;
+}
+
+fn app_state(data: &Path) -> AppState {
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = data.to_path_buf();
+    cfg.db_path = data.join("harness.db");
+    cfg.auth_token = ROOT.into();
+    AppState {
+        db: Database::open(&cfg.db_path).unwrap(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, ROOT).unwrap(),
+        config: cfg,
+        vault: crate::providers::SecretVault::with_backend(Arc::new(
+            crate::providers::keychain::MemoryFallbackKeychain::default(),
+        )),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+    }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {token}"));
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+const ROUTES: [(&str, &str); 5] = [
+    ("GET", "/engine-host"),
+    ("GET", "/engine-host/options"),
+    ("POST", "/engine-host/start"),
+    ("POST", "/engine-host/restart"),
+    ("POST", "/engine-host/stop"),
+];
+
+#[tokio::test]
+async fn only_the_owner_can_use_the_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = app_state(dir.path());
+    let app = crate::api::build_router(state.clone());
+    assert_eq!(call(&app, "GET", "/api/engine-host", ROOT, None).await.0, StatusCode::OK);
+
+    let session = json!({ "session_id": "s1", "agent_id": "a1" });
+    let (code, agent) = call(&app, "POST", "/api/principals/agents", ROOT, Some(session)).await;
+    assert!(code.is_success(), "{agent}");
+    let (code, phone) = call(&app, "POST", "/api/principals/devices", ROOT, Some(json!({ "name": "phone", "scopes": ["read_approvals"] }))).await;
+    assert!(code.is_success(), "{phone}");
+
+    let start = json!({ "program": "p", "model_id": "m" });
+    for token in [agent["token"].as_str().unwrap(), phone["token"].as_str().unwrap()] {
+        let caller = crate::principal::resolve(&state.db, ROOT, token);
+        for (method, path) in ROUTES {
+            let body = path.ends_with("start").then(|| start.clone());
+            let (code, _) = call(&app, method, &format!("/api{path}"), token, body.clone()).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{method} {path}");
+            // The handlers refuse on their own too, without the middleware.
+            if let Some(caller) = caller.clone() {
+                let bare = routes_with(host_for(dir.path(), Duration::from_secs(1)))
+                    .layer(Extension(caller))
+                    .with_state(state.clone());
+                let (code, _) = call(&bare, method, path, token, body).await;
+                assert_eq!(code, StatusCode::FORBIDDEN, "handler {method} {path}");
+            }
+        }
+    }
+}
