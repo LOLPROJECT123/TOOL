@@ -53,7 +53,7 @@ pub struct Finding {
     pub app_version: Option<String>,
     /// Recorded values only.
     pub detail: String,
-    /// The chat, for a saved message.
+    /// The chat the row belongs to, where it belongs to one.
     pub session_id: Option<String>,
     pub chat_title: Option<String>,
     /// What a regression case keeps. Not redacted yet, never serialized.
@@ -362,20 +362,24 @@ fn trials(db: &Database, limits: Limits, s: &mut Scan) -> Result<()> {
 }
 
 fn audit(db: &Database, limits: Limits, s: &mut Scan) -> Result<()> {
-    type Row = (String, String, String, String, String, String);
+    // The last two are the chat's id and title, both NULL for a row written
+    // under an internal id.
+    type Row = (String, String, String, String, String, String, Option<String>, Option<String>);
     let mut rows: Vec<Row> = read_only(db, |c| {
         Ok(c.prepare(
-            "SELECT id, tool_name, outcome, sandbox_mode, substr(command_or_args, 1, 4096), created_at
-             FROM audit_log ORDER BY rowid DESC LIMIT ?1",
+            "SELECT a.id, a.tool_name, a.outcome, a.sandbox_mode, substr(a.command_or_args, 1, 4096), a.created_at,
+                    ss.id, ss.title
+             FROM audit_log a LEFT JOIN sessions ss ON ss.id = a.session_id
+             ORDER BY a.rowid DESC LIMIT ?1",
         )?
         .query_map([limits.rows as i64 + 1], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
     })?;
     limit(&mut rows, limits.rows, "audit rows", s);
     let mut lost = 0;
-    for (id, tool, outcome, mode, command, at) in rows {
+    for (id, tool, outcome, mode, command, at, session, title) in rows {
         if outcome == "gatelog_unrecorded" {
             lost += 1;
         }
@@ -387,8 +391,8 @@ fn audit(db: &Database, limits: Limits, s: &mut Scan) -> Result<()> {
             at,
             app_version: None,
             detail: format!("tool={} outcome={}", clip(&tool, 40), clip(&outcome, 40)),
-            session_id: None,
-            chat_title: None,
+            session_id: session,
+            chat_title: title.map(|t| clip(&redact_persisted(&t), 120)),
             source: serde_json::json!({ "tool": tool, "outcome": outcome, "sandbox_mode": mode, "command": command }),
         });
     }

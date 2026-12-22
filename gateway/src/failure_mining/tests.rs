@@ -924,3 +924,49 @@ async fn agents_helpers_and_phones_get_403() {
         assert_ne!(st, StatusCode::FORBIDDEN);
     }
 }
+
+#[test]
+fn an_audit_finding_names_its_chat_only_when_the_row_belongs_to_one() {
+    let e = env();
+    let chat = session(&e);
+    for id in [chat.as_str(), "benchmark"] {
+        e.db.record_audit(id, "owner", "file_read", "f", "ReadOnly", None, None, "error", "r").unwrap();
+    }
+    let r = report(&e);
+    let mut got: Vec<(Option<&str>, Option<&str>)> =
+        r.findings.iter().map(|f| (f.session_id.as_deref(), f.chat_title.as_deref())).collect();
+    got.sort();
+    assert_eq!(got, [(None, None), (Some(chat.as_str()), Some("s"))]);
+    let named = r.findings.iter().find(|f| f.session_id.is_some()).unwrap();
+    let d = cases::draft(&e.db, "audit_log", &named.row_id, "tool_error").unwrap().unwrap();
+    assert_eq!(d.session_id.as_deref(), Some(chat.as_str()));
+}
+
+/// Each source table is covered by a view that has rows only while writing is
+/// turned off, so a source read any other way finds nothing.
+#[test]
+fn every_source_is_read_under_the_read_only_hold() {
+    let e = env();
+    let chat = session(&e);
+    store::insert_run(&e.db, "eval_h", 1, &json!({})).unwrap();
+    store::insert_trial(&e.db, "eval_h", &failed_trial(&tasks::tasks().remove(0), "x"), 0).unwrap();
+    store::finish_run(&e.db, "eval_h", "stopped_token_limit", None, 0, &[]).unwrap();
+    e.db.record_audit(&chat, "owner", "file_read", "f", "ReadOnly", None, None, "error", "r").unwrap();
+    e.db.append_event(&chat, "assistant", "m", "message", json!({ "text": "" }), false).unwrap();
+    e.db.with_conn(|c| {
+        for table in ["eval_runs", "eval_trials", "audit_log", "events"] {
+            c.execute_batch(&format!(
+                "CREATE TEMP VIEW {table} AS SELECT rowid AS rowid, * FROM main.{table}
+                 WHERE (SELECT query_only FROM pragma_query_only) = 1"
+            ))?;
+            let seen: i64 = c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(seen, 0, "{table}");
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (found, _) = finder::scan_all(&e.db, Limits::default()).unwrap();
+    let mut tables: Vec<&str> = found.iter().map(|f| f.table).collect();
+    tables.sort_unstable();
+    assert_eq!(tables, ["audit_log", "eval_runs", "eval_trials", "events"]);
+}

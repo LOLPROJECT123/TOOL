@@ -136,7 +136,7 @@ export function FailuresPanel() {
         body: JSON.stringify({ table: finding.table, row_id: finding.row_id, type_id: finding.type_id, digest }),
       });
       if (!res.ok) return setError(await errorText(res));
-      setOpen(null);
+      close();
       setNotice('Saved as a regression case. It stays on this computer.');
       await load();
     } catch {

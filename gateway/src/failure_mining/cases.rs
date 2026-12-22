@@ -45,7 +45,7 @@ pub struct Draft {
     pub origin_id: String,
     pub origin_at: String,
     pub app_version: Option<String>,
-    /// The chat, for a saved message.
+    /// The chat the row belongs to, where it belongs to one.
     pub session_id: Option<String>,
     pub expected: String,
     pub input: Value,

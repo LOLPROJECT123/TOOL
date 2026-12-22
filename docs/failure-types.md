@@ -24,8 +24,9 @@ It is on the Eval Arena screen.
 
 The scan only reads. Each finding names its table, row id, time and, for eval
 runs and trials, the app version. A trial has no time of its own, so it shows
-when its run started. Audit and chat rows do not record a version. A chat
-finding names its chat. Each type lists at most its newest 200 rows, and the
+when its run started. Audit and chat rows do not record a version. A finding
+from the audit log or a saved message names its chat when the row belongs to
+one. Each type lists at most its newest 200 rows, and the
 counts cover every row read.
 
 ## Failure types
