@@ -6,7 +6,6 @@ use crate::agents::sessions::{
     is_terminal_event, session_status, Attachment, CancelOutcome, Cursor, Frame, RunHub,
     RunSnapshot, RunState,
 };
-use crate::benchmark::{run_matched_budget_benchmark, BenchmarkRequest};
 use crate::blackboard::{BlackboardState, CreateInviteReq, EditBoardReq};
 use crate::config::GatewayConfig;
 use crate::db::{Database, UsageRecord};
@@ -45,7 +44,7 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 mod cascade;
-mod code_verify;
+pub(crate) mod code_verify;
 mod context;
 #[cfg(test)]
 mod context_tests;
@@ -155,14 +154,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/events/{id}/pin", post(pin_event))
         .route("/usage", get(list_usage))
         .route("/usage/budgets", get(get_usage_budgets))
-        // Phase 2: Auto-router, Cross-provider teams, Matched-budget benchmark
+        // Eval arena (#42): measured runs and same-model A/B, owner only.
+        .merge(crate::benchmark::routes::routes())
+        // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
         .route("/router/decisions", get(list_router_decisions))
         .route("/teams/run", post(teams_run))
         .route("/teams/runs", get(list_teams_runs))
-        .route("/benchmark/run", post(benchmark_run))
-        .route("/benchmark/runs", get(list_benchmark_runs))
         // Phase 3: Tool sandbox, exec approvals, audit log, egress verification, high-stakes policy
         .route("/sandbox/exec", post(sandbox_exec))
         .route("/approvals", get(list_approvals))
@@ -1976,7 +1975,7 @@ async fn get_usage_budgets(State(state): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(crate::spend::budget_rows(&state.db))).into_response()
 }
 
-// ---------- Phase 2 Handlers: Auto-Router, Teams, Benchmark ----------
+// ---------- Phase 2 Handlers: Auto-Router, Teams ----------
 
 #[derive(Debug, Deserialize)]
 struct RouterApiReq {
@@ -2114,44 +2113,6 @@ async fn teams_run(
 
 async fn list_teams_runs(State(state): State<AppState>) -> impl IntoResponse {
     match state.db.list_team_runs() {
-        Ok(list) => Json(list).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
-async fn benchmark_run(
-    State(state): State<AppState>,
-    principal: crate::principal::Principal,
-    Json(mut req): Json<BenchmarkRequest>,
-) -> impl IntoResponse {
-    req.privacy_class = Some(crate::privacy::effective(
-        &state.db,
-        &[req.privacy_class.as_deref().unwrap_or("local_only")],
-    ));
-    if let Some(refusal) = model_integrity_refusal(&state, "benchmark_run", &[req.model_id.as_deref().unwrap_or("")]) {
-        return refusal;
-    }
-    let limits = match crate::spend::RunLimits::from_env() {
-        Ok(l) => l,
-        Err(e) => return spend_refusal(&e),
-    };
-    let gate = crate::benchmark::SpendGate { db: &state.db, principal: principal.label(), limits };
-    match run_matched_budget_benchmark(&req, &state.vault, &gate).await {
-        Ok(rep) => {
-            let payload = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
-            let _ = state.db.save_benchmark_run(&rep.id, &rep.suite, &payload);
-            Json(rep).into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn list_benchmark_runs(State(state): State<AppState>) -> impl IntoResponse {
-    match state.db.list_benchmark_runs() {
         Ok(list) => Json(list).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }

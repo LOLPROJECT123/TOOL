@@ -75,31 +75,6 @@ interface TeamResult {
   token_multiplier_vs_solo: number;
 }
 
-interface BenchmarkRow {
-  task_type: string;
-  strategy: string;
-  accuracy: number;
-  verifier_passed: boolean;
-  total_tokens: number;
-  tok_per_sec: number;
-  wall_clock_ms: number;
-  /** null: no call in this row reported cache use (#68). */
-  cache_hit_rate: number | null;
-  est_cost_usd: number;
-  pareto_efficient: boolean;
-  notes: string;
-}
-
-interface BenchmarkReport {
-  id: string;
-  suite: string;
-  provider: string;
-  model_id: string;
-  matched_token_budget: number;
-  rows: BenchmarkRow[];
-  recommendation_plain_language: string;
-}
-
 export function TeamsAndRouterView() {
   // Auto-Router state
   const [routePrompt, setRoutePrompt] = useState(
@@ -461,100 +436,6 @@ export function TeamsAndRouterView() {
             </div>
           )}
         </div>
-      </div>
-    </div>
-  );
-}
-
-export function EvalArenaView() {
-  const [report, setReport] = useState<BenchmarkReport | null>(null);
-  const [running, setRunning] = useState(false);
-
-  const runBenchmark = async () => {
-    setRunning(true);
-    try {
-      const res = await fetch('/api/benchmark/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: 'local_builtin',
-          model_id: 'qwen3-4b-local',
-          privacy_class: 'local_only',
-          matched_token_budget: 1200,
-        }),
-      });
-      if (res.ok) setReport(await res.json());
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  return (
-    <div className="content-scroll">
-      <div className="container-wide">
-        <section className="summary-banner">
-          <div>
-            <h2>Matched-Budget Eval Arena (Coding + Extraction)</h2>
-            <p>
-              Measures Solo, Vote (Self-Consistency), Debate (Proposer-Critic-Revise), and Cascade on your hardware with deterministic verifiers, reporting accuracy, tokens, tok/s, latency, cache hit %, and cost — so strategy defaults are backed by evidence, not assumptions.
-            </p>
-          </div>
-          <button id="run-bench-btn" className="btn primary" onClick={runBenchmark} disabled={running}>
-            {running ? 'Benchmarking…' : 'Run Matched-Budget Benchmark'}
-          </button>
-        </section>
-
-        {report && (
-          <div className="card">
-            <div className="card-header">
-              <h3 className="card-title">
-                Benchmark Results ({report.provider}:{report.model_id})
-              </h3>
-              <span className="badge local">Budget: {report.matched_token_budget} tok</span>
-            </div>
-            <p style={{ margin: '0 0 14px', fontSize: 13.5, color: 'var(--text-secondary)' }}>
-              {report.recommendation_plain_language}
-            </p>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Task</th>
-                  <th>Strategy</th>
-                  <th>Accuracy</th>
-                  <th>Verifier</th>
-                  <th>Tokens</th>
-                  <th>Speed</th>
-                  <th>Latency</th>
-                  <th>Cache %</th>
-                  <th>Pareto</th>
-                </tr>
-              </thead>
-              <tbody>
-                {report.rows.map((r, i) => (
-                  <tr key={i}>
-                    <td>{r.task_type}</td>
-                    <td className="mono">{r.strategy}</td>
-                    <td className="mono">{Math.round(r.accuracy * 100)}%</td>
-                    <td>
-                      <span className={`badge ${r.verifier_passed ? 'local' : 'warn'}`}>
-                        {r.verifier_passed ? 'PASS' : 'FAIL'}
-                      </span>
-                    </td>
-                    <td className="mono">{r.total_tokens}</td>
-                    <td className="mono">{r.tok_per_sec} tok/s</td>
-                    <td className="mono">{r.wall_clock_ms} ms</td>
-                    <td className="mono">{r.cache_hit_rate == null ? 'not reported' : `${Math.round(r.cache_hit_rate * 100)}%`}</td>
-                    <td>
-                      <span className={`badge ${r.pareto_efficient ? 'local' : ''}`}>
-                        {r.pareto_efficient ? 'Optimal' : 'Dominated'}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
       </div>
     </div>
   );

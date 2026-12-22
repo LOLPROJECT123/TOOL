@@ -1,0 +1,1021 @@
+//! Eval arena tests (#42). The model is a loopback HTTP server reached
+//! through the normal provider paths, so spend, privacy and integrity gates
+//! really run. Nothing leaves the computer and coding replies are judged by a
+//! fake verifier, so results do not depend on Python or a sandbox.
+
+use super::grade::{grade, Outcome};
+use super::plan::{self, RunRequest, BUILTIN_REFUSAL};
+use super::runner;
+use super::stats;
+use super::store;
+use super::tasks::{self, Grader, Task};
+use super::{CodeVerdict, Verifier};
+use crate::api::AppState;
+use crate::db::Database;
+use crate::principal::Principal;
+use crate::providers::SecretVault;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::{Extension, Router};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
+
+const ROOT: &str = "rootEVALtoken0123456789abcdef0123456789ab";
+
+struct Env {
+    dir: tempfile::TempDir,
+    db: Database,
+    vault: SecretVault,
+    state: AppState,
+    app: Router,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.db_path = dir.path().join("harness.db");
+    cfg.auth_token = ROOT.into();
+    let vault = SecretVault::with_backend(Arc::new(crate::providers::keychain::MemoryFallbackKeychain::default()));
+    vault.set_key("openai", "sk-test-not-real".into());
+    vault.set_key("openai_compat", "sk-test-not-real".into());
+    let state = AppState {
+        db: Database::open(&cfg.db_path).unwrap(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, ROOT).unwrap(),
+        config: cfg,
+        vault: vault.clone(),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+    };
+    Env { dir, db: state.db.clone(), vault, app: crate::api::build_router(state.clone()), state }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {}", token));
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+// ---------------------------------------------------------------------------
+// The fake model
+// ---------------------------------------------------------------------------
+
+struct Reply {
+    status: u16,
+    content: String,
+    /// (prompt, completion, cached) tokens; `None` reports no usage.
+    usage: Option<(i64, i64, Option<i64>)>,
+}
+
+fn ok(content: impl Into<String>) -> Reply {
+    Reply { status: 200, content: content.into(), usage: Some((100, 10, None)) }
+}
+
+type Responder = Arc<dyn Fn(&Value) -> Reply + Send + Sync>;
+
+#[derive(Clone)]
+struct Mock {
+    url: String,
+    bodies: Arc<Mutex<Vec<Value>>>,
+    /// One permit per answered request.
+    gate: Arc<Semaphore>,
+}
+
+impl Mock {
+    fn hits(&self) -> usize {
+        self.bodies.lock().unwrap().len()
+    }
+}
+
+const OPEN: usize = 1_000_000;
+
+async fn mock(permits: usize, respond: Responder) -> Mock {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let m = Mock { url, bodies: Arc::default(), gate: Arc::new(Semaphore::new(permits)) };
+    let (bodies, gate) = (m.bodies.clone(), m.gate.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let (bodies, gate, respond) = (bodies.clone(), gate.clone(), respond.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let body = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    if buf.len() >= split + 4 + len {
+                        break serde_json::from_slice::<Value>(&buf[split + 4..split + 4 + len]).unwrap_or(Value::Null);
+                    }
+                };
+                bodies.lock().unwrap().push(body.clone());
+                gate.acquire().await.unwrap().forget();
+                let r = respond(&body);
+                let mut out = json!({ "choices": [ { "message": { "role": "assistant", "content": r.content } } ] });
+                if let Some((input, output, cached)) = r.usage {
+                    out["usage"] = json!({ "prompt_tokens": input, "completion_tokens": output });
+                    if let Some(c) = cached {
+                        out["usage"]["prompt_tokens_details"] = json!({ "cached_tokens": c });
+                    }
+                }
+                if r.status != 200 {
+                    out = json!({ "error": { "message": "boom" } });
+                }
+                let out = out.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    r.status,
+                    out.len(),
+                    out
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    m
+}
+
+fn last_message(body: &Value) -> &str {
+    body["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or("")
+}
+
+fn task_of(body: &Value) -> Task {
+    let text = last_message(body);
+    tasks::tasks().into_iter().find(|t| text.contains(&t.prompt)).expect("a task prompt")
+}
+
+/// A correct reply for each task.
+fn right(t: &Task) -> String {
+    match t.grader {
+        Grader::Json(v) => v.to_string(),
+        Grader::Final(v) => format!("Working it out.\nFINAL: {v}"),
+        Grader::Exact(v) => v.to_string(),
+        Grader::Evidence { answer, source } => {
+            let quote = match t.id {
+                "ev-01" => "From that date the building closes at 6 pm on weekdays.",
+                "ev-02" => "The status light blinks amber when power is low.",
+                "ev-03" => "It found errors in 17 of them",
+                _ => "Hotfixes may go out on any day but need two approvals.",
+            };
+            assert!(source.contains(quote));
+            json!({ "answer": answer, "evidence": quote }).to_string()
+        }
+        Grader::Tool { tool, args } => format!(r#"{{"tool":"{tool}","arguments":{args}}}"#),
+        Grader::Code { .. } => "```python\ndef f():\n    pass  # good\n```".into(),
+    }
+}
+
+/// Well formed and wrong.
+fn wrong(t: &Task) -> String {
+    match t.grader {
+        Grader::Json(_) => r#"{"nope":1}"#.into(),
+        Grader::Final(_) => "FINAL: 999999".into(),
+        Grader::Exact(_) => "something else".into(),
+        Grader::Evidence { source, .. } => {
+            json!({ "answer": "999999", "evidence": source.split('.').next().unwrap() }).to_string()
+        }
+        Grader::Tool { .. } => r#"{"tool":"read","arguments":{"path":"nope.txt"}}"#.into(),
+        Grader::Code { .. } => "```python\ndef f():\n    pass\n```".into(),
+    }
+}
+
+fn verifier() -> Verifier {
+    Arc::new(|code: String, _tests: String| {
+        Box::pin(async move {
+            if code.contains("# unverifiable") {
+                CodeVerdict::NotVerified
+            } else if code.contains("# good") {
+                CodeVerdict::Passed
+            } else {
+                CodeVerdict::Failed
+            }
+        })
+    })
+}
+
+/// A request for a llama.cpp engine at the fake server, comparing
+/// temperature, one trial.
+fn local(m: &Mock) -> Value {
+    json!({ "provider": "llamacpp", "model_id": "fake-model", "endpoint": m.url,
+            "a": {}, "b": { "temperature": 0.9 }, "trials": 1 })
+}
+
+fn build(e: &Env, req: &Value) -> Result<plan::Plan, plan::Refused> {
+    plan::build(&e.db, &e.vault, &serde_json::from_value::<RunRequest>(req.clone()).expect("request shape"))
+}
+
+async fn start(e: &Env, req: &Value) -> (String, tokio::task::JoinHandle<()>) {
+    let plan = build(e, req).unwrap_or_else(|r| panic!("refused: {}", r.1));
+    runner::launch(&e.db, &e.vault, plan, "owner", verifier()).unwrap()
+}
+
+async fn finished(e: &Env, req: &Value) -> Value {
+    let (id, job) = start(e, req).await;
+    job.await.unwrap();
+    detail(e, &id).await
+}
+
+async fn detail(e: &Env, id: &str) -> Value {
+    let (st, v) = call(&e.app, "GET", &format!("/api/benchmark/runs/{id}"), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn arm<'a>(run: &'a Value, i: usize) -> &'a Value {
+    &run["results"]["arms"][i]
+}
+
+// ---------------------------------------------------------------------------
+// The task set and graders
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_task_set_is_large_enough_and_locked() {
+    let all = tasks::tasks();
+    assert!(all.len() >= 20, "{}", all.len());
+    for category in ["extraction", "reasoning", "format", "evidence", "tool_call", "code"] {
+        assert!(all.iter().filter(|t| t.category == category).count() >= 3, "{category}");
+    }
+    let mut ids: Vec<&str> = all.iter().map(|t| t.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), all.len(), "task ids must be unique");
+    // Changing a prompt, an expected answer or a grader needs a new
+    // SUITE_VERSION (or GRADER_VERSION) and then a new pin here.
+    assert_eq!(
+        (tasks::SUITE_VERSION, tasks::GRADER_VERSION, tasks::suite_hash().as_str()),
+        (1, 1, SUITE_PIN)
+    );
+    let mut changed = tasks::tasks();
+    changed[0].grader = Grader::Json("{}");
+    assert_ne!(tasks::hash_tasks(1, 1, &changed), SUITE_PIN);
+}
+
+const SUITE_PIN: &str = "1841d64c54972d144c2ba5dc29b8ca5c7a98a9b598e3b75d65ba07a491515f66";
+
+#[test]
+fn prompts_never_carry_the_expected_reply() {
+    for t in tasks::tasks() {
+        // Answers that are data in a source text are allowed there; the
+        // expected reply itself never is.
+        assert!(!t.prompt.contains(&right(&t)), "{}", t.id);
+        match t.grader {
+            Grader::Json(v) => assert!(!t.prompt.contains(v), "{}", t.id),
+            Grader::Exact(v) => assert!(!t.prompt.contains(v), "{}", t.id),
+            Grader::Final(v) => assert!(!t.prompt.contains(&format!("FINAL: {v}")), "{}", t.id),
+            Grader::Tool { args, .. } => assert!(!t.prompt.contains(args), "{}", t.id),
+            Grader::Code { tests } => assert!(tests.lines().all(|l| !t.prompt.contains(l)), "{}", t.id),
+            Grader::Evidence { .. } => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_right_reply_passes() {
+    let v = verifier();
+    for t in tasks::tasks() {
+        let passes = |reply: String| {
+            let (v, g) = (v.clone(), t.grader);
+            async move { grade(&g, &reply, &v).await.outcome == Outcome::Passed }
+        };
+        assert!(passes(right(&t)).await, "{}: the right reply", t.id);
+        let near: Vec<String> = match t.grader {
+            Grader::Json(x) => vec![
+                format!("Here you go: {x}"),
+                format!("{x}\n{x}"),
+                format!("[{x}]"),
+                x.replacen('{', r#"{"extra":1,"#, 1),
+                // A number sent as text, or a changed letter.
+                x.replace("194.4", "\"194.4\"").replace("4418", "\"4418\"").replace("B214", "B215")
+                    .replace("false", "\"false\"").replace(":3", ":\"3\""),
+            ],
+            Grader::Final(x) => vec![
+                x.to_string(),
+                format!("FINAL: {x}0"),
+                format!("FINAL: {x}."),
+                format!("FINAL: {x}\nOr maybe not."),
+                format!("FINAL: 1\nFINAL: {x}"),
+                format!("FINAL: yes, no, 13, 135, 90, Cole, 75, {x}"),
+            ],
+            Grader::Exact(x) => vec![format!("{x}!"), format!("Sure:\n{x}"), x.to_uppercase() + "x", format!("{x}\n{x}")],
+            Grader::Evidence { answer, source } => vec![
+                // Right answer, invented quote.
+                json!({ "answer": answer, "evidence": "The manual clearly states this value." }).to_string(),
+                // Right answer, trivial quote.
+                json!({ "answer": answer, "evidence": source.split_whitespace().next().unwrap() }).to_string(),
+                json!({ "answer": answer }).to_string(),
+                json!({ "answer": [answer], "evidence": source }).to_string(),
+                json!({ "answer": format!("{answer} or 5"), "evidence": source }).to_string(),
+            ],
+            Grader::Tool { tool, args } => vec![
+                format!("[{}]", right(&t)),
+                format!(r#"{{"tool":"write","arguments":{{"path":"a","content":"b"}}}}"#),
+                format!(r#"{{"tool":"{tool}","arguments":{}}}"#, args.replacen('}', r#","x":1}"#, 1)),
+                format!(r#"{{"tool":"{tool}","arguments":{{}}}}"#),
+                wrong(&t),
+            ],
+            Grader::Code { .. } => vec![
+                wrong(&t),
+                "def f():\n    pass  # good".into(),
+                format!("{}\n{}", right(&t), right(&t)),
+            ],
+        };
+        for reply in near {
+            assert!(!passes(reply.clone()).await, "{}: near miss passed: {reply}", t.id);
+        }
+        for reply in [String::new(), "   \n".into(), t.prompt.clone(), "return local def".into(), wrong(&t)] {
+            assert!(!passes(reply.clone()).await, "{}: passed: {reply}", t.id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn evidence_and_tool_failures_say_why() {
+    let v = verifier();
+    let all = tasks::tasks();
+    let ev = all.iter().find(|t| t.id == "ev-02").unwrap();
+    let invented = json!({ "answer": "amber", "evidence": "The light is amber when the cells are flat." }).to_string();
+    let g = grade(&ev.grader, &invented, &v).await;
+    assert_eq!(g.outcome, Outcome::Failed);
+    assert!(g.reason.contains("quote"), "{}", g.reason);
+    let tool = all.iter().find(|t| t.id == "tc-01").unwrap();
+    assert!(grade(&tool.grader, "read docs/setup.md", &v).await.malformed);
+    assert!(grade(&tool.grader, r#"{"tool":"delete_all","arguments":{}}"#, &v).await.malformed);
+    let other = grade(&tool.grader, r#"{"tool":"bash","arguments":{"command":"cat docs/setup.md"}}"#, &v).await;
+    assert!(!other.malformed && other.outcome == Outcome::Failed);
+    let code = all.iter().find(|t| t.id == "cd-01").unwrap();
+    let g = grade(&code.grader, "```python\n# unverifiable\n```", &v).await;
+    assert_eq!(g.outcome, Outcome::NotGraded);
+    // No reason holds an expected answer.
+    for t in &all {
+        let g = grade(&t.grader, &wrong(t), &v).await;
+        assert!(!g.reason.contains(&right(t)), "{}", g.reason);
+    }
+}
+
+#[test]
+fn voting_compares_parsed_answers_not_text() {
+    let t = tasks::tasks().into_iter().find(|t| t.id == "rs-01").unwrap();
+    let samples = vec!["long text a\nFINAL: 12".to_string(), "b\nFINAL: 13".into(), "c\nFINAL: 13".into()];
+    assert_eq!(runner::vote(&t, samples), "b\nFINAL: 13");
+}
+
+#[test]
+fn bootstrap_is_reproducible() {
+    let d = [1.0, 0.0, 0.0, -1.0, 1.0, 1.0, 0.0, 0.5];
+    assert_eq!(stats::bootstrap(&d, 42), stats::bootstrap(&d, 42));
+    let (lo, hi) = stats::bootstrap(&d, 42);
+    assert!(lo <= 0.3125 && 0.3125 <= hi && lo < hi);
+    assert_eq!(stats::bootstrap(&[1.0; 8], 42), (1.0, 1.0));
+    assert_eq!(stats::bootstrap(&[0.0; 8], 42), (0.0, 0.0));
+}
+
+// ---------------------------------------------------------------------------
+// Runs
+// ---------------------------------------------------------------------------
+
+/// Arm A (temperature 0.2) misses the reasoning tasks, errors on fm-04 and
+/// replies with unrunnable code on cd-03. Arm B is right everywhere.
+fn numbers_responder() -> Responder {
+    Arc::new(|body: &Value| {
+        let t = task_of(body);
+        let b = body["temperature"].as_f64().unwrap() > 0.5;
+        if t.id == "cd-03" {
+            return ok("```python\n# unverifiable\n```");
+        }
+        if !b && t.id == "fm-04" {
+            return Reply { status: 500, content: String::new(), usage: None };
+        }
+        let text = if !b && t.category == "reasoning" { wrong(&t) } else { right(&t) };
+        let mut r = ok(text);
+        if !b {
+            r.usage = Some((100, 10, Some(40)));
+        }
+        r
+    })
+}
+
+#[tokio::test]
+async fn a_full_run_with_known_replies_gives_exactly_these_numbers() {
+    let e = env();
+    let m = mock(OPEN, numbers_responder()).await;
+    let model = "evaltest-numbers";
+    crate::providers::set_test_base_url(model, Some(m.url.clone()));
+    crate::spend::prices::upsert(
+        &e.db,
+        crate::spend::prices::PriceRow {
+            provider: "openai".into(),
+            model_pattern: model.into(),
+            match_kind: "exact".into(),
+            input_per_m: 10.0,
+            output_per_m: 100.0,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+            source: "test".into(),
+            effective_from: "2026-01-01".into(),
+            expires_on: "2099-01-01".into(),
+        },
+    )
+    .unwrap();
+    let req = json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok",
+                      "a": {}, "b": { "temperature": 0.9 }, "trials": 2 });
+    let (st, est) = call(&e.app, "POST", "/api/benchmark/estimate", ROOT, Some(req.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{est}");
+    assert_eq!(est["max_calls"], 100);
+    assert!(est["max_usd"].as_f64().unwrap() > 0.0, "{est}");
+    assert_eq!(m.hits(), 0, "an estimate calls nothing");
+
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "done", "{run}");
+    assert_eq!(m.hits(), 100);
+    let (a, b) = (arm(&run, 0), arm(&run, 1));
+    // 25 tasks, 2 trials: A fails 6 reasoning tasks, errors on 1, cannot run 1.
+    for (got, want) in [(a, [34, 46, 2, 2]), (b, [48, 48, 2, 0])] {
+        let seen = [&got["solved"], &got["graded"], &got["not_graded"], &got["errors"]].map(|v| v.as_i64().unwrap());
+        assert_eq!(seen, want, "{got}");
+        assert_eq!(got["trials"], 50);
+    }
+    assert_eq!(a["solve_rate"].as_f64().unwrap(), 34.0 / 46.0);
+    assert_eq!(b["solve_rate"].as_f64().unwrap(), 1.0);
+    // B: every call reported 100 in and 10 out.
+    assert_eq!(b["total_tokens"], 50 * 110);
+    assert_eq!(b["tokens_per_task"].as_f64().unwrap(), 110.0);
+    // A: 48 answered calls, plus the 2 errored ones at their upper bound.
+    assert!(a["total_tokens"].as_i64().unwrap() > 48 * 110 + 2 * 1024, "{a}");
+    assert_eq!(a["usage_not_reported"], 2);
+    // $0.002 per answered call; errored calls keep their reservation.
+    let total_a = a["total_cost_usd"].as_f64().unwrap();
+    let total_b = b["total_cost_usd"].as_f64().unwrap();
+    assert!((total_b - 0.1).abs() < 1e-9, "{total_b}");
+    assert!(total_a > 48.0 * 0.002 + 2.0 * 0.1, "errored trials are costed: {total_a}");
+    assert!((a["cost_per_solved_usd"].as_f64().unwrap() - total_a / 34.0).abs() < 1e-12);
+    assert!((b["cost_per_solved_usd"].as_f64().unwrap() - total_b / 48.0).abs() < 1e-12);
+    assert_eq!(a["cache_hit_rate"].as_f64().unwrap(), 0.4);
+    assert!(b["cache_hit_rate"].is_null(), "not reported is not 0: {b}");
+
+    let c = &run["results"]["comparison"];
+    // fm-04 (errored in A) and cd-03 (not run) are not compared.
+    assert_eq!(c["tasks"], 23, "{c}");
+    assert_eq!(c["difference"].as_f64().unwrap(), 6.0 / 23.0);
+    assert_eq!((c["fail_to_pass"].as_i64(), c["pass_to_fail"].as_i64()), (Some(6), Some(0)));
+    assert_eq!(c["verdict"], "b", "{c}");
+    let sentence = c["sentence"].as_str().unwrap();
+    assert!(sentence.contains("23 tasks, 2 trials") && sentence.contains("2 trials ended in an error"), "{sentence}");
+    assert!(run["results"]["skill_overhead_tokens"].is_null());
+    assert_eq!(run["provenance"]["endpoint_kind"], "third_party");
+    assert_eq!(run["provenance"]["suite_hash"], SUITE_PIN);
+    let shown = run.to_string();
+    assert!(!shown.contains("sk-test-not-real") && !shown.contains(&m.url), "no key or address is stored");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn an_echo_or_filler_model_solves_nothing() {
+    for filler in [false, true] {
+        let e = env();
+        let respond: Responder = Arc::new(move |body: &Value| {
+            ok(if filler { "return local def".to_string() } else { last_message(body).to_string() })
+        });
+        let m = mock(OPEN, respond).await;
+        let run = finished(&e, &local(&m)).await;
+        assert_eq!(run["status"], "done", "{run}");
+        for i in 0..2 {
+            assert_eq!(arm(&run, i)["solved"], 0, "{}", arm(&run, i));
+            assert!(arm(&run, i)["cost_per_solved_usd"].is_null(), "none solved, no division");
+            assert_eq!(arm(&run, i)["total_cost_usd"].as_f64(), Some(0.0));
+        }
+        assert_eq!(run["results"]["comparison"]["verdict"], "unclear");
+        assert!(run["results"]["comparison"]["sentence"].as_str().unwrap().starts_with("No clear difference"));
+    }
+}
+
+#[tokio::test]
+async fn built_in_labels_are_refused_as_not_a_model() {
+    let e = env();
+    for provider in ["local_builtin", "mlx", "echo", ""] {
+        let req = json!({ "provider": provider, "model_id": "qwen3-4b-local", "a": {}, "b": { "strategy": "vote" } });
+        for route in ["estimate", "run"] {
+            let (st, v) = call(&e.app, "POST", &format!("/api/benchmark/{route}"), ROOT, Some(req.clone())).await;
+            assert_eq!((st, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some(BUILTIN_REFUSAL)), "{provider}");
+        }
+    }
+    assert!(store::list_runs(&e.db).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn arm_b_changes_exactly_one_setting() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let with = |a: Value, b: Value| {
+        let mut r = local(&m);
+        r["a"] = a;
+        r["b"] = b;
+        r
+    };
+    for (a, b, needle) in [
+        (json!({}), json!({ "strategy": "vote", "temperature": 0.9 }), "only one setting"),
+        (json!({ "temperature": 0.5 }), json!({ "strategy": "vote" }), "only one setting"),
+        (json!({}), json!({}), "same as arm A"),
+        (json!({}), json!({ "max_tokens": 100 }), "512"),
+        (json!({}), json!({ "temperature": 3.0 }), "0 to 2"),
+        (json!({}), json!({ "strategy": "swarm" }), "Strategy"),
+        (json!({ "skill": "x" }), json!({ "skill": "y" }), "switched off"),
+    ] {
+        let err = build(&e, &with(a.clone(), b.clone())).unwrap_err().1;
+        assert!(err.contains(needle), "{a} {b}: {err}");
+    }
+    // A second model, or any unknown setting, cannot be smuggled in.
+    for b in [json!({ "strategy": "vote", "model_id": "other" }), json!({ "provider": "openai" })] {
+        let (st, _) = call(&e.app, "POST", "/api/benchmark/run", ROOT, Some(with(json!({}), b))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let claude = json!({ "provider": "claude", "model_id": "claude-x", "privacy_class": "api_ok",
+                         "a": {}, "b": { "temperature": 0.9 } });
+    e.vault.set_key("claude", "sk-test-not-real".into());
+    assert!(build(&e, &claude).unwrap_err().1.contains("temperature"));
+    let mut huge = local(&m);
+    huge["token_cap"] = json!(10_000_000);
+    assert_eq!(build(&e, &huge).unwrap().token_cap, plan::MAX_TOKEN_CAP, "a caller cannot raise the cap");
+    for trials in [0, 6] {
+        let mut r = local(&m);
+        r["trials"] = json!(trials);
+        assert!(build(&e, &r).is_err());
+    }
+    let mut r = local(&m);
+    r.as_object_mut().unwrap().remove("trials");
+    assert_eq!(build(&e, &r).unwrap().trials, 3);
+    assert_eq!(m.hits(), 0);
+}
+
+#[tokio::test]
+async fn all_four_strategies_run_for_real() {
+    // Replaces the Phase 2 acceptance test, which checked the built-in echo.
+    for (strategy, calls_b) in [("vote", 3), ("debate", 3), ("cascade", 1)] {
+        let e = env();
+        let m = mock(OPEN, Arc::new(|b: &Value| ok(right(&task_of(b))))).await;
+        let mut req = local(&m);
+        req["b"] = json!({ "strategy": strategy });
+        let run = finished(&e, &req).await;
+        assert_eq!(run["status"], "done", "{run}");
+        assert_eq!(m.hits(), 25 * (1 + calls_b), "{strategy}");
+        assert_eq!(arm(&run, 1)["solved"], 25, "{strategy}: {}", arm(&run, 1));
+        assert_eq!(arm(&run, 1)["total_tokens"], 25 * calls_b * 110);
+    }
+}
+
+#[tokio::test]
+async fn cascade_retries_on_a_visible_fault_only_never_on_a_wrong_answer() {
+    let cascade = |m: &Mock| {
+        let mut r = local(m);
+        r["b"] = json!({ "strategy": "cascade" });
+        r
+    };
+    let e = env();
+    let m = mock(OPEN, Arc::new(|b: &Value| ok(wrong(&task_of(b))))).await;
+    let run = finished(&e, &cascade(&m)).await;
+    assert_eq!(arm(&run, 1)["solved"], 0);
+    assert_eq!(m.hits(), 50, "a well-formed wrong answer gets no second try");
+
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok(""))).await;
+    let run = finished(&e, &cascade(&m)).await;
+    assert_eq!(run["status"], "done", "{run}");
+    assert_eq!(m.hits(), 25 + 50, "an unreadable reply is tried once more");
+}
+
+#[tokio::test]
+async fn unreported_usage_counts_as_an_upper_bound() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| Reply { status: 200, content: "x".into(), usage: None })).await;
+    let run = finished(&e, &local(&m)).await;
+    let a = arm(&run, 0);
+    assert_eq!(a["usage_not_reported"], 25);
+    assert!(a["total_tokens"].as_i64().unwrap() > 25 * 1024, "{a}");
+    assert!(a["cache_hit_rate"].is_null());
+}
+
+#[tokio::test]
+async fn the_token_cap_stops_before_the_call_that_could_pass_it() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| Reply { status: 200, content: "x".into(), usage: Some((1000, 1000, None)) })).await;
+    let mut req = local(&m);
+    req["token_cap"] = json!(5000);
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "stopped_token_limit", "{run}");
+    assert_eq!(m.hits(), 2, "4000 used; a third call could pass 5000");
+    assert_eq!(run["tokens_used"], 4000);
+    assert!(run["message"].as_str().unwrap().starts_with("Stopped at the token limit"), "{run}");
+    assert_eq!(run["results"]["comparison"]["verdict"], "none");
+}
+
+#[tokio::test]
+async fn a_spend_refusal_stops_the_run_with_its_message() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let model = "evaltest-noprice";
+    crate::providers::set_test_base_url(model, Some(m.url.clone()));
+    let req = json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok",
+                      "a": {}, "b": { "temperature": 0.9 }, "trials": 1 });
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "stopped_spend", "{run}");
+    assert!(run["message"].as_str().unwrap().contains("No price"), "{run}");
+    assert_eq!((m.hits(), run["done_trials"].as_i64()), (0, Some(0)));
+    let (_, est) = call(&e.app, "POST", "/api/benchmark/estimate", ROOT, Some(req)).await;
+    assert!(est["max_usd"].is_null(), "price unknown: {est}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn local_only_switched_on_mid_run_stops_further_calls() {
+    let e = env();
+    let db = e.db.clone();
+    let respond: Responder = Arc::new(move |_: &Value| {
+        db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": true }), true).unwrap();
+        ok("x")
+    });
+    let m = mock(OPEN, respond).await;
+    let mut req = local(&m);
+    req["provider"] = json!("openai_compat");
+    // Under Local Only this provider is refused before anything is sent.
+    assert_eq!(build(&e, &req).unwrap_err().0, StatusCode::FORBIDDEN);
+    req["privacy_class"] = json!("api_ok");
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "stopped_privacy", "{run}");
+    assert_eq!(m.hits(), 1, "nothing more was sent after the lock");
+    assert!(run["message"].as_str().unwrap().contains("Local Only"));
+}
+
+#[tokio::test]
+async fn cancel_stops_the_call_in_flight_and_only_one_run_goes_at_a_time() {
+    let e = env();
+    let m = mock(0, Arc::new(|_: &Value| ok("x"))).await;
+    let (id, job) = start(&e, &local(&m)).await;
+    until("the first call", || m.hits() == 1).await;
+    let (st, v) = call(&e.app, "POST", "/api/benchmark/run", ROOT, Some(local(&m))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("already going"));
+    let (_, status) = call(&e.app, "GET", &format!("/api/benchmark/runs/{id}/status"), ROOT, None).await;
+    assert_eq!((status["status"].as_str(), status["total_trials"].as_i64()), (Some("running"), Some(50)));
+    let (st, _) = call(&e.app, "POST", &format!("/api/benchmark/runs/{id}/cancel"), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), job).await.expect("cancel must not wait for the model").unwrap();
+    let run = detail(&e, &id).await;
+    assert_eq!(run["status"], "cancelled", "{run}");
+    assert_eq!(m.hits(), 1);
+    assert!(run["tokens_used"].as_i64().unwrap() > 1024, "the call that was sent is counted");
+    let (st, _) = call(&e.app, "POST", &format!("/api/benchmark/runs/{id}/cancel"), ROOT, None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let actions: Vec<String> = e
+        .db
+        .list_audit_log()
+        .unwrap()
+        .iter()
+        .filter(|a| a["session_id"] == "benchmark")
+        .map(|a| a["tool_name"].as_str().unwrap_or_default().to_string())
+        .collect();
+    for action in ["eval_start", "eval_cancel", "eval_finish"] {
+        assert!(actions.iter().any(|a| a == action), "{action}: {actions:?}");
+    }
+    let audit = serde_json::to_string(&e.db.list_audit_log().unwrap()).unwrap();
+    assert!(!audit.contains("INV-7731"), "no prompt text in the audit log");
+    // The slot is free again.
+    m.gate.add_permits(OPEN);
+    assert_eq!(finished(&e, &local(&m)).await["status"], "done");
+}
+
+#[tokio::test]
+async fn a_run_in_progress_shows_no_reply_and_no_expected_answer() {
+    let e = env();
+    // Ten right replies, then the model hangs.
+    let m = mock(10, Arc::new(|b: &Value| ok(right(&task_of(b))))).await;
+    let (id, job) = start(&e, &local(&m)).await;
+    until("ten trials", || store::trial_count(&e.db, &id).unwrap() == 10).await;
+    let run = detail(&e, &id).await;
+    assert_eq!((run["status"].as_str(), run["done_trials"].as_i64()), (Some("running"), Some(10)));
+    assert!(run.get("results").is_none(), "{run}");
+    let shown = run.to_string();
+    for t in tasks::tasks() {
+        assert!(!shown.contains(&right(&t)) && !shown.contains(&t.prompt), "{}", t.id);
+    }
+    assert!(runner::cancel(&e.db, &id));
+    job.await.unwrap();
+}
+
+#[tokio::test]
+async fn expected_answers_never_reach_the_model() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("no idea"))).await;
+    for strategy in ["debate", "cascade"] {
+        let mut req = local(&m);
+        req["b"] = json!({ "strategy": strategy });
+        assert_eq!(finished(&e, &req).await["status"], "done");
+    }
+    let sent: Vec<String> =
+        m.bodies.lock().unwrap().iter().flat_map(|b| b["messages"].as_array().unwrap().clone()).map(|m| {
+            m["content"].as_str().unwrap().to_string()
+        }).collect();
+    assert!(sent.len() > 100);
+    for t in tasks::tasks() {
+        let secrets: Vec<String> = match t.grader {
+            Grader::Json(v) | Grader::Exact(v) => vec![v.into()],
+            Grader::Final(v) => vec![format!("FINAL: {v}")],
+            Grader::Evidence { .. } => vec![right(&t)],
+            Grader::Tool { args, .. } => vec![args.into()],
+            Grader::Code { tests } => tests.lines().map(str::to_string).collect(),
+        };
+        for s in secrets {
+            assert!(sent.iter().all(|m| !m.contains(&s)), "{}: {s}", t.id);
+        }
+    }
+    // No tools are offered to the model.
+    assert!(m.bodies.lock().unwrap().iter().all(|b| b.get("tools").is_none()));
+}
+
+#[tokio::test]
+async fn an_unfinished_run_from_before_a_restart_is_interrupted() {
+    let e = env();
+    store::insert_run(&e.db, "eval_old", 50, &json!({ "trials": 1 })).unwrap();
+    for path in ["/api/benchmark/runs/eval_old", "/api/benchmark/runs/eval_old/status"] {
+        let (_, v) = call(&e.app, "GET", path, ROOT, None).await;
+        assert_eq!(v["status"], "interrupted", "{v}");
+        assert!(v["message"].as_str().unwrap().starts_with("Interrupted"));
+    }
+    let (_, list) = call(&e.app, "GET", "/api/benchmark/runs", ROOT, None).await;
+    assert_eq!(list[0]["status"], "interrupted", "{list}");
+    assert_eq!(detail(&e, "eval_old").await["results"]["comparison"]["verdict"], "none");
+}
+
+#[tokio::test]
+async fn old_saved_rows_are_listed_as_not_measured_and_left_alone() {
+    let e = env();
+    let payload = json!({ "provider": "local_builtin", "model_id": "qwen3-4b-local",
+        "rows": [ { "accuracy": 0.94, "total_tokens": 7 } ], "recommendation_plain_language": "Measured on x" })
+    .to_string();
+    e.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO benchmark_runs (id, suite, payload_json, created_at) VALUES ('old1', 'coding+extraction', ?1, '2026-01-01T00:00:00Z')",
+            [&payload],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (_, list) = call(&e.app, "GET", "/api/benchmark/runs", ROOT, None).await;
+    assert_eq!(list[0]["measured"], false, "{list}");
+    let one = detail(&e, "old1").await;
+    for v in [list.to_string(), one.to_string()] {
+        assert!(!v.contains("0.94") && !v.contains("accuracy") && !v.contains("Measured on"), "{v}");
+    }
+    let kept: String = e
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT payload_json FROM benchmark_runs WHERE id = 'old1'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(kept, payload);
+}
+
+#[tokio::test]
+async fn agents_helpers_and_phones_get_403() {
+    use crate::principal::{Cap, DeviceScope, IssueAgent, IssueDevice};
+    let e = env();
+    let session = e.db.create_session("s", "local_only", "m", "llamacpp", "Auto", "Simple", "native").unwrap();
+    let (agent, agent_token) = crate::principal::issue_agent(
+        &e.db,
+        &IssueAgent {
+            agent_id: "a1".into(),
+            session_id: session.id.clone(),
+            caps: vec![Cap::ToolsCall, Cap::Delegate],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: Some(1),
+        },
+    )
+    .unwrap();
+    let (st, helper) =
+        call(&e.app, "POST", "/api/principals/agents/delegate", &agent_token, Some(json!({ "caps": ["tools.call"] }))).await;
+    assert!(st.is_success(), "{st} {helper}");
+    let helper_token = helper["token"].as_str().unwrap().to_string();
+    let (device, phone_token) = crate::principal::issue_device(
+        &e.db,
+        &IssueDevice { name: "p".into(), scopes: vec![DeviceScope::ReadApprovals], ttl_days: None },
+    )
+    .unwrap();
+    store::insert_run(&e.db, "eval_x", 1, &json!({})).unwrap();
+    let body = json!({ "provider": "llamacpp", "model_id": "m", "a": {}, "b": { "strategy": "vote" } });
+    let routes = [
+        ("POST", "estimate", Some(body.clone())),
+        ("POST", "run", Some(body.clone())),
+        ("GET", "runs", None),
+        ("GET", "runs/eval_x", None),
+        ("GET", "runs/eval_x/status", None),
+        ("POST", "runs/eval_x/cancel", None),
+    ];
+    for (method, path, body) in &routes {
+        let uri = format!("/api/benchmark/{path}");
+        for token in [&agent_token, &helper_token, &phone_token] {
+            let (st, v) = call(&e.app, method, &uri, token, body.clone()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {v}");
+        }
+        // The handlers refuse on their own, without the middleware allowlist.
+        for who in [Principal::Agent(agent.clone()), Principal::Device(device.clone())] {
+            let bare = Router::new()
+                .nest("/api", super::routes::routes())
+                .layer(Extension(who))
+                .with_state(e.state.clone());
+            let (st, v) = call(&bare, method, &uri, ROOT, body.clone()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {v}");
+        }
+    }
+    assert_eq!(store::list_runs(&e.db).unwrap().len(), 1, "nothing was started");
+}
+
+// ---------------------------------------------------------------------------
+// Skills and adapters
+// ---------------------------------------------------------------------------
+
+const SKILL_BODY: &str = "Check units before you answer.";
+
+fn add_skill(e: &Env, name: &str) {
+    use crate::skill_packs::{scan, source, store as skills};
+    let md = format!("---\nname: {name}\ndescription: d\n---\n{SKILL_BODY}\n");
+    let files = vec![source::SkillFile { path: "SKILL.md".into(), body: md, executable: false }];
+    let front = source::front_matter(&files[0].body).unwrap().0;
+    let snap = source::Snapshot {
+        source_repo: ".".into(),
+        source_path: name.into(),
+        commit: "a".repeat(40),
+        files,
+        front,
+        unused_licenses: Vec::new(),
+    };
+    let report = scan::scan(&snap.files, &snap.front, true);
+    let sha = skills::content_sha256(snap.files.iter().map(|f| (f.path.as_str(), f.body.as_str())));
+    let got = skills::import(&e.db, &snap, report, sha, "owner").unwrap();
+    // Not approved yet: refused.
+    assert!(plan::load_skill(&e.db, name).is_err());
+    let d = skills::detail(&e.db, &got.version_id).unwrap();
+    skills::decide(&e.db, &got.version_id, true, &got.content_sha256, d["findings_sha256"].as_str().unwrap(), "owner")
+        .unwrap();
+    assert!(plan::load_skill(&e.db, name).is_err(), "approved but not switched on");
+    skills::activate(&e.db, name, &got.version_id).unwrap();
+}
+
+#[tokio::test]
+async fn a_skill_arm_sends_the_approved_text_and_stops_when_it_is_turned_off() {
+    let e = env();
+    add_skill(&e, "units");
+    let respond: Responder = Arc::new(|b: &Value| {
+        let with = b.to_string().contains(SKILL_BODY);
+        Reply { status: 200, content: "x".into(), usage: Some((if with { 130 } else { 100 }, 10, None)) }
+    });
+    let m = mock(OPEN, respond).await;
+    let mut req = local(&m);
+    req["b"] = json!({ "skill": "units" });
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "done", "{run}");
+    let sent = m.bodies.lock().unwrap().clone();
+    assert_eq!(sent.iter().filter(|b| b.to_string().contains(SKILL_BODY)).count(), 25);
+    assert_eq!(run["results"]["skill_overhead_tokens"].as_f64(), Some(30.0));
+    let pin = &run["provenance"]["arms"][1]["skill"];
+    assert!(pin["version_id"].is_string() && pin["content_sha256"].is_string(), "{pin}");
+    assert!(!run["provenance"].to_string().contains(SKILL_BODY));
+
+    let db = e.db.clone();
+    let m = mock(OPEN, Arc::new(move |_: &Value| {
+        crate::skill_packs::store::disable(&db, "units").unwrap();
+        ok("x")
+    }))
+    .await;
+    req["endpoint"] = json!(m.url);
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "stopped_changed", "{run}");
+    let with_skill = m.bodies.lock().unwrap().iter().filter(|b| b.to_string().contains(SKILL_BODY)).count();
+    assert_eq!(with_skill, 1, "no call used the skill after it was turned off");
+    assert!(build(&e, &req).is_err(), "a skill that is off is refused");
+}
+
+/// A minimal GGUF file: string metadata and zeroed F32 tensors.
+fn gguf(kv: &[(&str, &str)], tensors: &[(&str, &[u64])]) -> Vec<u8> {
+    fn string(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+    for (k, v) in kv {
+        string(&mut out, k);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut out, v);
+    }
+    let mut offset = 0u64;
+    for (name, dims) in tensors {
+        string(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in *dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += (dims.iter().product::<u64>() * 4).div_ceil(32) * 32;
+    }
+    out.resize(out.len().div_ceil(32) * 32 + offset as usize, 0);
+    out
+}
+
+#[tokio::test]
+async fn an_adapter_arm_uses_only_the_registered_served_id() {
+    let e = env();
+    let path = e.dir.path().join("adapter.gguf");
+    std::fs::write(
+        &path,
+        gguf(
+            &[("general.type", "adapter"), ("adapter.type", "lora"), ("general.architecture", "llama")],
+            &[
+                ("blk.0.ffn_up.weight.lora_a", &[16, 4]),
+                ("blk.0.ffn_up.weight.lora_b", &[4, 16]),
+                ("token_embd.weight.lora_a", &[4, 32]),
+                ("token_embd.weight.lora_b", &[4, 16]),
+            ],
+        ),
+    )
+    .unwrap();
+    crate::model_integrity::observe(&e.db, &path).unwrap();
+    const MIT: &str = "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.\n";
+    let link = |role: &str| json!({ "role": role, "name": format!("{role} weights"), "spdx": "MIT", "text": MIT });
+    let manifest = json!({ "manifest_version": 1, "name": "tuned", "adapter_path": path, "expected_sha256": null,
+        "base": { "name": "fake-model", "path": null }, "rank": 4,
+        "serving": { "engine": "llama_cpp", "scale": 1.0, "context": null }, "served_as": ["fake-model-tuned"],
+        "license_chain": [link("base"), link("adapter")], "author_claims": null });
+    let (st, v) = call(&e.app, "POST", "/api/lora-adapters", ROOT, Some(manifest)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let mut req = local(&m);
+    req["b"] = json!({ "adapter": "tuned" });
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "done", "{run}");
+    let models: Vec<String> = m.bodies.lock().unwrap().iter().map(|b| b["model"].as_str().unwrap().into()).collect();
+    for id in ["fake-model", "fake-model-tuned"] {
+        assert_eq!(models.iter().filter(|x| *x == id).count(), 25, "{id}");
+    }
+
+    let mut other = req.clone();
+    other["model_id"] = json!("another-model");
+    assert!(build(&e, &other).unwrap_err().1.contains("not the base"));
+    let mut unknown = req.clone();
+    unknown["b"] = json!({ "adapter": "nope" });
+    assert!(build(&e, &unknown).is_err());
+    let mut wrong_engine = req.clone();
+    wrong_engine["provider"] = json!("ollama");
+    assert!(build(&e, &wrong_engine).is_err());
+    // The adapter file changes: the model gate refuses it.
+    std::fs::write(&path, b"GGUF changed").unwrap();
+    assert_eq!(build(&e, &req).unwrap_err().0, StatusCode::CONFLICT);
+}

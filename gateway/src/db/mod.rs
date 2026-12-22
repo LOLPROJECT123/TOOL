@@ -561,6 +561,8 @@ impl Database {
         crate::skill_packs::store::migrate(&conn)?;
         // Registered LoRA adapters (#41).
         crate::lora_adapters::store::migrate(&conn)?;
+        // Measured eval runs and trials (#42).
+        crate::benchmark::store::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [
@@ -1160,35 +1162,6 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt =
             conn.prepare("SELECT payload_json FROM team_runs ORDER BY created_at DESC LIMIT 30")?;
-        let rows = stmt
-            .query_map([], |row| {
-                let s: String = row.get(0)?;
-                Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
-    pub fn save_benchmark_run(
-        &self,
-        id: &str,
-        suite: &str,
-        payload: &serde_json::Value,
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO benchmark_runs (id, suite, payload_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![id, suite, serde_json::to_string(payload)?, now],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_benchmark_runs(&self) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT payload_json FROM benchmark_runs ORDER BY created_at DESC LIMIT 20")?;
         let rows = stmt
             .query_map([], |row| {
                 let s: String = row.get(0)?;
