@@ -723,11 +723,13 @@ async fn chats_carry_the_key_only_to_our_llama_server() {
     let endpoint = t.host.status().await.endpoint.unwrap();
     let bearer = format!("Bearer {key}");
     assert_eq!(send_both(&t, &chat("llamacpp", endpoint.clone())).await, [bearer.clone(), bearer]);
-    // Anything else asked of the server before a chat carries no key.
-    assert!(t.read("other-auth").lines().all(|l| l == "none"), "the key went with another request");
-    for req in [chat("llamacpp", format!("http://localhost:{port}/v1")), chat("ollama", endpoint)] {
-        assert_eq!(send_both(&t, &req).await, ["none".to_string(), "none".to_string()], "{:?}", req.endpoint);
-    }
+    // The model is asked about before the chat, without the key.
+    assert_eq!(t.read("other-auth"), "none", "the server was not asked, or got the key");
+    let local = chat("llamacpp", format!("http://localhost:{port}/v1"));
+    assert_eq!(send_both(&t, &local).await, ["none".to_string(), "none".to_string()]);
+    // Labelled as Ollama, this server cannot be checked: no chat is sent.
+    assert_eq!(send_both(&t, &chat("ollama", endpoint)).await, [String::new(), String::new()]);
+    assert_eq!(t.read("other-auth"), "none", "the key went with another request");
     t.host.stop(&t.db, "owner").await;
 }
 

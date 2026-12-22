@@ -156,8 +156,13 @@ fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str) {
         // Unknown routes, as llama-server answers them when it has a key.
         _ => {
             if path.starts_with("/api/") {
-                let seen = if auth.is_empty() { "none" } else { "sent" };
-                publish(&dir.join("other-auth"), seen);
+                // A key seen once stays recorded.
+                let file = dir.join("other-auth");
+                if !auth.is_empty() {
+                    publish(&file, "sent");
+                } else if !file.exists() {
+                    publish(&file, "none");
+                }
             }
             ("401 Unauthorized", String::new(), "{}".to_string())
         }
