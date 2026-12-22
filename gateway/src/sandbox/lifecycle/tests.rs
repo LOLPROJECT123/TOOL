@@ -332,8 +332,10 @@ fn reservations_never_exceed_the_cap() {
                     outcome_recorded: None,
                     reason: String::new(),
                     network: "none",
+            principal_id: None,
+            stopped_by: None,
                 };
-                if mgr.reserve(v, Arc::new(AtomicBool::new(false)), OutputTail::new(16)).is_ok() {
+                if mgr.reserve(v, vec![], Arc::new(AtomicBool::new(false)), OutputTail::new(16)).is_ok() {
                     ok.fetch_add(1, Ordering::SeqCst);
                 }
             })
@@ -368,10 +370,12 @@ fn finished_commands_are_evicted() {
             outcome_recorded: None,
             reason: String::new(),
             network: "none",
+            principal_id: None,
+            stopped_by: None,
         };
         lock(&mgr.jobs).insert(
             v.id.clone(),
-            Job { view: v, cancel: Arc::new(AtomicBool::new(false)), tail: OutputTail::new(16), finished: Some(Instant::now()) },
+            Job { view: v, ancestors: vec![], cancel: Arc::new(AtomicBool::new(false)), tail: OutputTail::new(16), finished: Some(Instant::now()) },
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -456,9 +460,10 @@ async fn other_agent_in_same_session_cannot_use_the_approval() {
     }
 }
 
-/// Agents see and stop only their own session's commands (other ids are
-/// 404); the owner sees all. Stop only signals: `stopping`, then `stopped`
-/// once the process is really gone; GateLog records `failed`/`stopped`.
+/// Agents see and stop only their own commands (other ids are 404), not
+/// another session's and not the owner's in their own session; the owner
+/// sees all. Stop only signals: `stopping`, then `stopped` once the process
+/// is really gone; GateLog records `failed`/`stopped`.
 #[tokio::test]
 async fn sessions_are_isolated_and_stop_really_kills() {
     if !real_sandbox() {
@@ -470,10 +475,21 @@ async fn sessions_are_isolated_and_stop_really_kills() {
     let tok_a = agent(&e, &a, &["sandbox.exec"], "workspace_write").await;
     let tok_b = agent(&e, &b, &["sandbox.exec"], "workspace_write").await;
     let m = marker();
-    let v = owner_spawn(&e, &a, &long_argv(m)).await;
+    let v = agent_spawn(&e, &tok_a, &a, &long_argv(m)).await;
     let id = v["command"]["id"].as_str().unwrap().to_string();
     assert_eq!(v["command"]["state"], "running", "{v}");
     assert!(v["note"].as_str().unwrap().contains("localhost"));
+    // The owner's own command in A's chat is not A's.
+    let o = owner_spawn(&e, &a, &quick_argv()).await;
+    let owner_cmd = o["command"]["id"].as_str().unwrap().to_string();
+    wait_state(&e, ROOT, &owner_cmd, &["exited", "failed"], 60).await;
+    let (_, list_a, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok_a), None).await;
+    assert!(
+        list_a["commands"].as_array().unwrap().iter().all(|c| c["id"] != owner_cmd.as_str()),
+        "agent A sees the owner's command: {list_a}"
+    );
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok_a), Some(json!({ "id": owner_cmd }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "agent A could stop the owner's command: {text}");
 
     let (_, list_b, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok_b), None).await;
     assert!(list_b["commands"].as_array().unwrap().is_empty(), "agent B sees A's command: {list_b}");
@@ -482,7 +498,7 @@ async fn sessions_are_isolated_and_stop_really_kills() {
     let (_, list_a, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok_a), None).await;
     assert_eq!(list_a["commands"].as_array().unwrap().len(), 1);
     let (_, list_o, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(ROOT), None).await;
-    assert_eq!(list_o["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(list_o["commands"].as_array().unwrap().len(), 2);
 
     let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok_b), Some(json!({ "id": id }))).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "agent B stopped A's command: {text}");
@@ -507,10 +523,10 @@ async fn sessions_are_isolated_and_stop_really_kills() {
     assert_eq!(done["state"], "stopped", "{done}");
     assert_eq!(count_sleepers_with(m), 0, "the command survived its stop");
     let rows: Vec<Value> = e.db.list_journal().unwrap().into_iter().filter(|r| r["tool"] == BG_TOOL).collect();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["state"], "failed");
-    let r: Value = serde_json::from_str(rows[0]["result_json"].as_str().unwrap()).unwrap();
-    assert_eq!(r["status"], "stopped");
+    assert_eq!(rows.len(), 2);
+    let stopped = journal_results(&rows, "stopped");
+    assert_eq!(stopped.len(), 1, "{rows:?}");
+    assert_eq!(stopped[0]["stopped_by"], "request", "{:?}", stopped[0]);
     let audit = e.db.list_audit_log().unwrap();
     assert!(audit.iter().any(|a| a["tool_name"] == "shell_bg_stop" && a["actor"] == "agent:coder"));
 }
@@ -585,8 +601,10 @@ fn guard_fixture() -> (tempfile::TempDir, Database, BgProcessManager, i64) {
         outcome_recorded: None,
         reason: String::new(),
         network: "none",
+            principal_id: None,
+            stopped_by: None,
     };
-    mgr.reserve(view, Arc::new(AtomicBool::new(false)), OutputTail::new(16)).unwrap();
+    mgr.reserve(view, vec![], Arc::new(AtomicBool::new(false)), OutputTail::new(16)).unwrap();
     mgr.update("bg-x", |j| j.view.state = BgState::Running);
     let step = db.journal_intent("session:s", None, BG_TOOL, "hash", None).unwrap();
     (dir, db, mgr, step)
@@ -690,7 +708,7 @@ async fn intent_failure_blocks_launch() {
 }
 
 /// End to end: a real sandboxed command finishes while GateLog cannot be
-/// written. The owner and the session's agent both see
+/// written. The owner and the agent that started it both see
 /// `outcome_recorded: false` and the reason; the row stays `intent`.
 #[tokio::test]
 async fn unrecorded_outcome_is_visible_through_the_api() {
@@ -701,7 +719,7 @@ async fn unrecorded_outcome_is_visible_through_the_api() {
     let s = session(&e);
     let tok = agent(&e, &s, &["sandbox.exec"], "workspace_write").await;
     break_journal(&e._dir.path().join("harness.db"), "UPDATE");
-    let v = owner_spawn(&e, &s, &quick_argv()).await;
+    let v = agent_spawn(&e, &tok, &s, &quick_argv()).await;
     let id = v["command"]["id"].as_str().unwrap().to_string();
     let done = wait_state(&e, ROOT, &id, &["exited", "failed"], 60).await;
     assert_eq!(done["outcome_recorded"], false, "{done}");
@@ -1147,11 +1165,12 @@ fn used_calls(e: &Env, token_owner_agent: &str) -> i64 {
     .unwrap()
 }
 
-/// Guard (#27): starting and stopping background commands are charged to
-/// the call budget (they are effects); listing is not. Out of calls: 429,
-/// nothing is asked for or started.
+/// Guard (#27, #73): starting a background command is charged to the call
+/// budget (an effect); listing and stopping are not. Out of calls: starting
+/// is refused (429, nothing is asked for or started), but a stop still
+/// reaches the handler (404 here: no such command), never 429.
 #[tokio::test]
-async fn background_spawn_and_stop_are_metered() {
+async fn background_spawn_is_metered_and_stop_never_is() {
     label_sandboxed();
     let e = env();
     let s = session(&e);
@@ -1160,7 +1179,7 @@ async fn background_spawn_and_stop_are_metered() {
         "POST",
         "/api/principals/agents",
         Some(ROOT),
-        Some(json!({ "agent_id": "metered", "session_id": s, "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write", "max_calls": 2 })),
+        Some(json!({ "agent_id": "metered", "session_id": s, "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write", "max_calls": 1 })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{text}");
@@ -1172,19 +1191,17 @@ async fn background_spawn_and_stop_are_metered() {
     let (st, _, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(used_calls(&e, "metered"), 1, "listing was charged");
-    let (st, _, _) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok), Some(json!({ "id": "bg-x" }))).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    assert_eq!(used_calls(&e, "metered"), 2, "stop was not charged");
 
+    // Budget used up: starting is refused, stopping is not.
     let approvals_before = e.db.list_approvals().unwrap().len();
     let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &quick_argv(), "workspace_write"))).await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{text}");
     assert!(text.contains("Nothing was run"), "{text}");
     let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok), Some(json!({ "id": "bg-x" }))).await;
-    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert_eq!(st, StatusCode::NOT_FOUND, "stop was refused for budget: {text}");
     assert_eq!(e.db.list_approvals().unwrap().len(), approvals_before, "an out-of-calls request asked for an approval");
     assert!(e.mgr.list(None).is_empty());
-    assert_eq!(used_calls(&e, "metered"), 2, "a refused charge changed the count");
+    assert_eq!(used_calls(&e, "metered"), 1, "stop was charged");
     // Listing still works without calls left.
     let (st, _, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&tok), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1292,4 +1309,389 @@ async fn helper_background_access_stays_within_its_parent() {
     assert_eq!(st, StatusCode::CONFLICT, "{text}");
     assert_eq!(e.db.list_approvals().unwrap().len(), before);
     assert!(!ws.join("after.txt").exists());
+}
+// ---------------------------------------------------------------------------
+// #73 follow-up: revocation, expiry and budget never leave a command running
+// ---------------------------------------------------------------------------
+
+/// Ask for a background command as an agent, have the owner approve it, and
+/// start it with the approval id (two metered calls).
+async fn agent_spawn(e: &Env, tok: &str, session: &str, argv: &[String]) -> Value {
+    let body = spawn_body(session, argv, "workspace_write");
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(tok), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["status"], "approval_required", "{text}");
+    let id = v["approval"]["id"].as_str().unwrap().to_string();
+    owner_approve(e, &id).await;
+    let mut body = body;
+    body["approval_id"] = json!(id);
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(tok), Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    v
+}
+
+/// (token, principal id) of an owner-issued agent.
+async fn issue(e: &Env, body: Value) -> (String, String) {
+    let (st, v, text) = call(&e.app, "POST", "/api/principals/agents", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    (v["token"].as_str().unwrap().to_string(), v["principal"]["id"].as_str().unwrap().to_string())
+}
+
+/// (token, principal id) of a helper made by `parent`.
+async fn delegate(e: &Env, parent: &str, body: Value) -> (String, String) {
+    let (st, v, text) = call(&e.app, "POST", "/api/principals/agents/delegate", Some(parent), Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    (v["token"].as_str().unwrap().to_string(), v["principal"]["id"].as_str().unwrap().to_string())
+}
+
+/// A command that starts a child and keeps running: the shell starts two
+/// `sleep`s (Unix), PowerShell starts a second PowerShell (Windows).
+fn tree_argv(m: u32) -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            // .NET calls only: inside the AppContainer Start-Process fails (no
+            // FileSystem drive) and, on Windows Server, New-Object is not
+            // found (module autoload fails).
+            format!(
+                "$i = [Diagnostics.ProcessStartInfo]::new('powershell','-NoProfile -NonInteractive -Command Start-Sleep -Seconds {m}'); $i.UseShellExecute = $false; $null = [Diagnostics.Process]::Start($i); [Threading.Thread]::Sleep({ms})",
+                ms = m as u64 * 1000
+            ),
+        ]
+    } else {
+        let n = 1_900_000 + m;
+        vec!["sh".into(), "-c".into(), format!("sleep {n} & sleep {n} & wait")]
+    }
+}
+
+/// Live processes of a `tree_argv(m)` command: the two sleeps (Unix, exact
+/// command line, so neither the shell nor bwrap counts), or the parent and
+/// child PowerShell (Windows).
+fn count_tree(m: u32) -> usize {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("pgrep")
+            .args(["-f", &format!("^sleep {}$", 1_900_000 + m)])
+            .output()
+            .expect("pgrep is needed for the stop evidence");
+        assert!(matches!(out.status.code(), Some(0) | Some(1)), "pgrep failed: {:?}", out.status);
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count()
+    }
+    #[cfg(windows)]
+    {
+        // The parent's command line has the number inside its quoted script,
+        // the child's at the end.
+        let script = format!(
+            "@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*-Seconds {}*' }}).Count",
+            m
+        );
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(usize::MAX)
+    }
+}
+
+async fn wait_count(m: u32, want: impl Fn(usize) -> bool, secs: u64) -> usize {
+    let t = Instant::now();
+    loop {
+        let n = count_tree(m);
+        if (want(n) && n != usize::MAX) || t.elapsed() > Duration::from_secs(secs) {
+            return n;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Waits (reading the manager directly: no request, so nothing is reaped
+/// on the way) until command `id` reaches one of `done`.
+async fn wait_mgr(e: &Env, id: &str, done: &[BgState], secs: u64) -> BgView {
+    let t = Instant::now();
+    loop {
+        let v = e.mgr.list(None).into_iter().find(|c| c.id == id).expect("command listed");
+        if done.contains(&v.state) {
+            return v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(secs), "{id} did not reach {:?}: {:?}", done, v);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Parsed GateLog results of background commands with this status.
+fn journal_results(rows: &[Value], status: &str) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|r| serde_json::from_str::<Value>(r["result_json"].as_str()?).ok())
+        .filter(|r| r["status"] == status)
+        .collect()
+}
+
+fn ids(list: &Value) -> Vec<String> {
+    list["commands"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// Guard (#73): revoking an agent stops the running background commands
+/// of that agent and of its helpers two levels down (each a process tree),
+/// at once, with nothing left running; another agent's command in the same
+/// chat keeps running. GateLog records each as stopped by revocation, the
+/// audit log has a row per command, and the revoked tokens are refused.
+/// Also: a parent sees its helper's command, a helper does not see its
+/// parent's, and another agent can neither see nor stop either.
+#[tokio::test]
+async fn revoking_an_agent_stops_its_and_its_helpers_commands() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    let (lead, lead_id) = issue(
+        &e,
+        json!({ "agent_id": "lead", "session_id": s, "caps": ["sandbox.exec", "agents.delegate"], "max_sandbox_mode": "workspace_write", "max_depth": 2 }),
+    )
+    .await;
+    let (helper, _) = delegate(&e, &lead, json!({ "caps": ["sandbox.exec", "agents.delegate"], "max_sandbox_mode": "workspace_write" })).await;
+    let (grand, grand_id) = delegate(&e, &helper, json!({ "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write" })).await;
+    let (other, _) = issue(&e, json!({ "agent_id": "other", "session_id": s, "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write" })).await;
+
+    let (m1, m2, m3) = (marker(), marker(), marker());
+    let c_lead = agent_spawn(&e, &lead, &s, &tree_argv(m1)).await["command"]["id"].as_str().unwrap().to_string();
+    let c_grand = agent_spawn(&e, &grand, &s, &tree_argv(m2)).await["command"]["id"].as_str().unwrap().to_string();
+    let c_other = agent_spawn(&e, &other, &s, &long_argv(m3)).await["command"]["id"].as_str().unwrap().to_string();
+    assert_tree_running(&e, &c_lead, m1).await;
+    assert_tree_running(&e, &c_grand, m2).await;
+
+    let (_, l, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&lead), None).await;
+    let l = ids(&l);
+    assert!(l.contains(&c_lead) && l.contains(&c_grand) && !l.contains(&c_other), "lead sees {l:?}");
+    let (_, g, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&grand), None).await;
+    assert_eq!(ids(&g), vec![c_grand.clone()], "the helper sees more than its own command");
+    let (_, o, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(&other), None).await;
+    assert_eq!(ids(&o), vec![c_other.clone()], "another agent in the chat sees the lead's commands");
+    for id in [&c_lead, &c_grand] {
+        let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&other), Some(json!({ "id": id }))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "another agent stopped {id}: {text}");
+    }
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&grand), Some(json!({ "id": c_lead }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "a helper stopped its parent's command: {text}");
+
+    let (st, v, text) = call(&e.app, "DELETE", &format!("/api/principals/{}", lead_id), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert_eq!(v["helpers_revoked"], 2, "{text}");
+    let stopped: Vec<String> = v["background_commands_stopped"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+    assert!(stopped.contains(&c_lead) && stopped.contains(&c_grand) && !stopped.contains(&c_other), "{text}");
+    // At once, before any poll: both are being ended, the other agent's is not.
+    for id in [&c_lead, &c_grand] {
+        let j = e.mgr.list(None).into_iter().find(|c| &c.id == id).unwrap();
+        assert!(matches!(j.state, BgState::Stopping | BgState::Stopped), "{id}: {:?}", j);
+        assert_eq!(j.stopped_by, Some(StopCause::Revoked), "{id}: {:?}", j);
+    }
+    for id in [&c_lead, &c_grand] {
+        let j = wait_mgr(&e, id, &[BgState::Stopped, BgState::Failed, BgState::Exited], 30).await;
+        assert_eq!(j.state, BgState::Stopped, "{:?}", j);
+        assert!(j.reason.contains("revoked"), "{}", j.reason);
+    }
+    assert_eq!(wait_count(m1, |n| n == 0, 10).await, 0, "the lead's command or its child outlived the revocation");
+    assert_eq!(wait_count(m2, |n| n == 0, 10).await, 0, "the helper's command or its child outlived the revocation");
+    let still = e.mgr.list(None).into_iter().find(|c| c.id == c_other).unwrap();
+    assert_eq!(still.state, BgState::Running, "the other agent's command was stopped: {:?}", still);
+    assert!(count_sleepers_with(m3) >= 1, "the other agent's command is gone");
+
+    let rows: Vec<Value> = e.db.list_journal().unwrap().into_iter().filter(|r| r["tool"] == BG_TOOL).collect();
+    let revoked: Vec<Value> = journal_results(&rows, "stopped").into_iter().filter(|r| r["stopped_by"] == "revoked").collect();
+    assert_eq!(revoked.len(), 2, "{rows:?}");
+    assert!(revoked.iter().any(|r| r["principal_id"] == lead_id.as_str()) && revoked.iter().any(|r| r["principal_id"] == grand_id.as_str()));
+    let audit = e.db.list_audit_log().unwrap();
+    assert!(audit.iter().filter(|a| a["outcome"] == "stopped_revoked").count() >= 2, "no audit row per revoked command");
+    for tok in [&lead, &helper, &grand] {
+        let (st, _, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(tok), None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    let (st, _, _) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&other), Some(json!({ "id": c_other }))).await;
+    assert_eq!(st, StatusCode::OK);
+    wait_state(&e, ROOT, &c_other, &["stopped", "failed", "exited"], 30).await;
+}
+
+/// Guard (#73): when an agent's token expires, its running command is
+/// stopped at the next poll (here the owner's list), the process tree is
+/// ended, and GateLog records it as stopped by expiry.
+#[tokio::test]
+async fn expired_agent_commands_are_stopped() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    let (tok, pid) = issue(&e, json!({ "agent_id": "short", "session_id": s, "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write" })).await;
+    let m = marker();
+    let id = agent_spawn(&e, &tok, &s, &tree_argv(m)).await["command"]["id"].as_str().unwrap().to_string();
+    assert_tree_running(&e, &id, m).await;
+    // The token's expiry passes (as it would after its ttl).
+    e.db.with_conn(|c| Ok(c.execute("UPDATE principals SET expires_at = ?1 WHERE id = ?2", rusqlite::params![chrono::Utc::now().timestamp() - 1, pid])?))
+        .unwrap();
+    let (st, _, _) = call(&e.app, "GET", "/api/sandbox/bg", Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let j = e.mgr.list(None).into_iter().find(|c| c.id == id).unwrap();
+    assert_eq!(j.stopped_by, Some(StopCause::Expired), "the poll did not stop the expired agent's command: {:?}", j);
+    let j = wait_mgr(&e, &id, &[BgState::Stopped, BgState::Failed, BgState::Exited], 30).await;
+    assert_eq!(j.state, BgState::Stopped, "{:?}", j);
+    assert_eq!(wait_count(m, |n| n == 0, 10).await, 0, "the expired agent's command outlived its token");
+    let rows: Vec<Value> = e.db.list_journal().unwrap().into_iter().filter(|r| r["tool"] == BG_TOOL).collect();
+    let r = journal_results(&rows, "stopped");
+    assert_eq!(r.len(), 1, "{rows:?}");
+    assert_eq!(r[0]["stopped_by"], "expired", "{:?}", r[0]);
+    assert!(e.db.list_audit_log().unwrap().iter().any(|a| a["outcome"] == "stopped_expired"));
+}
+
+/// Guard (#73): an agent that has used all its calls can still stop its own
+/// running command (stop is never charged or refused for budget), and the
+/// command really ends.
+#[tokio::test]
+async fn out_of_calls_agent_can_stop_its_own_command() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    let (tok, _) = issue(
+        &e,
+        json!({ "agent_id": "budget", "session_id": s, "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write", "max_calls": 2 }),
+    )
+    .await;
+    let m = marker();
+    let id = agent_spawn(&e, &tok, &s, &tree_argv(m)).await["command"]["id"].as_str().unwrap().to_string();
+    assert_eq!(used_calls(&e, "budget"), 2);
+    let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(&tok), Some(spawn_body(&s, &quick_argv(), "workspace_write"))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "control: the budget is used up: {text}");
+    assert_tree_running(&e, &id, m).await;
+    let (st, v, text) = call(&e.app, "POST", "/api/sandbox/bg/stop", Some(&tok), Some(json!({ "id": id }))).await;
+    assert_eq!(st, StatusCode::OK, "an agent out of calls could not stop its own command: {text}");
+    assert!(matches!(v["command"]["state"].as_str(), Some("stopping") | Some("stopped")), "{text}");
+    let j = wait_mgr(&e, &id, &[BgState::Stopped, BgState::Failed, BgState::Exited], 30).await;
+    assert_eq!(j.state, BgState::Stopped, "{:?}", j);
+    assert_eq!(wait_count(m, |n| n == 0, 10).await, 0, "the command outlived its stop");
+    assert_eq!(used_calls(&e, "budget"), 2, "the stop was charged");
+}
+
+/// A running job for `principal` (with `ancestors`), inserted directly.
+fn fake_job(mgr: &BgProcessManager, id: &str, principal: Option<&str>, ancestors: &[&str]) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let v = BgView {
+        id: id.into(),
+        session_id: id.into(),
+        argv: vec![],
+        state: BgState::Starting,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        started_at: String::new(),
+        finished_at: None,
+        timeout_secs: 1,
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        actor: "x".into(),
+        gatelog_run_id: String::new(),
+        gatelog_step: None,
+        outcome_recorded: None,
+        reason: String::new(),
+        network: "none",
+        principal_id: principal.map(String::from),
+        stopped_by: None,
+    };
+    mgr.reserve(v, ancestors.iter().map(|a| a.to_string()).collect(), cancel.clone(), OutputTail::new(16)).unwrap();
+    mgr.update(id, |j| j.view.state = BgState::Running);
+    cancel
+}
+
+/// Guard (#73, in-process cascade): revoking a principal stops the jobs of
+/// that principal and of every helper below it (by recorded lineage), and
+/// no other job: not its parent's, a sibling's, another agent's or the
+/// owner's.
+#[test]
+fn stop_subtree_reaches_every_helper_below_and_nothing_else() {
+    let mgr = BgProcessManager::new();
+    let lead = fake_job(&mgr, "lead", Some("L"), &[]);
+    let helper = fake_job(&mgr, "helper", Some("H"), &["L"]);
+    let grand = fake_job(&mgr, "grand", Some("G"), &["H", "L"]);
+    let sibling = fake_job(&mgr, "sibling", Some("S"), &["L"]);
+    let other = fake_job(&mgr, "other", Some("O"), &[]);
+    let owner = fake_job(&mgr, "owner", None, &[]);
+    let mut got: Vec<String> = mgr.stop_subtree("H", StopCause::Revoked).into_iter().map(|v| v.id).collect();
+    got.sort();
+    assert_eq!(got, vec!["grand", "helper"]);
+    assert!(helper.load(Ordering::SeqCst) && grand.load(Ordering::SeqCst));
+    assert!(!lead.load(Ordering::SeqCst) && !sibling.load(Ordering::SeqCst), "the parent's or a sibling's job was stopped");
+    let mut got: Vec<String> = mgr.stop_subtree("L", StopCause::Revoked).into_iter().map(|v| v.id).collect();
+    got.sort();
+    assert_eq!(got, vec!["lead", "sibling"], "already-stopped jobs are reported once");
+    assert!(!other.load(Ordering::SeqCst) && !owner.load(Ordering::SeqCst), "another agent's or the owner's job was stopped");
+    let g = mgr.list(None).into_iter().find(|v| v.id == "grand").unwrap();
+    assert_eq!((g.state, g.stopped_by), (BgState::Stopping, Some(StopCause::Revoked)));
+}
+
+/// Guard (#73, database check): `reap` stops a job whose agent, or an
+/// agent above it, is revoked in the database (as by another process) and
+/// one whose agent has expired; a live agent's and the owner's jobs keep
+/// running. The audit log names the cause.
+#[tokio::test]
+async fn reap_stops_revoked_and_expired_agents_jobs() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let (lead, lead_id) = issue(
+        &e,
+        json!({ "agent_id": "lead", "session_id": s, "caps": ["sandbox.exec", "agents.delegate"], "max_sandbox_mode": "workspace_write", "max_depth": 1 }),
+    )
+    .await;
+    let (_, helper_id) = delegate(&e, &lead, json!({ "caps": ["sandbox.exec"], "max_sandbox_mode": "workspace_write" })).await;
+    let (_, exp_id) = issue(&e, json!({ "agent_id": "exp", "session_id": s, "caps": ["sandbox.exec"] })).await;
+    let (_, live_id) = issue(&e, json!({ "agent_id": "live", "session_id": s, "caps": ["sandbox.exec"] })).await;
+    let helper_job = fake_job(&e.mgr, "helper", Some(&helper_id), &[&lead_id]);
+    let exp_job = fake_job(&e.mgr, "exp", Some(&exp_id), &[]);
+    let live_job = fake_job(&e.mgr, "live", Some(&live_id), &[]);
+    let owner_job = fake_job(&e.mgr, "owner", None, &[]);
+    assert!(e.mgr.reap(&e.db).is_empty(), "control: nothing to reap yet");
+
+    // Only the parent row is marked (no cascade in the database), so the
+    // helper's job is found through its recorded ancestors.
+    let now = chrono::Utc::now().timestamp();
+    e.db.with_conn(|c| Ok(c.execute("UPDATE principals SET revoked_at = ?1 WHERE id = ?2", rusqlite::params![now, lead_id])?)).unwrap();
+    e.db.with_conn(|c| Ok(c.execute("UPDATE principals SET expires_at = ?1 WHERE id = ?2", rusqlite::params![now - 1, exp_id])?)).unwrap();
+    let mut got: Vec<(String, Option<StopCause>)> = e.mgr.reap(&e.db).into_iter().map(|v| (v.id, v.stopped_by)).collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(got, vec![("exp".to_string(), Some(StopCause::Expired)), ("helper".to_string(), Some(StopCause::Revoked))]);
+    assert!(helper_job.load(Ordering::SeqCst) && exp_job.load(Ordering::SeqCst));
+    assert!(!live_job.load(Ordering::SeqCst) && !owner_job.load(Ordering::SeqCst));
+    let audit = e.db.list_audit_log().unwrap();
+    assert!(audit.iter().any(|a| a["outcome"] == "stopped_revoked") && audit.iter().any(|a| a["outcome"] == "stopped_expired"));
+    assert!(e.mgr.reap(&e.db).is_empty(), "a job was reaped twice");
+}
+
+/// Guard (#73): the periodic reaper stops a revoked agent's job with no
+/// request at all (revoked with `principal::revoke`, as `harnessd` from
+/// another process would).
+#[tokio::test]
+async fn reaper_stops_jobs_without_any_request() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    let (_, pid) = issue(&e, json!({ "agent_id": "bg", "session_id": s, "caps": ["sandbox.exec"] })).await;
+    let job = fake_job(&e.mgr, "job", Some(&pid), &[]);
+    let reaper = e.mgr.spawn_reaper(e.db.clone(), Duration::from_millis(50));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!job.load(Ordering::SeqCst), "control: a live agent's job was stopped");
+    assert!(crate::principal::revoke(&e.db, &pid).unwrap());
+    let t = Instant::now();
+    while !job.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    reaper.abort();
+    assert!(job.load(Ordering::SeqCst), "the reaper did not stop the revoked agent's job");
+}
+
+/// Waits until `tree_argv(m)` (command `id`) runs with its child; on
+/// failure shows the command's state and output.
+async fn assert_tree_running(e: &Env, id: &str, m: u32) {
+    let n = wait_count(m, |n| n >= 2, 60).await;
+    let view = e.mgr.list(None).into_iter().find(|c| c.id == id);
+    assert_eq!(n, 2, "command {id} and its child are not both running: {:?}", view);
 }

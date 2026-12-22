@@ -66,9 +66,15 @@ run_group "agent fork isolation" "worktrees::agent_lifecycle::tests::os_sandbox_
 # Model-written Python: no write outside its folder, no loopback.
 run_group "code verifier" "api::code_verify::tests::real_run_escape_attempts_are_contained_or_not_verified" 1
 # Background commands through the real router (#73): approval, stop really
-# ends the process, session isolation, GateLog, HEAD binding, forks. The
+# ends the process, per-agent isolation, GateLog, HEAD binding, forks;
+# revoking an agent (and its helpers) or its expiry ends its running
+# commands, and an agent out of calls can still stop its own. The
 # tests that run a program need the OS sandbox (SKIPPED/panic otherwise).
-run_group "background commands" "sandbox::lifecycle::tests::" 29
+run_group "background commands" "sandbox::lifecycle::tests::" 35
+# Workspace link swap: a command cannot replace its workspace or home
+# folder with a link (rmdir + symlink on Linux/macOS, junction on
+# Windows), and a swapped folder is refused at the next run.
+run_group "workspace link swap" "sandbox::tests::workspace_swap::" 4
 # Pi availability probe (#77): the probe's environment, dumped inside the
 # OS sandbox, holds no secret, token or model-routing variable.
 run_group "Pi probe environment" "agents::external::tests::probe_environment_has_no_secret_or_token" 1
@@ -119,5 +125,10 @@ fi
 } >>"$summary"
 printf '%s\n' "$evidence" | sed '/^$/d'
 grep -q '^SANDBOX_EVIDENCE os=' <<<"$evidence" || failed=1
+# The real in-sandbox swap attempt must have run on this OS.
+if ! grep -q "^SANDBOX_EVIDENCE_SWAP os=$os " <<<"$evidence"; then
+  echo "::error::no SANDBOX_EVIDENCE_SWAP line: the workspace link swap was not attempted inside the sandbox"
+  failed=1
+fi
 
 exit "$failed"

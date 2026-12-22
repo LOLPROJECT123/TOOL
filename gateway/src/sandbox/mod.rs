@@ -750,6 +750,9 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
         return Err(format!("Path '{}' escapes workspace boundary.", trimmed));
     }
 
+    // The workspace itself must not have been replaced by a link (see
+    // `pin_dir`); file tools would otherwise read and write its target.
+    pin_dir(workspace_dir).map_err(|e| format!("Workspace {}", e))?;
     let ws_canon = std::fs::canonicalize(workspace_dir)
         .map_err(|e| format!("Failed to canonicalize workspace: {}", e))?;
 
@@ -1248,8 +1251,130 @@ pub(crate) fn validate_home(home: &Path) -> std::result::Result<PathBuf, String>
     };
     let roots = AGENT_HOME_ROOTS.read().map(|v| v.clone()).unwrap_or_default();
     match canon.parent() {
-        Some(p) if roots.iter().any(|r| same_path(r, p)) => Ok(canon),
-        _ => bad("only gateway-owned folders under the data dir's agent-homes can be a home"),
+        Some(p) if roots.iter().any(|r| same_path(r, p)) => {}
+        _ => return bad("only gateway-owned folders under the data dir's agent-homes can be a home"),
+    }
+    pin_dir(home).map_err(|e| format!("Home folder {} refused: {}", home.display(), e))
+}
+
+/// Device and file number of a folder (Windows: volume serial and file
+/// index), read without following a link at `path` itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirId {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn dir_id(path: &Path) -> std::result::Result<DirId, String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if m.file_type().is_symlink() {
+        return Err("it is a link (symlink)".into());
+    }
+    if !m.is_dir() {
+        return Err("it is not a folder".into());
+    }
+    Ok(DirId { dev: m.dev(), ino: m.ino() })
+}
+
+/// Opens the folder itself (FILE_FLAG_OPEN_REPARSE_POINT: a junction or
+/// other reparse point is opened, not followed) and reads its attributes and
+/// file id from that one handle.
+#[cfg(windows)]
+fn dir_id(path: &Path) -> std::result::Result<DirId, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation: [u32; 2],
+        last_access: [u32; 2],
+        last_write: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(h: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+    }
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("it is a junction, symlink or other reparse point".into());
+    }
+    if info.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err("it is not a folder".into());
+    }
+    Ok(DirId { dev: info.volume_serial as u64, ino: ((info.index_high as u64) << 32) | info.index_low as u64 })
+}
+
+/// Folders commands have run in (workspaces, agent forks, agent homes):
+/// path as given -> (canonical path, identity) at first use.
+static PINNED_DIRS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, (PathBuf, DirId)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Check a folder a command is about to run in (or a file tool is about to
+/// use) before anything canonicalizes it, and return its canonical path.
+///
+/// A sandboxed command may write inside its workspace (or home). On macOS
+/// the Seatbelt write rule `(subpath ws)` also matched the workspace folder
+/// itself, so a command could remove it and put a link in its place; the
+/// next run canonicalized the link and opened its target. Refused here:
+/// - the folder is a symlink, junction or other reparse point;
+/// - its canonical path or its identity (device + file number) differs from
+///   the first time this gateway process used it.
+///
+/// The identity is kept in memory: a folder deleted and made again is
+/// refused until the gateway restarts (fail closed).
+pub(crate) fn pin_dir(path: &Path) -> std::result::Result<PathBuf, String> {
+    let given = std::path::absolute(path).map_err(|e| format!("{} is not usable: {}", path.display(), e))?;
+    let refuse = |why: String| Err(format!("{} refused: {}. Nothing was run.", given.display(), why));
+    let id = match dir_id(&given) {
+        Ok(id) => id,
+        Err(e) => return refuse(e),
+    };
+    let canon = match std::fs::canonicalize(&given) {
+        Ok(c) => strip_verbatim_prefix(&c),
+        Err(e) => return refuse(e.to_string()),
+    };
+    // The folder canonicalize resolved must be the one checked above (no
+    // swap between the two calls).
+    match dir_id(&canon) {
+        Ok(again) if again == id => {}
+        _ => return refuse("it changed while it was being checked".into()),
+    }
+    let mut pins = PINNED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    match pins.get(&given) {
+        Some((c, i)) if same_path(c, &canon) && *i == id => Ok(canon),
+        Some((c, _)) if !same_path(c, &canon) => refuse(format!(
+            "it now resolves to {} instead of {} (it was replaced by a link)",
+            canon.display(),
+            c.display()
+        )),
+        Some(_) => refuse(
+            "it is not the same folder as when this gateway first used it (it was removed and made again, or replaced). Restart the gateway to accept the new folder".into(),
+        ),
+        None => {
+            pins.insert(given.clone(), (canon.clone(), id));
+            Ok(canon)
+        }
     }
 }
 
@@ -1303,6 +1428,9 @@ pub(crate) async fn run_isolated_opts(
         return Err("Not run: this computer has no OS sandbox for commands, and this command is never run without one.".into());
     }
     validate_run_env(&opts.env).map_err(|e| format!("Not run: {}", e))?;
+    // The workspace (or agent fork) must still be the folder it was: not a
+    // link put in its place by an earlier command.
+    pin_dir(workspace_dir).map_err(|e| format!("Not run: workspace {}", e))?;
     let home = match &opts.home {
         Some(h) => Some(validate_home(h).map_err(|e| format!("Not run: {}", e))?),
         None => None,
@@ -1480,6 +1608,14 @@ pub(crate) fn seatbelt_protected_rules() -> String {
         .collect()
 }
 
+/// Seatbelt rule (placed after the folder's write allow; later rules win)
+/// that keeps a writable folder itself in place: it cannot be removed,
+/// renamed away or created again (as a link) by the sandboxed command.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn seatbelt_keep_root(dir: &str) -> String {
+    format!("(deny file-write-unlink file-write-create (literal \"{}\"))", dir)
+}
+
 /// Called once at gateway start, before any tool runs. On Windows:
 /// finishes cleanup of AppContainer runs a previous gateway process left
 /// behind (crash or kill), and removes the workspace entries and profiles
@@ -1592,9 +1728,10 @@ pub(crate) fn launch_in_appcontainer_opts(
     use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
 
     let refuse = |why: String| Err(format!("Not run: {}", why));
-    let ws = std::fs::canonicalize(workspace_dir)
-        .map(|p| strip_verbatim_prefix(&p))
-        .map_err(|e| format!("Not run: workspace unavailable: {}", e))?;
+    // Checked before canonicalizing (also when tests call this directly): a
+    // junction put in place of the workspace would otherwise be followed and
+    // its target granted to the container.
+    let ws = pin_dir(workspace_dir).map_err(|e| format!("Not run: workspace {}", e))?;
     let write = *sandbox_mode != SandboxMode::ReadOnly;
     // Checked here as well as in `run_isolated_opts`: tests call this directly.
     if let Err(e) = validate_run_env(&opts.env) {
@@ -1795,6 +1932,11 @@ fn build_isolated_command(
             profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
                 profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
+                // `subpath` includes the folder itself: without this a command
+                // could remove the workspace folder and create a link with its
+                // name (to a folder under /Users), which the next run would
+                // follow. Everything below the folder stays writable.
+                profile.push_str(&seatbelt_keep_root(&ws));
             }
             // The gateway-owned home sits inside the (denied) data dir, so it
             // is re-allowed after the protected-dir rules, like the workspace
@@ -1806,6 +1948,7 @@ fn build_isolated_command(
                 profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", h));
                 if *sandbox_mode != SandboxMode::ReadOnly {
                     profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", h));
+                    profile.push_str(&seatbelt_keep_root(&h));
                 }
             }
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
@@ -2795,6 +2938,7 @@ mod tests {
     mod artex;
     mod head_binding;
     mod os_confinement;
+    mod workspace_swap;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {

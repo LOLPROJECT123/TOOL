@@ -13,8 +13,20 @@
 //!
 //! Identity comes from the bearer token (`Principal`), never from the body:
 //! the actor is the principal's label; an agent acts only in its own chat
-//! session and sees or stops only that session's commands; the owner sees
-//! and stops all of them.
+//! session. Each command records the principal that started it and that
+//! principal's ancestors (helpers, #27). An agent sees and stops only the
+//! commands it started and those of its own helpers (below it), not those
+//! of another agent in the same chat or of the owner; the owner sees and
+//! stops all of them. Stopping is never charged to the call budget, so an
+//! agent that is out of calls can still stop its own command.
+//!
+//! Revocation and expiry (#73): revoking an agent stops every running
+//! command of that agent and of every helper below it (the whole process
+//! tree, recorded in GateLog and the audit log as stopped by revocation).
+//! A periodic reaper, and every list, stop and start request, also checks
+//! each running command's principal and ancestors in the database, so a
+//! token that expired, or was revoked outside this process, ends its
+//! commands too.
 //!
 //! GateLog: an `intent` row is written before the command starts (nothing
 //! runs if that fails) and finished exactly once with the real outcome
@@ -87,6 +99,57 @@ impl BgState {
     }
 }
 
+/// Why a command was stopped before it finished on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopCause {
+    /// A stop request (the agent itself, its parent, or the owner).
+    Request,
+    /// The agent that started it, or an agent above it, was revoked.
+    Revoked,
+    /// The token of the agent that started it, or of one above it, expired.
+    Expired,
+    /// The gateway is shutting down.
+    Shutdown,
+}
+
+impl StopCause {
+    fn reason(self) -> &'static str {
+        match self {
+            StopCause::Request => "Stopped on request; the command and everything it started were ended.",
+            StopCause::Revoked => "Stopped because the agent that started it (or an agent above it) was revoked; the command and everything it started were ended.",
+            StopCause::Expired => "Stopped because the token of the agent that started it (or of an agent above it) expired; the command and everything it started were ended.",
+            StopCause::Shutdown => "Stopped because the gateway is shutting down; the command and everything it started were ended.",
+        }
+    }
+    fn audit_outcome(self) -> &'static str {
+        match self {
+            StopCause::Request => "stop_requested",
+            StopCause::Revoked => "stopped_revoked",
+            StopCause::Expired => "stopped_expired",
+            StopCause::Shutdown => "stopped_shutdown",
+        }
+    }
+}
+
+/// Who is looking at (or stopping) background commands.
+#[derive(Debug, Clone, Copy)]
+pub enum Viewer<'a> {
+    /// Sees everything (optionally one chat session).
+    Owner { session: Option<&'a str> },
+    /// Sees the commands it started and those of its helpers.
+    Agent { id: &'a str, session: &'a str },
+}
+
+impl<'a> Viewer<'a> {
+    pub fn of(p: &'a Principal, owner_session: Option<&'a str>) -> Self {
+        match p.as_agent() {
+            Some(a) => Viewer::Agent { id: &a.id, session: &a.session_id },
+            None => Viewer::Owner { session: owner_session },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BgView {
     pub id: String,
@@ -109,13 +172,51 @@ pub struct BgView {
     pub outcome_recorded: Option<bool>,
     pub reason: String,
     pub network: &'static str,
+    /// Principal id of the agent that started it (`None`: the owner).
+    pub principal_id: Option<String>,
+    /// Set when it was stopped before finishing on its own.
+    pub stopped_by: Option<StopCause>,
 }
 
 struct Job {
     view: BgView,
+    /// The starting agent's ancestors, nearest first (empty for the owner
+    /// and owner-issued agents).
+    ancestors: Vec<String>,
     cancel: Arc<AtomicBool>,
     tail: OutputTail,
     finished: Option<Instant>,
+}
+
+impl Job {
+    fn visible_to(&self, v: &Viewer) -> bool {
+        match v {
+            Viewer::Owner { session } => session.map(|s| self.view.session_id == s).unwrap_or(true),
+            Viewer::Agent { id, session } => {
+                self.view.session_id == *session
+                    && (self.view.principal_id.as_deref() == Some(*id) || self.ancestors.iter().any(|a| a == id))
+            }
+        }
+    }
+
+    /// Started by `id` or by a helper below it.
+    fn in_subtree_of(&self, id: &str) -> bool {
+        self.view.principal_id.as_deref() == Some(id) || self.ancestors.iter().any(|a| a == id)
+    }
+
+    /// Signal the runner to end the command. True if this call stopped it
+    /// (it was starting or running and had no stop cause yet).
+    fn request_stop(&mut self, cause: StopCause) -> bool {
+        if !matches!(self.view.state, BgState::Starting | BgState::Running) || self.view.stopped_by.is_some() {
+            return false;
+        }
+        self.cancel.store(true, Ordering::SeqCst);
+        self.view.stopped_by = Some(cause);
+        if self.view.state == BgState::Running {
+            self.view.state = BgState::Stopping;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Default)]
@@ -130,11 +231,6 @@ fn lock(m: &Mutex<HashMap<String, Job>>) -> std::sync::MutexGuard<'_, HashMap<St
 
 fn clean(bytes: &[u8]) -> String {
     redact_persisted(&String::from_utf8_lossy(bytes))
-}
-
-/// Who may see or stop which commands: `None` = all (owner).
-fn scope_of(p: &Principal) -> Option<String> {
-    p.as_agent().map(|a| a.session_id.clone())
 }
 
 impl BgProcessManager {
@@ -165,7 +261,7 @@ impl BgProcessManager {
     /// Check the limits and insert the job under one lock, before anything
     /// runs, so two requests cannot both take the last slot and a fast
     /// command cannot finish before its entry exists.
-    fn reserve(&self, view: BgView, cancel: Arc<AtomicBool>, tail: OutputTail) -> Result<(), String> {
+    fn reserve(&self, view: BgView, ancestors: Vec<String>, cancel: Arc<AtomicBool>, tail: OutputTail) -> Result<(), String> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err("The gateway is shutting down; no new background commands.".into());
         }
@@ -188,7 +284,7 @@ impl BgProcessManager {
         if total >= MAX_BG_TOTAL {
             return Err(format!("{} background commands are already running. Stop one first.", MAX_BG_TOTAL));
         }
-        map.insert(view.id.clone(), Job { view, cancel, tail, finished: None });
+        map.insert(view.id.clone(), Job { view, ancestors, cancel, tail, finished: None });
         Ok(())
     }
 
@@ -211,15 +307,20 @@ impl BgProcessManager {
         v
     }
 
-    /// Commands visible to `scope` (`None`: all), newest first. Commands
-    /// still being checked are not listed.
-    pub fn list(&self, scope: Option<&str>) -> Vec<BgView> {
+    /// Every command (optionally of one chat session), as the owner sees
+    /// them, newest first. Commands still being checked are not listed.
+    pub fn list(&self, session: Option<&str>) -> Vec<BgView> {
+        self.list_for(&Viewer::Owner { session })
+    }
+
+    /// Commands visible to `viewer`, newest first.
+    pub fn list_for(&self, viewer: &Viewer) -> Vec<BgView> {
         let mut map = lock(&self.jobs);
         Self::evict(&mut map);
         let mut out: Vec<BgView> = map
             .values()
             .filter(|j| j.view.state != BgState::Starting)
-            .filter(|j| scope.map(|s| j.view.session_id == s).unwrap_or(true))
+            .filter(|j| j.visible_to(viewer))
             .map(Self::render)
             .collect();
         out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
@@ -228,18 +329,79 @@ impl BgProcessManager {
 
     /// Ask a command to stop. Only signals: the state is `stopping` until
     /// the runner has really ended the process (then `stopped`). `None` if
-    /// no command with this id is visible to `scope`.
-    pub fn stop(&self, id: &str, scope: Option<&str>) -> Option<BgView> {
+    /// no command with this id is visible to `viewer`.
+    pub fn stop(&self, id: &str, viewer: &Viewer) -> Option<BgView> {
         let mut map = lock(&self.jobs);
         let j = map.get_mut(id)?;
-        if j.view.state == BgState::Starting || scope.map(|s| j.view.session_id != s).unwrap_or(false) {
+        if j.view.state == BgState::Starting || !j.visible_to(viewer) {
             return None;
         }
-        if j.view.state == BgState::Running {
-            j.cancel.store(true, Ordering::SeqCst);
-            j.view.state = BgState::Stopping;
-        }
+        j.request_stop(StopCause::Request);
         Some(Self::render(j))
+    }
+
+    /// Stop every command started by principal `id` or by a helper below
+    /// it (revocation). Returns the commands this call stopped.
+    pub fn stop_subtree(&self, id: &str, cause: StopCause) -> Vec<BgView> {
+        let mut map = lock(&self.jobs);
+        map.values_mut()
+            .filter(|j| j.in_subtree_of(id))
+            .filter_map(|j| j.request_stop(cause).then(|| Self::render(j)))
+            .collect()
+    }
+
+    /// Check the principal (and ancestors) of every running agent command
+    /// in the database, and stop those whose agent, or an agent above it,
+    /// was revoked or has expired. Each stop is written to the audit log.
+    /// A database error stops nothing (logged; the next check retries), and
+    /// such a token is refused at the door anyway.
+    pub fn reap(&self, db: &Database) -> Vec<BgView> {
+        let candidates: Vec<(String, Vec<String>)> = lock(&self.jobs)
+            .iter()
+            .filter(|(_, j)| matches!(j.view.state, BgState::Starting | BgState::Running) && j.view.stopped_by.is_none())
+            .filter_map(|(id, j)| {
+                let p = j.view.principal_id.clone()?;
+                Some((id.clone(), std::iter::once(p).chain(j.ancestors.iter().cloned()).collect()))
+            })
+            .collect();
+        let mut stopped = Vec::new();
+        for (id, chain) in candidates {
+            let cause = match crate::principal::chain_state(db, &chain) {
+                Ok(crate::principal::ChainState::Live) => continue,
+                Ok(crate::principal::ChainState::Revoked) => StopCause::Revoked,
+                Ok(crate::principal::ChainState::Expired) => StopCause::Expired,
+                Err(e) => {
+                    tracing::warn!(error = %e, command = %id, "could not check a background command's agent; will retry");
+                    continue;
+                }
+            };
+            let view = lock(&self.jobs).get_mut(&id).and_then(|j| j.request_stop(cause).then(|| Self::render(j)));
+            if let Some(v) = view {
+                audit_stop(db, &v, "gateway", cause);
+                stopped.push(v);
+            }
+        }
+        stopped
+    }
+
+    /// Run `reap` every `every` until the gateway stops.
+    pub fn spawn_reaper(&self, db: Database, every: Duration) -> tokio::task::JoinHandle<()> {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if mgr.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                mgr.reap(&db);
+            }
+        })
+    }
+
+    fn stop_cause(&self, id: &str) -> Option<StopCause> {
+        lock(&self.jobs).get(id).and_then(|j| j.view.stopped_by)
     }
 
     /// Stop everything (gateway shutdown) and wait up to `wait` for the
@@ -249,10 +411,9 @@ impl BgProcessManager {
         {
             let mut map = lock(&self.jobs);
             for j in map.values_mut() {
+                j.request_stop(StopCause::Shutdown);
+                // Also anything already stopping or not yet marked.
                 j.cancel.store(true, Ordering::SeqCst);
-                if j.view.state == BgState::Running {
-                    j.view.state = BgState::Stopping;
-                }
             }
         }
         let until = Instant::now() + wait;
@@ -263,6 +424,38 @@ impl BgProcessManager {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+/// Audit row for a command stopped because the owner revoked its agent.
+pub fn audit_revoked_stop(db: &Database, v: &BgView) {
+    audit_stop(db, v, "owner", StopCause::Revoked);
+}
+
+/// How often the reaper checks running commands' agents (expiry, and
+/// revocations made outside this process).
+pub const REAP_EVERY: Duration = Duration::from_secs(5);
+
+/// Audit row for a stop: who asked (`by`) and why.
+fn audit_stop(db: &Database, v: &BgView, by: &str, cause: StopCause) {
+    let _ = db.record_audit(
+        &v.session_id,
+        by,
+        "shell_bg_stop",
+        &v.id,
+        &format!("{:?}", v.sandbox_mode),
+        None,
+        None,
+        cause.audit_outcome(),
+        &format!(
+            "{} Started by {} (principal {}).",
+            match cause {
+                StopCause::Request => "Stop requested; the command is ended together with everything it started.",
+                other => other.reason(),
+            },
+            v.actor,
+            v.principal_id.as_deref().unwrap_or("owner")
+        ),
+    );
 }
 
 /// Finishes the GateLog row exactly once. If the runner is dropped before
@@ -415,11 +608,12 @@ async fn list_handler(
     State(state): State<crate::api::AppState>,
     Query(q): Query<ListQuery>,
 ) -> Response {
-    let scope = match scope_of(&principal) {
-        Some(own) => Some(own),
-        None => q.session_id,
-    };
-    Json(json!({ "commands": state.bg_procs.list(scope.as_deref()), "note": NO_NETWORK_NOTE })).into_response()
+    // Every poll also ends commands of revoked or expired agents.
+    state.bg_procs.reap(&state.db);
+    // The query string narrows the owner's view only; an agent's view comes
+    // from its token.
+    let viewer = Viewer::of(&principal, q.session_id.as_deref());
+    Json(json!({ "commands": state.bg_procs.list_for(&viewer), "note": NO_NETWORK_NOTE })).into_response()
 }
 
 async fn stop_handler(
@@ -432,20 +626,10 @@ async fn stop_handler(
     let Ok(req) = serde_json::from_value::<BgStopBody>(v) else {
         return bad("Send {\"id\": \"<background command id>\"}.");
     };
-    let scope = scope_of(&principal);
-    match state.bg_procs.stop(&req.id, scope.as_deref()) {
+    state.bg_procs.reap(&state.db);
+    match state.bg_procs.stop(&req.id, &Viewer::of(&principal, None)) {
         Some(view) => {
-            let _ = state.db.record_audit(
-                &view.session_id,
-                &principal.label(),
-                "shell_bg_stop",
-                &req.id,
-                &format!("{:?}", view.sandbox_mode),
-                None,
-                None,
-                "stop_requested",
-                "Stop requested; the command is ended together with everything it started.",
-            );
+            audit_stop(&state.db, &view, &principal.label(), StopCause::Request);
             Json(json!({ "command": view, "note": "Stopping: the state changes to \"stopped\" once the command and everything it started have ended." }))
                 .into_response()
         }
@@ -477,6 +661,7 @@ async fn spawn_handler(
             ))
         }
     };
+    state.bg_procs.reap(&state.db);
     let main_ws = state.config.data_dir.join("workspace");
     let _ = std::fs::create_dir_all(&main_ws);
     // Same rule as /api/sandbox/exec and /api/tools/call (#81): an agent with
@@ -578,8 +763,12 @@ pub(crate) async fn spawn(
         outcome_recorded: None,
         reason: String::new(),
         network: "none (not even localhost)",
+        principal_id: principal.as_agent().map(|a| a.id.clone()),
+        stopped_by: None,
     };
-    if let Err(e) = mgr.reserve(view, cancel.clone(), tail.clone()) {
+    let principal_id = view.principal_id.clone();
+    let ancestors = principal.as_agent().map(|a| a.lineage.ancestors.clone()).unwrap_or_default();
+    if let Err(e) = mgr.reserve(view, ancestors, cancel.clone(), tail.clone()) {
         return err(StatusCode::TOO_MANY_REQUESTS, format!("{} Nothing was run.", e));
     }
 
@@ -649,7 +838,9 @@ pub(crate) async fn spawn(
         audit: AuditCtx { session_id: session_id.clone(), actor: actor.clone(), command: audit_cmd.clone(), mode: mode_str.clone() },
     };
     mgr.update(&id, |j| {
-        j.view.state = BgState::Running;
+        // Revoked (or expired) while the checks ran: the runner below sees
+        // the cancel flag at once and ends the command.
+        j.view.state = if j.view.stopped_by.is_some() { BgState::Stopping } else { BgState::Running };
         j.view.gatelog_step = Some(step);
         j.view.reason = format!("Running in the {:?} sandbox. {}", tier.tier, NO_NETWORK_NOTE);
     });
@@ -673,12 +864,14 @@ pub(crate) async fn spawn(
     tokio::spawn(async move {
         let parts: Vec<&str> = argv.iter().map(String::as_str).collect();
         let res = run_isolated_opts(&tier2.tier, &mode, &ws2, &parts, &opts).await;
+        let cause = mgr2.stop_cause(&id);
         let (state, status, exit_code, stdout, stderr, reason) = match res {
             Ok(out) => {
                 let so = clean(&out.stdout);
                 let se = clean(&out.stderr);
                 if out.cancelled {
-                    (BgState::Stopped, "stopped", None, so, se, "Stopped on request; the command and everything it started were ended.".to_string())
+                    let why = cause.unwrap_or(StopCause::Request).reason().to_string();
+                    (BgState::Stopped, "stopped", None, so, se, why)
                 } else if out.timed_out {
                     (BgState::TimedOut, "timed_out", None, so, se, format!("Ended after the {}s time limit.", timeout_secs))
                 } else {
@@ -687,7 +880,11 @@ pub(crate) async fn spawn(
             }
             Err(e) => (BgState::Failed, "failed", None, String::new(), redact_persisted(&e), redact_persisted(&e)),
         };
-        let result = json!({ "status": status, "exit_code": exit_code, "stdout": stdout, "stderr": stderr, "reason": reason });
+        let stopped_by = if state == BgState::Stopped { cause.or(Some(StopCause::Request)) } else { None };
+        let result = json!({
+            "status": status, "exit_code": exit_code, "stdout": stdout, "stderr": stderr, "reason": reason,
+            "stopped_by": stopped_by, "principal_id": principal_id,
+        });
         let _ = db2.record_audit(
             &req.session_id,
             &req.actor,
@@ -702,6 +899,7 @@ pub(crate) async fn spawn(
         let recorded = guard.finish(if state == BgState::Exited { "done" } else { "failed" }, &result);
         mgr2.update(&id, |j| {
             j.view.state = state;
+            j.view.stopped_by = stopped_by;
             j.view.exit_code = exit_code;
             j.view.stdout = stdout;
             j.view.stderr = stderr;
