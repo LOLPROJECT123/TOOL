@@ -1,0 +1,274 @@
+//! The server process and everything it starts. It ends when TOOL stops it
+//! and when TOOL itself ends, however TOOL ends:
+//!
+//! * Windows: a job object that kills its processes when the last handle
+//!   closes, which the system does when TOOL's process goes away.
+//! * Unix: the server runs under a small `sh` watcher in its own process
+//!   group. The watcher reads a pipe only TOOL holds; when the pipe closes it
+//!   kills the group.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Output kept while the server runs.
+const TAIL_CAP: usize = 16 * 1024;
+
+#[derive(Clone, Default)]
+pub(super) struct Tail {
+    buf: Arc<Mutex<Vec<u8>>>,
+    /// Pipes still being read.
+    open: Arc<AtomicUsize>,
+}
+
+impl Tail {
+    fn push(&self, bytes: &[u8]) {
+        let mut buf = self.buf.lock().unwrap();
+        buf.extend_from_slice(bytes);
+        let over = buf.len().saturating_sub(TAIL_CAP);
+        buf.drain(..over);
+    }
+    pub(super) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+    }
+    /// Wait for the last lines of an ended process, but not for ever: a
+    /// stray process could hold a pipe open.
+    pub(super) fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while self.open.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn follow(&self, mut pipe: impl Read + Send + 'static) {
+        let tail = self.clone();
+        tail.open.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                tail.push(&chunk[..n]);
+            }
+            tail.open.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn hide_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub(super) fn hide_window(_: &mut Command) {}
+
+/// `$@` is the program and its arguments: nothing is interpreted by the shell.
+/// macOS removes `DYLD_*` when it starts `sh`, so it travels under another
+/// name and is restored here.
+#[cfg(unix)]
+const WATCHER: &str = r#"if [ -n "$TOOL_DYLD" ]; then export DYLD_LIBRARY_PATH="$TOOL_DYLD"; unset TOOL_DYLD; fi
+exec 3<&0
+"$@" </dev/null 3<&- &
+server=$!
+( cat <&3 >/dev/null; kill -KILL 0 ) >/dev/null 2>&1 &
+wait "$server""#;
+
+pub(super) struct Process {
+    child: Child,
+    #[cfg(windows)]
+    job: job::Job,
+    ended: bool,
+}
+
+impl Process {
+    pub(super) fn spawn(
+        program: &Path,
+        args: &[String],
+        mut env: Vec<(String, String)>,
+        cwd: &Path,
+        tail: &Tail,
+    ) -> std::io::Result<Process> {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new(program);
+            cmd.args(args).stdin(Stdio::null());
+            cmd
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            use std::os::unix::process::CommandExt;
+            let shell = if cfg!(target_os = "android") { "/system/bin/sh" } else { "/bin/sh" };
+            let mut cmd = Command::new(shell);
+            cmd.args(["-c", WATCHER, "tool-engine-watcher"]).arg(program).args(args);
+            // Held open by `child` for as long as the server should live.
+            cmd.stdin(Stdio::piped()).process_group(0);
+            for (k, _) in env.iter_mut() {
+                if k == "DYLD_LIBRARY_PATH" {
+                    *k = "TOOL_DYLD".into();
+                }
+            }
+            cmd
+        };
+        cmd.env_clear()
+            .envs(env.drain(..))
+            .current_dir(cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_window(&mut cmd);
+        #[cfg(windows)]
+        let job = job::Job::new()?;
+        let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        if let Err(e) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        if let Some(out) = child.stdout.take() {
+            tail.follow(out);
+        }
+        if let Some(err) = child.stderr.take() {
+            tail.follow(err);
+        }
+        Ok(Process {
+            child,
+            #[cfg(windows)]
+            job,
+            ended: false,
+        })
+    }
+
+    /// Checked now, without waiting.
+    pub(super) fn is_running(&mut self) -> bool {
+        !self.ended && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(super) fn exit_code(&mut self) -> Option<i32> {
+        self.child.try_wait().ok().flatten().and_then(|s| s.code())
+    }
+
+    /// End the server and everything it started. Only ever this process.
+    pub(super) fn end(&mut self) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+        // The group id is the watcher's pid and stays ours while it has members.
+        #[cfg(unix)]
+        if self.child.id() > 1 {
+            unsafe {
+                libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut c_void;
+    const EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimits {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: u32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    pub(super) struct Job(Handle);
+
+    // A job handle may be used from any thread.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        pub(super) fn new() -> std::io::Result<Job> {
+            // SAFETY: no attributes and no name; the handle is checked.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = Job(handle);
+            let mut info = ExtendedLimits::default();
+            info.basic.limit_flags = KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is the structure this class expects, with its size.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        pub(super) fn assign(&self, child: &std::process::Child) -> std::io::Result<()> {
+            // SAFETY: both handles are live for the duration of the call.
+            if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as Handle) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(super) fn terminate(&self) {
+            // SAFETY: the handle is ours and open.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}

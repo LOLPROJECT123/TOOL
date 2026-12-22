@@ -121,6 +121,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::skill_packs::routes())
         // LoRA adapter manifest (#41): owner only.
         .merge(crate::lora_adapters::routes())
+        // Start and stop an installed llama.cpp server (#118): owner only.
+        .merge(crate::engine_host::routes())
         // Model picker (#117): owner only.
         .merge(crate::model_picker::routes())
         .route("/health", get(health))

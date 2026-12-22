@@ -1135,8 +1135,7 @@ pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::
     };
     let start = Instant::now();
     permit.mark_sent();
-    let resp = client
-        .post(&url)
+    let resp = hosted_auth(client.post(&url), &req.provider, &url)
         .json(&serde_json::json!({
             "model": req.model_id,
             "messages": plan.messages,
@@ -1563,6 +1562,19 @@ async fn call_remote_openai_compat(
     }}, Some(fp)))
 }
 
+/// Add the key of a server TOOL started, when `url` is that server (#118).
+fn hosted_auth(request: reqwest::RequestBuilder, provider: &str, url: &str) -> reqwest::RequestBuilder {
+    let key = (provider == "llamacpp")
+        .then(|| reqwest::Url::parse(url).ok())
+        .flatten()
+        .and_then(|u| crate::engine_host::key_for(&u));
+    match key {
+        // `bearer_auth` marks the header as sensitive.
+        Some(key) => request.bearer_auth(key),
+        None => request,
+    }
+}
+
 async fn call_local_openai_compat(
     req: &GenerationRequest,
     warm_start: bool,
@@ -1582,8 +1594,7 @@ async fn call_local_openai_compat(
     let start = Instant::now();
     let client = endpoint_http_client(Duration::from_secs(120))?;
 
-    let resp = client
-        .post(&url)
+    let resp = hosted_auth(client.post(&url), &req.provider, &url)
         .json(&serde_json::json!({
             "model": req.model_id,
             "messages": msgs,

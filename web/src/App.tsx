@@ -24,6 +24,7 @@ import { OpenSpecPanel } from './components/OpenSpecPanel';
 import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
 import { SkillPacksPanel } from './components/SkillPacksPanel';
 import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
+import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, useHostedModel } from './components/EngineHostPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import {
@@ -233,6 +234,9 @@ export default function App() {
   }, []);
 
 
+  // The llama.cpp server TOOL started (#118).
+  const hosted = useHostedModel();
+
   const modelOptions = useMemo(() => {
     const detected = (discovery?.local_models ?? []).map((m) => ({
       provider: m.source_runtime === 'ollama' ? 'ollama' : m.source_runtime === 'lmstudio' ? 'lmstudio' : 'llamacpp',
@@ -243,9 +247,10 @@ export default function App() {
     }));
     return [
       ...detected,
+      ...hostedModelEntries(hosted, selectedModelKey),
       ...BUILTIN_MODELS.map((b) => ({ ...b, endpoint: undefined as string | undefined })),
     ];
-  }, [discovery]);
+  }, [discovery, hosted, selectedModelKey]);
 
   const selectedModel = useMemo(() => {
     const [prov, mid] = selectedModelKey.split('::');
@@ -533,6 +538,10 @@ export default function App() {
   const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
     const text = (overrideText ?? prompt).trim();
     if (!text || sending) return;
+    if (selectedModel && 'stopped' in selectedModel && selectedModel.stopped) {
+      setChatError(HOSTED_STOPPED_MESSAGE);
+      return;
+    }
     setChatError(null);
     setStreamingText('');
     setStreamMetrics(null);
@@ -1095,6 +1104,7 @@ export default function App() {
                   </div>
                 </>
               )}
+              <EngineHostPanel />
             </div>
           </div>
         )}
