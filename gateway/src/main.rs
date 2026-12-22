@@ -81,6 +81,7 @@ fn run_pair_command() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    sandbox::device_probe::run_child_if_requested();
     if std::env::args().nth(1).as_deref() == Some("pair") {
         return run_pair_command();
     }

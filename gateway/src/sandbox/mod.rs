@@ -1,3 +1,4 @@
+pub mod device_probe;
 pub mod lifecycle;
 
 use crate::db::{ApprovalOutcome, Database};
@@ -52,6 +53,10 @@ pub struct SandboxTierInfo {
     /// Untested platform backends are explicitly marked false.
     pub verified_on_platform: bool,
     pub notes: String,
+    /// Windows: what the last device check found (`device_probe`); absent
+    /// until one has run, and on other systems.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_check: Option<device_probe::DeviceCheck>,
 }
 
 #[cfg(test)]
@@ -77,6 +82,7 @@ pub fn fallback_tier_for_test() -> SandboxTierInfo {
         network_isolated: false,
         verified_on_platform: false,
         notes: "test override: no OS sandbox".into(),
+        device_check: None,
     }
 }
 
@@ -135,7 +141,11 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
     if let Some(t) = TIER_OVERRIDE.with(|o| o.borrow().clone()) {
         return t;
     }
-    host_sandbox_tier()
+    let mut tier = host_sandbox_tier();
+    if tier.tier == SandboxTier::WindowsAppContainer {
+        tier.device_check = device_probe::last_check();
+    }
+    tier
 }
 
 fn host_sandbox_tier() -> SandboxTierInfo {
@@ -155,6 +165,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             // where git cannot run in the AppContainer; the product probe is #111.
             verified_on_platform: true,
             notes: "Windows AppContainer with no capabilities, inside a kill-on-close Job Object. Tested on Windows 11 (24H2 and later let AppContainers use the NUL device and the mount point manager by default), and in CI on Windows Server 2022 and 2025 only after giving AppContainers the same access to those two devices as Windows 11 does (a CI-only change, see issue #111). Not verified on stock Windows Server 2022 or 2025: there the sandbox cannot open NUL or look up the drive letter of its working folder, so programs that need either (git, for one) fail inside it. Commands can read only the workspace plus places Windows opens to all apps (such as C:\\Windows and C:\\Program Files); they cannot read your user folder. They can write only inside the workspace (nothing there in read-only mode), apart from the sandbox's own private app folder that Windows gives every AppContainer, and have no network access, including localhost. Programs are found in System32, the Windows folder and your PATH (never the workspace); programs installed only for your user (under your user folder, such as a per-user Git or Python) usually cannot run in the sandbox because it cannot read their files. If the AppContainer cannot be set up, the command is refused, never run unconfined. The built-in file read/write tools run in the gateway itself and are confined by path checks instead.".into(),
+            device_check: None,
         }
     }
 
@@ -183,6 +194,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 // bwrap can actually create the sandbox on this host.
                 verified_on_platform: usable,
                 notes,
+                device_check: None,
             }
         } else {
             SandboxTierInfo {
@@ -192,6 +204,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 network_isolated: false,
                 verified_on_platform: false,
                 notes: "bwrap not found in PATH: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+                device_check: None,
             }
         }
     }
@@ -209,6 +222,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 // (run 50845390852).
                 verified_on_platform: true,
                 notes: "macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. Tested in CI on macOS 15 (Intel and Apple silicon, GitHub Actions runs 50850655176 and 50845390852): reads and writes outside the workspace, the gateway data dir, another agent's fork, localhost and the gateway's environment were all blocked.".into(),
+                device_check: None,
             }
         } else {
             SandboxTierInfo {
@@ -218,6 +232,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 network_isolated: false,
                 verified_on_platform: false,
                 notes: "sandbox-exec not found: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+                device_check: None,
             }
         }
     }
@@ -231,6 +246,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             network_isolated: false,
             verified_on_platform: false,
             notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+            device_check: None,
         }
     }
 }
@@ -1451,6 +1467,10 @@ async fn run_isolated_inner(
 ) -> std::result::Result<LaunchOutput, String> {
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
+        // git is not started when Windows denies it a device it needs.
+        if let Some(why) = device_probe::refuse_run(parts[0]).await {
+            return Err(why);
+        }
         let name = win_appcontainer::new_run_name();
         let journal = appcontainer_journal_dir();
         let mode = sandbox_mode.clone();
