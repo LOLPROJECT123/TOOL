@@ -563,6 +563,8 @@ impl Database {
         crate::lora_adapters::store::migrate(&conn)?;
         // Measured eval runs and trials (#42).
         crate::benchmark::store::migrate(&conn)?;
+        // Side questions (#110).
+        crate::btw::store::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [
