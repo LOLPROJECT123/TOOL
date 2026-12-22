@@ -548,6 +548,37 @@ pub fn revoke(db: &Database, id: &str) -> Result<bool> {
     delegation::revoke_tree(db, id).map(|(active, _)| active)
 }
 
+/// Whether a chain of agent principals (an agent, then its ancestors) may
+/// still act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainState {
+    Live,
+    /// One of them is revoked (or no longer exists).
+    Revoked,
+    /// None is revoked, but one has expired.
+    Expired,
+}
+
+/// Check every principal in `ids` (background commands call this for the
+/// agent that started them and its ancestors).
+pub fn chain_state(db: &Database, ids: &[String]) -> Result<ChainState> {
+    let now = now_unix();
+    db.with_conn(|c| {
+        let mut expired = false;
+        for id in ids {
+            let row: Option<(Option<i64>, i64)> = c
+                .query_row("SELECT revoked_at, expires_at FROM principals WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            match row {
+                None | Some((Some(_), _)) => return Ok(ChainState::Revoked),
+                Some((None, exp)) if exp <= now => expired = true,
+                Some(_) => {}
+            }
+        }
+        Ok(if expired { ChainState::Expired } else { ChainState::Live })
+    })
+}
+
 /// Issued phones, newest first. Never includes the token or its hash.
 pub fn list_devices(db: &Database) -> Result<Vec<Value>> {
     let now = now_unix();
@@ -785,12 +816,14 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec, metered: true },
     AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly, metered: false },
     // Background commands (`sandbox::lifecycle`). The handlers also scope
-    // listing and stopping to the agent's own session (a helper's session
-    // is its parent's, so it sees and stops no more than its parent).
-    // Starting and stopping are effects: metered (#27). Listing only reads.
+    // listing and stopping to the commands the agent itself or its helpers
+    // started (never another agent's or the owner's, even in the same chat).
+    // Starting is an effect: metered (#27). Stopping only ends the caller's
+    // own work and must work when the budget is used up, so it is never
+    // charged; listing only reads.
     AgentRoute { method: "POST", path: "/api/sandbox/bg/spawn", cap: Some(Cap::SandboxExec), body: BodyRule::Exec, metered: true },
     AgentRoute { method: "GET", path: "/api/sandbox/bg", cap: Some(Cap::SandboxExec), body: BodyRule::None, metered: false },
-    AgentRoute { method: "POST", path: "/api/sandbox/bg/stop", cap: Some(Cap::SandboxExec), body: BodyRule::SessionOnly, metered: true },
+    AgentRoute { method: "POST", path: "/api/sandbox/bg/stop", cap: Some(Cap::SandboxExec), body: BodyRule::SessionOnly, metered: false },
     AgentRoute { method: "POST", path: "/api/memory/curated/propose", cap: Some(Cap::MemoryPropose), body: BodyRule::SessionOnly, metered: false },
     // The holder is the token's principal; the body has only device_id (and ttl).
     AgentRoute { method: "POST", path: "/api/worktrees/agents/claim-device", cap: Some(Cap::Devices), body: BodyRule::None, metered: false },
@@ -1169,9 +1202,28 @@ async fn revoke_handler(
     State(state): State<crate::api::AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match delegation::revoke_tree(&state.db, &id) {
-        Ok((true, helpers)) => Json(json!({ "ok": true, "revoked": id, "helpers_revoked": helpers })).into_response(),
-        Ok((false, helpers)) if helpers > 0 => Json(json!({ "ok": true, "revoked": Value::Null, "helpers_revoked": helpers })).into_response(),
+    let revoked = delegation::revoke_tree(&state.db, &id);
+    // #73: running background commands of this agent and of every helper
+    // below it are stopped now (whole process tree; the runner records the
+    // outcome in GateLog). Done even if the token was already revoked, so
+    // nothing it started can outlive it. `reap` also catches anything the
+    // database says is revoked or expired.
+    let mut stopped = Vec::new();
+    if revoked.is_ok() {
+        for v in state.bg_procs.stop_subtree(&id, crate::sandbox::lifecycle::StopCause::Revoked) {
+            crate::sandbox::lifecycle::audit_revoked_stop(&state.db, &v);
+            stopped.push(v.id);
+        }
+        stopped.extend(state.bg_procs.reap(&state.db).into_iter().map(|v| v.id));
+    }
+    match revoked {
+        Ok((true, helpers)) => {
+            Json(json!({ "ok": true, "revoked": id, "helpers_revoked": helpers, "background_commands_stopped": stopped })).into_response()
+        }
+        Ok((false, helpers)) if helpers > 0 || !stopped.is_empty() => Json(
+            json!({ "ok": true, "revoked": Value::Null, "helpers_revoked": helpers, "background_commands_stopped": stopped }),
+        )
+        .into_response(),
         Ok((false, _)) => json_error(StatusCode::NOT_FOUND, "No active device or agent has this id."),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
