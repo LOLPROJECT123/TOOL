@@ -45,8 +45,10 @@ jobs:
         include:
         - language: actions
           build-mode: none
+        # Kotlin has no 'none' mode, and autobuild cannot find the Android
+        # project (web/src-tauri/gen/android), so it is built by hand below.
         - language: java-kotlin
-          build-mode: autobuild
+          build-mode: manual
         - language: javascript-typescript
           build-mode: none
         - language: rust
@@ -63,11 +65,47 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
 
-    # Add any setup steps before running the `github/codeql-action/init` action.
-    # This includes steps like installing compilers or runtimes (`actions/setup-node`
-    # or others). This is typically only required for manual builds.
-    # - name: Setup runtime (example)
-    #   uses: actions/setup-example@v1
+    # Android (java-kotlin) setup. Runs before CodeQL starts tracing.
+    - name: Set up Java for the Android build
+      if: matrix.language == 'java-kotlin'
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    # gradle-wrapper.jar is not committed, so install the Gradle version that
+    # gradle-wrapper.properties names.
+    - name: Read the Gradle version
+      if: matrix.language == 'java-kotlin'
+      id: gradle-version
+      shell: bash
+      run: |
+        version=$(sed -n 's/^distributionUrl=.*gradle-\(.*\)-bin\.zip$/\1/p' web/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties)
+        test -n "$version"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Gradle
+      if: matrix.language == 'java-kotlin'
+      uses: gradle/actions/setup-gradle@v6
+      with:
+        gradle-version: ${{ steps.gradle-version.outputs.version }}
+        cache-provider: basic
+        cache-disabled: true
+
+    # The committed tauri.settings.gradle holds a path from one developer's
+    # machine. Point it at the tauri crate that Cargo.lock pins, on this runner.
+    - name: Point Gradle at the Tauri Android library
+      if: matrix.language == 'java-kotlin'
+      shell: bash
+      run: |
+        manifest=$(cargo metadata --locked --format-version 1 --filter-platform aarch64-linux-android \
+          --manifest-path web/src-tauri/Cargo.toml \
+          | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')
+        library="$(dirname "$manifest")/mobile/android"
+        test -f "$library/build.gradle.kts"
+        printf "include ':tauri-android'\nproject(':tauri-android').projectDir = new File(\"%s\")\n" "$library" \
+          > web/src-tauri/gen/android/tauri.settings.gradle
+        cat web/src-tauri/gen/android/tauri.settings.gradle
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
@@ -82,24 +120,36 @@ jobs:
         # For more details on CodeQL's query packs, refer to: https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning#using-queries-in-ql-packs
         # queries: security-extended,security-and-quality
 
-    # If the analyze step fails for one of the languages you are analyzing with
-    # "We were unable to automatically build your code", modify the matrix above
-    # to set the build mode to "manual" for that language. Then modify this step
-    # to build your code.
-    # ℹ️ Command-line programs to run using the OS shell.
-    # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
-    - name: Run manual build steps
-      if: matrix.build-mode == 'manual'
+    # Compiles the app's Kotlin while CodeQL watches. It does not build the Rust
+    # library or an APK. No daemon or cache, so that the compiler really runs.
+    - name: Compile the Android Kotlin code
+      if: matrix.language == 'java-kotlin'
       shell: bash
+      working-directory: web/src-tauri/gen/android
+      timeout-minutes: 12
       run: |
-        echo 'If you are using a "manual" build mode for one or more of the' \
-          'languages you are analyzing, replace this with the commands to build' \
-          'your code, for example:'
-        echo '  make bootstrap'
-        echo '  make release'
-        exit 1
+        gradle :app:compileUniversalDebugKotlin \
+          --no-daemon --no-build-cache --no-configuration-cache \
+          -Pkotlin.compiler.execution.strategy=in-process
 
     - name: Perform CodeQL Analysis
+      id: analyze
       uses: github/codeql-action/analyze@v4
       with:
         category: "/language:${{matrix.language}}"
+
+    # Fails the job if the scan did not include the app's own Kotlin files.
+    - name: Check that the app's Kotlin was scanned
+      if: matrix.language == 'java-kotlin'
+      shell: bash
+      env:
+        DB_LOCATIONS: ${{ steps.analyze.outputs.db-locations }}
+      run: |
+        database=$(echo "$DB_LOCATIONS" | jq -r '.java // ."java-kotlin"')
+        unzip -Z1 "$database/src.zip" | grep '\.kt$' > "$RUNNER_TEMP/kotlin-files.txt"
+        echo "Kotlin files extracted: $(wc -l < "$RUNNER_TEMP/kotlin-files.txt")"
+        app=$(grep 'web/src-tauri/gen/android/app/src/' "$RUNNER_TEMP/kotlin-files.txt")
+        echo "From the app: $(echo "$app" | wc -l)"
+        echo "$app"
+        echo "$app" | grep -q '/MainActivity\.kt$'
+        echo "$app" | grep -q '/generated/'
