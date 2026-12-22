@@ -475,7 +475,8 @@ pub async fn run(state: &AppState, caller: &str, source: &str, input: &str, sche
     let mut resp = match crate::providers::generate_completion(&req, &permit, &state.vault, true, 0.0).await {
         Ok(r) => r,
         // A gate inside generate_completion refused it before it went out.
-        Err(e) if !permit.was_sent() => {
+        // An engine that is not running is a failed model, not a refusal.
+        Err(e) if !permit.was_sent() && !e.is::<crate::providers::model_origin::Unreachable>() => {
             return Err(LaneError::Refused(
                 StatusCode::CONFLICT,
                 json!({ "error": e.to_string(), "type": "gate_refused", "sent": false }),

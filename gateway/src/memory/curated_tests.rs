@@ -120,7 +120,7 @@ async fn fake_engine() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
     let seen_bg = seen.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let seen = seen_bg.clone();
             tokio::spawn(async move {
                 let mut req = Vec::new();

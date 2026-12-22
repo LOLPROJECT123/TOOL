@@ -18,6 +18,7 @@
 //!     (toggled with `PUT /api/settings/local-only`).
 
 use crate::db::Database;
+use rusqlite::OptionalExtension;
 
 pub const LOCAL_ONLY: &str = "local_only";
 pub const API_OK: &str = "api_ok";
@@ -66,11 +67,21 @@ pub fn env_lock_on() -> bool {
     env_flag_on(std::env::var(LOCK_ENV_VAR).ok().as_deref())
 }
 
-/// Persisted gateway-wide lock. A database error fails closed (locked).
+/// Persisted gateway-wide lock. No row means not locked. A row that cannot
+/// be read, or is not `{"enabled": true|false}`, means locked.
 pub fn setting_lock_on(db: &Database) -> bool {
-    match db.get_setting(LOCK_SETTING_KEY) {
-        Ok(Some((v, _))) => v.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false),
+    // Read directly, so an error is seen.
+    let row = db.with_conn(|conn| {
+        Ok(conn
+            .query_row("SELECT value_json FROM settings WHERE key = ?1", [LOCK_SETTING_KEY], |r| r.get::<_, String>(0))
+            .optional()?)
+    });
+    match row {
         Ok(None) => false,
+        Ok(Some(text)) => serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("enabled")?.as_bool())
+            .unwrap_or(true),
         Err(_) => true,
     }
 }
@@ -153,5 +164,37 @@ mod tests {
             .unwrap();
         assert_eq!(effective(&db, &["api_ok", "local_only"]), "local_only");
         assert_eq!(effective(&db, &["api_ok"]), "api_ok");
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_read_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        assert!(!setting_lock_on(&db), "no row");
+        for (value, on) in [
+            (serde_json::json!({ "enabled": false }), false),
+            (serde_json::json!({ "enabled": true }), true),
+            (serde_json::json!({ "enabled": "false" }), true),
+            (serde_json::json!({}), true),
+            (serde_json::json!(false), true),
+            (serde_json::Value::Null, true),
+        ] {
+            db.set_setting(LOCK_SETTING_KEY, &value, true).unwrap();
+            assert_eq!(setting_lock_on(&db), on, "{value}");
+        }
+        for broken in ["not json", "{\"enabled\": fal", ""] {
+            db.with_conn(|c| {
+                c.execute("UPDATE settings SET value_json = ?1 WHERE key = ?2", [broken, LOCK_SETTING_KEY])?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(setting_lock_on(&db), "{broken:?}");
+        }
+        db.with_conn(|c| {
+            c.execute_batch("DROP TABLE settings")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(setting_lock_on(&db), "read error");
     }
 }
