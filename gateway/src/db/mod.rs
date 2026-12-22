@@ -553,6 +553,8 @@ impl Database {
         crate::spend::migrate(&conn)?;
         // Decision lane answers: input hash, never the text (#28).
         crate::decide::migrate(&conn)?;
+        // Context blobs and verified compaction snapshots (#34).
+        crate::runtime::offload::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [
@@ -793,6 +795,34 @@ impl Database {
         pinned: bool,
     ) -> Result<EventRecord> {
         let conn = self.conn.lock().unwrap();
+        append_event_on(&conn, session_id, actor_kind, actor_id, event_type, payload, pinned)
+    }
+}
+
+/// Hash of one event in the session chain. `payload_json` is the exact text
+/// stored in `events.payload_json` (the bytes that were hashed).
+pub fn event_chain_hash(prev_hash: &str, session_id: &str, seq: i64, event_type: &str, payload_json: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(session_id.as_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(event_type.as_bytes());
+    hasher.update(payload_json.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// `Database::append_event` on a connection the caller already holds, so it
+/// can run inside a caller's transaction (context compaction, #34).
+pub(crate) fn append_event_on(
+    conn: &Connection,
+    session_id: &str,
+    actor_kind: &str,
+    actor_id: &str,
+    event_type: &str,
+    payload: serde_json::Value,
+    pinned: bool,
+) -> Result<EventRecord> {
+    {
         let (last_seq, prev_hash): (i64, String) = conn
             .query_row(
                 "SELECT seq, hash FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
@@ -805,14 +835,7 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let ts = Utc::now().to_rfc3339();
         let payload_json = serde_json::to_string(&payload)?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(prev_hash.as_bytes());
-        hasher.update(session_id.as_bytes());
-        hasher.update(seq.to_le_bytes());
-        hasher.update(event_type.as_bytes());
-        hasher.update(payload_json.as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = event_chain_hash(&prev_hash, session_id, seq, event_type, &payload_json);
 
         conn.execute(
             "INSERT INTO events (id, session_id, seq, ts, actor_kind, actor_id, event_type, payload_json, pinned, compacted, hash, prev_hash)
@@ -852,7 +875,9 @@ impl Database {
             prev_hash,
         })
     }
+}
 
+impl Database {
     pub fn list_events_since(&self, session_id: &str, after_seq: i64) -> Result<Vec<EventRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -891,16 +916,6 @@ impl Database {
         Ok(())
     }
 
-    pub fn mark_events_compacted(&self, session_id: &str, through_seq: i64, compacted: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        // Never compact pinned events (approvals, citations, high-stakes records, user-pinned facts)
-        conn.execute(
-            "UPDATE events SET compacted = ?1 WHERE session_id = ?2 AND seq <= ?3 AND pinned = 0",
-            params![if compacted { 1 } else { 0 }, session_id, through_seq],
-        )?;
-        Ok(())
-    }
-
     /// Copy one event's compacted flag (used when branching, #64).
     pub fn set_event_compacted(&self, event_id: &str, compacted: bool) -> Result<()> {
         let conn = self.conn.lock().unwrap();
@@ -934,45 +949,8 @@ impl Database {
             .collect())
     }
 
-    pub fn save_compaction_snapshot(
-        &self,
-        session_id: &str,
-        through_seq: i64,
-        summary: &serde_json::Value,
-    ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO compaction_snapshots (id, session_id, through_seq, summary_json, undone, created_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![id, session_id, through_seq, serde_json::to_string(summary)?, now],
-        )?;
-        Ok(id)
-    }
-
-    pub fn undo_compaction_snapshot(&self, snapshot_id: &str) -> Result<Option<(String, i64)>> {
-        let conn = self.conn.lock().unwrap();
-        let found: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT session_id, through_seq FROM compaction_snapshots WHERE id = ?1",
-                params![snapshot_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok();
-        if let Some((session_id, through_seq)) = found {
-            conn.execute(
-                "UPDATE compaction_snapshots SET undone = 1 WHERE id = ?1",
-                params![snapshot_id],
-            )?;
-            conn.execute(
-                "UPDATE events SET compacted = 0 WHERE session_id = ?1 AND seq <= ?2",
-                params![session_id, through_seq],
-            )?;
-            return Ok(Some((session_id, through_seq)));
-        }
-        Ok(None)
-    }
+    // Compaction snapshots, their blobs and the verified restore live in
+    // `crate::runtime::offload` (#34).
 
     pub fn record_usage(&self, rec: &UsageRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();

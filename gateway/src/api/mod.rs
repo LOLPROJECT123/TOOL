@@ -23,7 +23,7 @@ use crate::policy::{evaluate_high_stakes_policy, HighStakesCheckRequest};
 use crate::providers::{generate_completion, GenerationRequest, SecretVault};
 use crate::router::{decide_route, RouteRequest};
 use crate::runtime::{
-    available_runtime_adapters, compile_context_and_maybe_compact, WarmPool,
+    available_runtime_adapters, WarmPool,
 };
 #[cfg(test)] // non-test callers go through crate::tools (#63)
 use crate::sandbox::{execute_sandboxed_tool, ToolExecRequest};
@@ -46,6 +46,9 @@ use uuid::Uuid;
 
 mod cascade;
 mod code_verify;
+mod context;
+#[cfg(test)]
+mod context_tests;
 mod phone;
 #[cfg(test)]
 mod spend_tests;
@@ -141,8 +144,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/run", get(get_session_run))
         .route("/sessions/{id}/attach", get(attach_session_run))
         .route("/sessions/{id}/cancel", post(cancel_session_run))
-        .route("/sessions/{id}/compact", post(manual_compact))
-        .route("/compaction/{snapshot_id}/undo", post(undo_compact))
+        // Context offload + verified, reversible compaction (#34).
+        .merge(context::routes())
         .route("/events/{id}/pin", post(pin_event))
         .route("/usage", get(list_usage))
         .route("/usage/budgets", get(get_usage_budgets))
@@ -1921,28 +1924,6 @@ async fn send_message_stream(
     run_sse_response(hub, session_id, status, attachment)
 }
 
-async fn manual_compact(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-) -> impl IntoResponse {
-    match compile_context_and_maybe_compact(&state.db, &session_id, 16384, 0.0, true) {
-        Ok((_, Some(res), _)) => Json(serde_json::json!({ "ok": true, "compaction": res })).into_response(),
-        Ok((_, None, _)) => Json(serde_json::json!({ "ok": false, "reason": "Need >4 active messages to compact." })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
-async fn undo_compact(
-    State(state): State<AppState>,
-    Path(snapshot_id): Path<String>,
-) -> impl IntoResponse {
-    match state.db.undo_compaction_snapshot(&snapshot_id) {
-        Ok(Some((sid, seq))) => Json(serde_json::json!({ "ok": true, "session_id": sid, "restored_through_seq": seq })).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Snapshot not found" }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct PinReq {
     pinned: bool,
@@ -3228,10 +3209,11 @@ async fn branch_session_handler(
     // copied, so a branch replays none.
     // Only events covered by a summary that is itself inside the cutoff stay
     // compacted; forking before the summary keeps those turns as originals.
+    // A summary that was put back (#34: compacted itself) covers nothing.
     let covered_through = parent_events
         .iter()
         .take(cutoff)
-        .filter(|e| e.event_type == "compaction_summary")
+        .filter(|e| e.event_type == "compaction_summary" && !e.compacted)
         .filter_map(|e| e.payload["through_seq"].as_i64())
         .max()
         .unwrap_or(0);
@@ -3244,7 +3226,7 @@ async fn branch_session_handler(
             ev.payload.clone(),
             ev.pinned,
         ) {
-            if ev.compacted && ev.seq <= covered_through {
+            if ev.compacted && (ev.seq <= covered_through || ev.event_type == "compaction_summary") {
                 let _ = state.db.set_event_compacted(&copy.id, true);
             }
         }
