@@ -14,7 +14,25 @@ use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
 const ROOT: &str = "rootLORAtoken0123456789abcdef0123456789";
-const MIT: &str = "MIT License\n\nCopyright (c) 2026 Someone\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction.\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n";
+const MIT: &str = r#"MIT License
+
+Copyright (c) 2026 Someone
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+"#;
 
 struct Env {
     dir: tempfile::TempDir,
@@ -222,6 +240,7 @@ async fn agent_helper_and_phone_tokens_are_refused_on_every_route() {
         ("GET", "/api/lora-adapters/a", None),
         ("POST", "/api/lora-adapters/a/recheck", None),
         ("POST", "/api/lora-adapters/a/remove", None),
+        ("POST", "/api/lora-adapter-rows/1/remove", None),
     ];
     for token in [&agent, &helper, &phone] {
         for (method, uri, body) in &routes {
@@ -568,6 +587,131 @@ async fn a_tampered_row_is_not_trusted() {
     sql(&e, "DROP TABLE lora_adapters");
     assert!(gate(&e, "t-id").unwrap_err().contains("could not be read"));
     assert!(gate(&e, "claude-x").is_ok() && gate(&e, "gpt-5").is_ok());
+}
+
+/// One row holds something of the wrong type or encoding, as a damaged file
+/// might. The list still loads and the row can be removed from it.
+#[tokio::test]
+async fn a_damaged_row_can_be_removed_from_the_list() {
+    for damage in [
+        "manifest_json = CAST(x'7bff7d' AS TEXT)",
+        "findings_json = CAST(x'7bff7d' AS TEXT)",
+        "manifest_json = x'7b7d'",
+        "version_no = 'two'",
+        "name = CAST(x'7bff7d' AS TEXT)",
+        "name = x'00'",
+        "name = ''",
+        "created_at = x'00'",
+        "base_sha256 = 7",
+    ] {
+        let e = env();
+        let p = file(&e, "a.gguf", &adapter_bytes());
+        registered(&e, &manifest("d", &p, "d-id")).await;
+        registered(&e, &manifest("d", &p, "d-id")).await;
+        registered(&e, &manifest("ok", &p, "ok-id")).await;
+        sql(&e, "DROP TRIGGER lora_adapters_immutable");
+        sql(&e, &format!("UPDATE lora_adapters SET {damage} WHERE name = 'd' AND version_no = 2"));
+        e.db.with_conn(|c| Ok(super::store::migrate(c)?)).unwrap();
+
+        let refusal = gate(&e, "llama3").unwrap_err();
+        assert!(refusal.contains("Open LoRA adapters and remove it"), "{damage}: {refusal}");
+        assert!(gate(&e, "claude-x").is_ok(), "{damage}");
+
+        let (st, v) = call(&e.app, "GET", "/api/lora-adapters", ROOT, None).await;
+        assert_eq!(st, StatusCode::OK, "{damage}: {v}");
+        let rows = v["adapters"].as_array().unwrap();
+        let bad: Vec<&Value> = rows.iter().filter(|r| r["damaged"] == true).collect();
+        assert_eq!(bad.len(), 1, "{damage}: {v}");
+        assert_eq!(bad[0]["problem"], "This record is damaged. Remove it to use local models again.");
+        let good = rows.iter().find(|r| r["name"] == "ok").unwrap();
+        assert_eq!(good["damaged"], false);
+        // A good row is not removed by id.
+        let uri = format!("/api/lora-adapter-rows/{}/remove", good["row_id"]);
+        assert_eq!(call(&e.app, "POST", &uri, ROOT, None).await.0, StatusCode::NOT_FOUND, "{damage}");
+
+        let uri = format!("/api/lora-adapter-rows/{}/remove", bad[0]["row_id"]);
+        let (st, v) = call(&e.app, "POST", &uri, ROOT, None).await;
+        assert_eq!(st, StatusCode::OK, "{damage}: {v}");
+        assert!(gate(&e, "llama3").is_ok(), "{damage}");
+        let (_, v) = call(&e.app, "GET", "/api/lora-adapters", ROOT, None).await;
+        // A renamed row leaves version 1 under the old name, which is sound.
+        assert!(v["adapters"].as_array().unwrap().iter().all(|r| r["damaged"] == false), "{damage}: {v}");
+        assert!(p.is_file());
+        let audited = e.db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE tool_name = 'lora_adapter.remove_damaged'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        });
+        assert!(audited.unwrap() > 0, "{damage}");
+    }
+}
+
+#[tokio::test]
+async fn hidden_and_added_license_text() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let mut m = manifest("l", &p, "l-id");
+    for hidden in [
+        "Not for com\u{200b}mercial use.",
+        "Not for com\u{ad}mercial use.",
+        "A\u{0}B",
+        "\u{202e}esu rof toN",
+        "\u{feff}\u{feff}twice",
+    ] {
+        m.license_chain[1].text = format!("{MIT}\n{hidden}\n");
+        let (st, v) = register(&e, &m).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{hidden:?}: {v}");
+    }
+    m.license_chain[1].text = format!("\u{feff}{}", MIT.replace('\n', "\r\n").replace("to deal", "\tto deal"));
+    let clean = registered(&e, &m).await;
+    assert!(!codes(&clean, "warn").contains(&"license_extra_text".to_string()), "{clean}");
+    for added in ["For evaluation only.", "You cannot compete with X."] {
+        m.license_chain[1].text = format!("{MIT}\n{added}\n");
+        let v = registered(&e, &m).await;
+        assert!(codes(&v, "warn").contains(&"license_extra_text".to_string()), "{added}: {v}");
+    }
+}
+
+/// An adapter retrained and saved over the same file.
+#[tokio::test]
+async fn a_replaced_file_can_be_accepted_and_registered_again() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let m = manifest("r", &p, "r-id");
+    registered(&e, &m).await;
+    let other = gguf(&ADAPTER_KV, &PAIRS[..2]);
+    std::fs::write(&p, &other).unwrap();
+
+    // Replaced, then restored: Re-check is enough.
+    std::fs::write(&p, adapter_bytes()).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert!(gate(&e, "r-id").unwrap_err().contains("Press Re-check"));
+    let (_, v) = call(&e.app, "POST", "/api/lora-adapters/r/recheck", ROOT, None).await;
+    assert!(v["problem"].is_null(), "{v}");
+    assert!(gate(&e, "r-id").is_ok());
+
+    // Replaced for good.
+    std::fs::write(&p, &other).unwrap();
+    let (st, v) = register(&e, &m).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "This file is different from the one TOOL recorded.");
+    assert!(gate(&e, "r-id").unwrap_err().contains("choose Use the new file"));
+    let (_, v) = call(&e.app, "GET", "/api/models/integrity", ROOT, None).await;
+    let rec = &v["files"].as_array().unwrap()[0];
+    assert_eq!(rec["status"], "changed", "{v}");
+    let short = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes))[..12].to_string();
+    let says = format!("SHA-256 was {}, now {}", short(&adapter_bytes()), short(&other));
+    assert!(rec["detail"].as_str().unwrap().contains(&says), "{v}");
+
+    // Accepted: still refused until registered again.
+    let body = json!({ "path": m.adapter_path, "action": "accept" });
+    let (st, v) = call(&e.app, "POST", "/api/models/integrity", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(gate(&e, "r-id").unwrap_err().contains("Register it again"));
+    assert_eq!(registered(&e, &m).await["version_no"], 2);
+    assert!(gate(&e, "r-id").is_ok());
 }
 
 #[test]

@@ -176,6 +176,11 @@ impl Manifest {
             if link.text.len() > MAX_LICENSE_TEXT_BYTES {
                 return Err(format!("The license text of {:?} is longer than 64 KiB.", link.name));
             }
+            // What is read on screen must be what is there.
+            let body = link.text.strip_prefix('\u{feff}').unwrap_or(&link.text);
+            if body.chars().any(|c| !matches!(c, '\n' | '\r' | '\t') && (c.is_control() || is_hidden_char(c))) {
+                return Err(format!("The license text of {:?} has hidden or control characters. Paste it as plain text.", link.name));
+            }
         }
         if let Some(c) = &self.author_claims {
             one_line("The author's claim", c, 500)?;

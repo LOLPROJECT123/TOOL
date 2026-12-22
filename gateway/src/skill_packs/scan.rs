@@ -8,7 +8,7 @@ use super::source::{is_license_like, FrontMatter, SkillFile, LICENSE_NAMES, REPO
 use serde::{Deserialize, Serialize};
 
 /// Bump when a rule changes. Stored with every version.
-pub const SCAN_VERSION: i64 = 3;
+pub const SCAN_VERSION: i64 = 4;
 /// Findings of one kind listed per file.
 const MAX_PER_CODE_AND_FILE: usize = 20;
 pub const OWN_WORK_BASIS: &str = "own work (stated by the owner)";
@@ -209,46 +209,86 @@ fn official_length(id: &str) -> usize {
 }
 
 /// Words that mark a line as a condition, not as a name or a title.
-const CONDITION_WORDS: [&str; 10] =
-    ["use", "used", "may", "must", "not", "only", "no", "requires", "prohibited", "shall"];
+const CONDITION_WORDS: [&str; 19] = [
+    "use", "used", "may", "must", "not", "only", "no", "requires", "prohibited", "shall", "can", "cannot",
+    "never", "you", "your", "evaluation", "compete", "permitted", "forbidden",
+];
 
 /// A copyright or title line, which every copy of a short license words its
-/// own way. It is left out before the length is measured.
+/// own way. It is left out before the wording is compared.
 fn is_attribution(line: &str) -> bool {
-    let l = line.trim().trim_start_matches(['#', '*', '>', ' ']).trim_end_matches(['#', '*', ' ']).to_lowercase();
-    if l.len() > 150 || l.split(|c: char| !c.is_alphanumeric()).any(|w| CONDITION_WORDS.contains(&w)) {
+    let l = line
+        .trim()
+        .trim_start_matches(['\u{feff}', '#', '*', '>', ' '])
+        .trim_end_matches(['#', '*', ' '])
+        .to_lowercase();
+    if l.len() > 200 || l.split(|c: char| !c.is_alphanumeric()).any(|w| CONDITION_WORDS.contains(&w)) {
         return false;
     }
     let dated = l.chars().any(|c| c.is_ascii_digit()) || l.contains("<year>") || l.contains("(c)") || l.contains('\u{a9}');
     let title = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| {
-        matches!(w, "the" | "mit" | "isc" | "bsd" | "license" | "licence" | "2" | "3" | "clause" | "new" | "revised" | "simplified")
+        matches!(
+            w,
+            "the" | "mit" | "isc" | "bsd" | "license" | "licence" | "2" | "3" | "clause" | "new" | "revised"
+                | "simplified" | "modified"
+        )
     });
-    l == "all rights reserved." || (l.starts_with("copyright") && dated) || title
+    l.trim_end_matches('.') == "all rights reserved"
+        || (l.starts_with("copyright") && dated)
+        || (l.starts_with('\u{a9}') && dated)
+        || l.starts_with("spdx-license-identifier:")
+        || title
 }
 
-/// Length of a short license without its title and copyright lines.
-fn body_length(text: &str) -> usize {
-    let body: Vec<&str> = text.lines().filter(|l| !is_attribution(l)).collect();
-    normalize(&body.join("\n")).len()
+/// The words of a short license: no title or copyright lines, list markers,
+/// punctuation or case, so that only a change of wording shows.
+fn wording(text: &str) -> String {
+    let body: Vec<&str> = text
+        .lines()
+        .filter(|l| !is_attribution(l))
+        .map(|l| {
+            let l = l.trim_start_matches(['\u{feff}', ' ', '\t', '>', '#']);
+            match l.split_once(char::is_whitespace) {
+                Some((mark, rest)) if is_list_marker(mark) => rest,
+                _ => l,
+            }
+        })
+        .collect();
+    normalize(&body.join("\n"))
+        .replace("and/or", "and")
+        .replace('-', "")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// Characters a short license may differ by (a name filled into a clause)
-/// before it warns: less than a sentence.
-const SHORT_ALLOWANCE: usize = 32;
+/// "1.", "a)", "(iii)" or a bullet at the start of a line.
+fn is_list_marker(mark: &str) -> bool {
+    if matches!(mark, "-" | "*" | "+" | "\u{2022}") {
+        return true;
+    }
+    let inner = mark.trim_start_matches('(').trim_end_matches([')', '.']);
+    inner.len() < mark.len()
+        && (1..=3).contains(&inner.len())
+        && (inner.chars().all(|c| c.is_ascii_digit()) || inner.len() == 1 || inner.chars().all(|c| "ivx".contains(c)))
+}
 
-/// True when a recognised license file holds more than the license. The
-/// short licenses are measured closely; for the long ones an eighth more, and
-/// at least 400 characters.
+/// True when a recognised license file holds more than the license. For the
+/// short licenses anything left beside the official wording counts, a name
+/// filled into a clause included. The long ones are only measured: an eighth
+/// more than official, and at least 400 characters, so one added sentence is
+/// not seen there.
 pub(crate) fn has_extra_text(id: &str, text: &str) -> bool {
     let short = match id {
-        "MIT" => Some(MIT_BODY),
-        "ISC" => Some(ISC_BODY),
-        "BSD-2-Clause" => Some(BSD2_BODY),
-        "BSD-3-Clause" => Some(BSD3_BODY),
+        "MIT" => Some(MIT_TEXT),
+        "ISC" => Some(ISC_TEXT),
+        "BSD-2-Clause" => Some(BSD2_TEXT),
+        "BSD-3-Clause" => Some(BSD3_TEXT),
         _ => None,
     };
     match short {
-        Some(official) => body_length(text) > official + SHORT_ALLOWANCE,
+        Some(official) => wording(text) != wording(official),
         None => {
             let official = official_length(id);
             normalize(text).len() > official + (official / 8).max(400)
@@ -256,11 +296,43 @@ pub(crate) fn has_extra_text(id: &str, text: &str) -> bool {
     }
 }
 
-/// `body_length` of each short license's official text (a test checks them).
-const MIT_BODY: usize = 1020;
-const ISC_BODY: usize = 695;
-const BSD2_BODY: usize = 1232;
-const BSD3_BODY: usize = 1423;
+/// The official wording of the short licenses, without title and copyright.
+const MIT_TEXT: &str = r#"Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE."#;
+
+const ISC_TEXT: &str = r#"Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE."#;
+
+const BSD2_TEXT: &str = r#"Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE."#;
+
+const BSD3_TEXT: &str = r#"Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE."#;
 
 /// The SPDX id of a license text, or `None` when it is not recognised or
 /// restricts use.
@@ -494,18 +566,38 @@ fn runs_its_input(word: &str, code: &str) -> bool {
     if code.contains("$(") || (shell_like && (code.contains("%x") || code.matches('`').count() >= 2)) {
         return true;
     }
+    // Matched anywhere, so that `os.execvp` and `create_subprocess_shell` count.
+    let lower = code.to_ascii_lowercase();
+    let anywhere = ["spawn", "subprocess", "compile", "exec", "eval", "system", "code.interact", "interact(", "runpy"];
+    if anywhere.iter().any(|w| lower.contains(w)) || (shell_like && loads_stdin(&lower)) {
+        return true;
+    }
     code.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| {
-        w.starts_with("exec")
-            || w.to_ascii_lowercase().contains("eval")
-            || matches!(
-                w,
-                "system" | "subprocess" | "child_process" | "Function" | "compile" | "popen" | "spawn" | "spawnSync"
-                    | "runpy" | "__import__" | "__builtins__" | "builtins" | "globals" | "importlib" | "pickle"
-                    | "cPickle" | "marshal" | "pty" | "ctypes" | "vm" | "runInNewContext" | "runInThisContext" | "qx"
-                    | "Open3"
-            )
-            || (shell_like && matches!(w, "load" | "do"))
+        matches!(
+            w,
+            // Not a substring: "replace" holds "repl".
+            "repl" | "child_process" | "Function" | "popen" | "__import__" | "__builtins__" | "builtins" | "globals"
+                | "importlib" | "pickle" | "cPickle" | "marshal" | "pty" | "ctypes" | "vm" | "runInNewContext"
+                | "runInThisContext" | "qx" | "Open3"
+        ) || (shell_like && matches!(w, "load" | "do"))
     })
+}
+
+/// `require`, `load` or `do` of standard input, which runs it.
+fn loads_stdin(code: &str) -> bool {
+    code.match_indices("/dev/stdin").any(|(at, _)| {
+        let before = code[..at].trim_end_matches(['"', '\'', '(', ' ', '\\']);
+        ["require", "load", "do"].iter().any(|w| before.ends_with(w))
+    })
+}
+
+/// `-i`: the interpreter goes on to run its standard input. Python also takes
+/// it bundled with other letters.
+fn is_interactive_flag(word: &str, flag: &str) -> bool {
+    flag == "-i"
+        || flag == "--interactive"
+        || (word.starts_with("python")
+            && flag.strip_prefix('-').is_some_and(|f| f.contains('i') && f.chars().all(|c| "bBdEhiIOPqsuvxc".contains(c))))
 }
 
 /// What interpreter `word`, given `args`, does with a download. `code` is the
@@ -523,6 +615,8 @@ fn interpreter_use<'a>(word: &str, args: impl Iterator<Item = &'a str>, code: &s
         }
         if arg == "-m" && word.starts_with("python") {
             module = true;
+        } else if is_interactive_flag(word, arg) {
+            return Pipe::Runs;
         } else if is_inline_flag(word, arg) {
             return if runs_its_input(word, code) { Pipe::Runs } else { Pipe::Data };
         } else if raw == "-" {
@@ -560,15 +654,48 @@ fn download_in_brackets(statement: &str) -> Pipe {
     worst
 }
 
+/// Split at any of `marks`. With `quoted`, not inside quotes. A quote opens
+/// only where a word can start, so that the apostrophe in "don't" does not.
+fn split_at<'a>(text: &'a str, marks: &[char], quoted: bool) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let (mut from, mut quote, mut previous, mut escaped) = (0, None, ' ', false);
+    for (i, c) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q && !escaped {
+                    quote = None;
+                }
+                escaped = q == '"' && c == '\\' && !escaped;
+            }
+            None if quoted && matches!(c, '"' | '\'') && !previous.is_alphanumeric() => quote = Some(c),
+            None if marks.contains(&c) => {
+                parts.push(&text[from..i]);
+                from = i + c.len_utf8();
+            }
+            None => {}
+        }
+        previous = c;
+    }
+    parts.push(&text[from..]);
+    parts
+}
+
+/// The line is read both ways and the worse answer counts: split everywhere, a
+/// pipe inside `sh -c "..."` is seen; split outside quotes only, inline code
+/// holding `;` stays with its command.
 fn download_use(line: &str) -> Pipe {
     let line = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|");
+    download_use_split(&line, false).max(download_use_split(&line, true))
+}
+
+fn download_use_split(line: &str, quoted: bool) -> Pipe {
     // Inline code may hold `;` and `|`, so it is searched up to the line's end.
     let code = line.split_once('|').map_or("", |(_, after)| after);
     let mut worst = Pipe::No;
-    for statement in line.replace(';', "\n").split('\n') {
+    for statement in split_at(line, &[';', '\n'], quoted) {
         worst = worst.max(download_in_brackets(statement));
         let mut fetched = false;
-        for segment in statement.split('|') {
+        for segment in split_at(statement, &['|'], quoted) {
             if fetched {
                 if let Some(word) = command_of(segment).filter(|w| is_runner(w)) {
                     let args = segment.split_whitespace().skip_while(|t| command_word(t) != word).skip(1);
@@ -851,16 +978,6 @@ pub(super) mod test_hooks {
     }
     pub fn pipes_data(line: &str) -> bool {
         super::download_use(line) == super::Pipe::Data
-    }
-    /// (measured, constant) for a short license's official text.
-    pub fn body_lengths(id: &str, text: &str) -> (usize, usize) {
-        let constant = match id {
-            "MIT" => super::MIT_BODY,
-            "ISC" => super::ISC_BODY,
-            "BSD-2-Clause" => super::BSD2_BODY,
-            _ => super::BSD3_BODY,
-        };
-        (super::body_length(text), constant)
     }
     pub fn unpinned(line: &str) -> bool {
         super::check_installs(line) == super::Install::Unpinned

@@ -233,6 +233,11 @@ fn observe_file(db: &Database, what: &str, path: &str, tensors: bool, report: &m
         return Err(Refusal::Bad(format!("The {what} is no longer where TOOL saw it. Rescan, then pick it again.")));
     }
     let rec = crate::model_integrity::observe(db, p).map_err(|e| Refusal::Bad(format!("The {what} could not be checked: {e}")))?;
+    // The record of a changed file keeps the old size and time, so the check
+    // below would only ever say to try again.
+    if rec.status == crate::model_integrity::STATUS_CHANGED {
+        return Err(Refusal::Conflict("This file is different from the one TOOL recorded.".into()));
+    }
     if crate::model_integrity::is_blocking(&rec.status) {
         report.block("integrity", format!("The {what} failed its integrity check ({}). {}", rec.status, rec.detail));
     }
@@ -341,7 +346,7 @@ struct Registered {
 /// modified time with the last full hash; it does not hash.
 fn problem(db: &Database, row: &Row, v: &Verified) -> Option<String> {
     if v.report.blocked() {
-        return Some("its checks found a problem that blocks it".into());
+        return Some("its checks found a problem that blocks it. Open it to see why, then register it again".into());
     }
     let mut files = vec![("adapter file", v.manifest.adapter_path.as_str(), row.adapter_sha256.as_str())];
     if let Some(path) = &v.manifest.base.path {
@@ -352,16 +357,25 @@ fn problem(db: &Database, row: &Row, v: &Verified) -> Option<String> {
             return Some(format!("the integrity record of its {what} could not be read"));
         };
         let Some((size, mtime)) = file_facts(FsPath::new(&rec.path)) else {
-            return Some(format!("its {what} is missing"));
+            return Some(format!("its {what} is missing. Put it back and press Re-check"));
         };
+        // Before the size and time: the record of a changed file keeps the old
+        // ones, and another Re-check would not help.
+        if rec.status == crate::model_integrity::STATUS_CHANGED {
+            return Some(format!(
+                "its {what} is different from the one TOOL recorded. Put that file back and press Re-check, or choose Use the new file"
+            ));
+        }
         if size != rec.size || mtime != rec.mtime_unix {
-            return Some(format!("its {what} changed since it was last hashed"));
+            return Some(format!("its {what} changed since it was last hashed. Press Re-check"));
         }
         if crate::model_integrity::is_blocking(&rec.status) {
             return Some(format!("its {what} failed the integrity check ({})", rec.status));
         }
         if rec.sha256 != sha {
-            return Some(format!("its {what} is not the file that was registered"));
+            return Some(format!(
+                "its {what} is not the file that was registered. Register it again to use this file, or put the registered file back, press Re-check and choose Use the new file"
+            ));
         }
     }
     None
@@ -389,13 +403,13 @@ pub fn gate(db: &Database, session_id: &str, model_ids: &[&str]) -> Result<(), S
             let reason = match verified {
                 Some(v) if v.manifest.served_as.iter().any(|s| served_key(s) == key) => problem(db, row, v).map(|p| {
                     format!(
-                        "Refused: the LoRA adapter '{}' cannot be used because {p}. Open LoRA adapters, then Re-check it, register it again or remove it.",
+                        "Refused: the LoRA adapter '{}' cannot be used because {p}. Do this in LoRA adapters, or remove the adapter there.",
                         row.name
                     )
                 }),
                 // Which ids it serves cannot be trusted, so no local id passes.
                 None if !is_known_cloud_id(id) => Some(format!(
-                    "Refused: the stored record of LoRA adapter '{}' does not match its hashes. Open LoRA adapters and remove it.",
+                    "Refused: the stored record of LoRA adapter '{}' is damaged: it does not match its hashes. Open LoRA adapters and remove it.",
                     row.name
                 )),
                 _ => None,
@@ -477,6 +491,7 @@ pub fn routes() -> Router<AppState> {
         .route("/lora-adapters/{name}", get(detail_handler))
         .route("/lora-adapters/{name}/recheck", post(recheck_handler))
         .route("/lora-adapters/{name}/remove", post(remove_handler))
+        .route("/lora-adapter-rows/{id}/remove", post(remove_row_handler))
 }
 
 /// One audit row: names, hashes and outcome only.
@@ -530,9 +545,13 @@ async fn register_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>
     respond(result)
 }
 
+const DAMAGED: &str = "This record is damaged. Remove it to use local models again.";
+
 fn summary(db: &Database, row: &Row) -> Value {
     let verified = row.verify();
     let mut out = json!({
+        "row_id": row.id,
+        "damaged": verified.is_none(),
         "name": row.name,
         "version_no": row.version_no,
         "manifest_sha256": row.manifest_sha256,
@@ -552,7 +571,7 @@ fn summary(db: &Database, row: &Row) -> Value {
         }
         None => {
             out["blocked"] = json!(true);
-            out["problem"] = json!("its stored record does not match its hashes");
+            out["problem"] = json!(DAMAGED);
         }
     }
     out
@@ -596,7 +615,7 @@ async fn detail_handler(_o: OwnerOnly, State(state): State<AppState>, Path(name)
 fn recheck(db: &Database, name: &str) -> Result<Value, Refusal> {
     let row = find(db, name)?;
     let Some(v) = row.verify() else {
-        return Err(Refusal::Conflict("The stored record does not match its hashes. Remove this adapter.".into()));
+        return Err(Refusal::Conflict(DAMAGED.into()));
     };
     for path in std::iter::once(&v.manifest.adapter_path).chain(&v.manifest.base.path) {
         if let Some(rec) = db.get_model_file(path)? {
@@ -628,4 +647,14 @@ async fn remove_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>, 
     };
     audit(&state, &p, "lora_adapter.remove", what, result.as_ref().err().map(Refusal::message));
     respond(result.map(|()| json!({ "removed": name })))
+}
+
+async fn remove_row_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    let result = store::remove_damaged(&state.db, id);
+    let what = match &result {
+        Ok(()) => json!({ "row_id": id }),
+        Err(_) => json!({}),
+    };
+    audit(&state, &p, "lora_adapter.remove_damaged", what, result.as_ref().err().map(Refusal::message));
+    respond(result.map(|()| json!({ "removed_row": id })))
 }

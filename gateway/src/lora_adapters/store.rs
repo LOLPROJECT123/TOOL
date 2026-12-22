@@ -6,7 +6,7 @@ use super::Report;
 use crate::db::Database;
 use crate::skill_packs::Refusal;
 use chrono::Utc;
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, types::ValueRef, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -44,6 +44,10 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 /// The newest version of a name that has not been removed, as stored.
 #[derive(Debug, Clone)]
 pub struct Row {
+    /// SQLite's rowid: how a row with an unreadable name is removed.
+    pub id: i64,
+    /// A column holds the wrong type or text that is not UTF-8.
+    mistyped: bool,
     pub name: String,
     pub version_no: i64,
     manifest_json: String,
@@ -82,6 +86,9 @@ impl Row {
     /// The manifest and findings, or `None` when the row does not match its
     /// own hashes.
     pub fn verify(&self) -> Option<Verified> {
+        if self.mistyped {
+            return None;
+        }
         let manifest: Manifest = serde_json::from_str(&self.manifest_json).ok()?;
         let expected = findings_hash(
             &self.manifest_sha256,
@@ -97,7 +104,7 @@ impl Row {
     }
 }
 
-const LIVE: &str = "SELECT name, version_no, manifest_json, manifest_sha256, adapter_sha256, base_sha256,
+const LIVE: &str = "SELECT rowid, name, version_no, manifest_json, manifest_sha256, adapter_sha256, base_sha256,
         findings_json, findings_sha256, created_at, created_by
     FROM lora_adapters AS a
     WHERE removed_at IS NULL AND version_no =
@@ -106,21 +113,57 @@ const LIVE: &str = "SELECT name, version_no, manifest_json, manifest_sha256, ada
 
 fn live_rows(c: &Connection) -> rusqlite::Result<Vec<Row>> {
     let mut stmt = c.prepare(LIVE)?;
-    let rows = stmt.query_map([], |r| {
-        Ok(Row {
-            name: r.get(0)?,
-            version_no: r.get(1)?,
-            manifest_json: r.get(2)?,
-            manifest_sha256: r.get(3)?,
-            adapter_sha256: r.get(4)?,
-            base_sha256: r.get(5)?,
-            findings_json: r.get(6)?,
-            findings_sha256: r.get(7)?,
-            created_at: r.get(8)?,
-            created_by: r.get(9)?,
-        })
-    })?;
+    let rows = stmt.query_map([], read_row)?;
     rows.collect()
+}
+
+/// Read a row column by column, whatever SQLite holds there, so that one
+/// damaged row never fails the whole read. It fails `verify` instead.
+fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+    let mut mistyped = false;
+    let mut text = |i: usize| -> rusqlite::Result<String> {
+        let value = r.get_ref(i)?;
+        mistyped |= !matches!(value, ValueRef::Text(b) if std::str::from_utf8(b).is_ok());
+        Ok(match value {
+            ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+            ValueRef::Integer(n) => n.to_string(),
+            ValueRef::Real(n) => n.to_string(),
+            ValueRef::Null => String::new(),
+        })
+    };
+    let name = text(1)?;
+    let manifest_json = text(3)?;
+    let manifest_sha256 = text(4)?;
+    let adapter_sha256 = text(5)?;
+    let findings_json = text(7)?;
+    let findings_sha256 = text(8)?;
+    let created_at = text(9)?;
+    let created_by = text(10)?;
+    let base_sha256 = match r.get_ref(6)? {
+        ValueRef::Null => None,
+        _ => Some(text(6)?),
+    };
+    let version_no = match r.get_ref(2)? {
+        ValueRef::Integer(n) => n,
+        _ => {
+            mistyped = true;
+            0
+        }
+    };
+    Ok(Row {
+        id: r.get(0)?,
+        mistyped,
+        name,
+        version_no,
+        manifest_json,
+        manifest_sha256,
+        adapter_sha256,
+        base_sha256,
+        findings_json,
+        findings_sha256,
+        created_at,
+        created_by,
+    })
 }
 
 pub fn live(db: &Database) -> Result<Vec<Row>, Refusal> {
@@ -145,10 +188,12 @@ pub fn insert(db: &Database, new: NewRow, actor: &str) -> Result<i64, Refusal> {
     let run = |c: &Connection| -> Result<i64, Refusal> {
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
         let wanted: Vec<String> = m.served_as.iter().map(|s| served_key(s)).collect();
-        for row in live_rows(&tx)?.iter().filter(|r| r.name != m.name) {
+        // A new version replaces a row of the same name only when its version
+        // number can be read; any other damaged row has to go first.
+        for row in live_rows(&tx)?.iter().filter(|r| r.name != m.name || r.mistyped) {
             let Some(other) = row.verify() else {
                 return Err(Refusal::Conflict(format!(
-                    "The stored record of adapter {:?} does not match its hashes. Remove it first.",
+                    "The stored record of adapter {:?} is damaged: it does not match its hashes. Remove it in the LoRA adapters list first.",
                     row.name
                 )));
             };
@@ -197,5 +242,23 @@ pub fn remove(db: &Database, name: &str) -> Result<(), Refusal> {
     if changed == 0 {
         return Err(Refusal::NotFound("No adapter with this name.".into()));
     }
+    Ok(())
+}
+
+/// Remove the adapter whose listed row is damaged, found by row id because its
+/// name may be unreadable. Like `remove`, it marks every version of the name
+/// removed, so an older version does not come back in its place. The names
+/// are compared inside SQLite, byte for byte.
+pub fn remove_damaged(db: &Database, id: i64) -> Result<(), Refusal> {
+    if !live(db)?.iter().any(|r| r.id == id && r.verify().is_none()) {
+        return Err(Refusal::NotFound("No damaged record with this id. Refresh the list.".into()));
+    }
+    db.with_conn(|c| {
+        Ok(c.execute(
+            "UPDATE lora_adapters SET removed_at = ?1
+             WHERE removed_at IS NULL AND name = (SELECT name FROM lora_adapters WHERE rowid = ?2)",
+            params![Utc::now().to_rfc3339(), id],
+        )?)
+    })?;
     Ok(())
 }

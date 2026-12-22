@@ -6,6 +6,8 @@ import { useCallback, useEffect, useState } from 'react';
 // changed. It does not load models, download anything or start an engine.
 
 interface Summary {
+  row_id: number;
+  damaged: boolean;
   name: string;
   version_no: number;
   blocked: boolean;
@@ -41,6 +43,7 @@ interface ModelFile {
   path: string;
   file_name: string;
   status: string;
+  detail: string;
 }
 
 interface LinkForm {
@@ -156,7 +159,42 @@ export function LoraAdaptersPanel() {
     } finally {
       setBusy(false);
       await load();
+      await loadFiles();
     }
+  };
+
+  // A file saved over one TOOL had recorded, for example a retrained adapter.
+  const changedFile = (path: string | null | undefined, then: () => Promise<void> | void = () => {}) => {
+    const f = files.find((x) => x.path === path);
+    if (!f || f.status !== 'changed') return null;
+    const hashes = /SHA-256 was (\w+), now (\w+)/.exec(f.detail);
+    return (
+      <div style={column}>
+        <span style={danger}>{f.file_name} is different from the one TOOL recorded.</span>
+        <span style={small}>{hashes ? `Recorded SHA-256 ${hashes[1]}… · current ${hashes[2]}…` : f.detail}</span>
+        <div>
+          <button
+            className="btn sm"
+            disabled={busy}
+            onClick={() => {
+              if (!window.confirm(`Use the file now at ${f.path}? Do this only if you replaced it on purpose. Adapters registered with the old file stay refused until you register them again.`)) return;
+              void act(
+                () =>
+                  fetch('/api/models/integrity', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ path: f.path, action: 'accept' }),
+                  }),
+                'TOOL now records the new file. Register the adapter again to use it.',
+                then,
+              );
+            }}
+          >
+            Use the new file
+          </button>
+        </div>
+      </div>
+    );
   };
 
   const register = () => {
@@ -242,6 +280,8 @@ export function LoraAdaptersPanel() {
       </div>
       {d.problem ? <p style={danger}>Chats that use it are refused: {d.problem}.</p> : <p>Chats may use it.</p>}
       <p>Not evaluated on TOOL.</p>
+      {changedFile(d.manifest?.adapter_path, () => show(d.name))}
+      {changedFile(d.manifest?.base.path, () => show(d.name))}
       <div style={small}>
         Adapter file SHA-256: {d.adapter_sha256}
         <br />
@@ -343,9 +383,11 @@ export function LoraAdaptersPanel() {
             </button>
           </div>
           {picker('adapter_path', 'Adapter file', 'Pick the adapter file')}
+          {changedFile(form.adapter_path)}
           {field('expected_sha256', "Publisher's SHA-256 (optional)")}
           {field('base_name', 'Base model name')}
           {picker('base_path', 'Base model file (optional)', 'No base file')}
+          {changedFile(form.base_path)}
           {field('rank', 'Rank (1 to 1024)')}
           <label>
             Engine{' '}
@@ -399,7 +441,26 @@ export function LoraAdaptersPanel() {
 
       {adapters.length === 0 && <p>No adapters yet.</p>}
       {adapters.map((a) => (
-        <div key={a.name} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
+        <div key={a.row_id} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
+          {a.damaged ? (
+            <div style={danger}>
+              <strong>{a.name || 'Unnamed record'}</strong> {a.problem}{' '}
+              <button
+                className="btn sm"
+                disabled={busy}
+                onClick={() =>
+                  void act(
+                    () => fetch(`/api/lora-adapter-rows/${a.row_id}/remove`, { method: 'POST' }),
+                    'Removed. No file was touched.',
+                    () => setOpen(null),
+                  )
+                }
+              >
+                Remove
+              </button>
+            </div>
+          ) : (
+          <>
           <button className="btn sm" onClick={() => void show(a.name)}>
             {a.name}
           </button>{' '}
@@ -407,6 +468,8 @@ export function LoraAdaptersPanel() {
           <div style={small}>
             Version {a.version_no} · Not evaluated on TOOL · Used as {a.served_as?.join(', ') ?? 'unknown'}
           </div>
+          </>
+          )}
         </div>
       ))}
       {open && detail(open)}
