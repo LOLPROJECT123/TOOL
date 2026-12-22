@@ -148,6 +148,9 @@ async fn main() -> anyhow::Result<()> {
     // run (no browser signed in as the owner yet).
     let pair_code = principal::startup_pairing_code(&state.db)?;
     let bg_procs = state.bg_procs.clone();
+    // #73: background commands of agents whose token expired (or was
+    // revoked outside this process) are stopped within a few seconds.
+    bg_procs.spawn_reaper(state.db.clone(), crate::sandbox::lifecycle::REAP_EVERY);
     let app = build_router(state);
     if cfg.auth_token_source == "generated" {
         eprintln!(
