@@ -116,6 +116,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::composer::routes())
         // Decision lane, Local Only, owner only (#28).
         .merge(crate::decide::routes())
+        // Skill import gate (#41): owner only.
+        .merge(crate::skill_packs::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -1047,8 +1049,13 @@ async fn send_message(
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
-    crate::memory::curated::inject_reference_notes(
+    let notes_used = crate::memory::curated::inject_reference_notes(
         state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
+    );
+    // Skills the owner turned on for this chat (#41), after the notes block.
+    crate::skill_packs::prompt::inject_active_skills(
+        &state.db, &principal, &session_id, sw_profile.as_ref(), usize::from(notes_used > 0),
         &mut messages, &mut replay_history,
     );
     let sw_report = match &sw_profile {
@@ -1559,8 +1566,13 @@ async fn send_message_stream(
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
-    crate::memory::curated::inject_reference_notes(
+    let notes_used = crate::memory::curated::inject_reference_notes(
         state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
+    );
+    // Skills the owner turned on for this chat (#41), after the notes block.
+    crate::skill_packs::prompt::inject_active_skills(
+        &state.db, &principal, &session_id, sw_profile.as_ref(), usize::from(notes_used > 0),
         &mut messages, &mut replay_history,
     );
     let sw_report = match &sw_profile {
