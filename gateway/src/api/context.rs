@@ -1,0 +1,161 @@
+//! Context offload and reversible compaction routes (#34).
+//!
+//! - `POST /api/sessions/{id}/compact` — owner only; optional body
+//!   `{"context_limit": <tokens>}`.
+//! - `POST /api/compaction/{snapshot_id}/undo` — owner only ("Put back"):
+//!   verified restore, 409 on any hash/chain/blob problem.
+//! - `GET /api/context/blobs/{id}` — hash-verified read. Owner: any blob;
+//!   agent: only its own chat's (the agent route allowlist does not include
+//!   this route yet, so agent tokens are refused at the middleware today).
+//!
+//! Local only: everything stays in the gateway's SQLite file.
+use super::AppState;
+use crate::principal::{OwnerOnly, Principal};
+use crate::runtime::offload::{self, ContextError};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/sessions/{id}/compact", post(manual_compact))
+        .route("/compaction/{snapshot_id}/undo", post(undo_compact))
+        .route("/context/blobs/{id}", get(get_blob))
+}
+
+const DEFAULT_CONTEXT_LIMIT: i64 = 16384;
+const MAX_CONTEXT_LIMIT: i64 = 10_000_000;
+
+pub(crate) fn context_error(e: &ContextError) -> Response {
+    let (status, code) = match e {
+        ContextError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        ContextError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        ContextError::Conflict { code, .. } => (StatusCode::CONFLICT, *code),
+        ContextError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "storage"),
+    };
+    (status, Json(serde_json::json!({ "ok": false, "error": e.to_string(), "code": code }))).into_response()
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactReq {
+    context_limit: Option<i64>,
+}
+
+async fn manual_compact(
+    OwnerOnly(_owner): OwnerOnly,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: CompactReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CompactReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": "Send {} or {\"context_limit\": <tokens>}." })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    let context_limit = req.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
+    if !(1..=MAX_CONTEXT_LIMIT).contains(&context_limit) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "context_limit must be between 1 and 10000000 tokens." })),
+        )
+            .into_response();
+    }
+    match state.db.get_session(&session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return context_error(&ContextError::NotFound("Session not found".into())),
+        Err(e) => return context_error(&ContextError::Storage(e)),
+    }
+    let opts = crate::runtime::CompactOptions::new(context_limit, 0.0, true);
+    match crate::runtime::maybe_compact(&state.db, &session_id, &opts) {
+        Ok(Some(res)) => Json(serde_json::json!({ "ok": true, "compaction": res })).into_response(),
+        Ok(None) => Json(serde_json::json!({
+            "ok": false,
+            "reason": "Need more than 4 messages that are not pinned to tuck any away."
+        }))
+        .into_response(),
+        Err(e) => context_error(&e),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UndoReq {
+    /// The chat the caller is looking at. A branch carries a copy of its
+    /// parent's summary; putting that back from the branch is refused
+    /// instead of silently restoring the parent chat.
+    session_id: Option<String>,
+}
+
+async fn undo_compact(
+    principal: Principal,
+    State(state): State<AppState>,
+    Path(snapshot_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: UndoReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        UndoReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": "Send {} or {\"session_id\": \"...\"}." })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    if let Some(expected) = req.session_id.as_deref() {
+        if principal.is_owner() {
+            match offload::snapshot_session(&state.db, &snapshot_id) {
+                Ok(Some(actual)) if actual != expected => {
+                    return context_error(&ContextError::Conflict {
+                        code: "other_chat",
+                        message: "These messages were tucked away in the chat this one was branched from. Open that chat to put them back.".into(),
+                    })
+                }
+                Ok(_) => {}
+                Err(e) => return context_error(&e),
+            }
+        }
+    }
+    match offload::restore(&state.db, &snapshot_id, &principal) {
+        Ok(out) => Json(serde_json::json!({
+            "ok": true,
+            "session_id": out.session_id,
+            "restored": out,
+        }))
+        .into_response(),
+        Err(e) => context_error(&e),
+    }
+}
+
+async fn get_blob(principal: Principal, State(state): State<AppState>, Path(blob_id): Path<String>) -> Response {
+    match offload::read_blob_as(&state.db, &principal, &blob_id) {
+        Ok((meta, body)) => {
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            Json(serde_json::json!({
+                "blob": meta,
+                "verified": true,
+                "payload": payload,
+            }))
+            .into_response()
+        }
+        Err(e) => context_error(&e),
+    }
+}

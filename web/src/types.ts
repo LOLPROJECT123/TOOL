@@ -201,6 +201,14 @@ export interface EventRecord {
     metrics?: GenerationMetrics;
     snapshot_id?: string;
     through_seq?: number;
+    // Range summary (#34)
+    range_seq?: [number, number];
+    blob_ids?: string[];
+    digest?: string;
+    tokens_before?: number;
+    tokens_after?: number;
+    bytes_offloaded?: number;
+    verified?: boolean;
   };
   pinned: boolean;
   compacted: boolean;
