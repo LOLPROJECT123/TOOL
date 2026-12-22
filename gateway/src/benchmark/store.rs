@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 pub const MAX_EXCERPT_BYTES: usize = 2 * 1024;
+/// Format of a stored trial. A row written in a later format is not read.
+pub const TRIAL_FORMAT: u32 = 1;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -40,7 +42,12 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 
 /// One trial as stored.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+#[serde(default)]
 pub struct Trial {
+    pub format: u32,
+    pub category: String,
+    /// SHA-256 of the prompt asked, so a later task text is not shown for it.
+    pub prompt_sha256: String,
     pub arm: String,
     pub task_id: String,
     pub trial: u32,
@@ -149,13 +156,21 @@ pub fn list_runs(db: &Database) -> Result<Vec<RunRow>> {
     })
 }
 
-pub fn trials(db: &Database, run_id: &str) -> Result<Vec<Trial>> {
+/// The readable trials of a run, and how many rows could not be read.
+pub fn trials(db: &Database, run_id: &str) -> Result<(Vec<Trial>, usize)> {
     db.with_conn(|c| {
         let rows: Vec<String> = c
             .prepare("SELECT record_json FROM eval_trials WHERE run_id = ?1 ORDER BY task_id, arm, trial")?
             .query_map(params![run_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(rows.iter().filter_map(|s| serde_json::from_str(s).ok()).collect())
+        let read: Vec<Trial> = rows
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Trial>(s).ok())
+            .filter(|t| t.format <= TRIAL_FORMAT && !t.task_id.is_empty() && !t.outcome.is_empty())
+            .filter(|t| super::stats::ARMS.contains(&t.arm.as_str()))
+            .collect();
+        let unreadable = rows.len() - read.len();
+        Ok((read, unreadable))
     })
 }
 

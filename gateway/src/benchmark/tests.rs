@@ -155,7 +155,8 @@ async fn mock(permits: usize, respond: Responder) -> Mock {
                     }
                 }
                 if r.status != 200 {
-                    out = json!({ "error": { "message": "boom" } });
+                    let why = if r.content.is_empty() { "boom" } else { r.content.as_str() };
+                    out = json!({ "error": { "message": why } });
                 }
                 let out = out.to_string();
                 let resp = format!(
@@ -290,14 +291,14 @@ fn the_task_set_is_large_enough_and_locked() {
     // SUITE_VERSION (or GRADER_VERSION) and then a new pin here.
     assert_eq!(
         (tasks::SUITE_VERSION, tasks::GRADER_VERSION, tasks::suite_hash().as_str()),
-        (1, 2, SUITE_PIN)
+        (1, 3, SUITE_PIN)
     );
     let mut changed = tasks::tasks();
     changed[0].grader = Grader::Json("{}");
-    assert_ne!(tasks::hash_tasks(1, 2, &changed), SUITE_PIN);
+    assert_ne!(tasks::hash_tasks(1, 3, &changed), SUITE_PIN);
 }
 
-const SUITE_PIN: &str = "610f3bc3de16091cb1b12c987b9ec97f26f2d71ce0310fcb1e8f9e0fb28767a2";
+const SUITE_PIN: &str = "ee901331b4e4f024ab3951d328b0ef41338baf2f097721c68673beff15508b12";
 
 #[test]
 fn prompts_never_carry_the_expected_reply() {
@@ -491,7 +492,7 @@ async fn a_full_run_with_known_replies_gives_exactly_these_numbers() {
     assert_eq!(a["usage_not_reported"], 2);
     assert_eq!((a["upper_bound"].as_bool(), b["upper_bound"].as_bool()), (Some(true), Some(false)));
     let note = run["results"]["cost_note"].as_str().unwrap();
-    assert!(note.contains("upper bounds") && note.contains("only from those reservations"), "{note}");
+    assert!(note.contains("upper bounds") && note.contains("only from those bounds"), "{note}");
     // $0.002 per answered call; errored calls keep their reservation.
     let total_a = a["total_cost_usd"].as_f64().unwrap();
     let total_b = b["total_cost_usd"].as_f64().unwrap();
@@ -996,6 +997,7 @@ async fn an_adapter_arm_uses_only_the_registered_served_id() {
         "base": { "name": "fake-model", "path": null }, "rank": 4,
         "serving": { "engine": "llama_cpp", "scale": 1.0, "context": null }, "served_as": ["fake-model-tuned"],
         "license_chain": [link("base"), link("adapter")], "author_claims": null });
+    let again = manifest.clone();
     let (st, v) = call(&e.app, "POST", "/api/lora-adapters", ROOT, Some(manifest)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
 
@@ -1018,9 +1020,28 @@ async fn an_adapter_arm_uses_only_the_registered_served_id() {
     let mut wrong_engine = req.clone();
     wrong_engine["provider"] = json!("ollama");
     assert!(build(&e, &wrong_engine).is_err());
+    let db = e.db.clone();
+    let removing = mock(OPEN, Arc::new(move |_: &Value| {
+        let _ = crate::lora_adapters::store::remove(&db, "tuned");
+        ok("x")
+    }))
+    .await;
+    let mut during = req.clone();
+    during["endpoint"] = json!(removing.url);
+    let run = finished(&e, &during).await;
+    assert_eq!(run["status"], "stopped_changed", "{run}");
+    let tuned = removing.bodies.lock().unwrap().iter().filter(|b| b["model"] == "fake-model-tuned").count();
+    assert!(tuned <= 1, "no call used the adapter after it was removed: {tuned}");
+    let (st, v) = call(&e.app, "POST", "/api/lora-adapters", ROOT, Some(again)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
     // The adapter file changes: the model gate refuses it.
     std::fs::write(&path, b"GGUF changed").unwrap();
     assert_eq!(build(&e, &req).unwrap_err().0, StatusCode::CONFLICT);
+}
+
+fn info(trials_per_arm: u32, paid: bool, unreadable: usize) -> stats::RunInfo<'static> {
+    stats::RunInfo { changed: "temperature", trials_per_arm, complete: true, paid, unreadable }
 }
 
 /// Trials for the first `n` tasks: every A fails; B passes the first `b_passes`.
@@ -1044,7 +1065,7 @@ fn graded(n: usize, b_passes: usize) -> Vec<store::Trial> {
 #[test]
 fn fewer_than_ten_tasks_give_no_winner_and_no_interval() {
     let compare = |n, b_passes| {
-        stats::results(&tasks::tasks(), &graded(n, b_passes), "temperature", 3, true)["comparison"].clone()
+        stats::results(&tasks::tasks(), &graded(n, b_passes), &info(3, true, 0))["comparison"].clone()
     };
     // Every difference equal: the bootstrap interval would be a single point
     // above 0, which must not be read as a winner from a handful of tasks.
@@ -1063,7 +1084,14 @@ fn fewer_than_ten_tasks_give_no_winner_and_no_interval() {
     let said = c["sentence"].as_str().unwrap();
     assert!(said.contains("B solved more than A") && said.contains("10 tasks, up to 3 trials each"), "{said}");
     assert_eq!(compare(10, 0)["verdict"], "unclear");
-    let all_reported = stats::results(&tasks::tasks(), &graded(10, 5), "temperature", 1, true);
+    // Four tasks all one way can happen by chance (p = 0.125); six cannot.
+    let four = compare(10, 4);
+    assert_eq!(four["verdict"], "unclear", "{four}");
+    assert!(four["low"].as_f64().unwrap() > 0.0, "the interval alone would name a side: {four}");
+    assert_eq!(compare(10, 6)["verdict"], "b");
+    assert_eq!(stats::sign_test(4, 0), 0.125);
+    assert_eq!(stats::sign_test(0, 6), 0.03125);
+    let all_reported = stats::results(&tasks::tasks(), &graded(10, 5), &info(1, true, 0));
     assert!(all_reported["cost_note"].is_null());
     assert_eq!(all_reported["arms"][0]["upper_bound"], false);
 }
@@ -1142,4 +1170,224 @@ async fn real_sandbox_grades_code_or_says_not_graded() {
         other => panic!("real code grading gave {other:?}"),
     };
     writeln!(std::io::stderr(), "\neval code grading on {}: {case}", std::env::consts::OS).unwrap();
+    // CI on Linux and macOS must run the code; "not graded" is a failure there.
+    if cfg!(unix) && crate::sandbox::sandbox_required_for_test() {
+        assert_eq!((right, wrong), (Outcome::Passed, Outcome::Failed), "{case}");
+    }
+}
+
+fn only_status(run: &Value) -> (&str, &str) {
+    (run["status"].as_str().unwrap(), run["message"].as_str().unwrap_or_default())
+}
+
+#[tokio::test]
+async fn a_provider_that_always_fails_is_stopped_after_a_few_calls() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| Reply { status: 500, content: String::new(), usage: None })).await;
+    let run = finished(&e, &local(&m)).await;
+    let (status, message) = only_status(&run);
+    assert_eq!(status, "stopped_errors", "{run}");
+    assert!((5..=10).contains(&m.hits()), "{} calls", m.hits());
+    assert!(message.contains("5 trials in a row failed") && message.contains("Last reason:"), "{message}");
+}
+
+/// Arm B is told apart by its temperature.
+fn is_b(body: &Value) -> bool {
+    body["temperature"].as_f64().is_some_and(|t| t > 0.5)
+}
+
+#[tokio::test]
+async fn errors_are_counted_per_arm_and_reset_by_a_good_trial() {
+    let fail = || Reply { status: 500, content: String::new(), usage: None };
+    let e = env();
+    let m = mock(OPEN, Arc::new(move |b: &Value| if is_b(b) { fail() } else { ok("x") })).await;
+    let run = finished(&e, &local(&m)).await;
+    assert_eq!(only_status(&run).0, "stopped_errors", "{run}");
+    assert!(only_status(&run).1.contains("arm B"), "{run}");
+
+    // Four failures, one answer, over and over: never five in a row.
+    let e = env();
+    let seen = Arc::new(Mutex::new([0usize; 2]));
+    let m = mock(OPEN, Arc::new(move |b: &Value| {
+        let mut n = seen.lock().unwrap();
+        let i = usize::from(is_b(b));
+        n[i] += 1;
+        if n[i] % 5 == 0 {
+            ok("x")
+        } else {
+            Reply { status: 500, content: String::new(), usage: None }
+        }
+    }))
+    .await;
+    let run = finished(&e, &local(&m)).await;
+    assert_eq!(only_status(&run).0, "done", "{run}");
+}
+
+#[tokio::test]
+async fn a_key_removed_after_the_plan_never_ends_as_done() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let model = "evaltest-nokey";
+    crate::providers::set_test_base_url(model, Some(m.url.clone()));
+    e.vault.set_key("deepseek", "sk-test-not-real".into());
+    let price = crate::spend::prices::PriceRow {
+        provider: "deepseek".into(),
+        model_pattern: model.into(),
+        match_kind: "exact".into(),
+        input_per_m: 1.0,
+        output_per_m: 1.0,
+        cache_read_per_m: None,
+        cache_write_per_m: None,
+        source: "test".into(),
+        effective_from: "2026-01-01".into(),
+        expires_on: "2099-01-01".into(),
+    };
+    crate::spend::prices::upsert(&e.db, price).unwrap();
+    let req = json!({ "provider": "deepseek", "model_id": model, "privacy_class": "api_ok",
+                      "a": {}, "b": { "max_tokens": 2048 }, "trials": 1 });
+    let plan = build(&e, &req).unwrap_or_else(|r| panic!("refused: {}", r.1));
+    e.vault.set_key("deepseek", String::new());
+    let (id, job) = runner::launch(&e.db, &e.vault, plan, "owner", verifier()).unwrap();
+    job.await.unwrap();
+    let run = detail(&e, &id).await;
+    assert_eq!(only_status(&run).0, "stopped_errors", "{run}");
+    assert_eq!(m.hits(), 0, "nothing could be sent");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn token_counts_no_call_could_have_are_not_believed() {
+    for (input, output) in [(1 << 60, 10), (-5, 10), (100, 1 << 60)] {
+        let e = env();
+        let m = mock(OPEN, Arc::new(move |_: &Value| Reply { status: 200, content: "x".into(), usage: Some((input, output, None)) }))
+            .await;
+        let run = finished(&e, &local(&m)).await;
+        assert_eq!(only_status(&run).0, "done", "{input} {output}: {run}");
+        for i in 0..2 {
+            assert_eq!(arm(&run, i)["usage_not_reported"], 25, "{run}");
+            let total = arm(&run, i)["total_tokens"].as_i64().unwrap();
+            assert!((0..200_000).contains(&total), "{total}");
+            assert_eq!((arm(&run, i)["upper_bound"].as_bool(), arm(&run, i)["cost_upper_bound"].as_bool()), (Some(true), Some(false)));
+        }
+    }
+    // Sums of stored counts do not overflow either.
+    let mut huge = graded(2, 0);
+    for t in &mut huge {
+        t.input_tokens = i64::MAX;
+        t.output_tokens = i64::MAX;
+    }
+    let out = stats::results(&tasks::tasks(), &huge, &info(1, false, 0));
+    assert_eq!(out["arms"][0]["total_tokens"], i64::MAX);
+}
+
+#[test]
+fn errors_that_fall_on_one_arm_can_withdraw_the_verdict() {
+    // B passes 7 of 10 graded tasks that A fails.
+    let mut trials = graded(10, 7);
+    let verdict = |t: &[store::Trial]| stats::results(&tasks::tasks(), t, &info(1, true, 0))["comparison"].clone();
+    assert_eq!(verdict(&trials)["verdict"], "b");
+    // B also errored on 8 other tasks that A passed.
+    for task in tasks::tasks().iter().skip(10).take(8) {
+        for (arm, outcome) in [(stats::ARMS[0], "passed"), (stats::ARMS[1], "error")] {
+            trials.push(store::Trial { arm: arm.into(), task_id: task.id.into(), outcome: outcome.into(), ..Default::default() });
+        }
+    }
+    let c = verdict(&trials);
+    assert_eq!(c["verdict"], "unclear", "{c}");
+    assert_eq!(c["errors"], json!([0, 8]));
+    assert!(c["sentence"].as_str().unwrap().contains("counted as failures (A 0, B 8)"), "{c}");
+}
+
+#[tokio::test]
+async fn unreadable_rows_are_counted_and_leave_no_winner_and_changed_tasks_show_no_prompt() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let run = finished(&e, &local(&m)).await;
+    let id = run["id"].as_str().unwrap().to_string();
+    assert_eq!(run["results"]["unreadable"], 0);
+    assert_eq!(run["provenance"]["grader_version"], tasks::GRADER_VERSION);
+    e.db.with_conn(|c| {
+        c.execute("UPDATE eval_trials SET record_json = 'not json' WHERE task_id = 'ex-01' AND arm = 'A'", [])?;
+        c.execute(
+            "UPDATE eval_trials SET record_json = json_set(record_json, '$.format', 99) WHERE task_id = 'ex-02' AND arm = 'A'",
+            [],
+        )?;
+        c.execute(
+            "UPDATE eval_trials SET record_json = json_set(record_json, '$.prompt_sha256', 'old') WHERE task_id = 'ex-03'",
+            [],
+        )?;
+        // A field added later is missing from this row: it still reads.
+        c.execute("UPDATE eval_trials SET record_json = json_remove(record_json, '$.ms') WHERE task_id = 'ex-04'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let after = detail(&e, &id).await;
+    assert_eq!(after["results"]["unreadable"], 2, "{after}");
+    assert_eq!(after["results"]["comparison"]["verdict"], "none");
+    assert!(after["results"]["comparison"]["sentence"].as_str().unwrap().contains("2 trials could not be read"));
+    let rows = after["results"]["per_task"].as_array().unwrap();
+    let row = |task: &str| rows.iter().find(|r| r["task_id"] == task).unwrap();
+    assert!(row("ex-03")["prompt"].is_null() && row("ex-03")["category"] == "extraction", "{after}");
+    assert!(row("ex-04")["prompt"].is_string());
+    assert_eq!(rows.len(), 25);
+}
+
+#[tokio::test]
+async fn replies_and_reasons_are_redacted_and_bounded() {
+    let e = env();
+    let key_like = "sk-proj-evaltest0123456789abcdefgh";
+    let long = format!("{key_like} {}", "z".repeat(20_000));
+    let m = mock(OPEN, Arc::new(move |_: &Value| ok(long.clone()))).await;
+    let mut req = local(&m);
+    req["b"] = json!({ "strategy": "debate" });
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "done", "{run}");
+    assert!(!run.to_string().contains(key_like), "the excerpt holds the key");
+    for task in run["results"]["per_task"].as_array().unwrap() {
+        for side in ["a", "b"] {
+            let excerpt = task[side]["trials"][0]["excerpt"].as_str().unwrap();
+            assert!(!excerpt.is_empty() && excerpt.len() <= store::MAX_EXCERPT_BYTES, "{}", excerpt.len());
+        }
+    }
+    // What a later call of a debate trial is fed back is bounded too.
+    let bodies = m.bodies.lock().unwrap().clone();
+    let critics: Vec<&Value> = bodies.iter().filter(|b| last_message(b).contains("\nAnswer:\n")).collect();
+    assert_eq!(critics.len(), 25);
+    for body in critics {
+        let fed = last_message(body).matches('z').count();
+        assert!(fed > 0 && fed <= 4096, "{fed}");
+    }
+
+    let said = format!("no such thing {key_like}");
+    let m = mock(OPEN, Arc::new(move |_: &Value| Reply { status: 500, content: said.clone(), usage: None })).await;
+    let run = finished(&e, &local(&m)).await;
+    assert_eq!(run["status"], "stopped_errors", "{run}");
+    assert!(!run.to_string().contains(key_like), "a reason holds the key: {run}");
+}
+
+#[test]
+fn a_server_address_is_refused_for_a_vendor_that_has_its_own() {
+    let e = env();
+    let req = json!({ "provider": "openai", "model_id": "m", "privacy_class": "api_ok",
+                      "endpoint": "https://example.com/v1", "a": {}, "b": { "temperature": 0.9 } });
+    let refused = build(&e, &req).unwrap_err();
+    assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+    assert!(refused.1.contains("server address"), "{}", refused.1);
+}
+
+#[tokio::test]
+async fn a_quote_copied_from_the_question_fails() {
+    let grader = Grader::Evidence {
+        answer: "9",
+        source: "The store opens at 9 on Mondays.",
+        question: "If the store opens at 9 on Mondays, what hour is that?",
+        must_quote: &["9"],
+    };
+    let reply = |quote: &str| json!({ "answer": "9", "evidence": quote }).to_string();
+    let v = verifier();
+    let g = grade(&grader, &reply("store opens at 9 on Mondays"), &v).await;
+    assert_eq!(g.outcome, Outcome::Failed);
+    assert!(g.reason.contains("repeats the question"), "{}", g.reason);
+    assert!(!super::grade::format_ok(&grader, &reply("store opens at 9 on Mondays")));
+    assert_eq!(grade(&grader, &reply("The store opens at 9"), &v).await.outcome, Outcome::Passed);
 }

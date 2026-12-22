@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 pub const SUITE_NAME: &str = "builtin-mixed";
 pub const SUITE_VERSION: u32 = 1;
 /// Bump when `grade.rs` judges a reply differently.
-pub const GRADER_VERSION: u32 = 2;
+pub const GRADER_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grader {
@@ -151,21 +151,21 @@ pub fn tasks() -> Vec<Task> {
             "The library's summer hours start on 1 June. From that date the building closes at 6 pm on weekdays. The reading room stays locked on Sundays all year.",
             "At what time does the building close on weekdays in summer? Answer in the form '6 pm' or '11 am'.",
             "6 pm",
-            &["closes at 6 pm"],
+            &["6 pm"],
         ),
         evidence(
             "ev-02",
             "Model K3 runs on two AA cells. Replace both cells together, because mixing old and new cells shortens runtime. The status light blinks amber when power is low.",
             "What colour does the status light blink when power is low? Answer with one lower-case word.",
             "amber",
-            &["blinks amber"],
+            &["amber"],
         ),
         evidence(
             "ev-03",
             "The 2025 audit sampled 340 accounts. It found errors in 17 of them, mostly missing signatures. No fraud was detected.",
             "How many sampled accounts had errors? Answer with digits only.",
             "17",
-            &["errors in 17"],
+            &["17"],
         ),
         evidence(
             "ev-04",

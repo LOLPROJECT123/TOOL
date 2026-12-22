@@ -1,7 +1,8 @@
 //! Eval arena (#42): measured results on a locked built-in task set, and A/B
 //! runs that change exactly one setting of the same model.
 //!
-//! Every number comes from a graded reply or from what a provider reported.
+//! Every number comes from a graded reply or from what a provider reported,
+//! or, where marked, is an upper bound.
 //! There is no constant score and no built-in answer. See `docs/eval-arena.md`.
 //!
 //! * `tasks.rs`: the task set, its expected answers and its hash.

@@ -4,7 +4,7 @@
 
 use super::grade::{answer_key, format_ok, grade, Outcome, MAX_REPLY_BYTES};
 use super::plan::{load_skill, privacy_refusal, Arm, Plan, Refused, Strategy};
-use super::store::{self, Trial, MAX_EXCERPT_BYTES};
+use super::store::{self, Trial, MAX_EXCERPT_BYTES, TRIAL_FORMAT};
 use super::tasks::{self, Task};
 use super::Verifier;
 use crate::db::Database;
@@ -27,6 +27,10 @@ use tokio::task::JoinHandle;
 
 /// Most bytes of an earlier reply fed into a later call of the same trial.
 const FEEDBACK_BYTES: usize = 4096;
+/// This many errored trials in a row in one arm end the run.
+const MAX_ERRORS_IN_ROW: u32 = 5;
+/// A reported token count above this is not believed.
+const MAX_REPORTED_TOKENS: i64 = 10_000_000;
 /// Not a level name the providers know, so they use their plain default.
 const EXPLANATION_LEVEL: &str = "Eval";
 
@@ -298,21 +302,26 @@ impl Job {
                 });
             }
         };
+        // A count no call could have is not a report: the bounds stand in, and
+        // the spend gate keeps its reservation.
+        // Every prompt has tokens, so 0 input is how a negative count arrives.
+        let sane = |n: i64| (0..=MAX_REPORTED_TOKENS).contains(&n);
+        if !(sane(resp.metrics.input_tokens) && resp.metrics.input_tokens > 0 && sane(resp.metrics.output_tokens)) {
+            resp.metrics.usage_reported = false;
+        }
         let reported = resp.metrics.usage_reported;
         let cost = permit.settle(&mut resp.metrics);
         let m = &resp.metrics;
-        // A server cannot lower the token count by reporting a negative one.
-        let (input, output) =
-            if reported { (m.input_tokens.max(0), m.output_tokens.max(0)) } else { (in_bound, out_bound) };
+        let (input, output) = if reported { (m.input_tokens, m.output_tokens) } else { (in_bound, out_bound) };
         if acc.t.calls == 0 && reported {
             acc.t.first_input_tokens = Some(input);
         }
         self.add(acc, input, output, cost, &m.cost_source);
         acc.t.usage_reported &= reported;
         if m.cache_reported && reported {
-            acc.t.cached_tokens += m.cached_tokens.clamp(0, input);
-            acc.t.cache_write_tokens += m.cache_write_tokens.clamp(0, input);
-            acc.t.cache_input_tokens += input;
+            acc.t.cached_tokens = acc.t.cached_tokens.saturating_add(m.cached_tokens.clamp(0, input));
+            acc.t.cache_write_tokens = acc.t.cache_write_tokens.saturating_add(m.cache_write_tokens.clamp(0, input));
+            acc.t.cache_input_tokens = acc.t.cache_input_tokens.saturating_add(input);
         } else {
             acc.t.cache_reported = false;
         }
@@ -324,8 +333,8 @@ impl Job {
 
     fn add(&mut self, acc: &mut Acc, input: i64, output: i64, cost: f64, source: &str) {
         acc.t.calls += 1;
-        acc.t.input_tokens += input;
-        acc.t.output_tokens += output;
+        acc.t.input_tokens = acc.t.input_tokens.saturating_add(input);
+        acc.t.output_tokens = acc.t.output_tokens.saturating_add(output);
         acc.t.cost_usd += cost;
         acc.t.cost_source = source.to_string();
         self.tokens_used = self.tokens_used.saturating_add(input.saturating_add(output));
@@ -363,6 +372,9 @@ impl Job {
     /// One trial. The record is `None` when nothing was sent for it.
     async fn trial(&mut self, arm: &Arm, task: &Task, number: u32) -> (Option<Trial>, Option<Stop>) {
         let t = Trial {
+            format: TRIAL_FORMAT,
+            category: task.category.into(),
+            prompt_sha256: Sha256::digest(task.prompt.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect(),
             arm: arm.label.into(),
             task_id: task.id.into(),
             trial: number,
@@ -407,14 +419,30 @@ impl Job {
     async fn run(&mut self) -> Result<Option<Stop>, anyhow::Error> {
         let tasks = tasks::tasks();
         let arms = self.plan.arms.clone();
+        let mut failed_in_row = [0u32; 2];
         for number in 1..=self.plan.trials {
             for (i, task) in tasks.iter().enumerate() {
                 // A and B alternate, and take turns going first.
                 let order = if (number as usize + i) % 2 == 0 { [0, 1] } else { [1, 0] };
-                for arm in order.map(|j| &arms[j]) {
+                for j in order {
+                    let arm = &arms[j];
                     let (trial, stop) = self.trial(arm, task, number).await;
                     if let Some(t) = trial {
                         store::insert_trial(&self.db, &self.run_id, &t, self.tokens_used)?;
+                        match t.outcome.as_str() {
+                            "error" => failed_in_row[j] += 1,
+                            "passed" | "failed" | "not_graded" => failed_in_row[j] = 0,
+                            _ => {}
+                        }
+                        if failed_in_row[j] >= MAX_ERRORS_IN_ROW {
+                            return Ok(Some(Stop::new(
+                                "stopped_errors",
+                                format!(
+                                    "{MAX_ERRORS_IN_ROW} trials in a row failed in arm {}. Last reason: {}",
+                                    arm.label, t.reason
+                                ),
+                            )));
+                        }
                     }
                     if stop.is_some() {
                         return Ok(stop);
@@ -467,6 +495,7 @@ pub fn launch(
         "suite": tasks::SUITE_NAME,
         "suite_version": tasks::SUITE_VERSION,
         "suite_hash": tasks::suite_hash(),
+        "grader_version": tasks::GRADER_VERSION,
         "os": std::env::consts::OS,
         "started_at": Utc::now().to_rfc3339(),
     });

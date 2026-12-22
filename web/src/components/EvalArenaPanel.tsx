@@ -31,6 +31,7 @@ interface ArmSummary {
   tokens_per_task: number | null;
   usage_not_reported: number;
   upper_bound: boolean;
+  cost_upper_bound: boolean;
   median_ms: number | null;
   total_cost_usd: number;
   cost_per_solved_usd: number | null;
@@ -55,9 +56,17 @@ interface Cell {
 interface Results {
   arms: ArmSummary[];
   cost_note: string | null;
-  comparison: { sentence: string; tasks: number; pass_to_fail?: number; fail_to_pass?: number };
+  unreadable: number;
+  comparison: {
+    sentence: string;
+    tasks: number;
+    pass_to_fail?: number;
+    fail_to_pass?: number;
+    errors?: [number, number];
+    not_graded?: [number, number];
+  };
   skill_overhead_tokens: number | null;
-  per_task: { task_id: string; category: string; prompt: string; a: Cell; b: Cell }[];
+  per_task: { task_id: string; category: string | null; prompt: string | null; a: Cell; b: Cell }[];
 }
 
 interface Run {
@@ -102,6 +111,7 @@ const STATUS: Record<string, string> = {
   stopped_privacy: 'Stopped by your privacy setting',
   stopped_integrity: 'Stopped: a model file failed its check',
   stopped_changed: 'Stopped: a skill or adapter changed',
+  stopped_errors: 'Stopped: 5 trials in a row failed',
   failed: 'Failed',
   interrupted: 'Interrupted',
 };
@@ -125,7 +135,8 @@ const money = (usd: number) => `$${usd < 0.01 && usd > 0 ? usd.toFixed(6) : usd.
 const percent = (x: number | null) => (x == null ? 'not reported' : `${Math.round(x * 100)}%`);
 /** Marks a figure that holds reservations for calls whose usage was not reported. */
 const bounded = (a: ArmSummary, shown: string) =>
-  a.usage_not_reported > 0 ? `${shown} (upper bound: ${a.usage_not_reported} trials did not report usage)` : shown;
+  a.upper_bound ? `${shown} (upper bound: ${a.usage_not_reported} trials did not report usage)` : shown;
+const boundedCost = (a: ArmSummary, shown: string) => (a.cost_upper_bound ? bounded(a, shown) : shown);
 
 async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -561,7 +572,15 @@ export function EvalArenaPanel() {
                   {run.results.comparison.tasks > 0 &&
                     ` Tasks that went from pass to fail: ${run.results.comparison.pass_to_fail}; from fail to pass: ${run.results.comparison.fail_to_pass}.`}
                 </p>
+                {run.results.comparison.errors && run.results.comparison.not_graded && (
+                  <p>
+                    Errors: A {run.results.comparison.errors[0]}, B {run.results.comparison.errors[1]}. Not graded: A{' '}
+                    {run.results.comparison.not_graded[0]}, B {run.results.comparison.not_graded[1]}.
+                  </p>
+                )}
+                {run.results.unreadable > 0 && <p>{run.results.unreadable} trials could not be read.</p>}
                 {run.results.cost_note && <p>{run.results.cost_note}</p>}
+                <p>Grader version: {String(run.provenance?.grader_version ?? 'not recorded')}.</p>
                 <p>
                   B changes: {run.changed}. {run.results.arms[0].trials} and {run.results.arms[1].trials} trials ran.
                 </p>
@@ -582,11 +601,11 @@ export function EvalArenaPanel() {
                       {metric('Tokens per task (one trial)', (a) => (a.tokens_per_task == null ? 'none' : bounded(a, Math.round(a.tokens_per_task).toString())))}
                       {metric('Total tokens', (a) => bounded(a, String(a.total_tokens)))}
                       {metric('Median time per trial (errored trials and code grading included)', (a) => (a.median_ms == null ? 'none' : `${Math.round(a.median_ms)} ms`))}
-                      {metric('Total cost', (a) => bounded(a, run.provenance?.endpoint_kind === 'third_party' ? money(a.total_cost_usd) : '$0 API cost'))}
+                      {metric('Total cost', (a) => boundedCost(a, run.provenance?.endpoint_kind === 'third_party' ? money(a.total_cost_usd) : '$0 API cost'))}
                       {metric('Cost per solved task (one trial)', (a) =>
                         a.cost_per_solved_usd == null
                           ? 'none solved'
-                          : bounded(a, run.provenance?.endpoint_kind === 'third_party' ? money(a.cost_per_solved_usd) : '$0 API cost'),
+                          : boundedCost(a, run.provenance?.endpoint_kind === 'third_party' ? money(a.cost_per_solved_usd) : '$0 API cost'),
                       )}
                       {metric('Cache hit rate', (a) => percent(a.cache_hit_rate))}
                     </tbody>
@@ -612,10 +631,10 @@ export function EvalArenaPanel() {
                       {run.results.per_task.map((t) => (
                         <tr key={t.task_id}>
                           <th scope="row">
-                            {t.task_id} ({t.category})
+                            {t.task_id} ({t.category ?? 'unknown'})
                             <details>
                               <summary>Prompt</summary>
-                              <pre style={pre}>{t.prompt}</pre>
+                              <pre style={pre}>{t.prompt ?? 'This task has changed since the run, so its text is not shown.'}</pre>
                             </details>
                           </th>
                           <td>{cell(t.a)}</td>

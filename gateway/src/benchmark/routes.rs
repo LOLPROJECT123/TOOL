@@ -126,16 +126,16 @@ async fn detail_handler(_o: OwnerOnly, State(state): State<AppState>, Path(id): 
     if out["status"] == "running" {
         return Json(out).into_response();
     }
-    let trials = match store::trials(&state.db, &id) {
+    let (trials, unreadable) = match store::trials(&state.db, &id) {
         Ok(t) => t,
         Err(e) => return internal(e),
     };
     let complete = out["status"] == "done";
     let changed = row.provenance["changed"].as_str().unwrap_or_default();
     let per_arm = row.provenance["trials"].as_u64().unwrap_or(0) as u32;
-    // Tasks of another suite version would be matched to the wrong prompts.
-    let suite = if row.provenance["suite_hash"] == tasks::suite_hash().as_str() { tasks::tasks() } else { Vec::new() };
-    out["results"] = stats::results(&suite, &trials, changed, per_arm, complete);
+    let paid = row.provenance["endpoint_kind"] == "third_party";
+    let info = stats::RunInfo { changed, trials_per_arm: per_arm, complete, paid, unreadable };
+    out["results"] = stats::results(&tasks::tasks(), &trials, &info);
     Json(out).into_response()
 }
 

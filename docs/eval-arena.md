@@ -2,7 +2,8 @@
 
 Measures one model on a built-in task set, twice (arm A and arm B), with
 exactly one setting changed. Every number comes from a graded reply or from
-what the provider reported. There is no AI judge and no built-in score.
+what the provider reported or, where marked, an upper bound. There is no AI
+judge and no built-in score.
 
 ## Tasks
 
@@ -18,9 +19,14 @@ new suite or grader version.
   that show the answer.
 - Tool calls are checked with the gateway's tool validation. Nothing is run.
 - Code runs only in the OS sandbox. Without a sandbox or Python it is
-  **not graded**: not passed, not failed, and counted separately.
-- Expected answers are never sent to the model, logged or returned by the API.
-  While a run is going the API returns progress only, no reply text.
+  **not graded**: not passed, not failed, and counted separately. On Windows
+  the three coding tasks may stay ungraded even with Python installed, as they
+  do on our Windows CI.
+- Expected answers are never sent to the model or logged, and are not returned
+  by the API while a run is going. A run in progress returns progress only, no
+  reply text.
+- Every call carries the gateway's default system prompt, as well as the task.
+  A skill is sent as its own system message, wrapped differently from chat.
 
 ## What can differ between A and B
 
@@ -38,6 +44,13 @@ because this app does not send one to them.
 
 A and B trials alternate, and take turns going first.
 
+## When a run stops early
+
+If 5 trials in a row fail in one arm (the provider answers with an error, or
+the call cannot be sent, for example because the key was removed), the run
+stops and shows the last reason. A failed call that was sent to a paid provider
+keeps its reserved amount in that provider's spending limit.
+
 ## Numbers
 
 - **Solved / graded**: trials that passed out of those judged. Errors and
@@ -47,15 +60,23 @@ A and B trials alternate, and take turns going first.
   failed and errored trials cost.
   "None solved" when nothing passed. Local and LAN models show "$0 API cost".
 - **Upper bounds**: when a call was sent and the provider did not report its
-  usage (including a call that failed), its full reservation is counted. Total
-  tokens, tokens per task, total cost and cost per solved task are then marked
-  as upper bounds, and a tokens or cost difference between A and B may come
-  only from those reservations.
+  usage (including a call that failed, or a token count no call could have),
+  the most it could have used is counted. Total tokens and tokens per task are
+  then marked as upper bounds, and so are total cost and cost per solved task
+  for a paid provider. A difference between A and B in them may come only from
+  those bounds.
 - **A versus B**: the difference in pass rate per task, with a 95% paired
   bootstrap interval over tasks (fixed seed). At least 10 tasks must be graded
-  in both arms; with fewer there is no interval and no winner. If the interval
-  includes 0 the result is "No clear difference". A run that did not finish
-  gets no verdict.
+  in both arms; with fewer there is no interval and no winner. A side is named
+  only when the interval excludes 0 and a two-sided exact sign test over tasks
+  (ties left out) is below 0.05; otherwise the result is "No clear difference".
+  A run that did not finish gets no verdict.
+- **Errors and not graded** are shown per arm beside the comparison. If the two
+  arms differ in them and counting errors as failures would change the result,
+  it is "No clear difference".
+- **Stored runs**: the table is built from the stored trials; a task's text is
+  shown only if it has not changed. The grader version of the run is shown. If
+  a stored trial cannot be read, the count is shown and no side is named.
 - **Replies** are stored as a hash and a redacted excerpt. The owner can see the
   excerpts after a run ends. An error reason may name a local host and port.
 
