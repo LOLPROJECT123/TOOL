@@ -142,12 +142,12 @@ pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()>
     }
     // An address that cannot be read cannot be checked.
     let parsed = parse_endpoint(base_url).map_err(|_| anyhow!(UNCHECKED))?;
+    if destination(provider, Some(base_url)) == Destination::Internet {
+        return Ok(());
+    }
     // Before any request, whatever the label.
     if !is_plain_path(parsed.path()) {
         return Err(anyhow!(UNCHECKED));
-    }
-    if destination(provider, Some(base_url)) == Destination::Internet {
-        return Ok(());
     }
     // A percent-encoded path could reach a route this check does not ask.
     if parsed.path().contains('%') {
@@ -162,19 +162,24 @@ pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()>
     };
     let client = endpoint_http_client(TIMEOUT)?;
     let ollama = provider == "ollama";
-    // Is the server Ollama? `Ok` only when it clearly is not.
-    let not_ollama = || async {
-        match ask(client.get(route("/api/version"))).await {
-            Answer::Object(v) if v["version"].is_string() => Err(anyhow!(FORWARDED)),
-            Answer::Object(_) | Answer::Other | Answer::Status(401 | 404 | 405 | 501) => Ok(()),
-            _ => Err(anyhow!(UNCHECKED)),
+    // Is the server Ollama? `Ok` only when it clearly is not. A name Ollama
+    // would forward needs a plainer "no": a refusal to answer (401, 403)
+    // leaves it unknown.
+    let not_ollama = |forwarded_name: bool| {
+        let request = client.get(route("/api/version"));
+        async move {
+            match ask(request).await {
+                Answer::Object(v) if v["version"].is_string() => Err(anyhow!(FORWARDED)),
+                Answer::Status(401 | 403) if forwarded_name => Err(anyhow!(UNCHECKED)),
+                Answer::Object(_) | Answer::Other | Answer::Status(401 | 404 | 405 | 501) => Ok(()),
+                _ => Err(anyhow!(UNCHECKED)),
+            }
         }
     };
 
     if is_forwarded_name(model_id) {
-        return if ollama { Err(anyhow!(FORWARDED)) } else { not_ollama().await };
+        return if ollama { Err(anyhow!(FORWARDED)) } else { not_ollama(true).await };
     }
-
 
     let show = ask(client.post(route("/api/show")).json(&serde_json::json!({ "model": model_id }))).await;
     match show {
@@ -187,7 +192,7 @@ pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()>
         Answer::Other | Answer::Status(401 | 404 | 405 | 501) => Ok(()),
         // A timeout, a server error: only a server that is not Ollama goes on.
         // An Ollama that could not answer about the model is not "forwarded".
-        _ => not_ollama().await.map_err(|_| anyhow!(UNCHECKED)),
+        _ => not_ollama(false).await.map_err(|_| anyhow!(UNCHECKED)),
     }
 }
 
@@ -244,7 +249,8 @@ pub(crate) mod tests {
 
     /// `accept` for other tests' mock engines: the "where does this model run"
     /// request is answered with "a downloaded model" and not handed on, so
-    /// those mocks see only the requests they are about.
+    /// those mocks see only the requests they are about. `/api/show` is not
+    /// counted either: "0 hits" on such a mock means "no chat request".
     pub(crate) async fn accept_chat(
         listener: &tokio::net::TcpListener,
     ) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
@@ -292,6 +298,8 @@ pub(crate) mod tests {
 
     pub(crate) enum Reply {
         Answer(u16, String),
+        /// A 307 to this address.
+        Redirect(String),
         /// Never answer (the client times out).
         Silent,
     }
@@ -337,6 +345,12 @@ pub(crate) mod tests {
                             );
                             let _ = sock.write_all(head.as_bytes()).await;
                             let _ = sock.write_all(body.as_bytes()).await;
+                        }
+                        Reply::Redirect(to) => {
+                            let head = format!(
+                                "HTTP/1.1 307 X\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
                         }
                         Reply::Silent => tokio::time::sleep(Duration::from_secs(30)).await,
                     }
@@ -564,6 +578,63 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_check_does_not_follow_redirects() {
+        let target = with((200, "{}"), (404, "")).await;
+        let to = target.base.clone();
+        let mock = engine(move |route, _| {
+            let path = route.split(' ').nth(1).unwrap_or("");
+            Reply::Redirect(format!("{to}{path}"))
+        })
+        .await;
+        for provider in ["ollama", "llamacpp"] {
+            let error = check(provider, &mock.v1(), "m").await.unwrap_err();
+            assert_eq!(error.to_string(), UNCHECKED, "{provider}");
+        }
+        assert!(target.requests().is_empty(), "{:?}", target.requests());
+        assert!(!mock.requests().is_empty());
+    }
+
+    /// Run by `the_check_does_not_use_a_proxy` in its own process, so that
+    /// setting proxy variables races nothing.
+    #[tokio::test]
+    #[ignore]
+    async fn check_proxy_env_child() {
+        if std::env::var("HARNESS_CHECK_PROXY_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        let proxy = with((200, "{}"), (404, "")).await;
+        let mock = with((200, REMOTE), (404, "")).await;
+        for v in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::set_var(v, &proxy.base);
+        }
+        for v in ["NO_PROXY", "no_proxy"] {
+            std::env::remove_var(v);
+        }
+        let error = check("ollama", &mock.v1(), "m").await.unwrap_err();
+        assert_eq!(error.to_string(), FORWARDED);
+        assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
+        assert_eq!(mock.requests().len(), 1);
+        println!("CHECK_PROXY_CHILD_OK");
+    }
+
+    #[test]
+    fn the_check_does_not_use_a_proxy() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::model_origin::tests::check_proxy_env_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("HARNESS_CHECK_PROXY_CHILD", "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && printed.contains("CHECK_PROXY_CHILD_OK"), "{printed}");
+    }
+
+    #[tokio::test]
     async fn an_unclear_answer_from_ollama_refuses_under_any_label() {
         for version in [(200, r#"{"version":"0.1"}"#), (500, ""), (403, "")] {
             let mock = with((500, ""), version).await;
@@ -618,7 +689,8 @@ pub(crate) mod tests {
             ((200, r#"{"version":"0.1"}"#), Some(FORWARDED)),
             ((500, ""), Some(UNCHECKED)),
             ((404, ""), None),
-            ((401, ""), None),
+            ((401, ""), Some(UNCHECKED)),
+            ((403, ""), Some(UNCHECKED)),
             ((200, "hello"), None),
             ((200, r#"{"error":"x"}"#), None),
         ] {
@@ -648,5 +720,6 @@ pub(crate) mod tests {
         // Not a local engine, or an internet address: already billed as such.
         assert!(check("openai_compat", "https://api.example.com/v1", "m:cloud").await.is_ok());
         assert!(check("openai", &mock.v1(), "m").await.is_ok());
+        assert!(check("openai_compat", "https://api.example.com/api/codex/v1", "m").await.is_ok());
     }
 }

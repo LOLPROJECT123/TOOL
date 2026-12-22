@@ -70,7 +70,7 @@ pub fn env_lock_on() -> bool {
 /// Persisted gateway-wide lock. No row means not locked. A row that cannot
 /// be read, or is not `{"enabled": true|false}`, means locked.
 pub fn setting_lock_on(db: &Database) -> bool {
-    // Not `get_setting`: it reports a read error as "no row".
+    // Read directly, so an error is seen.
     let row = db.with_conn(|conn| {
         Ok(conn
             .query_row("SELECT value_json FROM settings WHERE key = ?1", [LOCK_SETTING_KEY], |r| r.get::<_, String>(0))
