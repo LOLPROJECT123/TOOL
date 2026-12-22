@@ -41,14 +41,14 @@ async function fetchStatus(): Promise<Status | null> {
   }
 }
 
-/** The chat model served by the running server, and the last one that was. */
+/** The chat model served by the running server, and every one served so far. */
 export interface HostedModel {
   live: { name: string; endpoint: string } | null;
-  lastName: string | null;
+  served: string[];
 }
 
 export function useHostedModel(): HostedModel {
-  const [hosted, setHosted] = useState<HostedModel>({ live: null, lastName: null });
+  const [hosted, setHosted] = useState<HostedModel>({ live: null, served: [] });
   useEffect(() => {
     let gone = false;
     const poll = async () => {
@@ -58,7 +58,8 @@ export function useHostedModel(): HostedModel {
         s?.state === 'ready' && s.endpoint && s.run ? { name: s.run.model_name, endpoint: s.endpoint } : null;
       setHosted((old) => {
         if (old.live?.name === live?.name && old.live?.endpoint === live?.endpoint) return old;
-        return { live, lastName: live?.name ?? old.lastName };
+        const served = !live || old.served.includes(live.name) ? old.served : [...old.served, live.name];
+        return { live, served };
       });
     };
     void poll();
@@ -76,7 +77,7 @@ export function useHostedModel(): HostedModel {
  * had picked it keeps it, marked as stopped, so nothing is switched silently.
  */
 export function hostedModelEntries(hosted: HostedModel, selectedKey: string) {
-  const { live, lastName } = hosted;
+  const { live, served } = hosted;
   const entry = (name: string, label: string, endpoint: string | undefined, stopped: boolean) => ({
     provider: 'llamacpp',
     model_id: name,
@@ -85,11 +86,10 @@ export function hostedModelEntries(hosted: HostedModel, selectedKey: string) {
     endpoint,
     stopped,
   });
-  if (live) return [entry(live.name, `${live.name} (llama.cpp, started by TOOL)`, live.endpoint, false)];
-  if (lastName && selectedKey === `llamacpp::${lastName}`) {
-    return [entry(lastName, `${lastName} (server not running)`, undefined, true)];
-  }
-  return [];
+  const entries = live ? [entry(live.name, `${live.name} (llama.cpp, started by TOOL)`, live.endpoint, false)] : [];
+  const picked = served.find((name) => selectedKey === `llamacpp::${name}`);
+  if (picked && picked !== live?.name) entries.push(entry(picked, `${picked} (server not running)`, undefined, true));
+  return entries;
 }
 
 async function errorText(res: Response): Promise<string> {
