@@ -1,6 +1,6 @@
-//! LoRA adapter manifest (#41): the owner registers an adapter file already
-//! on this machine with its base model, rank, serving settings and license
-//! chain. The gateway checks and pins it, and refuses chats that name it when
+//! LoRA adapter manifest (#41): the owner registers an adapter file the
+//! gateway has already seen (one in its model file records) with its base
+//! model, rank, serving settings and license chain. The gateway checks and pins it, and refuses chats that name it when
 //! it is blocked or its files have changed.
 //!
 //! The gateway does not load models. Nothing here downloads, converts, trains
@@ -17,6 +17,7 @@ pub mod store;
 mod tests;
 
 use crate::api::AppState;
+use crate::db::model_files::ModelFileRecord;
 use crate::db::Database;
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le, skip_gguf_value, GgufReader};
 use crate::principal::{json_error, OwnerOnly, Principal};
@@ -29,7 +30,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use manifest::{is_known_cloud_id, served_key, Engine, Manifest};
+use manifest::{is_known_cloud_id, served_key, Base, Engine, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -212,12 +213,24 @@ struct Observed {
     meta: Option<Meta>,
 }
 
+const NOT_SEEN: &str = "TOOL has not seen this file. Put it in one of your model folders and rescan, then pick it from the list.";
+
+/// The model file record whose path is exactly `requested`. A request's path
+/// is only ever a key here: it never reaches the file system.
+fn known_file(known: &[ModelFileRecord], requested: &str) -> Result<String, Refusal> {
+    known
+        .iter()
+        .find(|r| r.path == requested)
+        .map(|r| r.path.clone())
+        .ok_or_else(|| Refusal::Bad(NOT_SEEN.into()))
+}
+
 /// Hash, scan and record a file, read its metadata, and check that the file
-/// did not change in between.
+/// did not change in between. `path` comes from the model file records.
 fn observe_file(db: &Database, what: &str, path: &str, tensors: bool, report: &mut Report) -> Result<Observed, Refusal> {
     let p = FsPath::new(path);
     if !p.is_file() {
-        return Err(Refusal::Bad(format!("The {what} is not an existing file on this machine.")));
+        return Err(Refusal::Bad(format!("The {what} is no longer where TOOL saw it. Rescan, then pick it again.")));
     }
     let rec = crate::model_integrity::observe(db, p).map_err(|e| Refusal::Bad(format!("The {what} could not be checked: {e}")))?;
     if crate::model_integrity::is_blocking(&rec.status) {
@@ -242,8 +255,24 @@ fn file_facts(path: &FsPath) -> Option<(i64, i64)> {
     Some((md.len() as i64, mtime))
 }
 
-fn register(db: &Database, m: &Manifest, actor: &str) -> Result<Registered, Refusal> {
-    m.validate().map_err(Refusal::Bad)?;
+fn register(db: &Database, request: &Manifest, actor: &str) -> Result<Registered, Refusal> {
+    request.validate().map_err(Refusal::Bad)?;
+    // Both paths are replaced by the records' own before anything is opened.
+    let known = db.list_model_files()?;
+    let adapter_path = known_file(&known, &request.adapter_path)?;
+    let base_path = request.base.path.as_deref().map(|p| known_file(&known, p)).transpose()?;
+    let m = &Manifest {
+        manifest_version: request.manifest_version,
+        name: request.name.clone(),
+        adapter_path,
+        expected_sha256: request.expected_sha256.clone(),
+        base: Base { name: request.base.name.clone(), path: base_path },
+        rank: request.rank,
+        serving: request.serving.clone(),
+        served_as: request.served_as.clone(),
+        license_chain: request.license_chain.clone(),
+        author_claims: request.author_claims.clone(),
+    };
     let mut report = Report::default();
     let adapter = observe_file(db, "adapter file", &m.adapter_path, true, &mut report)?;
     if m.expected_sha256.as_ref().is_some_and(|h| !h.eq_ignore_ascii_case(&adapter.sha256)) {
@@ -319,11 +348,11 @@ fn problem(db: &Database, row: &Row, v: &Verified) -> Option<String> {
         files.push(("base model file", path, row.base_sha256.as_deref().unwrap_or("")));
     }
     for (what, path, sha) in files {
-        let Some((size, mtime)) = file_facts(FsPath::new(path)) else {
-            return Some(format!("its {what} is missing"));
-        };
         let Ok(Some(rec)) = db.get_model_file(path) else {
             return Some(format!("the integrity record of its {what} could not be read"));
+        };
+        let Some((size, mtime)) = file_facts(FsPath::new(&rec.path)) else {
+            return Some(format!("its {what} is missing"));
         };
         if size != rec.size || mtime != rec.mtime_unix {
             return Some(format!("its {what} changed since it was last hashed"));
@@ -570,9 +599,11 @@ fn recheck(db: &Database, name: &str) -> Result<Value, Refusal> {
         return Err(Refusal::Conflict("The stored record does not match its hashes. Remove this adapter.".into()));
     };
     for path in std::iter::once(&v.manifest.adapter_path).chain(&v.manifest.base.path) {
-        let p = FsPath::new(path);
-        if p.is_file() {
-            crate::model_integrity::observe(db, p)?;
+        if let Some(rec) = db.get_model_file(path)? {
+            let p = FsPath::new(&rec.path);
+            if p.is_file() {
+                crate::model_integrity::observe(db, p)?;
+            }
         }
     }
     detail(db, name)

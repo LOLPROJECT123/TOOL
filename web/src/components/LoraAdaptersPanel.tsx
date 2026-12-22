@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
 // LoRA adapters (#41). Owner-only screen.
-// You register an adapter file that is already on this machine. The gateway
+// You register an adapter file the gateway has already seen on this machine. It
 // checks and pins it, and refuses chats that name it when it is blocked or has
 // changed. It does not load models, download anything or start an engine.
 
@@ -36,6 +36,12 @@ interface Detail extends Summary {
 }
 
 type Role = 'base' | 'intermediate' | 'adapter';
+
+interface ModelFile {
+  path: string;
+  file_name: string;
+  status: string;
+}
 
 interface LinkForm {
   role: Role;
@@ -88,6 +94,28 @@ export function LoraAdaptersPanel() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [files, setFiles] = useState<ModelFile[]>([]);
+
+  const loadFiles = useCallback(async () => {
+    const res = await fetch('/api/models/integrity');
+    if (res.ok) setFiles((await res.json()).files ?? []);
+  }, []);
+
+  const rescan = async () => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await fetch('/api/discovery/rescan', { method: 'POST' });
+      if (!res.ok) setError(await errorText(res));
+      else setNotice('Rescanned. New files are hashed in the background; a large one takes a while. Press Refresh list.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      await loadFiles();
+    }
+  };
 
   const load = useCallback(async () => {
     const res = await fetch('/api/lora-adapters');
@@ -100,7 +128,8 @@ export function LoraAdaptersPanel() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+    void loadFiles();
+  }, [load, loadFiles]);
 
   const show = async (name: string) => {
     const res = await fetch(`/api/lora-adapters/${encodeURIComponent(name)}`);
@@ -135,9 +164,9 @@ export function LoraAdaptersPanel() {
     const body = {
       manifest_version: 1,
       name,
-      adapter_path: form.adapter_path.trim(),
+      adapter_path: form.adapter_path,
       expected_sha256: form.expected_sha256.trim() || null,
-      base: { name: form.base_name.trim(), path: form.base_path.trim() || null },
+      base: { name: form.base_name.trim(), path: form.base_path || null },
       rank: Number(form.rank),
       serving: { engine: form.engine, scale: Number(form.scale), context: form.context.trim() ? Number(form.context) : null },
       served_as: form.served_as
@@ -161,6 +190,24 @@ export function LoraAdaptersPanel() {
 
   const field = (key: keyof typeof EMPTY, label: string) => (
     <input aria-label={label} placeholder={label} value={form[key]} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />
+  );
+
+  const picker = (key: 'adapter_path' | 'base_path', label: string, none: string) => (
+    <label>
+      {label}
+      <select
+        style={{ display: 'block', width: '100%' }}
+        value={form[key]}
+        onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+      >
+        <option value="">{none}</option>
+        {files.map((f) => (
+          <option key={f.path} value={f.path}>
+            {f.file_name} ({f.status}) · {f.path}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 
   const setLink = (index: number, change: Partial<LinkForm>) =>
@@ -283,10 +330,22 @@ export function LoraAdaptersPanel() {
         <summary>Register an adapter</summary>
         <div style={column}>
           {field('name', 'Name (lower-case letters, digits, hyphens)')}
-          {field('adapter_path', 'Full path to the adapter .gguf file')}
+          <span style={small}>
+            You can pick only files TOOL has seen: put them in the gateway's models folder, a "models" folder in your home
+            folder, the LM Studio models folder or the Hugging Face cache, then rescan.
+          </span>
+          <div className="control-group">
+            <button className="btn sm" disabled={busy} onClick={() => void rescan()}>
+              Rescan model folders
+            </button>
+            <button className="btn sm" disabled={busy} onClick={() => void loadFiles()}>
+              Refresh list
+            </button>
+          </div>
+          {picker('adapter_path', 'Adapter file', 'Pick the adapter file')}
           {field('expected_sha256', "Publisher's SHA-256 (optional)")}
           {field('base_name', 'Base model name')}
-          {field('base_path', 'Full path to the base .gguf file (optional)')}
+          {picker('base_path', 'Base model file (optional)', 'No base file')}
           {field('rank', 'Rank (1 to 1024)')}
           <label>
             Engine{' '}
@@ -331,7 +390,7 @@ export function LoraAdaptersPanel() {
             >
               Add a link in between
             </button>
-            <button className="btn sm" disabled={busy || !form.name.trim() || !form.adapter_path.trim()} onClick={register}>
+            <button className="btn sm" disabled={busy || !form.name.trim() || !form.adapter_path} onClick={register}>
               Check and register
             </button>
           </div>

@@ -127,7 +127,14 @@ fn base_bytes(arch: &str) -> Vec<u8> {
     gguf(&[("general.type", "model"), ("general.architecture", arch)], &[("token_embd.weight", &[16, 32])])
 }
 
+/// A file the gateway has seen, as discovery would leave it.
 fn file(e: &Env, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = unseen(e, name, bytes);
+    crate::model_integrity::observe(&e.db, &p).unwrap();
+    p
+}
+
+fn unseen(e: &Env, name: &str, bytes: &[u8]) -> PathBuf {
     let p = e.dir.path().join(name);
     std::fs::write(&p, bytes).unwrap();
     p
@@ -286,9 +293,52 @@ async fn the_manifest_has_bounds_and_no_unknown_fields() {
         let (st, _) = call(&e.app, "POST", "/api/lora-adapters", ROOT, Some(v)).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{at:?}");
     }
-    let missing = manifest("a", &e.dir.path().join("none.gguf"), "a-id");
-    assert_eq!(register(&e, &missing).await.0, StatusCode::BAD_REQUEST);
     assert!(super::store::live(&e.db).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_files_the_gateway_has_seen_can_be_registered() {
+    let e = env();
+    let listed = file(&e, "a.gguf", &adapter_bytes());
+    let hidden = unseen(&e, "hidden.gguf", &adapter_bytes());
+    let text = listed.to_string_lossy().to_string();
+    let sep = std::path::MAIN_SEPARATOR;
+    let other_sep = if sep == '/' { '\\' } else { '/' };
+    let dir = e.dir.path().to_string_lossy().to_string();
+    let spellings = [
+        hidden.to_string_lossy().to_string(),
+        e.dir.path().join("none.gguf").to_string_lossy().to_string(),
+        format!("{dir}{sep}..{sep}{}{sep}a.gguf", e.dir.path().file_name().unwrap().to_string_lossy()),
+        format!("{dir}{sep}.{sep}a.gguf"),
+        format!("{dir}{other_sep}a.gguf"),
+        format!("{text}."),
+        format!("{dir}.{sep}a.gguf"),
+    ];
+    let before = e.db.list_model_files().unwrap().len();
+    for spelling in &spellings {
+        for as_base in [false, true] {
+            let mut m = manifest("a", &listed, "a-id");
+            if as_base {
+                m.base.path = Some(spelling.clone());
+            } else {
+                m.adapter_path = spelling.clone();
+            }
+            let (st, v) = register(&e, &m).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{spelling}: {v}");
+            // A trailing dot fails the shape check first; the rest are unknown.
+            let said = v["error"].as_str().unwrap();
+            assert!(said.starts_with("TOOL has not seen this file") || said.contains(".gguf file"), "{spelling}: {said}");
+        }
+    }
+    assert_eq!(e.db.list_model_files().unwrap().len(), before, "nothing was looked at");
+    assert!(super::store::live(&e.db).unwrap().is_empty());
+    assert_eq!(registered(&e, &manifest("a", &listed, "a-id")).await["blocked"], false);
+
+    // Seen once, then taken away.
+    std::fs::remove_file(&listed).unwrap();
+    let (st, v) = register(&e, &manifest("b", &listed, "b-id")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("no longer where TOOL saw it"), "{v}");
 }
 
 #[tokio::test]
