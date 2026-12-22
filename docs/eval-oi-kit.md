@@ -6,13 +6,13 @@
 
 ## Why
 
-1. TOOL already has what the spike set out to test, and in a form that fits its rules: reversible compaction with hash-checked originals. The toolkit's compaction hides messages and leaves restoring them to the host.
-2. TOOL's controls work per call. One toolkit call can put several requests on the wire (four on repeated server errors, three when it recovers from a full context window).
-3. The toolkit's HTTP client follows redirects unless the host asks otherwise. A host has to know to change that.
-4. It adds a lot: 115 crate names the gateway does not have today, and a second major version of the HTTP library.
-5. It is an alpha release.
+1. TOOL already has what the toolkit would bring here, in a form that fits its rules: compaction that can be undone, with originals checked against the event hash chain. The toolkit's compaction hides messages and leaves restoring them to the host.
+2. The dependency cost: 115 crate names the gateway does not have today, and a second major version of the HTTP library.
+3. It is an alpha release.
 
-Revisit if a later, stable release lets the host supply the HTTP client and set the retry count, and there is a concrete need TOOL cannot meet itself.
+**Adopting only a part** does not change this: `oi-kit-context-management` alone resolves to 149 packages on Windows and adds 39 crate names, and still brings in an HTTP client (`reqwest`) and `rmcp`.
+
+Revisit if there is a stable release and a concrete need TOOL cannot meet itself.
 
 ## Which project
 
@@ -31,11 +31,27 @@ The related repository `aaif-goose/oi-kit-inference` (local model runtime) was n
 
 ## What was run
 
-`spikes/oi-kit` is a separate workspace with a committed lockfile. The toolkit sits behind the `oi` feature, off by default. A scripted server on 127.0.0.1 stands in for the model and records every request. Six tests pass with `cargo test --features oi`; they are not part of CI.
+The experiment is not part of the main branch. It is at [commit `f594ffb`](https://github.com/LOLPROJECT123/TOOL/tree/f594ffb83752115dba843b627d258a4a57049a96/spikes/oi-kit), in `spikes/oi-kit`: a separate Cargo workspace with its own lockfile, the toolkit behind the `oi` feature, off by default. A scripted server on 127.0.0.1 stood in for the model and recorded every request. Its six tests passed on the test machine; CI never ran them.
 
 - One round trip through the toolkit's state machine: system prompt, history, one tool definition, a tool call back, the tool result, a final reply.
 - The toolkit's compaction step, in both of its modes, on an 81-message history with twenty 4 KiB tool outputs.
 - Its overflow recovery, its retry behaviour and its redirect behaviour.
+
+Three further checks (the request hook, a redirect with the hook, and a wrapper inside the overflow recovery) were run afterwards with temporary tests that are not in that commit.
+
+### Repeating it
+
+```sh
+git fetch origin pull/124/head
+git checkout f594ffb83752115dba843b627d258a4a57049a96
+cd spikes/oi-kit
+cargo fetch
+# Some of the toolkit's HTTP clients use the system proxy; keep it out of the loopback tests.
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+cargo test --offline --features oi -- --nocapture --test-threads=1
+```
+
+In PowerShell, clear the variables with `Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:ALL_PROXY -ErrorAction SilentlyContinue`.
 
 The summary text came from the script. **Summary quality was not measured at all.**
 
@@ -90,15 +106,21 @@ The model-written summary can carry far more meaning than TOOL's cut lines. That
 
 ## Can TOOL's controls wrap it
 
-A wrapper around the toolkit's `Provider` trait sees each logical call, including the summary call, because compaction takes its model from the host.
+Compaction takes its model from the host, so a wrapper around the toolkit's `Provider` trait can see its calls. Measured: a wrapper passed in as the inner provider of `CompactingProvider` saw all 3.
 
 | Control | Fit |
 |---|---|
-| Spend permit (one per call) | **Does not fit as is.** Measured: one `complete()` sent 4 requests on HTTP 500; `CompactingProvider` sent 3 for one call. The retry count is chosen by the provider, so a wrapper cannot set it. |
-| Local Only / endpoint check | The host can check the address before building the client, but redirects are followed by default. Measured: a 307 moved the request body to a second server; `with_same_origin_redirects()` refused it. |
-| Egress redaction and canary | A wrapper can redact messages before the toolkit serialises them. TOOL redacts the outgoing request today; a wrapper would also need to cover tool definitions and tool results. |
+| Spend permit | **Fits only with extra work.** By default one `complete()` sent 4 requests on HTTP 500, and `CompactingProvider` sent 3 for one call. See below. |
+| Local Only / endpoint check | **Fits only with extra work.** The host can check the address before building the client, but by default redirects are followed. Measured: a 307 moved the request body to a second server; `with_same_origin_redirects()` refused it. See below. |
+| Egress redaction and canary | TOOL redacts message text before building the request; a wrapper could do the same. |
 | Model integrity | Can be checked before each call to a local server. The toolkit's in-process model loading was not evaluated. |
 | Hash-chained event log | The host owns storage, so it can append events. Compaction changes flags on stored messages, which would have to become new events. |
+
+**Spend.** `ApiClient::with_request_builder` runs a host function before every attempt, and that function can refuse. Measured with the OpenAI-compatible provider: with a function that allows one use and a server that always answers 500, only 1 request arrived. Two things remain. A wrapper cannot change how often the inner provider retries (the function is asked again and has to refuse), and the function does not run for redirect hops (measured: it ran once while two servers each received a request). Other providers in the toolkit were not checked.
+
+**Local Only.** The client has its own transport modes, but only one can be active at a time. `with_https_only()` does not fit a local server over HTTP and does not restrict which host is reached. `with_loopback_http_only()` turns off the system proxy but still follows redirects to any https address. `with_same_origin_redirects()` leaves the system proxy on.
+
+**Owning the calls.** A host can also implement `Provider` itself, and then owns the HTTP client, retries and redirects. It would reuse the toolkit's agent loop and compaction, but not its model clients.
 
 The request counts above are what reached the local test servers. They do not show that the toolkit opens no other connection.
 
@@ -127,7 +149,7 @@ Each would be its own issue and needs its own quality measurement.
 ## Addendum 46
 
 - **Offline skill bundle format:** worth a small later issue only if owners need to carry skills to a machine without git. The skill import gate already works offline from a local git repository at an exact commit.
-- **Hash-pinned MiniLM weights:** not now. No gateway feature computes embeddings today. If one is added, pin the file's SHA-256 through the existing model integrity check. No weights were downloaded.
+- **Hash-pinned MiniLM weights:** not now. No gateway feature computes embeddings today. The existing model integrity check works for GGUF files only, so weights in another format would need their own SHA-256 check. No weights were downloaded.
 
 ## Not tested
 
