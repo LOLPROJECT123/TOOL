@@ -17,6 +17,7 @@ import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
+import { ContextPanel } from './components/ContextPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
@@ -42,6 +43,7 @@ type Tab =
   | 'metrics'
   | 'teams'
   | 'benchmark'
+  | 'context'
   | 'fleet'
   | 'blackboard'
   | 'packages'
@@ -740,6 +742,7 @@ export default function App() {
           {([
             ['codex','⌘','IDE · Codex','Worktrees'],
             ['terminal','>_','Terminal','Sandbox'],
+            ['context','▥','Context','Chat'],
             ['benchmark','◈','Benchmark · Eval','Arena'],
             ['packages','▤','Packages','Audit'],
           ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
@@ -1573,6 +1576,7 @@ export default function App() {
         {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} />}
         {tab === 'teams' && <TeamsAndRouterView />}
         {tab === 'benchmark' && <EvalArenaPanel />}
+        {tab === 'context' && <ContextPanel sessionId={activeSessionId} />}
         {tab === 'terminal' && (
           <div className="content-scroll">
             <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>

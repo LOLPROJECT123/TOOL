@@ -8,6 +8,7 @@ mod catalog;
 mod commands;
 mod composer;
 mod config;
+mod context_view;
 mod db;
 mod decide;
 mod detect;
