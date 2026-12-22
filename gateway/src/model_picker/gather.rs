@@ -6,7 +6,7 @@ use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Sour
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
-use crate::engine_host::Running;
+use crate::engine_host::{split_count, split_name, Running};
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le};
 use crate::providers::model_origin::{is_forwarded_name, names_a_remote};
 use crate::providers::{destination, Destination};
@@ -84,18 +84,14 @@ pub struct Arch {
     pub kv_unusable: bool,
     pub ctx: Option<u64>,
     pub licence: Option<String>,
-    /// Files the model is split over, when the header says.
-    pub split: Option<u64>,
+    /// The model is split over several files.
+    pub split: bool,
 }
 
 impl Arch {
     fn set(&mut self, key: &str, n: Option<u64>, s: Option<&str>) {
         if key == "general.license" {
             self.licence = s.map(|s| s.chars().take(80).collect());
-            return;
-        }
-        if key == "split.count" {
-            self.split = n;
             return;
         }
         let Some((_, rest)) = key.split_once('.') else { return };
@@ -165,12 +161,6 @@ fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
 /// One header value into `arch`. None ends the reading.
 fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Option<()> {
     match kind {
-        2 | 3 => {
-            let mut v = [0u8; 2];
-            r.read_exact(&mut v).ok()?;
-            let v = u16::from_le_bytes(v);
-            arch.set(key, (kind == 2 || v <= i16::MAX as u16).then_some(u64::from(v)), None);
-        }
         4 | 5 => {
             let v = read_u32_le(r).ok()?;
             arch.set(key, (kind == 4 || v <= i32::MAX as u32).then_some(v as u64), None);
@@ -211,6 +201,9 @@ pub fn read_arch(path: &Path) -> Option<Arch> {
     let mut arch = Arch::default();
     for _ in 0..count {
         let Ok(Some(key)) = read_gguf_string(&mut f, 4096) else { break };
+        if key.starts_with("tokenizer.") {
+            break; // the shape comes first, and these lists are long
+        }
         let Ok(kind) = read_u32_le(&mut f) else { break };
         if read_value(&mut f, &key, kind, &mut arch).is_none() {
             break;
@@ -239,7 +232,10 @@ fn cached_arch(path: &Path, size: u64, modified: Option<std::time::SystemTime>) 
             return arch.clone();
         }
     }
-    let arch = read_arch(path).unwrap_or_default();
+    let mut arch = read_arch(path).unwrap_or_default();
+    // The same rule as the server TOOL starts.
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    arch.split = split_name(&name) || matches!(split_count(path), Ok(Some(n)) if n > 1);
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 1000 {
         cache.clear();
@@ -506,12 +502,6 @@ fn projector_gb(path: &Path) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// `model-00001-of-00003`: one part of several, so one file's size is not the
-/// model's size.
-fn is_split_part(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("-of-000")
-}
-
 fn blank(provider: &str, model_id: &str, endpoint: Option<String>, name: &str) -> Entry {
     let dest = destination(provider, endpoint.as_deref());
     let (group, device) = match dest {
@@ -720,7 +710,7 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
             .filter(|_| provider != "basalt")
             .and_then(|s| s.resident_models.iter().find(|r| same_file(&r.model_id, model_id)));
         e.quant = Field::of(Source::Estimated, quant_in_name(&m.name));
-        let (arch, weights, projector) = seen.map_or_else(Default::default, |f| file_facts(&mut e, f, &m.name));
+        let (arch, weights, projector) = seen.map_or_else(Default::default, |f| file_facts(&mut e, f));
         if is_file {
             e.running = resident.is_some();
             if llama.is_some() {
@@ -784,14 +774,10 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
         if e.group == Group::Device && e.provider != "ollama" && !e.blocked() && missed(own_file) {
             e.file_check = Some(unreadable("The file could not be looked at in time."));
         }
+        // A part of several files cannot be chosen.
+        let split = e.provider != "ollama" && facts.get(own_file).is_some_and(|f| f.arch.split);
         mark_embedding(e);
-        let in_parts = e.provider != "ollama"
-            && facts
-                .get(e.aka.iter().find(|k| Some(k.model_id.as_str()) == hosted_file).map_or(e.model_id.as_str(), |k| k.model_id.as_str())).is_some_and(|f| {
-                let name = Path::new(&e.model_id).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                f.is_file && (is_split_part(&name) || f.arch.split.is_some_and(|n| n > 1))
-            });
-        if in_parts {
+        if split {
             e.not_for_chat = Some("Models split over several files are not supported yet.");
         }
     }
@@ -859,7 +845,7 @@ fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardw
         !same
     });
     let mut e = blank("llamacpp", &run.model_id, Some(run.base_url.clone()), &run.model_id);
-    let (arch, weights, projector) = file_facts(&mut e, seen, &run.model_id);
+    let (arch, weights, projector) = file_facts(&mut e, seen);
     e.quant = Field::of(Source::Estimated, quant_in_name(&run.model_id));
     e.aka = aka;
     e.hosted = true;
@@ -871,10 +857,11 @@ fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardw
 }
 
 /// Size, shape and projector of a model file.
-fn file_facts(e: &mut Entry, facts: &FileFacts, name: &str) -> (Arch, Option<f64>, f64) {
+fn file_facts(e: &mut Entry, facts: &FileFacts) -> (Arch, Option<f64>, f64) {
     let size = facts.is_file.then(|| round2(facts.size as f64 / GIB));
     e.disk_gb = Field::of(Source::Measured, size);
     apply_arch(e, &facts.arch, Source::Reported);
-    let weights = size.filter(|_| !is_split_part(name));
+    // One part's size is not the model's size.
+    let weights = size.filter(|_| !facts.arch.split);
     (facts.arch.clone(), weights, facts.projector_gb)
 }
