@@ -150,7 +150,10 @@ pub fn answer_key(grader: &Grader, reply: &str) -> Option<String> {
 /// is not).
 pub fn format_ok(grader: &Grader, reply: &str) -> bool {
     match grader {
-        Grader::Evidence { source, .. } => evidence_reply(reply).is_some_and(|(_, q)| real_quote(source, &q)),
+        // Only the visible rule: telling cascade about `must_quote` would leak the key.
+        Grader::Evidence { source, question, .. } => {
+            evidence_reply(reply).is_some_and(|(_, q)| real_quote(source, &q) && !question.contains(q.trim()))
+        }
         _ => answer_key(grader, reply).is_some(),
     }
 }
@@ -181,14 +184,26 @@ pub async fn grade(grader: &Grader, reply: &str, verifier: &Verifier) -> Grade {
                 fail("The reply was not exactly what the instruction asked for.")
             }
         }
-        Grader::Evidence { answer, source } => match evidence_reply(reply) {
+        Grader::Evidence { answer, source, question, must_quote } => match evidence_reply(reply) {
             None => fail("The reply was not a JSON object with just answer and evidence."),
-            Some((a, q)) => match (a.trim() == *answer, real_quote(source, &q)) {
-                (true, true) => pass(),
-                (true, false) => fail("The answer matched, but the quote is not a long enough exact span of the source."),
-                (false, true) => fail("The answer did not match."),
-                (false, false) => fail("The answer did not match and the quote is not from the source."),
-            },
+            Some((a, q)) => {
+                let quote = q.trim();
+                if a.trim() != *answer {
+                    if real_quote(source, quote) {
+                        fail("The answer did not match.")
+                    } else {
+                        fail("The answer did not match and the quote is not from the source.")
+                    }
+                } else if !real_quote(source, quote) {
+                    fail("The answer matched, but the quote is not a long enough exact span of the source.")
+                } else if question.contains(quote) {
+                    fail("The answer matched, but the quote only repeats the question.")
+                } else if !must_quote.iter().all(|phrase| quote.contains(phrase)) {
+                    fail("The answer matched, but the quote does not show it.")
+                } else {
+                    pass()
+                }
+            }
         },
         Grader::Tool { tool, args } => {
             let want = serde_json::from_str::<Value>(args).ok().and_then(|a| canonicalize(tool, &a).ok());

@@ -30,6 +30,7 @@ interface ArmSummary {
   total_tokens: number;
   tokens_per_task: number | null;
   usage_not_reported: number;
+  upper_bound: boolean;
   median_ms: number | null;
   total_cost_usd: number;
   cost_per_solved_usd: number | null;
@@ -53,6 +54,7 @@ interface Cell {
 
 interface Results {
   arms: ArmSummary[];
+  cost_note: string | null;
   comparison: { sentence: string; tasks: number; pass_to_fail?: number; fail_to_pass?: number };
   skill_overhead_tokens: number | null;
   per_task: { task_id: string; category: string; prompt: string; a: Cell; b: Cell }[];
@@ -121,6 +123,9 @@ const STRATEGIES = [
 
 const money = (usd: number) => `$${usd < 0.01 && usd > 0 ? usd.toFixed(6) : usd.toFixed(4)}`;
 const percent = (x: number | null) => (x == null ? 'not reported' : `${Math.round(x * 100)}%`);
+/** Marks a figure that holds reservations for calls whose usage was not reported. */
+const bounded = (a: ArmSummary, shown: string) =>
+  a.usage_not_reported > 0 ? `${shown} (upper bound: ${a.usage_not_reported} trials did not report usage)` : shown;
 
 async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -556,6 +561,7 @@ export function EvalArenaPanel() {
                   {run.results.comparison.tasks > 0 &&
                     ` Tasks that went from pass to fail: ${run.results.comparison.pass_to_fail}; from fail to pass: ${run.results.comparison.fail_to_pass}.`}
                 </p>
+                {run.results.cost_note && <p>{run.results.cost_note}</p>}
                 <p>
                   B changes: {run.changed}. {run.results.arms[0].trials} and {run.results.arms[1].trials} trials ran.
                 </p>
@@ -573,20 +579,14 @@ export function EvalArenaPanel() {
                       {metric('Not graded', (a) => String(a.not_graded))}
                       {metric('Errors', (a) => String(a.errors))}
                       {metric('Malformed tool calls', (a) => String(a.malformed))}
-                      {metric('Tokens per task (one trial)', (a) => (a.tokens_per_task == null ? 'none' : Math.round(a.tokens_per_task).toString()))}
-                      {metric('Total tokens', (a) =>
-                        a.usage_not_reported > 0
-                          ? `${a.total_tokens} (upper bound for ${a.usage_not_reported} trials: not reported)`
-                          : String(a.total_tokens),
-                      )}
-                      {metric('Median time per trial', (a) => (a.median_ms == null ? 'none' : `${Math.round(a.median_ms)} ms`))}
-                      {metric('Total cost', (a) => (run.provenance?.endpoint_kind === 'third_party' ? money(a.total_cost_usd) : '$0 API cost'))}
+                      {metric('Tokens per task (one trial)', (a) => (a.tokens_per_task == null ? 'none' : bounded(a, Math.round(a.tokens_per_task).toString())))}
+                      {metric('Total tokens', (a) => bounded(a, String(a.total_tokens)))}
+                      {metric('Median time per trial (errored trials and code grading included)', (a) => (a.median_ms == null ? 'none' : `${Math.round(a.median_ms)} ms`))}
+                      {metric('Total cost', (a) => bounded(a, run.provenance?.endpoint_kind === 'third_party' ? money(a.total_cost_usd) : '$0 API cost'))}
                       {metric('Cost per solved task (one trial)', (a) =>
                         a.cost_per_solved_usd == null
                           ? 'none solved'
-                          : run.provenance?.endpoint_kind === 'third_party'
-                            ? money(a.cost_per_solved_usd)
-                            : '$0 API cost',
+                          : bounded(a, run.provenance?.endpoint_kind === 'third_party' ? money(a.cost_per_solved_usd) : '$0 API cost'),
                       )}
                       {metric('Cache hit rate', (a) => percent(a.cache_hit_rate))}
                     </tbody>

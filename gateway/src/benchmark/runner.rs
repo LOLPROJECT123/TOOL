@@ -15,9 +15,11 @@ use crate::providers::{
 use crate::spend::{prices, RunLimits};
 use axum::http::StatusCode;
 use chrono::Utc;
+use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use tokio::sync::watch;
@@ -493,10 +495,11 @@ pub fn launch(
     };
     let handle = tokio::spawn(async move {
         let _slot = slot;
-        let (status, message) = match job.run().await {
-            Ok(None) => ("done", None),
-            Ok(Some(stop)) => (stop.status, Some(stop.message)),
-            Err(e) => ("failed", Some(format!("The run could not be saved: {e}"))),
+        let (status, message) = match AssertUnwindSafe(job.run()).catch_unwind().await {
+            Ok(Ok(None)) => ("done", None),
+            Ok(Ok(Some(stop))) => (stop.status, Some(stop.message)),
+            Ok(Err(e)) => ("failed", Some(format!("The run could not be saved: {e}"))),
+            Err(_) => ("failed", Some("The run stopped because of an internal error".to_string())),
         };
         let served: Vec<String> = job.served.iter().cloned().collect();
         if let Err(e) =

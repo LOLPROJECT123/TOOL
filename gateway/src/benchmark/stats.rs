@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 pub const BOOTSTRAP_SEED: u64 = 42;
 pub const BOOTSTRAP_ROUNDS: usize = 10_000;
+/// Fewest tasks graded in both arms before the two are compared.
+pub const MIN_COMPARED_TASKS: usize = 10;
 pub const ARMS: [&str; 2] = ["A", "B"];
 
 /// SplitMix64: a small fixed generator, so an interval can be reproduced.
@@ -84,6 +86,8 @@ fn arm_summary(arm: &str, trials: &[&Trial]) -> Value {
         // null when nothing was solved: there is no such cost.
         "cost_per_solved_usd": ratio(cost, passed as f64),
         "cache_hit_rate": ratio(cached as f64, cache_base as f64),
+        // True when any token or cost figure above holds an upper bound.
+        "upper_bound": trials.iter().any(|t| !t.usage_reported),
     })
 }
 
@@ -135,18 +139,26 @@ fn rate(trials: &[&Trial]) -> Option<f64> {
 fn comparison(by_task: &BTreeMap<&str, [Vec<&Trial>; 2]>, trials_per_arm: u32, errors: usize) -> Value {
     let pairs: Vec<(f64, f64)> = by_task.values().filter_map(|[a, b]| Some((rate(a)?, rate(b)?))).collect();
     let n = pairs.len();
-    if n == 0 {
-        return json!({ "tasks": 0, "verdict": "none", "sentence": "No verdict: no task was graded in both A and B." });
+    // A task counts as passed in an arm when most graded trials passed.
+    let pass_to_fail = pairs.iter().filter(|(a, b)| *a > 0.5 && *b <= 0.5).count();
+    let fail_to_pass = pairs.iter().filter(|(a, b)| *a <= 0.5 && *b > 0.5).count();
+    let errored = if errors > 0 {
+        format!(" {errors} trials ended in an error and are not part of this comparison.")
+    } else {
+        String::new()
+    };
+    if n < MIN_COMPARED_TASKS {
+        return json!({
+            "tasks": n, "verdict": "too_few", "pass_to_fail": pass_to_fail, "fail_to_pass": fail_to_pass,
+            "sentence": format!("Too few tasks were graded in both to compare ({n}; at least {MIN_COMPARED_TASKS} are needed).{errored}"),
+        });
     }
     let diffs: Vec<f64> = pairs.iter().map(|(a, b)| b - a).collect();
     let mean = diffs.iter().sum::<f64>() / n as f64;
     let (low, high) = bootstrap(&diffs, BOOTSTRAP_SEED);
-    // A task counts as passed in an arm when most graded trials passed.
-    let pass_to_fail = pairs.iter().filter(|(a, b)| *a > 0.5 && *b <= 0.5).count();
-    let fail_to_pass = pairs.iter().filter(|(a, b)| *a <= 0.5 && *b > 0.5).count();
     let pts = |x: f64| format!("{:+.0}", x * 100.0);
-    let size = format!("{n} tasks, {trials_per_arm} trials each");
-    let (verdict, mut sentence) = if n < 2 || (low <= 0.0 && high >= 0.0) {
+    let size = format!("{n} tasks, up to {trials_per_arm} trials each");
+    let (verdict, mut sentence) = if low <= 0.0 && high >= 0.0 {
         ("unclear", format!("No clear difference between A and B ({size})."))
     } else {
         let (verdict, name) = if low > 0.0 { ("b", "B solved more than A") } else { ("a", "A solved more than B") };
@@ -160,9 +172,7 @@ fn comparison(by_task: &BTreeMap<&str, [Vec<&Trial>; 2]>, trials_per_arm: u32, e
             ),
         )
     };
-    if errors > 0 {
-        sentence.push_str(&format!(" {errors} trials ended in an error and are not part of this comparison."));
-    }
+    sentence.push_str(&errored);
     json!({
         "tasks": n, "trials_per_arm": trials_per_arm, "difference": mean, "low": low, "high": high,
         "pass_to_fail": pass_to_fail, "fail_to_pass": fail_to_pass, "verdict": verdict, "sentence": sentence,
@@ -196,8 +206,12 @@ pub fn results(tasks: &[Task], trials: &[Trial], changed: &str, trials_per_arm: 
             }))
         })
         .collect();
+    let cost_note = a.iter().chain(&b).any(|t| !t.usage_reported).then_some(
+        "Some token and cost figures are upper bounds because usage was not reported. A difference between A and B in tokens or cost may come only from those reservations.",
+    );
     json!({
         "arms": [arm_summary(ARMS[0], &a), arm_summary(ARMS[1], &b)],
+        "cost_note": cost_note,
         "comparison": compare,
         "skill_overhead_tokens": overhead,
         "per_task": per_task,

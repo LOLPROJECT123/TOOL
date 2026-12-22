@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 pub const SUITE_NAME: &str = "builtin-mixed";
 pub const SUITE_VERSION: u32 = 1;
 /// Bump when `grade.rs` judges a reply differently.
-pub const GRADER_VERSION: u32 = 1;
+pub const GRADER_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grader {
@@ -22,7 +22,9 @@ pub enum Grader {
     /// The whole reply, trimmed, is exactly this text.
     Exact(&'static str),
     /// JSON `{answer, evidence}`: the answer, and a real quote from `source`.
-    Evidence { answer: &'static str, source: &'static str },
+    /// The quote must hold every phrase in `must_quote` (never shown to the
+    /// model) and must not be text copied from the question.
+    Evidence { answer: &'static str, source: &'static str, question: &'static str, must_quote: &'static [&'static str] },
     /// JSON `{tool, arguments}` naming the right tool with the right arguments.
     Tool { tool: &'static str, args: &'static str },
     /// One Python code block, run in the OS sandbox against `tests`.
@@ -65,14 +67,20 @@ fn format_task(id: &'static str, instruction: &str, expected: &'static str) -> T
     task(id, "format", instruction.to_string(), Grader::Exact(expected))
 }
 
-fn evidence(id: &'static str, source: &'static str, question: &str, answer: &'static str) -> Task {
+fn evidence(
+    id: &'static str,
+    source: &'static str,
+    question: &'static str,
+    answer: &'static str,
+    must_quote: &'static [&'static str],
+) -> Task {
     task(
         id,
         "evidence",
         format!(
             "Source text:\n{source}\n\nQuestion: {question}\n\nReply with only a JSON object with the keys \"answer\" (a string) and \"evidence\" (an exact quote from the source text, at least a few words long, that supports the answer), and no other text."
         ),
-        Grader::Evidence { answer, source },
+        Grader::Evidence { answer, source, question, must_quote },
     )
 }
 
@@ -143,24 +151,28 @@ pub fn tasks() -> Vec<Task> {
             "The library's summer hours start on 1 June. From that date the building closes at 6 pm on weekdays. The reading room stays locked on Sundays all year.",
             "At what time does the building close on weekdays in summer? Answer in the form '6 pm' or '11 am'.",
             "6 pm",
+            &["closes at 6 pm"],
         ),
         evidence(
             "ev-02",
             "Model K3 runs on two AA cells. Replace both cells together, because mixing old and new cells shortens runtime. The status light blinks amber when power is low.",
             "What colour does the status light blink when power is low? Answer with one lower-case word.",
             "amber",
+            &["blinks amber"],
         ),
         evidence(
             "ev-03",
             "The 2025 audit sampled 340 accounts. It found errors in 17 of them, mostly missing signatures. No fraud was detected.",
             "How many sampled accounts had errors? Answer with digits only.",
             "17",
+            &["errors in 17"],
         ),
         evidence(
             "ev-04",
             "Team Harbor ships on the first Wednesday of each month. Hotfixes may go out on any day but need two approvals. Releases are frozen during the last week of December.",
             "How many approvals does a hotfix need? Answer with digits only.",
             "2",
+            &["need two approvals"],
         ),
         tool("tc-01", "Show me the contents of docs/setup.md.", "read", r#"{"path":"docs/setup.md"}"#),
         tool("tc-02", "Find every place under the src folder that mentions TODO_AUTH.", "search", r#"{"query":"TODO_AUTH","root":"src"}"#),
@@ -207,7 +219,10 @@ pub(crate) fn hash_tasks(suite_version: u32, grader_version: u32, tasks: &[Task]
             Grader::Json(v) => ["json", v].iter().for_each(|s| put(s)),
             Grader::Final(v) => ["final", v].iter().for_each(|s| put(s)),
             Grader::Exact(v) => ["exact", v].iter().for_each(|s| put(s)),
-            Grader::Evidence { answer, source } => ["evidence", answer, source].iter().for_each(|s| put(s)),
+            Grader::Evidence { answer, source, question, must_quote } => ["evidence", answer, source, question]
+                .iter()
+                .chain(must_quote)
+                .for_each(|s| put(s)),
             Grader::Tool { tool, args } => ["tool", tool, args].iter().for_each(|s| put(s)),
             Grader::Code { tests } => ["code", tests].iter().for_each(|s| put(s)),
         }

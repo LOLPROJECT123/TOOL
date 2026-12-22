@@ -186,7 +186,7 @@ fn right(t: &Task) -> String {
         Grader::Json(v) => v.to_string(),
         Grader::Final(v) => format!("Working it out.\nFINAL: {v}"),
         Grader::Exact(v) => v.to_string(),
-        Grader::Evidence { answer, source } => {
+        Grader::Evidence { answer, source, .. } => {
             let quote = match t.id {
                 "ev-01" => "From that date the building closes at 6 pm on weekdays.",
                 "ev-02" => "The status light blinks amber when power is low.",
@@ -290,14 +290,14 @@ fn the_task_set_is_large_enough_and_locked() {
     // SUITE_VERSION (or GRADER_VERSION) and then a new pin here.
     assert_eq!(
         (tasks::SUITE_VERSION, tasks::GRADER_VERSION, tasks::suite_hash().as_str()),
-        (1, 1, SUITE_PIN)
+        (1, 2, SUITE_PIN)
     );
     let mut changed = tasks::tasks();
     changed[0].grader = Grader::Json("{}");
-    assert_ne!(tasks::hash_tasks(1, 1, &changed), SUITE_PIN);
+    assert_ne!(tasks::hash_tasks(1, 2, &changed), SUITE_PIN);
 }
 
-const SUITE_PIN: &str = "1841d64c54972d144c2ba5dc29b8ca5c7a98a9b598e3b75d65ba07a491515f66";
+const SUITE_PIN: &str = "610f3bc3de16091cb1b12c987b9ec97f26f2d71ce0310fcb1e8f9e0fb28767a2";
 
 #[test]
 fn prompts_never_carry_the_expected_reply() {
@@ -344,7 +344,7 @@ async fn only_the_right_reply_passes() {
                 format!("FINAL: yes, no, 13, 135, 90, Cole, 75, {x}"),
             ],
             Grader::Exact(x) => vec![format!("{x}!"), format!("Sure:\n{x}"), x.to_uppercase() + "x", format!("{x}\n{x}")],
-            Grader::Evidence { answer, source } => vec![
+            Grader::Evidence { answer, source, .. } => vec![
                 // Right answer, invented quote.
                 json!({ "answer": answer, "evidence": "The manual clearly states this value." }).to_string(),
                 // Right answer, trivial quote.
@@ -489,6 +489,9 @@ async fn a_full_run_with_known_replies_gives_exactly_these_numbers() {
     // A: 48 answered calls, plus the 2 errored ones at their upper bound.
     assert!(a["total_tokens"].as_i64().unwrap() > 48 * 110 + 2 * 1024, "{a}");
     assert_eq!(a["usage_not_reported"], 2);
+    assert_eq!((a["upper_bound"].as_bool(), b["upper_bound"].as_bool()), (Some(true), Some(false)));
+    let note = run["results"]["cost_note"].as_str().unwrap();
+    assert!(note.contains("upper bounds") && note.contains("only from those reservations"), "{note}");
     // $0.002 per answered call; errored calls keep their reservation.
     let total_a = a["total_cost_usd"].as_f64().unwrap();
     let total_b = b["total_cost_usd"].as_f64().unwrap();
@@ -506,7 +509,7 @@ async fn a_full_run_with_known_replies_gives_exactly_these_numbers() {
     assert_eq!((c["fail_to_pass"].as_i64(), c["pass_to_fail"].as_i64()), (Some(6), Some(0)));
     assert_eq!(c["verdict"], "b", "{c}");
     let sentence = c["sentence"].as_str().unwrap();
-    assert!(sentence.contains("23 tasks, 2 trials") && sentence.contains("2 trials ended in an error"), "{sentence}");
+    assert!(sentence.contains("23 tasks, up to 2 trials each") && sentence.contains("2 trials ended in an error"), "{sentence}");
     assert!(run["results"]["skill_overhead_tokens"].is_null());
     assert_eq!(run["provenance"]["endpoint_kind"], "third_party");
     assert_eq!(run["provenance"]["suite_hash"], SUITE_PIN);
@@ -1018,4 +1021,125 @@ async fn an_adapter_arm_uses_only_the_registered_served_id() {
     // The adapter file changes: the model gate refuses it.
     std::fs::write(&path, b"GGUF changed").unwrap();
     assert_eq!(build(&e, &req).unwrap_err().0, StatusCode::CONFLICT);
+}
+
+/// Trials for the first `n` tasks: every A fails; B passes the first `b_passes`.
+fn graded(n: usize, b_passes: usize) -> Vec<store::Trial> {
+    let mut out = Vec::new();
+    for (i, task) in tasks::tasks().iter().take(n).enumerate() {
+        for (arm, passed) in [(stats::ARMS[0], false), (stats::ARMS[1], i < b_passes)] {
+            out.push(store::Trial {
+                arm: arm.into(),
+                task_id: task.id.into(),
+                trial: 1,
+                outcome: if passed { "passed" } else { "failed" }.into(),
+                usage_reported: true,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn fewer_than_ten_tasks_give_no_winner_and_no_interval() {
+    let compare = |n, b_passes| {
+        stats::results(&tasks::tasks(), &graded(n, b_passes), "temperature", 3, true)["comparison"].clone()
+    };
+    // Every difference equal: the bootstrap interval would be a single point
+    // above 0, which must not be read as a winner from a handful of tasks.
+    for n in [2, 9] {
+        let c = compare(n, n);
+        assert_eq!(c["verdict"], "too_few", "{c}");
+        assert_eq!(c["tasks"], n, "{c}");
+        assert!(c["low"].is_null() && c["high"].is_null() && c["difference"].is_null(), "{c}");
+        let said = c["sentence"].as_str().unwrap();
+        assert!(said.starts_with(&format!("Too few tasks were graded in both to compare ({n};")), "{said}");
+        assert!(!said.contains("more than"), "{said}");
+    }
+    let c = compare(10, 10);
+    assert_eq!(c["verdict"], "b", "{c}");
+    assert_eq!((c["low"].as_f64(), c["high"].as_f64()), (Some(1.0), Some(1.0)));
+    let said = c["sentence"].as_str().unwrap();
+    assert!(said.contains("B solved more than A") && said.contains("10 tasks, up to 3 trials each"), "{said}");
+    assert_eq!(compare(10, 0)["verdict"], "unclear");
+    let all_reported = stats::results(&tasks::tasks(), &graded(10, 5), "temperature", 1, true);
+    assert!(all_reported["cost_note"].is_null());
+    assert_eq!(all_reported["arms"][0]["upper_bound"], false);
+}
+
+#[tokio::test]
+async fn a_model_file_changed_during_a_run_stops_it_before_the_next_call() {
+    let e = env();
+    let path = e.dir.path().join("eval-model.gguf");
+    std::fs::write(&path, gguf(&[("general.type", "model"), ("general.architecture", "llama")], &[])).unwrap();
+    crate::model_integrity::observe(&e.db, &path).unwrap();
+    let changed = path.clone();
+    let respond: Responder = Arc::new(move |_: &Value| {
+        let mut bytes = std::fs::read(&changed).unwrap();
+        bytes.push(0);
+        std::fs::write(&changed, bytes).unwrap();
+        ok("x")
+    });
+    let m = mock(OPEN, respond).await;
+    let mut req = local(&m);
+    req["model_id"] = json!("eval-model.gguf");
+    let run = finished(&e, &req).await;
+    assert_eq!(run["status"], "stopped_integrity", "{run}");
+    assert_eq!(m.hits(), 1, "no call follows the changed file");
+    assert!(run["message"].as_str().unwrap().contains("integrity"), "{run}");
+}
+
+#[tokio::test]
+async fn a_panic_in_the_job_is_reported_as_an_internal_error() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("```python\nx = 1\n```"))).await;
+    let broken: Verifier = Arc::new(|_, _| Box::pin(async { panic!("eval test: the verifier broke") }));
+    let plan = build(&e, &local(&m)).unwrap_or_else(|r| panic!("refused: {}", r.1));
+    let (id, job) = runner::launch(&e.db, &e.vault, plan, "owner", broken).unwrap();
+    job.await.unwrap();
+    let run = detail(&e, &id).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["message"], "The run stopped because of an internal error");
+}
+
+#[tokio::test]
+async fn a_quote_that_does_not_show_the_answer_fails() {
+    let v = verifier();
+    let all = tasks::tasks();
+    let task = |id: &str| all.iter().find(|t| t.id == id).unwrap();
+    for (id, answer, quote) in [
+        ("ev-01", "6 pm", "The reading room stays locked"),
+        ("ev-02", "amber", "when power is low"),
+        ("ev-02", "amber", "Replace both cells together"),
+    ] {
+        let reply = json!({ "answer": answer, "evidence": quote }).to_string();
+        let g = grade(&task(id).grader, &reply, &v).await;
+        assert_eq!(g.outcome, Outcome::Failed, "{id}: {quote}");
+        assert!(g.reason.contains("quote"), "{}", g.reason);
+    }
+    for t in all.iter().filter(|t| t.category == "evidence") {
+        let g = grade(&t.grader, &right(t), &v).await;
+        assert_eq!(g.outcome, Outcome::Passed, "{}: {}", t.id, g.reason);
+    }
+}
+
+/// The real sandboxed verifier, with no stand-in. The line it prints goes
+/// straight to stderr so that CI logs show which case ran.
+#[tokio::test]
+async fn real_sandbox_grades_code_or_says_not_graded() {
+    use std::io::Write;
+    let all = tasks::tasks();
+    let task = all.iter().find(|t| t.id == "cd-02").unwrap();
+    let v = super::sandbox_verifier();
+    let right = "```python\ndef count_vowels(s):\n    return sum(c in 'aeiou' for c in s.lower())\n```";
+    let wrong = "```python\ndef count_vowels(s):\n    return len(s)\n```";
+    let right = grade(&task.grader, right, &v).await.outcome;
+    let wrong = grade(&task.grader, wrong, &v).await.outcome;
+    let case = match (right, wrong) {
+        (Outcome::Passed, Outcome::Failed) => "sandbox ran: right = passed, wrong = failed",
+        (Outcome::NotGraded, Outcome::NotGraded) => "no usable sandbox or Python: both not graded",
+        other => panic!("real code grading gave {other:?}"),
+    };
+    writeln!(std::io::stderr(), "\neval code grading on {}: {case}", std::env::consts::OS).unwrap();
 }

@@ -1,6 +1,8 @@
 //! Runs and trials in SQLite. A trial is written as soon as it finishes.
 //! Rows hold no prompt, expected answer, endpoint URL or key; a reply is
-//! kept as its SHA-256 and a redacted excerpt of at most 2 KB.
+//! kept as its SHA-256 and a redacted excerpt of at most 2 KB. The owner can
+//! read those excerpts after a run ends, and a stored error reason may name a
+//! local host and port.
 
 use crate::db::Database;
 use anyhow::Result;

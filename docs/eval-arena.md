@@ -10,11 +10,12 @@ what the provider reported. There is no AI judge and no built-in score.
 reasoning, instruction format, evidence questions (answer plus a real quote),
 tool-call choice and three Python coding tasks. The set, its expected answers
 and graders are locked by a SHA-256 stored with each run; changing one needs a
-new suite version.
+new suite or grader version.
 
 - Graders compare the whole reply: parsed JSON with types, the one `FINAL:`
   line, or exact text. A quote must be an exact span of the source, at least
-  three words.
+  three words, not text copied from the question, and it must contain the words
+  that show the answer.
 - Tool calls are checked with the gateway's tool validation. Nothing is run.
 - Code runs only in the OS sandbox. Without a sandbox or Python it is
   **not graded**: not passed, not failed, and counted separately.
@@ -41,14 +42,22 @@ A and B trials alternate, and take turns going first.
 
 - **Solved / graded**: trials that passed out of those judged. Errors and
   not-graded trials are shown separately.
+- **Median time per trial** includes errored trials and code grading.
 - **Cost per solved task** (each trial of a task counts once) includes what
   failed and errored trials cost.
   "None solved" when nothing passed. Local and LAN models show "$0 API cost".
-- **Tokens** the provider did not report are counted at an upper bound and
-  marked so.
+- **Upper bounds**: when a call was sent and the provider did not report its
+  usage (including a call that failed), its full reservation is counted. Total
+  tokens, tokens per task, total cost and cost per solved task are then marked
+  as upper bounds, and a tokens or cost difference between A and B may come
+  only from those reservations.
 - **A versus B**: the difference in pass rate per task, with a 95% paired
-  bootstrap interval over tasks (fixed seed). If the interval includes 0 the
-  result is "No clear difference". A run that did not finish gets no verdict.
+  bootstrap interval over tasks (fixed seed). At least 10 tasks must be graded
+  in both arms; with fewer there is no interval and no winner. If the interval
+  includes 0 the result is "No clear difference". A run that did not finish
+  gets no verdict.
+- **Replies** are stored as a hash and a redacted excerpt. The owner can see the
+  excerpts after a run ends. An error reason may name a local host and port.
 
 ## Limits
 
@@ -61,6 +70,8 @@ A and B trials alternate, and take turns going first.
   fool the verifier.
 - One run at a time, at most 250,000 tokens (you can lower it). The usual
   spend limits, Local Only and model file checks apply before every call.
+- The $0.50 run cap applies to each trial, not to a whole run. What limits a
+  whole run is the provider's spend cap ($5 by default) and the token limit.
 
 ## Outside claims, not reproduced yet
 
