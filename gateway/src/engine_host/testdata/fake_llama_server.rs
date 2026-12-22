@@ -1,0 +1,155 @@
+// A stand-in for llama-server, compiled by the engine_host tests. It only
+// uses std. The file `mode` next to the program picks how it misbehaves.
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const HELP: &str = "
+--host HOST
+--port PORT
+-m, --model FNAME
+-c, --ctx-size N
+-ngl, --gpu-layers, --n-gpu-layers N
+-np, --parallel N
+-ctk, --cache-type-k TYPE
+-ctv, --cache-type-v TYPE
+-a, --alias STRING
+--ui, --webui, --no-ui, --no-webui
+-ag, --agent, -no-ag, --no-agent
+--no-ui-mcp-proxy
+--slots, --no-slots
+--metrics
+--offline
+--api-key KEY (env: LLAMA_API_KEY)
+";
+
+fn main() {
+    let dir: PathBuf = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let mode = std::fs::read_to_string(dir.join("mode")).unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--sleeper") => {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            publish(&dir.join("child-port"), &l.local_addr().unwrap().port().to_string());
+            for c in l.incoming() {
+                drop(c);
+            }
+            return;
+        }
+        Some("--version") => return eprintln!("version: 4242 (fake)"),
+        Some("--help") => {
+            let mut help = HELP.to_string();
+            if mode == "noweb" {
+                help = help.replace("--ui, --webui, --no-ui, --no-webui", "");
+            }
+            if mode == "nokeyenv" {
+                help = help.replace("(env: LLAMA_API_KEY)", "");
+            }
+            return println!("{help}");
+        }
+        _ => {}
+    }
+    publish(&dir.join("argv"), &args.join("\n"));
+    let names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+    publish(&dir.join("env"), &names.join("\n"));
+    let key = std::env::var("LLAMA_API_KEY").unwrap_or_default();
+    if mode == "die" {
+        println!("{}", "loading weights ".repeat(1000));
+        println!("token in config: ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+        println!("key was {key}");
+        println!("error: out of memory");
+        eprintln!("api_keys: {key}");
+        std::process::exit(3);
+    }
+    if mode == "children" {
+        std::process::Command::new(std::env::current_exe().unwrap()).arg("--sleeper").spawn().unwrap();
+    }
+    let value = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone()).unwrap();
+    let listener = TcpListener::bind(format!("{}:{}", value("--host"), value("--port"))).unwrap();
+    let quit = dir.join("quit");
+    std::thread::spawn(move || loop {
+        if quit.exists() {
+            std::process::exit(0);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    });
+    for conn in listener.incoming().flatten() {
+        let (dir, mode, key) = (dir.clone(), mode.clone(), key.clone());
+        std::thread::spawn(move || answer(conn, &dir, &mode, &key));
+    }
+}
+
+/// Write whole files, so a reader never sees half of one.
+fn publish(path: &Path, text: &str) {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str) {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (head, length) = loop {
+        let n = conn.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&data);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let head = text[..end].to_string();
+            let length = header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            break (head, end + 4 + length);
+        }
+    };
+    while data.len() < length {
+        let n = conn.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+    let auth = header(&head, "authorization").unwrap_or_default();
+    let keyed = auth == format!("Bearer {key}");
+    let body = String::from_utf8_lossy(&data).to_string();
+    let (status, extra, reply) = match path.as_str() {
+        "/health" if mode == "hang" => ("503 Service Unavailable", String::new(), "{}".to_string()),
+        "/health" => ("200 OK", String::new(), "{}".to_string()),
+        "/props" if mode == "openkey" || (keyed && mode != "wrongkey") => (
+            "200 OK",
+            String::new(),
+            r#"{"default_generation_settings":{"n_ctx":4096},"total_slots":2}"#.to_string(),
+        ),
+        "/metrics" if keyed => ("200 OK", String::new(), "llamacpp:predicted_tokens_seconds 12.5\n".to_string()),
+        "/v1/chat/completions" => {
+            let seen = if auth.is_empty() { "none".to_string() } else { auth.clone() };
+            publish(&dir.join("chat-auth"), &seen);
+            match std::fs::read_to_string(dir.join("redirect-to")) {
+                Ok(to) => ("307 Temporary Redirect", format!("Location: {to}\r\n"), "{}".to_string()),
+                Err(_) if body.contains("\"stream\":true") => {
+                    ("200 OK", String::new(), "data: [DONE]\n\n".to_string())
+                }
+                Err(_) => (
+                    "200 OK",
+                    String::new(),
+                    r#"{"choices":[{"message":{"content":"hi"}}]}"#.to_string(),
+                ),
+            }
+        }
+        _ => ("401 Unauthorized", String::new(), "{}".to_string()),
+    };
+    let _ = write!(
+        conn,
+        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+fn header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+    })
+}
