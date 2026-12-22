@@ -86,7 +86,7 @@ async fn fake_engine() -> (std::net::SocketAddr, Arc<Mutex<Vec<Value>>>) {
     let seen_bg = seen.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let seen = seen_bg.clone();
             tokio::spawn(async move {
                 let mut req = Vec::new();
@@ -763,6 +763,35 @@ async fn a_request_that_never_left_is_not_recorded() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 assert_eq!(e.db.with_conn(|c| Ok(store::row_count(c, &sid)?)).unwrap(), 0, "{privacy} stream={stream}");
             }
+        }
+    }
+}
+
+/// A model refused because it runs elsewhere is not recorded as sent either.
+#[tokio::test]
+async fn a_model_that_runs_elsewhere_is_not_recorded() {
+    for stream in [false, true] {
+        let e = env();
+        let sid = chat(&e);
+        let (addr, seen) = fake_engine().await;
+        let tail = if stream { "/stream" } else { "" };
+        let (_, v) = call(
+            &e.app,
+            "POST",
+            &format!("/api/sessions/{sid}/messages{tail}"),
+            ROOT,
+            Some(json!({ "text": "hello", "provider": "ollama", "model_id": "qwen3:cloud",
+                "endpoint": format!("http://{addr}"), "privacy_class": "local_only" })),
+        )
+        .await;
+        // The refusal reaches the caller of the stream as an event.
+        let why = "runs on another company's computer";
+        assert!(v.to_string().contains(why), "stream={stream}: {v}");
+        assert!(seen.lock().unwrap().is_empty());
+        // The non-streamed reply can come back before the row would be written.
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert_eq!(e.db.with_conn(|c| Ok(store::row_count(c, &sid)?)).unwrap(), 0, "stream={stream}");
         }
     }
 }
