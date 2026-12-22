@@ -57,8 +57,9 @@ let snapshot: Snapshot = { status: null, unknown: true };
 const listeners = new Set<() => void>();
 let timer: number | undefined;
 let inFlight = false;
+let again = false;
 
-async function poll() {
+async function poll(): Promise<void> {
   // One request at a time, so an old answer never replaces a newer one.
   if (inFlight) return;
   inFlight = true;
@@ -66,6 +67,17 @@ async function poll() {
   inFlight = false;
   snapshot = status ? { status, unknown: false } : { status: snapshot.status, unknown: true };
   listeners.forEach((tell) => tell());
+  if (again) {
+    again = false;
+    await poll();
+  }
+}
+
+/** After a change: the answer on its way may be from before it, so ask again. */
+function refresh(): Promise<void> {
+  if (!inFlight) return poll();
+  again = true;
+  return Promise.resolve();
 }
 
 function subscribe(tell: () => void) {
@@ -171,7 +183,7 @@ export function EngineHostPanel() {
     setBusy(true);
     setError('');
     // The new state shows without waiting for the next poll.
-    window.setTimeout(() => void poll(), 300);
+    window.setTimeout(() => void refresh(), 300);
     try {
       const res = await fetch(`/api/engine-host/${path}`, {
         method: 'POST',
@@ -183,7 +195,7 @@ export function EngineHostPanel() {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
-      await poll();
+      await refresh();
     }
   };
 

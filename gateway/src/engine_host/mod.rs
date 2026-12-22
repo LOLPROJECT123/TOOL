@@ -470,7 +470,7 @@ impl Host {
     /// says when it is ready.
     pub async fn start(&self, db: Database, data_dir: PathBuf, actor: String, req: StartRequest) -> Result<(), Refusal> {
         program::check_ranges(&req).map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
-        let generation = {
+        let (generation, ended) = {
             let mut inner = self.shared.inner.lock().unwrap();
             if matches!(inner.phase, Phase::Starting | Phase::Ready) {
                 return Err(refuse(StatusCode::CONFLICT, "A server is already running or starting. Stop it first."));
@@ -478,18 +478,23 @@ impl Host {
             if inner.busy > 0 {
                 return Err(refuse(StatusCode::CONFLICT, BUSY));
             }
-            if inner.stuck.as_mut().is_some_and(Process::is_running) {
+            // Everything it started, not only the process we hold.
+            if inner.stuck.as_mut().is_some_and(|p| !p.all_gone()) {
                 return Err(refuse(StatusCode::CONFLICT, STUCK));
             }
-            inner.stuck = None;
+            let ended = inner.stuck.take();
             inner.generation += 1;
             inner.phase = Phase::Starting;
             inner.last = Some(req.clone());
             inner.info = None;
             inner.reason = None;
             inner.output = None;
-            inner.generation
+            (inner.generation, ended)
         };
+        // Dropping can wait for the process, so not under the lock.
+        if let Some(process) = ended {
+            tokio::task::spawn_blocking(move || drop(process));
+        }
         let host = self.clone();
         // A task of its own: a caller that goes away does not leave the start half done.
         let task = tokio::spawn(async move {

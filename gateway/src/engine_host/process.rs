@@ -84,6 +84,9 @@ pub(super) struct Process {
     #[cfg(windows)]
     job: job::Job,
     ended: bool,
+    /// Makes the group look occupied.
+    #[cfg(test)]
+    pub(super) members_left: bool,
 }
 
 impl Process {
@@ -141,6 +144,8 @@ impl Process {
             #[cfg(windows)]
             job,
             ended: false,
+            #[cfg(test)]
+            members_left: false,
         })
     }
 
@@ -170,11 +175,19 @@ impl Process {
     }
 
     /// The watcher has been waited for and, on Unix, its group is empty.
-    fn all_gone(&mut self) -> bool {
+    pub(super) fn all_gone(&mut self) -> bool {
         let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
         #[cfg(unix)]
         let reaped = reaped && !self.group_exists();
+        #[cfg(test)]
+        let reaped = reaped && !self.members_left;
         reaped
+    }
+
+    /// The watcher's pid, which is also the group id.
+    #[cfg(all(test, unix))]
+    pub(super) fn group(&self) -> libc::pid_t {
+        self.child.id() as libc::pid_t
     }
 
     pub(super) fn exit_code(&mut self) -> Option<i32> {
