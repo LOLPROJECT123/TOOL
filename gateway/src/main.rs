@@ -31,6 +31,7 @@ mod router;
 mod runtime;
 mod sandbox;
 mod search;
+mod skill_packs;
 mod spend;
 mod superbot;
 mod tools;
