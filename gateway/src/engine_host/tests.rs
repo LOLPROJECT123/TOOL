@@ -488,8 +488,10 @@ async fn the_key_is_only_for_our_port_on_127_0_0_1() {
     let t = setup("ok");
     let (port, key) = t.ready().await;
     let url = |s: String| reqwest::Url::parse(&s).unwrap();
-    assert_eq!(key_for(&url(format!("http://127.0.0.1:{port}/v1/chat/completions"))), Some(key));
-    for other in [
+    let ours = url(format!("http://127.0.0.1:{port}/v1/chat/completions"));
+    assert!(key_for(&ours) == Some(key), "no key for our own server");
+    // The cases are numbered: nothing from `secret_for_test` is printed.
+    for (case, other) in [
         format!("http://localhost:{port}/v1"),
         format!("http://[::1]:{port}/v1"),
         format!("http://127.0.0.2:{port}/v1"),
@@ -497,8 +499,11 @@ async fn the_key_is_only_for_our_port_on_127_0_0_1() {
         format!("http://user@127.0.0.1:{port}/v1"),
         format!("http://127.0.0.1:{}/v1", port.wrapping_add(1)),
         "http://127.0.0.1/v1".to_string(),
-    ] {
-        assert_eq!(key_for(&url(other.clone())), None, "{other}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(key_for(&url(other)).is_none(), "a key was given in case {case}");
     }
     t.host.stop(&t.db, "owner");
 }
