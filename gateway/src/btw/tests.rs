@@ -5,6 +5,7 @@
 use super::snapshot::{Reader, Scrubber};
 use super::*;
 use crate::sandbox::lifecycle::{BgState, BgView};
+use crate::providers::model_origin::tests::{engine, Reply};
 use crate::sandbox::SandboxMode;
 use crate::api::{build_router, AppState};
 use crate::config::GatewayConfig;
@@ -109,7 +110,7 @@ async fn mock(reply: &str) -> Mock {
     let served = m.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let m = served.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
@@ -470,12 +471,38 @@ async fn an_answer_that_cannot_be_saved_is_still_returned() {
 async fn an_error_says_whether_anything_was_sent() {
     let e = env();
     let sid = chat(&e, "local_only");
-    let body = json!({ "session_id": sid, "question": "q", "provider": "ollama", "model_id": "qwen3",
-        "endpoint": "http://127.0.0.1:1/v1" });
-    let (_, out) = ask_as_owner(&e, body).await;
+    let ask = |endpoint: String| json!({ "session_id": sid, "question": "q", "provider": "ollama", "model_id": "qwen3", "endpoint": endpoint });
+    // The engine takes the question and fails.
+    let failing = engine(|route, _| match route {
+        "POST /api/show" => Reply::json(200, "{}"),
+        _ => Reply::json(500, "{}"),
+    })
+    .await;
+    let (_, out) = ask_as_owner(&e, ask(failing.v1())).await;
     assert_eq!((out["type"].as_str(), out["sent"].as_bool()), (Some("model_error"), Some(true)), "{out}");
+    // Nothing answers at the address.
+    let (_, out) = ask_as_owner(&e, ask("http://127.0.0.1:1/v1".into())).await;
+    assert_eq!(out["sent"], false, "{out}");
     let (_, out) = ask_as_owner(&e, json!({ "session_id": sid, "question": " " })).await;
     assert_eq!(out["sent"], false, "{out}");
+}
+
+#[tokio::test]
+async fn a_model_that_runs_elsewhere_is_refused_before_anything_is_sent() {
+    let e = env();
+    let remote = engine(|route, _| match route {
+        "POST /api/show" => Reply::json(200, r#"{"remote_host":"https://ollama.com:443","remote_model":"big"}"#),
+        _ => Reply::json(200, "{}"),
+    })
+    .await;
+    let sid = chat(&e, "local_only");
+    let body = json!({ "session_id": sid, "question": "q", "provider": "ollama", "model_id": "qwen3", "endpoint": remote.v1() });
+    let (st, out) = ask_as_owner(&e, body).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{out}");
+    assert_eq!((out["type"].as_str(), out["sent"].as_bool()), (Some("model_refused"), Some(false)), "{out}");
+    assert!(out["error"].as_str().unwrap().contains(crate::providers::model_origin::FORWARDED), "{out}");
+    assert_eq!(remote.chats(), 0);
+    assert_eq!(stored(&e, &sid), 0);
 }
 
 #[tokio::test]
