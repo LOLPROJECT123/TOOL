@@ -158,6 +158,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/usage/budgets", get(get_usage_budgets))
         // Eval arena (#42): measured runs and same-model A/B, owner only.
         .merge(crate::benchmark::routes::routes())
+        // Context tab (#48): owner only, read only.
+        .merge(crate::context_view::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -1057,7 +1059,7 @@ async fn send_message(
         &mut messages, &mut replay_history,
     );
     // Skills the owner turned on for this chat (#41), after the notes block.
-    crate::skill_packs::prompt::inject_active_skills(
+    let skills_used = crate::skill_packs::prompt::inject_active_skills(
         &state.db, &principal, &session_id, sw_profile.as_ref(), usize::from(notes_used > 0),
         &mut messages, &mut replay_history,
     );
@@ -1102,6 +1104,17 @@ async fn send_message(
         }
     };
 
+    // What this request is made of, for the Context tab (#48).
+    let context_capture = crate::context_view::Capture::new(
+        &state.db, &session_id, &user_event, &gen_req, &replay_history,
+        crate::context_view::Injected {
+            notes: notes_used,
+            skills: skills_used,
+            preamble: sw_profile.as_ref().filter(|_| sw_report.applied).map(|p| p.preamble.as_str()),
+            limit_stated: req.context_limit.is_some(),
+        },
+    );
+
     // 4. Check warm pool (separates cold load from warm TTFT)
     let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
 
@@ -1115,6 +1128,10 @@ async fn send_message(
             &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
         )
         .await;
+        // A request that was refused before it left is not recorded (#48).
+        if permit.was_sent() {
+            context_capture.record(&db_bg, res.as_ref().ok().map(|o| &o.response));
+        }
         match res {
             Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
                 permit.settle(&mut gen_resp.metrics);
@@ -1574,7 +1591,7 @@ async fn send_message_stream(
         &mut messages, &mut replay_history,
     );
     // Skills the owner turned on for this chat (#41), after the notes block.
-    crate::skill_packs::prompt::inject_active_skills(
+    let skills_used = crate::skill_packs::prompt::inject_active_skills(
         &state.db, &principal, &session_id, sw_profile.as_ref(), usize::from(notes_used > 0),
         &mut messages, &mut replay_history,
     );
@@ -1618,6 +1635,15 @@ async fn send_message_stream(
             return resp;
         }
     };
+    let context_capture = crate::context_view::Capture::new(
+        &state.db, &session_id, &user_event, &gen_req, &replay_history,
+        crate::context_view::Injected {
+            notes: notes_used,
+            skills: skills_used,
+            preamble: sw_profile.as_ref().filter(|_| sw_report.applied).map(|p| p.preamble.as_str()),
+            limit_stated: req.context_limit.is_some(),
+        },
+    );
     let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
 
     // Subscribe this response before the task starts so it sees every frame.
@@ -1879,6 +1905,15 @@ async fn send_message_stream(
               RUN_WALL_CLOCK.as_secs() / 60
           )),
       };
+
+      // A request that was refused before it left is not recorded (#48).
+      if permit.was_sent() {
+          let reply = match &outcome {
+              RunOutcome::Completed(o) => Some(&o.response),
+              _ => None,
+          };
+          context_capture.record(&db_bg, reply);
+      }
 
       // Policy blocks keep the old `idle` row status; real failures `error`.
       let fail_run = |db_status: &str, msg: String| {
