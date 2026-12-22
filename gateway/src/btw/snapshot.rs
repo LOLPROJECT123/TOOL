@@ -10,6 +10,7 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 const MAX_MESSAGES: i64 = 20;
@@ -31,36 +32,56 @@ pub struct Piece {
 /// Values that must never appear in a snapshot, a prompt or a reply.
 #[derive(Default)]
 pub struct Scrubber {
-    pub codes: Vec<String>,
-    pub secrets: Vec<String>,
+    /// Upper-cased codes, and the lengths they come in: one pass over a text
+    /// covers any number of codes.
+    codes: HashSet<Vec<u8>>,
+    lengths: BTreeSet<usize>,
+    secrets: Vec<String>,
 }
 
 impl Scrubber {
+    pub fn new(codes: Vec<String>, secrets: Vec<String>) -> Self {
+        let codes: HashSet<Vec<u8>> =
+            codes.iter().filter(|c| c.len() >= 6 && c.is_ascii()).map(|c| c.to_ascii_uppercase().into_bytes()).collect();
+        let lengths = codes.iter().map(Vec::len).collect();
+        Scrubber { codes, lengths, secrets }
+    }
+
     pub fn clean(&self, text: &str) -> String {
         let mut out = crate::sandbox::redact_persisted(text);
         for s in self.secrets.iter().filter(|s| s.len() >= 8) {
             out = out.replace(s.as_str(), "[REDACTED_SECRET]");
         }
-        for code in self.codes.iter().filter(|c| c.len() >= 6) {
-            out = remove_ignoring_case(&out, code);
+        self.remove_codes(&out)
+    }
+
+    /// Replace every code, whatever its case.
+    fn remove_codes(&self, text: &str) -> String {
+        // ASCII upper-casing keeps byte positions, and a match is all ASCII,
+        // so it starts and ends on character boundaries.
+        let hay = text.to_ascii_uppercase().into_bytes();
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for start in 0..hay.len() {
+            for &len in &self.lengths {
+                let Some(window) = hay.get(start..start + len) else { break };
+                if self.codes.contains(window) {
+                    match found.last_mut() {
+                        Some(last) if start < last.1 => last.1 = last.1.max(start + len),
+                        _ => found.push((start, start + len)),
+                    }
+                }
+            }
         }
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0;
+        for (start, end) in found {
+            out.push_str(&text[from..start]);
+            out.push_str("[REDACTED_CODE]");
+            from = end;
+        }
+        out.push_str(&text[from..]);
         out
     }
-}
-
-fn remove_ignoring_case(text: &str, needle: &str) -> String {
-    // ASCII upper-casing keeps byte positions.
-    let hay = text.to_ascii_uppercase();
-    let needle = needle.to_ascii_uppercase();
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    while let Some(i) = hay[from..].find(&needle) {
-        out.push_str(&text[from..from + i]);
-        out.push_str("[REDACTED_CODE]");
-        from += i + needle.len();
-    }
-    out.push_str(&text[from..]);
-    out
 }
 
 /// A read-only connection to the gateway database.
@@ -140,7 +161,7 @@ pub fn take(reader: &Reader, session_id: &str, live: &Live, workspace: &Path, sc
     if let Err(e) = messages(reader, session_id, &mut b) {
         b.missing("chat messages", e);
     }
-    running(live, &mut b);
+    running(session_id, live, &mut b);
     b.missing("agents", "the gateway keeps no record of which agents are working on a chat");
     if let Err(e) = finished(reader, session_id, &mut b) {
         b.missing("finished tool work", e);
@@ -206,7 +227,7 @@ fn messages(r: &Reader, sid: &str, b: &mut Builder) -> Result<()> {
     Ok(())
 }
 
-fn running(live: &Live, b: &mut Builder) {
+fn running(sid: &str, live: &Live, b: &mut Builder) {
     match &live.run {
         Some(run) if run.state == RunState::Working => {
             let text = if run.partial_text.is_empty() {
@@ -218,10 +239,11 @@ fn running(live: &Live, b: &mut Builder) {
         }
         _ => b.push("reply in progress", None, true, "No reply is being written right now.".into()),
     }
-    if live.background.is_empty() {
+    let mine: Vec<&BgView> = live.background.iter().filter(|v| v.session_id == sid).collect();
+    if mine.is_empty() {
         b.push("background commands", None, true, "No background commands are recorded for this chat.".into());
     }
-    for v in live.background.iter().take(10) {
+    for v in mine.into_iter().take(10) {
         let state = serde_json::to_value(v.state).ok().and_then(|s| s.as_str().map(str::to_string));
         let exit = v.exit_code.map(|c| format!(", exit code {}", c)).unwrap_or_default();
         let text = format!(

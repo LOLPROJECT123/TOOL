@@ -14,7 +14,7 @@ fn reads_commands_messages_and_unknowns() {
     assert_eq!(classify("/config"), command("settings", ""));
     assert_eq!(classify("/side what is it doing?"), command("btw", "what is it doing?"));
     assert_eq!(classify("/btw\nline"), command("btw", "line"));
-    for unknown in ["/nope", "/ask why", "/memories", "/stop.", "/"] {
+    for unknown in ["/nope", "/ask why", "/message", "/memories", "/stop.", "/", "/$", "/$review"] {
         assert!(matches!(classify(unknown), Class::Unknown(_)), "{unknown}");
     }
 }

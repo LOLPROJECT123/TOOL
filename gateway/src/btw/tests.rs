@@ -4,6 +4,8 @@
 
 use super::snapshot::{Reader, Scrubber};
 use super::*;
+use crate::sandbox::lifecycle::{BgState, BgView};
+use crate::sandbox::SandboxMode;
 use crate::api::{build_router, AppState};
 use crate::config::GatewayConfig;
 use crate::db::Database;
@@ -379,9 +381,9 @@ async fn codes_and_secrets_never_reach_snapshot_model_or_reply() {
     let (_, history) = call(&e.app, "GET", &format!("/api/btw/history/{}", sid), ROOT, None).await;
     for (place, text) in [("model", m.last()), ("response", out.to_string()), ("history", history.to_string())] {
         let upper = text.to_uppercase();
-        assert!(!upper.contains(&code.to_uppercase()), "approval code in {place}: {text}");
+        assert!(!upper.contains(&code.to_uppercase()), "an approval code reached the {place}");
         for secret in [env_secret, pasted, "sk-test-not-real"] {
-            assert!(!text.contains(secret), "{secret} in {place}");
+            assert!(!text.contains(secret), "a secret reached the {place}");
         }
     }
     assert!(out["snapshot"].to_string().contains("shell_exec (deploy)"), "the approval itself is shown: {out}");
@@ -408,6 +410,184 @@ async fn made_up_or_missing_citations_are_flagged() {
     let (pieces, _) = gather(&e.state, &sid).await.ok().unwrap();
     let gap = pieces.iter().find(|p| !p.available).unwrap();
     assert_eq!(check_citations(&format!("[{}]", gap.id), &pieces).1, vec![gap.id.clone()]);
+}
+
+#[test]
+fn every_way_of_writing_an_unknown_id_is_flagged() {
+    let pieces: Vec<Piece> = (1..=3)
+        .map(|n| Piece { id: format!("S{n}"), source: "s".into(), at: "t".into(), available: true, text: "x".into() })
+        .collect();
+    let backed = |answer: &str| {
+        let (valid, unknown, unreadable) = check_citations(answer, &pieces);
+        !valid.is_empty() && unknown.is_empty() && !unreadable
+    };
+    for form in [
+        "[s99]", "(S99)", "[S99.]", "[S 99]", "[S-99]", "[S2-S99]", "{S99}", "\u{3010}S99\u{3011}", "(see S99)", "[S99",
+        "[S1 (S99)]",
+    ] {
+        let answer = format!("Done [S2]. Also {form}");
+        assert!(check_citations(&answer, &pieces).1.contains(&"S99".to_string()), "{answer}");
+        assert!(!backed(&answer), "{answer}");
+    }
+    // Forms that can't be read safely flag the answer even with known ids.
+    for answer in ["Done [S1-S3].", "Done [S2] [S1 to S3].", "Done [S2a]."] {
+        assert!(!backed(answer), "{answer}");
+    }
+    for answer in ["[s2]", "(S2)", "[S2.]", "[S 2]", "[S2, S1] and [S3]", "(see S2) in arr[0] (it works)", "a ( b [S2]"] {
+        assert!(backed(answer), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_saved_is_still_returned() {
+    let e = env();
+    let paid = mock("paid answer [S1]").await;
+    let model = "btwtest-unsaved";
+    paid_model(&e, model, &paid);
+    let sid = chat(&e, "api_ok");
+    let body = json!({ "session_id": sid, "question": "q", "provider": "openai", "model_id": model, "allow_paid": true });
+    for table in ["btw_questions", "usage_ledger"] {
+        let block = format!("CREATE TRIGGER block_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END");
+        e.db.with_conn(|c| Ok(c.execute_batch(&block)?)).unwrap();
+        let (st, out) = ask_as_owner(&e, body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{table}: {out}");
+        assert_eq!(out["answer"], "paid answer [S1]");
+        assert_eq!(out["saved"], false, "{table}: {out}");
+        assert!(out["save_note"].as_str().unwrap().starts_with("Not saved"), "{out}");
+    }
+    assert_eq!(stored(&e, &sid), 0);
+    assert_eq!(paid.hits(), 2);
+}
+
+#[tokio::test]
+async fn an_error_says_whether_anything_was_sent() {
+    let e = env();
+    let sid = chat(&e, "local_only");
+    let body = json!({ "session_id": sid, "question": "q", "provider": "ollama", "model_id": "qwen3",
+        "endpoint": "http://127.0.0.1:1/v1" });
+    let (_, out) = ask_as_owner(&e, body).await;
+    assert_eq!((out["type"].as_str(), out["sent"].as_bool()), (Some("model_error"), Some(true)), "{out}");
+    let (_, out) = ask_as_owner(&e, json!({ "session_id": sid, "question": " " })).await;
+    assert_eq!(out["sent"], false, "{out}");
+}
+
+#[tokio::test]
+async fn unfinished_thinking_alone_is_reported_as_no_text() {
+    let e = env();
+    let sid = chat(&e, "local_only");
+    let m = mock("<think>still working it out [S1]").await;
+    let (st, out) = ask_as_owner(&e, local(&sid, "q", &m)).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["answer"], "The model returned no text.");
+    assert_eq!(out["backed"], false);
+}
+
+#[tokio::test]
+async fn a_local_engine_name_with_a_public_address_counts_as_paid() {
+    let e = env();
+    let address = "https://models.example.com/v1";
+    let ask = |sid: &str| json!({ "session_id": sid, "question": "q", "provider": "ollama", "model_id": "qwen3", "endpoint": address });
+    let (_, out) = ask_as_owner(&e, ask(&chat(&e, "local_only"))).await;
+    assert_eq!(out["type"], "local_only", "{out}");
+    crate::spend::prices::upsert(
+        &e.db,
+        crate::spend::prices::PriceRow {
+            provider: "ollama".into(),
+            model_pattern: "qwen3".into(),
+            match_kind: "exact".into(),
+            input_per_m: 1.0,
+            output_per_m: 2.0,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+            source: "test".into(),
+            effective_from: "2026-01-01".into(),
+            expires_on: "2099-01-01".into(),
+        },
+    )
+    .unwrap();
+    // A quote sends nothing, so no request leaves this test.
+    let (_, out) = call(&e.app, "POST", "/api/btw/quote", ROOT, Some(ask(&chat(&e, "api_ok")))).await;
+    assert_eq!(out["paid"], true, "{out}");
+}
+
+fn snapshot_text(e: &Env, sid: &str, live: &Live) -> String {
+    let reader = Reader::open(&e.state.config.db_path).unwrap();
+    let workspace = e.state.config.data_dir.join("workspace");
+    let pieces = snapshot::take(&reader, sid, live, &workspace, &Scrubber::default());
+    serde_json::to_string(&pieces).unwrap()
+}
+
+fn command_of(session_id: &str, word: &str) -> BgView {
+    BgView {
+        id: word.into(),
+        session_id: session_id.into(),
+        argv: vec![word.into()],
+        state: BgState::Running,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        started_at: Utc::now().to_rfc3339(),
+        finished_at: None,
+        timeout_secs: 60,
+        sandbox_mode: SandboxMode::ReadOnly,
+        actor: "owner".into(),
+        gatelog_run_id: "run".into(),
+        gatelog_step: None,
+        outcome_recorded: None,
+        reason: String::new(),
+        network: "none",
+        principal_id: None,
+        stopped_by: None,
+    }
+}
+
+#[test]
+fn a_snapshot_holds_only_its_own_chat() {
+    let e = env();
+    let expires = (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    let mut ids = Vec::new();
+    for who in ["mine", "theirs"] {
+        let sid = chat(&e, "local_only");
+        say(&e, &sid, "user", &format!("{who}-message"));
+        e.db.create_pending_approval(&sid, &format!("{who}-approval"), "high", &expires).unwrap();
+        e.db.record_audit(&sid, "owner", &format!("{who}-tool"), "x", "n/a", None, None, "ok", "").unwrap();
+        ids.push(sid);
+    }
+    let live = Live {
+        run: None,
+        background: vec![command_of(&ids[0], "mine-command"), command_of(&ids[1], "theirs-command")],
+    };
+    let text = snapshot_text(&e, &ids[0], &live);
+    for kind in ["message", "approval", "tool", "command"] {
+        assert!(text.contains(&format!("mine-{kind}")), "{kind}: {text}");
+        assert!(!text.contains(&format!("theirs-{kind}")), "another chat's {kind}: {text}");
+    }
+}
+
+#[test]
+fn text_is_redacted_before_it_is_cut() {
+    let e = env();
+    let secret = "btwCutSecret-QZJXKVWPMHGF-9876543210";
+    crate::sandbox::register_secret_value(secret);
+    let sid = chat(&e, "local_only");
+    // The 1200-character cut of a message falls inside the secret.
+    say(&e, &sid, "user", &format!("{} {secret}", "a ".repeat(594)));
+    let message = snapshot_text(&e, &sid, &Live { run: None, background: vec![] });
+    assert!(!message.contains("btwCutSe"), "start of a secret kept by the cut");
+    // The reply in progress keeps its end: that cut falls inside it too.
+    let run = crate::agents::sessions::RunSnapshot {
+        epoch: "e".into(),
+        seq: 1,
+        cursor: "e:1".into(),
+        state: crate::agents::sessions::RunState::Working,
+        seen: false,
+        started_at: Utc::now().to_rfc3339(),
+        error: None,
+        partial_text: format!("{secret} {}", "b ".repeat(745)),
+    };
+    let reply = snapshot_text(&e, &sid, &Live { run: Some(run), background: vec![] });
+    assert!(reply.contains("So far (end)"), "{reply}");
+    assert!(!reply.contains("543210"), "end of a secret kept by the cut");
 }
 
 #[tokio::test]
@@ -536,6 +716,8 @@ async fn only_the_owner_reaches_the_routes() {
 
 #[test]
 fn redaction_removes_codes_in_either_case() {
-    let s = Scrubber { codes: vec!["AB12CD34".into()], secrets: vec![] };
+    let s = Scrubber::new(vec!["AB12CD34".into(), "cd34ef".into()], vec![]);
     assert_eq!(s.clean("x ab12cd34 AB12CD34 y"), "x [REDACTED_CODE] [REDACTED_CODE] y");
+    // Overlapping codes and text outside ASCII.
+    assert_eq!(s.clean("\u{e9} AB12CD34EF \u{e9}"), "\u{e9} [REDACTED_CODE] \u{e9}");
 }

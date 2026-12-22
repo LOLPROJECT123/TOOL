@@ -3,8 +3,12 @@
 ## Commands
 
 Type `/` at the start of the message box to see the list. Arrow keys move,
-Enter chooses, Tab completes, Escape closes. A command does what its button
-does, with the same permissions and confirmations.
+Enter chooses the highlighted entry, Tab completes, Escape closes. A command
+does what its button does, with the same permissions and confirmations.
+
+An entry is highlighted on its own only when its name or alias starts with what
+you typed. Other matches, such as words found in a description, are listed; pick
+one with the arrow keys or the mouse.
 
 | Command | What it does |
 | --- | --- |
@@ -22,6 +26,7 @@ does, with the same permissions and confirmations.
 | `/eval` | Open the Eval Arena |
 
 Approved skills also appear as `$name`. Choosing one turns it on for this chat.
+Enter turns a skill on only if you typed `/$name` or selected it yourself.
 
 - An unknown command is not sent to a model. You get near matches instead.
 - To send a message that starts with a slash, type two: `//stop` sends `/stop`.
@@ -47,3 +52,8 @@ one while a reply is being written.
   and are not shown. A chat keeps at most 500; after that, or if an entry is
   too large, you still get the answer and the panel says it was not saved.
 - "Add summary to chat" only puts text in the message box. You send it.
+- A local engine that handles one request at a time can make the side question
+  wait, or delay the next main reply. Asking with another model may unload the
+  one in use.
+- The list of changed files covers the whole shared workspace, not only this
+  chat, also when you pick a paid model.

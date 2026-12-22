@@ -129,7 +129,8 @@ pub fn classify(text: &str) -> Class {
     if word.is_empty() && args.is_empty() {
         return Class::Unknown(String::new());
     }
-    if !word.chars().next().is_some_and(char::is_alphabetic) {
+    // `$` marks a skill entry, which is chosen from the list, never typed to a model.
+    if !word.chars().next().is_some_and(|c| c.is_alphabetic() || c == '$') {
         return Class::Text(text.to_string());
     }
     match lookup(word) {

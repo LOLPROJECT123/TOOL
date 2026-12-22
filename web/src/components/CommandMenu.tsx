@@ -54,10 +54,43 @@ interface Options {
 /** The command word being typed, or null when the text isn't one. */
 const typedWord = (text: string) => /^\/([^\s/\\]*)$/.exec(text)?.[1]?.toLowerCase() ?? null;
 
+const labelOf = (e: Entry) => (e.kind === 'command' ? `/${e.command.name}` : `$${e.skill.name}`);
+
+/**
+ * What the menu lists for a typed word, and the entry Enter and Tab may take
+ * without the user having picked one (-1: none). Only an entry whose name or
+ * alias starts with the word qualifies, a skill only when typed as `$name`.
+ * Matches in help text are listed after those and are never preselected.
+ */
+function matchEntries(word: string, commands: Command[], skills: Skill[]): { entries: Entry[]; preselect: number } {
+  const names = (c: Command) => [c.name, ...c.aliases];
+  const asSkill = word.startsWith('$');
+  const starts: Entry[] = [
+    ...commands
+      .filter((c) => names(c).some((n) => n.startsWith(word)))
+      .sort((a, b) => Number(!names(a).includes(word)) - Number(!names(b).includes(word)))
+      .map((command): Entry => ({ kind: 'command', command })),
+    ...skills
+      .filter((s) => asSkill && word.length > 1 && `$${s.name}`.toLowerCase().startsWith(word))
+      .sort((a, b) => Number(`$${a.name}`.toLowerCase() !== word) - Number(`$${b.name}`.toLowerCase() !== word))
+      .map((skill): Entry => ({ kind: 'skill', skill })),
+  ];
+  const listed = new Set(starts.map(labelOf));
+  const others: Entry[] = [
+    ...commands
+      .filter((c) => word.length > 2 && c.help.toLowerCase().includes(word))
+      .map((command): Entry => ({ kind: 'command', command })),
+    ...skills
+      .filter((s) => `$${s.name}`.toLowerCase().includes(word))
+      .map((skill): Entry => ({ kind: 'skill', skill })),
+  ].filter((e) => !listed.has(labelOf(e)));
+  return { entries: [...starts, ...others], preselect: starts.length > 0 ? 0 : -1 };
+}
+
 export function useSlashCommands({ text, setText, sessionId, running, send, actions }: Options) {
   const [commands, setCommands] = useState<Command[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
-  const [index, setIndex] = useState(0);
+  const [picked, setPicked] = useState<{ word: string; label: string } | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ for: string; message: string } | null>(null);
   const busy = useRef(false);
@@ -88,26 +121,14 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
     };
   }, [listing, sessionId, running]);
 
-  useEffect(() => setIndex(0), [word]);
+  useEffect(() => setPicked(null), [word]);
 
-  const entries: Entry[] = [];
-  if (listing && word !== null) {
-    const exact = (c: Command) => (c.name === word || c.aliases.includes(word) ? 0 : 1);
-    commands
-      .filter(
-        (c) =>
-          c.name.startsWith(word) ||
-          c.aliases.some((a) => a.startsWith(word)) ||
-          (word.length > 2 && c.help.toLowerCase().includes(word)),
-      )
-      .sort((a, b) => exact(a) - exact(b))
-      .forEach((command) => entries.push({ kind: 'command', command }));
-    skills
-      .filter((s) => `$${s.name}`.toLowerCase().includes(word))
-      .forEach((skill) => entries.push({ kind: 'skill', skill }));
-  }
+  const { entries, preselect } =
+    listing && word !== null ? matchEntries(word, commands, skills) : { entries: [] as Entry[], preselect: -1 };
   const open = entries.length > 0;
-  const active = Math.min(index, entries.length - 1);
+  // What the user reached with the arrow keys, else what the typed word starts.
+  const chosen = picked?.word === word ? entries.findIndex((e) => labelOf(e) === picked.label) : -1;
+  const active = chosen >= 0 ? chosen : preselect;
 
   const run = (name: string, args: string) => {
     if (name === 'help') {
@@ -194,7 +215,8 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const step = e.key === 'ArrowDown' ? 1 : -1;
-      setIndex((active + step + entries.length) % entries.length);
+      const next = active < 0 ? (step > 0 ? 0 : entries.length - 1) : (active + step + entries.length) % entries.length;
+      setPicked({ word: word ?? '', label: labelOf(entries[next]) });
       return true;
     }
     if (e.key === 'Escape') {
@@ -202,6 +224,8 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
       setDismissed(text);
       return true;
     }
+    // Nothing highlighted: the key does what it does without the menu.
+    if (active < 0) return false;
     const entry = entries[active];
     if (e.key === 'Tab' && !e.shiftKey && entry.kind === 'command') {
       e.preventDefault();
@@ -217,13 +241,13 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
   };
 
   useEffect(() => {
-    if (open) document.getElementById(`slash-opt-${active}`)?.scrollIntoView({ block: 'nearest' });
-  }, [open, active]);
+    if (active >= 0) document.getElementById(`slash-opt-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [active]);
 
   const inputProps = {
     'aria-autocomplete': 'list' as const,
     'aria-controls': open ? 'slash-menu' : undefined,
-    'aria-activedescendant': open ? `slash-opt-${active}` : undefined,
+    'aria-activedescendant': active >= 0 ? `slash-opt-${active}` : undefined,
   };
 
   const menu = (
@@ -246,7 +270,7 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
         >
           {entries.map((entry, i) => {
             const item = entry.kind === 'command' ? entry.command : entry.skill;
-            const label = entry.kind === 'command' ? `/${entry.command.name}` : `$${entry.skill.name}`;
+            const label = labelOf(entry);
             const aliases = entry.kind === 'command' ? entry.command.aliases.map((a) => `/${a}`).join(' ') : '';
             return (
               <li
