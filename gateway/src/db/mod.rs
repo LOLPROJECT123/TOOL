@@ -567,6 +567,8 @@ impl Database {
         crate::btw::store::migrate(&conn)?;
         // What each request was made of: sizes and counts only (#48).
         crate::context_view::store::migrate(&conn)?;
+        // Saved regression cases (#67).
+        crate::failure_mining::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [

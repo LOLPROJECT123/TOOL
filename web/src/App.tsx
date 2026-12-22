@@ -20,6 +20,7 @@ import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, UNAVAILABLE_MESSAGE, resolveSelection } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
+import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
@@ -1702,7 +1703,12 @@ export default function App() {
 
         {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} />}
         {tab === 'teams' && <TeamsAndRouterView />}
-        {tab === 'benchmark' && <EvalArenaPanel />}
+        {tab === 'benchmark' && (
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            <EvalArenaPanel />
+            <FailuresPanel />
+          </div>
+        )}
         {tab === 'context' && <ContextPanel sessionId={activeSessionId} />}
         {tab === 'terminal' && (
           <div className="content-scroll">

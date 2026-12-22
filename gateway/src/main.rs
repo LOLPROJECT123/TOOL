@@ -16,6 +16,7 @@ mod durable;
 mod egress;
 mod engine_host;
 mod ensemble;
+mod failure_mining;
 mod fleet;
 mod harness_engine;
 mod inbox;

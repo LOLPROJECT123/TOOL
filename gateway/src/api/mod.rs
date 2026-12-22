@@ -167,6 +167,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::benchmark::routes::routes())
         // Context tab (#48): owner only, read only.
         .merge(crate::context_view::routes())
+        // Failure types and regression cases (#67), owner only.
+        .merge(crate::failure_mining::routes::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
