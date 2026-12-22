@@ -109,6 +109,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::spend::routes::routes())
         // Improve prompt, Local Only (#71).
         .merge(crate::composer::routes())
+        // Decision lane, Local Only, owner only (#28).
+        .merge(crate::decide::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -1991,10 +1993,15 @@ struct RouterApiReq {
 }
 
 async fn router_decide(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     Json(req): Json<RouterApiReq>,
 ) -> impl IntoResponse {
     let available = state.vault.configured_providers();
+    // #28: the local decision lane may pick the task type (owner only, when
+    // its slot is set); the keyword classifier is the fallback.
+    let owner_label = principal.is_owner().then(|| principal.label());
+    let class = crate::decide::classify_for_router(&state, owner_label.as_deref(), &req.prompt, req.step_role.as_deref()).await;
     let route_req = RouteRequest {
         prompt: req.prompt,
         mode: req.mode.unwrap_or_else(|| "Auto".into()),
@@ -2008,8 +2015,11 @@ async fn router_decide(
         measured_spec_acceptance: req.measured_spec_acceptance,
         available_api_providers: available,
     };
-    let decision = decide_route(&route_req);
-    let payload = serde_json::to_value(&decision).unwrap_or(serde_json::Value::Null);
+    let decision = crate::router::decide_route_as(&route_req, class.task_type, class.classified_by);
+    let mut payload = serde_json::to_value(&decision).unwrap_or(serde_json::Value::Null);
+    if let (Some(obj), Some(lane)) = (payload.as_object_mut(), class.lane) {
+        obj.insert("decision_lane".into(), lane);
+    }
     let _ = state.db.save_route_decision(
         &decision.id,
         &format!("{:?}", decision.task_type),
@@ -2023,7 +2033,7 @@ async fn router_decide(
         &decision.reason,
         &payload,
     );
-    Json(decision).into_response()
+    Json(payload).into_response()
 }
 
 async fn router_predict_and_preload(

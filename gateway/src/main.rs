@@ -7,6 +7,7 @@ mod catalog;
 mod composer;
 mod config;
 mod db;
+mod decide;
 mod detect;
 mod durable;
 mod egress;

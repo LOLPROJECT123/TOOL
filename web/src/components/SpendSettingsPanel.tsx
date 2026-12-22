@@ -39,6 +39,91 @@ interface Suggestion {
 const SLOT_HELP: Record<string, string> = {
   draft: 'First try in the verified cascade. Any model; a paid one counts against your caps.',
   improve: 'Rewrites a prompt when you press Improve. Must be a local model on this computer or your network.',
+  decide:
+    'Answers small questions, like which kind of task a prompt is. Must be a local model on this computer or your network. If it is not sure, the app uses its built-in rules instead.',
+};
+
+const SLOT_TITLE: Record<string, string> = {
+  draft: 'Draft',
+  improve: 'Improve prompt',
+  decide: 'Decision helper',
+};
+
+interface CalibrationBin {
+  lo: number;
+  hi: number;
+  n: number;
+  stated: number | null;
+  observed: number | null;
+}
+
+interface Calibration {
+  n: number;
+  enough: boolean;
+  min_n: number;
+  brier: number | null;
+  bins: CalibrationBin[];
+  message: string | null;
+}
+
+const pct = (v: number) => `${Math.round(v * 100)}%`;
+
+// How often the decision helper is right when it says it is X% sure.
+// Its percentages are its own guess, so this table is how to judge them.
+const DecisionCalibration: React.FC = () => {
+  const [cal, setCal] = useState<Calibration | null>(null);
+
+  useEffect(() => {
+    fetch('/api/decide/calibration')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setCal(d))
+      .catch(() => setCal(null));
+  }, []);
+
+  if (!cal) return null;
+  const rows = cal.bins.filter((b) => b.n > 0);
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ fontWeight: 600 }}>How sure the decision helper is, and how often it is right</div>
+      <div style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0' }}>
+        The helper says how sure it is; that is its own guess. You mark answers right or wrong, and this table compares the two.
+        Answers checked so far: {cal.n}.
+      </div>
+      {!cal.enough ? (
+        <div style={{ fontSize: 13 }}>
+          {cal.message || 'Not enough answers yet'} — at least {cal.min_n} marked answers are needed.
+        </div>
+      ) : (
+        <>
+          <div style={{ fontSize: 13, marginBottom: 4 }}>
+            Score (Brier, lower is better; 0 is perfect, 0.25 is a coin flip): <span className="mono">{cal.brier?.toFixed(3)}</span>
+          </div>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Said it was this sure</th>
+                <th>Answers</th>
+                <th>Said, on average</th>
+                <th>Actually right</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((b) => (
+                <tr key={b.lo}>
+                  <td className="mono">
+                    {pct(b.lo)} to {pct(b.hi)}
+                  </td>
+                  <td className="mono">{b.n}</td>
+                  <td className="mono">{b.stated == null ? '-' : pct(b.stated)}</td>
+                  <td className="mono">{b.observed == null ? '-' : pct(b.observed)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+    </div>
+  );
 };
 
 const money = (v: number | null | undefined, digits = 3) => (v == null ? 'not known' : `$${v.toFixed(digits)}`);
@@ -69,7 +154,7 @@ const SlotEditor: React.FC<{ name: string; current?: Slot; onSaved: () => void }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingBottom: 10, borderBottom: '1px solid var(--border)' }}>
-      <div style={{ fontWeight: 600, textTransform: 'capitalize' }}>{name}</div>
+      <div style={{ fontWeight: 600 }}>{SLOT_TITLE[name] || name}</div>
       <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{SLOT_HELP[name]}</div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         <input className="text-input" aria-label={`${name} provider`} placeholder="provider (e.g. ollama)" value={provider} onChange={(e) => setProvider(e.target.value)} style={{ width: 150 }} />
@@ -137,10 +222,12 @@ export const SpendSettingsPanel: React.FC = () => {
       {error && <div style={{ color: 'var(--danger-text)', fontSize: 13 }}>{error}</div>}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        {['draft', 'improve'].map((name) => (
+        {['draft', 'improve', 'decide'].map((name) => (
           <SlotEditor key={name} name={name} current={slots.find((s) => s.slot === name)} onSaved={load} />
         ))}
       </div>
+
+      {!error && <DecisionCalibration />}
 
       <div style={{ marginTop: 14 }}>
         <div style={{ fontWeight: 600 }}>Model suggestion</div>

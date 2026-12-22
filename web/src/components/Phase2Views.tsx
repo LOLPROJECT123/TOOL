@@ -14,7 +14,15 @@ interface RouteDecision {
   escalation_path: string[];
   speculative_gate: { enabled: boolean; mode: string; reason: string };
   reason: string;
+  /** What picked the task type: step_role, keywords or decision_lane (#28). */
+  classified_by?: string;
 }
+
+const CLASSIFIED_BY: Record<string, string> = {
+  step_role: 'the step role you gave',
+  keywords: 'built-in word rules',
+  decision_lane: 'your local decision helper',
+};
 
 interface TeamParticipant {
   id: string;
@@ -278,6 +286,11 @@ export function TeamsAndRouterView() {
                 <span className="mono">Est. ${routeDecision.est_cost_usd.toFixed(5)}</span>
               </div>
               <p style={{ margin: '0 0 6px', fontSize: 13.5 }}>{routeDecision.reason}</p>
+              {routeDecision.classified_by && (
+                <p style={{ margin: '0 0 6px', fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  Task type picked by {CLASSIFIED_BY[routeDecision.classified_by] || routeDecision.classified_by}.
+                </p>
+              )}
               <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)' }}>
                 Speculative gate: {routeDecision.speculative_gate.reason} · Escalation path:{' '}
                 {routeDecision.escalation_path.join(' -> ')}

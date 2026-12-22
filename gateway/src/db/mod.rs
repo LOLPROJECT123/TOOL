@@ -551,6 +551,8 @@ impl Database {
         model_files::migrate(&conn)?;
         // Spend gate, price rows, utility slots, verified runs (#71).
         crate::spend::migrate(&conn)?;
+        // Decision lane answers: input hash, never the text (#28).
+        crate::decide::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [
