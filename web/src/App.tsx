@@ -15,7 +15,8 @@ import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
-import { EvalArenaView, TeamsAndRouterView } from './components/Phase2Views';
+import { TeamsAndRouterView } from './components/Phase2Views';
+import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
@@ -1522,7 +1523,7 @@ export default function App() {
 
         {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} />}
         {tab === 'teams' && <TeamsAndRouterView />}
-        {tab === 'benchmark' && <EvalArenaView />}
+        {tab === 'benchmark' && <EvalArenaPanel />}
         {tab === 'terminal' && (
           <div className="content-scroll">
             <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>

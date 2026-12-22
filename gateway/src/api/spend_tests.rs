@@ -264,10 +264,21 @@ async fn every_caller_at_cap_sends_nothing() {
         "POST",
         "/api/benchmark/run",
         ROOT,
-        Some(json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok" })),
+        Some(json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok",
+                     "a": {}, "b": { "temperature": 0.9 }, "trials": 1 })),
     )
     .await;
-    assert!(!st.is_success(), "benchmark: {st} {body}");
+    assert_eq!(st, StatusCode::ACCEPTED, "benchmark: {body}");
+    let run = body["run_id"].as_str().unwrap().to_string();
+    let mut ended = Value::Null;
+    for _ in 0..600 {
+        ended = call(&e.app, "GET", &format!("/api/benchmark/runs/{run}/status"), ROOT, None).await.1;
+        if ended["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(ended["status"], "stopped_spend", "benchmark: {ended}");
 
     assert_eq!(hits.load(Ordering::SeqCst), 0, "a capped provider received a request");
     assert!(ledger_rows(&e).iter().all(|(m, _)| m != model), "refused calls reserve nothing");

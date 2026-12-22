@@ -1,0 +1,102 @@
+# Eval arena
+
+Measures one model on a built-in task set, twice (arm A and arm B), with
+exactly one setting changed. Every number comes from a graded reply or from
+what the provider reported or, where marked, an upper bound. There is no AI
+judge and no built-in score.
+
+## Tasks
+
+25 short tasks written for this project: extraction to JSON, arithmetic and
+reasoning, instruction format, evidence questions (answer plus a real quote),
+tool-call choice and three Python coding tasks. The set, its expected answers
+and graders are locked by a SHA-256 stored with each run; changing one needs a
+new suite or grader version.
+
+- Graders compare the whole reply: parsed JSON with types, the one `FINAL:`
+  line, or exact text. A quote must be an exact span of the source, at least
+  three words, not text copied from the question, and it must contain the words
+  that show the answer.
+- Tool calls are checked with the gateway's tool validation. Nothing is run.
+- Code runs only in the OS sandbox. Without a sandbox or Python it is
+  **not graded**: not passed, not failed, and counted separately. On Windows
+  the three coding tasks may stay ungraded even with Python installed, as they
+  do on our Windows CI.
+- Expected answers are never sent to the model or logged, and are not returned
+  by the API while a run is going. A run in progress returns progress only, no
+  reply text.
+- Every call carries the gateway's default system prompt, as well as the task.
+  A skill is sent as its own system message, wrapped differently from chat.
+
+## What can differ between A and B
+
+One of: strategy, temperature, max output tokens (512 to 4096), one approved
+skill, or one registered llama.cpp LoRA adapter (the model you pick must be
+the adapter's base). Temperature cannot be compared for Claude or Gemini,
+because this app does not send one to them.
+
+- **Vote** takes three replies and compares the parsed answers.
+- **Debate** is answer, critique, revise.
+- **Cascade** asks again, once, only when the harness can see a fault without
+  the expected answer (unreadable format, a quote that is not in the source).
+  It is never told whether an answer was right: a test that leaks the key into
+  the retry would report a score no real use could reach.
+
+A and B trials alternate, and take turns going first.
+
+## When a run stops early
+
+If 5 trials in a row fail in one arm (the provider answers with an error, or
+the call cannot be sent, for example because the key was removed), the run
+stops and shows the last reason. A failed call that was sent to a paid provider
+keeps its reserved amount in that provider's spending limit.
+
+## Numbers
+
+- **Solved / graded**: trials that passed out of those judged. Errors and
+  not-graded trials are shown separately.
+- **Median time per trial** includes errored trials and code grading.
+- **Cost per solved task** (each trial of a task counts once) includes what
+  failed and errored trials cost.
+  "None solved" when nothing passed. Local and LAN models show "$0 API cost".
+- **Upper bounds**: when a call was sent and the provider did not report its
+  usage (including a call that failed, or a token count no call could have),
+  the most it could have used is counted. Total tokens and tokens per task are
+  then marked as upper bounds, and so are total cost and cost per solved task
+  for a paid provider. A difference between A and B in them may come only from
+  those bounds.
+- **A versus B**: the difference in pass rate per task, with a 95% paired
+  bootstrap interval over tasks (fixed seed). At least 10 tasks must be graded
+  in both arms; with fewer there is no interval and no winner. A side is named
+  only when the interval excludes 0 and a two-sided exact sign test over tasks
+  (ties left out) is below 0.05; otherwise the result is "No clear difference".
+  A run that did not finish gets no verdict.
+- **Errors and not graded** are shown per arm beside the comparison. If the two
+  arms differ in them and counting errors as failures would change the result,
+  it is "No clear difference".
+- **Stored runs**: the table is built from the stored trials; a task's text is
+  shown only if it has not changed. The grader version of the run is shown. If
+  a stored trial cannot be read, the count is shown and no side is named.
+- **Replies** are stored as a hash and a redacted excerpt. The owner can see the
+  excerpts after a run ends. An error reason may name a local host and port.
+
+## Limits
+
+- 25 short tasks are useful for spotting big changes, not for ranking models.
+  The interval covers which tasks were drawn, not every source of variation.
+- The provider's server is trusted for token counts and the served model id.
+  Local engines do not report a served model id here, and the gateway cannot
+  check that a server really has the adapter loaded.
+- A coding reply is a test of honest mistakes, not of a model that tries to
+  fool the verifier.
+- One run at a time, at most 250,000 tokens (you can lower it). The usual
+  spend limits, Local Only and model file checks apply before every call.
+- The $0.50 run cap applies to each trial, not to a whole run. What limits a
+  whole run is the provider's spend cap ($5 by default) and the token limit.
+
+## Outside claims, not reproduced yet
+
+- A 57% figure for MiniMax: **Not reproduced yet.**
+- An 87% figure for HarnessMM: **Not reproduced yet.**
+
+Vendor claims are not repeated here as facts.
