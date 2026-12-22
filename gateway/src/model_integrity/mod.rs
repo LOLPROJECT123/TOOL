@@ -318,6 +318,8 @@ pub fn gate_chat_request(db: &Database, session_id: &str, model_ids: &[&str]) ->
     if ids.is_empty() {
         return Ok(());
     }
+    // Registered LoRA adapters (#41) are matched by the ids they are served as.
+    crate::lora_adapters::gate(db, session_id, &ids)?;
     let records = match db.list_model_files() {
         Ok(r) => r,
         // Fail closed: if the integrity table cannot be read, a request that

@@ -21,6 +21,7 @@ import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
 import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
 import { SkillPacksPanel } from './components/SkillPacksPanel';
+import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import {
@@ -1532,6 +1533,7 @@ export default function App() {
               <OpenSpecPanel activeSessionId={activeSessionId} />
               <CuratedMemoryPanel activeSessionId={activeSessionId} />
               <SkillPacksPanel activeSessionId={activeSessionId} />
+              <LoraAdaptersPanel />
               <AgentWorktreesPanel />
             </div>
           </div>

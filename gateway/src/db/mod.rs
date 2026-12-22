@@ -559,6 +559,8 @@ impl Database {
         crate::pr_feedback::store::migrate(&conn)?;
         // Imported skills, their approvals and per-chat switches (#41).
         crate::skill_packs::store::migrate(&conn)?;
+        // Registered LoRA adapters (#41).
+        crate::lora_adapters::store::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [

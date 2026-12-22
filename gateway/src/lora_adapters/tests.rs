@@ -1,0 +1,636 @@
+//! Tiny GGUF fixtures built in code; no real model, provider or network.
+
+use super::manifest::{Base, Engine as Serve, Link, Manifest, Role, Serving};
+use super::{settings, EVAL_STATUS};
+use crate::api::AppState;
+use crate::db::Database;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use tower::ServiceExt;
+
+const ROOT: &str = "rootLORAtoken0123456789abcdef0123456789";
+const MIT: &str = "MIT License\n\nCopyright (c) 2026 Someone\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction.\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n";
+
+struct Env {
+    dir: tempfile::TempDir,
+    db: Database,
+    app: Router,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.db_path = dir.path().join("harness.db");
+    cfg.auth_token = ROOT.into();
+    let state = AppState {
+        db: Database::open(&cfg.db_path).unwrap(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, ROOT).unwrap(),
+        config: cfg,
+        // Never the computer's real keychain.
+        vault: crate::providers::SecretVault::with_backend(Arc::new(
+            crate::providers::keychain::MemoryFallbackKeychain::default(),
+        )),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+    };
+    let db = state.db.clone();
+    Env { dir, db, app: crate::api::build_router(state) }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {}", token));
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+// ---------------------------------------------------------------------------
+// GGUF fixtures
+// ---------------------------------------------------------------------------
+
+fn string(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// String metadata and F32 tensors with zeroed data.
+fn gguf(kv: &[(&str, &str)], tensors: &[(&str, &[u64])]) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+    for (k, v) in kv {
+        string(&mut out, k);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut out, v);
+    }
+    let mut offset = 0u64;
+    for (name, dims) in tensors {
+        string(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in *dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += (dims.iter().product::<u64>() * 4).div_ceil(32) * 32;
+    }
+    if !tensors.is_empty() {
+        out.resize(out.len().div_ceil(32) * 32 + offset as usize, 0);
+    }
+    out
+}
+
+const ADAPTER_KV: [(&str, &str); 3] =
+    [("general.type", "adapter"), ("adapter.type", "lora"), ("general.architecture", "llama")];
+/// Rank 4, stored innermost dimension first.
+const PAIRS: [(&str, &[u64]); 4] = [
+    ("blk.0.ffn_up.weight.lora_a", &[16, 4]),
+    ("blk.0.ffn_up.weight.lora_b", &[4, 16]),
+    ("token_embd.weight.lora_a", &[4, 32]),
+    ("token_embd.weight.lora_b", &[4, 16]),
+];
+
+fn adapter_bytes() -> Vec<u8> {
+    gguf(&ADAPTER_KV, &PAIRS)
+}
+
+fn base_bytes(arch: &str) -> Vec<u8> {
+    gguf(&[("general.type", "model"), ("general.architecture", arch)], &[("token_embd.weight", &[16, 32])])
+}
+
+fn file(e: &Env, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = e.dir.path().join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn link(role: Role) -> Link {
+    Link { role, name: format!("{role:?} weights"), spdx: "MIT".into(), text: MIT.into() }
+}
+
+fn manifest(name: &str, adapter: &Path, served: &str) -> Manifest {
+    Manifest {
+        manifest_version: 1,
+        name: name.into(),
+        adapter_path: adapter.to_string_lossy().into(),
+        expected_sha256: None,
+        base: Base { name: "Tiny base".into(), path: None },
+        rank: 4,
+        serving: Serving { engine: Serve::LlamaCpp, scale: 1.0, context: None },
+        served_as: vec![served.into()],
+        license_chain: vec![link(Role::Base), link(Role::Adapter)],
+        author_claims: None,
+    }
+}
+
+async fn register(e: &Env, m: &Manifest) -> (StatusCode, Value) {
+    call(&e.app, "POST", "/api/lora-adapters", ROOT, Some(serde_json::to_value(m).unwrap())).await
+}
+
+async fn detail(e: &Env, name: &str) -> Value {
+    let (st, v) = call(&e.app, "GET", &format!("/api/lora-adapters/{name}"), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+/// Register and return the detail.
+async fn registered(e: &Env, m: &Manifest) -> Value {
+    let (st, v) = register(e, m).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    detail(e, &m.name).await
+}
+
+fn codes(v: &Value, severity: &str) -> Vec<String> {
+    v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == severity)
+        .map(|f| f["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn gate(e: &Env, id: &str) -> Result<(), String> {
+    crate::model_integrity::gate_chat_request(&e.db, "s", &[id])
+}
+
+fn sql(e: &Env, statement: &str) {
+    e.db.with_conn(|c| Ok(c.execute_batch(statement)?)).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Who may call
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn agent_helper_and_phone_tokens_are_refused_on_every_route() {
+    let e = env();
+    let session = e.db.create_session("a", "local_only", "m", "ollama", "Auto", "Standard", "native").unwrap().id;
+    let body = json!({ "agent_id": "coder", "session_id": session, "caps": ["tools.call", "agents.delegate"],
+        "max_sandbox_mode": "read_only", "max_depth": 1 });
+    let (st, v) = call(&e.app, "POST", "/api/principals/agents", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let agent = v["token"].as_str().unwrap().to_string();
+    let (st, v) = call(&e.app, "POST", "/api/principals/agents/delegate", &agent, Some(json!({ "caps": [] }))).await;
+    assert!(st.is_success(), "{v}");
+    let helper = v["token"].as_str().unwrap().to_string();
+    let body = json!({ "name": "Phone", "scopes": ["read_approvals", "decide_approvals"] });
+    let (st, v) = call(&e.app, "POST", "/api/principals/devices", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let phone = v["token"].as_str().unwrap().to_string();
+
+    let m = serde_json::to_value(manifest("a", &file(&e, "a.gguf", &adapter_bytes()), "a-id")).unwrap();
+    let routes = [
+        ("POST", "/api/lora-adapters", Some(m)),
+        ("GET", "/api/lora-adapters", None),
+        ("GET", "/api/lora-adapters/a", None),
+        ("POST", "/api/lora-adapters/a/recheck", None),
+        ("POST", "/api/lora-adapters/a/remove", None),
+    ];
+    for token in [&agent, &helper, &phone] {
+        for (method, uri, body) in &routes {
+            let (st, v) = call(&e.app, method, uri, token, body.clone()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{method} {uri}: {v}");
+        }
+    }
+    assert!(super::store::live(&e.db).unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Manifest and file checks
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_manifest_has_bounds_and_no_unknown_fields() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let good = manifest("a", &p, "a-id");
+    assert!(good.validate().is_ok());
+    let edit = |f: &dyn Fn(&mut Manifest)| {
+        let mut m = good.clone();
+        f(&mut m);
+        m
+    };
+    let long = "x".repeat(501);
+    let bad: Vec<(&str, Manifest)> = vec![
+        ("version", edit(&|m| m.manifest_version = 2)),
+        ("name", edit(&|m| m.name = "-a".into())),
+        ("name case", edit(&|m| m.name = "A".into())),
+        ("name long", edit(&|m| m.name = "a".repeat(65))),
+        ("relative", edit(&|m| m.adapter_path = "a.gguf".into())),
+        ("extension", edit(&|m| m.adapter_path.push_str(".bin"))),
+        ("quote", edit(&|m| m.adapter_path.push_str("\".gguf"))),
+        ("newline", edit(&|m| m.adapter_path.push_str("\n.gguf"))),
+        ("hash", edit(&|m| m.expected_sha256 = Some("abc".into()))),
+        ("base name", edit(&|m| m.base.name = "x".repeat(201))),
+        ("hidden", edit(&|m| m.base.name = "a\u{200b}b".into())),
+        ("rank 0", edit(&|m| m.rank = 0)),
+        ("rank big", edit(&|m| m.rank = 1025)),
+        ("scale 0", edit(&|m| m.serving.scale = 0.0)),
+        ("scale big", edit(&|m| m.serving.scale = 2.01)),
+        ("scale nan", edit(&|m| m.serving.scale = f64::NAN)),
+        ("context", edit(&|m| m.serving.context = Some(255))),
+        ("no ids", edit(&|m| m.served_as.clear())),
+        ("five ids", edit(&|m| m.served_as = (0..5).map(|i| format!("i{i}")).collect())),
+        ("same id twice", edit(&|m| m.served_as = vec!["a".into(), "A:latest".into()])),
+        ("comma id", edit(&|m| m.served_as = vec!["a,b".into()])),
+        ("cloud id", edit(&|m| m.served_as = vec!["claude-mine".into()])),
+        ("one link", edit(&|m| m.license_chain.truncate(1))),
+        ("no base link", edit(&|m| m.license_chain[0].role = Role::Intermediate)),
+        ("no adapter link", edit(&|m| m.license_chain[1].role = Role::Intermediate)),
+        ("wrong order", edit(&|m| m.license_chain.reverse())),
+        ("seven links", edit(&|m| {
+            let mid = vec![link(Role::Intermediate); 5];
+            m.license_chain.splice(1..1, mid);
+        })),
+        ("text", edit(&|m| m.license_chain[0].text = "x".repeat(64 * 1024 + 1))),
+        ("claim", edit(&|m| m.author_claims = Some(long.clone()))),
+    ];
+    for (what, m) in bad {
+        assert!(m.validate().is_err(), "{what}");
+    }
+    for at in ["", "/base", "/serving", "/license_chain/0"] {
+        let mut v = serde_json::to_value(&good).unwrap();
+        v.pointer_mut(at).unwrap().as_object_mut().unwrap().insert("score".into(), json!(1));
+        let (st, _) = call(&e.app, "POST", "/api/lora-adapters", ROOT, Some(v)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{at:?}");
+    }
+    let missing = manifest("a", &e.dir.path().join("none.gguf"), "a-id");
+    assert_eq!(register(&e, &missing).await.0, StatusCode::BAD_REQUEST);
+    assert!(super::store::live(&e.db).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_good_adapter_is_stored_with_its_hashes_and_settings() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let base = file(&e, "base.gguf", &base_bytes("llama"));
+    let mut m = manifest("good", &p, "good-id");
+    m.base.path = Some(base.to_string_lossy().into());
+    m.expected_sha256 = Some(super::manifest::hex(&Sha256::digest(adapter_bytes())).to_uppercase());
+    m.author_claims = Some("Best at everything.".into());
+    let v = registered(&e, &m).await;
+    assert_eq!(v["blocked"], false, "{}", v["findings"]);
+    assert!(v["problem"].is_null(), "{v}");
+    assert_eq!((v["detected_rank"].as_u64(), v["declared_rank"].as_u64()), (Some(4), Some(4)));
+    assert!(codes(&v, "warn").is_empty(), "{}", v["findings"]);
+    assert_eq!(v["eval_status"], EVAL_STATUS);
+    assert_eq!(v["adapter_sha256"].as_str().unwrap(), m.expected_sha256.unwrap().to_ascii_lowercase());
+    assert!(v["base_sha256"].is_string());
+    assert_eq!(v["manifest"]["author_claims"], "Best at everything.");
+    assert!(gate(&e, "good-id").is_ok());
+    let audits = e.db.list_audit_log().unwrap();
+    let row = audits.iter().find(|a| a["tool_name"] == "lora_adapter.register").expect("audited");
+    assert!(!row.to_string().contains("Permission is hereby granted"), "{row}");
+}
+
+#[tokio::test]
+async fn files_that_are_not_the_declared_adapter_are_blocked() {
+    let e = env();
+    let without = |key: &str| ADAPTER_KV.iter().copied().filter(|(k, _)| *k != key).collect::<Vec<_>>();
+    let with = |key: &'static str, value: &'static str| {
+        let mut kv = without(key);
+        kv.push((key, value));
+        kv
+    };
+    let ffn = |ra: u64, rb: u64| [("x.lora_a", vec![16, ra]), ("x.lora_b", vec![rb, 16])];
+    let owned = |t: &[(&str, Vec<u64>)]| {
+        gguf(&ADAPTER_KV, &t.iter().map(|(n, d)| (*n, d.as_slice())).collect::<Vec<_>>())
+    };
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("not gguf", b"not a model at all, just some text".to_vec(), "unreadable"),
+        ("normal model", base_bytes("llama"), "not_adapter"),
+        ("type", gguf(&with("general.type", "model"), &PAIRS), "not_adapter"),
+        ("adapter type", gguf(&with("adapter.type", "cvec"), &PAIRS), "not_lora"),
+        ("no arch", gguf(&without("general.architecture"), &PAIRS), "no_architecture"),
+        ("unpaired", gguf(&ADAPTER_KV, &PAIRS[..3]), "unpaired_tensor"),
+        ("no pairs", gguf(&ADAPTER_KV, &[]), "no_pairs"),
+        ("other tensor", gguf(&ADAPTER_KV, &[("x.weight", &[4, 4])]), "unexpected_tensor"),
+        ("misfit", owned(&ffn(4, 2)), "pair_mismatch"),
+        ("wrong rank", owned(&ffn(8, 8)), "rank_mismatch"),
+    ];
+    for (i, (what, bytes, code)) in cases.into_iter().enumerate() {
+        let p = file(&e, &format!("{i}.gguf"), &bytes);
+        let v = registered(&e, &manifest(&format!("n{i}"), &p, &format!("id{i}"))).await;
+        assert_eq!(v["blocked"], true, "{what}: {}", v["findings"]);
+        assert!(codes(&v, "block").iter().any(|c| c == code), "{what}: {}", v["findings"]);
+        let refused = gate(&e, &format!("id{i}")).expect_err(what);
+        assert!(refused.contains(&format!("n{i}")), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn mixed_ranks_warn_and_compare_the_largest() {
+    let e = env();
+    let mixed: [(&str, &[u64]); 4] =
+        [("a.lora_a", &[16, 2]), ("a.lora_b", &[2, 16]), ("b.lora_a", &[16, 4]), ("b.lora_b", &[4, 16])];
+    let p = file(&e, "m.gguf", &gguf(&ADAPTER_KV, &mixed));
+    let v = registered(&e, &manifest("mixed", &p, "mixed-id")).await;
+    assert_eq!(v["blocked"], false, "{}", v["findings"]);
+    assert_eq!(v["detected_rank"], 4);
+    assert!(codes(&v, "warn").contains(&"mixed_ranks".to_string()));
+    assert!(codes(&v, "warn").contains(&"base_not_checked".to_string()));
+}
+
+#[tokio::test]
+async fn wrong_hash_and_wrong_base_are_blocked() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let mut m = manifest("hash", &p, "hash-id");
+    m.expected_sha256 = Some("0".repeat(64));
+    let v = registered(&e, &m).await;
+    assert_eq!(codes(&v, "block"), ["hash_mismatch"]);
+    let base = file(&e, "base.gguf", &base_bytes("qwen2"));
+    let mut m = manifest("arch", &p, "arch-id");
+    m.base.path = Some(base.to_string_lossy().into());
+    let v = registered(&e, &m).await;
+    assert_eq!(codes(&v, "block"), ["architecture_mismatch"]);
+    assert!(gate(&e, "hash-id").is_err() && gate(&e, "arch-id").is_err());
+}
+
+#[tokio::test]
+async fn every_license_link_must_pass() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let nc = "Creative Commons Attribution-NonCommercial 4.0 International";
+    let cases: [(&str, &str, String, &str); 6] = [
+        ("mismatch", "Apache-2.0", MIT.into(), "license_mismatch"),
+        ("NC text", "MIT", nc.into(), "license_unrecognised"),
+        ("rider", "MIT", format!("{MIT}\nNot for commercial use."), "license_unrecognised"),
+        ("unrecognised", "MIT", "All mine.".into(), "license_unrecognised"),
+        ("N/A", "N/A", MIT.into(), "license_not_allowed"),
+        ("Public-Domain", "Public-Domain", MIT.into(), "license_not_allowed"),
+    ];
+    for (i, (what, spdx, text, code)) in cases.into_iter().enumerate() {
+        for at in 0..2 {
+            let name = format!("l{i}-{at}");
+            let mut m = manifest(&name, &p, &name);
+            m.license_chain[at].spdx = spdx.into();
+            m.license_chain[at].text = text.clone();
+            let v = registered(&e, &m).await;
+            assert_eq!(codes(&v, "block"), [code], "{what}: {}", v["findings"]);
+            let message = v["findings"].to_string();
+            assert!(message.contains(&m.license_chain[at].name), "{what}: {message}");
+            assert!(gate(&e, &name).is_err(), "{what}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// After registration
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_changed_replaced_or_missing_file_is_refused() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let base = file(&e, "base.gguf", &base_bytes("llama"));
+    let mut m = manifest("a", &p, "a-id");
+    m.base.path = Some(base.to_string_lossy().into());
+    registered(&e, &m).await;
+    for id in ["a-id", "A-ID", " a-id:latest "] {
+        assert!(gate(&e, id).is_ok(), "{id}");
+    }
+
+    // A different valid adapter, accepted through the integrity route.
+    let other = gguf(&ADAPTER_KV, &PAIRS[..2]);
+    std::fs::write(&p, &other).unwrap();
+    for id in ["a-id", "A-ID", " a-id:latest "] {
+        assert!(gate(&e, id).unwrap_err().contains("changed"), "{id}");
+    }
+    let body = json!({ "path": m.adapter_path, "action": "accept" });
+    let (st, v) = call(&e.app, "POST", "/api/models/integrity", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(gate(&e, "a-id").unwrap_err().contains("not the file that was registered"));
+    assert!(gate(&e, "unrelated").is_ok());
+
+    // Put back, and hashed again: usable once more.
+    std::fs::write(&p, adapter_bytes()).unwrap();
+    let (st, v) = call(&e.app, "POST", "/api/lora-adapters/a/recheck", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // The integrity record had accepted the other file, so this is a change to it.
+    assert!(!v["problem"].is_null(), "{v}");
+    let (st, _) = call(&e.app, "POST", "/api/models/integrity", ROOT, Some(json!({ "path": m.adapter_path, "action": "accept" }))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(gate(&e, "a-id").is_ok());
+
+    // Same size and modified time: only Re-check sees it.
+    let mtime = std::fs::metadata(&base).unwrap().modified().unwrap();
+    let mut bytes = base_bytes("llama");
+    *bytes.last_mut().unwrap() = 1;
+    std::fs::write(&base, bytes).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&base).unwrap().set_modified(mtime).unwrap();
+    assert!(gate(&e, "a-id").is_ok());
+    let (_, v) = call(&e.app, "POST", "/api/lora-adapters/a/recheck", ROOT, None).await;
+    assert!(v["problem"].as_str().unwrap().contains("base model file"), "{v}");
+    assert!(gate(&e, "a-id").is_err());
+
+    std::fs::remove_file(&p).unwrap();
+    assert!(gate(&e, "a-id").unwrap_err().contains("missing"));
+}
+
+#[tokio::test]
+async fn versions_clashes_and_removal() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    registered(&e, &manifest("one", &p, "shared-id")).await;
+    let (st, v) = register(&e, &manifest("two", &p, "Shared-ID:latest")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(gate(&e, "shared-id").is_ok());
+
+    let mut blocked = manifest("one", &p, "shared-id");
+    blocked.rank = 5;
+    assert_eq!(registered(&e, &blocked).await["version_no"], 2);
+    assert!(gate(&e, "shared-id").is_err(), "the newest version counts");
+
+    let (st, v) = call(&e.app, "POST", "/api/lora-adapters/one/remove", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(gate(&e, "shared-id").is_ok(), "removing lifts the refusal, older versions included");
+    assert!(p.is_file(), "the file is not touched");
+    assert_eq!(call(&e.app, "POST", "/api/lora-adapters/one/remove", ROOT, None).await.0, StatusCode::NOT_FOUND);
+    registered(&e, &manifest("two", &p, "shared-id")).await;
+    assert_eq!(registered(&e, &manifest("one", &p, "other-id")).await["version_no"], 3);
+
+    for _ in 3..super::store::MAX_VERSIONS_PER_NAME {
+        assert_eq!(register(&e, &manifest("one", &p, "other-id")).await.0, StatusCode::OK);
+    }
+    assert_eq!(register(&e, &manifest("one", &p, "other-id")).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_tampered_row_is_not_trusted() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    let mut m = manifest("t", &p, "t-id");
+    m.rank = 9;
+    registered(&e, &m).await;
+    assert!(e.db.with_conn(|c| Ok(c.execute("UPDATE lora_adapters SET findings_json = '{}'", [])?)).is_err());
+    assert!(e.db.with_conn(|c| Ok(c.execute("DELETE FROM lora_adapters", [])?)).is_err());
+    sql(&e, "DROP TRIGGER lora_adapters_immutable");
+
+    // Findings edited to say nothing is wrong.
+    sql(&e, r#"UPDATE lora_adapters SET findings_json = '{"detected_rank":9,"architecture":"llama","findings":[]}'"#);
+    assert!(gate(&e, "t-id").unwrap_err().contains("does not match its hashes"));
+    let v = detail(&e, "t").await;
+    assert_eq!(v["blocked"], true);
+    assert!(v["settings"].is_null() && v["manifest"].is_null());
+
+    // A served-as id edited away must not free the real one.
+    sql(&e, "UPDATE lora_adapters SET manifest_json = replace(manifest_json, 't-id', 'elsewhere')");
+    assert!(gate(&e, "t-id").is_err());
+    assert!(gate(&e, "claude-x").is_ok());
+    assert_eq!(register(&e, &manifest("u", &p, "u-id")).await.0, StatusCode::CONFLICT);
+    let (st, _) = call(&e.app, "POST", "/api/lora-adapters/t/remove", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(gate(&e, "t-id").is_ok());
+
+    sql(&e, "DROP TABLE lora_adapters");
+    assert!(gate(&e, "t-id").unwrap_err().contains("could not be read"));
+    assert!(gate(&e, "claude-x").is_ok() && gate(&e, "gpt-5").is_ok());
+}
+
+#[test]
+fn settings_use_the_engine_syntax() {
+    let dir = Path::new("/models");
+    let mut m = manifest("s", &dir.join("a.gguf"), "s-id");
+    m.adapter_path = "/models/a.gguf".into();
+    m.served_as.push("s2".into());
+    m.serving.context = Some(4096);
+    let args = |m: &Manifest| settings(m).llama_cpp.join(" ");
+    assert_eq!(
+        args(&m),
+        "llama-server -m <path to the base model .gguf> --lora /models/a.gguf --alias s-id,s2 -c 4096"
+    );
+    m.serving.scale = 0.5;
+    assert!(args(&m).contains("--lora-scaled /models/a.gguf:0.5 "));
+    m.adapter_path = "/models/a,b.gguf".into();
+    assert!(args(&m).contains("--lora-scaled \"/models/a,b.gguf:0.5\" "));
+    m.adapter_path = r"C:\models\a.gguf".into();
+    let s = settings(&m);
+    assert!(s.llama_cpp.join(" ").contains(r"--lora-init-without-apply --lora C:\models\a.gguf "));
+    assert!(s.notes.iter().any(|n| n.contains("\"scale\": 0.5")), "{:?}", s.notes);
+    m.serving.engine = Serve::Ollama;
+    let s = settings(&m);
+    assert!(s.llama_cpp.is_empty() && s.notes[0].contains("refuse LoRA adapters"));
+}
+
+// ---------------------------------------------------------------------------
+// End to end
+// ---------------------------------------------------------------------------
+
+/// Loopback engine that records every request and answers with a short stream.
+async fn fake_engine() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let seen = seen_bg.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let s = String::from_utf8_lossy(&req).to_string();
+                    if let Some(h) = s.find("\r\n\r\n") {
+                        let len = s[..h]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if req.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                let (kind, reply) = if text.contains("\"stream\":true") {
+                    let chunk = json!({ "choices": [ { "delta": { "content": "ok" } } ] });
+                    ("text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                } else {
+                    ("application/json", json!({ "choices": [ { "message": { "content": "ok" } } ] }).to_string())
+                };
+                seen.lock().unwrap().push(text);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn chats_reach_the_engine_only_for_a_usable_adapter() {
+    let e = env();
+    let (addr, seen) = fake_engine().await;
+    let good = file(&e, "good.gguf", &adapter_bytes());
+    let bad = file(&e, "bad.gguf", &base_bytes("llama"));
+    let changed = file(&e, "changed.gguf", &adapter_bytes());
+    registered(&e, &manifest("good", &good, "good-id")).await;
+    registered(&e, &manifest("bad", &bad, "bad-id")).await;
+    registered(&e, &manifest("changed", &changed, "changed-id")).await;
+    std::fs::write(&changed, gguf(&ADAPTER_KV, &PAIRS[..2])).unwrap();
+
+    for (model, ok) in [("good-id", true), ("bad-id", false), ("changed-id", false)] {
+        for tail in ["", "/stream"] {
+            let sid = e.db.create_session("c", "local_only", model, "ollama", "Auto", "Standard", "native").unwrap().id;
+            let text = format!("hello {model}{tail}");
+            let body = json!({ "text": text, "provider": "ollama", "model_id": model,
+                "endpoint": format!("http://{addr}"), "privacy_class": "local_only" });
+            let (st, v) = call(&e.app, "POST", &format!("/api/sessions/{sid}/messages{tail}"), ROOT, Some(body)).await;
+            assert_eq!(st == StatusCode::OK, ok, "{model}{tail}: {st} {v}");
+            if !ok {
+                assert_eq!(st, StatusCode::CONFLICT, "{v}");
+                assert!(v["error"].as_str().unwrap().contains("LoRA adapter"), "{v}");
+            }
+            let reached = seen.lock().unwrap().iter().any(|r| r.contains(&text));
+            assert_eq!(reached, ok, "{model}{tail}");
+        }
+        // The OpenAI-compatible route takes no endpoint, so the in-process
+        // provider stands in for the engine.
+        let body = json!({ "model": model, "provider": "local_builtin", "messages": [{ "role": "user", "content": "hi" }] });
+        let (st, v) = call(&e.app, "POST", "/v1/chat/completions", ROOT, Some(body)).await;
+        assert_eq!(st, if ok { StatusCode::OK } else { StatusCode::CONFLICT }, "{model}: {v}");
+    }
+    let audits = e.db.list_audit_log().unwrap();
+    assert!(audits.iter().any(|a| a["outcome"] == "blocked_lora_adapter"));
+}

@@ -8,7 +8,7 @@ use super::source::{is_license_like, FrontMatter, SkillFile, LICENSE_NAMES, REPO
 use serde::{Deserialize, Serialize};
 
 /// Bump when a rule changes. Stored with every version.
-pub const SCAN_VERSION: i64 = 2;
+pub const SCAN_VERSION: i64 = 3;
 /// Findings of one kind listed per file.
 const MAX_PER_CODE_AND_FILE: usize = 20;
 pub const OWN_WORK_BASIS: &str = "own work (stated by the owner)";
@@ -177,6 +177,11 @@ const RIDER_PHRASES: &[&str] = &[
     "proprietary",
     "may not offer",
     "strictly prohibited",
+    "not for commercial",
+    "commercial use is prohibited",
+    "may not sell",
+    "requires a subscription",
+    "research use",
 ];
 
 /// The sentence of a license's own official text that holds one of the
@@ -203,21 +208,71 @@ fn official_length(id: &str) -> usize {
     }
 }
 
-/// True when a recognised license file holds clearly more than the license:
-/// an eighth more, and at least 400 characters.
-fn has_extra_text(id: &str, text: &str) -> bool {
-    let official = official_length(id);
-    normalize(text).len() > official + (official / 8).max(400)
+/// Words that mark a line as a condition, not as a name or a title.
+const CONDITION_WORDS: [&str; 10] =
+    ["use", "used", "may", "must", "not", "only", "no", "requires", "prohibited", "shall"];
+
+/// A copyright or title line, which every copy of a short license words its
+/// own way. It is left out before the length is measured.
+fn is_attribution(line: &str) -> bool {
+    let l = line.trim().trim_start_matches(['#', '*', '>', ' ']).trim_end_matches(['#', '*', ' ']).to_lowercase();
+    if l.len() > 150 || l.split(|c: char| !c.is_alphanumeric()).any(|w| CONDITION_WORDS.contains(&w)) {
+        return false;
+    }
+    let dated = l.chars().any(|c| c.is_ascii_digit()) || l.contains("<year>") || l.contains("(c)") || l.contains('\u{a9}');
+    let title = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| {
+        matches!(w, "the" | "mit" | "isc" | "bsd" | "license" | "licence" | "2" | "3" | "clause" | "new" | "revised" | "simplified")
+    });
+    l == "all rights reserved." || (l.starts_with("copyright") && dated) || title
 }
+
+/// Length of a short license without its title and copyright lines.
+fn body_length(text: &str) -> usize {
+    let body: Vec<&str> = text.lines().filter(|l| !is_attribution(l)).collect();
+    normalize(&body.join("\n")).len()
+}
+
+/// Characters a short license may differ by (a name filled into a clause)
+/// before it warns: less than a sentence.
+const SHORT_ALLOWANCE: usize = 32;
+
+/// True when a recognised license file holds more than the license. The
+/// short licenses are measured closely; for the long ones an eighth more, and
+/// at least 400 characters.
+pub(crate) fn has_extra_text(id: &str, text: &str) -> bool {
+    let short = match id {
+        "MIT" => Some(MIT_BODY),
+        "ISC" => Some(ISC_BODY),
+        "BSD-2-Clause" => Some(BSD2_BODY),
+        "BSD-3-Clause" => Some(BSD3_BODY),
+        _ => None,
+    };
+    match short {
+        Some(official) => body_length(text) > official + SHORT_ALLOWANCE,
+        None => {
+            let official = official_length(id);
+            normalize(text).len() > official + (official / 8).max(400)
+        }
+    }
+}
+
+/// `body_length` of each short license's official text (a test checks them).
+const MIT_BODY: usize = 1020;
+const ISC_BODY: usize = 695;
+const BSD2_BODY: usize = 1232;
+const BSD3_BODY: usize = 1423;
 
 /// The SPDX id of a license text, or `None` when it is not recognised or
 /// restricts use.
 pub fn detect_license(text: &str) -> Option<&'static str> {
     let t = normalize(text);
     let id = recognise(&t)?;
+    // Set aside only in a file about as long as the official text (the Apache
+    // license without its appendix still is), never in a short stub.
+    let full_length = t.len() * 5 >= official_length(id) * 4;
     let rest = match official_sentence(id) {
-        Some(s) => t.replacen(s, " ", 1),
-        None => t,
+        Some(s) if full_length => t.replacen(s, " ", 1),
+        _ => t,
     };
     let restricted = NOT_ALLOWED_PHRASES.iter().chain(RIDER_PHRASES).any(|p| rest.contains(p));
     (!restricted).then_some(id)
@@ -257,7 +312,7 @@ fn recognise(t: &str) -> Option<&'static str> {
 
 /// The gate's own list: the package helper also accepts "N/A" and
 /// "Public-Domain", which name no license and are refused here.
-fn license_accepted(spdx: &str) -> bool {
+pub(crate) fn license_accepted(spdx: &str) -> bool {
     let s = spdx.trim();
     !s.eq_ignore_ascii_case("n/a")
         && !s.eq_ignore_ascii_case("public-domain")
@@ -409,35 +464,116 @@ fn command_of(segment: &str) -> Option<String> {
     None
 }
 
-/// `iex (irm ...)` and `bash <(curl ...)`: the download is handed over
-/// without a pipe.
-fn runs_download_in_brackets(statement: &str) -> bool {
-    let spaced = statement.replace('(', " (");
-    let mut runner_seen = false;
-    let mut previous = String::new();
-    for token in spaced.split_whitespace() {
-        if token.starts_with('(') && FETCH.contains(&command_word(token).as_str()) {
-            let expression = matches!(command_word(&previous).as_str(), "iex" | "invoke-expression");
-            if expression || (runner_seen && previous.ends_with('<')) {
-                return true;
-            }
-        }
-        runner_seen |= is_runner(&command_word(token));
-        previous = token.to_string();
-    }
-    false
+/// What a line does with something it downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Pipe {
+    No,
+    /// An interpreter reads it as data.
+    Data,
+    /// A shell or interpreter runs it.
+    Runs,
 }
 
-fn pipes_download_into_shell(line: &str) -> bool {
-    let line = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|").replace(';', "\n");
-    line.split('\n').any(|statement| {
-        if runs_download_in_brackets(statement) {
-            return true;
+fn is_interpreter(word: &str) -> bool {
+    matches!(word, "node" | "deno" | "bun" | "perl" | "ruby" | "php") || word.starts_with("python")
+}
+
+fn is_inline_flag(word: &str, flag: &str) -> bool {
+    match word {
+        w if w.starts_with("python") => flag == "-c",
+        "node" | "bun" => matches!(flag, "-e" | "-pe"),
+        "perl" | "ruby" => matches!(flag, "-e" | "-ne" | "-pe"),
+        _ => false,
+    }
+}
+
+/// Whether inline code may run what it reads. Names only, so it can be
+/// fooled; it errs towards yes.
+fn runs_its_input(word: &str, code: &str) -> bool {
+    let shell_like = matches!(word, "perl" | "ruby");
+    if code.contains("$(") || (shell_like && (code.contains("%x") || code.matches('`').count() >= 2)) {
+        return true;
+    }
+    code.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| {
+        w.starts_with("exec")
+            || w.to_ascii_lowercase().contains("eval")
+            || matches!(
+                w,
+                "system" | "subprocess" | "child_process" | "Function" | "compile" | "popen" | "spawn" | "spawnSync"
+                    | "runpy" | "__import__" | "__builtins__" | "builtins" | "globals" | "importlib" | "pickle"
+                    | "cPickle" | "marshal" | "pty" | "ctypes" | "vm" | "runInNewContext" | "runInThisContext" | "qx"
+                    | "Open3"
+            )
+            || (shell_like && matches!(w, "load" | "do"))
+    })
+}
+
+/// What interpreter `word`, given `args`, does with a download. `code` is the
+/// text searched when the code is given inline. `script` is the answer when it
+/// runs a script file, which then only reads the download.
+fn interpreter_use<'a>(word: &str, args: impl Iterator<Item = &'a str>, code: &str, script: Pipe) -> Pipe {
+    if !is_interpreter(word) {
+        return Pipe::Runs;
+    }
+    let mut module = false;
+    for raw in args {
+        let arg = raw.trim_matches(|c: char| "`'\"(),.:!*".contains(c));
+        if module {
+            return if arg == "json.tool" { Pipe::No } else { Pipe::Runs };
         }
+        if arg == "-m" && word.starts_with("python") {
+            module = true;
+        } else if is_inline_flag(word, arg) {
+            return if runs_its_input(word, code) { Pipe::Runs } else { Pipe::Data };
+        } else if raw == "-" {
+            return Pipe::Runs;
+        } else if !(arg.starts_with('-') || arg.starts_with('<')) && !arg.is_empty() {
+            return script;
+        }
+    }
+    Pipe::Runs
+}
+
+/// `iex (irm ...)` and `bash <(curl ...)`: the download is handed over
+/// without a pipe.
+fn download_in_brackets(statement: &str) -> Pipe {
+    let spaced = statement.replace('(', " (");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let mut runner: Option<usize> = None;
+    let mut worst = Pipe::No;
+    for (i, token) in tokens.iter().enumerate() {
+        let previous = if i == 0 { "" } else { tokens[i - 1] };
+        if token.starts_with('(') && FETCH.contains(&command_word(token).as_str()) {
+            if matches!(command_word(previous).as_str(), "iex" | "invoke-expression") {
+                return Pipe::Runs;
+            }
+            if let (Some(at), true) = (runner, previous.ends_with('<')) {
+                let word = command_word(tokens[at]);
+                let args = tokens[at + 1..i].iter().copied();
+                worst = worst.max(interpreter_use(&word, args, statement, Pipe::Data));
+            }
+        }
+        if is_runner(&command_word(token)) {
+            runner = Some(i);
+        }
+    }
+    worst
+}
+
+fn download_use(line: &str) -> Pipe {
+    let line = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|");
+    // Inline code may hold `;` and `|`, so it is searched up to the line's end.
+    let code = line.split_once('|').map_or("", |(_, after)| after);
+    let mut worst = Pipe::No;
+    for statement in line.replace(';', "\n").split('\n') {
+        worst = worst.max(download_in_brackets(statement));
         let mut fetched = false;
         for segment in statement.split('|') {
-            if fetched && command_of(segment).is_some_and(|w| is_runner(&w)) {
-                return true;
+            if fetched {
+                if let Some(word) = command_of(segment).filter(|w| is_runner(w)) {
+                    let args = segment.split_whitespace().skip_while(|t| command_word(t) != word).skip(1);
+                    worst = worst.max(interpreter_use(&word, args, code, Pipe::Runs));
+                }
             }
             let mut words = segment.split_whitespace();
             // The downloader must be given something: a lone "curl" in a
@@ -446,8 +582,8 @@ fn pipes_download_into_shell(line: &str) -> bool {
                 fetched = true;
             }
         }
-        false
-    })
+    }
+    worst
 }
 
 fn is_exact_version(v: &str) -> bool {
@@ -624,13 +760,16 @@ fn scan_file(f: &SkillFile, out: &mut Vec<Finding>) {
     if has_injection_marker(p) || redact(p) != p {
         block(out, "file_name", 0, "This file's name holds a secret or text that tries to override instructions.");
     }
-    for (line, text) in logical_lines(&f.body) {
-        if pipes_download_into_shell(&text) {
-            block(out, "download_to_shell", line, "A download is piped straight into a shell or interpreter.");
-        }
+    let downloads: Vec<(usize, Pipe)> =
+        logical_lines(&f.body).into_iter().map(|(line, text)| (line, download_use(&text))).collect();
+    for (line, _) in downloads.iter().filter(|(_, p)| *p == Pipe::Runs) {
+        block(out, "download_to_shell", *line, "A download is piped straight into a shell or interpreter.");
     }
 
     let mut warn = |out: &mut Vec<Finding>, code, line, msg: String| add(out, Severity::Warn, code, line, msg);
+    for (line, _) in downloads.iter().filter(|(_, p)| *p == Pipe::Data) {
+        warn(out, "download_to_interpreter", *line, "A download is handed to code on this line. Read what it does with it.".into());
+    }
     if is_script(f) {
         warn(out, "script", 0, "This file is a script. It is never run by the gateway, and it is not sent to the model.".into());
     }
@@ -708,7 +847,20 @@ pub fn scan(files: &[SkillFile], front: &FrontMatter, own_work: bool) -> Report 
 #[cfg(test)]
 pub(super) mod test_hooks {
     pub fn pipes(line: &str) -> bool {
-        super::pipes_download_into_shell(line)
+        super::download_use(line) == super::Pipe::Runs
+    }
+    pub fn pipes_data(line: &str) -> bool {
+        super::download_use(line) == super::Pipe::Data
+    }
+    /// (measured, constant) for a short license's official text.
+    pub fn body_lengths(id: &str, text: &str) -> (usize, usize) {
+        let constant = match id {
+            "MIT" => super::MIT_BODY,
+            "ISC" => super::ISC_BODY,
+            "BSD-2-Clause" => super::BSD2_BODY,
+            _ => super::BSD3_BODY,
+        };
+        (super::body_length(text), constant)
     }
     pub fn unpinned(line: &str) -> bool {
         super::check_installs(line) == super::Install::Unpinned

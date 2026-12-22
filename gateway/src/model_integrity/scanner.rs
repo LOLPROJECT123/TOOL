@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_CHAT_TEMPLATE_BYTES: usize = 64 * 1024;
@@ -45,73 +45,138 @@ pub struct GgufScanReport {
     pub defense_in_depth_note: String,
 }
 
-fn read_u32_le<R: Read>(r: &mut R) -> std::io::Result<u32> {
+/// Arrays inside arrays are refused past this depth.
+const MAX_ARRAY_DEPTH: u32 = 4;
+
+fn invalid(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.into())
+}
+
+/// A buffered GGUF file that knows how far it has read, so no length taken
+/// from the file can move it backwards or past the end.
+pub(crate) struct GgufReader {
+    inner: BufReader<File>,
+    pos: u64,
+    len: u64,
+}
+
+impl Read for GgufReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl GgufReader {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(GgufReader { inner: BufReader::with_capacity(64 * 1024, file), pos: 0, len })
+    }
+
+    pub(crate) fn file_len(&self) -> u64 {
+        self.len
+    }
+
+    fn remaining(&self) -> u64 {
+        self.len.saturating_sub(self.pos)
+    }
+
+    fn skip(&mut self, n: u64) -> std::io::Result<()> {
+        if n > self.remaining() {
+            return Err(invalid("a length in the file points past its end"));
+        }
+        let step = i64::try_from(n).map_err(|_| invalid("a length in the file is too large"))?;
+        self.inner.seek_relative(step)?;
+        self.pos += n;
+        Ok(())
+    }
+
+    fn seek_to(&mut self, offset: u64) -> std::io::Result<()> {
+        if offset > self.len {
+            return Err(invalid("an offset points past the end of the file"));
+        }
+        self.inner.seek(SeekFrom::Start(offset))?;
+        self.pos = offset;
+        Ok(())
+    }
+}
+
+pub(crate) fn read_u32_le<R: Read>(r: &mut R) -> std::io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_u64_le<R: Read>(r: &mut R) -> std::io::Result<u64> {
+pub(crate) fn read_u64_le<R: Read>(r: &mut R) -> std::io::Result<u64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
 }
 
-fn read_gguf_string<R: Read>(r: &mut R, max_len: usize) -> std::io::Result<Option<String>> {
-    let len = read_u64_le(r)? as usize;
-    if len > max_len {
-        return Ok(None);
-    }
+/// `None` when the string is longer than `max_len`.
+pub(crate) fn read_gguf_string<R: Read>(r: &mut R, max_len: usize) -> std::io::Result<Option<String>> {
+    let len = match usize::try_from(read_u64_le(r)?) {
+        Ok(n) if n <= max_len => n,
+        _ => return Ok(None),
+    };
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(Some(String::from_utf8_lossy(&buf).to_string()))
 }
 
-fn skip_gguf_value<R: Read + Seek>(r: &mut R, val_type: u32) -> std::io::Result<()> {
+/// Bytes of a value that always has the same size.
+fn fixed_size(val_type: u32) -> Option<u64> {
     match val_type {
-        0 | 1 | 7 => {
-            r.seek(SeekFrom::Current(1))?;
-        }
-        2 | 3 => {
-            r.seek(SeekFrom::Current(2))?;
-        }
-        4 | 5 | 6 => {
-            r.seek(SeekFrom::Current(4))?;
-        }
-        10 | 11 | 12 => {
-            r.seek(SeekFrom::Current(8))?;
-        }
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4 | 5 | 6 => Some(4),
+        10 | 11 | 12 => Some(8),
+        _ => None,
+    }
+}
+
+/// Step over one metadata value.
+pub(crate) fn skip_gguf_value(r: &mut GgufReader, val_type: u32) -> std::io::Result<()> {
+    skip_value(r, val_type, 0)
+}
+
+fn skip_value(r: &mut GgufReader, val_type: u32, depth: u32) -> std::io::Result<()> {
+    if let Some(size) = fixed_size(val_type) {
+        return r.skip(size);
+    }
+    match val_type {
         8 => {
             let len = read_u64_le(r)?;
-            r.seek(SeekFrom::Current(len as i64))?;
+            r.skip(len)
         }
         9 => {
+            if depth >= MAX_ARRAY_DEPTH {
+                return Err(invalid("arrays are nested too deeply"));
+            }
             let elem_type = read_u32_le(r)?;
             let count = read_u64_le(r)?;
-            let fixed_size: Option<u64> = match elem_type {
-                0 | 1 | 7 => Some(1),
-                2 | 3 => Some(2),
-                4 | 5 | 6 => Some(4),
-                10 | 11 | 12 => Some(8),
-                _ => None,
+            // The fewest bytes one element can take.
+            let smallest = match elem_type {
+                8 => 8,
+                9 => 12,
+                t => fixed_size(t).unwrap_or(1),
             };
-            if let Some(sz) = fixed_size {
-                let total = count.saturating_mul(sz);
-                r.seek(SeekFrom::Current(total as i64))?;
-            } else {
-                for _ in 0..count.min(100_000) {
-                    skip_gguf_value(r, elem_type)?;
-                }
+            let total = count
+                .checked_mul(smallest)
+                .filter(|t| *t <= r.remaining())
+                .ok_or_else(|| invalid("an array is longer than the file"))?;
+            if fixed_size(elem_type).is_some() {
+                return r.skip(total);
             }
+            for _ in 0..count {
+                skip_value(r, elem_type, depth + 1)?;
+            }
+            Ok(())
         }
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unknown GGUF value type {}", val_type),
-            ));
-        }
+        _ => Err(invalid(format!("unknown GGUF value type {}", val_type))),
     }
-    Ok(())
 }
 
 /// Return `(block_elements, block_bytes)` for standard GGML tensor types so we can compute
@@ -233,8 +298,8 @@ fn scan_trailing_bytes_after_tensors(trailing: &[u8], trailing_len: u64) -> Vec<
 /// Perform fail-closed static pre-load scanning on a `.gguf` file (header + chat templates +
 /// trailing bytes strictly after tensor data).
 pub fn scan_gguf_file(path: &Path) -> std::io::Result<GgufScanReport> {
-    let mut f = File::open(path)?;
-    let file_len = f.metadata()?.len();
+    let mut f = GgufReader::open(path)?;
+    let file_len = f.file_len();
     let note = "Static chat-template pattern list is defense-in-depth (bypassable); pair with SHA-256 pinning and sandboxed template evaluation.".to_string();
 
     if file_len < 24 {
@@ -489,7 +554,7 @@ pub fn scan_gguf_file(path: &Path) -> std::io::Result<GgufScanReport> {
         }
     }
 
-    let header_end = f.stream_position()?;
+    let header_end = f.pos;
     let expected_end = if tensor_count == 0 {
         header_end
     } else if tensor_sizes_known {
@@ -508,7 +573,7 @@ pub fn scan_gguf_file(path: &Path) -> std::io::Result<GgufScanReport> {
             file_len.saturating_sub(TAIL_SCAN_WINDOW_BYTES)
         };
         let mut trailing_buf = Vec::new();
-        f.seek(SeekFrom::Start(scan_start))?;
+        f.seek_to(scan_start)?;
         f.read_to_end(&mut trailing_buf)?;
         findings.extend(scan_trailing_bytes_after_tensors(&trailing_buf, trailing_len));
     }
@@ -646,5 +711,94 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.kind == ScanFindingKind::SuspiciousTrailingBytes));
+    }
+
+    fn kv_file(kvs: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for kv in kvs {
+            out.extend_from_slice(kv);
+        }
+        out
+    }
+
+    fn kv(key: &str, val_type: u32, value: &[u8]) -> Vec<u8> {
+        let mut out = (key.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&val_type.to_le_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn array(elem_type: u32, count: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = elem_type.to_le_bytes().to_vec();
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// `levels` arrays inside one another, the innermost empty.
+    fn nested(levels: usize) -> Vec<u8> {
+        let mut value = Vec::new();
+        for _ in 1..levels {
+            value.extend_from_slice(&9u32.to_le_bytes());
+            value.extend_from_slice(&1u64.to_le_bytes());
+        }
+        value.extend_from_slice(&array(4, 0, &[]));
+        value
+    }
+
+    fn scan_bytes(bytes: &[u8]) -> GgufScanReport {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("t.gguf");
+        std::fs::write(&p, bytes).unwrap();
+        scan_gguf_file(&p).unwrap()
+    }
+
+    #[test]
+    fn a_large_vocabulary_is_read_to_the_end() {
+        let mut body = Vec::new();
+        for _ in 0..300_000u32 {
+            body.extend_from_slice(&3u64.to_le_bytes());
+            body.extend_from_slice(b"tok");
+        }
+        let bytes = kv_file(&[
+            kv("tokenizer.ggml.tokens", 9, &array(8, 300_000, &body)),
+            // Read only if every element above was stepped over.
+            kv("tokenizer.chat_template", 8, &[&2u64.to_le_bytes()[..], b"ok"].concat()),
+        ]);
+        let report = scan_bytes(&bytes);
+        assert!(report.clean, "{:?}", report.findings);
+        assert_eq!(report.chat_templates_scanned, 1);
+    }
+
+    #[test]
+    fn deeply_nested_arrays_are_refused_on_a_small_stack() {
+        let report = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| scan_bytes(&kv_file(&[kv("x", 9, &nested(200_000))])))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!report.clean);
+        assert_eq!(report.findings[0].kind, ScanFindingKind::MalformedHeader);
+    }
+
+    #[test]
+    fn nesting_and_lengths_have_exact_limits() {
+        assert!(scan_bytes(&kv_file(&[kv("x", 9, &nested(4))])).clean);
+        assert!(!scan_bytes(&kv_file(&[kv("x", 9, &nested(5))])).clean);
+        for bad in [
+            kv("x", 4, &[0, 0]),
+            kv("x", 8, &u64::MAX.to_le_bytes()),
+            kv("x", 9, &array(4, u64::MAX, &[])),
+            kv("x", 9, &array(8, 1 << 40, &[])),
+            kv("x", 9, &array(10, 2, &[0; 8])),
+        ] {
+            let report = scan_bytes(&kv_file(&[bad]));
+            assert_eq!(report.findings[0].kind, ScanFindingKind::MalformedHeader);
+        }
     }
 }
