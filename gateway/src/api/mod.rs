@@ -95,6 +95,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::principal::routes())
         // Background commands (#73): spawn, list, stop.
         .merge(crate::sandbox::lifecycle::routes())
+        // Windows sandbox device check (#111): owner only.
+        .merge(crate::sandbox::device_probe::routes())
         // External agent backends (#77, availability only).
         .merge(crate::agents::external::routes())
         // OpenSpec change folders (#40): owner-only, approval before "applied".
