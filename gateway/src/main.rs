@@ -12,6 +12,7 @@ mod detect;
 mod durable;
 mod egress;
 mod ensemble;
+mod failure_mining;
 mod fleet;
 mod harness_engine;
 mod inbox;

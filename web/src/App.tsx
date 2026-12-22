@@ -17,6 +17,7 @@ import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
+import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
@@ -1523,7 +1524,12 @@ export default function App() {
 
         {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} />}
         {tab === 'teams' && <TeamsAndRouterView />}
-        {tab === 'benchmark' && <EvalArenaPanel />}
+        {tab === 'benchmark' && (
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            <EvalArenaPanel />
+            <FailuresPanel />
+          </div>
+        )}
         {tab === 'terminal' && (
           <div className="content-scroll">
             <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
