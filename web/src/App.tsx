@@ -1407,6 +1407,7 @@ export default function App() {
                   onAsked={() => setBtw((b) => b && { ...b, question: '' })}
                   models={modelOptions}
                   current={selectedModel}
+                  checkCurrent={modelForSend}
                   privacyClass={privacyClass}
                   onClose={() => setBtw(null)}
                   onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
