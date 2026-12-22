@@ -555,6 +555,8 @@ impl Database {
         crate::decide::migrate(&conn)?;
         // Context blobs and verified compaction snapshots (#34).
         crate::runtime::offload::migrate(&conn)?;
+        // PR feedback items and PR bindings: hashes and cleaned text only (#38).
+        crate::pr_feedback::store::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [

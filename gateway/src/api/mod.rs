@@ -106,6 +106,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::worktrees::agent_lifecycle::routes())
         // Egress credential proxy, manifest and handoff file list (#37).
         .merge(crate::egress::cred_proxy::routes())
+        // PR feedback router (#38): owner only, drafts only.
+        .merge(crate::pr_feedback::routes())
         // Phone approvals and inbox lanes (#45, #54).
         .merge(phone::routes())
         // Spend caps, price rows, utility slots, Pareto suggestion (#71).
