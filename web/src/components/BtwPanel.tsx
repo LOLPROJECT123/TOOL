@@ -44,13 +44,16 @@ interface Props {
   models: BtwModel[];
   /** The composer's model: used when it is a local engine. */
   current: BtwModel;
+  /** The composer's model, checked as the chat checks it before sending. */
+  checkCurrent: (sessionId: string) => Promise<{ model: BtwModel } | { error: string }>;
   privacyClass: string;
   onClose: () => void;
   onAddToChat: (text: string) => void;
 }
 
 const LOCAL_ENGINES = ['ollama', 'llamacpp', 'lmstudio', 'vllm', 'basalt', 'magnitude'];
-const isLocal = (m: BtwModel) => LOCAL_ENGINES.includes(m.provider) && m.residency === 'Local';
+// A model taken from the picker carries no residency label.
+const isLocal = (m: BtwModel) => LOCAL_ENGINES.includes(m.provider) && (m.residency === 'Local' || m.residency === '');
 const keyOf = (m: BtwModel) => `${m.provider}::${m.model_id}`;
 
 export const BtwPanel: React.FC<Props> = ({
@@ -59,6 +62,7 @@ export const BtwPanel: React.FC<Props> = ({
   onAsked,
   models,
   current,
+  checkCurrent,
   privacyClass,
   onClose,
   onAddToChat,
@@ -92,8 +96,17 @@ export const BtwPanel: React.FC<Props> = ({
     setBusy(true);
     setError(null);
     try {
+      let model = picked;
+      if (!model) {
+        const checked = await checkCurrent(sessionId);
+        if ('error' in checked) {
+          setError(checked.error);
+          return;
+        }
+        if (isLocal(checked.model)) model = checked.model;
+      }
       const res = await post('/api/btw/ask', {
-        ...body(text, picked ?? (isLocal(current) ? current : undefined)),
+        ...body(text, model),
         allow_paid: Boolean(picked),
       });
       const data = await res.json().catch(() => ({}));

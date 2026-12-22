@@ -326,6 +326,65 @@ async fn stop_during_the_model_check_starts_nothing() {
     assert_eq!(t.host.status().await.state, Phase::Stopped);
 }
 
+/// Stop with a server that will not end, so it is kept as stuck.
+async fn leave_stuck(t: &T) {
+    use std::sync::atomic::Ordering;
+    t.host.shared.fail_end.store(true, Ordering::SeqCst);
+    t.host.stop(&t.db, "owner").await;
+    t.host.shared.fail_end.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn processes_left_behind_block_the_next_start_without_the_one_we_hold() {
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    leave_stuck(&t).await;
+    t.host.shared.inner.lock().unwrap().stuck.as_mut().expect("kept").members_left = true;
+    // The process we hold ends by itself.
+    std::fs::write(t.bin.join("quit"), "").unwrap();
+    assert!(closes(port));
+    std::thread::sleep(Duration::from_millis(500));
+    let refused = t.start_with(t.request()).await;
+    t.host.shared.inner.lock().unwrap().stuck.as_mut().into_iter().for_each(|p| p.members_left = false);
+    t.host.stop(&t.db, "owner").await;
+    std::fs::remove_file(t.bin.join("quit")).unwrap();
+    let (code, why) = refused.expect_err("something is still running");
+    assert_eq!(code, StatusCode::CONFLICT, "{why}");
+    t.ready().await;
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_child_that_outlives_the_watcher_blocks_the_next_start() {
+    let t = setup("children");
+    let (port, _) = t.ready().await;
+    let child = read_port(&t.bin.join("child-port"));
+    leave_stuck(&t).await;
+    let group = t.host.shared.inner.lock().unwrap().stuck.as_ref().expect("kept").group();
+    assert!(group > 1);
+    // SAFETY: the watcher this test's host started, not yet waited for.
+    unsafe { libc::kill(group, libc::SIGKILL) };
+    std::thread::sleep(Duration::from_millis(500));
+    let alive = open(port) && open(child);
+    let refused = t.start_with(t.request()).await;
+    // SAFETY: the group still has members, so the id is still the one we made.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    assert!(alive, "the server and its child outlived the watcher");
+    let (code, why) = refused.expect_err("the group is not empty");
+    assert_eq!(code, StatusCode::CONFLICT, "{why}");
+    assert!(closes(port) && closes(child));
+    for attempt in 0.. {
+        match t.start_with(t.request()).await {
+            Ok(()) => break,
+            Err((_, why)) => assert!(attempt < 100, "{why}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    t.until(Phase::Ready).await;
+    t.host.stop(&t.db, "owner").await;
+}
+
 #[tokio::test]
 async fn a_process_that_will_not_end_is_reported_and_blocks_the_next_start() {
     use std::sync::atomic::Ordering;

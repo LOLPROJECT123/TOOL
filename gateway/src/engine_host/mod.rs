@@ -29,6 +29,7 @@ use axum::{
     Extension, Json, Router,
 };
 use process::{Process, Tail};
+pub(crate) use program::split_name;
 pub use program::StartRequest;
 use serde::Serialize;
 use serde_json::json;
@@ -469,7 +470,7 @@ impl Host {
     /// says when it is ready.
     pub async fn start(&self, db: Database, data_dir: PathBuf, actor: String, req: StartRequest) -> Result<(), Refusal> {
         program::check_ranges(&req).map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
-        let generation = {
+        let (generation, ended) = {
             let mut inner = self.shared.inner.lock().unwrap();
             if matches!(inner.phase, Phase::Starting | Phase::Ready) {
                 return Err(refuse(StatusCode::CONFLICT, "A server is already running or starting. Stop it first."));
@@ -477,18 +478,23 @@ impl Host {
             if inner.busy > 0 {
                 return Err(refuse(StatusCode::CONFLICT, BUSY));
             }
-            if inner.stuck.as_mut().is_some_and(Process::is_running) {
+            // Everything it started, not only the process we hold.
+            if inner.stuck.as_mut().is_some_and(|p| !p.all_gone()) {
                 return Err(refuse(StatusCode::CONFLICT, STUCK));
             }
-            inner.stuck = None;
+            let ended = inner.stuck.take();
             inner.generation += 1;
             inner.phase = Phase::Starting;
             inner.last = Some(req.clone());
             inner.info = None;
             inner.reason = None;
             inner.output = None;
-            inner.generation
+            (inner.generation, ended)
         };
+        // Dropping can wait for the process, so not under the lock.
+        if let Some(process) = ended {
+            tokio::task::spawn_blocking(move || drop(process));
+        }
         let host = self.clone();
         // A task of its own: a caller that goes away does not leave the start half done.
         let task = tokio::spawn(async move {
@@ -613,6 +619,42 @@ impl Host {
     fn secret_for_test(&self) -> Option<(u16, String)> {
         self.shared.inner.lock().unwrap().live.as_ref().map(|l| (l.port, l.key.clone()))
     }
+}
+
+/// What the model picker (#117) may know about a running server. No key.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Running {
+    /// The model id chats use (the file name).
+    pub model_id: String,
+    /// The recorded file, as `model_id_of` names it.
+    pub model_file: String,
+    pub base_url: String,
+    /// Context per slot, when TOOL set one.
+    pub context: Option<u64>,
+    pub ready: bool,
+}
+
+/// The server TOOL started (`None`: this gateway's own), only while it is
+/// ready and our process is alive. Read only.
+pub(crate) fn running(host: Option<&Host>) -> Option<Running> {
+    let mut inner = host.unwrap_or_else(|| global()).shared.inner.lock().unwrap();
+    if inner.phase != Phase::Ready {
+        return None;
+    }
+    let live = inner.live.as_mut()?;
+    if !live.process.is_running() {
+        return None;
+    }
+    let base_url = format!("http://{HOST}:{}/v1", live.port);
+    let info = inner.info.as_ref()?;
+    let slots = info.settings.parallel.unwrap_or(1).max(1);
+    Some(Running {
+        model_id: info.model_name.clone(),
+        model_file: info.settings.model_id.clone(),
+        base_url,
+        context: info.settings.context.map(|c| u64::from(c / slots)),
+        ready: true,
+    })
 }
 
 async fn read_metrics(port: u16, has_metrics: bool) -> Metrics {

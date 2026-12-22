@@ -148,6 +148,7 @@ impl WarmResidencyManager {
         }
         let base = endpoint.trim_end_matches('/');
         let client = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
             .timeout(Duration::from_millis(800))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
