@@ -1,5 +1,6 @@
 pub mod cache_usage;
 pub mod keychain;
+pub mod model_origin;
 pub mod prefix;
 pub mod replay;
 #[cfg(test)]
@@ -870,6 +871,8 @@ async fn dispatch(
             req.provider
         ));
     }
+    // A model the engine would run on another computer is refused here.
+    model_origin::check_request(req).await?;
     // The reservation must cover the body actually sent (#101 review).
     permit.check_input_bound(body_token_bound(req, history))?;
     permit.mark_sent();
@@ -1121,6 +1124,14 @@ pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::
         Err(e) => return LocalStreamStart::Blocked(e.to_string()),
     };
     if let Err(e) = permit.check_input_bound(input_token_bound(req, &replay::ReplayHistory::default())) {
+        return LocalStreamStart::Blocked(e.to_string());
+    }
+    // Before `start`, so the check is not counted in the measured times.
+    if let Err(e) = model_origin::check_request(req).await {
+        // An engine that is not running is a failed call, not a refusal.
+        if e.is::<model_origin::Unreachable>() {
+            return LocalStreamStart::Failed(e);
+        }
         return LocalStreamStart::Blocked(e.to_string());
     }
     let client = match endpoint_http_client(Duration::from_secs(90)) {
@@ -1825,7 +1836,7 @@ mod security_tests {
         let engine = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let engine_addr = engine.local_addr().unwrap();
         tokio::spawn(async move {
-            while let Ok((mut s, _)) = engine.accept().await {
+            while let Ok((mut s, _)) = crate::providers::model_origin::tests::accept_chat(&engine).await {
                 let mut buf = [0u8; 8192];
                 let _ = s.read(&mut buf).await;
                 let resp = format!(
@@ -2031,7 +2042,7 @@ mod security_tests {
         let h2 = hits.clone();
         let respond = Arc::new(respond);
         tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await {
+            while let Ok((mut s, _)) = crate::providers::model_origin::tests::accept_chat(&l).await {
                 h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let respond = respond.clone();
                 tokio::spawn(async move {

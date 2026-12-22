@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
 // Start and stop an installed llama.cpp server (#118). Owner-only screen.
 // TOOL installs and downloads nothing.
@@ -12,11 +12,14 @@ interface Status {
   endpoint: string | null;
   run: { program: string; version: string | null; model_name: string } | null;
   metrics: { context_per_slot: number | null; slots: number | null; tokens_per_second: number | null };
+  can_stop: boolean;
+  can_restart: boolean;
 }
 
 interface Options {
   programs: { path: string; version: string | null }[];
-  models: { id: string; name: string; status: string; usable: boolean }[];
+  models: { id: string; name: string; status: string; usable: boolean; note: string | null }[];
+  hidden_programs: number;
 }
 
 const STATE_LABEL: Record<State, string> = {
@@ -31,63 +34,92 @@ export const HOSTED_STOPPED_MESSAGE =
   'The llama.cpp server that TOOL started is not running. Start it again, or pick another model.';
 
 const POLL_MS = 3000;
+/** An answer that takes longer than this counts as none. */
+const SLOW_MS = 10000;
 
 async function fetchStatus(): Promise<Status | null> {
   try {
-    const res = await fetch('/api/engine-host');
+    const res = await fetch('/api/engine-host', { signal: AbortSignal.timeout(SLOW_MS) });
     return res.ok ? await res.json() : null;
   } catch {
     return null;
   }
 }
 
-/** The chat model served by the running server, and every one served so far. */
-export interface HostedModel {
-  live: { name: string; endpoint: string } | null;
-  served: string[];
+/** The last status the gateway gave. `unknown`: the latest request failed. */
+interface Snapshot {
+  status: Status | null;
+  unknown: boolean;
 }
 
-export function useHostedModel(): HostedModel {
-  const [hosted, setHosted] = useState<HostedModel>({ live: null, served: [] });
-  useEffect(() => {
-    let gone = false;
-    const poll = async () => {
-      const s = await fetchStatus();
-      if (gone) return;
-      const live =
-        s?.state === 'ready' && s.endpoint && s.run ? { name: s.run.model_name, endpoint: s.endpoint } : null;
-      setHosted((old) => {
-        if (old.live?.name === live?.name && old.live?.endpoint === live?.endpoint) return old;
-        const served = !live || old.served.includes(live.name) ? old.served : [...old.served, live.name];
-        return { live, served };
-      });
-    };
+// One poller for the whole page, shared by the chat's model list and the panel.
+let snapshot: Snapshot = { status: null, unknown: true };
+const listeners = new Set<() => void>();
+let timer: number | undefined;
+let inFlight = false;
+
+async function poll() {
+  // One request at a time, so an old answer never replaces a newer one.
+  if (inFlight) return;
+  inFlight = true;
+  const status = await fetchStatus();
+  inFlight = false;
+  snapshot = status ? { status, unknown: false } : { status: snapshot.status, unknown: true };
+  listeners.forEach((tell) => tell());
+}
+
+function subscribe(tell: () => void) {
+  listeners.add(tell);
+  if (listeners.size === 1) {
     void poll();
-    const timer = window.setInterval(() => void poll(), POLL_MS);
-    return () => {
-      gone = true;
-      window.clearInterval(timer);
-    };
-  }, []);
-  return hosted;
+    timer = window.setInterval(() => void poll(), POLL_MS);
+  }
+  return () => {
+    listeners.delete(tell);
+    if (listeners.size === 0) window.clearInterval(timer);
+  };
+}
+
+const useEngineStatus = () => useSyncExternalStore(subscribe, () => snapshot);
+
+/** The chat model served by the running server. */
+export interface HostedModel {
+  name: string;
+  endpoint: string;
+}
+
+/** A failed status request changes nothing here: unknown is not stopped. */
+export function useHostedModel(): HostedModel | null {
+  const { status } = useEngineStatus();
+  const name = status?.state === 'ready' ? status.run?.model_name : undefined;
+  const endpoint = status?.endpoint ?? undefined;
+  return useMemo(() => (name && endpoint ? { name, endpoint } : null), [name, endpoint]);
+}
+
+/**
+ * The key a model is selected by. The server TOOL started has its own kind of
+ * key, so a detected model with the same name is never taken for it.
+ */
+export function modelKey(m: { provider: string; model_id: string; hosted?: boolean }) {
+  return `${m.provider}::${m.model_id}${m.hosted ? '::tool' : ''}`;
 }
 
 /**
  * The model list entry for the server: present while it is ready. A chat that
  * had picked it keeps it, marked as stopped, so nothing is switched silently.
  */
-export function hostedModelEntries(hosted: HostedModel, selectedKey: string) {
-  const { live, served } = hosted;
+export function hostedModelEntries(live: HostedModel | null, selectedKey: string) {
   const entry = (name: string, label: string, endpoint: string | undefined, stopped: boolean) => ({
     provider: 'llamacpp',
     model_id: name,
     label,
     residency: 'Local',
     endpoint,
+    hosted: true,
     stopped,
   });
   const entries = live ? [entry(live.name, `${live.name} (llama.cpp, started by TOOL)`, live.endpoint, false)] : [];
-  const picked = served.find((name) => selectedKey === `llamacpp::${name}`);
+  const picked = /^llamacpp::(.+)::tool$/.exec(selectedKey)?.[1];
   if (picked && picked !== live?.name) entries.push(entry(picked, `${picked} (server not running)`, undefined, true));
   return entries;
 }
@@ -112,13 +144,12 @@ const EMPTY = { program: '', model_id: '', context: '', gpu_layers: '', parallel
 const reported = (v: number | null | undefined, unit = '') => (v == null ? 'not reported' : `${v}${unit}`);
 
 export function EngineHostPanel() {
-  const [status, setStatus] = useState<Status | null>(null);
-  const [options, setOptions] = useState<Options>({ programs: [], models: [] });
+  const { status, unknown } = useEngineStatus();
+  const [options, setOptions] = useState<Options>({ programs: [], models: [], hidden_programs: 0 });
   const [form, setForm] = useState(EMPTY);
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  const refresh = useCallback(async () => setStatus(await fetchStatus()), []);
+  const [starting, setStarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
 
   const loadOptions = useCallback(async () => {
     try {
@@ -131,15 +162,16 @@ export function EngineHostPanel() {
   }, []);
 
   useEffect(() => {
-    void refresh();
     void loadOptions();
-    const timer = window.setInterval(() => void refresh(), POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [refresh, loadOptions]);
+  }, [loadOptions]);
 
+  // `start` and `restart` answer only after the model check, so Stop stays usable meanwhile.
   const post = async (path: string, body?: unknown) => {
+    const setBusy = path === 'stop' ? setStopping : setStarting;
     setBusy(true);
     setError('');
+    // The new state shows without waiting for the next poll.
+    window.setTimeout(() => void poll(), 300);
     try {
       const res = await fetch(`/api/engine-host/${path}`, {
         method: 'POST',
@@ -151,7 +183,7 @@ export function EngineHostPanel() {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
-      await refresh();
+      await poll();
     }
   };
 
@@ -180,6 +212,7 @@ export function EngineHostPanel() {
     </label>
   );
 
+  const busy = starting || stopping;
   const running = status?.state === 'starting' || status?.state === 'ready';
 
   return (
@@ -205,7 +238,11 @@ export function EngineHostPanel() {
       )}
 
       <div role="status">
-        <strong>{status ? STATE_LABEL[status.state] : 'Status not available'}</strong>
+        <strong>
+          {unknown
+            ? `Status unknown${status ? ` (last known: ${STATE_LABEL[status.state]})` : ''}`
+            : status && STATE_LABEL[status.state]}
+        </strong>
         {status?.run && (
           <div style={small}>
             {status.run.model_name} · {status.run.program} ·{' '}
@@ -221,7 +258,8 @@ export function EngineHostPanel() {
         {status?.state === 'ready' && (
           <div style={small}>
             Context loaded per slot: {reported(status.metrics.context_per_slot, ' tokens')} · Slots:{' '}
-            {reported(status.metrics.slots)} · Speed: {reported(status.metrics.tokens_per_second, ' tokens/s')}
+            {reported(status.metrics.slots)} · Speed since the last check:{' '}
+            {reported(status.metrics.tokens_per_second, ' tokens/s')}
             <br />
             Pick it in the chat's model list. Whether a chat kept a stable prompt prefix is shown with each reply.
           </div>
@@ -229,15 +267,21 @@ export function EngineHostPanel() {
       </div>
 
       <div className="control-group">
-        <button className="btn sm" disabled={busy || !running} onClick={() => void post('stop')}>
+        <button className="btn sm" disabled={stopping || !(starting || status?.can_stop)} onClick={() => void post('stop')}>
           Stop
         </button>
-        <button className="btn sm" disabled={busy || !status?.run} onClick={() => void post('restart')}>
+        <button className="btn sm" disabled={busy || !status?.can_restart} onClick={() => void post('restart')}>
           Restart
         </button>
       </div>
 
       <div style={column}>
+        {options.hidden_programs > 0 && (
+          <div style={small}>
+            llama-server inside TOOL's data or working folder is not offered ({options.hidden_programs} found there),
+            because agents can write in those folders.
+          </div>
+        )}
         <label>
           Program
           <select style={select} value={form.program} onChange={(e) => setForm({ ...form, program: e.target.value })}>
@@ -257,7 +301,7 @@ export function EngineHostPanel() {
             <option value="">Pick a model file TOOL has checked</option>
             {options.models.map((m) => (
               <option key={m.id} value={m.id} disabled={!m.usable}>
-                {m.name} ({m.status})
+                {m.name} ({m.note ?? m.status})
               </option>
             ))}
           </select>

@@ -412,6 +412,13 @@ pub async fn run_live_three_prompt_bench(
         .build()
         .map_err(|e| format!("failed to build HTTP client: {}", e))?;
 
+    // Refuse a model the engine would run on another computer. `engine` is the
+    // caller's label: any label but "ollama" is checked as an unknown server.
+    let label = if engine == "ollama" { "ollama" } else { "openai_compat" };
+    crate::providers::model_origin::check(label, base.trim_end_matches("/chat/completions"), model_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
     let mut samples = Vec::with_capacity(THREE_BENCH_PROMPTS.len());
     let mut http_statuses = Vec::with_capacity(THREE_BENCH_PROMPTS.len());
     let mut all_usage_reported = true;
@@ -687,7 +694,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             for _ in 0..3 {
-                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut sock, _) = crate::providers::model_origin::tests::accept_chat(&listener).await.unwrap();
                 let mut buf = [0u8; 4096];
                 let _ = sock.read(&mut buf).await;
                 let body = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"completion_tokens":24}}"#;
@@ -727,5 +734,31 @@ mod tests {
         assert_eq!(prov.http_statuses, vec![200, 200, 200]);
         assert!(!prov.streamed);
         assert_eq!(prov.prompt_count, 3);
+    }
+
+    #[tokio::test]
+    async fn live_bench_sends_no_prompt_to_a_model_that_runs_elsewhere() {
+        use crate::providers::model_origin::tests::{engine, Reply};
+        let remote = r#"{"remote_model":"m","remote_host":"https://cloud.invalid"}"#;
+        // Whatever the caller calls the engine, a forwarded model is refused.
+        for label in ["ollama", "llamacpp_cuda", "Ollama", ""] {
+            let mock = engine(move |_, _| Reply::json(200, remote)).await;
+            let err = run_live_three_prompt_bench(&mock.v1(), "m", label).await.unwrap_err();
+            assert_eq!(err, crate::providers::model_origin::FORWARDED, "{label}");
+            assert_eq!(mock.chats(), 0, "{label}");
+        }
+        // A cloud name is refused too, before the model route is asked.
+        let mock = engine(|_, _| Reply::json(200, r#"{"version":"0.1"}"#)).await;
+        assert!(run_live_three_prompt_bench(&mock.v1(), "m:cloud", "llamacpp").await.is_err());
+        assert_eq!(mock.chats(), 0);
+        assert_eq!(mock.requests().len(), 1);
+        // A path that isn't a plain model API gets no request at all.
+        for path in ["/api/codex/v1", "/API/Codex/v1", "/%61pi/codex/v1", "//api//codex/v1", "/x/../api/codex/v1", "/ollama/api/codex/v1"] {
+            let mock = engine(|_, _| Reply::json(200, "{}")).await;
+            let base = format!("{}{path}", mock.v1().trim_end_matches("/v1"));
+            let err = run_live_three_prompt_bench(&base, "m", "llamacpp").await.unwrap_err();
+            assert_eq!(err, crate::providers::model_origin::UNCHECKED, "{path}");
+            assert!(mock.requests().is_empty(), "{path}");
+        }
     }
 }

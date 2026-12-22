@@ -430,7 +430,7 @@ async fn local_engine_redirects_are_not_followed() {
     let engine = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let engine_addr = engine.local_addr().unwrap();
     tokio::spawn(async move {
-        while let Ok((mut s, _)) = engine.accept().await {
+        while let Ok((mut s, _)) = crate::providers::model_origin::tests::accept_chat(&engine).await {
             let mut buf = [0u8; 8192];
             let _ = s.read(&mut buf).await;
             let resp = format!(
@@ -513,7 +513,7 @@ async fn counting_engine(sse: bool) -> (std::net::SocketAddr, std::sync::Arc<std
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
     tokio::spawn(async move {
-        while let Ok((mut s, _)) = l.accept().await {
+        while let Ok((mut s, _)) = crate::providers::model_origin::tests::accept_chat(&l).await {
             h.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buf = [0u8; 65536];

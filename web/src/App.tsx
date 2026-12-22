@@ -26,7 +26,7 @@ import { OpenSpecPanel } from './components/OpenSpecPanel';
 import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
 import { SkillPacksPanel } from './components/SkillPacksPanel';
 import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
-import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, useHostedModel } from './components/EngineHostPanel';
+import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from './components/EngineHostPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import {
@@ -1405,7 +1405,7 @@ export default function App() {
                     >
                       {!selection.listed && <option value={wantedKey}>{selectedModel.label}</option>}
                       {modelOptions.map((m) => (
-                        <option key={`${m.provider}::${m.model_id}`} value={`${m.provider}::${m.model_id}`}>
+                        <option key={modelKey(m)} value={modelKey(m)}>
                           {m.label}
                         </option>
                       ))}

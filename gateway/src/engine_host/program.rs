@@ -1,6 +1,7 @@
 //! Finding an installed llama-server, asking it what it supports, and
 //! building its arguments. Nothing here installs or downloads anything.
 
+use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le, skip_gguf_value, GgufReader};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Read;
@@ -22,7 +23,26 @@ const GPU_ENV: &[&str] = &[
 ];
 const PATH_LISTS: &[&str] = &["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"];
 
-pub(super) fn environment(base: Vec<(String, String)>) -> Vec<(String, String)> {
+/// llama.cpp reads a `config.ini` before its environment and arguments, from
+/// folders named by these (checked in common/arg.cpp and common.cpp at
+/// e251ff1). They are left out; off Windows the user folder is then pointed at
+/// an empty one of TOOL's. The system folders in `/etc` cannot be
+/// moved, so a file there means no start.
+const CONFIG_ENV: &[&str] = &["APPDATA", "PROGRAMDATA", "XDG_CONFIG_HOME"];
+
+pub(super) fn system_config_dirs() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    vec!["/etc/llama.cpp".into(), "/etc/llama".into()]
+}
+
+/// A `config.ini` in one of `dirs`, also when it cannot be told apart from one.
+pub(super) fn config_file(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join("config.ini")).find(|f| f.try_exists().unwrap_or(true))
+}
+
+pub(super) fn environment(base: Vec<(String, String)>, config_home: &Path) -> Vec<(String, String)> {
     let gpu: Vec<(String, String)> = base
         .iter()
         .filter(|(k, _)| GPU_ENV.iter().any(|n| k.eq_ignore_ascii_case(n)))
@@ -31,6 +51,10 @@ pub(super) fn environment(base: Vec<(String, String)>) -> Vec<(String, String)> 
     let mut env = crate::sandbox::scrubbed_host_env(base);
     env.retain(|(k, _)| !GPU_ENV.iter().any(|n| k.eq_ignore_ascii_case(n)));
     env.extend(gpu);
+    env.retain(|(k, _)| !CONFIG_ENV.iter().any(|n| k.eq_ignore_ascii_case(n)));
+    if !cfg!(windows) {
+        env.push(("XDG_CONFIG_HOME".into(), config_home.to_string_lossy().into_owned()));
+    }
     // Search paths keep absolute folders only.
     for (k, v) in env.iter_mut() {
         if PATH_LISTS.iter().any(|n| k.eq_ignore_ascii_case(n)) {
@@ -41,11 +65,12 @@ pub(super) fn environment(base: Vec<(String, String)>) -> Vec<(String, String)> 
     env
 }
 
-pub(super) fn host_environment() -> Vec<(String, String)> {
+pub(super) fn host_environment(config_home: &Path) -> Vec<(String, String)> {
     environment(
         std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect(),
+        config_home,
     )
 }
 
@@ -83,30 +108,36 @@ pub(super) fn default_search_dirs() -> Vec<PathBuf> {
 
 /// Every llama-server in `dirs`. A folder that is relative, inside one of
 /// `excluded` (TOOL's data and working folders, where agents write) is skipped.
-pub(super) fn find(dirs: &[PathBuf], excluded: &[PathBuf]) -> Vec<PathBuf> {
+/// The second value counts the programs left out for that reason.
+pub(super) fn find(dirs: &[PathBuf], excluded: &[PathBuf]) -> (Vec<PathBuf>, usize) {
     let canon = |p: &Path| std::fs::canonicalize(p).ok();
     let excluded: Vec<PathBuf> = excluded.iter().filter_map(|p| canon(p)).collect();
     let mut seen = HashSet::new();
     let mut found = Vec::new();
+    let mut hidden = 0;
     for dir in dirs.iter().filter(|d| d.is_absolute()) {
         let path = dir.join(PROGRAM_NAME);
         let Some(real) = canon(&path) else { continue };
-        if !real.is_file() || excluded.iter().any(|e| real.starts_with(e)) || !seen.insert(real) {
+        if !real.is_file() || !seen.insert(real.clone()) {
+            continue;
+        }
+        if excluded.iter().any(|e| real.starts_with(e)) {
+            hidden += 1;
             continue;
         }
         found.push(path);
     }
-    found
+    (found, hidden)
 }
 
 /// Run `program arg` with the scrubbed environment in the neutral folder and
 /// return stdout and stderr together. `None` on failure or after `timeout`.
 /// Blocking.
-fn probe(program: &Path, arg: &str, timeout: Duration) -> Option<String> {
+fn probe(program: &Path, arg: &str, config_home: &Path, timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.arg(arg)
         .env_clear()
-        .envs(host_environment())
+        .envs(host_environment(config_home))
         .current_dir(neutral_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -147,8 +178,8 @@ fn probe(program: &Path, arg: &str, timeout: Duration) -> Option<String> {
 }
 
 /// What the program says its version is. Unverified. Blocking.
-pub(super) fn version(program: &Path, timeout: Duration) -> Option<String> {
-    let out = probe(program, "--version", timeout)?;
+pub(super) fn version(program: &Path, config_home: &Path, timeout: Duration) -> Option<String> {
+    let out = probe(program, "--version", config_home, timeout)?;
     let line = out.lines().find(|l| l.contains("version")).or_else(|| out.lines().next())?;
     let line: String = line.trim().chars().take(120).collect();
     (!line.is_empty()).then_some(line)
@@ -158,8 +189,8 @@ pub(super) fn version(program: &Path, timeout: Duration) -> Option<String> {
 pub(super) struct Help(String);
 
 impl Help {
-    pub(super) fn read(program: &Path, timeout: Duration) -> Option<Help> {
-        probe(program, "--help", timeout).map(Help)
+    pub(super) fn read(program: &Path, config_home: &Path, timeout: Duration) -> Option<Help> {
+        probe(program, "--help", config_home, timeout).map(Help)
     }
     fn has(&self, flag: &str) -> bool {
         self.0.split(|c: char| c.is_whitespace() || c == ',').any(|t| t == flag)
@@ -283,4 +314,49 @@ pub(super) fn arguments(
         args.push("--metrics".into());
     }
     Ok(Arguments { args, metrics })
+}
+
+/// `name-00001-of-00003.gguf`: one part of a model split over several files.
+pub(super) fn split_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".gguf") else { return false };
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = stem.rsplit('-');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(n), Some("of"), Some(i)) if digits(n) && digits(i))
+}
+
+/// The `split.count` in the file's header, if it has one. Reads the metadata
+/// only, and no more entries than a real model has.
+pub(super) fn split_count(path: &Path) -> std::io::Result<Option<u64>> {
+    const MAX_KV: u64 = 4096;
+    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let mut r = GgufReader::open(path)?;
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    let version = read_u32_le(&mut r)?;
+    let _tensors = read_u64_le(&mut r)?;
+    let entries = read_u64_le(&mut r)?;
+    if &magic != b"GGUF" || !matches!(version, 2 | 3) || entries > MAX_KV {
+        return Err(bad());
+    }
+    for _ in 0..entries {
+        let key = read_gguf_string(&mut r, 4096)?.ok_or_else(bad)?;
+        let kind = read_u32_le(&mut r)?;
+        if key != "split.count" {
+            skip_gguf_value(&mut r, kind)?;
+            continue;
+        }
+        // Little-endian integers of any width.
+        let width = match kind {
+            0 | 1 => 1,
+            2 | 3 => 2,
+            4 | 5 => 4,
+            10 | 11 => 8,
+            _ => return Err(bad()),
+        };
+        let mut value = [0u8; 8];
+        r.read_exact(&mut value[..width])?;
+        return Ok(Some(u64::from_le_bytes(value)));
+    }
+    Ok(None)
 }
