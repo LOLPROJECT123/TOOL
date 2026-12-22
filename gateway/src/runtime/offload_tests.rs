@@ -149,6 +149,22 @@ fn round_trip_is_byte_identical_over_many_events() {
 }
 
 #[test]
+fn long_ranges_list_a_bounded_number_of_lines_and_say_so() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..120 {
+        msg(&db, &sid, i);
+    }
+    let res = force_compact(&db, &sid);
+    assert_eq!(res.events_compacted, 116);
+    assert_eq!(res.summary["lines"].as_array().unwrap().len(), 116, "the payload keeps every line");
+    let s = summary_event(&db, &sid, &res.snapshot_id);
+    let text = s.payload["text"].as_str().unwrap();
+    assert!(text.contains("56 more messages not listed here"), "{text}");
+    assert!(text.contains("#1 user") && text.contains("#116 assistant"));
+}
+
+#[test]
 fn restore_is_idempotent_and_audited() {
     let (_d, db) = open();
     let sid = session(&db);

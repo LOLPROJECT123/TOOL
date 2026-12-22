@@ -503,6 +503,25 @@ fn summary_role(ev: &RawEvent, actor_kind: &str) -> &'static str {
     }
 }
 
+/// Most summary lines put in the prompt; the payload keeps all of them.
+const SUMMARY_MAX_PROMPT_LINES: usize = 60;
+
+/// The summary lines for the prompt: all of them, or the first and last
+/// halves with an explicit count of the ones left out of the listing (they
+/// are still stored and restorable).
+fn listed_lines(lines: &[String]) -> String {
+    if lines.len() <= SUMMARY_MAX_PROMPT_LINES {
+        return lines.join("\n");
+    }
+    let half = SUMMARY_MAX_PROMPT_LINES / 2;
+    format!(
+        "{}\n... {} more messages not listed here (all are kept and can be put back) ...\n{}",
+        lines[..half].join("\n"),
+        lines.len() - 2 * half,
+        lines[lines.len() - half..].join("\n")
+    )
+}
+
 /// Plan passed from the compiler: the events to fold away (pinned ones are
 /// skipped here), and token counts for the result.
 pub struct CompactPlan<'a> {
@@ -586,7 +605,7 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
             from_seq,
             through_seq,
             raws.len(),
-            lines.join("\n")
+            listed_lines(&lines)
         );
         let tokens_after = crate::providers::approx_tokens(&text) + plan.tokens_kept;
         let summary = serde_json::json!({
