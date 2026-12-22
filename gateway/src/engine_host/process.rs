@@ -154,9 +154,10 @@ impl Process {
     }
 
     /// End the server and everything it started. Only ever this process.
-    pub(super) fn end(&mut self) {
-        if std::mem::replace(&mut self.ended, true) {
-            return;
+    /// `false` if it was still running after `limit`.
+    pub(super) fn end(&mut self, limit: Duration) -> bool {
+        if self.ended {
+            return true;
         }
         #[cfg(windows)]
         self.job.terminate();
@@ -168,13 +169,21 @@ impl Process {
             }
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let deadline = Instant::now() + limit;
+        while !matches!(self.child.try_wait(), Ok(Some(_))) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.ended = true;
+        true
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.end();
+        self.end(Duration::from_secs(2));
     }
 }
 

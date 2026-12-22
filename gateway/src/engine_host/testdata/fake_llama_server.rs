@@ -28,6 +28,14 @@ fn main() {
     let dir: PathBuf = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
     let mode = std::fs::read_to_string(dir.join("mode")).unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A test that fails half way must not leave this running for ever.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(180));
+        std::process::exit(9);
+    });
+    if matches!(args.first().map(String::as_str), Some("--version" | "--help")) {
+        publish_env(&dir, "probe-");
+    }
     match args.first().map(String::as_str) {
         Some("--sleeper") => {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -51,8 +59,7 @@ fn main() {
         _ => {}
     }
     publish(&dir.join("argv"), &args.join("\n"));
-    let names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
-    publish(&dir.join("env"), &names.join("\n"));
+    publish_env(&dir, "");
     let key = std::env::var("LLAMA_API_KEY").unwrap_or_default();
     if mode == "die" {
         println!("{}", "loading weights ".repeat(1000));
@@ -78,6 +85,14 @@ fn main() {
         let (dir, mode, key) = (dir.clone(), mode.clone(), key.clone());
         std::thread::spawn(move || answer(conn, &dir, &mode, &key));
     }
+}
+
+/// The variable names, and where the config folder points. No values besides.
+fn publish_env(dir: &Path, prefix: &str) {
+    let names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+    publish(&dir.join(format!("{prefix}env")), &names.join("\n"));
+    let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
+    publish(&dir.join(format!("{prefix}config-home")), &config);
 }
 
 /// Write whole files, so a reader never sees half of one.

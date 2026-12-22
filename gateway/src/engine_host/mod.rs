@@ -48,11 +48,21 @@ pub struct HostConfig {
     /// How long a model may take to load.
     pub start_deadline: Duration,
     pub probe_timeout: Duration,
+    /// How long ending the server may take.
+    pub end_limit: Duration,
+    /// Folders whose `config.ini` llama.cpp would read and TOOL cannot move.
+    pub system_config_dirs: Vec<PathBuf>,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        Self { search_dirs: None, start_deadline: Duration::from_secs(300), probe_timeout: Duration::from_secs(10) }
+        Self {
+            search_dirs: None,
+            start_deadline: Duration::from_secs(300),
+            probe_timeout: Duration::from_secs(10),
+            end_limit: Duration::from_secs(10),
+            system_config_dirs: program::system_config_dirs(),
+        }
     }
 }
 
@@ -92,6 +102,12 @@ struct Inner {
     generation: u64,
     phase: Phase,
     live: Option<Live>,
+    /// Processes being started or ended right now, outside the lock.
+    busy: u32,
+    /// A process that could not be ended. No start on top of it.
+    stuck: Option<Process>,
+    /// The choices of the last start asked for, also a refused one.
+    last: Option<StartRequest>,
     info: Option<RunInfo>,
     reason: Option<String>,
     output: Option<String>,
@@ -100,6 +116,20 @@ struct Inner {
 struct Shared {
     inner: Mutex<Inner>,
     config: HostConfig,
+    /// Holds a start after its model check until the test says go.
+    #[cfg(test)]
+    pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    fail_end: std::sync::atomic::AtomicBool,
+}
+
+const STUCK: &str = "TOOL could not end the server process, so it will not start another. Press Stop to try again, or restart TOOL.";
+const BUSY: &str = "The last server is still being started or stopped. Try again in a moment.";
+const STOPPED_EARLY: &str = "Stopped before it started.";
+
+/// Is this still the start the owner is waiting for?
+fn current(inner: &Inner, generation: u64) -> bool {
+    inner.generation == generation
 }
 
 /// One server at a time.
@@ -143,7 +173,7 @@ pub(crate) fn key_for(url: &reqwest::Url) -> Option<String> {
 
 /// Called when the gateway shuts down.
 pub async fn shutdown() {
-    global().end(Phase::Stopped);
+    global().halt().await;
 }
 
 fn audit(db: &Database, actor: &str, action: &str, info: Option<&RunInfo>, outcome: &str, reason: &str) {
@@ -236,6 +266,8 @@ pub struct Status {
     pub endpoint: Option<String>,
     pub metrics: Metrics,
     pub sandboxed: bool,
+    pub can_stop: bool,
+    pub can_restart: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -251,7 +283,19 @@ pub struct ModelOption {
     pub name: String,
     pub status: String,
     pub usable: bool,
+    /// Why it is not offered, beyond its status.
+    pub note: Option<&'static str>,
 }
+
+#[derive(Debug, Serialize)]
+pub struct Options {
+    pub programs: Vec<ProgramOption>,
+    pub models: Vec<ModelOption>,
+    /// Programs left out because they are in TOOL's data or working folder.
+    pub hidden_programs: usize,
+}
+
+const SPLIT: &str = "Models split over several files are not supported yet.";
 
 type Refusal = (StatusCode, String);
 
@@ -261,58 +305,87 @@ fn refuse(code: StatusCode, why: impl Into<String>) -> Refusal {
 
 impl Host {
     pub fn new(config: HostConfig) -> Host {
-        let shared = Arc::new(Shared { inner: Mutex::default(), config });
+        let shared = Arc::new(Shared {
+            inner: Mutex::default(),
+            config,
+            #[cfg(test)]
+            pause: Mutex::default(),
+            #[cfg(test)]
+            fail_end: Default::default(),
+        });
         let mut r = registry().lock().unwrap();
         r.retain(|w| w.strong_count() > 0);
         r.push(Arc::downgrade(&shared));
         Host { shared }
     }
 
-    fn found(&self, data_dir: &Path) -> Vec<PathBuf> {
+    fn found(&self, data_dir: &Path) -> (Vec<PathBuf>, usize) {
         let dirs = self.shared.config.search_dirs.clone().unwrap_or_else(program::default_search_dirs);
         let mut excluded = vec![data_dir.to_path_buf()];
         excluded.extend(std::env::current_dir().ok());
         program::find(&dirs, &excluded)
     }
 
+    /// An empty folder of TOOL's that stands in for the user's config folder.
+    fn config_home(data_dir: &Path) -> std::io::Result<PathBuf> {
+        let dir = data_dir.join("engine-host").join("no-config");
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if program::config_file(&[dir.join("llama.cpp"), dir.join("llama")]).is_some() {
+            return Err(std::io::Error::other("the folder is not empty"));
+        }
+        Ok(dir)
+    }
+
     /// Programs found and model files recorded. Blocking: asks each program
     /// its version.
-    pub fn options(&self, db: &Database, data_dir: &Path) -> anyhow::Result<(Vec<ProgramOption>, Vec<ModelOption>)> {
-        let programs = self
-            .found(data_dir)
+    pub fn options(&self, db: &Database, data_dir: &Path) -> anyhow::Result<Options> {
+        let config_home = Self::config_home(data_dir)?;
+        let (found, hidden_programs) = self.found(data_dir);
+        let programs = found
             .into_iter()
             .map(|p| ProgramOption {
-                version: program::version(&p, self.shared.config.probe_timeout),
+                version: program::version(&p, &config_home, self.shared.config.probe_timeout),
                 path: p.to_string_lossy().into_owned(),
             })
             .collect();
         let models = db
             .list_model_files()?
             .into_iter()
-            .map(|r| ModelOption {
-                id: model_id_of(&r.path),
-                usable: !model_integrity::is_blocking(&r.status),
-                name: r.file_name,
-                status: r.status,
+            .map(|r| {
+                let split = program::split_name(&r.file_name)
+                    || matches!(program::split_count(Path::new(&r.path)), Ok(Some(n)) if n > 1);
+                ModelOption {
+                    id: model_id_of(&r.path),
+                    usable: !split && !model_integrity::is_blocking(&r.status),
+                    note: split.then_some(SPLIT),
+                    name: r.file_name,
+                    status: r.status,
+                }
             })
             .collect();
-        Ok((programs, models))
+        Ok(Options { programs, models, hidden_programs })
     }
 
     /// Every check, then the spawn. Blocking; the integrity check hashes the
     /// whole model file.
     fn launch(&self, generation: u64, db: &Database, data_dir: &Path, req: &StartRequest) -> Result<(), Refusal> {
         let bad = StatusCode::BAD_REQUEST;
+        let failed = StatusCode::INTERNAL_SERVER_ERROR;
         let program = PathBuf::from(&req.program);
         if !program.is_absolute() {
             return Err(refuse(bad, "Pick the program by its full path."));
         }
-        if !self.found(data_dir).contains(&program) {
+        if !self.found(data_dir).0.contains(&program) {
             return Err(refuse(bad, "That is not one of the llama-server programs found on this computer."));
         }
         let record = db
             .list_model_files()
-            .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the model file records."))?
+            .map_err(|_| refuse(failed, "Could not read the model file records."))?
             .into_iter()
             .find(|r| model_id_of(&r.path) == req.model_id)
             .ok_or_else(|| refuse(bad, "TOOL does not know that model file."))?;
@@ -322,30 +395,66 @@ impl Host {
         if model_integrity::is_blocking(&record.status) {
             return Err(blocked(&record.status, &record.detail));
         }
+        if program::split_name(&record.file_name) {
+            return Err(refuse(bad, SPLIT));
+        }
+        if let Some(file) = program::config_file(&self.shared.config.system_config_dirs) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "llama.cpp would take settings from {}, which TOOL does not control, so it will not start it. Move that file away to start from TOOL.",
+                    file.display()
+                ),
+            ));
+        }
+        let config_home = Self::config_home(data_dir)
+            .map_err(|_| refuse(failed, "Could not prepare an empty settings folder for the server."))?;
         let timeout = self.shared.config.probe_timeout;
-        let help = program::Help::read(&program, timeout)
+        let help = program::Help::read(&program, &config_home, timeout)
             .ok_or_else(|| refuse(bad, "The program did not answer --help, so TOOL will not start it."))?;
-        let version = program::version(&program, timeout);
-        let port = free_port().map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "No free local port."))?;
-        let arguments = program::arguments(&help, req, &record.path, &record.file_name, port).map_err(|e| refuse(bad, e))?;
+        let version = program::version(&program, &config_home, timeout);
 
         // Last, so as little time as possible passes before the start.
-        let checked = model_integrity::observe(db, Path::new(&record.path))
+        let path = Path::new(&record.path);
+        let checked = model_integrity::observe(db, path)
             .map_err(|_| refuse(bad, "The model file could not be read, so it was not checked."))?;
         if model_integrity::is_blocking(&checked.status) {
             return Err(blocked(&checked.status, &checked.detail));
         }
+        match program::split_count(path) {
+            Ok(Some(n)) if n > 1 => return Err(refuse(bad, SPLIT)),
+            Ok(_) => {}
+            Err(_) => return Err(refuse(bad, "The model file's header could not be read.")),
+        }
+        #[cfg(test)]
+        if let Some((reached, go)) = self.shared.pause.lock().unwrap().take() {
+            let _ = reached.send(());
+            let _ = go.recv_timeout(Duration::from_secs(20));
+        }
 
+        let port = free_port().map_err(|_| refuse(failed, "No free local port."))?;
+        let arguments = program::arguments(&help, req, &record.path, &record.file_name, port).map_err(|e| refuse(bad, e))?;
         let key = new_key();
-        let mut env = program::host_environment();
+        let mut env = program::host_environment(&config_home);
         env.push(("LLAMA_API_KEY".into(), key.clone()));
         let tail = Tail::default();
-        let mut inner = self.shared.inner.lock().unwrap();
-        if inner.generation != generation {
-            return Err(refuse(StatusCode::CONFLICT, "Stopped before it started."));
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            if !current(&inner, generation) {
+                return Err(refuse(StatusCode::CONFLICT, STOPPED_EARLY));
+            }
+            inner.busy += 1;
         }
-        let process = Process::spawn(&program, &arguments.args, env, &program::neutral_dir(), &tail)
-            .map_err(|e| refuse(bad, format!("Could not start the program: {e}")))?;
+        let spawned = Process::spawn(&program, &arguments.args, env, &program::neutral_dir(), &tail);
+        let mut inner = self.shared.inner.lock().unwrap();
+        inner.busy -= 1;
+        let process = spawned.map_err(|e| refuse(bad, format!("Could not start the program: {e}")))?;
+        if !current(&inner, generation) {
+            inner.busy += 1;
+            drop(inner);
+            self.end_blocking(process);
+            return Err(refuse(StatusCode::CONFLICT, STOPPED_EARLY));
+        }
         inner.live = Some(Live { process, port, key, metrics: arguments.metrics, tail });
         inner.info = Some(RunInfo {
             program: req.program.clone(),
@@ -365,9 +474,20 @@ impl Host {
             if matches!(inner.phase, Phase::Starting | Phase::Ready) {
                 return Err(refuse(StatusCode::CONFLICT, "A server is already running or starting. Stop it first."));
             }
-            let generation = inner.generation + 1;
-            *inner = Inner { generation, phase: Phase::Starting, ..Inner::default() };
-            generation
+            if inner.busy > 0 {
+                return Err(refuse(StatusCode::CONFLICT, BUSY));
+            }
+            if inner.stuck.as_mut().is_some_and(Process::is_running) {
+                return Err(refuse(StatusCode::CONFLICT, STUCK));
+            }
+            inner.stuck = None;
+            inner.generation += 1;
+            inner.phase = Phase::Starting;
+            inner.last = Some(req.clone());
+            inner.info = None;
+            inner.reason = None;
+            inner.output = None;
+            inner.generation
         };
         let host = self.clone();
         // A task of its own: a caller that goes away does not leave the start half done.
@@ -385,7 +505,8 @@ impl Host {
                 }
                 Err((code, why)) => {
                     let mut inner = host.shared.inner.lock().unwrap();
-                    if inner.generation == generation {
+                    // `stuck` keeps its own, more urgent, message.
+                    if current(&inner, generation) && inner.stuck.is_none() {
                         inner.phase = Phase::Failed;
                         inner.reason = Some(why.clone());
                     }
@@ -398,34 +519,70 @@ impl Host {
         task.await.unwrap_or_else(|_| Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "The start failed.")))
     }
 
-    /// End our process, if any, and take the new state.
-    fn end(&self, phase: Phase) -> Option<RunInfo> {
+    /// End a process taken out of `inner`, where `busy` already counts it.
+    /// Blocking. A process that will not end is kept, and reported.
+    fn end_blocking(&self, mut process: Process) -> bool {
+        #[cfg(test)]
+        let refused = self.shared.fail_end.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let refused = false;
+        let ended = !refused && process.end(self.shared.config.end_limit);
         let mut inner = self.shared.inner.lock().unwrap();
-        inner.generation += 1;
-        inner.phase = phase;
-        inner.reason = None;
-        inner.output = None;
-        if let Some(mut live) = inner.live.take() {
-            live.process.end();
+        inner.busy -= 1;
+        if !ended {
+            inner.stuck = Some(process);
+            inner.phase = Phase::Failed;
+            inner.reason = Some(STUCK.into());
         }
-        inner.info.clone()
+        ended
     }
 
-    pub fn stop(&self, db: &Database, actor: &str) {
-        let was = self.shared.inner.lock().unwrap().phase;
-        let info = self.end(Phase::Stopped);
-        if matches!(was, Phase::Starting | Phase::Ready) {
-            audit(db, actor, "stop", info.as_ref(), "ok", "");
+    /// `end_blocking` off the async threads, waited for with a time limit.
+    async fn end_process(&self, process: Process) -> bool {
+        let host = self.clone();
+        let task = tokio::task::spawn_blocking(move || host.end_blocking(process));
+        let limit = self.shared.config.end_limit + Duration::from_secs(2);
+        matches!(tokio::time::timeout(limit, task).await, Ok(Ok(true)))
+    }
+
+    /// Stop whatever is running or starting. Returns what there was to stop,
+    /// and whether it ended.
+    async fn halt(&self) -> (bool, Option<RunInfo>, bool) {
+        let (active, info, process) = {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let active = matches!(inner.phase, Phase::Starting | Phase::Ready) || inner.stuck.is_some();
+            inner.generation += 1;
+            inner.phase = Phase::Stopped;
+            inner.reason = None;
+            inner.output = None;
+            let process = inner.live.take().map(|l| l.process).or_else(|| inner.stuck.take());
+            if process.is_some() {
+                inner.busy += 1;
+            }
+            (active, inner.info.clone(), process)
+        };
+        let ended = match process {
+            Some(p) => self.end_process(p).await,
+            None => true,
+        };
+        (active, info, ended)
+    }
+
+    pub async fn stop(&self, db: &Database, actor: &str) {
+        let (active, info, ended) = self.halt().await;
+        if active {
+            let (outcome, why) = if ended { ("ok", "") } else { ("failed", STUCK) };
+            audit(db, actor, "stop", info.as_ref(), outcome, why);
         }
     }
 
-    /// Stop, then start again with the same choices. Every check runs again.
+    /// Stop, then start again with the last choices. Every check runs again.
     pub async fn restart(&self, db: Database, data_dir: PathBuf, actor: String) -> Result<(), Refusal> {
-        let last = self.shared.inner.lock().unwrap().info.as_ref().map(|i| i.settings.clone());
+        let last = self.shared.inner.lock().unwrap().last.clone();
         let Some(last) = last else {
             return Err(refuse(StatusCode::CONFLICT, "Nothing has been started since TOOL started."));
         };
-        self.stop(&db, &actor);
+        self.stop(&db, &actor).await;
         self.start(db, data_dir, actor, last).await
     }
 
@@ -441,6 +598,8 @@ impl Host {
                 endpoint: ready.map(|l| format!("http://{HOST}:{}/v1", l.port)),
                 metrics: Metrics::default(),
                 sandboxed: false,
+                can_stop: matches!(inner.phase, Phase::Starting | Phase::Ready) || inner.stuck.is_some(),
+                can_restart: inner.last.is_some(),
             };
             (status, ready.map(|l| (l.port, l.metrics)))
         };
@@ -493,65 +652,83 @@ async fn watch(shared: Weak<Shared>, generation: u64, db: Database, actor: Strin
     let started = Instant::now();
     loop {
         let Some(shared) = shared.upgrade() else { return };
-        let (port, key, starting) = {
-            let mut inner = shared.inner.lock().unwrap();
-            if inner.generation != generation {
+        let host = Host { shared };
+        let (port, key, starting, exited) = {
+            let mut inner = host.shared.inner.lock().unwrap();
+            if !current(&inner, generation) {
                 return;
             }
             let starting = inner.phase == Phase::Starting;
             let Some(live) = inner.live.as_mut() else { return };
-            if !live.process.is_running() {
-                let code = live.process.exit_code().map(|c| format!(" with code {c}")).unwrap_or_default();
-                let why = format!("The server ended on its own{code}.");
-                let phase = if starting { Phase::Failed } else { Phase::Exited };
-                finish(&mut inner, phase, &why);
-                let info = inner.info.clone();
-                drop(inner);
-                audit(&db, &actor, "exit", info.as_ref(), "failed", &why);
-                return;
-            }
-            (live.port, live.key.clone(), starting)
+            let exited = (!live.process.is_running()).then(|| live.process.exit_code());
+            (live.port, live.key.clone(), starting, exited)
         };
+        if let Some(code) = exited {
+            let code = code.map(|c| format!(" with code {c}")).unwrap_or_default();
+            let phase = if starting { Phase::Failed } else { Phase::Exited };
+            host.finish(generation, phase, format!("The server ended on its own{code}."), &db, &actor, "exit").await;
+            return;
+        }
         if starting {
-            let result = if started.elapsed() >= shared.config.start_deadline {
-                Err(format!("The server was not ready within {} seconds.", shared.config.start_deadline.as_secs()))
+            let deadline = host.shared.config.start_deadline;
+            let result = if started.elapsed() >= deadline {
+                Err(format!("The server was not ready within {} seconds.", deadline.as_secs()))
             } else {
                 check_ready(&client, port, &key).await
             };
-            let mut inner = shared.inner.lock().unwrap();
-            if inner.generation != generation {
-                return;
-            }
             match result {
                 Ok(true) => {
+                    let mut inner = host.shared.inner.lock().unwrap();
                     // Still running: an answer from the port is not enough.
-                    if inner.live.as_mut().is_some_and(|l| l.process.is_running()) {
+                    if current(&inner, generation) && inner.live.as_mut().is_some_and(|l| l.process.is_running()) {
                         inner.phase = Phase::Ready;
                     }
                 }
                 Ok(false) => {}
                 Err(why) => {
-                    finish(&mut inner, Phase::Failed, &why);
-                    let info = inner.info.clone();
-                    drop(inner);
-                    audit(&db, &actor, "start", info.as_ref(), "failed", &why);
+                    host.finish(generation, Phase::Failed, why, &db, &actor, "start").await;
                     return;
                 }
             }
         }
-        drop(shared);
+        drop(host);
         tokio::time::sleep(POLL).await;
     }
 }
 
-/// End the process and keep what it last said.
-fn finish(inner: &mut Inner, phase: Phase, why: &str) {
-    inner.phase = phase;
-    inner.reason = Some(why.to_string());
-    if let Some(mut live) = inner.live.take() {
-        live.process.end();
-        live.tail.settle();
-        inner.output = Some(clean_output(&live.tail.text(), &live.key)).filter(|s| !s.is_empty());
+impl Host {
+    /// End the process of a start that failed or exited, then say so, with
+    /// what it last printed.
+    async fn finish(&self, generation: u64, phase: Phase, why: String, db: &Database, actor: &str, action: &str) {
+        let (live, info) = {
+            let mut inner = self.shared.inner.lock().unwrap();
+            if !current(&inner, generation) {
+                return;
+            }
+            let Some(live) = inner.live.take() else { return };
+            inner.busy += 1;
+            (live, inner.info.clone())
+        };
+        let Live { process, tail, key, .. } = live;
+        let ended = self.end_process(process).await;
+        let output = tokio::task::spawn_blocking(move || {
+            tail.settle();
+            clean_output(&tail.text(), &key)
+        })
+        .await
+        .ok()
+        .filter(|s| !s.is_empty());
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            if current(&inner, generation) {
+                inner.output = output;
+                if ended {
+                    inner.phase = phase;
+                    inner.reason = Some(why.clone());
+                }
+            }
+        }
+        audit(db, actor, action, info.as_ref(), "failed", &why);
     }
 }
 
@@ -570,7 +747,7 @@ async fn status_handler(_: OwnerOnly, Extension(host): Extension<Host>) -> Respo
 async fn options_handler(_: OwnerOnly, State(state): State<AppState>, Extension(host): Extension<Host>) -> Response {
     let (db, data_dir) = (state.db.clone(), state.config.data_dir.clone());
     match tokio::task::spawn_blocking(move || host.options(&db, &data_dir)).await {
-        Ok(Ok((programs, models))) => Json(json!({ "programs": programs, "models": models })).into_response(),
+        Ok(Ok(options)) => Json(options).into_response(),
         _ => error(refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not list programs and models.")),
     }
 }
@@ -596,7 +773,7 @@ async fn restart_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>,
 }
 
 async fn stop_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>, Extension(host): Extension<Host>) -> Response {
-    host.stop(&state.db, &p.label());
+    host.stop(&state.db, &p.label()).await;
     Json(host.status().await).into_response()
 }
 
