@@ -1353,10 +1353,12 @@ fn tree_argv(m: u32) -> Vec<String> {
             "-NoProfile".into(),
             "-NonInteractive".into(),
             "-Command".into(),
-            // (Start-Process fails inside the AppContainer: PowerShell has no
-            // FileSystem drive there.)
+            // .NET calls only: inside the AppContainer Start-Process fails (no
+            // FileSystem drive) and, on Windows Server, New-Object is not
+            // found (module autoload fails).
             format!(
-                "$i = New-Object Diagnostics.ProcessStartInfo 'powershell','-NoProfile -NonInteractive -Command Start-Sleep -Seconds {m}'; $i.UseShellExecute = $false; [Diagnostics.Process]::Start($i) | Out-Null; Start-Sleep -Seconds {m}"
+                "$i = [Diagnostics.ProcessStartInfo]::new('powershell','-NoProfile -NonInteractive -Command Start-Sleep -Seconds {m}'); $i.UseShellExecute = $false; $null = [Diagnostics.Process]::Start($i); [Threading.Thread]::Sleep({ms})",
+                ms = m as u64 * 1000
             ),
         ]
     } else {

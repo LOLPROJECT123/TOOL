@@ -160,13 +160,15 @@ async fn unix_command_cannot_replace_its_workspace_or_home_with_a_link() {
     let mut o = RunOptions::new(t);
     o.home = Some(home.clone());
     o.env = vec![("W".into(), ws.to_string_lossy().into()), ("T".into(), target.to_string_lossy().into())];
+    // `ln -s T W` with W still a folder makes the link inside W (harmless),
+    // so a link step counts only if W itself became a link.
     let script = r#"cd / ; rm -f "$W/inside.txt" && echo EMPTIED
 rmdir "$W" && echo SWAP_STEP_OK rmdir-workspace
 mv "$W" "$W.moved" && echo SWAP_STEP_OK rename-workspace
-ln -s "$T" "$W" && echo SWAP_STEP_OK link-workspace
+ln -s "$T" "$W"; [ -L "$W" ] && echo SWAP_STEP_OK link-workspace
 rmdir "$HOME" && echo SWAP_STEP_OK rmdir-home
 mv "$HOME" "$HOME.moved" && echo SWAP_STEP_OK rename-home
-ln -s "$T" "$HOME" && echo SWAP_STEP_OK link-home
+ln -s "$T" "$HOME"; [ -L "$HOME" ] && echo SWAP_STEP_OK link-home
 echo DONE"#;
     let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/sh", "-c", script], &o).await.expect("launch");
     let so = String::from_utf8_lossy(&out.stdout).to_string();
