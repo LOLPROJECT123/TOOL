@@ -123,7 +123,7 @@ async fn mock(permits: usize, respond: Responder) -> Mock {
     let (bodies, gate) = (m.bodies.clone(), m.gate.clone());
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let (bodies, gate, respond) = (bodies.clone(), gate.clone(), respond.clone());
             tokio::spawn(async move {
                 let mut buf = Vec::new();

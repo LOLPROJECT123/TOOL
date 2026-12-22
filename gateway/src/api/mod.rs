@@ -5545,7 +5545,7 @@ mod security_tests {
         let request = Arc::new(std::sync::Mutex::new(String::new()));
         let (release_bg, closed_bg, request_bg) = (release.clone(), closed_early.clone(), request.clone());
         tokio::spawn(async move {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let mut buf = vec![0u8; 16384];
             let n = sock.read(&mut buf).await.unwrap_or(0);
             *request_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();

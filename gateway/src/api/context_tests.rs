@@ -97,7 +97,7 @@ async fn mock_engine(turns: usize) -> (std::net::SocketAddr, Arc<std::sync::Mute
     let seen_bg = seen.clone();
     tokio::spawn(async move {
         for _ in 0..turns {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let mut buf = Vec::new();
             let mut chunk = vec![0u8; 65536];
             loop {

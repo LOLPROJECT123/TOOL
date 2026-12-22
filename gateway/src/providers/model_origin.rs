@@ -1,0 +1,542 @@
+//! Where does a model really run?
+//!
+//! Ollama can list models that run on another computer: the local daemon
+//! forwards the prompt there. The address TOOL sends to is then this computer
+//! while the model is not, so Local Only, the residency label and the cost
+//! cannot be decided from the address. `check` asks the engine before
+//! anything is sent, and refuses a forwarded model in every privacy class.
+//!
+//! Two signs are used:
+//!   * the `/api/show` answer carries `remote_host` or `remote_model`
+//!     (ollama `api/types.go`; this covers local copies and aliases);
+//!   * the model NAME asks Ollama to forward it (`name:cloud`,
+//!     `name:tag-cloud`). Ollama forwards such a name by itself, on the chat
+//!     routes and on `/api/show`, so it is refused before any request.
+//!     Rule as read in ollama v0.40.25: `internal/modelref/modelref.go`
+//!     (`parseSourceSuffix`) and `server/cloud_proxy.go`.
+//!
+//! Nothing is cached: a model can be replaced under the same name.
+
+use super::{
+    default_local_endpoint, destination, endpoint_http_client, is_local_engine, parse_endpoint, Destination,
+    GenerationRequest,
+};
+use anyhow::{anyhow, Result};
+use serde_json::Value;
+use std::time::Duration;
+
+pub(crate) const FORWARDED: &str = "This Ollama model runs on another company's computer, not on yours. TOOL can't check its cost or keep it private, so nothing was sent. Choose a model that is downloaded to this computer.";
+pub(crate) const UNCHECKED: &str = "TOOL could not check where this model runs, so nothing was sent.";
+pub(crate) const NOT_FOUND: &str =
+    "TOOL could not check where this model runs, so nothing was sent. Ollama did not find this model.";
+
+/// Nothing answers at the engine's address. Nothing was sent, but this is a
+/// failed call (the engine is not running), not a refusal of the model.
+#[derive(Debug)]
+pub struct Unreachable;
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The engine could not be reached, so nothing was sent.")
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+/// `/api/show` carries the license, template and tensor list of a model.
+const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Does Ollama take this name as "run it in the cloud"? The text after the
+/// last ':' decides: `cloud`, or a tag ending in `-cloud` (a '/' after the
+/// colon means it was a registry port, not a tag).
+pub(crate) fn is_forwarded_name(model_id: &str) -> bool {
+    let name = model_id.trim();
+    let Some((_, suffix)) = name.rsplit_once(':') else {
+        return false;
+    };
+    let suffix = suffix.trim().to_lowercase();
+    suffix == "cloud" || (!suffix.contains('/') && suffix.ends_with("-cloud"))
+}
+
+/// Does this `/api/show` answer, or `/api/tags` entry, say the model runs
+/// elsewhere? A value that is present but not text counts as yes.
+pub(crate) fn names_a_remote(answer: &Value) -> bool {
+    ["remote_host", "remote_model"].iter().any(|key| match answer.get(*key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    })
+}
+
+/// `check` for a generation request, with the engine's default address when
+/// the request names none.
+pub async fn check_request(req: &GenerationRequest) -> Result<()> {
+    let base = req
+        .endpoint
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| default_local_endpoint(&req.provider));
+    match base {
+        Some(base) => check(&req.provider, &base, &req.model_id).await,
+        // No address: nothing can be sent.
+        None => Ok(()),
+    }
+}
+
+/// Refuse `model_id` if the engine at `base_url` would not run it itself.
+/// Applies to local engines and `openai_compat` on this computer or the local
+/// network; an internet address is already treated as a third-party API.
+///
+/// `ollama` needs a readable answer. Other labels may name a server that is
+/// not Ollama, which does not know `/api/show`; that server is used as is.
+/// Only the model id is sent, never any prompt text.
+pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()> {
+    if !is_local_engine(provider) && provider != "openai_compat" {
+        return Ok(());
+    }
+    // An address that cannot be read cannot be checked.
+    let parsed = parse_endpoint(base_url).map_err(|_| anyhow!(UNCHECKED))?;
+    if destination(provider, Some(base_url)) == Destination::Internet {
+        return Ok(());
+    }
+    // A percent-encoded path could reach a route this check does not ask.
+    if parsed.path().contains('%') {
+        return Err(anyhow!(UNCHECKED));
+    }
+    let path = parsed.path().trim_end_matches('/');
+    let root = path.strip_suffix("/v1").unwrap_or(path).trim_end_matches('/').to_string();
+    let route = |name: &str| {
+        let mut url = parsed.clone();
+        url.set_path(&format!("{root}{name}"));
+        url
+    };
+    let client = endpoint_http_client(TIMEOUT)?;
+    let ollama = provider == "ollama";
+    // Is the server Ollama? `Ok` only when it clearly is not.
+    let not_ollama = || async {
+        match ask(client.get(route("/api/version"))).await {
+            Answer::Object(v) if v["version"].is_string() => Err(anyhow!(FORWARDED)),
+            Answer::Object(_) | Answer::Other | Answer::Status(401 | 404 | 405 | 501) => Ok(()),
+            _ => Err(anyhow!(UNCHECKED)),
+        }
+    };
+
+    if is_forwarded_name(model_id) {
+        return if ollama { Err(anyhow!(FORWARDED)) } else { not_ollama().await };
+    }
+
+
+    let show = ask(client.post(route("/api/show")).json(&serde_json::json!({ "model": model_id }))).await;
+    match show {
+        Answer::Unreachable => Err(Unreachable.into()),
+        Answer::Object(v) if names_a_remote(&v) => Err(anyhow!(FORWARDED)),
+        Answer::Object(_) => Ok(()),
+        Answer::Status(404) if ollama => Err(anyhow!(NOT_FOUND)),
+        _ if ollama => Err(anyhow!(UNCHECKED)),
+        // The server does not know the route.
+        Answer::Other | Answer::Status(401 | 404 | 405 | 501) => Ok(()),
+        // A timeout, a server error: only a server that is not Ollama goes on.
+        // An Ollama that could not answer about the model is not "forwarded".
+        _ => not_ollama().await.map_err(|_| anyhow!(UNCHECKED)),
+    }
+}
+
+enum Answer {
+    /// 200 with a JSON object.
+    Object(Value),
+    /// 200 with anything else.
+    Other,
+    /// Any other HTTP status.
+    Status(u16),
+    /// No connection could be made.
+    Unreachable,
+    /// No complete answer: timed out, cut off or too large.
+    None,
+}
+
+async fn ask(request: reqwest::RequestBuilder) -> Answer {
+    let mut resp = match request.send().await {
+        Ok(resp) => resp,
+        Err(e) if e.is_connect() => return Answer::Unreachable,
+        Err(_) => return Answer::None,
+    };
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Answer::Status(status);
+    }
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_ANSWER_BYTES => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            _ => return Answer::None,
+        }
+    }
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => Answer::Object(v),
+        _ => Answer::Other,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! Mock engines on loopback only.
+    use super::*;
+    use crate::providers::keychain::MemoryFallbackKeychain;
+    use crate::providers::{generate_completion, start_local_stream, ChatMessage, LocalStreamStart, SecretVault};
+    use crate::spend::Permit;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PROMPT: &str = "PRIVATE-PROMPT-TEXT";
+    const REMOTE: &str = r#"{"remote_model":"m","remote_host":"https://cloud.invalid"}"#;
+    const CHAT: &str = r#"{"choices":[{"message":{"content":"hi"}}]}"#;
+
+    /// `accept` for other tests' mock engines: the "where does this model run"
+    /// request is answered with "a downloaded model" and not handed on, so
+    /// those mocks see only the requests they are about.
+    pub(crate) async fn accept_chat(
+        listener: &tokio::net::TcpListener,
+    ) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        const SHOW: &[u8] = b"POST /api/show ";
+        loop {
+            let (mut sock, addr) = listener.accept().await?;
+            let mut head = [0u8; SHOW.len()];
+            let mut n = sock.peek(&mut head).await?;
+            while n > 0 && n < head.len() && SHOW.starts_with(&head[..n]) {
+                tokio::task::yield_now().await;
+                n = sock.peek(&mut head).await?;
+            }
+            if &head[..n] != SHOW {
+                return Ok((sock, addr));
+            }
+            read_request(&mut sock).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+        }
+    }
+
+    /// (request line without the HTTP version, body), once the body is complete.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if n == 0 || body.len() >= length {
+                    let route = head.lines().next().unwrap_or("").trim_end_matches(" HTTP/1.1").to_string();
+                    return Some((route, body.to_string()));
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+        }
+    }
+
+    pub(crate) enum Reply {
+        Answer(u16, String),
+        /// Never answer (the client times out).
+        Silent,
+    }
+    impl Reply {
+        pub(crate) fn json(status: u16, body: &str) -> Reply {
+            Reply::Answer(status, body.to_string())
+        }
+    }
+
+    pub(crate) struct Engine {
+        base: String,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl Engine {
+        pub(crate) fn v1(&self) -> String {
+            format!("{}/v1", self.base)
+        }
+        /// (request line without the HTTP version, body) of every request.
+        pub(crate) fn requests(&self) -> Vec<(String, String)> {
+            self.seen.lock().unwrap().clone()
+        }
+        pub(crate) fn chats(&self) -> usize {
+            self.requests().iter().filter(|(r, _)| r.ends_with("/chat/completions")).count()
+        }
+    }
+
+    pub(crate) async fn engine(reply: impl Fn(&str, &str) -> Reply + Send + Sync + 'static) -> Engine {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, reply) = (seen.clone(), Arc::new(reply));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (log, reply) = (log.clone(), reply.clone());
+                tokio::spawn(async move {
+                    let Some((route, body)) = read_request(&mut sock).await else { return };
+                    log.lock().unwrap().push((route.clone(), body.clone()));
+                    match reply(&route, &body) {
+                        Reply::Answer(status, body) => {
+                            let head = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            let _ = sock.write_all(body.as_bytes()).await;
+                        }
+                        Reply::Silent => tokio::time::sleep(Duration::from_secs(30)).await,
+                    }
+                });
+            }
+        });
+        Engine { base, seen }
+    }
+
+    /// An engine whose chat route works, with the given `/api/show` and
+    /// `/api/version` answers.
+    async fn with(show: (u16, &str), version: (u16, &str)) -> Engine {
+        let (show, version) = ((show.0, show.1.to_string()), (version.0, version.1.to_string()));
+        engine(move |route, _| match route {
+            "POST /api/show" => Reply::Answer(show.0, show.1.clone()),
+            "GET /api/version" => Reply::Answer(version.0, version.1.clone()),
+            _ => Reply::json(200, CHAT),
+        })
+        .await
+    }
+
+    fn request(provider: &str, base: &str, model: &str, class: &str) -> GenerationRequest {
+        GenerationRequest {
+            provider: provider.into(),
+            model_id: model.into(),
+            endpoint: Some(base.into()),
+            privacy_class: class.into(),
+            explanation_level: "Standard".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: PROMPT.into() }],
+            temperature: 0.0,
+            max_tokens: 16,
+            context_limit: 8192,
+        }
+    }
+
+    /// The non-streamed path. Returns the error, if any, and "was it sent?".
+    async fn complete(req: &GenerationRequest) -> (Option<String>, bool) {
+        let vault = SecretVault::with_backend(Arc::new(MemoryFallbackKeychain::default()));
+        vault.set_key("openai_compat", "test-key".into());
+        let permit = Permit::unmetered_for_test(req);
+        let result = generate_completion(req, &permit, &vault, true, 0.0).await;
+        (result.err().map(|e| e.to_string()), permit.was_sent())
+    }
+
+    async fn stream(req: &GenerationRequest) -> (Option<String>, bool) {
+        let permit = Permit::unmetered_for_test(req);
+        let error = match start_local_stream(req, &permit).await {
+            LocalStreamStart::Sent { .. } => None,
+            LocalStreamStart::Blocked(msg) => Some(msg),
+            LocalStreamStart::Failed(e) => Some(e.to_string()),
+        };
+        (error, permit.was_sent())
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_model_is_refused_in_every_privacy_class() {
+        let mock = with((200, REMOTE), (200, r#"{"version":"0.1"}"#)).await;
+        for class in ["local_only", "fleet", "self_hosted", "api_ok"] {
+            let req = request("ollama", &mock.v1(), "m", class);
+            for (error, sent) in [complete(&req).await, stream(&req).await] {
+                assert_eq!(error.as_deref(), Some(FORWARDED), "{class}");
+                assert!(!sent, "{class}");
+            }
+        }
+        assert_eq!(mock.chats(), 0);
+        for (route, body) in mock.requests() {
+            assert_eq!(route, "POST /api/show");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), serde_json::json!({ "model": "m" }));
+            assert!(!body.contains(PROMPT));
+        }
+    }
+
+    #[tokio::test]
+    async fn either_remote_field_and_every_label_refuses() {
+        for show in [r#"{"remote_model":"m"}"#, r#"{"remote_host":"https://cloud.invalid"}"#, r#"{"remote_host":7}"#] {
+            for provider in ["ollama", "openai_compat", "lmstudio", "llamacpp"] {
+                let mock = with((200, show), (404, "")).await;
+                let req = request(provider, &mock.v1(), "m", "api_ok");
+                let (error, sent) = complete(&req).await;
+                assert_eq!(error.as_deref(), Some(FORWARDED), "{provider} {show}");
+                assert!(!sent);
+                if is_local_engine(provider) {
+                    assert_eq!(stream(&req).await, (Some(FORWARDED.to_string()), false), "{provider} {show}");
+                }
+                assert_eq!(mock.chats(), 0, "{provider} {show}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_ollama_model_works_on_both_paths() {
+        let mock = with((200, r#"{"remote_host":"","details":{}}"#), (404, "")).await;
+        let req = request("ollama", &mock.v1(), "cloudy:7b", "local_only");
+        assert_eq!(complete(&req).await, (None, true));
+        assert_eq!(stream(&req).await, (None, true));
+        assert_eq!(mock.chats(), 2);
+    }
+
+    #[tokio::test]
+    async fn servers_that_are_not_ollama_keep_working() {
+        for show in [
+            (404, "not found"),
+            (405, ""),
+            (401, r#"{"error":"key"}"#),
+            (501, ""),
+            (200, "hello"),
+            (200, "{broken"),
+            (200, r#"{"error":"Unexpected endpoint"}"#),
+            // Unclear, so `/api/version` decides.
+            (500, "loading"),
+            (403, ""),
+        ] {
+            for provider in ["lmstudio", "llamacpp", "vllm"] {
+                let mock = with(show, (404, "")).await;
+                let req = request(provider, &mock.v1(), "m", "local_only");
+                assert_eq!(complete(&req).await, (None, true), "{provider} {show:?}");
+                assert_eq!(stream(&req).await, (None, true), "{provider} {show:?}");
+                assert_eq!(mock.chats(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_needs_a_readable_answer() {
+        let huge = format!(r#"{{"license":"{}"}}"#, "x".repeat(MAX_ANSWER_BYTES));
+        for (show, message) in [
+            ((500, "{}"), UNCHECKED),
+            ((401, "{}"), UNCHECKED),
+            ((307, "{}"), UNCHECKED),
+            ((200, "{broken"), UNCHECKED),
+            ((200, "[]"), UNCHECKED),
+            ((200, huge.as_str()), UNCHECKED),
+            ((404, r#"{"error":"not found"}"#), NOT_FOUND),
+        ] {
+            let mock = with(show, (404, "")).await;
+            let req = request("ollama", &mock.v1(), "m", "api_ok");
+            assert_eq!(complete(&req).await, (Some(message.to_string()), false), "{}", show.0);
+            assert_eq!(stream(&req).await, (Some(message.to_string()), false), "{}", show.0);
+            assert_eq!(mock.chats(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_does_not_answer_refuses() {
+        let mock = engine(|_, _| Reply::Silent).await;
+        for provider in ["ollama", "llamacpp"] {
+            let req = request(provider, &mock.v1(), "m", "api_ok");
+            assert_eq!(complete(&req).await, (Some(UNCHECKED.to_string()), false), "{provider}");
+        }
+        assert_eq!(mock.chats(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_is_not_running_is_a_failed_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        for provider in ["ollama", "llamacpp"] {
+            let req = request(provider, &base, "m", "local_only");
+            let failed = (Some(Unreachable.to_string()), true);
+            assert_eq!(complete(&req).await, failed, "{provider}");
+            assert_eq!(stream(&req).await, failed, "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclear_answer_from_ollama_refuses_under_any_label() {
+        for version in [(200, r#"{"version":"0.1"}"#), (500, ""), (403, "")] {
+            let mock = with((500, ""), version).await;
+            let req = request("lmstudio", &mock.v1(), "m", "api_ok");
+            assert_eq!(complete(&req).await, (Some(UNCHECKED.to_string()), false), "{version:?}");
+            assert_eq!(mock.chats(), 0);
+        }
+    }
+
+    #[test]
+    fn names_that_ask_ollama_to_forward() {
+        for name in [
+            "m:cloud",
+            "m:CLOUD",
+            " m:Cloud ",
+            "m: cloud ",
+            "gpt-oss:120b-cloud",
+            "gpt-oss:120B-Cloud",
+            "library/m:cloud",
+            "registry.example.com:5000/ns/m:8b-cloud",
+        ] {
+            assert!(is_forwarded_name(name), "{name}");
+        }
+        for name in [
+            "cloudy:7b",
+            "cloud",
+            "m-cloud",
+            "cloud/m:7b",
+            "m:cloud-7b",
+            "m:local",
+            "m:latest",
+            "host:5000/m-cloud",
+        ] {
+            assert!(!is_forwarded_name(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_name_is_refused_before_any_request() {
+        for name in ["m:cloud", "M:CLOUD", "m:8b-cloud", "ns/m:cloud"] {
+            let mock = with((200, "{}"), (404, "")).await;
+            let req = request("ollama", &mock.v1(), name, "api_ok");
+            assert_eq!(complete(&req).await, (Some(FORWARDED.to_string()), false), "{name}");
+            assert_eq!(stream(&req).await, (Some(FORWARDED.to_string()), false), "{name}");
+            assert!(mock.requests().is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_name_under_another_label_depends_on_the_server() {
+        for (version, error) in [
+            ((200, r#"{"version":"0.1"}"#), Some(FORWARDED)),
+            ((500, ""), Some(UNCHECKED)),
+            ((404, ""), None),
+            ((401, ""), None),
+            ((200, "hello"), None),
+            ((200, r#"{"error":"x"}"#), None),
+        ] {
+            let mock = with((200, "{}"), version).await;
+            let req = request("vllm", &mock.v1(), "m:cloud", "api_ok");
+            let got = complete(&req).await;
+            assert_eq!(got, (error.map(str::to_string), error.is_none()), "{version:?}");
+            assert_eq!(mock.chats(), usize::from(error.is_none()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_route_is_asked_at_the_server_root_only_for_local_addresses() {
+        let mock = with((200, REMOTE), (404, "")).await;
+        for base in [mock.base.clone(), mock.v1(), format!("{}/v1/", mock.base), format!("{}/v1/.", mock.base)] {
+            assert!(check("ollama", &base, "m").await.is_err());
+        }
+        assert!(mock.requests().iter().all(|(r, _)| r == "POST /api/show"));
+        let behind_a_path = format!("{}/ollama/v1", mock.base);
+        // (This mock answers that path like any other route: nothing remote.)
+        assert!(check("ollama", &behind_a_path, "m").await.is_ok());
+        assert_eq!(mock.requests().last().unwrap().0, "POST /ollama/api/show");
+        // Encoded paths and unreadable addresses cannot be checked.
+        for base in [format!("{}/%76%31", mock.base), format!("{}/v1?x", mock.base)] {
+            assert_eq!(check("openai_compat", &base, "m").await.unwrap_err().to_string(), UNCHECKED);
+        }
+        // Not a local engine, or an internet address: already billed as such.
+        assert!(check("openai_compat", "https://api.example.com/v1", "m:cloud").await.is_ok());
+        assert!(check("openai", &mock.v1(), "m").await.is_ok());
+    }
+}

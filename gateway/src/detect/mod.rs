@@ -3,6 +3,7 @@ pub mod fit;
 #[cfg(test)]
 mod probe_tests;
 
+use crate::providers::model_origin;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -715,31 +716,10 @@ async fn detect_runtimes_and_models(
         });
         if let Ok(tags_resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
             if let Ok(tags_json) = tags_resp.json::<serde_json::Value>().await {
-                if let Some(arr) = tags_json["models"].as_array() {
-                    for m in arr {
-                        let name = m["name"].as_str().unwrap_or("unknown").to_string();
-                        let size_gb = m["size"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0);
-                        let quant = m["details"]["quantization_level"]
-                            .as_str()
-                            .unwrap_or("Q4_K_M")
-                            .to_string();
-                        let params_b = parse_params_b(
-                            m["details"]["parameter_size"].as_str().unwrap_or(&name),
-                            size_gb,
-                        );
-                        models.push(DetectedLocalModel {
-                            id: format!("ollama:{}", name),
-                            name: name.clone(),
-                            source_runtime: "ollama".into(),
-                            format: "Ollama/GGUF".into(),
-                            quant,
-                            size_gb: round2(size_gb),
-                            est_params_b: params_b,
-                            path_or_ref: name,
-                            license_hint: "Check model card".into(),
-                            endpoint: Some("http://127.0.0.1:11434/v1".into()),
-                        });
-                    }
+                let (found, elsewhere) = ollama_local_models(&tags_json);
+                models.extend(found);
+                if let (Some(note), Some(rt)) = (elsewhere_note(elsewhere), runtimes.last_mut()) {
+                    rt.note = format!("{} {}", rt.note, note);
                 }
             }
         }
@@ -916,6 +896,50 @@ async fn detect_runtimes_and_models(
     (runtimes, models)
 }
 
+/// The models in Ollama's `/api/tags` answer that run on this computer, and
+/// how many it lists that run elsewhere (those are not local models).
+fn ollama_local_models(tags: &serde_json::Value) -> (Vec<DetectedLocalModel>, usize) {
+    let mut models = Vec::new();
+    let mut elsewhere = 0;
+    for m in tags["models"].as_array().into_iter().flatten() {
+        let name = m["name"].as_str().unwrap_or("unknown").to_string();
+        if model_origin::names_a_remote(m) || model_origin::is_forwarded_name(&name) {
+            elsewhere += 1;
+            continue;
+        }
+        let size_gb = m["size"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0);
+        let quant = m["details"]["quantization_level"]
+            .as_str()
+            .unwrap_or("Q4_K_M")
+            .to_string();
+        let params_b = parse_params_b(
+            m["details"]["parameter_size"].as_str().unwrap_or(&name),
+            size_gb,
+        );
+        models.push(DetectedLocalModel {
+            id: format!("ollama:{}", name),
+            name: name.clone(),
+            source_runtime: "ollama".into(),
+            format: "Ollama/GGUF".into(),
+            quant,
+            size_gb: round2(size_gb),
+            est_params_b: params_b,
+            path_or_ref: name,
+            license_hint: "Check model card".into(),
+            endpoint: Some("http://127.0.0.1:11434/v1".into()),
+        });
+    }
+    (models, elsewhere)
+}
+
+fn elsewhere_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 Ollama model runs elsewhere and isn't listed as local.".into()),
+        n => Some(format!("{n} Ollama models run elsewhere and aren't listed as local.")),
+    }
+}
+
 fn scan_model_dirs(model_dir: &Path, models: &mut Vec<DetectedLocalModel>) {
     let mut scan_dirs: Vec<(PathBuf, &str)> = vec![(model_dir.to_path_buf(), "llamacpp_dir")];
     if let Some(home) = dirs::home_dir() {
@@ -1063,4 +1087,26 @@ pub fn parse_params_b(name: &str, size_gb: f64) -> f64 {
 
 pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod ollama_tags_tests {
+    use super::*;
+
+    #[test]
+    fn models_that_run_elsewhere_are_not_listed_as_local() {
+        let tags = serde_json::json!({ "models": [
+            { "name": "llama3:8b", "size": 1024, "remote_host": "" },
+            { "name": "a:latest", "remote_model": "a" },
+            { "name": "b:latest", "remote_host": "https://cloud.invalid" },
+            { "name": "c:120b-cloud" },
+            { "name": "cloudy:7b" },
+        ]});
+        let (models, elsewhere) = ollama_local_models(&tags);
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["llama3:8b", "cloudy:7b"]);
+        assert_eq!(elsewhere, 3);
+        assert_eq!(elsewhere_note(0), None);
+        assert_eq!(elsewhere_note(3).unwrap(), "3 Ollama models run elsewhere and aren't listed as local.");
+    }
 }
