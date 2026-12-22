@@ -195,8 +195,11 @@ pub struct Imported {
     pub version_id: String,
     pub name: String,
     pub content_sha256: String,
-    /// True when identical content from the same source was already there.
+    /// True when the same commit and content from the same source was
+    /// already there.
     pub existing: bool,
+    /// True when a copy with this content was rejected before.
+    pub earlier_rejected: bool,
 }
 
 pub fn import(
@@ -208,16 +211,29 @@ pub fn import(
 ) -> Result<Imported, Refusal> {
     let name = snap.front.name.as_str();
     write(db, |c| {
+        // A rejected version is never handed back: importing it again makes
+        // a new candidate.
         let existing: Option<String> = c
             .query_row(
                 "SELECT id FROM skill_pack_versions WHERE name = ?1 AND content_sha256 = ?2 AND source_repo = ?3
-                 AND source_path = ?4 AND license_basis = ?5 AND scan_version = ?6",
-                params![name, content_sha256, snap.source_repo, snap.source_path, report.license_basis, scan::SCAN_VERSION],
+                 AND source_path = ?4 AND license_basis = ?5 AND scan_version = ?6 AND commit_sha = ?7
+                 AND state != 'rejected'",
+                params![name, content_sha256, snap.source_repo, snap.source_path, report.license_basis, scan::SCAN_VERSION, snap.commit],
                 |r| r.get(0),
             )
             .optional()?;
+        let earlier_rejected = c
+            .prepare("SELECT 1 FROM skill_pack_versions WHERE name = ?1 AND content_sha256 = ?2 AND state = 'rejected'")?
+            .exists(params![name, content_sha256])?;
+        let done = |version_id: String, existing: bool| Imported {
+            version_id,
+            name: name.into(),
+            content_sha256: content_sha256.clone(),
+            existing,
+            earlier_rejected,
+        };
         if let Some(version_id) = existing {
-            return Ok(Imported { version_id, name: name.into(), content_sha256: content_sha256.clone(), existing: true });
+            return Ok(done(version_id, true));
         }
         let known: bool = c.prepare("SELECT 1 FROM skill_packs WHERE name = ?1")?.exists(params![name])?;
         if !known {
@@ -253,7 +269,8 @@ pub fn import(
                 line: 0,
                 message: "This comes from a different repository or folder than the previous version with this name.".into(),
             });
-            scan::finish(&mut findings);
+            // Fixed text, so no redaction is needed under the lock.
+            scan::order(&mut findings);
         }
         let findings_json = serde_json::to_string(&findings).map_err(|e| Refusal::Internal(e.to_string()))?;
         let blocked = findings.iter().any(|f| f.severity == Severity::Block);
@@ -289,7 +306,7 @@ pub fn import(
                 params![id, f.path, sha256_hex(f.body.as_bytes()), f.body.len() as i64, f.body],
             )?;
         }
-        Ok(Imported { version_id: id, name: name.into(), content_sha256: content_sha256.clone(), existing: false })
+        Ok(done(id, false))
     })
 }
 
@@ -405,7 +422,7 @@ pub fn decide(
         if v.content_sha256 != shown_content_sha256 || v.findings_sha256 != shown_findings_sha256 {
             return Err(Refusal::Conflict("This is not the text that was shown. Open the version again.".into()));
         }
-        if approve && v.blocked {
+        if approve && blocked_by_findings(c, id)? {
             return Err(Refusal::Conflict("This version is blocked. It can only be rejected.".into()));
         }
         if approve && !files_match(&files(c, id)?, &v.content_sha256) {
@@ -424,37 +441,82 @@ pub fn decide(
     })
 }
 
+/// Whether a stored version is blocked, worked out from its findings and not
+/// from the `blocked` column. Findings that do not match their hash or cannot
+/// be read count as blocked.
+fn blocked_by_findings(c: &Connection, version_id: &str) -> Result<bool, Refusal> {
+    let (json, sha256): (String, String) = c.query_row(
+        "SELECT findings_json, findings_sha256 FROM skill_pack_versions WHERE id = ?1",
+        params![version_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if sha256_hex(json.as_bytes()) != sha256 {
+        return Ok(true);
+    }
+    Ok(serde_json::from_str::<Vec<Finding>>(&json)
+        .map_or(true, |list| list.iter().any(|f| f.severity == Severity::Block)))
+}
+
+fn usable(c: &Connection, v: &VersionRow, name: &str) -> Result<(), Refusal> {
+    if blocked_by_findings(c, &v.id)? {
+        return Err(Refusal::Conflict("This version is blocked and cannot be used.".into()));
+    }
+    if v.name != name {
+        return Err(Refusal::Conflict("That version belongs to a different skill.".into()));
+    }
+    if v.state != "approved" {
+        return Err(Refusal::Conflict("Only an approved version can be used.".into()));
+    }
+    Ok(())
+}
+
+/// Re-hash and re-scan a version before it is switched to. The database lock
+/// is held only to read it. Returns the content hash that was checked.
+pub fn verify_for_activation(db: &Database, name: &str, version_id: &str) -> Result<String, Refusal> {
+    let (v, stored) = read(db, |c| {
+        let v = version(c, version_id)?;
+        usable(c, &v, name)?;
+        Ok((v, files(c, version_id)?))
+    })?;
+    if !files_match(&stored, &v.content_sha256) {
+        return Err(Refusal::Conflict("The stored files no longer match their hash. This version cannot be used.".into()));
+    }
+    let skill_md = stored
+        .iter()
+        .find(|f| f.path == "SKILL.md")
+        .ok_or_else(|| Refusal::Conflict("This version has no SKILL.md.".into()))?;
+    let (front, _) = source::front_matter(&skill_md.body).map_err(Refusal::Conflict)?;
+    // The executable bit is not stored; it only affects a warning.
+    let as_read: Vec<SkillFile> = stored
+        .iter()
+        .map(|f| SkillFile { path: f.path.clone(), body: f.body.clone(), executable: false })
+        .collect();
+    if scan::scan(&as_read, &front, v.license_basis == scan::OWN_WORK_BASIS).blocked() {
+        return Err(Refusal::Conflict("This version does not pass the current checks. Import it again to see why.".into()));
+    }
+    Ok(v.content_sha256)
+}
+
+/// Switch to a version `verify_for_activation` passed, after checking in the
+/// same transaction that it is still the approved version that was checked.
+pub fn switch_to(db: &Database, name: &str, version_id: &str, checked_sha256: &str) -> Result<(), Refusal> {
+    write(db, |c| {
+        let v = version(c, version_id)?;
+        usable(c, &v, name)?;
+        if v.content_sha256 != checked_sha256 {
+            return Err(Refusal::Conflict("This version changed while it was being checked. Try again.".into()));
+        }
+        c.execute("UPDATE skill_packs SET active_version_id = ?1 WHERE name = ?2", params![version_id, name])?;
+        Ok(())
+    })
+}
+
 /// Make an approved version the one used. Also how a version is rolled back.
 /// Returns its content hash.
 pub fn activate(db: &Database, name: &str, version_id: &str) -> Result<String, Refusal> {
-    write(db, |c| {
-        let v = version(c, version_id)?;
-        if v.name != name {
-            return Err(Refusal::Conflict("That version belongs to a different skill.".into()));
-        }
-        if v.state != "approved" {
-            return Err(Refusal::Conflict("Only an approved version can be used.".into()));
-        }
-        let stored = files(c, version_id)?;
-        if !files_match(&stored, &v.content_sha256) {
-            return Err(Refusal::Conflict("The stored files no longer match their hash. This version cannot be used.".into()));
-        }
-        let skill_md = stored
-            .iter()
-            .find(|f| f.path == "SKILL.md")
-            .ok_or_else(|| Refusal::Conflict("This version has no SKILL.md.".into()))?;
-        let (front, _) = source::front_matter(&skill_md.body).map_err(Refusal::Conflict)?;
-        // The executable bit is not stored; it only affects a warning.
-        let as_read: Vec<SkillFile> = stored
-            .iter()
-            .map(|f| SkillFile { path: f.path.clone(), body: f.body.clone(), executable: false })
-            .collect();
-        if scan::scan(&as_read, &front, v.license_basis == scan::OWN_WORK_BASIS).blocked() {
-            return Err(Refusal::Conflict("This version does not pass the current checks. Import it again to see why.".into()));
-        }
-        c.execute("UPDATE skill_packs SET active_version_id = ?1 WHERE name = ?2", params![version_id, name])?;
-        Ok(v.content_sha256)
-    })
+    let checked = verify_for_activation(db, name, version_id)?;
+    switch_to(db, name, version_id, &checked)?;
+    Ok(checked)
 }
 
 pub fn disable(db: &Database, name: &str) -> Result<(), Refusal> {
@@ -462,8 +524,9 @@ pub fn disable(db: &Database, name: &str) -> Result<(), Refusal> {
         if c.execute("UPDATE skill_packs SET active_version_id = NULL WHERE name = ?1", params![name])? != 1 {
             return Err(Refusal::NotFound("No skill has this name.".into()));
         }
-        // "Used last time" would be stale from here on.
-        c.execute("UPDATE skill_pack_sessions SET last_result = NULL, last_at = NULL WHERE name = ?1", params![name])?;
+        // Every chat's switch goes too, so turning a version on again does
+        // not silently bring it back in old chats.
+        c.execute("DELETE FROM skill_pack_sessions WHERE name = ?1", params![name])?;
         Ok(())
     })
 }
@@ -503,7 +566,15 @@ pub fn lock(db: &Database) -> Result<Lockfile, Refusal> {
         let mut skills = Vec::new();
         for id in active {
             let v = version(c, &id)?;
-            let files = files(c, &id)?.into_iter().map(|f| LockedFile { path: f.path, sha256: f.sha256 }).collect();
+            let stored = files(c, &id)?;
+            // Never a lockfile, or part of one, over data that has changed.
+            if stored.iter().any(|f| sha256_hex(f.body.as_bytes()) != f.sha256) || !files_match(&stored, &v.content_sha256) {
+                return Err(Refusal::Conflict(format!(
+                    "The stored files of the skill \"{}\" no longer match their hashes, so no lockfile was made.",
+                    v.name
+                )));
+            }
+            let files = stored.into_iter().map(|f| LockedFile { path: f.path, sha256: f.sha256 }).collect();
             skills.push(LockedSkill {
                 name: v.name,
                 source_repo: v.source_repo,
@@ -518,12 +589,45 @@ pub fn lock(db: &Database) -> Result<Lockfile, Refusal> {
     })
 }
 
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Refuse a lockfile that names something twice or holds a malformed value.
+fn check_lock_shape(wanted: &Lockfile) -> Result<(), Refusal> {
+    let bad = |m: &str| Err(Refusal::Bad(m.to_string()));
+    let mut names = std::collections::HashSet::new();
+    for s in &wanted.skills {
+        if !names.insert(s.name.as_str()) {
+            return bad("The lockfile names a skill twice.");
+        }
+        if !source::is_commit_id(&s.commit) {
+            return bad("The lockfile has a commit that is not a full commit id.");
+        }
+        let mut paths = std::collections::HashSet::new();
+        if !s.files.iter().all(|f| paths.insert(f.path.as_str())) {
+            return bad("The lockfile names a file twice in one skill.");
+        }
+        if !is_sha256(&s.content_sha256) || !s.files.iter().all(|f| is_sha256(&f.sha256)) {
+            return bad("The lockfile has a malformed hash.");
+        }
+    }
+    Ok(())
+}
+
 /// Compare a lockfile with what is active. Changes nothing.
 pub fn check_lock(db: &Database, wanted: &Lockfile) -> Result<Value, Refusal> {
     if wanted.lockfile_version != 1 {
         return Err(Refusal::Bad("Only lockfile_version 1 is understood.".into()));
     }
+    check_lock_shape(wanted)?;
     let have = lock(db)?;
+    // Everything must be equal; only the order of the file list may differ.
+    let same = |a: &LockedSkill, b: &LockedSkill| {
+        let mut b = b.clone();
+        b.files.sort_by(|x, y| x.path.cmp(&y.path));
+        *a == b
+    };
     let find = |list: &[LockedSkill], name: &str| list.iter().find(|s| s.name == name).cloned();
     let missing: Vec<&str> =
         wanted.skills.iter().filter(|w| find(&have.skills, &w.name).is_none()).map(|w| w.name.as_str()).collect();
@@ -532,7 +636,7 @@ pub fn check_lock(db: &Database, wanted: &Lockfile) -> Result<Value, Refusal> {
     let changed: Vec<&str> = wanted
         .skills
         .iter()
-        .filter(|w| find(&have.skills, &w.name).is_some_and(|h| h != **w))
+        .filter(|w| find(&have.skills, &w.name).is_some_and(|h| !same(&h, w)))
         .map(|w| w.name.as_str())
         .collect();
     let matches = missing.is_empty() && extra.is_empty() && changed.is_empty();

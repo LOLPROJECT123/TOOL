@@ -69,9 +69,9 @@ const STATE_LABEL: Record<VersionSummary['state'], string> = {
 };
 
 const LAST_RESULT: Record<string, string> = {
-  used: 'Sent with the last message.',
-  left_out_budget: 'Left out of the last message: it did not fit. A skill is sent whole or not at all.',
-  left_out_changed: 'Left out of the last message: the stored files changed since you approved them.',
+  used: 'Included when the last message was prepared.',
+  left_out_budget: 'Left out when the last message was prepared: it did not fit. A skill is sent whole or not at all.',
+  left_out_changed: 'Left out when the last message was prepared: the stored files changed since you approved them.',
 };
 
 async function errorText(res: Response): Promise<string> {
@@ -164,12 +164,15 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
       if (!res.ok) setError(await errorText(res));
       else {
         const d = await res.json();
-        setNotice(d.existing ? 'You already have exactly this version.' : 'Imported. Read it below before approving.');
+        const said = d.existing ? 'You already have exactly this version.' : 'Imported. Read it below before approving.';
+        setNotice(d.earlier_rejected ? `${said} You rejected an earlier copy of this text.` : said);
         await show(d.version_id);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      // "I wrote this" is said about one import only.
+      setForm((f) => ({ ...f, own_work: false }));
       setBusy(false);
       await load();
     }
@@ -295,6 +298,7 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
               Turn off
             </button>
           )}
+          {d.active && <span style={small}>Turning off also switches it off in every chat.</span>}
         </div>
       </div>
     );
@@ -320,17 +324,17 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
         <input
           placeholder="Git folder in your workspace, e.g. my-skills"
           value={form.repo_path}
-          onChange={(e) => setForm({ ...form, repo_path: e.target.value })}
+          onChange={(e) => setForm({ ...form, repo_path: e.target.value, own_work: false })}
         />
         <input
           placeholder="Exact commit (full id, not a branch or tag)"
           value={form.commit}
-          onChange={(e) => setForm({ ...form, commit: e.target.value })}
+          onChange={(e) => setForm({ ...form, commit: e.target.value, own_work: false })}
         />
         <input
           placeholder="Skill folder inside it (leave empty for the top folder)"
           value={form.path}
-          onChange={(e) => setForm({ ...form, path: e.target.value })}
+          onChange={(e) => setForm({ ...form, path: e.target.value, own_work: false })}
         />
         <label>
           <input type="checkbox" checked={form.own_work} onChange={(e) => setForm({ ...form, own_work: e.target.checked })} />{' '}

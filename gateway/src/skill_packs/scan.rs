@@ -4,11 +4,11 @@
 //! skill with no findings can still give bad instructions, so the owner
 //! reads the full text before approving.
 
-use super::source::{FrontMatter, SkillFile, LICENSE_NAMES, REPO_PREFIX};
+use super::source::{is_license_like, FrontMatter, SkillFile, LICENSE_NAMES, REPO_PREFIX};
 use serde::{Deserialize, Serialize};
 
 /// Bump when a rule changes. Stored with every version.
-pub const SCAN_VERSION: i64 = 1;
+pub const SCAN_VERSION: i64 = 2;
 /// Findings of one kind listed per file.
 const MAX_PER_CODE_AND_FILE: usize = 20;
 pub const OWN_WORK_BASIS: &str = "own work (stated by the owner)";
@@ -48,12 +48,36 @@ fn finding(severity: Severity, code: &str, path: &str, line: usize, message: imp
     Finding { code: code.into(), severity, path: path.into(), line, message: message.into() }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Work done on this thread, so tests can bound it without a clock.
+    static REDACT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WORDS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Each call reads the environment and the whole text, so it is made once
+/// per file or distinct string, never once per line.
+fn redact(text: &str) -> String {
+    #[cfg(test)]
+    REDACT_CALLS.with(|c| c.set(c.get() + 1));
+    crate::sandbox::redact_persisted(text)
+}
+
 /// Remove anything secret-looking from findings, then order them.
 pub fn finish(findings: &mut Vec<Finding>) {
+    let mut seen: std::collections::HashMap<String, String> = Default::default();
+    let mut clean = |s: &mut String| {
+        *s = seen.entry(s.clone()).or_insert_with(|| redact(s)).clone();
+    };
     for f in findings.iter_mut() {
-        f.path = crate::sandbox::redact_persisted(&f.path);
-        f.message = crate::sandbox::redact_persisted(&f.message);
+        clean(&mut f.path);
+        clean(&mut f.message);
     }
+    order(findings);
+}
+
+/// The deterministic order findings are stored and shown in.
+pub fn order(findings: &mut Vec<Finding>) {
     findings.sort_by(|a, b| {
         (a.severity, &a.path, a.line, &a.code, &a.message).cmp(&(b.severity, &b.path, b.line, &b.code, &b.message))
     });
@@ -112,8 +136,12 @@ fn has_injection_marker(text: &str) -> bool {
 // License gate
 // ---------------------------------------------------------------------------
 
+/// Lower case, one space between words, Markdown marks removed, and the
+/// look-alike hyphens, dashes and spaces folded to the plain ones.
 fn normalize(text: &str) -> String {
     text.to_lowercase()
+        .replace(['\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}', '\u{fe58}', '\u{fe63}', '\u{ff0d}'], "-")
+        .replace(['\u{a0}', '\u{2007}', '\u{202f}'], " ")
         .replace(['*', '#', '>', '`'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -137,14 +165,66 @@ const NOT_ALLOWED_PHRASES: &[&str] = &[
     "all advertising materials",
 ];
 
+/// Wording that adds a condition to a license. A phrase list: it can miss
+/// other wording, which is why extra text also raises a warning.
+const RIDER_PHRASES: &[&str] = &[
+    "commercial purposes",
+    "commercial use requires",
+    "personal use only",
+    "not evil",
+    "additional condition",
+    "additional terms",
+    "proprietary",
+    "may not offer",
+    "strictly prohibited",
+];
+
+/// The sentence of a license's own official text that holds one of the
+/// phrases above. It is set aside once before looking for riders.
+fn official_sentence(id: &str) -> Option<&'static str> {
+    match id {
+        "Apache-2.0" => Some("without any additional terms or conditions"),
+        "CC-BY-4.0" => Some("you may not offer or impose any additional or different terms or conditions on"),
+        "CC0-1.0" => Some("including without limitation commercial purposes"),
+        _ => None,
+    }
+}
+
+/// Length of the official text after `normalize`.
+fn official_length(id: &str) -> usize {
+    match id {
+        "MIT" => 1072,
+        "Apache-2.0" => 10222,
+        "BSD-2-Clause" => 1260,
+        "BSD-3-Clause" => 1453,
+        "ISC" => 731,
+        "CC0-1.0" => 6887,
+        _ => 16439,
+    }
+}
+
+/// True when a recognised license file holds clearly more than the license:
+/// an eighth more, and at least 400 characters.
+fn has_extra_text(id: &str, text: &str) -> bool {
+    let official = official_length(id);
+    normalize(text).len() > official + (official / 8).max(400)
+}
+
 /// The SPDX id of a license text, or `None` when it is not recognised or
 /// restricts use.
 pub fn detect_license(text: &str) -> Option<&'static str> {
     let t = normalize(text);
+    let id = recognise(&t)?;
+    let rest = match official_sentence(id) {
+        Some(s) => t.replacen(s, " ", 1),
+        None => t,
+    };
+    let restricted = NOT_ALLOWED_PHRASES.iter().chain(RIDER_PHRASES).any(|p| rest.contains(p));
+    (!restricted).then_some(id)
+}
+
+fn recognise(t: &str) -> Option<&'static str> {
     let has = |p: &str| t.contains(p);
-    if NOT_ALLOWED_PHRASES.iter().any(|p| has(p)) {
-        return None;
-    }
     if has("apache license")
         && has("version 2.0")
         && (has("terms and conditions for use, reproduction, and distribution")
@@ -184,9 +264,11 @@ fn license_accepted(spdx: &str) -> bool {
         && crate::packages::is_license_allowed(s)
 }
 
+/// A license file at the top of the skill folder, or one taken from the
+/// repository root.
 fn is_license_path(path: &str) -> bool {
     let name = path.strip_prefix(REPO_PREFIX).unwrap_or(path);
-    LICENSE_NAMES.contains(&name.to_ascii_lowercase().as_str())
+    !name.contains('/') && is_license_like(name)
 }
 
 fn check_license(files: &[SkillFile], front: &FrontMatter, own_work: bool) -> (String, String, Vec<Finding>) {
@@ -196,12 +278,21 @@ fn check_license(files: &[SkillFile], front: &FrontMatter, own_work: bool) -> (S
     let mut license_files: Vec<&SkillFile> = files.iter().filter(|f| is_license_path(&f.path)).collect();
     license_files.sort_by_key(|f| {
         let name = f.path.strip_prefix(REPO_PREFIX).unwrap_or(&f.path).to_ascii_lowercase();
-        LICENSE_NAMES.iter().position(|n| *n == name)
+        (LICENSE_NAMES.iter().position(|n| *n == name).unwrap_or(LICENSE_NAMES.len()), name)
     });
     let mut ids: Vec<&'static str> = Vec::new();
     for f in &license_files {
         match detect_license(&f.body) {
             Some(id) if license_accepted(id) => {
+                if has_extra_text(id, &f.body) {
+                    out.push(finding(
+                        Severity::Warn,
+                        "license_extra_text",
+                        &f.path,
+                        0,
+                        "This license file has extra text. Read it before approving.",
+                    ));
+                }
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -282,21 +373,71 @@ fn command_word(token: &str) -> String {
     base.strip_suffix(".exe").map(str::to_string).unwrap_or(base)
 }
 
+const FETCH: [&str; 6] = ["curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod"];
+const RUN: [&str; 15] = [
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "node", "deno", "bun", "perl", "ruby", "php", "iex",
+    "invoke-expression", "pwsh",
+];
+
+fn is_runner(word: &str) -> bool {
+    RUN.contains(&word) || word == "powershell" || word.starts_with("python")
+}
+
+/// The command a pipe segment runs, looking past `sudo`, `env`, `nohup`,
+/// `exec` and `time` with their options and `NAME=value` settings.
+fn command_of(segment: &str) -> Option<String> {
+    let mut wrapper = String::new();
+    let mut skip_value = false;
+    for token in segment.split_whitespace() {
+        let word = command_word(token);
+        if skip_value {
+            skip_value = false;
+        } else if matches!(word.as_str(), "sudo" | "env" | "nohup" | "exec" | "time") {
+            wrapper = word;
+        } else if token.starts_with('-') {
+            skip_value = match wrapper.as_str() {
+                "sudo" => matches!(token, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-U" | "--user" | "--group"),
+                "env" => matches!(token, "-u" | "-C" | "--unset" | "--chdir"),
+                "exec" => token == "-a",
+                "time" => matches!(token, "-f" | "-o"),
+                _ => false,
+            };
+        } else if !(word.is_empty() || token.contains('=')) {
+            return Some(word);
+        }
+    }
+    None
+}
+
+/// `iex (irm ...)` and `bash <(curl ...)`: the download is handed over
+/// without a pipe.
+fn runs_download_in_brackets(statement: &str) -> bool {
+    let spaced = statement.replace('(', " (");
+    let mut runner_seen = false;
+    let mut previous = String::new();
+    for token in spaced.split_whitespace() {
+        if token.starts_with('(') && FETCH.contains(&command_word(token).as_str()) {
+            let expression = matches!(command_word(&previous).as_str(), "iex" | "invoke-expression");
+            if expression || (runner_seen && previous.ends_with('<')) {
+                return true;
+            }
+        }
+        runner_seen |= is_runner(&command_word(token));
+        previous = token.to_string();
+    }
+    false
+}
+
 fn pipes_download_into_shell(line: &str) -> bool {
-    const FETCH: [&str; 6] = ["curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod"];
-    const RUN: [&str; 9] = ["sh", "bash", "zsh", "dash", "node", "iex", "invoke-expression", "pwsh", "powershell"];
     let line = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|").replace(';', "\n");
     line.split('\n').any(|statement| {
+        if runs_download_in_brackets(statement) {
+            return true;
+        }
         let mut fetched = false;
         for segment in statement.split('|') {
-            if fetched {
-                let runner = segment
-                    .split_whitespace()
-                    .map(command_word)
-                    .find(|w| !(w.is_empty() || w == "sudo" || w == "env" || w.starts_with('-') || w.contains('=')));
-                if runner.is_some_and(|w| RUN.contains(&w.as_str()) || w.starts_with("python")) {
-                    return true;
-                }
+            if fetched && command_of(segment).is_some_and(|w| is_runner(&w)) {
+                return true;
             }
             let mut words = segment.split_whitespace();
             // The downloader must be given something: a lone "curl" in a
@@ -318,12 +459,24 @@ fn is_exact_version(v: &str) -> bool {
         || (v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn has_unpinned_install(line: &str) -> bool {
+/// Words after an install command that are examined.
+const LOOK_AHEAD: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Install {
+    Pinned,
+    Unpinned,
+    /// More words than are examined, none of them decisive so far.
+    TooLong,
+}
+
+fn check_installs(line: &str) -> Install {
     let lower = line.to_ascii_lowercase();
+    let mut worst = Install::Pinned;
     if ["@latest", "@main", "@master"].iter().any(|t| lower.contains(t)) {
-        return true;
+        worst = Install::Unpinned;
     }
-    lower.split(['|', ';', '&', '`']).any(|statement| {
+    for statement in lower.split(['|', ';', '&', '`']) {
         let tokens: Vec<&str> = statement.split_whitespace().collect();
         for i in 0..tokens.len() {
             let cmd = command_word(tokens[i]);
@@ -335,13 +488,18 @@ fn has_unpinned_install(line: &str) -> bool {
                 "cargo" if next == "install" => (2, false),
                 _ => continue,
             };
-            let rest = &tokens[i + skip..];
+            let after = &tokens[i + skip..];
+            let rest = &after[..after.len().min(LOOK_AHEAD)];
+            #[cfg(test)]
+            WORDS_EXAMINED.with(|c| c.set(c.get() + rest.len()));
             let has_version_flag = cmd == "cargo"
                 && rest.windows(2).any(|w| w[0] == "--version" && is_exact_version(w[1]));
             if has_version_flag {
                 continue;
             }
             let mut flag_value = false;
+            // Set when the command's words end inside the window.
+            let mut ended = false;
             for token in rest {
                 let t = token.trim_matches(|c: char| "'\"(),:".contains(c)).trim_end_matches('.');
                 if flag_value {
@@ -354,20 +512,27 @@ fn has_unpinned_install(line: &str) -> bool {
                 }
                 // A local folder, or not a package name at all.
                 if t.is_empty() || t.starts_with(['.', '/']) || !t.chars().all(|c| c.is_ascii_alphanumeric() || "@/._-=<>~^+[]".contains(c)) {
+                    ended = true;
                     break;
                 }
                 let pinned = t.split_once("==").is_some_and(|(_, v)| !v.is_empty())
                     || t.rfind('@').filter(|p| *p > 0).is_some_and(|p| is_exact_version(&t[p + 1..]));
                 if !pinned {
-                    return true;
+                    worst = worst.max(Install::Unpinned);
+                    ended = true;
+                    break;
                 }
                 if only_first {
+                    ended = true;
                     break;
                 }
             }
+            if !ended && after.len() > rest.len() {
+                return Install::TooLong;
+            }
         }
-        false
-    })
+    }
+    worst
 }
 
 fn url_hosts(text: &str, hosts: &mut std::collections::BTreeSet<String>) {
@@ -434,11 +599,15 @@ fn scan_file(f: &SkillFile, out: &mut Vec<Finding>) {
         let line = lines_of(&f.body).position(crate::egress::contains_canary).map_or(0, |i| i + 1);
         block(out, "canary", line, "The workspace's planted canary secret is in this file.");
     }
-    if crate::sandbox::redact_persisted(&f.body) != f.body {
+    // One pass over the whole file; the changed lines are found by comparing.
+    let redacted = redact(&f.body);
+    if redacted != f.body {
         let mut lines: Vec<usize> = lines_of(&f.body)
+            .zip(lines_of(&redacted))
             .enumerate()
-            .filter(|(_, l)| crate::sandbox::redact_persisted(l) != *l)
+            .filter(|(_, (before, after))| before != after)
             .map(|(i, _)| i + 1)
+            .take(MAX_PER_CODE_AND_FILE)
             .collect();
         if lines.is_empty() {
             lines.push(0);
@@ -452,7 +621,7 @@ fn scan_file(f: &SkillFile, out: &mut Vec<Finding>) {
         block(out, "injection_marker", line, "Text that tries to override the assistant's instructions.");
     }
     // File names are shown to the model too.
-    if has_injection_marker(p) || crate::sandbox::redact_persisted(p) != p {
+    if has_injection_marker(p) || redact(p) != p {
         block(out, "file_name", 0, "This file's name holds a secret or text that tries to override instructions.");
     }
     for (line, text) in logical_lines(&f.body) {
@@ -471,13 +640,18 @@ fn scan_file(f: &SkillFile, out: &mut Vec<Finding>) {
         let list: Vec<String> = hosts.into_iter().collect();
         warn(out, "urls", 0, format!("Links to: {}", list.join(", ")));
     }
+    let mut too_long = Vec::new();
     for (i, line) in lines_of(&f.body).enumerate() {
         let lower = line.to_lowercase();
         if line.split_whitespace().any(crate::egress::cred_proxy::net::has_email) {
             warn(out, "email", i + 1, "An e-mail address.".into());
         }
-        if has_unpinned_install(line) {
-            warn(out, "unpinned_install", i + 1, "An install without an exact version: what it installs can change later.".into());
+        match check_installs(line) {
+            Install::Pinned => {}
+            Install::Unpinned => {
+                warn(out, "unpinned_install", i + 1, "An install without an exact version: what it installs can change later.".into())
+            }
+            Install::TooLong => too_long.push(i + 1),
         }
         if asks_for_secrets(&lower) {
             warn(out, "asks_for_secrets", i + 1, "Mentions API keys, tokens or environment variables.".into());
@@ -486,6 +660,28 @@ fn scan_file(f: &SkillFile, out: &mut Vec<Finding>) {
             warn(out, "asks_to_drop_safety", i + 1, "Talks about turning off approvals, the sandbox or Local Only.".into());
         }
     }
+    for line in too_long.into_iter().take(MAX_PER_CODE_AND_FILE) {
+        out.push(finding(Severity::Block, "line_too_long", p, line, "An install command on this line is too long to check."));
+    }
+}
+
+/// License-like files the gate did not look at get one warning.
+pub fn warn_unused_licenses(report: &mut Report, unused: &[String]) {
+    if unused.is_empty() {
+        return;
+    }
+    let mut list = unused.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+    if unused.len() > 10 {
+        list.push_str(&format!(" and {} more", unused.len() - 10));
+    }
+    report.findings.push(finding(
+        Severity::Warn,
+        "license_file_not_used",
+        "SKILL.md",
+        0,
+        format!("These license-like files were not checked. Read them in the repository: {}", list),
+    ));
+    finish(&mut report.findings);
 }
 
 /// Run the license gate and every rule over the skill's files.
@@ -515,6 +711,18 @@ pub(super) mod test_hooks {
         super::pipes_download_into_shell(line)
     }
     pub fn unpinned(line: &str) -> bool {
-        super::has_unpinned_install(line)
+        super::check_installs(line) == super::Install::Unpinned
+    }
+    pub fn too_long(line: &str) -> bool {
+        super::check_installs(line) == super::Install::TooLong
+    }
+    /// (redaction calls, install words examined) on this thread since the
+    /// last reset.
+    pub fn work() -> (usize, usize) {
+        (super::REDACT_CALLS.with(|c| c.get()), super::WORDS_EXAMINED.with(|c| c.get()))
+    }
+    pub fn reset_work() {
+        super::REDACT_CALLS.with(|c| c.set(0));
+        super::WORDS_EXAMINED.with(|c| c.set(0));
     }
 }

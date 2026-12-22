@@ -147,7 +147,8 @@ fn import(state: &AppState, req: &ImportReq, actor: &str) -> Result<store::Impor
             "The skill at this commit does not match the expected content hash. Nothing was stored.".into(),
         ));
     }
-    let report = scan::scan(&snap.files, &snap.front, req.own_work);
+    let mut report = scan::scan(&snap.files, &snap.front, req.own_work);
+    scan::warn_unused_licenses(&mut report, &snap.unused_licenses);
     store::import(&state.db, &snap, report, content_sha256, actor)
 }
 
@@ -223,7 +224,11 @@ async fn activate_handler(
     Path(name): Path<String>,
     Json(req): Json<ActivateReq>,
 ) -> Response {
-    let result = store::activate(&state.db, &name, &req.version_id);
+    // Reading, hashing and scanning happen off the async threads.
+    let (db, n, id) = (state.db.clone(), name.clone(), req.version_id.clone());
+    let result = tokio::task::spawn_blocking(move || store::activate(&db, &n, &id))
+        .await
+        .unwrap_or_else(|e| Err(Refusal::Internal(e.to_string())));
     let what = json!({ "name": name, "version_id": req.version_id, "content_sha256": result.as_ref().ok() });
     audit(&state, NO_CHAT, &p, "skill_pack.activate", what, &outcome(&result));
     respond(result.map(|_| json!({ "name": name, "active_version_id": req.version_id })))
@@ -249,6 +254,9 @@ async fn lock_check_handler(_o: OwnerOnly, State(state): State<AppState>, Json(r
     respond(store::check_lock(&state.db, &req.lock))
 }
 
+/// Each skill's switch for one chat. `last_result` is what happened when the
+/// last message was prepared: `used` means the skill was included then, even
+/// if that message was afterwards refused (for example by a spending cap).
 async fn session_get_handler(_o: OwnerOnly, State(state): State<AppState>, Path(session_id): Path<String>) -> Response {
     respond(store::session_skills(&state.db, &session_id).map(|s| json!({ "skills": s })))
 }
