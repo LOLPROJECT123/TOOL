@@ -21,6 +21,7 @@ import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
 import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
+import { ContextTuckChip } from './components/ContextTuckChip';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -620,7 +621,11 @@ export default function App() {
   const handleManualCompact = async () => {
     if (!activeSessionId) return;
     const res = await fetch(`/api/sessions/${activeSessionId}/compact`, { method: 'POST' });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      window.alert(`${data.error ?? `Could not tuck messages away (${res.status}).`}`);
+      return;
+    }
     if (data.ok && data.compaction?.snapshot_id) {
       setLastCompactionId(data.compaction.snapshot_id);
       const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
@@ -629,8 +634,18 @@ export default function App() {
   };
 
   const handleUndoCompact = async (snapshotId: string) => {
-    const res = await fetch(`/api/compaction/${snapshotId}/undo`, { method: 'POST' });
-    if (res.ok && activeSessionId) {
+    const res = await fetch(`/api/compaction/${encodeURIComponent(snapshotId)}/undo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // A branch's copied summary belongs to its parent chat: the gateway refuses it here.
+      body: JSON.stringify(activeSessionId ? { session_id: activeSessionId } : {}),
+    });
+    if (!res.ok) {
+      // 409: a stored copy or the log failed its hash check; nothing changed.
+      const d = await res.json().catch(() => ({}));
+      throw new Error(d.error ?? `Could not put them back (${res.status}).`);
+    }
+    if (activeSessionId) {
       setLastCompactionId(null);
       const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
       if (r.ok) setEvents(await r.json());
@@ -1116,20 +1131,12 @@ export default function App() {
                 {events.map((ev) => (
                   <div key={ev.id} className={`msg ${ev.actor_kind}`}>
                     <div className="msg-bubble">
-                      {ev.actor_kind === 'assistant' ? (
+                      {ev.event_type === 'compaction_summary' && ev.payload?.snapshot_id && !ev.compacted ? (
+                        <ContextTuckChip event={ev} onPutBack={handleUndoCompact} />
+                      ) : ev.actor_kind === 'assistant' ? (
                         <MarkdownRenderer content={ev.payload?.text ?? ''} />
                       ) : (
                         ev.payload?.text ?? ''
-                      )}
-                      {ev.event_type === 'compaction_summary' && ev.payload?.snapshot_id && (
-                        <div style={{ marginTop: 8 }}>
-                          <button
-                            className="btn sm"
-                            onClick={() => handleUndoCompact(ev.payload.snapshot_id!)}
-                          >
-                            Undo Compaction
-                          </button>
-                        </div>
                       )}
                     </div>
                     <div className="msg-footer">
@@ -1218,11 +1225,18 @@ export default function App() {
                 </div>
                 <div className="control-group">
                   <button className="btn sm" onClick={handleManualCompact} disabled={!activeSessionId}>
-                    Compact Now
+                    Tuck away earlier messages
                   </button>
                   {lastCompactionId && (
-                    <button className="btn sm" onClick={() => handleUndoCompact(lastCompactionId)}>
-                      Undo Last Compaction
+                    <button
+                      className="btn sm"
+                      onClick={() =>
+                        handleUndoCompact(lastCompactionId).catch((e) =>
+                          window.alert(e instanceof Error ? `${e.message} Nothing was changed.` : String(e)),
+                        )
+                      }
+                    >
+                      Put back last tucked-away messages
                     </button>
                   )}
                 </div>
