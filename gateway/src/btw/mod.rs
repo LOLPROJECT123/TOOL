@@ -247,28 +247,38 @@ fn read_group(group: &str) -> (Vec<String>, bool) {
 
 /// Citations in `answer`: ids that back a claim, ids that don't exist or hold
 /// no data, and whether something that looks like a citation couldn't be read.
+/// Only square brackets cite. Other brackets are ordinary writing ("object
+/// storage (S3)", "f(s2)"), so they can only flag an id that doesn't exist.
 fn check_citations(answer: &str, pieces: &[Piece]) -> (Vec<String>, Vec<String>, bool) {
-    // The text of every bracketed group, the innermost one taking each char.
-    let mut open: Vec<String> = Vec::new();
-    let mut groups: Vec<String> = Vec::new();
+    // The text of every bracketed group and whether it is a square one, the
+    // innermost group taking each char.
+    let mut open: Vec<(bool, String)> = Vec::new();
+    let mut groups: Vec<(bool, String)> = Vec::new();
     for ch in answer.chars() {
         match ch {
-            '[' | '(' | '{' | '\u{3010}' | '\u{FF08}' | '\u{FF3B}' => open.push(String::new()),
+            '[' | '\u{3010}' | '\u{FF3B}' => open.push((true, String::new())),
+            '(' | '{' | '\u{FF08}' => open.push((false, String::new())),
             ']' | ')' | '}' | '\u{3011}' | '\u{FF09}' | '\u{FF3D}' => groups.extend(open.pop()),
             _ => {
-                if let Some(g) = open.last_mut() {
+                if let Some((_, g)) = open.last_mut() {
                     g.push(ch);
                 }
             }
         }
     }
     groups.extend(open);
-    let (mut cited, mut unreadable) = (BTreeSet::new(), false);
-    for (ids, readable) in groups.iter().map(|g| read_group(g)) {
-        unreadable |= !ids.is_empty() && !readable;
-        cited.extend(ids);
+    let (mut cited, mut named, mut unreadable) = (BTreeSet::new(), BTreeSet::new(), false);
+    for (square, group) in &groups {
+        let (ids, readable) = read_group(group);
+        if *square {
+            unreadable |= !ids.is_empty() && !readable;
+            cited.extend(ids.iter().cloned());
+        }
+        named.extend(ids);
     }
-    let (valid, unknown) = cited.into_iter().partition(|id| pieces.iter().any(|p| p.available && &p.id == id));
+    let exists = |id: &String| pieces.iter().any(|p| p.available && &p.id == id);
+    let valid = cited.into_iter().filter(exists).collect();
+    let unknown = named.into_iter().filter(|id| !exists(id)).collect();
     (valid, unknown, unreadable)
 }
 

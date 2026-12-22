@@ -42,9 +42,11 @@ one while a reply is being written.
   counts), pending approvals (what and since when) and usage. Missing items say
   "Not available". Approval codes and secrets are removed.
 - It gets no tools.
-- The answer cites records like `[S2]`. An answer without valid citations is
-  marked "Not backed by recorded data". A valid citation shows that the record
-  exists, not that the answer reads it correctly: check the recorded data.
+- The answer cites records like `[S2]`. Only square brackets count as a
+  citation; `(S3)` is read as ordinary writing. An answer without valid
+  citations is marked "Not backed by recorded data". A valid citation shows
+  that the record exists, not that the answer reads it correctly: check the
+  recorded data.
 - Your local model is used unless you pick a paid model for that one question.
   Paid models are not available under Local Only or for a chat with a stricter
   privacy level.

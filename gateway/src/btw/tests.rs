@@ -433,9 +433,16 @@ fn every_way_of_writing_an_unknown_id_is_flagged() {
     for answer in ["Done [S1-S3].", "Done [S2] [S1 to S3].", "Done [S2a]."] {
         assert!(!backed(answer), "{answer}");
     }
-    for answer in ["[s2]", "(S2)", "[S2.]", "[S 2]", "[S2, S1] and [S3]", "(see S2) in arr[0] (it works)", "a ( b [S2]"] {
+    for answer in ["[s2]", "[S2.]", "[S 2]", "[S2, S1] and [S3]", "[S2] in arr[0] (it works)", "a ( b [S2]"] {
         assert!(backed(answer), "{answer}");
     }
+    // Other brackets are ordinary writing: they never back an answer.
+    for answer in ["It uses object storage (S3).", "Call f(s2) first.", "(see S2)", "{S2}"] {
+        assert!(check_citations(answer, &pieces).0.is_empty(), "{answer}");
+        assert!(!backed(answer), "{answer}");
+    }
+    // Nor do they spoil a correct citation beside them.
+    assert!(backed("The upload failed [S2] (S3 bucket)."));
 }
 
 #[tokio::test]
