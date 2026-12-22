@@ -8,7 +8,7 @@ use super::source::{is_license_like, FrontMatter, SkillFile, LICENSE_NAMES, REPO
 use serde::{Deserialize, Serialize};
 
 /// Bump when a rule changes. Stored with every version.
-pub const SCAN_VERSION: i64 = 2;
+pub const SCAN_VERSION: i64 = 4;
 /// Findings of one kind listed per file.
 const MAX_PER_CODE_AND_FILE: usize = 20;
 pub const OWN_WORK_BASIS: &str = "own work (stated by the owner)";
@@ -177,6 +177,11 @@ const RIDER_PHRASES: &[&str] = &[
     "proprietary",
     "may not offer",
     "strictly prohibited",
+    "not for commercial",
+    "commercial use is prohibited",
+    "may not sell",
+    "requires a subscription",
+    "research use",
 ];
 
 /// The sentence of a license's own official text that holds one of the
@@ -203,21 +208,143 @@ fn official_length(id: &str) -> usize {
     }
 }
 
-/// True when a recognised license file holds clearly more than the license:
-/// an eighth more, and at least 400 characters.
-fn has_extra_text(id: &str, text: &str) -> bool {
-    let official = official_length(id);
-    normalize(text).len() > official + (official / 8).max(400)
+/// Words that mark a line as a condition, not as a name or a title.
+const CONDITION_WORDS: [&str; 19] = [
+    "use", "used", "may", "must", "not", "only", "no", "requires", "prohibited", "shall", "can", "cannot",
+    "never", "you", "your", "evaluation", "compete", "permitted", "forbidden",
+];
+
+/// A copyright or title line, which every copy of a short license words its
+/// own way. It is left out before the wording is compared.
+fn is_attribution(line: &str) -> bool {
+    let l = line
+        .trim()
+        .trim_start_matches(['\u{feff}', '#', '*', '>', ' '])
+        .trim_end_matches(['#', '*', ' '])
+        .to_lowercase();
+    if l.len() > 200 || l.split(|c: char| !c.is_alphanumeric()).any(|w| CONDITION_WORDS.contains(&w)) {
+        return false;
+    }
+    let dated = l.chars().any(|c| c.is_ascii_digit()) || l.contains("<year>") || l.contains("(c)") || l.contains('\u{a9}');
+    let title = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| {
+        matches!(
+            w,
+            "the" | "mit" | "isc" | "bsd" | "license" | "licence" | "2" | "3" | "clause" | "new" | "revised"
+                | "simplified" | "modified"
+        )
+    });
+    l.trim_end_matches('.') == "all rights reserved"
+        || (l.starts_with("copyright") && dated)
+        || (l.starts_with('\u{a9}') && dated)
+        || l.starts_with("spdx-license-identifier:")
+        || title
 }
+
+/// The words of a short license: no title or copyright lines, list markers,
+/// punctuation or case, so that only a change of wording shows.
+fn wording(text: &str) -> String {
+    let body: Vec<&str> = text
+        .lines()
+        .filter(|l| !is_attribution(l))
+        .map(|l| {
+            let l = l.trim_start_matches(['\u{feff}', ' ', '\t', '>', '#']);
+            match l.split_once(char::is_whitespace) {
+                Some((mark, rest)) if is_list_marker(mark) => rest,
+                _ => l,
+            }
+        })
+        .collect();
+    normalize(&body.join("\n"))
+        .replace("and/or", "and")
+        .replace('-', "")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// "1.", "a)", "(iii)" or a bullet at the start of a line.
+fn is_list_marker(mark: &str) -> bool {
+    if matches!(mark, "-" | "*" | "+" | "\u{2022}") {
+        return true;
+    }
+    let inner = mark.trim_start_matches('(').trim_end_matches([')', '.']);
+    inner.len() < mark.len()
+        && (1..=3).contains(&inner.len())
+        && (inner.chars().all(|c| c.is_ascii_digit()) || inner.len() == 1 || inner.chars().all(|c| "ivx".contains(c)))
+}
+
+/// True when a recognised license file holds more than the license. For the
+/// short licenses anything left beside the official wording counts, a name
+/// filled into a clause included. The long ones are only measured: an eighth
+/// more than official, and at least 400 characters, so one added sentence is
+/// not seen there.
+pub(crate) fn has_extra_text(id: &str, text: &str) -> bool {
+    let short = match id {
+        "MIT" => Some(MIT_TEXT),
+        "ISC" => Some(ISC_TEXT),
+        "BSD-2-Clause" => Some(BSD2_TEXT),
+        "BSD-3-Clause" => Some(BSD3_TEXT),
+        _ => None,
+    };
+    match short {
+        Some(official) => wording(text) != wording(official),
+        None => {
+            let official = official_length(id);
+            normalize(text).len() > official + (official / 8).max(400)
+        }
+    }
+}
+
+/// The official wording of the short licenses, without title and copyright.
+const MIT_TEXT: &str = r#"Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE."#;
+
+const ISC_TEXT: &str = r#"Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE."#;
+
+const BSD2_TEXT: &str = r#"Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE."#;
+
+const BSD3_TEXT: &str = r#"Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE."#;
 
 /// The SPDX id of a license text, or `None` when it is not recognised or
 /// restricts use.
 pub fn detect_license(text: &str) -> Option<&'static str> {
     let t = normalize(text);
     let id = recognise(&t)?;
+    // Set aside only in a file about as long as the official text (the Apache
+    // license without its appendix still is), never in a short stub.
+    let full_length = t.len() * 5 >= official_length(id) * 4;
     let rest = match official_sentence(id) {
-        Some(s) => t.replacen(s, " ", 1),
-        None => t,
+        Some(s) if full_length => t.replacen(s, " ", 1),
+        _ => t,
     };
     let restricted = NOT_ALLOWED_PHRASES.iter().chain(RIDER_PHRASES).any(|p| rest.contains(p));
     (!restricted).then_some(id)
@@ -257,7 +384,7 @@ fn recognise(t: &str) -> Option<&'static str> {
 
 /// The gate's own list: the package helper also accepts "N/A" and
 /// "Public-Domain", which name no license and are refused here.
-fn license_accepted(spdx: &str) -> bool {
+pub(crate) fn license_accepted(spdx: &str) -> bool {
     let s = spdx.trim();
     !s.eq_ignore_ascii_case("n/a")
         && !s.eq_ignore_ascii_case("public-domain")
@@ -409,35 +536,171 @@ fn command_of(segment: &str) -> Option<String> {
     None
 }
 
-/// `iex (irm ...)` and `bash <(curl ...)`: the download is handed over
-/// without a pipe.
-fn runs_download_in_brackets(statement: &str) -> bool {
-    let spaced = statement.replace('(', " (");
-    let mut runner_seen = false;
-    let mut previous = String::new();
-    for token in spaced.split_whitespace() {
-        if token.starts_with('(') && FETCH.contains(&command_word(token).as_str()) {
-            let expression = matches!(command_word(&previous).as_str(), "iex" | "invoke-expression");
-            if expression || (runner_seen && previous.ends_with('<')) {
-                return true;
-            }
-        }
-        runner_seen |= is_runner(&command_word(token));
-        previous = token.to_string();
-    }
-    false
+/// What a line does with something it downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Pipe {
+    No,
+    /// An interpreter reads it as data.
+    Data,
+    /// A shell or interpreter runs it.
+    Runs,
 }
 
-fn pipes_download_into_shell(line: &str) -> bool {
-    let line = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|").replace(';', "\n");
-    line.split('\n').any(|statement| {
-        if runs_download_in_brackets(statement) {
-            return true;
+fn is_interpreter(word: &str) -> bool {
+    matches!(word, "node" | "deno" | "bun" | "perl" | "ruby" | "php") || word.starts_with("python")
+}
+
+fn is_inline_flag(word: &str, flag: &str) -> bool {
+    match word {
+        w if w.starts_with("python") => flag == "-c",
+        "node" | "bun" => matches!(flag, "-e" | "-pe"),
+        "perl" | "ruby" => matches!(flag, "-e" | "-ne" | "-pe"),
+        _ => false,
+    }
+}
+
+/// Whether inline code may run what it reads. Names only, so it can be
+/// fooled; it errs towards yes.
+fn runs_its_input(word: &str, code: &str) -> bool {
+    let shell_like = matches!(word, "perl" | "ruby");
+    if code.contains("$(") || (shell_like && (code.contains("%x") || code.matches('`').count() >= 2)) {
+        return true;
+    }
+    // Matched anywhere, so that `os.execvp` and `create_subprocess_shell` count.
+    let lower = code.to_ascii_lowercase();
+    let anywhere = ["spawn", "subprocess", "compile", "exec", "eval", "system", "code.interact", "interact(", "runpy"];
+    if anywhere.iter().any(|w| lower.contains(w)) || (shell_like && loads_stdin(&lower)) {
+        return true;
+    }
+    code.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| {
+        matches!(
+            w,
+            // Not a substring: "replace" holds "repl".
+            "repl" | "child_process" | "Function" | "popen" | "__import__" | "__builtins__" | "builtins" | "globals"
+                | "importlib" | "pickle" | "cPickle" | "marshal" | "pty" | "ctypes" | "vm" | "runInNewContext"
+                | "runInThisContext" | "qx" | "Open3"
+        ) || (shell_like && matches!(w, "load" | "do"))
+    })
+}
+
+/// `require`, `load` or `do` of standard input, which runs it.
+fn loads_stdin(code: &str) -> bool {
+    code.match_indices("/dev/stdin").any(|(at, _)| {
+        let before = code[..at].trim_end_matches(['"', '\'', '(', ' ', '\\']);
+        ["require", "load", "do"].iter().any(|w| before.ends_with(w))
+    })
+}
+
+/// `-i`: the interpreter goes on to run its standard input. Python also takes
+/// it bundled with other letters.
+fn is_interactive_flag(word: &str, flag: &str) -> bool {
+    flag == "-i"
+        || flag == "--interactive"
+        || (word.starts_with("python")
+            && flag.strip_prefix('-').is_some_and(|f| f.contains('i') && f.chars().all(|c| "bBdEhiIOPqsuvxc".contains(c))))
+}
+
+/// What interpreter `word`, given `args`, does with a download. `code` is the
+/// text searched when the code is given inline. `script` is the answer when it
+/// runs a script file, which then only reads the download.
+fn interpreter_use<'a>(word: &str, args: impl Iterator<Item = &'a str>, code: &str, script: Pipe) -> Pipe {
+    if !is_interpreter(word) {
+        return Pipe::Runs;
+    }
+    let mut module = false;
+    for raw in args {
+        let arg = raw.trim_matches(|c: char| "`'\"(),.:!*".contains(c));
+        if module {
+            return if arg == "json.tool" { Pipe::No } else { Pipe::Runs };
         }
+        if arg == "-m" && word.starts_with("python") {
+            module = true;
+        } else if is_interactive_flag(word, arg) {
+            return Pipe::Runs;
+        } else if is_inline_flag(word, arg) {
+            return if runs_its_input(word, code) { Pipe::Runs } else { Pipe::Data };
+        } else if raw == "-" {
+            return Pipe::Runs;
+        } else if !(arg.starts_with('-') || arg.starts_with('<')) && !arg.is_empty() {
+            return script;
+        }
+    }
+    Pipe::Runs
+}
+
+/// `iex (irm ...)` and `bash <(curl ...)`: the download is handed over
+/// without a pipe.
+fn download_in_brackets(statement: &str) -> Pipe {
+    let spaced = statement.replace('(', " (");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let mut runner: Option<usize> = None;
+    let mut worst = Pipe::No;
+    for (i, token) in tokens.iter().enumerate() {
+        let previous = if i == 0 { "" } else { tokens[i - 1] };
+        if token.starts_with('(') && FETCH.contains(&command_word(token).as_str()) {
+            if matches!(command_word(previous).as_str(), "iex" | "invoke-expression") {
+                return Pipe::Runs;
+            }
+            if let (Some(at), true) = (runner, previous.ends_with('<')) {
+                let word = command_word(tokens[at]);
+                let args = tokens[at + 1..i].iter().copied();
+                worst = worst.max(interpreter_use(&word, args, statement, Pipe::Data));
+            }
+        }
+        if is_runner(&command_word(token)) {
+            runner = Some(i);
+        }
+    }
+    worst
+}
+
+/// Split at any of `marks`. With `quoted`, not inside quotes. A quote opens
+/// only where a word can start, so that the apostrophe in "don't" does not.
+fn split_at<'a>(text: &'a str, marks: &[char], quoted: bool) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let (mut from, mut quote, mut previous, mut escaped) = (0, None, ' ', false);
+    for (i, c) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q && !escaped {
+                    quote = None;
+                }
+                escaped = q == '"' && c == '\\' && !escaped;
+            }
+            None if quoted && matches!(c, '"' | '\'') && !previous.is_alphanumeric() => quote = Some(c),
+            None if marks.contains(&c) => {
+                parts.push(&text[from..i]);
+                from = i + c.len_utf8();
+            }
+            None => {}
+        }
+        previous = c;
+    }
+    parts.push(&text[from..]);
+    parts
+}
+
+/// The line is read both ways and the worse answer counts: split everywhere, a
+/// pipe inside `sh -c "..."` is seen; split outside quotes only, inline code
+/// holding `;` stays with its command.
+fn download_use(line: &str) -> Pipe {
+    let line = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|");
+    download_use_split(&line, false).max(download_use_split(&line, true))
+}
+
+fn download_use_split(line: &str, quoted: bool) -> Pipe {
+    // Inline code may hold `;` and `|`, so it is searched up to the line's end.
+    let code = line.split_once('|').map_or("", |(_, after)| after);
+    let mut worst = Pipe::No;
+    for statement in split_at(line, &[';', '\n'], quoted) {
+        worst = worst.max(download_in_brackets(statement));
         let mut fetched = false;
-        for segment in statement.split('|') {
-            if fetched && command_of(segment).is_some_and(|w| is_runner(&w)) {
-                return true;
+        for segment in split_at(statement, &['|'], quoted) {
+            if fetched {
+                if let Some(word) = command_of(segment).filter(|w| is_runner(w)) {
+                    let args = segment.split_whitespace().skip_while(|t| command_word(t) != word).skip(1);
+                    worst = worst.max(interpreter_use(&word, args, code, Pipe::Runs));
+                }
             }
             let mut words = segment.split_whitespace();
             // The downloader must be given something: a lone "curl" in a
@@ -446,8 +709,8 @@ fn pipes_download_into_shell(line: &str) -> bool {
                 fetched = true;
             }
         }
-        false
-    })
+    }
+    worst
 }
 
 fn is_exact_version(v: &str) -> bool {
@@ -624,13 +887,16 @@ fn scan_file(f: &SkillFile, out: &mut Vec<Finding>) {
     if has_injection_marker(p) || redact(p) != p {
         block(out, "file_name", 0, "This file's name holds a secret or text that tries to override instructions.");
     }
-    for (line, text) in logical_lines(&f.body) {
-        if pipes_download_into_shell(&text) {
-            block(out, "download_to_shell", line, "A download is piped straight into a shell or interpreter.");
-        }
+    let downloads: Vec<(usize, Pipe)> =
+        logical_lines(&f.body).into_iter().map(|(line, text)| (line, download_use(&text))).collect();
+    for (line, _) in downloads.iter().filter(|(_, p)| *p == Pipe::Runs) {
+        block(out, "download_to_shell", *line, "A download is piped straight into a shell or interpreter.");
     }
 
     let mut warn = |out: &mut Vec<Finding>, code, line, msg: String| add(out, Severity::Warn, code, line, msg);
+    for (line, _) in downloads.iter().filter(|(_, p)| *p == Pipe::Data) {
+        warn(out, "download_to_interpreter", *line, "A download is handed to code on this line. Read what it does with it.".into());
+    }
     if is_script(f) {
         warn(out, "script", 0, "This file is a script. It is never run by the gateway, and it is not sent to the model.".into());
     }
@@ -708,7 +974,10 @@ pub fn scan(files: &[SkillFile], front: &FrontMatter, own_work: bool) -> Report 
 #[cfg(test)]
 pub(super) mod test_hooks {
     pub fn pipes(line: &str) -> bool {
-        super::pipes_download_into_shell(line)
+        super::download_use(line) == super::Pipe::Runs
+    }
+    pub fn pipes_data(line: &str) -> bool {
+        super::download_use(line) == super::Pipe::Data
     }
     pub fn unpinned(line: &str) -> bool {
         super::check_installs(line) == super::Install::Unpinned

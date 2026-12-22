@@ -18,6 +18,7 @@ mod inbox;
 mod local_engines;
 mod memory;
 mod messaging;
+mod lora_adapters;
 mod model_integrity;
 mod offline;
 mod packages;

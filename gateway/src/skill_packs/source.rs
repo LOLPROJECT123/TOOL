@@ -182,8 +182,9 @@ impl Git {
 
     /// Run one git command, keeping at most `cap` bytes of output. Returns
     /// whether it succeeded and the output, or refuses when there is more
-    /// output than `cap` or the deadline passes. The child is killed and
-    /// reaped then.
+    /// output than `cap` or the deadline passes. The process started here is
+    /// then killed and waited for. On Windows, git.exe can be a wrapper whose
+    /// own child is not killed; that one ends when its pipes close.
     fn run(&self, args: &[&str], stdin: Option<Vec<u8>>, cap: u64) -> Result<(bool, Vec<u8>), Refusal> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -295,7 +296,19 @@ impl Git {
         // object is refused.
         let (ok, out) = self.run(&["hash-object", "-t", kind, "--stdin"], Some(bytes.clone()), 256)?;
         if !ok {
-            return Err(bad("This repository has an object git cannot verify."));
+            // git refuses to hash a folder holding this old file mode, so the
+            // reason is named here.
+            let old = (kind == "tree")
+                .then(|| parse_tree(&bytes, oid.len() / 2).ok())
+                .flatten()
+                .and_then(|entries| entries.into_iter().find(|e| e.mode == "100664"));
+            return Err(bad(match old {
+                Some(e) => format!(
+                    "{:?} has an old git file mode (100664) that cannot be checked. Commit it again as an ordinary file.",
+                    String::from_utf8_lossy(&e.name)
+                ),
+                None => "This repository has an object git cannot verify.".to_string(),
+            }));
         }
         if String::from_utf8_lossy(&out).trim() != oid {
             return Err(bad(MISMATCH));
@@ -402,7 +415,7 @@ fn check_kind(e: &Entry, shown: &str) -> Result<(), Refusal> {
     match e.mode.as_str() {
         "120000" => Err(bad(format!("{:?} is a symlink. Skills with symlinks are not imported.", shown))),
         "160000" => Err(bad(format!("{:?} is a submodule. Skills with submodules are not imported.", shown))),
-        "100644" | "100755" | "100664" | TREE_MODE => Ok(()),
+        "100644" | "100755" | TREE_MODE => Ok(()),
         _ => Err(bad(format!("{:?} is not an ordinary file.", shown))),
     }
 }
