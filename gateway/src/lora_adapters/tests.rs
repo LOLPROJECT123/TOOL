@@ -248,6 +248,8 @@ async fn the_manifest_has_bounds_and_no_unknown_fields() {
         ("name long", edit(&|m| m.name = "a".repeat(65))),
         ("relative", edit(&|m| m.adapter_path = "a.gguf".into())),
         ("extension", edit(&|m| m.adapter_path.push_str(".bin"))),
+        ("network share", edit(&|m| m.adapter_path = r"\\host.invalid\share\a.gguf".into())),
+        ("slashed share", edit(&|m| m.base.path = Some("//host.invalid/share/a.gguf".into()))),
         ("quote", edit(&|m| m.adapter_path.push_str("\".gguf"))),
         ("newline", edit(&|m| m.adapter_path.push_str("\n.gguf"))),
         ("hash", edit(&|m| m.expected_sha256 = Some("abc".into()))),

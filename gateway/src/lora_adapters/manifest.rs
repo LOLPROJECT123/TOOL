@@ -100,6 +100,10 @@ fn gguf_path(what: &str, value: &str) -> Result<(), String> {
     if value.contains(['"', '\'']) {
         return Err(format!("{what} has a quote in it."));
     }
+    // `\\host\share` would make opening the file a network request.
+    if value.starts_with("\\\\") || value.starts_with("//") {
+        return Err(format!("{what} must be a file on this machine, not a network or device path."));
+    }
     let path = Path::new(value);
     if !path.is_absolute() {
         return Err(format!("{what} must be a full path."));
