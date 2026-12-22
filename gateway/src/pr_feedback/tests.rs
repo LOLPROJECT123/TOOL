@@ -136,7 +136,7 @@ async fn server(respond: impl Fn(&str) -> (u16, String) + Send + Sync + 'static)
     let respond = Arc::new(respond);
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let s3 = s2.clone();
             let respond = respond.clone();
             tokio::spawn(async move {
