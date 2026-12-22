@@ -456,6 +456,42 @@ impl Host {
     }
 }
 
+/// What the model picker (#117) may know about a running server. No key.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Running {
+    /// The model id chats use (the file name).
+    pub model_id: String,
+    /// The recorded file, as `model_id_of` names it.
+    pub model_file: String,
+    pub base_url: String,
+    /// Context per slot, when TOOL set one.
+    pub context: Option<u64>,
+    pub ready: bool,
+}
+
+/// The server TOOL started (`None`: this gateway's own), only while it is
+/// ready and our process is alive. Read only.
+pub(crate) fn running(host: Option<&Host>) -> Option<Running> {
+    let mut inner = host.unwrap_or_else(|| global()).shared.inner.lock().unwrap();
+    if inner.phase != Phase::Ready {
+        return None;
+    }
+    let live = inner.live.as_mut()?;
+    if !live.process.is_running() {
+        return None;
+    }
+    let base_url = format!("http://{HOST}:{}/v1", live.port);
+    let info = inner.info.as_ref()?;
+    let slots = info.settings.parallel.unwrap_or(1).max(1);
+    Some(Running {
+        model_id: info.model_name.clone(),
+        model_file: info.settings.model_id.clone(),
+        base_url,
+        context: info.settings.context.map(|c| u64::from(c / slots)),
+        ready: true,
+    })
+}
+
 async fn read_metrics(port: u16, has_metrics: bool) -> Metrics {
     let mut m = Metrics::default();
     let Ok(client) = client() else { return m };

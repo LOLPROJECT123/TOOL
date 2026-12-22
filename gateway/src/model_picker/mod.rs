@@ -13,10 +13,10 @@ mod tests;
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{post, put},
+    routing::{get, post, put},
     Extension, Json, Router,
 };
 use choose::{choose, privacy_allows, Input, Key};
@@ -40,7 +40,7 @@ fn routes_with(engines: Engines) -> Router<AppState> {
     Router::new()
         .route("/model-picker", post(list))
         .route("/model-picker/use", post(use_model))
-        .route("/model-picker/pin", put(set_pin))
+        .route("/model-picker/pin", get(read_pin).put(set_pin))
         .route("/model-picker/allow-paid", put(set_allow_paid))
         .layer(Extension(engines))
 }
@@ -182,7 +182,22 @@ async fn use_model(
     Json(req): Json<UseReq>,
 ) -> Response {
     match usable(&state, &engines, &req).await {
-        Ok(e) => Json(json!({ "provider": e.provider, "model_id": e.model_id, "endpoint": e.endpoint })).into_response(),
+        Ok(e) if !e.running => fail(StatusCode::CONFLICT, "That model is not running. Start it in your engine first."),
+        Ok(e) => Json(json!({ "provider": e.provider, "model_id": e.model_id, "endpoint": e.endpoint, "name": e.name }))
+            .into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PinQuery {
+    session_id: String,
+}
+
+/// The chat's pin alone, without looking at any engine.
+async fn read_pin(_o: OwnerOnly, State(state): State<AppState>, Query(q): Query<PinQuery>) -> Response {
+    match pin_of(&state, Some(&q.session_id)) {
+        Ok(pin) => Json(json!({ "pin": pin })).into_response(),
         Err(r) => r,
     }
 }

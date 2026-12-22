@@ -2,10 +2,11 @@
 //! from the local engines, with short deadlines. Nothing here guesses: a
 //! value we cannot get is "unknown".
 
-use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Price, Source, Sum};
+use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Sum};
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
-use crate::detect::{DetectedLocalModel, SystemDiscoveryReport};
+use crate::detect::SystemDiscoveryReport;
+use crate::engine_host::Running;
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le, skip_gguf_value, GgufReader};
 use crate::providers::{destination, Destination};
 use std::collections::{BTreeMap, HashMap};
@@ -44,15 +45,17 @@ const API_MODELS: &[(&str, &str, &str)] = &[
 ];
 
 /// Root URLs of the local engines asked for live facts.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Engines {
     pub ollama: String,
     pub llamacpp: String,
+    /// The server host to ask; `None` is the gateway's own.
+    pub host: Option<crate::engine_host::Host>,
 }
 
 impl Default for Engines {
     fn default() -> Self {
-        Engines { ollama: "http://127.0.0.1:11434".into(), llamacpp: "http://127.0.0.1:8080".into() }
+        Engines { ollama: "http://127.0.0.1:11434".into(), llamacpp: "http://127.0.0.1:8080".into(), host: None }
     }
 }
 
@@ -312,6 +315,7 @@ fn blank(provider: &str, model_id: &str, endpoint: Option<String>, name: &str) -
     Entry {
         provider: provider.into(),
         model_id: model_id.into(),
+        aka: Vec::new(),
         endpoint,
         name: name.chars().take(200).collect(),
         group,
@@ -455,13 +459,13 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
         if is_file && !Path::new(&m.path_or_ref).is_file() {
             continue; // removed since the scan
         }
-        // A file is served by llama.cpp, wherever it was found.
-        let provider = if is_file { "llamacpp" } else { "lmstudio" };
+        // Named as the chat names it: the LM Studio folder is `lmstudio`.
+        let provider = if m.source_runtime == "lmstudio" { "lmstudio" } else { "llamacpp" };
         let model_id = if m.path_or_ref.is_empty() { &m.name } else { &m.path_or_ref };
         let mut e = blank(provider, model_id, m.endpoint.clone(), &m.name);
         let resident = llama.as_ref().and_then(|s| s.resident_models.iter().find(|r| same_file(&r.model_id, model_id)));
         e.quant = Field::of(Source::Estimated, quant_in_name(&m.name));
-        let (arch, weights, projector) = if is_file { file_facts(&mut e, m) } else { Default::default() };
+        let (arch, weights, projector) = if is_file { file_facts(&mut e, &m.path_or_ref, &m.name) } else { Default::default() };
         if is_file {
             e.running = resident.is_some();
             if llama.is_some() {
@@ -495,6 +499,10 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
             apply_fit(&mut e, &hw, &Arch::default(), None, 0.0, context_needed);
             entries.push(e);
         }
+    }
+
+    if let Some(run) = crate::engine_host::running(engines.host.as_ref()) {
+        add_hosted(&mut entries, &records, &hw, &run, context_needed);
     }
 
     for e in entries.iter_mut() {
@@ -535,13 +543,39 @@ pub async fn gather(state: &AppState, engines: &Engines, context_needed: u64) ->
     Gathered { entries, notes }
 }
 
+/// The server TOOL started and the file it serves are one entry, named as the
+/// chat names the server.
+fn add_hosted(entries: &mut Vec<Entry>, records: &[ModelFileRecord], hw: &Hardware, run: &Running, needed: u64) {
+    let serves = |file: &str| crate::engine_host::model_id_of(file) == run.model_file;
+    let Some(file) = records.iter().map(|r| r.path.as_str()).find(|p| serves(p)) else { return };
+    let mut aka = vec![Key { provider: "llamacpp".into(), model_id: file.into() }];
+    entries.retain(|e| {
+        let same = e.provider != "ollama" && serves(&e.model_id);
+        if same && e.provider != "llamacpp" {
+            aka.push(Key::of(e));
+        }
+        !same
+    });
+    let mut e = blank("llamacpp", &run.model_id, Some(run.base_url.clone()), &run.model_id);
+    let (arch, weights, projector) = file_facts(&mut e, file, &run.model_id);
+    e.quant = Field::of(Source::Estimated, quant_in_name(&run.model_id));
+    e.aka = aka;
+    e.running = run.ready;
+    e.loaded = Field::of(Source::Reported, Some(run.ready));
+    e.loaded_ctx = Field::of(Source::Reported, run.context);
+    apply_fit(&mut e, hw, &arch, weights, projector, needed);
+    // The server's own entry wins over one of the same name.
+    entries.retain(|other| !(other.provider == e.provider && other.model_id == e.model_id));
+    entries.push(e);
+}
+
 /// Size, shape and projector of a model file.
-fn file_facts(e: &mut Entry, m: &DetectedLocalModel) -> (Arch, Option<f64>, f64) {
-    let path = Path::new(&m.path_or_ref);
+fn file_facts(e: &mut Entry, file: &str, name: &str) -> (Arch, Option<f64>, f64) {
+    let path = Path::new(file);
     let size = std::fs::metadata(path).ok().map(|md| round2(md.len() as f64 / GIB));
     e.disk_gb = Field::of(Source::Measured, size);
     let arch = read_arch(path).unwrap_or_default();
     apply_arch(e, &arch, Source::Reported);
-    let weights = size.filter(|_| !is_split_part(&m.name));
+    let weights = size.filter(|_| !is_split_part(name));
     (arch, weights, projector_gb(path))
 }

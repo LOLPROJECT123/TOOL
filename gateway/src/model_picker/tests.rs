@@ -21,6 +21,7 @@ fn entry(provider: &str, model: &str, dest: Destination) -> Entry {
     Entry {
         provider: provider.into(),
         model_id: model.into(),
+        aka: Vec::new(),
         endpoint: None,
         name: model.into(),
         group: if dest == Destination::Internet { Group::Api } else { Group::Device },
@@ -299,7 +300,7 @@ fn discovery(files: &[&Path], api: &[&str]) -> serde_json::Value {
 
 /// An address nothing listens on.
 fn closed() -> Engines {
-    Engines { ollama: "http://127.0.0.1:1".into(), llamacpp: "http://127.0.0.1:1".into() }
+    Engines { ollama: "http://127.0.0.1:1".into(), llamacpp: "http://127.0.0.1:1".into(), host: None }
 }
 
 /// A fake Ollama with one model.
@@ -330,7 +331,7 @@ async fn fake_ollama() -> Engines {
             });
         }
     });
-    Engines { ollama: root, llamacpp: "http://127.0.0.1:1".into() }
+    Engines { ollama: root, llamacpp: "http://127.0.0.1:1".into(), host: None }
 }
 
 fn gguf(dir: &Path, name: &str, template: &str) -> std::path::PathBuf {
@@ -496,6 +497,7 @@ async fn agents_helpers_and_phones_get_403() {
             ("POST", "/model-picker", json!({})),
             ("POST", "/model-picker/use", json!({"provider": "p", "model_id": "m"})),
             ("PUT", "/model-picker/pin", json!({"session_id": sid})),
+            ("GET", &format!("/model-picker/pin?session_id={}", sid), json!({})),
             ("PUT", "/model-picker/allow-paid", json!({"allow": true})),
         ] {
             let (status, _) = call(&s, closed(), who.clone(), method, uri, body).await;
@@ -512,7 +514,7 @@ async fn an_engine_that_never_answers_does_not_hold_up_the_list() {
     // Accepts connections and says nothing.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
-    let engines = Engines { ollama: root.clone(), llamacpp: root };
+    let engines = Engines { ollama: root.clone(), llamacpp: root, host: None };
     let start = std::time::Instant::now();
     let got = gather::gather(&s, &engines, 8192).await;
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
@@ -546,4 +548,114 @@ fn shape_and_licence_are_read_from_the_file_header() {
     // Cut short: what was read is kept, the rest stays unknown.
     std::fs::write(&p, &b[..b.len() - 6]).unwrap();
     assert_eq!(gather::read_arch(&p).unwrap().ctx, None);
+}
+
+// ---------- names the chat uses, and the server TOOL starts ----------
+
+#[tokio::test]
+async fn files_are_named_as_the_chat_names_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = gguf(dir.path(), "a-q4.gguf", "{{ x }}");
+    let b = gguf(dir.path(), "b-q4.gguf", "{{ x }}");
+    let mut report = discovery(&[&a, &b], &[]);
+    report["local_models"][0]["source_runtime"] = json!("lmstudio");
+    report["local_models"][1]["source_runtime"] = json!("hf_cache");
+    let s = state(dir.path(), report);
+    let got = gather::gather(&s, &closed(), 8192).await;
+    let provider = |p: &Path| got.entries.iter().find(|e| e.model_id == p.to_str().unwrap()).unwrap().provider.clone();
+    assert_eq!((provider(&a).as_str(), provider(&b).as_str()), ("lmstudio", "llamacpp"));
+    // A file that is not running cannot be taken into use.
+    let body = json!({"provider": "llamacpp", "model_id": b.to_str().unwrap()});
+    assert_eq!(call(&s, closed(), owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::CONFLICT);
+}
+
+/// engine_host's stand-in for llama-server, built once per test run.
+fn fake_llama() -> &'static Path {
+    static BIN: std::sync::OnceLock<(tempfile::TempDir, std::path::PathBuf)> = std::sync::OnceLock::new();
+    &BIN.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fake_llama_server.rs");
+        std::fs::write(&source, include_str!("../engine_host/testdata/fake_llama_server.rs")).unwrap();
+        let out = dir.path().join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
+        let status = std::process::Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+            .args(["--edition", "2021", "-o"])
+            .arg(&out)
+            .arg(&source)
+            .status()
+            .expect("rustc runs");
+        assert!(status.success());
+        (dir, out)
+    })
+    .1
+}
+
+#[tokio::test]
+async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
+    use crate::engine_host::{model_id_of, running, Host, HostConfig, Phase, StartRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join(fake_llama().file_name().unwrap());
+    if std::fs::hard_link(fake_llama(), &program).is_err() {
+        std::fs::copy(fake_llama(), &program).unwrap();
+    }
+    std::fs::write(bin.join("mode"), "ok").unwrap();
+    let models = dir.path().join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    let file = gguf(&models, "tiny-q4.gguf", "{{ x }}");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let s = state(&data, discovery(&[&file], &[]));
+    crate::model_integrity::observe(&s.db, &file).unwrap();
+    let host = Host::new(HostConfig {
+        search_dirs: Some(vec![bin.clone()]),
+        start_deadline: std::time::Duration::from_secs(60),
+        probe_timeout: std::time::Duration::from_secs(20),
+    });
+    let engines = Engines { host: Some(host.clone()), ..closed() };
+    let path = file.to_str().unwrap().to_string();
+    assert_eq!(running(Some(&host)), None, "nothing started");
+
+    let req = StartRequest {
+        program: program.to_string_lossy().into_owned(),
+        model_id: model_id_of(&path),
+        context: Some(8192),
+        parallel: Some(2),
+        ..Default::default()
+    };
+    host.start(s.db.clone(), data.clone(), "owner".into(), req).await.expect("start");
+    // The process is up but not yet checked.
+    assert_eq!(running(Some(&host)), None, "starting");
+    for _ in 0..600 {
+        if host.status().await.state == Phase::Ready {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let run = running(Some(&host)).expect("ready");
+    assert_eq!((run.model_id.as_str(), run.context, run.ready), ("tiny-q4.gguf", Some(4096), true));
+    assert_eq!(run.model_file, model_id_of(&path));
+    let key = crate::engine_host::key_for(&reqwest::Url::parse(&run.base_url).unwrap()).expect("our server");
+    assert!(!serde_json::to_string(&run).unwrap().contains(&key));
+
+    let got = gather::gather(&s, &engines, 8192).await;
+    let ours: Vec<_> = got.entries.iter().filter(|e| e.name.starts_with("tiny-q4")).collect();
+    assert_eq!(ours.len(), 1, "one entry, not a file and a server");
+    assert_eq!((ours[0].provider.as_str(), ours[0].model_id.as_str()), ("llamacpp", "tiny-q4.gguf"));
+    assert_eq!(ours[0].endpoint.as_deref(), Some(run.base_url.as_str()));
+    assert!(!serde_json::to_string(&got.entries).unwrap().contains(&key));
+
+    // A choice made by the file's path still means this entry.
+    let body = json!({"provider": "llamacpp", "model_id": path});
+    let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await;
+    assert_eq!((status, v["model_id"].as_str()), (StatusCode::OK, Some("tiny-q4.gguf")), "{}", v);
+    assert!(!v.to_string().contains(&key));
+
+    host.stop(&s.db, "owner");
+    assert_eq!(running(Some(&host)), None, "stopped");
+    let got = gather::gather(&s, &engines, 8192).await;
+    assert!(got.entries.iter().any(|e| e.model_id == path && !e.running));
+    // The server's name is gone: a choice of it is refused, not replaced.
+    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf"});
+    assert_eq!(call(&s, engines, owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::NOT_FOUND);
 }

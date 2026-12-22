@@ -95,6 +95,8 @@ pub enum Group {
 pub struct Entry {
     pub provider: String,
     pub model_id: String,
+    /// Other names this same entry has (a file that a server is serving).
+    pub aka: Vec<Key>,
     pub endpoint: Option<String>,
     pub name: String,
     pub group: Group,
@@ -146,7 +148,7 @@ pub struct Key {
 
 impl Key {
     pub fn is(&self, e: &Entry) -> bool {
-        e.provider == self.provider && e.model_id == self.model_id
+        (e.provider == self.provider && e.model_id == self.model_id) || e.aka.contains(self)
     }
     pub fn of(e: &Entry) -> Key {
         Key { provider: e.provider.clone(), model_id: e.model_id.clone() }
@@ -324,7 +326,7 @@ pub fn choose(input: &Input) -> Choice {
             reasons.push("Start it in your engine first.".into());
         }
         reasons.extend(describe(input, e));
-        return Choice { status: "pinned", pick: Some(pin.clone()), reasons, runners_up: vec![] };
+        return Choice { status: "pinned", pick: Some(Key::of(e)), reasons, runners_up: vec![] };
     }
 
     let (mut eligible, mut skipped): (Vec<&Entry>, Vec<(&Entry, String)>) = (Vec::new(), Vec::new());

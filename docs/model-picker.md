@@ -27,6 +27,16 @@ stays. The same facts give the same answer.
 A model you pin to a chat is never replaced. If it disappears or is blocked,
 the picker says so and asks.
 
+## In the chat
+
+Open **Model picker** beside the model list. The chat keeps the model you chose.
+A chat with a pin uses its pin, and the list is locked until you remove it. If
+the chosen model is no longer available, it is shown as such and nothing is
+sent until you choose another one. It is never swapped for a different model.
+
+A llama.cpp server started by TOOL and the file it serves are shown as one
+entry.
+
 Choosing a model here does not skip any check: privacy, spend and file checks
 run again when you send a message. Only the owner can use the picker.
 

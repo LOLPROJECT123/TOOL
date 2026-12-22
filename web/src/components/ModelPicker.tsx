@@ -26,6 +26,8 @@ interface Entry {
   model_id: string;
   endpoint: string | null;
   name: string;
+  /** Other keys that mean this same entry. */
+  aka: Key[];
   group: 'device' | 'fleet' | 'api';
   device: string;
   disk_gb: Field<number>;
@@ -45,7 +47,7 @@ interface Entry {
   allowed_by_privacy: boolean;
 }
 
-interface Key {
+export interface Key {
   provider: string;
   model_id: string;
 }
@@ -69,7 +71,56 @@ export interface PickedModel {
   provider: string;
   model_id: string;
   endpoint: string | null;
+  name: string;
 }
+
+// ---- Which model the chat uses (pure, no fallback) ----
+
+export interface Selected {
+  provider: string;
+  model_id: string;
+  endpoint?: string;
+  name?: string;
+  /** Taken from the picker, so it need not be in the chat's own list. */
+  fromPicker?: boolean;
+}
+
+export interface ChatOption {
+  provider: string;
+  model_id: string;
+  label: string;
+  residency: string;
+  endpoint?: string;
+  /** A server TOOL started that is not running now (#118). */
+  stopped?: boolean;
+}
+
+export const UNAVAILABLE_MESSAGE = 'The chosen model is no longer available. Choose another one.';
+
+export const keyOf = (m: Key) => `${m.provider}::${m.model_id}`;
+
+/**
+ * The wanted model, never another one in its place. `gone` is the key the
+ * gateway last refused. `listed` says whether the chat's own list has it.
+ */
+export function resolveSelection(options: ChatOption[], wanted: Selected, gone: string | null) {
+  const found = options.find((m) => m.provider === wanted.provider && m.model_id === wanted.model_id);
+  if (found) {
+    const model: ChatOption = { ...found, endpoint: found.endpoint ?? wanted.endpoint };
+    return { model, problem: found.stopped ? ('stopped' as const) : null, listed: true };
+  }
+  const missing = !wanted.fromPicker || gone === keyOf(wanted);
+  const name = wanted.name ?? wanted.model_id;
+  const model: ChatOption = {
+    provider: wanted.provider,
+    model_id: wanted.model_id,
+    endpoint: wanted.endpoint,
+    label: missing ? `${name} (not available)` : `${name} (chosen in the picker)`,
+    residency: '',
+  };
+  return { model, problem: missing ? ('unavailable' as const) : null, listed: false };
+}
+
 
 interface Props {
   sessionId: string | null;
@@ -78,6 +129,8 @@ interface Props {
   current?: Key;
   /** Called after the gateway has accepted the choice. */
   onChoose?: (model: PickedModel) => void;
+  /** Called after a pin was set or removed. */
+  onPinChange?: () => void;
 }
 
 const BADGE: Record<Entry['fit']['badge'], string> = {
@@ -101,7 +154,8 @@ const GROUPS: { id: Entry['group']; title: string }[] = [
   { id: 'api', title: 'API' },
 ];
 
-const same = (a: Key | null | undefined, b: Key) => !!a && a.provider === b.provider && a.model_id === b.model_id;
+const same = (a: Key | null | undefined, b: Key & { aka?: Key[] }): boolean =>
+  !!a && ((a.provider === b.provider && a.model_id === b.model_id) || !!b.aka?.some((k) => same(a, k)));
 
 function show<T>(label: string, f: Field<T>, format: (v: T) => string = String) {
   return f.value === null ? `${label}: unknown` : `${label}: ${format(f.value)} (${f.source})`;
@@ -123,7 +177,7 @@ async function errorText(res: Response): Promise<string> {
   return `Request failed (HTTP ${res.status}).`;
 }
 
-export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose }: Props) {
+export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose, onPinChange }: Props) {
   const [data, setData] = useState<PickerList | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -170,11 +224,15 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
   }, [load]);
 
   const pin = async (model: Key | null) => {
-    if (await send('/api/model-picker/pin', 'PUT', { session_id: sessionId, privacy_class: privacyClass, model })) await load();
+    if (await send('/api/model-picker/pin', 'PUT', { session_id: sessionId, privacy_class: privacyClass, model })) {
+      onPinChange?.();
+      await load();
+    }
   };
 
   const use = async (model: Key) => {
-    const d = await send('/api/model-picker/use', 'POST', { session_id: sessionId, privacy_class: privacyClass, ...model });
+    const { provider, model_id } = model;
+    const d = await send('/api/model-picker/use', 'POST', { session_id: sessionId, privacy_class: privacyClass, provider, model_id });
     if (d) onChoose?.(d as PickedModel);
   };
 
@@ -284,6 +342,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                 .map((e) => {
                   const blocked = !!e.file_check?.blocked;
                   const usable = !blocked && e.allowed_by_privacy && e.group !== 'fleet';
+                  const pinned = same(data.pin, e);
                   return (
                     <div className="card" key={`${e.provider}::${e.model_id}`} style={{ overflowWrap: 'anywhere' }}>
                       <div className="card-header">
@@ -313,13 +372,13 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                       {!e.running && <p className="muted-sm">Start it in your engine first.</p>}
                       {!e.allowed_by_privacy && <p className="muted-sm">The privacy level does not allow this model.</p>}
                       {onChoose && (
-                        <button type="button" className="btn sm" disabled={!usable} onClick={() => use(e)}>
+                        <button type="button" className="btn sm" disabled={!usable || !e.running} onClick={() => use(e)}>
                           Use
                         </button>
                       )}
                       {sessionId && (
-                        <button type="button" className="btn sm" disabled={!usable && !same(data.pin, e)} onClick={() => pin(same(data.pin, e) ? null : { provider: e.provider, model_id: e.model_id })}>
-                          {same(data.pin, e) ? 'Unpin' : 'Pin to this chat'}
+                        <button type="button" className="btn sm" disabled={!usable && !pinned} onClick={() => pin(pinned ? null : { provider: e.provider, model_id: e.model_id })}>
+                          {pinned ? 'Unpin' : 'Pin to this chat'}
                         </button>
                       )}
                     </div>

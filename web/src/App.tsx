@@ -17,7 +17,8 @@ import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
-import { ModelPicker } from './components/ModelPicker';
+import { ModelPicker, UNAVAILABLE_MESSAGE, keyOf, resolveSelection } from './components/ModelPicker';
+import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
 import { OpenSpecPanel } from './components/OpenSpecPanel';
@@ -72,6 +73,16 @@ const BUILTIN_MODELS = [
   { provider: 'opencode', model_id: 'deepseek-v4.1-flash-free', label: 'OpenCode Zen — DeepSeek V4.1 Flash (BYOK)', residency: 'Third-party API' },
 ];
 
+/** The provider name the chat uses for a model found on this computer. */
+const chatProvider = (runtime: string) => (runtime === 'ollama' ? 'ollama' : runtime === 'lmstudio' ? 'lmstudio' : 'llamacpp');
+
+/** The chat's pinned model, or null. Throws when it cannot be read. */
+async function readPin(sessionId: string): Promise<Key | null> {
+  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
+  if (!res.ok) throw new Error('pin');
+  return (await res.json()).pin;
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [tab, setTab] = useState<Tab>('chat');
@@ -109,7 +120,13 @@ export default function App() {
 
   // Composer controls
   const [prompt, setPrompt] = useState('');
-  const [selectedModelKey, setSelectedModelKey] = useState('gemini::gemini-3.5-flash-lite');
+  // The model the owner chose, held as the object itself. A chat's pin goes
+  // over it; nothing else replaces it.
+  const [chosen, setChosen] = useState<Selected>({ provider: 'gemini', model_id: 'gemini-3.5-flash-lite' });
+  const [pinned, setPinned] = useState<{ sessionId: string; model: Key } | null>(null);
+  const [pinVersion, setPinVersion] = useState(0);
+  const [refused, setRefused] = useState<string | null>(null);
+  const [showPicker, setShowPicker] = useState(false);
   const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('api_ok');
   const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
@@ -195,17 +212,16 @@ export default function App() {
         setDiscovery(d);
         if (d.local_models && d.local_models.length > 0) {
           const m = d.local_models[0];
-          const rt = m.source_runtime === 'basalt' ? 'basalt' : m.source_runtime === 'ollama' ? 'ollama' : 'magnitude';
-          setSelectedModelKey(`${rt}::${m.path_or_ref || m.name}`);
+          setChosen({ provider: chatProvider(m.source_runtime), model_id: m.path_or_ref || m.name });
           setPrivacyClass('local_only');
         } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'gemini' && p.configured)) {
-          setSelectedModelKey('gemini::gemini-3.5-flash-lite');
+          setChosen({ provider: 'gemini', model_id: 'gemini-3.5-flash-lite' });
           setPrivacyClass('api_ok');
         } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'openrouter' && p.configured)) {
-          setSelectedModelKey('openrouter::openai/gpt-4.1-mini');
+          setChosen({ provider: 'openrouter', model_id: 'openai/gpt-4.1-mini' });
           setPrivacyClass('api_ok');
         } else {
-          setSelectedModelKey('local_builtin::qwen3-4b-local');
+          setChosen({ provider: 'local_builtin', model_id: 'qwen3-4b-local' });
           setPrivacyClass('local_only');
         }
       }
@@ -237,9 +253,13 @@ export default function App() {
   // The llama.cpp server TOOL started (#118).
   const hosted = useHostedModel();
 
-  const modelOptions = useMemo(() => {
+  const pinModel = pinned && pinned.sessionId === activeSessionId ? pinned.model : null;
+  const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
+  const wantedKey = keyOf(wanted);
+
+  const modelOptions = useMemo((): ChatOption[] => {
     const detected = (discovery?.local_models ?? []).map((m) => ({
-      provider: m.source_runtime === 'ollama' ? 'ollama' : m.source_runtime === 'lmstudio' ? 'lmstudio' : 'llamacpp',
+      provider: chatProvider(m.source_runtime),
       model_id: m.path_or_ref || m.name,
       label: `${m.name} (${m.source_runtime}, ${m.quant})`,
       residency: 'Local',
@@ -247,18 +267,75 @@ export default function App() {
     }));
     return [
       ...detected,
-      ...hostedModelEntries(hosted, selectedModelKey),
+      ...hostedModelEntries(hosted, wantedKey),
       ...BUILTIN_MODELS.map((b) => ({ ...b, endpoint: undefined as string | undefined })),
     ];
-  }, [discovery, hosted, selectedModelKey]);
+  }, [discovery, hosted, wantedKey]);
 
-  const selectedModel = useMemo(() => {
-    const [prov, mid] = selectedModelKey.split('::');
-    return (
-      modelOptions.find((m) => m.provider === prov && m.model_id === mid) ??
-      modelOptions[0]
-    );
-  }, [modelOptions, selectedModelKey]);
+  // Shown in the chat. New chats record the owner's choice, never another
+  // chat's pin.
+  const selection = resolveSelection(modelOptions, wanted, refused);
+  const selectedModel = selection.model;
+  const baseModel = resolveSelection(modelOptions, chosen, refused).model;
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    let stale = false;
+    readPin(activeSessionId)
+      .then((model) => {
+        if (!stale) setPinned(model ? { sessionId: activeSessionId, model } : null);
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [activeSessionId, pinVersion]);
+
+  const chooseFromPicker = (m: PickedModel) => {
+    if (pinModel) {
+      setChatError('This chat has a pinned model. Remove the pin to use another one here.');
+      return;
+    }
+    setRefused(null);
+    setChosen({ provider: m.provider, model_id: m.model_id, endpoint: m.endpoint ?? undefined, name: m.name, fromPicker: true });
+    setShowPicker(false);
+  };
+
+  /**
+   * The model to send to, checked for this chat. Its pin is read now, not
+   * from the screen. Returns a plain message when nothing may be sent.
+   */
+  const modelForSend = async (sid: string): Promise<{ model: ChatOption } | { error: string }> => {
+    let pin: Key | null;
+    try {
+      pin = await readPin(sid);
+    } catch {
+      return { error: "Could not check this chat's pinned model, so nothing was sent." };
+    }
+    setPinned(pin ? { sessionId: sid, model: pin } : null);
+    const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
+    const options = [...modelOptions, ...hostedModelEntries(hosted, keyOf(want))];
+    const found = resolveSelection(options, want, null);
+    if (found.problem === 'stopped') return { error: HOSTED_STOPPED_MESSAGE };
+    if (found.problem) return { error: UNAVAILABLE_MESSAGE };
+    if (!pin && found.listed) return { model: found.model };
+    const res = await fetch('/api/model-picker/use', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setRefused(keyOf(want));
+      const why = data.error || UNAVAILABLE_MESSAGE;
+      return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
+    }
+    setRefused(null);
+    const picked = data as PickedModel;
+    return {
+      model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: picked.endpoint ?? undefined },
+    };
+  };
 
   const handleRescan = async () => {
     setScanning(true);
@@ -302,8 +379,8 @@ export default function App() {
       body: JSON.stringify({
         title: prompt.trim().slice(0, 42) || 'New Local Session',
         privacy_class: privacyClass,
-        provider: selectedModel.provider,
-        model_id: selectedModel.model_id,
+        provider: baseModel.provider,
+        model_id: baseModel.model_id,
         efficiency_mode: efficiencyMode,
         explanation_level: explanationLevel,
         runtime_adapter: 'native',
@@ -322,8 +399,8 @@ export default function App() {
       body: JSON.stringify({
         title: `Session ${sessions.length + 1}`,
         privacy_class: privacyClass,
-        provider: selectedModel.provider,
-        model_id: selectedModel.model_id,
+        provider: baseModel.provider,
+        model_id: baseModel.model_id,
         efficiency_mode: efficiencyMode,
         explanation_level: explanationLevel,
         runtime_adapter: 'native',
@@ -538,8 +615,9 @@ export default function App() {
   const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
     const text = (overrideText ?? prompt).trim();
     if (!text || sending) return;
-    if (selectedModel && 'stopped' in selectedModel && selectedModel.stopped) {
-      setChatError(HOSTED_STOPPED_MESSAGE);
+    // With no chat yet there is no pin: check before making one.
+    if (!activeSessionId && selection.problem) {
+      setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
       return;
     }
     setChatError(null);
@@ -552,6 +630,13 @@ export default function App() {
     try {
       const sid = await ensureSession();
       runSessionRef.current = sid;
+      const target = await modelForSend(sid);
+      if (controller.signal.aborted) return;
+      if ('error' in target) {
+        setChatError(target.error);
+        setStreamingText(null);
+        return;
+      }
       if (!overrideText) setPrompt('');
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',
@@ -559,9 +644,9 @@ export default function App() {
         signal: controller.signal,
         body: JSON.stringify({
           text,
-          provider: selectedModel.provider,
-          model_id: selectedModel.model_id,
-          endpoint: selectedModel.endpoint,
+          provider: target.model.provider,
+          model_id: target.model.model_id,
+          endpoint: target.model.endpoint,
           privacy_class: privacyClass,
           explanation_level: overrideLevel ?? explanationLevel,
         }),
@@ -1038,7 +1123,12 @@ export default function App() {
                       )}
                     </div>
 
-                    <ModelPicker sessionId={activeSessionId} privacyClass={privacyClass} />
+                    <ModelPicker
+                      sessionId={activeSessionId}
+                      privacyClass={privacyClass}
+                      onChoose={chooseFromPicker}
+                      onPinChange={() => setPinVersion((v) => v + 1)}
+                    />
 
                     <div className="card">
                       <div className="card-header">
@@ -1258,6 +1348,18 @@ export default function App() {
                 </div>
               </div>
 
+              {showPicker && (
+                <div style={{ maxHeight: '50vh', overflow: 'auto' }}>
+                  <ModelPicker
+                    sessionId={activeSessionId}
+                    privacyClass={privacyClass}
+                    prompt={prompt}
+                    current={{ provider: selectedModel.provider, model_id: selectedModel.model_id }}
+                    onChoose={chooseFromPicker}
+                    onPinChange={() => setPinVersion((v) => v + 1)}
+                  />
+                </div>
+              )}
               <div className="composer-box">
                 <textarea
                   id="chat-composer"
@@ -1277,17 +1379,25 @@ export default function App() {
                       + Attach
                       <input type="file" accept=".txt,.md,.json,.csv,.rs,.ts,.tsx,.py" hidden onChange={async (e) => { const f=e.target.files?.[0]; if(f){ const t=await f.text(); handlePromptChange((prompt?prompt+'\n\n':'')+'File: '+f.name+'\n'+t.slice(0,20000)); } e.target.value=''; }} />
                     </label>
+                    <button type="button" className="btn sm" aria-expanded={showPicker} onClick={() => setShowPicker((v) => !v)}>
+                      {showPicker ? 'Close picker' : 'Model picker'}
+                    </button>
                     <ImprovePromptButton text={prompt} sessionId={activeSessionId} onAccept={handlePromptChange} />
                     <select
                       id="model-picker"
                       className="select-pill"
                       aria-label="Select model"
-                      value={selectedModelKey}
+                      value={wantedKey}
+                      disabled={!!pinModel}
+                      title={pinModel ? 'This chat has a pinned model. Remove the pin in the model picker to change it.' : undefined}
                       onChange={(e) => {
                         const val = e.target.value;
-                        setSelectedModelKey(val);
+                        const next = modelOptions.find((m) => keyOf(m) === val);
+                        if (next) setChosen({ provider: next.provider, model_id: next.model_id });
+                        setRefused(null);
                       }}
                     >
+                      {!selection.listed && <option value={wantedKey}>{selectedModel.label}</option>}
                       {modelOptions.map((m) => (
                         <option key={`${m.provider}::${m.model_id}`} value={`${m.provider}::${m.model_id}`}>
                           {m.label}
