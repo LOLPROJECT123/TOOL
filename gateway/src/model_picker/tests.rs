@@ -302,9 +302,21 @@ fn discovery(files: &[&Path], api: &[&str]) -> serde_json::Value {
     })
 }
 
+/// Longer than any test machine needs: a wait ends as soon as the answer
+/// comes, so no result depends on how fast the machine is.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// An address nothing listens on.
 fn closed() -> Engines {
-    Engines { ollama: "http://127.0.0.1:1".into(), llamacpp: "http://127.0.0.1:1".into(), host: None, ..Engines::default() }
+    Engines {
+        ollama: "http://127.0.0.1:1".into(),
+        llamacpp: "http://127.0.0.1:1".into(),
+        host: None,
+        file_deadline: PATIENT,
+        probe_timeout: PATIENT,
+        detail_deadline: PATIENT,
+        build_client: gather::probe_client,
+    }
 }
 
 /// A fake Ollama with one model.
@@ -343,7 +355,7 @@ async fn fake_ollama_with(tags: serde_json::Value, show: Option<serde_json::Valu
             });
         }
     });
-    Engines { ollama: root, llamacpp: "http://127.0.0.1:1".into(), host: None, ..Engines::default() }
+    Engines { ollama: root, ..closed() }
 }
 
 fn gguf(dir: &Path, name: &str, template: &str) -> std::path::PathBuf {
@@ -526,10 +538,11 @@ async fn an_engine_that_never_answers_does_not_hold_up_the_list() {
     // Accepts connections and says nothing.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
-    let engines = Engines { ollama: root.clone(), llamacpp: root, host: None, ..Engines::default() };
-    let start = std::time::Instant::now();
-    let got = gather::gather(&s, &engines, 8192).await;
-    assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+    let short = std::time::Duration::from_millis(100);
+    let engines = Engines { ollama: root.clone(), llamacpp: root, probe_timeout: short, detail_deadline: short, ..closed() };
+    // The limits end the wait; without them this would never return.
+    let got = tokio::time::timeout(PATIENT, gather::gather(&s, &engines, 8192)).await.expect("the list was held up");
+    assert!(got.silent.contains(&"ollama"));
     assert!(got.entries.iter().any(|e| e.provider == "local_builtin"));
 }
 
@@ -714,8 +727,13 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200)).is_err()
     });
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let after = running(Some(&host));
+    // The host's watcher still cannot run, so only the process check can say.
+    let after = (0..600)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            running(Some(&host)).is_none().then_some(())
+        })
+        .map_or_else(|| running(Some(&host)), |()| None);
     host.stop(&s.db, "owner").await;
     assert!(ended, "the fake server ended");
     assert_eq!(after, None, "a dead process");
@@ -747,6 +765,8 @@ async fn an_ollama_model_that_runs_elsewhere_is_not_local() {
         ("model in show", tags(json!({})), Some(remote_show), "not_here"),
         ("host in tags, no show", tags(json!({"remote_host":"https://example.com"})), None, "not_here"),
         ("nothing says", tags(json!({})), None, "unknown"),
+        ("the answer is a list", tags(json!({})), Some(json!([])), "unknown"),
+        ("the answer is text", tags(json!({})), Some(json!("ok")), "unknown"),
     ];
     for (case, tags, show, badge) in cases {
         let engines = fake_ollama_with(tags, show).await;
@@ -775,6 +795,65 @@ async fn an_over_long_engine_answer_is_cut() {
     let got = gather::gather(&s, &fake_ollama_with(tags, None).await, 8192).await;
     assert!(!got.entries.iter().any(|e| e.provider == "ollama"));
     assert!(got.silent.contains(&"ollama"));
+}
+
+/// Stands for a computer where loading certificates is slow: longer than one
+/// request to an engine is allowed to take.
+fn slow_to_build(timeout: std::time::Duration) -> Option<reqwest::Client> {
+    std::thread::sleep(timeout + std::time::Duration::from_millis(200));
+    gather::probe_client(timeout)
+}
+
+#[tokio::test]
+async fn a_slow_client_build_costs_no_request_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let tags = json!({"models":[{"name":"quick:1b","size":100u64}]});
+    let mock = fake_ollama_with(tags, Some(json!({"capabilities":["completion"]}))).await;
+    // The limits the gateway ships with.
+    let engines = Engines {
+        ollama: mock.ollama,
+        llamacpp: mock.llamacpp,
+        build_client: slow_to_build,
+        ..Engines::default()
+    };
+    let got = gather::gather(&s, &engines, 8192).await;
+    let e = got.entries.iter().find(|e| e.model_id == "quick:1b").expect("the model is listed");
+    assert_eq!((e.group, e.loaded.value), (Group::Device, Some(false)));
+}
+
+#[test]
+fn engines_are_asked_over_plain_http_on_this_computer_only() {
+    for root in ["http://127.0.0.1:11434", "http://localhost:11434", "http://[::1]:11434"] {
+        assert!(gather::is_local_http(root), "{root}");
+    }
+    for root in ["https://127.0.0.1:11434", "http://192.168.1.5:11434", "http://example.com", "http://a:b@127.0.0.1", "127.0.0.1:11434"] {
+        assert!(!gather::is_local_http(root), "{root}");
+    }
+}
+
+#[tokio::test]
+async fn two_callers_of_one_read_both_get_its_result() {
+    let reads = gather::Reads::new(8);
+    let read = |_: &str, _: bool| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        1
+    };
+    let paths = || [("a".to_string(), false)].into();
+    let (first, second) = tokio::join!(
+        gather::look_at(&reads, paths(), PATIENT, read),
+        gather::look_at(&reads, paths(), PATIENT, read)
+    );
+    assert_eq!((first.get("a"), second.get("a")), (Some(&1), Some(&1)));
+}
+
+#[test]
+fn a_header_that_could_not_be_read_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("later.gguf");
+    assert_eq!(gather::cached_arch(&path, 1, None).split, None);
+    std::fs::write(&path, split_header(0, 0, Some((4, 2u32.to_le_bytes().to_vec())))).unwrap();
+    assert_eq!(gather::cached_arch(&path, 1, None).split, Some(true));
 }
 
 // ---------- the graphics reading ----------
@@ -975,14 +1054,20 @@ fn paid_model_ids_match_the_chat() {
 
 #[tokio::test]
 async fn one_slow_file_does_not_use_up_the_time_for_the_others() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let held = release.clone();
     let paths = [("a-slow", false), ("b", false), ("c", false)].map(|(p, h)| (p.to_string(), h)).into();
-    let got = gather::look_at(&gather::Reads::new(8), paths, std::time::Duration::from_millis(500), |path, _| {
-        if path == "a-slow" {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+    // The slow read never ends on its own. The deadline is far longer than
+    // the other two reads can take.
+    let got = gather::look_at(&gather::Reads::new(8), paths, std::time::Duration::from_secs(10), move |path, _| {
+        while path == "a-slow" && !held.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         1
     })
     .await;
+    release.store(true, Ordering::SeqCst);
     let mut names: Vec<_> = got.keys().map(String::as_str).collect();
     names.sort();
     assert_eq!(names, ["b", "c"]);
@@ -1122,27 +1207,50 @@ fn stuck_reads_hold_up_only_themselves() {
             }
         };
         let many = || (0..40).map(|i| (format!("stuck-{i:02}"), false)).collect();
-        let wait = Duration::from_millis(300);
-        let reads = gather::Reads::new(8);
-        let first = gather::look_at(&reads, many(), wait, stuck()).await;
+        // A read that starts is waited for as long as it takes.
+        let call = |reads: &Arc<gather::Reads<i32>>, paths: std::collections::BTreeMap<String, bool>| {
+            let (reads, read) = (reads.clone(), stuck());
+            tokio::spawn(async move { gather::look_at(&reads, paths, PATIENT * 10, read).await })
+        };
+        let until_started = |n: usize| {
+            let started = started.clone();
+            tokio::time::timeout(PATIENT, async move {
+                while started.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        let reads = Arc::new(gather::Reads::new(8));
+        let first = call(&reads, many());
+        let eight = until_started(8).await;
         // Other blocking work still gets a thread.
-        let other = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 1)).await;
-        gather::look_at(&reads, many(), wait, stuck()).await;
+        let other = tokio::time::timeout(PATIENT / 2, tokio::task::spawn_blocking(|| 1)).await;
+        // Every permit is held, so a second call starts nothing.
+        gather::look_at(&reads, many(), Duration::from_millis(100), stuck()).await;
         let begun = started.load(Ordering::SeqCst);
 
         // A path still being read is not read a second time.
-        let reads = gather::Reads::new(8);
+        let reads = Arc::new(gather::Reads::new(8));
         let one = [("stuck-a".to_string(), false)];
-        gather::look_at(&reads, one.clone().into(), wait, stuck()).await;
-        let both = [one[0].clone(), ("b".to_string(), false)].into();
-        let second = gather::look_at(&reads, both, wait, stuck()).await;
+        let held = call(&reads, one.clone().into());
+        let ninth = until_started(begun + 1).await;
+        let both = {
+            let (reads, read) = (reads.clone(), stuck());
+            let paths = [one[0].clone(), ("b".to_string(), false)].into();
+            tokio::spawn(async move { gather::look_at(&reads, paths, Duration::from_secs(10), read).await })
+        };
+        let second = tokio::time::timeout(PATIENT / 2, both).await;
         let again = started.load(Ordering::SeqCst) - begun;
         release.store(true, Ordering::SeqCst);
+        first.await.unwrap();
+        held.await.unwrap();
 
-        assert!(first.is_empty());
+        assert!(eight.is_ok() && ninth.is_ok(), "the reads started");
         assert!(other.is_ok(), "an unrelated job was held up");
         assert_eq!(begun, 8, "one limit for all calls");
         assert_eq!(again, 1, "the stuck path was not started again");
+        let second = second.expect("the other path was held up").unwrap();
         assert_eq!(second.keys().collect::<Vec<_>>(), ["b"]);
     });
 }
@@ -1187,8 +1295,7 @@ async fn split_is_read_in_any_width_and_unknown_is_never_not_split() {
         write("long.gguf", split_header(17, 1 << 20, Some((2, 3u16.to_le_bytes().to_vec())))),
     ];
     let s = state(dir.path(), discovery(&files.iter().map(|p| p.as_path()).collect::<Vec<_>>(), &[]));
-    let engines = Engines { file_deadline: std::time::Duration::from_secs(60), ..closed() };
-    let got = gather::gather(&s, &engines, 8192).await;
+    let got = gather::gather(&s, &closed(), 8192).await;
     let seen: Vec<(bool, bool)> = files
         .iter()
         .map(|p| {

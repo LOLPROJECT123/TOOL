@@ -10,7 +10,8 @@ use crate::engine_host::{split_name, Running};
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le};
 use crate::providers::model_origin::{is_forwarded_name, names_a_remote};
 use crate::providers::{destination, Destination};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map, BTreeMap, HashMap};
+use tokio::sync::watch;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -68,12 +69,48 @@ pub struct Engines {
     pub host: Option<crate::engine_host::Host>,
     /// Time allowed for looking at model files.
     pub file_deadline: Duration,
+    /// Time allowed for one request to an engine.
+    pub probe_timeout: Duration,
+    /// Time allowed for all the per-model detail requests together.
+    pub detail_deadline: Duration,
+    /// Builds the client for the requests to Ollama.
+    pub build_client: fn(Duration) -> Option<reqwest::Client>,
 }
 
 impl Default for Engines {
     fn default() -> Self {
-        Engines { ollama: "http://127.0.0.1:11434".into(), llamacpp: "http://127.0.0.1:8080".into(), host: None, file_deadline: FILE_DEADLINE }
+        Engines {
+            ollama: "http://127.0.0.1:11434".into(),
+            llamacpp: "http://127.0.0.1:8080".into(),
+            host: None,
+            file_deadline: FILE_DEADLINE,
+            probe_timeout: PROBE_TIMEOUT,
+            detail_deadline: DETAIL_DEADLINE,
+            build_client: probe_client,
+        }
     }
+}
+
+/// A client for plain `http://` to this computer. It loads no certificates,
+/// which can take longer than a probe is allowed to.
+pub(super) fn probe_client(timeout: Duration) -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .ok()
+}
+
+/// Whether an address is plain `http://` to this computer.
+pub(super) fn is_local_http(root: &str) -> bool {
+    reqwest::Url::parse(root).is_ok_and(|url| {
+        url.scheme() == "http"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(|h| crate::auth::is_loopback_host(h.trim_start_matches('[').trim_end_matches(']')))
+    })
 }
 
 /// What the model says about its own shape.
@@ -237,7 +274,7 @@ pub fn read_arch(path: &Path) -> Option<Arch> {
 
 /// What one look at a file found.
 #[derive(Debug, Clone, Default)]
-struct FileFacts {
+pub(super) struct FileFacts {
     is_file: bool,
     size: u64,
     mtime_unix: i64,
@@ -246,7 +283,7 @@ struct FileFacts {
 }
 
 /// Headers already read, by path, size and modification time.
-fn cached_arch(path: &Path, size: u64, modified: Option<std::time::SystemTime>) -> Arch {
+pub(super) fn cached_arch(path: &Path, size: u64, modified: Option<std::time::SystemTime>) -> Arch {
     type Cache = Mutex<HashMap<PathBuf, (u64, Option<std::time::SystemTime>, Arch)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -255,7 +292,9 @@ fn cached_arch(path: &Path, size: u64, modified: Option<std::time::SystemTime>) 
             return arch.clone();
         }
     }
-    let mut arch = read_arch(path).unwrap_or_default();
+    let read = read_arch(path);
+    let really_read = read.is_some();
+    let mut arch = read.unwrap_or_default();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // The same name rule as the server TOOL starts.
     if split_name(&name) {
@@ -263,11 +302,14 @@ fn cached_arch(path: &Path, size: u64, modified: Option<std::time::SystemTime>) 
     } else if !name.to_ascii_lowercase().ends_with(".gguf") {
         arch.split = Some(false);
     }
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 1000 {
-        cache.clear();
+    // A read that failed is tried again next time.
+    if really_read {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 1000 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (size, modified, arch.clone()));
     }
-    cache.insert(path.to_path_buf(), (size, modified, arch.clone()));
     arch
 }
 
@@ -284,17 +326,22 @@ fn look(path: &str, header: bool) -> FileFacts {
     facts
 }
 
-/// The limit on file reads and the paths being read now.
-pub(super) struct Reads {
+/// The limit on file reads and the reads in progress.
+pub(super) struct Reads<T = FileFacts> {
     permits: Arc<tokio::sync::Semaphore>,
-    busy: Arc<Mutex<HashSet<String>>>,
+    busy: Busy<T>,
+}
+
+/// One entry per read in progress, giving its result to whoever else asks.
+type Busy<T> = Arc<Mutex<HashMap<(String, bool), watch::Receiver<Option<T>>>>>;
+
+impl<T> Reads<T> {
+    pub(super) fn new(at_once: usize) -> Reads<T> {
+        Reads { permits: Arc::new(tokio::sync::Semaphore::new(at_once)), busy: Arc::default() }
+    }
 }
 
 impl Reads {
-    pub(super) fn new(at_once: usize) -> Reads {
-        Reads { permits: Arc::new(tokio::sync::Semaphore::new(at_once)), busy: Arc::default() }
-    }
-
     fn shared() -> &'static Reads {
         static SHARED: OnceLock<Reads> = OnceLock::new();
         SHARED.get_or_init(|| Reads::new(READS_AT_ONCE))
@@ -302,22 +349,22 @@ impl Reads {
 }
 
 /// Marks a path as being read until the read really ends.
-struct Reading {
-    busy: Arc<Mutex<HashSet<String>>>,
-    path: String,
+struct Reading<T> {
+    busy: Busy<T>,
+    key: (String, bool),
 }
 
-impl Drop for Reading {
+impl<T> Drop for Reading<T> {
     fn drop(&mut self) {
-        self.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path);
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
     }
 }
 
 /// Look at files off the async workers, a few at a time, within one deadline.
-/// A file that was not reached in time, or that an earlier call is still
-/// reading, is not in the result.
-pub(super) async fn look_at<T: Send + 'static>(
-    reads: &Reads,
+/// A path an earlier call is still reading is not read again: its result is
+/// waited for. A file that was not reached in time is not in the result.
+pub(super) async fn look_at<T: Clone + Send + Sync + 'static>(
+    reads: &Reads<T>,
     paths: BTreeMap<String, bool>,
     deadline: Duration,
     read: impl Fn(&str, bool) -> T + Send + Sync + 'static,
@@ -325,20 +372,36 @@ pub(super) async fn look_at<T: Send + 'static>(
     let until = Instant::now() + deadline;
     let read = Arc::new(read);
     let mut tasks = tokio::task::JoinSet::new();
-    for (path, header) in paths {
+    for key in paths {
         let (read, permits, busy) = (read.clone(), reads.permits.clone(), reads.busy.clone());
         tasks.spawn(async move {
-            let permit = tokio::time::timeout_at(until.into(), permits.acquire_owned()).await.ok()?.ok()?;
-            if !busy.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
-                return None;
-            }
-            let reading = Reading { busy, path };
-            let job = tokio::task::spawn_blocking(move || {
-                // Held by the thread that reads, however long it takes.
-                let _permit = permit;
-                (Instant::now() < until).then(|| (reading.path.clone(), read(&reading.path, header)))
-            });
-            job.await.ok().flatten()
+            let in_progress = busy.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+            let mut result = match in_progress {
+                // No permit is held while waiting.
+                Some(other) => other,
+                None => {
+                    let permit = tokio::time::timeout_at(until.into(), permits.acquire_owned()).await.ok()?.ok()?;
+                    match busy.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()) {
+                        hash_map::Entry::Occupied(other) => other.get().clone(),
+                        hash_map::Entry::Vacant(slot) => {
+                            let (done, result) = watch::channel(None);
+                            slot.insert(result.clone());
+                            let reading = Reading { busy: busy.clone(), key: key.clone() };
+                            tokio::task::spawn_blocking(move || {
+                                // Held by the thread that reads, however long it takes.
+                                let _permit = permit;
+                                if Instant::now() < until {
+                                    done.send_replace(Some(read(&reading.key.0, reading.key.1)));
+                                }
+                                drop(reading);
+                            });
+                            result
+                        }
+                    }
+                }
+            };
+            let found = tokio::time::timeout_at(until.into(), result.wait_for(Option::is_some)).await.ok()?.ok()?.clone();
+            found.map(|facts| (key.0, facts))
         });
     }
     let mut found = HashMap::new();
@@ -502,8 +565,8 @@ async fn bounded_json(mut reply: reqwest::Response) -> Option<serde_json::Value>
 
 /// Ollama's installed models, or None if it does not answer. The model
 /// asked about gets its detail call first, however many there are.
-async fn ollama_models(root: &str, asked: Option<&str>) -> Option<Vec<OllamaModel>> {
-    let client = crate::providers::endpoint_http_client(PROBE_TIMEOUT).ok()?;
+async fn ollama_models(engines: &Engines, client: Option<reqwest::Client>, asked: Option<&str>) -> Option<Vec<OllamaModel>> {
+    let (root, client) = (&engines.ollama, client?);
     let tags = bounded_json(client.get(format!("{}/api/tags", root)).send().await.ok()?.error_for_status().ok()?).await?;
     let mut models: Vec<OllamaModel> = tags["models"]
         .as_array()?
@@ -537,7 +600,7 @@ async fn ollama_models(root: &str, asked: Option<&str>) -> Option<Vec<OllamaMode
             Some((i, bounded_json(reply).await?))
         });
     }
-    let deadline = tokio::time::Instant::now() + DETAIL_DEADLINE;
+    let deadline = tokio::time::Instant::now() + engines.detail_deadline;
     while let Ok(Some(done)) = tokio::time::timeout_at(deadline, calls.join_next()).await {
         let Ok(Some((i, show))) = done else { continue };
         if !show.is_object() {
@@ -699,9 +762,12 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
         }
     };
     let residency = crate::runtime::residency::global_warm_residency_manager();
-    let (ollama, ollama_ps, llama) = tokio::join!(
-        ollama_models(&engines.ollama, asked.filter(|k| k.provider == "ollama").map(|k| k.model_id.as_str())),
+    // Building a client blocks the task, so it is done before any request
+    // starts its time limit.
+    let client = is_local_http(&engines.ollama).then(|| (engines.build_client)(engines.probe_timeout)).flatten();
+    let (ollama_ps, ollama, llama) = tokio::join!(
         residency.probe_engine_residency("ollama", &engines.ollama, None),
+        ollama_models(engines, client, asked.filter(|k| k.provider == "ollama").map(|k| k.model_id.as_str())),
         residency.probe_engine_residency("llamacpp", &engines.llamacpp, None),
     );
     let ollama_ps = ollama_ps.ok().filter(|s| s.status == "running");
