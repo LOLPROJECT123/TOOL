@@ -189,7 +189,9 @@ echo DONE"#;
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1, "something appeared in the target folder");
 
     // The swap made from outside the sandbox (as if it had worked): refused.
-    std::fs::remove_dir(&ws).unwrap();
+    // The refused `ln -s` steps above leave a link entry *inside* the existing
+    // folders, so empty them first (remove_dir_all does not follow links).
+    std::fs::remove_dir_all(&ws).unwrap();
     std::fs::symlink_metadata(&ws).expect_err("removed");
     std::os::unix::fs::symlink(&target, &ws).unwrap();
     let r = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/cat", "secret.txt"], &RunOptions::new(t)).await;
@@ -201,7 +203,7 @@ echo DONE"#;
     std::fs::remove_file(&ws).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
 
-    std::fs::remove_dir(&home).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
     std::os::unix::fs::symlink(&target, &home).unwrap();
     let mut o = RunOptions::new(t);
     o.home = Some(home.clone());
