@@ -1,5 +1,7 @@
 pub mod autotuner;
 pub mod fit;
+#[cfg(test)]
+mod probe_tests;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -144,12 +146,33 @@ pub struct SystemDiscoveryReport {
 }
 
 /// Run a sacrificial subprocess probe with a strict timeout so a bad GPU driver never crashes the daemon.
+///
+/// Every probe starts in a neutral folder with a scrubbed environment and is
+/// ended if it outlives its timeout.
 async fn run_isolated_probe(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
-    let mut cmd = Command::new(program);
+    // `vars_os`: a variable that is not valid Unicode is left out, not a panic.
+    let base: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    run_probe_with_env(program, args, timeout_ms, base).await
+}
+
+/// `run_isolated_probe` with the environment to scrub passed in.
+async fn run_probe_with_env(
+    program: &str,
+    args: &[&str],
+    timeout_ms: u64,
+    base: Vec<(String, String)>,
+) -> Option<String> {
+    let env = probe_env(program, base);
+    let mut std_cmd = std::process::Command::new(program);
+    std_cmd.current_dir(probe_dir(&env)).env_clear().envs(env);
+    let mut cmd = Command::from(std_cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     let child = cmd.spawn().ok()?;
     match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
@@ -158,6 +181,70 @@ async fn run_isolated_probe(program: &str, args: &[&str], timeout_ms: u64) -> Op
         }
         _ => None,
     }
+}
+
+/// Variables one probe needs on top of the toolchain allowlist, by exact name.
+fn probe_extra_env(program: &str) -> &'static [&'static str] {
+    match program {
+        // `ollama --version` asks the server it is configured to talk to.
+        "ollama" => &["OLLAMA_HOST"],
+        // Engines built against libraries (CUDA, ROCm) outside the loader's default folders.
+        "llama-server" | "basalt" | "magnitude" => &["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"],
+        _ => &[],
+    }
+}
+
+/// The environment a probe gets: the gateway's scrubbed host environment plus
+/// `probe_extra_env`. Search paths keep only absolute folders.
+fn probe_env(program: &str, base: Vec<(String, String)>) -> Vec<(String, String)> {
+    let extra: Vec<(String, String)> = base
+        .iter()
+        .filter(|(k, v)| {
+            probe_extra_env(program).iter().any(|name| k.eq_ignore_ascii_case(name))
+                // A host written as user:password@host carries a credential.
+                && !v.contains('@')
+        })
+        .cloned()
+        .collect();
+    let mut env = crate::sandbox::scrubbed_host_env(base);
+    env.extend(extra);
+    for (k, v) in env.iter_mut() {
+        if ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"].iter().any(|n| k.eq_ignore_ascii_case(n)) {
+            let absolute = std::env::split_paths(v.as_str()).filter(|p| p.is_absolute());
+            *v = std::env::join_paths(absolute)
+                .ok()
+                .and_then(|joined| joined.into_string().ok())
+                .unwrap_or_default();
+        }
+    }
+    env
+}
+
+/// A current folder for probes that ordinary users cannot write to.
+fn probe_dir(env: &[(String, String)]) -> PathBuf {
+    if !cfg!(windows) {
+        return PathBuf::from("/");
+    }
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SYSTEMROOT"))
+        .map(|(_, v)| PathBuf::from(v))
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// Exits 0 and prints `ok` when the module named by the first argument is
+/// installed. It looks the module up without importing it, after dropping empty
+/// and relative entries from the import path (using only the built-in `sys`).
+const MODULE_INSTALLED_SCRIPT: &str = r"import sys
+sys.path[:] = [p for p in sys.path if (p[1:3] in (':\\', ':/') or p.startswith('\\\\') if sys.platform == 'win32' else p.startswith('/'))]
+import importlib.util
+if importlib.util.find_spec(sys.argv[1]) is None:
+    sys.exit(1)
+print('ok')
+";
+
+fn module_probe_args(module: &str) -> [&str; 3] {
+    ["-c", MODULE_INSTALLED_SCRIPT, module]
 }
 
 pub async fn discover_system(
@@ -809,7 +896,7 @@ async fn detect_runtimes_and_models(
 
     // 7. MLX on Apple Silicon
     if os.family == "macos" && os.arch == "aarch64" {
-        let mlx_ok = run_isolated_probe("python3", &["-c", "import mlx_lm; print('ok')"], 600)
+        let mlx_ok = run_isolated_probe("python3", &module_probe_args("mlx_lm"), 600)
             .await
             .is_some();
         runtimes.push(DetectedRuntime {
