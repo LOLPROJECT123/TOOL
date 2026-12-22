@@ -40,6 +40,7 @@ counts cover every row read.
 | Unsupported quote | evidence trial failed, right shape, and the quote is not in the source or the answer is right |
 | Wrong answer | trial failed, reply stored whole, right shape, nothing above matched |
 | Sandbox error | trial `not_graded`; audit `error`/`failed` for `shell_exec`, `network_fetch`, `shell_bg`; a probe `not_started` |
+| Local engine failed | audit `failed` from the engine host: not ready, ended on its own or would not stop |
 | Tool error | audit `error` for `file_read`, `file_write`, `file_edit`, `file_search` |
 | Timed out | audit `timed_out` |
 | Provider error | trial `error` with at least one call sent |
@@ -69,6 +70,8 @@ The record uses one word for both, so it cannot say which:
 - outgoing request `denied`: a refusal, a failed connection or a missing key
 - skill or adapter action `refused`: a refusal, an internal error or a name
   that was not found
+- engine host start `refused`: a check refused it, or the program could not be
+  started
 - pull request feedback `denied`: Local Only, or the pull request changed
   after approval
 
@@ -82,7 +85,7 @@ long chat reply was skipped, or GateLog could not record an outcome.
 
 No failure listed does not mean nothing failed:
 
-- Chat replies that fail, and tool calls refused for bad arguments, are never
+- Chat replies and side questions that fail, and tool calls refused for bad arguments, are never
   kept as rows.
 - A command that ends with an error code is stored as `executed`, so it is not
   counted.

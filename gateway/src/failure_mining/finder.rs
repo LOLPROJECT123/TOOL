@@ -84,7 +84,7 @@ pub struct Report {
 }
 
 pub const NOT_RECORDED: &[&str] = &[
-    "A chat reply that fails is not kept as a record, so failed chat replies are not counted.",
+    "A chat reply or side question that fails is not kept as a record, so those failures are not counted.",
     "Refused tool calls with bad arguments are only counted on the tools side, not kept as rows.",
     "A command that ends with an error code is stored as executed, so it is not counted as a failure.",
     "A command stopped at its time limit can be stored as a sandbox error, not as a timeout.",

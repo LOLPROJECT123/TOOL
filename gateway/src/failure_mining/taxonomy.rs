@@ -97,6 +97,13 @@ pub const TYPES: &[FailureType] = &[
         "The program runs inside the sandbox and reports a result.",
     ),
     failure(
+        "engine_failed",
+        "Local engine failed",
+        "Audit row from the engine host with outcome failed: the server did not become ready, ended on its own or would not stop.",
+        "The server ended with code 1 while loading the model.",
+        "The server becomes ready and stays up until stopped.",
+    ),
+    failure(
         "tool_error",
         "Tool error",
         "Audit row for file_read, file_write, file_edit or file_search with outcome error.",
@@ -227,6 +234,12 @@ pub const TYPES: &[FailureType] = &[
         "Removing an adapter that is not there.",
     ),
     unclear(
+        "engine_not_started",
+        "Local engine start",
+        "Audit outcome refused from the engine host. The same word is written when a check refuses the start and when the program cannot be started.",
+        "A model file that failed its integrity check.",
+    ),
+    unclear(
         "pr_not_completed",
         "Pull request feedback action",
         "Audit outcome denied from pull request feedback. The same word is written for a Local Only refusal and for a pull request that changed after approval.",
@@ -252,6 +265,10 @@ pub fn audit_type(tool: &str, outcome: &str) -> Option<&'static str> {
     if tool == "openspec.decide" && matches!(outcome, "approved" | "denied") {
         return None;
     }
+    // A side question is noted before it is sent; this is not a result.
+    if tool == "btw" && outcome == "asked" {
+        return None;
+    }
     Some(match outcome {
         "executed" | "replayed" | "exited" | "ok" | "allowed" | "resolved" | "approval_required" | "applied"
         | "archived" | "created" | "renewed" | "approved" | "intent" | "stop_requested" | "stopped_shutdown"
@@ -273,6 +290,8 @@ pub fn audit_type(tool: &str, outcome: &str) -> Option<&'static str> {
         "denied" if tool == "pr_feedback" => "pr_not_completed",
         "refused" if tool.starts_with("skill_pack.") || tool.starts_with("lora_adapter.") => "change_not_completed",
         "blocked" if tool.starts_with("openspec.") => "gate_review",
+        "refused" if tool == "engine_host" => "engine_not_started",
+        "failed" if tool == "engine_host" => "engine_failed",
         "stopped_revoked" | "stopped_expired" => "gate_revoked",
         "timed_out" => "timeout",
         "error" | "failed" if EXEC.contains(&tool) => "sandbox_error",

@@ -487,6 +487,11 @@ fn audit_rules_match_exact_tool_and_outcome() {
     for (tool, outcome, want) in [
         ("shell_exec", "error", Some("sandbox_error")),
         ("shell_exec", "executed", None),
+        ("engine_host", "ok", None),
+        ("engine_host", "refused", Some("engine_not_started")),
+        ("engine_host", "failed", Some("engine_failed")),
+        ("btw", "asked", None),
+        ("other", "asked", Some(UNKNOWN)),
         ("shell_bg", "failed", Some("sandbox_error")),
         ("shell_bg", "exited", None),
         ("external_agent_probe", "not_started", Some("sandbox_error")),
@@ -994,4 +999,28 @@ async fn a_trial_refused_by_the_model_location_check_is_a_refusal() {
         only(&e, &r, &[]);
         assert_eq!(count(&r, "gate_model_origin"), trials, "{status}: {:?}", r.findings);
     }
+}
+
+/// Constructed, through the routes that write these rows: a refused engine
+/// start is neither a failure nor a refusal, and a side question that was
+/// answered is not a finding.
+#[tokio::test]
+async fn engine_start_and_side_question_rows_are_sorted() {
+    let e = env();
+    let s = session(&e);
+    let (status, v) =
+        call(&e.app, "POST", "/api/engine-host/start", ROOT, Some(json!({ "program": "llama-server", "model_id": "none" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let url = mock(Arc::new(|_| (200, "An answer.".to_string()))).await;
+    let ask = json!({ "session_id": s, "question": "What now?", "provider": "llamacpp", "model_id": "fake-model",
+                      "endpoint": url });
+    let (status, v) = call(&e.app, "POST", "/api/btw/ask", ROOT, Some(ask)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let asked = e.db.list_audit_log().unwrap().iter().any(|a| a["outcome"] == "asked");
+    assert!(asked);
+    let r = report(&e);
+    only(&e, &r, &[]);
+    assert!(r.refusals.is_empty(), "{:?}", r.refusal_findings);
+    assert_eq!(count(&r, "engine_not_started"), 1);
+    assert_eq!(r.unclear.len(), 1, "{:?}", r.unclear_findings);
 }
