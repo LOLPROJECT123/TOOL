@@ -95,6 +95,8 @@ pub enum Group {
 pub struct Entry {
     pub provider: String,
     pub model_id: String,
+    /// The server TOOL started. It is chosen by its own kind of key.
+    pub hosted: bool,
     /// Other names this same entry has (a file that a server is serving).
     pub aka: Vec<Key>,
     pub endpoint: Option<String>,
@@ -132,6 +134,7 @@ impl Entry {
 /// The device label of a model whose engine did not say where it runs.
 pub const LOCATION_UNKNOWN: &str = "Location unknown";
 pub const NOT_SAID: &str = "Ollama did not say where it runs.";
+pub const NOT_SENT: &str = "TOOL does not send to models that run on another computer.";
 
 /// May anything be sent to this entry at this privacy class?
 /// Unknown classes count as Local Only.
@@ -148,14 +151,21 @@ pub fn privacy_allows(privacy_class: &str, e: &Entry) -> bool {
 pub struct Key {
     pub provider: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "flag")]
+    pub hosted: bool,
+}
+
+/// `null` and absent both mean no.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(<Option<bool> as serde::Deserialize>::deserialize(d)?.unwrap_or(false))
 }
 
 impl Key {
     pub fn is(&self, e: &Entry) -> bool {
-        (e.provider == self.provider && e.model_id == self.model_id) || e.aka.contains(self)
+        (e.provider == self.provider && e.model_id == self.model_id && e.hosted == self.hosted) || e.aka.contains(self)
     }
     pub fn of(e: &Entry) -> Key {
-        Key { provider: e.provider.clone(), model_id: e.model_id.clone() }
+        Key { provider: e.provider.clone(), model_id: e.model_id.clone(), hosted: e.hosted }
     }
 }
 
@@ -328,6 +338,9 @@ pub fn choose(input: &Input) -> Choice {
         };
         if e.blocked() {
             return unavailable(format!("The pinned model {} failed the file check.", e.name));
+        }
+        if let Some(why) = e.not_for_chat {
+            return unavailable(format!("{} The pinned model {} cannot be used.", why, e.name));
         }
         if !allowed.iter().any(|a| pin.is(a)) {
             if e.device == LOCATION_UNKNOWN {

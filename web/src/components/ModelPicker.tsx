@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { modelKey } from './EngineHostPanel';
 
 // Model picker (#117). Owner-only. Shows what the gateway reports about each
 // model, with the source of every value, and the automatic choice with its
@@ -26,6 +27,8 @@ interface Entry {
   model_id: string;
   endpoint: string | null;
   name: string;
+  /** The server TOOL started (#118). */
+  hosted?: boolean;
   /** Other keys that mean this same entry. */
   aka: Key[];
   group: 'device' | 'fleet' | 'api';
@@ -51,6 +54,7 @@ interface Entry {
 export interface Key {
   provider: string;
   model_id: string;
+  hosted?: boolean;
 }
 
 interface PickerList {
@@ -72,6 +76,7 @@ interface PickerList {
 export interface PickedModel {
   provider: string;
   model_id: string;
+  hosted?: boolean;
   endpoint: string | null;
   name: string;
 }
@@ -81,6 +86,7 @@ export interface PickedModel {
 export interface Selected {
   provider: string;
   model_id: string;
+  hosted?: boolean;
   endpoint?: string;
   name?: string;
   /** Taken from the picker, so it need not be in the chat's own list. */
@@ -93,29 +99,29 @@ export interface ChatOption {
   label: string;
   residency: string;
   endpoint?: string;
+  hosted?: boolean;
   /** A server TOOL started that is not running now (#118). */
   stopped?: boolean;
 }
 
 export const UNAVAILABLE_MESSAGE = 'The chosen model is no longer available. Choose another one.';
 
-export const keyOf = (m: Key) => `${m.provider}::${m.model_id}`;
-
 /**
  * The wanted model, never another one in its place. `gone` is the key the
  * gateway last refused. `listed` says whether the chat's own list has it.
  */
 export function resolveSelection(options: ChatOption[], wanted: Selected, gone: string | null) {
-  const found = options.find((m) => m.provider === wanted.provider && m.model_id === wanted.model_id);
+  const found = options.find((m) => modelKey(m) === modelKey(wanted));
   if (found) {
     const model: ChatOption = { ...found, endpoint: found.endpoint ?? wanted.endpoint };
     return { model, problem: found.stopped ? ('stopped' as const) : null, listed: true };
   }
-  const missing = !wanted.fromPicker || gone === keyOf(wanted);
+  const missing = !wanted.fromPicker || gone === modelKey(wanted);
   const name = wanted.name ?? wanted.model_id;
   const model: ChatOption = {
     provider: wanted.provider,
     model_id: wanted.model_id,
+    hosted: wanted.hosted,
     endpoint: wanted.endpoint,
     label: missing ? `${name} (not available)` : `${name} (chosen in the picker)`,
     residency: '',
@@ -158,7 +164,7 @@ const GROUPS: { id: Entry['group']; title: string }[] = [
 ];
 
 const same = (a: Key | null | undefined, b: Key & { aka?: Key[] }): boolean =>
-  !!a && ((a.provider === b.provider && a.model_id === b.model_id) || !!b.aka?.some((k) => same(a, k)));
+  !!a && (modelKey(a) === modelKey(b) || !!b.aka?.some((k) => same(a, k)));
 
 function show<T>(label: string, f: Field<T>, format: (v: T) => string = String) {
   return f.value === null ? `${label}: unknown` : `${label}: ${format(f.value)} (${f.source})`;
@@ -252,8 +258,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
   };
 
   const use = async (model: Key) => {
-    const { provider, model_id } = model;
-    const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id };
+    const { provider, model_id, hosted } = model;
+    const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id, hosted };
     const d = await send('/api/model-picker/use', 'POST', request, stillShown());
     if (d) onChoose?.(d as PickedModel);
   };
@@ -317,7 +323,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
               ))}
             </ul>
             {data.choice.runners_up.map((r) => (
-              <p className="muted-sm" key={`${r.model.provider}::${r.model.model_id}`}>
+              <p className="muted-sm" key={modelKey(r.model)}>
                 Not {nameOf(r.model)}: {r.why_not}
               </p>
             ))}
@@ -367,7 +373,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                     !blocked && e.file_check?.status !== 'unreadable' && !e.not_for_chat && e.allowed_by_privacy && e.group !== 'fleet';
                   const pinned = same(data.pin, e);
                   return (
-                    <div className="card" key={`${e.provider}::${e.model_id}`} style={{ overflowWrap: 'anywhere' }}>
+                    <div className="card" key={modelKey(e)} style={{ overflowWrap: 'anywhere' }}>
                       <div className="card-header">
                         <strong>{e.name}</strong>
                         <span className="badge">{e.loaded.value === true && e.fit.badge === 'fits' ? 'Loaded' : BADGE[e.fit.badge]}</span>
@@ -392,6 +398,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                           {CHECK[e.file_check.status]}: {e.file_check.detail}
                         </p>
                       )}
+                      {e.not_for_chat && <p className="muted-sm">{e.not_for_chat}</p>}
                       {!e.running && <p className="muted-sm">Start it in your engine first.</p>}
                       {!e.allowed_by_privacy && (
                         <p className="muted-sm">
@@ -404,7 +411,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                         </button>
                       )}
                       {sessionId && (
-                        <button type="button" className="btn sm" disabled={!usable && !pinned} onClick={() => pin(pinned ? null : { provider: e.provider, model_id: e.model_id })}>
+                        <button type="button" className="btn sm" disabled={!usable && !pinned} onClick={() => pin(pinned ? null : { provider: e.provider, model_id: e.model_id, hosted: e.hosted })}>
                           {pinned ? 'Unpin' : 'Pin to this chat'}
                         </button>
                       )}

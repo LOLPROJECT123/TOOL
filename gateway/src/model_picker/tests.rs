@@ -21,6 +21,7 @@ fn entry(provider: &str, model: &str, dest: Destination) -> Entry {
     Entry {
         provider: provider.into(),
         model_id: model.into(),
+        hosted: false,
         aka: Vec::new(),
         endpoint: None,
         name: model.into(),
@@ -148,7 +149,7 @@ fn a_pin_is_never_overridden_and_a_missing_one_asks() {
     assert_eq!((c.status, c.pick.unwrap().model_id.as_str()), ("pinned", "slow"));
     assert!(c.reasons.iter().any(|r| r.contains("Start it")));
 
-    let gone = Key { provider: "ollama".into(), model_id: "removed".into() };
+    let gone = Key { provider: "ollama".into(), model_id: "removed".into(), hosted: false };
     let c = pick(&list, "api_ok", false, Some(&gone), None);
     assert_eq!((c.status, c.pick), ("pinned_unavailable", None));
     assert!(c.reasons.iter().any(|r| r.contains("Choose another")));
@@ -621,6 +622,8 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
         search_dirs: Some(vec![bin.clone()]),
         start_deadline: std::time::Duration::from_secs(60),
         probe_timeout: std::time::Duration::from_secs(20),
+        system_config_dirs: Vec::new(),
+        ..Default::default()
     });
     let engines = Engines { host: Some(host.clone()), ..closed() };
     let path = file.to_str().unwrap().to_string();
@@ -655,6 +658,17 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     assert_eq!(ours[0].endpoint.as_deref(), Some(run.base_url.as_str()));
     assert!(!serde_json::to_string(&got.entries).unwrap().contains(&key));
 
+    // Picked by its own key, it passes the check the send path makes.
+    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf", "hosted": true});
+    let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await;
+    assert_eq!((status, v["hosted"].as_bool()), (StatusCode::OK, Some(true)), "{}", v);
+    assert!(!v.to_string().contains(&key));
+    let base = v["endpoint"].as_str().unwrap();
+    crate::providers::model_origin::check("llamacpp", base, "tiny-q4.gguf").await.expect("the send path accepts it");
+    // Without the server's key kind it is not this entry.
+    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf"});
+    assert_eq!(call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::NOT_FOUND);
+
     // A choice made by the file's path still means this entry.
     let body = json!({"provider": "llamacpp", "model_id": path});
     let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await;
@@ -664,15 +678,15 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     // Its file not looked at in time: the check is unknown and it is not
     // suggested.
     let slow = Engines { file_deadline: std::time::Duration::ZERO, ..engines.clone() };
-    let body = json!({"current": {"provider": "llamacpp", "model_id": "tiny-q4.gguf"}});
+    let body = json!({"current": {"provider": "llamacpp", "model_id": "tiny-q4.gguf", "hosted": true}});
     let (_, v) = call(&s, slow.clone(), owner(&s), "POST", "/model-picker", body).await;
     let ours = v["entries"].as_array().unwrap().iter().find(|e| e["model_id"] == "tiny-q4.gguf").unwrap();
     assert_eq!(ours["file_check"]["status"], "unreadable", "{v}");
     assert_eq!(v["choice"]["pick"], serde_json::Value::Null, "{v}");
-    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf"});
+    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf", "hosted": true});
     assert_eq!(call(&s, slow, owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::CONFLICT);
 
-    host.stop(&s.db, "owner");
+    host.stop(&s.db, "owner").await;
     assert_eq!(running(Some(&host)), None, "stopped");
     let got = gather::gather(&s, &engines, 8192).await;
     assert!(got.entries.iter().any(|e| e.model_id == path && !e.running));
@@ -701,12 +715,12 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     });
     std::thread::sleep(std::time::Duration::from_millis(500));
     let after = running(Some(&host));
-    host.stop(&s.db, "owner");
+    host.stop(&s.db, "owner").await;
     assert!(ended, "the fake server ended");
     assert_eq!(after, None, "a dead process");
 
     // The server's name is gone: a choice of it is refused, not replaced.
-    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf"});
+    let body = json!({"provider": "llamacpp", "model_id": "tiny-q4.gguf", "hosted": true});
     assert_eq!(call(&s, engines, owner(&s), "POST", "/model-picker/use", body).await.0, StatusCode::NOT_FOUND);
 }
 
@@ -1013,4 +1027,76 @@ async fn a_chosen_model_past_the_detail_limit_is_still_asked_about() {
     let body = json!({"session_id": sid, "provider": "ollama", "model_id": "q:1b"});
     let (status, v) = call(&s, silent, owner(&s), "POST", "/model-picker/use", body).await;
     assert_eq!((status, v["error"].as_str()), (StatusCode::CONFLICT, Some("Ollama did not say where it runs.")));
+}
+
+#[tokio::test]
+async fn a_cloud_name_is_not_sent_to_even_with_no_remote_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    for name in ["x:cloud", "x:8b-cloud"] {
+        // The engine's answers say nothing about another computer.
+        let tags = json!({"models":[{"name":name,"size":100u64}]});
+        let engines = fake_ollama_with(tags, Some(json!({"capabilities":["completion"]}))).await;
+        for class in ["local_only", "api_ok"] {
+            let sid = session(&s, class);
+            call(&s, engines.clone(), owner(&s), "PUT", "/model-picker/allow-paid", json!({"allow": true})).await;
+            let body = json!({"session_id": sid, "privacy_class": class, "current": {"provider": "ollama", "model_id": name}});
+            let (_, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker", body).await;
+            let e = v["entries"].as_array().unwrap().iter().find(|e| e["model_id"] == name).unwrap();
+            assert_eq!(
+                (e["group"].as_str(), e["paid"].as_bool(), e["price"].clone(), e["fit"]["badge"].as_str()),
+                (Some("api"), Some(true), serde_json::Value::Null, Some("not_here")),
+                "{name} {class}: {e}"
+            );
+            assert!(e["not_for_chat"].as_str().unwrap().contains("does not send"), "{e}");
+            assert_eq!(v["choice"]["pick"], serde_json::Value::Null, "{name} {class}: {v}");
+
+            let body = json!({"session_id": sid, "privacy_class": class, "provider": "ollama", "model_id": name});
+            let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/use", body).await;
+            assert_eq!((status, v["error"].as_str()), (StatusCode::CONFLICT, Some(NOT_SENT)), "{name} {class}");
+            let body = json!({"session_id": sid, "privacy_class": class, "model": {"provider": "ollama", "model_id": name}});
+            assert_eq!(call(&s, engines.clone(), owner(&s), "PUT", "/model-picker/pin", body).await.0, StatusCode::CONFLICT);
+            // A pin saved earlier is not used either.
+            s.db.set_setting(&format!("model_picker.pin.{sid}"), &json!({"provider": "ollama", "model_id": name}), true).unwrap();
+            let (_, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker", json!({"session_id": sid})).await;
+            assert_eq!((v["choice"]["status"].as_str(), v["choice"]["pick"].clone()), (Some("pinned_unavailable"), serde_json::Value::Null), "{v}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_models_cannot_be_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = gguf(dir.path(), "big-00001-of-00002.gguf", "{{ x }}");
+    // Named as one file; only the header says it is split.
+    let text = |b: &mut Vec<u8>, s: &str| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    };
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    text(&mut b, "tokenizer.ggml.model");
+    b.extend(8u32.to_le_bytes());
+    text(&mut b, "gpt2");
+    text(&mut b, "split.count");
+    b.extend(2u32.to_le_bytes());
+    b.extend(3u16.to_le_bytes());
+    let renamed = dir.path().join("renamed.gguf");
+    std::fs::write(&renamed, &b).unwrap();
+    let s = state(dir.path(), discovery(&[&part, &renamed], &[]));
+    let got = gather::gather(&s, &closed(), 8192).await;
+    for file in [&part, &renamed] {
+        let id = file.to_str().unwrap();
+        let e = got.entries.iter().find(|e| e.model_id == id).unwrap();
+        assert!(e.not_for_chat.unwrap().contains("split"), "{id}");
+        let body = json!({"provider": "llamacpp", "model_id": id});
+        let (status, v) = call(&s, closed(), owner(&s), "POST", "/model-picker/use", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("split"), "{v}");
+        let sid = session(&s, "local_only");
+        let body = json!({"session_id": sid, "model": {"provider": "llamacpp", "model_id": id}});
+        assert_eq!(call(&s, closed(), owner(&s), "PUT", "/model-picker/pin", body).await.0, StatusCode::CONFLICT);
+    }
 }

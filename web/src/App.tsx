@@ -17,7 +17,7 @@ import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
-import { ModelPicker, UNAVAILABLE_MESSAGE, keyOf, resolveSelection } from './components/ModelPicker';
+import { ModelPicker, UNAVAILABLE_MESSAGE, resolveSelection } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
@@ -257,7 +257,7 @@ export default function App() {
 
   const pinModel = pinned && pinned.sessionId === activeSessionId ? pinned.model : null;
   const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
-  const wantedKey = keyOf(wanted);
+  const wantedKey = modelKey(wanted);
 
   const modelOptions = useMemo((): ChatOption[] => {
     const detected = (discovery?.local_models ?? []).map((m) => ({
@@ -299,7 +299,7 @@ export default function App() {
       return;
     }
     setRefused(null);
-    setChosen({ provider: m.provider, model_id: m.model_id, endpoint: m.endpoint ?? undefined, name: m.name, fromPicker: true });
+    setChosen({ provider: m.provider, model_id: m.model_id, hosted: m.hosted, endpoint: m.endpoint ?? undefined, name: m.name, fromPicker: true });
     setShowPicker(false);
   };
 
@@ -318,7 +318,7 @@ export default function App() {
     const shown = () => (activeSessionRef.current ?? sid) === sid;
     if (shown()) setPinned(pin ? { sessionId: sid, model: pin } : null);
     const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
-    const options = [...modelOptions, ...hostedModelEntries(hosted, keyOf(want))];
+    const options = [...modelOptions, ...hostedModelEntries(hosted, modelKey(want))];
     const found = resolveSelection(options, want, null);
     if (found.problem === 'stopped') return { error: HOSTED_STOPPED_MESSAGE };
     if (found.problem) return { error: UNAVAILABLE_MESSAGE };
@@ -327,11 +327,11 @@ export default function App() {
     const res = await fetch('/api/model-picker/use', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id }),
+      body: JSON.stringify({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (shown()) setRefused(keyOf(want));
+      if (shown()) setRefused(modelKey(want));
       const why = data.error || UNAVAILABLE_MESSAGE;
       return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
     }
@@ -1360,7 +1360,7 @@ export default function App() {
                     sessionId={activeSessionId}
                     privacyClass={privacyClass}
                     prompt={prompt}
-                    current={{ provider: selectedModel.provider, model_id: selectedModel.model_id }}
+                    current={{ provider: selectedModel.provider, model_id: selectedModel.model_id, hosted: selectedModel.hosted }}
                     onChoose={chooseFromPicker}
                     onPinChange={() => setPinVersion((v) => v + 1)}
                   />
@@ -1398,8 +1398,8 @@ export default function App() {
                       title={pinModel ? 'This chat has a pinned model. Remove the pin in the model picker to change it.' : undefined}
                       onChange={(e) => {
                         const val = e.target.value;
-                        const next = modelOptions.find((m) => keyOf(m) === val);
-                        if (next) setChosen({ provider: next.provider, model_id: next.model_id });
+                        const next = modelOptions.find((m) => modelKey(m) === val);
+                        if (next) setChosen({ provider: next.provider, model_id: next.model_id, hosted: next.hosted });
                         setRefused(null);
                       }}
                     >

@@ -2,12 +2,13 @@
 //! from the local engines, with short deadlines. Nothing here guesses: a
 //! value we cannot get is "unknown".
 
-use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Sum, LOCATION_UNKNOWN, NOT_SAID};
+use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Sum, LOCATION_UNKNOWN, NOT_SAID, NOT_SENT};
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
 use crate::engine_host::Running;
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le};
+use crate::providers::model_origin::{is_forwarded_name, names_a_remote};
 use crate::providers::{destination, Destination};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -83,12 +84,18 @@ pub struct Arch {
     pub kv_unusable: bool,
     pub ctx: Option<u64>,
     pub licence: Option<String>,
+    /// Files the model is split over, when the header says.
+    pub split: Option<u64>,
 }
 
 impl Arch {
     fn set(&mut self, key: &str, n: Option<u64>, s: Option<&str>) {
         if key == "general.license" {
             self.licence = s.map(|s| s.chars().take(80).collect());
+            return;
+        }
+        if key == "split.count" {
+            self.split = n;
             return;
         }
         let Some((_, rest)) = key.split_once('.') else { return };
@@ -158,6 +165,12 @@ fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
 /// One header value into `arch`. None ends the reading.
 fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Option<()> {
     match kind {
+        2 | 3 => {
+            let mut v = [0u8; 2];
+            r.read_exact(&mut v).ok()?;
+            let v = u16::from_le_bytes(v);
+            arch.set(key, (kind == 2 || v <= i16::MAX as u16).then_some(u64::from(v)), None);
+        }
         4 | 5 => {
             let v = read_u32_le(r).ok()?;
             arch.set(key, (kind == 4 || v <= i32::MAX as u32).then_some(v as u64), None);
@@ -198,9 +211,6 @@ pub fn read_arch(path: &Path) -> Option<Arch> {
     let mut arch = Arch::default();
     for _ in 0..count {
         let Ok(Some(key)) = read_gguf_string(&mut f, 4096) else { break };
-        if key.starts_with("tokenizer.") {
-            break; // the shape comes first, and these lists are long
-        }
         let Ok(kind) = read_u32_le(&mut f) else { break };
         if read_value(&mut f, &key, kind, &mut arch).is_none() {
             break;
@@ -403,15 +413,6 @@ enum Runs {
     NotSaid,
 }
 
-/// Does this answer name another computer for the model?
-fn names_a_remote(v: &serde_json::Value) -> bool {
-    ["remote_model", "remote_host"].iter().any(|k| match &v[*k] {
-        serde_json::Value::Null => false,
-        serde_json::Value::String(s) => !s.is_empty(),
-        _ => true,
-    })
-}
-
 struct OllamaModel {
     name: String,
     size_gb: Option<f64>,
@@ -449,13 +450,19 @@ async fn ollama_models(root: &str, asked: Option<&str>) -> Option<Vec<OllamaMode
                 quant: m["details"]["quantization_level"].as_str().filter(|q| !q.is_empty()).map(str::to_string),
                 arch: Arch::default(),
                 capabilities: None,
-                runs: if names_a_remote(m) { Runs::Elsewhere } else { Runs::NotSaid },
+                runs: match m["name"].as_str() {
+                    Some(name) if is_forwarded_name(name) || names_a_remote(m) => Runs::Elsewhere,
+                    _ => Runs::NotSaid,
+                },
             })
         })
         .collect();
 
     let mut calls = tokio::task::JoinSet::new();
     let mut order: Vec<usize> = (0..models.len()).collect();
+    // Nothing is asked about a model already known to run elsewhere: Ollama
+    // would pass the question on.
+    order.retain(|i| models[*i].runs != Runs::Elsewhere);
     order.sort_by_key(|i| asked != Some(models[*i].name.as_str()));
     for (i, m) in order.into_iter().take(MAX_DETAIL_MODELS).map(|i| (i, &models[i])) {
         let req = client.post(format!("{}/api/show", root)).json(&serde_json::json!({ "model": m.name }));
@@ -515,6 +522,7 @@ fn blank(provider: &str, model_id: &str, endpoint: Option<String>, name: &str) -
     Entry {
         provider: provider.into(),
         model_id: model_id.into(),
+        hosted: false,
         aka: Vec::new(),
         endpoint,
         name: name.chars().take(200).collect(),
@@ -777,6 +785,15 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
             e.file_check = Some(unreadable("The file could not be looked at in time."));
         }
         mark_embedding(e);
+        let in_parts = e.provider != "ollama"
+            && facts
+                .get(e.aka.iter().find(|k| Some(k.model_id.as_str()) == hosted_file).map_or(e.model_id.as_str(), |k| k.model_id.as_str())).is_some_and(|f| {
+                let name = Path::new(&e.model_id).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                f.is_file && (is_split_part(&name) || f.arch.split.is_some_and(|n| n > 1))
+            });
+        if in_parts {
+            e.not_for_chat = Some("Models split over several files are not supported yet.");
+        }
     }
 
     let mut stub = blank("local_builtin", "qwen3-4b-local", None, "Built-in diagnostic (not a real model)");
@@ -807,7 +824,7 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
     }
     // The same model can be found twice (two scan folders).
     let mut seen = BTreeMap::new();
-    entries.retain(|e| seen.insert((e.provider.clone(), e.model_id.clone()), ()).is_none());
+    entries.retain(|e| seen.insert((e.provider.clone(), e.model_id.clone(), e.hosted), ()).is_none());
     Gathered { entries, notes, scanned: true, silent }
 }
 
@@ -823,6 +840,9 @@ fn not_on_this_computer(e: &mut Entry, runs: Runs) {
         _ => (LOCATION_UNKNOWN, Badge::Unknown, NOT_SAID),
     };
     e.device = device.into();
+    if runs == Runs::Elsewhere {
+        e.not_for_chat = Some(NOT_SENT);
+    }
     e.fit = Fit { badge, reason: reason.into(), sum: None };
 }
 
@@ -830,7 +850,7 @@ fn not_on_this_computer(e: &mut Entry, runs: Runs) {
 /// chat names the server.
 fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardware, run: &Running, needed: u64) {
     let serves = |file: &str| crate::engine_host::model_id_of(file) == run.model_file;
-    let mut aka = vec![Key { provider: "llamacpp".into(), model_id: file.into() }];
+    let mut aka = vec![Key { provider: "llamacpp".into(), model_id: file.into(), hosted: false }];
     entries.retain(|e| {
         let same = e.provider != "ollama" && serves(&e.model_id);
         if same && e.provider != "llamacpp" {
@@ -842,12 +862,11 @@ fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardw
     let (arch, weights, projector) = file_facts(&mut e, seen, &run.model_id);
     e.quant = Field::of(Source::Estimated, quant_in_name(&run.model_id));
     e.aka = aka;
+    e.hosted = true;
     e.running = run.ready;
     e.loaded = Field::of(Source::Reported, Some(run.ready));
     e.loaded_ctx = Field::of(Source::Reported, run.context);
     apply_fit(&mut e, hw, &arch, weights, projector, needed);
-    // The server's own entry wins over one of the same name.
-    entries.retain(|other| !(other.provider == e.provider && other.model_id == e.model_id));
     entries.push(e);
 }
 

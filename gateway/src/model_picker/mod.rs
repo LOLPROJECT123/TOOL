@@ -215,12 +215,13 @@ struct UseReq {
     privacy_class: Option<String>,
     provider: String,
     model_id: String,
+    hosted: Option<bool>,
 }
 
 /// The listed entry, if it may be used now.
 async fn usable(state: &AppState, engines: &Engines, req: &UseReq) -> Result<choose::Entry, Response> {
     let privacy = privacy_for(state, req.session_id.as_deref(), req.privacy_class.as_deref())?;
-    let key = Key { provider: req.provider.clone(), model_id: req.model_id.clone() };
+    let key = Key { provider: req.provider.clone(), model_id: req.model_id.clone(), hosted: req.hosted == Some(true) };
     let got = gather::gather_for(state, engines, DEFAULT_CONTEXT, Some(&key)).await;
     let why_missing = unchecked(&got, &key);
     let Some(e) = got.entries.into_iter().find(|e| key.is(e)) else {
@@ -231,6 +232,9 @@ async fn usable(state: &AppState, engines: &Engines, req: &UseReq) -> Result<cho
     }
     if let Some(check) = e.file_check.as_ref().filter(|c| c.status == "unreadable") {
         return Err(fail(StatusCode::CONFLICT, check.detail.clone()));
+    }
+    if e.not_for_chat == Some(choose::NOT_SENT) {
+        return Err(fail(StatusCode::CONFLICT, choose::NOT_SENT));
     }
     if !privacy_allows(&privacy, &e) {
         if e.device == choose::LOCATION_UNKNOWN {
@@ -243,6 +247,14 @@ async fn usable(state: &AppState, engines: &Engines, req: &UseReq) -> Result<cho
     }
     if e.group == Group::Fleet {
         return Err(fail(StatusCode::CONFLICT, "Using another device is not available yet."));
+    }
+    // The same question the send path asks, so the two cannot disagree.
+    if e.provider == "ollama" {
+        if let Some(base) = &e.endpoint {
+            if let Err(why) = crate::providers::model_origin::check(&e.provider, base, &e.model_id).await {
+                return Err(fail(StatusCode::CONFLICT, why.to_string()));
+            }
+        }
     }
     Ok(e)
 }
@@ -259,7 +271,7 @@ async fn use_model(
         Ok(e) if !e.running || (crate::providers::is_local_engine(&e.provider) && e.endpoint.is_none()) => {
             fail(StatusCode::CONFLICT, "That model is not running. Start it in your engine first.")
         }
-        Ok(e) => Json(json!({ "provider": e.provider, "model_id": e.model_id, "endpoint": e.endpoint, "name": e.name }))
+        Ok(e) => Json(json!({ "provider": e.provider, "model_id": e.model_id, "hosted": e.hosted, "endpoint": e.endpoint, "name": e.name }))
             .into_response(),
         Err(r) => r,
     }
@@ -301,6 +313,7 @@ async fn set_pin(
             privacy_class: req.privacy_class.clone(),
             provider: model.provider.clone(),
             model_id: model.model_id.clone(),
+            hosted: Some(model.hosted),
         };
         if let Err(r) = usable(&state, &engines, &check).await {
             return r;
