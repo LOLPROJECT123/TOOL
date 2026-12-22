@@ -350,9 +350,9 @@ async fn tucked_away_numbers_compare_prompt_text_with_the_summary() {
     let (sid, done) = compacted(&e);
     let (before, summary) = (tucked_text_bytes(&e, &sid), summary_bytes(&e, &sid));
     let item = tucked(&e, &sid).await[0].clone();
-    assert_eq!(item["prompt_bytes"], before, "{item}");
+    assert_eq!(item["full_text_bytes"], before, "{item}");
     assert_eq!(item["summary_bytes"], summary);
-    assert_eq!(item["saved_bytes"], before - summary);
+    assert_eq!(item["difference_bytes"], before - summary);
     assert_eq!(item["stored_bytes"], done.bytes_offloaded);
     assert!(done.bytes_offloaded > before, "the stored copy includes metadata");
     assert_eq!(item["stored_copies"], "intact");
@@ -370,7 +370,7 @@ async fn a_summary_longer_than_the_messages_shows_the_prompt_grew() {
     let (before, summary) = (tucked_text_bytes(&e, &sid), summary_bytes(&e, &sid));
     let item = tucked(&e, &sid).await[0].clone();
     assert!(summary > before);
-    assert_eq!(item["saved_bytes"], before - summary, "{item}");
+    assert_eq!(item["difference_bytes"], before - summary, "{item}");
 }
 
 #[tokio::test]
@@ -389,7 +389,7 @@ async fn an_offloaded_output_counts_as_its_pointer() {
     first.compacted = false;
     let pointer = crate::runtime::offload::offload_oversized(&e.db, &sid, &[first], u64::MAX)[&ev.id].len() as i64;
     let item = tucked(&e, &sid).await[0].clone();
-    assert_eq!(item["prompt_bytes"], pointer + tucked_text_bytes(&e, &sid), "{item}");
+    assert_eq!(item["full_text_bytes"], pointer + tucked_text_bytes(&e, &sid), "{item}");
     assert!(item["stored_bytes"].as_i64().unwrap() > output.len() as i64);
 }
 
@@ -416,7 +416,7 @@ async fn a_damaged_or_missing_copy_is_not_intact() {
         .unwrap();
     let item = tucked(&e, &sid).await[0].clone();
     assert_eq!(item["stored_copies"], "damaged", "{item}");
-    assert!(item["prompt_bytes"].is_null() && item["saved_bytes"].is_null(), "{item}");
+    assert!(item["full_text_bytes"].is_null() && item["difference_bytes"].is_null(), "{item}");
 }
 
 #[tokio::test]
@@ -427,7 +427,7 @@ async fn an_older_tucking_away_is_unknown() {
     let item = tucked(&e, &sid).await[0].clone();
     assert_eq!(item["stored_copies"], "unknown", "{item}");
     assert_eq!(item["reason"], "unknown (older version)");
-    assert!(item["prompt_bytes"].is_null());
+    assert!(item["full_text_bytes"].is_null());
 }
 
 fn audit_by(e: &Env, sid: &str, actor: &str, tool: &str, outcome: &str, approval: Option<&str>) {
@@ -630,6 +630,56 @@ async fn stored_parts_from_another_version_are_never_shown_as_adding_up() {
     e.db.with_conn(|c| Ok(c.execute("UPDATE context_requests SET format = 99", [])?)).unwrap();
     let request = context(&e, &sid).await["turns"][0]["request"].clone();
     assert_eq!((&request["unreadable"], &request["adds_up"]), (&json!(true), &json!(false)), "{request}");
+}
+
+/// A table made by the first version of this feature gains the new columns.
+#[tokio::test]
+async fn an_earlier_table_is_brought_up_to_date() {
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, "user", "one");
+    say(&e, &sid, "user", "two");
+    e.db.with_conn(|c| {
+        c.execute_batch(
+            "DROP TABLE context_requests;
+             CREATE TABLE context_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id),
+                user_seq INTEGER NOT NULL, created_at TEXT NOT NULL, provider TEXT NOT NULL,
+                model_asked TEXT NOT NULL, model_served TEXT, context_limit INTEGER NOT NULL,
+                parts_json TEXT NOT NULL, total_bytes INTEGER NOT NULL, adds_up INTEGER NOT NULL,
+                summary_seqs TEXT NOT NULL, replied INTEGER NOT NULL, input_tokens INTEGER,
+                cached_tokens INTEGER, cache_write_tokens INTEGER, prefix_status TEXT,
+                prefix_index INTEGER, prefix_reason TEXT);",
+        )?;
+        c.execute(
+            "INSERT INTO context_requests (session_id, user_seq, created_at, provider, model_asked, context_limit,
+             parts_json, total_bytes, adds_up, summary_seqs, replied)
+             VALUES (?1, 1, 't', 'ollama', 'qwen3', 8192,
+             '[{\"part\":\"current_message\",\"bytes\":10,\"messages\":1,\"est_tokens\":3}]', 10, 1, '[]', 1)",
+            params![sid],
+        )?;
+        store::migrate(c)?;
+        store::migrate(c)?;
+        Ok(())
+    })
+    .unwrap();
+    store::insert(&e.db, &row(&sid, 2, 10), store::MAX_ROWS_PER_SESSION).unwrap();
+    let v = context(&e, &sid).await;
+    let (new, old) = (&v["turns"][0]["request"], &v["turns"][1]["request"]);
+    assert_eq!((part(old, "current_message"), &old["unreadable"], &old["limit_stated"]), (10, &json!(false), &json!(false)), "{v}");
+    assert_eq!((part(new, "current_message"), &new["limit_stated"]), (10, &json!(true)), "{v}");
+}
+
+#[tokio::test]
+async fn a_registered_secret_with_a_colon_is_not_shown_as_a_name() {
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, "user", "q");
+    let registered = ["colonsecret", "partone:parttwo0123456789"].concat();
+    audit_by(&e, &sid, &format!("agent:{registered}"), &registered, "executed", None);
+    crate::sandbox::register_secret_value(&registered);
+    let shown = context(&e, &sid).await.to_string();
+    assert!(!shown.contains("colonsecretpartone") && !shown.contains("parttwo0123456789"), "{shown}");
 }
 
 #[test]

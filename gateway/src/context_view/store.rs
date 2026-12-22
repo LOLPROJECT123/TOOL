@@ -45,7 +45,17 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_context_requests_session ON context_requests(session_id, user_seq);
         -- The Context tab reads one chat's audit rows by time.
         CREATE INDEX IF NOT EXISTS idx_audit_session_created ON audit_log(session_id, created_at);",
-    )
+    )?;
+    // Tables made before these columns: their rows are format 1, and the
+    // client's window was not noted.
+    for (col, ddl) in [("limit_stated", "INTEGER NOT NULL DEFAULT 0"), ("format", "INTEGER NOT NULL DEFAULT 1")] {
+        let exists: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('context_requests') WHERE name = ?1")?.exists(params![col])?;
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE context_requests ADD COLUMN {col} {ddl};"))?;
+        }
+    }
+    Ok(())
 }
 
 /// What the provider reported. `None` means it did not say.

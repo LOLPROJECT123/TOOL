@@ -69,9 +69,12 @@ pub fn note_for(actions: &[Action]) -> Option<&'static str> {
     }
 }
 
-/// Redacted piece by piece: a key after `agent:` is still recognised.
+/// Redacted whole first (a registered secret may hold a ":"), then piece by
+/// piece so a key after `agent:` is still recognised. Reads the environment,
+/// so it runs outside the database lock.
 fn name(s: &str) -> String {
-    s.split(':').map(crate::sandbox::redact_persisted).collect::<Vec<_>>().join(":").chars().filter(|c| !c.is_control()).take(NAME_CHARS).collect()
+    let whole = crate::sandbox::redact_persisted(s);
+    whole.split(':').map(crate::sandbox::redact_persisted).collect::<Vec<_>>().join(":").chars().filter(|c| !c.is_control()).take(NAME_CHARS).collect()
 }
 
 fn who(actor: &str) -> By {
@@ -86,7 +89,8 @@ fn who(actor: &str) -> By {
     }
 }
 
-struct Audit {
+/// One record as read: names are not yet redacted.
+pub struct Audit {
     actor: String,
     tool: String,
     outcome: String,
@@ -96,7 +100,7 @@ struct Audit {
 
 fn plain_status(outcome: &str) -> Status {
     match outcome {
-        "executed" | "exited" => Status::Done,
+        "executed" | "exited" | "tool_output" | "inbox_answer" => Status::Done,
         "error" | "failed" | "timed_out" => Status::Failed,
         "refused" => Status::Refused,
         o if o.starts_with("blocked") || o.starts_with("denied") => Status::Refused,
@@ -143,7 +147,7 @@ fn read_audit(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> ru
 
 fn action(a: &Audit, all: &[Audit], now: DateTime<Utc>) -> Action {
     Action {
-        by: who(&a.actor),
+        by: if a.outcome == "inbox_answer" { By::You } else { who(&a.actor) },
         actor: name(&a.actor),
         tool: name(&a.tool),
         status: status_of(a, all, now),
@@ -156,7 +160,7 @@ fn action(a: &Audit, all: &[Audit], now: DateTime<Utc>) -> Action {
 #[derive(Default)]
 pub struct Records {
     audit: Vec<Audit>,
-    events: Vec<Action>,
+    events: Vec<Audit>,
     /// Set when a read was cut: nothing after this time is known to be shown.
     cut_after: Option<String>,
 }
@@ -166,14 +170,12 @@ impl Records {
     /// end), and whether more exist than are shown.
     pub fn window(&self, from: &str, until: Option<&str>, now: DateTime<Utc>) -> (Vec<Action>, bool) {
         let inside = |at: &str| at >= from && until.is_none_or(|u| at < u);
-        let mut out: Vec<Action> =
-            self.audit.iter().filter(|a| inside(&a.at)).map(|a| action(a, &self.audit, now)).collect();
-        out.extend(self.events.iter().filter(|e| inside(&e.at)).cloned());
-        out.sort_by(|a, b| a.at.cmp(&b.at));
+        let mut rows: Vec<&Audit> = self.audit.iter().chain(&self.events).filter(|a| inside(&a.at)).collect();
+        rows.sort_by(|a, b| a.at.cmp(&b.at));
         let cut = self.cut_after.as_deref().is_some_and(|c| until.is_none_or(|u| u > c));
-        let more = cut || out.len() > MAX_ACTIONS;
-        out.truncate(MAX_ACTIONS);
-        (out, more)
+        let more = cut || rows.len() > MAX_ACTIONS;
+        rows.truncate(MAX_ACTIONS);
+        (rows.into_iter().map(|a| action(a, &self.audit, now)).collect(), more)
     }
 
     fn note_cut(&mut self, last: &str) {
@@ -234,14 +236,8 @@ pub fn read_events(
             let (actor_kind, actor_id): (String, String) = (r.get(3)?, r.get(4)?);
             let answered = kind == "inbox_answer";
             let actor = if actor_kind == "assistant" { actor_kind } else { actor_id };
-            Ok(Action {
-                by: if answered { By::You } else { who(&actor) },
-                actor: name(&actor),
-                tool: if answered { "your answer to a question".into() } else { name(tool.as_deref().unwrap_or("tool")) },
-                status: Status::Done,
-                outcome: kind,
-                at: r.get(2)?,
-            })
+            let tool = if answered { "your answer to a question".into() } else { tool.unwrap_or_else(|| "tool".into()) };
+            Ok(Audit { actor, tool, outcome: kind, at: r.get(2)?, approval_id: None })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.len() == MAX_READ {
@@ -261,8 +257,7 @@ pub fn not_linked(
     conn: &Connection,
     session_id: &str,
     first_turn_at: Option<&str>,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<(Vec<Action>, bool)> {
+) -> rusqlite::Result<(Vec<Audit>, bool)> {
     let before = first_turn_at.unwrap_or("9999");
     let limit = MAX_NOT_LINKED as i64 + 1;
     let mut rows = read_audit(
@@ -297,5 +292,10 @@ pub fn not_linked(
     rows.sort_by(|a, b| b.at.cmp(&a.at));
     let more = rows.len() > MAX_NOT_LINKED;
     rows.truncate(MAX_NOT_LINKED);
-    Ok((rows.iter().map(|a| action(a, &rows, now)).collect(), more))
+    Ok((rows, more))
+}
+
+/// Records as they are shown.
+pub fn shown(rows: &[Audit], now: DateTime<Utc>) -> Vec<Action> {
+    rows.iter().map(|a| action(a, rows, now)).collect()
 }

@@ -23,7 +23,7 @@ For each of your messages, TOOL lists the tool runs, approvals, refusals and too
 
 ## Tucked away
 
-The difference compares the text that was in the prompt (for a large tool output, its pointer) with the summary. It can show that the prompt grew. The size of the stored copy on disk includes metadata and is shown separately. "Intact" means the stored copies match their recorded hashes; putting them back runs further checks.
+The difference compares the full text of the tucked-away messages (for a large tool output stored outside the prompt, its pointer) with the summary. Chats with a small window send shortened versions of long messages, so the real saving can be smaller. It can show that the prompt grew. The size of the stored copy on disk includes metadata and is shown separately. "Intact" means the stored copies match their recorded hashes; putting them back runs further checks.
 
 ## What is stored
 
@@ -33,7 +33,7 @@ One row per request: sizes, counts, part labels, provider and model names, and r
 
 - Recording stops at 2,000 requests per chat, and the tab says so.
 - TOOL has no way to delete a chat yet. When one is added, it must also remove these records.
-- A request is recorded only if it was sent. One that was blocked first (Local Only, a missing key) shows "not recorded", as do messages from before this feature. One stopped after it was sent is recorded without a reply.
+- A request is recorded only if it was sent. One that was blocked first (Local Only, a missing key) shows "not recorded", as do messages from before this feature. One stopped with the Stop button also shows "not recorded", because Stop ends the task.
 - When neither the client nor the engine named a context window, the tab says the window is assumed.
 - Requests from outside the chat screen (`/v1`, bots, teams) are not covered.
 - If Claude rejects replayed reasoning and the request is sent again without it, the row shows the first attempt.

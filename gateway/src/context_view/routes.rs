@@ -162,7 +162,8 @@ pub fn turns_page(state: &AppState, sid: &str, before: i64, limit: i64, max_rows
     }
     let count = db.with_conn(|c| Ok(store::row_count(c, sid)?))?;
     let (not_linked, more_not_linked) =
-        db.with_conn(|c| Ok(evidence::not_linked(c, sid, first.as_deref(), now)?))?;
+        db.with_conn(|c| Ok(evidence::not_linked(c, sid, first.as_deref())?))?;
+    let not_linked = evidence::shown(&not_linked, now);
     Ok(json!({
         "turns": out,
         "next_before": if more { page.last().map(|p| p.0) } else { None },
@@ -232,22 +233,22 @@ fn sent_bytes(text: &str) -> i64 {
     crate::egress::redact_secrets_and_pii(text).0.len() as i64
 }
 
-/// What the stored originals were in the prompt, and their size on disk.
+/// The full text of the stored originals, and their size on disk.
 struct Originals {
-    in_prompt: i64,
+    full_text: i64,
     on_disk: i64,
 }
 
 /// Every stored original present and matching its recorded hash, checked by
 /// the same verified read the owner uses to open one, and measured as the
-/// prompt carried it: the message text, or the pointer for a large tool
-/// output.
+/// full message text, or the pointer for a large tool output. A small-window
+/// prompt may have carried less.
 fn read_originals(state: &AppState, members: &[Member]) -> Result<Originals, String> {
     if members.is_empty() {
         return Err("The list of tucked-away messages is missing.".into());
     }
     let owner = Principal::Owner(OwnerPrincipal { session_id: None });
-    let mut out = Originals { in_prompt: 0, on_disk: 0 };
+    let mut out = Originals { full_text: 0, on_disk: 0 };
     for m in members {
         let (meta, body) = offload::read_blob_as(&state.db, &owner, &m.blob_id).map_err(|e| match e {
             offload::ContextError::NotFound(_) => "A stored copy is missing.".to_string(),
@@ -257,7 +258,7 @@ fn read_originals(state: &AppState, members: &[Member]) -> Result<Originals, Str
         let payload: Value = serde_json::from_slice(&body).map_err(|_| "A stored copy could not be read.".to_string())?;
         let text = payload["text"].as_str().unwrap_or("");
         let tool = payload["tool"].as_str();
-        out.in_prompt += match tool {
+        out.full_text += match tool {
             Some(tool) if text.len() > offload::OFFLOAD_THRESHOLD_BYTES => {
                 sent_bytes(&offload::pointer_text(&meta, tool, text))
             }
@@ -307,15 +308,15 @@ fn one_snapshot(state: &AppState, sid: &str, s: &Snapshot) -> anyhow::Result<Val
         Some((seq, _)) => state.db.with_conn(|c| Ok(store::around_summary(c, sid, seq)?))?,
         None => (None, None),
     };
-    let prompt_bytes = originals.as_ref().map(|o| o.in_prompt);
+    let full_text_bytes = originals.as_ref().map(|o| o.full_text);
     Ok(json!({
         "snapshot_id": s.id,
         "at": s.created_at,
         "messages": members.len(),
-        "prompt_bytes": prompt_bytes,
+        "full_text_bytes": full_text_bytes,
         "summary_bytes": summary_bytes,
         // Negative: the summary is longer than what it replaced.
-        "saved_bytes": prompt_bytes.zip(summary_bytes).map(|(a, b)| a - b),
+        "difference_bytes": full_text_bytes.zip(summary_bytes).map(|(a, b)| a - b),
         "stored_bytes": originals.as_ref().map(|o| o.on_disk),
         "stored_copies": state_name,
         "reason": reason,

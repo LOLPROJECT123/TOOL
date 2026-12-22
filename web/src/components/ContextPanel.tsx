@@ -62,10 +62,10 @@ interface Tucked {
   snapshot_id: string;
   at: string;
   messages: number;
-  prompt_bytes: number | null;
+  full_text_bytes: number | null;
   stored_bytes: number | null;
   summary_bytes: number | null;
-  saved_bytes: number | null;
+  difference_bytes: number | null;
   stored_copies: 'intact' | 'damaged' | 'unknown' | 'already_put_back';
   reason: string | null;
   input_tokens_before: number | null;
@@ -151,7 +151,10 @@ function Bar({ r }: { r: RequestRow }) {
   );
 }
 
-function PartsTable({ r, previous }: { r: RequestRow; previous: RequestRow | null }) {
+function PartsTable({ r, previous: last }: { r: RequestRow; previous: RequestRow | null }) {
+  // Nothing is compared with a request whose parts cannot be read.
+  const previous = last?.unreadable ? null : last;
+  const none = last?.unreadable ? "can't compare" : 'nothing to compare';
   const before = new Map(previous?.parts.map((p) => [p.part, p.bytes]));
   const now = new Set(r.parts.map((p) => p.part));
   const rows = [
@@ -159,7 +162,7 @@ function PartsTable({ r, previous }: { r: RequestRow; previous: RequestRow | nul
     ...(previous?.parts.filter((p) => !now.has(p.part)).map((p) => ({ ...p, bytes: 0, messages: 0, est_tokens: 0 })) ?? []),
   ];
   const change = (p: Part) => {
-    if (!previous) return 'nothing to compare';
+    if (!previous) return none;
     const d = p.bytes - (before.get(p.part) ?? 0);
     return d === 0 ? 'no change' : `${d > 0 ? '+' : ''}${n(d)}`;
   };
@@ -190,7 +193,7 @@ function PartsTable({ r, previous }: { r: RequestRow; previous: RequestRow | nul
             <td style={cell}>{n(r.total_bytes)}</td>
             <td style={cell} />
             <td style={cell}>about {n(estimated(r))}</td>
-            <td style={cell}>{previous ? n(r.total_bytes - previous.total_bytes) : 'nothing to compare'}</td>
+            <td style={cell}>{previous ? n(r.total_bytes - previous.total_bytes) : none}</td>
           </tr>
         </tbody>
       </table>
@@ -213,6 +216,9 @@ function cacheSentence(r: RequestRow) {
 }
 
 function Request({ r, previous }: { r: RequestRow; previous: RequestRow | null }) {
+  if (r.unreadable) {
+    return <p role="alert">The stored parts of this request cannot be read by this version of TOOL.</p>;
+  }
   return (
     <>
       <p>
@@ -225,7 +231,6 @@ function Request({ r, previous }: { r: RequestRow; previous: RequestRow | null }
           <strong>Does not add up:</strong> the parts below do not equal the total that was sent. Nothing was adjusted.
         </p>
       )}
-      {r.unreadable && <p role="alert">The stored parts of this request cannot be read by this version of TOOL.</p>}
       <Bar r={r} />
       <PartsTable r={r} previous={previous} />
       <ul>
@@ -341,7 +346,7 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
       {page?.limit_note && <p role="status"><strong>{page.limit_note}</strong></p>}
 
       <div className="card">
-        <h3 className="card-title">What is filling the context, and what did it really do?</h3>
+        <h3 className="card-title">What is filling the context?</h3>
         <p>
           One entry per message you sent, newest first. Bytes are measured; token counts per part are estimates.
           "Recorded" lists only what TOOL itself wrote down. It does not read or judge what the reply says.
@@ -352,7 +357,9 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
           <details key={t.seq} open={i === 0}>
             <summary>
               Message {t.seq} · {new Date(t.at).toLocaleString()} ·{' '}
-              {t.request
+              {t.request?.unreadable
+                ? 'cannot be read'
+                : t.request
                 ? `${n(t.request.total_bytes)} bytes sent${t.request.adds_up ? '' : ' · does not add up'}`
                 : 'not recorded'}
             </summary>
@@ -389,15 +396,19 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
               because the new message differs too. For a controlled A/B test use the Eval Arena. Putting messages back runs
               further checks, so intact copies do not guarantee it will be allowed.
             </p>
+            <p>
+              Chats with a small window send shortened versions of long messages, so the real saving can be smaller. A
+              large tool output stored outside the prompt counts as its pointer.
+            </p>
             <div style={scroll}>
               <table>
                 <thead>
                   <tr>
                     <th style={cell}>When</th>
                     <th style={cell}>Messages</th>
-                    <th style={cell}>In the prompt before (bytes)</th>
+                    <th style={cell}>Full text of these messages (bytes)</th>
                     <th style={cell}>Summary (bytes)</th>
-                    <th style={cell}>Difference</th>
+                    <th style={cell}>Difference from the full text</th>
                     <th style={cell}>Stored copy on disk, including metadata (bytes)</th>
                     <th style={cell}>Stored copies</th>
                     <th style={cell}>Input tokens before</th>
@@ -409,9 +420,9 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
                     <tr key={s.snapshot_id}>
                       <td style={cell}>{new Date(s.at).toLocaleString()}</td>
                       <td style={cell}>{s.messages === 0 ? 'unknown' : n(s.messages)}</td>
-                      <td style={cell}>{s.prompt_bytes == null ? 'unknown' : n(s.prompt_bytes)}</td>
+                      <td style={cell}>{s.full_text_bytes == null ? 'unknown' : n(s.full_text_bytes)}</td>
                       <td style={cell}>{s.summary_bytes == null ? 'unknown' : n(s.summary_bytes)}</td>
-                      <td style={cell}>{difference(s.saved_bytes)}</td>
+                      <td style={cell}>{difference(s.difference_bytes)}</td>
                       <td style={cell}>{s.stored_bytes == null ? 'unknown' : n(s.stored_bytes)}</td>
                       <td style={cell}>{COPIES[s.stored_copies]}{s.reason ? `: ${s.reason}` : ''}</td>
                       <td style={cell}>{reported(s.input_tokens_before)}</td>
