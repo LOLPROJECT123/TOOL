@@ -88,6 +88,7 @@ pub const NOT_RECORDED: &[&str] = &[
     "Refused tool calls with bad arguments are only counted on the tools side, not kept as rows.",
     "A command that ends with an error code is stored as executed, so it is not counted as a failure.",
     "A command stopped at its time limit can be stored as a sandbox error, not as a timeout.",
+    "A model refused because it runs elsewhere is only kept as a record for eval trials, not for chats or other calls.",
 ];
 
 struct Scan {
@@ -281,6 +282,12 @@ fn reply_fields(reply: &str) -> Option<(String, String)> {
     Some((v["answer"].as_str()?.to_string(), v["evidence"].as_str()?.to_string()))
 }
 
+/// The model location check's own messages, matched whole.
+fn refused_by_model_check(reason: &str) -> bool {
+    use crate::providers::model_origin::{FORWARDED, NOT_FOUND, UNCHECKED};
+    [FORWARDED, UNCHECKED, NOT_FOUND].contains(&reason)
+}
+
 fn trial_type(t: &Trial, task: Option<&Task>) -> Option<&'static str> {
     match t.outcome.as_str() {
         "passed" => None,
@@ -288,6 +295,8 @@ fn trial_type(t: &Trial, task: Option<&Task>) -> Option<&'static str> {
         "stopped" => None,
         "failed" => Some(failed_trial_type(t, task)),
         "not_graded" if t.category == "code" => Some("sandbox_error"),
+        // Refused on purpose, whatever the trial had sent before.
+        "error" if refused_by_model_check(&t.reason) => Some("gate_model_origin"),
         // With no call sent, nothing shows the provider was at fault.
         "error" if t.calls > 0 => Some("provider_error"),
         _ => Some(UNKNOWN),

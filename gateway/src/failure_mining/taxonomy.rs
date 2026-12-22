@@ -200,6 +200,12 @@ pub const TYPES: &[FailureType] = &[
         "Audit outcome stopped_revoked or stopped_expired.",
         "The owner removed an agent while its command ran.",
     ),
+    refusal(
+        "gate_model_origin",
+        "Where the model runs",
+        "Eval trial: outcome error with the model location check's own message: the model runs on another computer, or that could not be checked.",
+        "An Ollama model that runs in the cloud.",
+    ),
     refusal("gate_spend", "Spend limit", "Eval run status stopped_spend.", "The next call would pass the spend cap."),
     refusal("gate_privacy", "Local Only", "Eval run status stopped_privacy.", "The chat was set to Local Only mid-run."),
     refusal(

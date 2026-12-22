@@ -95,7 +95,7 @@ async fn mock(respond: Responder) -> String {
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let respond = respond.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
@@ -969,4 +969,29 @@ fn every_source_is_read_under_the_read_only_hold() {
     let mut tables: Vec<&str> = found.iter().map(|f| f.table).collect();
     tables.sort_unstable();
     assert_eq!(tables, ["audit_log", "eval_runs", "eval_trials", "events"]);
+}
+
+/// Constructed. Each way the model location check refuses, before anything is
+/// sent: the trials are listed as refusals.
+#[tokio::test]
+async fn a_trial_refused_by_the_model_location_check_is_a_refusal() {
+    use crate::providers::model_origin::tests::{engine, Reply};
+    for (status, answer) in [(200, r#"{"remote_host":"https://models.invalid"}"#), (500, "{}"), (404, "{}")] {
+        let other = engine(move |_, _| Reply::json(status, answer)).await;
+        let e = env();
+        let req: RunRequest = serde_json::from_value(json!({
+            "provider": "ollama", "model_id": "fake-model", "endpoint": other.v1(),
+            "a": {}, "b": { "temperature": 0.9 }, "trials": 1
+        }))
+        .unwrap();
+        let plan = plan::build(&e.db, &e.vault, &req).unwrap_or_else(|r| panic!("refused: {}", r.1));
+        let (id, job) = runner::launch(&e.db, &e.vault, plan, "owner", verifier()).unwrap();
+        job.await.unwrap();
+        assert_eq!(other.chats(), 0);
+        let trials = store::trials(&e.db, &id).unwrap().0.len();
+        assert!(trials >= 5);
+        let r = report(&e);
+        only(&e, &r, &[]);
+        assert_eq!(count(&r, "gate_model_origin"), trials, "{status}: {:?}", r.findings);
+    }
 }

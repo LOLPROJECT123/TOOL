@@ -4,7 +4,8 @@ The gateway sorts what it has already recorded into a small fixed list of
 failure types, and lets the owner keep a finding as a regression case.
 
 - Rules use recorded status and structure only. No model judges anything, and
-  the wording of an error is never read to guess a cause.
+  the wording of an error is never read to guess a cause. The one text matched
+  is the whole fixed message of the gateway's own model location check.
 - Anything unclear is **Unknown**, and Unknown is counted.
 - A gate that refused on purpose is listed apart. It is not a failure.
 - Where one recorded word covers a refusal and other ways of not finishing, it
@@ -58,7 +59,8 @@ Untrusted-text command, secret trap, read-only or approval-limit policy,
 workspace boundary, approval or step check (unusable, locked out, wrong or
 mismatched approval), workspace state check, model integrity, adapter check,
 spec change check, agent access ended (audit outcomes), and spend limit, Local
-Only and pinned setting changed (eval run status).
+Only and pinned setting changed (eval run status). Also a model that runs on
+another computer, or whose location could not be checked (eval trials).
 
 ## Refused or not completed
 
@@ -86,6 +88,8 @@ No failure listed does not mean nothing failed:
   counted.
 - A command stopped at its time limit can be stored as a sandbox error rather
   than a timeout.
+- A model refused because it runs elsewhere leaves a record only for eval
+  trials, not for chats or other calls.
 
 ## Regression cases
 
