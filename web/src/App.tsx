@@ -29,6 +29,8 @@ import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
 import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from './components/EngineHostPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
+import { useSlashCommands } from './components/CommandMenu';
+import { BtwPanel } from './components/BtwPanel';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -147,6 +149,8 @@ export default function App() {
   const activeSessionRef = useRef<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
+  // Side question panel (#110): the chat it was opened for and its first question.
+  const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
   const preloadTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -754,6 +758,35 @@ export default function App() {
       if (r.ok) setEvents(await r.json());
     }
   };
+
+  // Slash commands (#110): each calls what its button calls.
+  const slash = useSlashCommands({
+    text: prompt,
+    setText: handlePromptChange,
+    sessionId: activeSessionId,
+    running: sending,
+    send: sendMessage,
+    actions: {
+      new: handleNewChat,
+      sessions: () => {
+        setSidebarOpen(true);
+        window.setTimeout(() => document.querySelector<HTMLInputElement>('input[aria-label="Search chats"]')?.focus(), 0);
+      },
+      compact: handleManualCompact,
+      stop: stopGeneration,
+      model: () => document.getElementById('model-picker')?.focus(),
+      settings: () => setTab('settings'),
+      usage: () => setTab('metrics'),
+      approvals: () => setTab('terminal'),
+      skills: () => setTab('terminal'),
+      memory: () => setTab('terminal'),
+      agents: () => setTab('agents'),
+      eval: () => setTab('benchmark'),
+      btw: (question) => {
+        if (activeSessionId) setBtw({ sid: activeSessionId, question, n: Date.now() });
+      },
+    },
+  });
 
   const latestMetrics = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
@@ -1366,16 +1399,32 @@ export default function App() {
                   />
                 </div>
               )}
+              {btw && btw.sid === activeSessionId && (
+                <BtwPanel
+                  key={btw.n}
+                  sessionId={btw.sid}
+                  question={btw.question}
+                  onAsked={() => setBtw((b) => b && { ...b, question: '' })}
+                  models={modelOptions}
+                  current={selectedModel}
+                  privacyClass={privacyClass}
+                  onClose={() => setBtw(null)}
+                  onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
+                />
+              )}
+              {slash.menu}
               <div className="composer-box">
                 <textarea
                   id="chat-composer"
                   placeholder="Ask anything… (typing preloads your selected model in the warm pool)"
                   value={prompt}
                   onChange={(e) => handlePromptChange(e.target.value)}
+                  {...slash.inputProps}
                   onKeyDown={(e) => {
+                    if (slash.onKeyDown(e)) return;
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      sendMessage();
+                      void slash.submit();
                     }
                   }}
                 />
@@ -1466,7 +1515,7 @@ export default function App() {
                     <button
                       id="send-btn"
                       className="btn primary"
-                      onClick={() => sendMessage()}
+                      onClick={() => void slash.submit()}
                       disabled={!prompt.trim()}
                     >
                       Send
