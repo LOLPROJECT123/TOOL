@@ -762,15 +762,15 @@ async fn expected_answers_never_reach_the_model() {
         }).collect();
     assert!(sent.len() > 100);
     for t in tasks::tasks() {
-        let secrets: Vec<String> = match t.grader {
+        let answer_keys: Vec<String> = match t.grader {
             Grader::Json(v) | Grader::Exact(v) => vec![v.into()],
             Grader::Final(v) => vec![format!("FINAL: {v}")],
             Grader::Evidence { .. } => vec![right(&t)],
             Grader::Tool { args, .. } => vec![args.into()],
             Grader::Code { tests } => tests.lines().map(str::to_string).collect(),
         };
-        for s in secrets {
-            assert!(sent.iter().all(|m| !m.contains(&s)), "{}: {s}", t.id);
+        for key in answer_keys {
+            assert!(sent.iter().all(|m| !m.contains(&key)), "expected answer of {} was sent", t.id);
         }
     }
     // No tools are offered to the model.
