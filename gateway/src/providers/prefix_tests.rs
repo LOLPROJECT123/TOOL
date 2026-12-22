@@ -337,7 +337,7 @@ async fn loopback(n: usize, usage: Value) -> (String, tokio::task::JoinHandle<Ve
     let h = tokio::spawn(async move {
         let mut seen = Vec::new();
         for _ in 0..n {
-            let (mut sock, _) = listener.accept().await.unwrap();
+            let (mut sock, _) = crate::providers::model_origin::tests::accept_chat(&listener).await.unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
             loop {

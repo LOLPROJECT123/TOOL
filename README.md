@@ -15,6 +15,7 @@ Harness unifies a **Gemini-style plain-English Chat workspace**, a **Codex-style
 2. **All Major Cloud & Enterprise BYOK Providers Wired (`POST /api/providers/key`, `/v1/chat/completions`)**
    - Google Gemini, OpenRouter (470+ models), Anthropic Claude, OpenAI, DeepSeek, MiniMax, Xiaomi MiMo, Alibaba Qwen, Amazon Bedrock, Azure AI Foundry, Databricks Mosaic AI, OpenCode Zen, and custom OpenAI-compatible endpoints.
    - Hard `Local Only` privacy enforcement blocks outbound third-party calls when enabled.
+   - **Where a model runs:** before sending to a local engine or a custom endpoint on your computer or network, TOOL asks it whether the model runs there. A model that Ollama would run on another computer (including `:cloud` and `-cloud` names) is refused in every privacy class and nothing is sent. If Ollama cannot be asked, nothing is sent. A server that is not Ollama is used as it is: TOOL cannot tell where such a server computes. The first-token and reply times of a request do not include this check; whole-run timings (cascade, decide, benchmark) do.
 
 3. **Pricing Catalog & Telemetry (`GET /api/pricing/catalog`, `GET /api/usage/budgets`)**
    - Builtin offline rate catalog by default — **no phone-home on startup**. Live OpenRouter catalog sync is opt-in (`HARNESS_PRICING_SYNC=1` or authenticated `POST /api/pricing/sync`, egress-logged). Tracks Input, Output, Cache Read, Cache Write, and Reasoning tokens (`tok/s`, TTFT labeled measured vs upper-bound, cold-load ms, cache hit %, estimated USD cost from catalog rates; not invoice-verified).

@@ -91,7 +91,7 @@ async fn mock_http(status: Option<&'static str>, body: String) -> (String, Arc<A
     let hits_bg = hits.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let hits = hits_bg.clone();
             let reply = reply.clone();
             tokio::spawn(async move {

@@ -318,7 +318,7 @@ async fn local_once(content: &str) -> crate::providers::CompletionOutcome {
     let addr = listener.local_addr().unwrap();
     let body = json!({ "choices": [ { "message": { "content": content } } ] }).to_string();
     tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
+        let (mut sock, _) = crate::providers::model_origin::tests::accept_chat(&listener).await.unwrap();
         let mut buf = vec![0u8; 16384];
         let _ = sock.read(&mut buf).await;
         let resp = format!(
