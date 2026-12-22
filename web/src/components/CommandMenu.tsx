@@ -1,0 +1,310 @@
+import React, { useEffect, useRef, useState } from 'react';
+
+// Slash commands (#110). The gateway owns the list and decides whether text
+// is a message, a command or unknown; only a message is ever sent to a model.
+// A command does exactly what its button does.
+
+interface Command {
+  name: string;
+  aliases: string[];
+  group: string;
+  help: string;
+  takes_args: boolean;
+  available: boolean;
+  reason: string | null;
+}
+
+interface Skill {
+  name: string;
+  help: string;
+  on: boolean;
+  available: boolean;
+  reason: string | null;
+}
+
+type Entry = { kind: 'command'; command: Command } | { kind: 'skill'; skill: Skill };
+
+export type ActionName =
+  | 'new'
+  | 'sessions'
+  | 'compact'
+  | 'stop'
+  | 'model'
+  | 'settings'
+  | 'usage'
+  | 'approvals'
+  | 'skills'
+  | 'memory'
+  | 'agents'
+  | 'eval';
+
+export type SlashActions = Record<ActionName, () => void> & { btw: (question: string) => void };
+
+interface Options {
+  text: string;
+  setText: (text: string) => void;
+  sessionId: string | null;
+  /** A reply is being written. */
+  running: boolean;
+  /** The composer's normal send: no argument sends the draft. */
+  send: (text?: string) => void;
+  actions: SlashActions;
+}
+
+/** The command word being typed, or null when the text isn't one. */
+const typedWord = (text: string) => /^\/([^\s/\\]*)$/.exec(text)?.[1]?.toLowerCase() ?? null;
+
+const labelOf = (e: Entry) => (e.kind === 'command' ? `/${e.command.name}` : `$${e.skill.name}`);
+
+/**
+ * What the menu lists for a typed word, and the entry Enter and Tab may take
+ * without the user having picked one (-1: none). Only an entry whose name or
+ * alias starts with the word qualifies, a skill only when typed as `$name`.
+ * Matches in help text are listed after those and are never preselected.
+ */
+function matchEntries(word: string, commands: Command[], skills: Skill[]): { entries: Entry[]; preselect: number } {
+  const names = (c: Command) => [c.name, ...c.aliases];
+  const asSkill = word.startsWith('$');
+  const starts: Entry[] = [
+    ...commands
+      .filter((c) => names(c).some((n) => n.startsWith(word)))
+      .sort((a, b) => Number(!names(a).includes(word)) - Number(!names(b).includes(word)))
+      .map((command): Entry => ({ kind: 'command', command })),
+    ...skills
+      .filter((s) => asSkill && word.length > 1 && `$${s.name}`.toLowerCase().startsWith(word))
+      .sort((a, b) => Number(`$${a.name}`.toLowerCase() !== word) - Number(`$${b.name}`.toLowerCase() !== word))
+      .map((skill): Entry => ({ kind: 'skill', skill })),
+  ];
+  const listed = new Set(starts.map(labelOf));
+  const others: Entry[] = [
+    ...commands
+      .filter((c) => word.length > 2 && c.help.toLowerCase().includes(word))
+      .map((command): Entry => ({ kind: 'command', command })),
+    ...skills
+      .filter((s) => `$${s.name}`.toLowerCase().includes(word))
+      .map((skill): Entry => ({ kind: 'skill', skill })),
+  ].filter((e) => !listed.has(labelOf(e)));
+  return { entries: [...starts, ...others], preselect: starts.length > 0 ? 0 : -1 };
+}
+
+export function useSlashCommands({ text, setText, sessionId, running, send, actions }: Options) {
+  const [commands, setCommands] = useState<Command[]>([]);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [picked, setPicked] = useState<{ word: string; label: string } | null>(null);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ for: string; message: string } | null>(null);
+  const busy = useRef(false);
+  const textRef = useRef(text);
+  useEffect(() => {
+    textRef.current = text;
+  }, [text]);
+
+  const word = typedWord(text);
+  const listing = word !== null && dismissed !== text;
+
+  useEffect(() => {
+    if (!listing) return;
+    let stale = false;
+    fetch(`/api/commands${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(String(res.status));
+        const data = await res.json();
+        if (stale) return;
+        setCommands(data.commands ?? []);
+        setSkills(data.skills ?? []);
+      })
+      .catch(() => {
+        if (!stale) setNotice({ for: textRef.current, message: 'Could not load the command list from the gateway.' });
+      });
+    return () => {
+      stale = true;
+    };
+  }, [listing, sessionId, running]);
+
+  useEffect(() => setPicked(null), [word]);
+
+  const { entries, preselect } =
+    listing && word !== null ? matchEntries(word, commands, skills) : { entries: [] as Entry[], preselect: -1 };
+  const open = entries.length > 0;
+  // What the user reached with the arrow keys, else what the typed word starts.
+  const chosen = picked?.word === word ? entries.findIndex((e) => labelOf(e) === picked.label) : -1;
+  const active = chosen >= 0 ? chosen : preselect;
+
+  const run = (name: string, args: string) => {
+    if (name === 'help') {
+      setDismissed(null);
+      setText('/');
+      return;
+    }
+    setText('');
+    if (name === 'btw') actions.btw(args);
+    else actions[name as ActionName]?.();
+  };
+
+  const turnOnSkill = async (skill: Skill) => {
+    if (!sessionId) return;
+    try {
+      const res = await fetch(`/api/skill-packs/session/${encodeURIComponent(sessionId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: skill.name, on: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice({ for: textRef.current, message: data.error ?? `Could not turn the skill on (${res.status}).` });
+        return;
+      }
+      setText('');
+      setNotice({ for: '', message: `Skill ${skill.name} is on for this chat.` });
+    } catch {
+      setNotice({ for: textRef.current, message: 'Could not reach the gateway. The skill was not turned on.' });
+    }
+  };
+
+  const choose = (entry: Entry) => {
+    const item = entry.kind === 'command' ? entry.command : entry.skill;
+    if (!item.available) {
+      setNotice({ for: text, message: item.reason ?? 'Not available right now.' });
+      return;
+    }
+    if (entry.kind === 'skill') void turnOnSkill(entry.skill);
+    else if (entry.command.takes_args) setText(`/${entry.command.name} `);
+    else run(entry.command.name, '');
+  };
+
+  const submit = async () => {
+    if (!text.trim().startsWith('/')) {
+      send();
+      return;
+    }
+    if (busy.current) return;
+    busy.current = true;
+    const asked = text;
+    const fail = (message: string) => setNotice({ for: asked, message });
+    try {
+      const res = await fetch('/api/commands/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: asked, session_id: sessionId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error);
+      if (textRef.current !== asked) return;
+      if (data.kind === 'text') {
+        // While a reply is being written the draft stays, as for any message.
+        if (running) return;
+        setText('');
+        send(data.text);
+      } else if (data.kind === 'command') {
+        if (data.available) run(data.name, data.args ?? '');
+        else fail(data.reason ?? 'Not available right now.');
+      } else {
+        fail(data.message ?? 'Unknown command.');
+      }
+    } catch {
+      fail('Could not check the command, so nothing was sent.');
+    } finally {
+      busy.current = false;
+    }
+  };
+
+  /** True when the key belongs to the menu (or to text being composed). */
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return true;
+    if (!open) return false;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      const next = active < 0 ? (step > 0 ? 0 : entries.length - 1) : (active + step + entries.length) % entries.length;
+      setPicked({ word: word ?? '', label: labelOf(entries[next]) });
+      return true;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setDismissed(text);
+      return true;
+    }
+    // Nothing highlighted: the key does what it does without the menu.
+    if (active < 0) return false;
+    const entry = entries[active];
+    if (e.key === 'Tab' && !e.shiftKey && entry.kind === 'command') {
+      e.preventDefault();
+      setText(`/${entry.command.name} `);
+      return true;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      choose(entry);
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    if (active >= 0) document.getElementById(`slash-opt-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [active]);
+
+  const inputProps = {
+    'aria-autocomplete': 'list' as const,
+    'aria-controls': open ? 'slash-menu' : undefined,
+    'aria-activedescendant': active >= 0 ? `slash-opt-${active}` : undefined,
+  };
+
+  const menu = (
+    <>
+      {open && (
+        <ul
+          id="slash-menu"
+          role="listbox"
+          aria-label="Commands"
+          style={{
+            listStyle: 'none',
+            margin: '0 0 8px',
+            padding: 4,
+            maxHeight: '40vh',
+            overflowY: 'auto',
+            border: '1px solid var(--border)',
+            borderRadius: 'var(--radius-md)',
+            background: 'var(--bg-surface)',
+          }}
+        >
+          {entries.map((entry, i) => {
+            const item = entry.kind === 'command' ? entry.command : entry.skill;
+            const label = labelOf(entry);
+            const aliases = entry.kind === 'command' ? entry.command.aliases.map((a) => `/${a}`).join(' ') : '';
+            return (
+              <li
+                key={label}
+                id={`slash-opt-${i}`}
+                role="option"
+                aria-selected={i === active}
+                aria-disabled={!item.available}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => choose(entry)}
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  cursor: item.available ? 'pointer' : 'default',
+                  background: i === active ? 'var(--bg-hover)' : 'transparent',
+                  color: item.available ? 'var(--text-primary)' : 'var(--text-muted)',
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                <strong>{label}</strong>
+                {aliases && <span className="mono"> {aliases}</span>}
+                <span> — {item.help}</span>
+                {entry.kind === 'skill' && entry.skill.on && <span> (on)</span>}
+                {!item.available && item.reason && <span> Not available: {item.reason}</span>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div role="status" aria-live="polite" style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+        {notice && notice.for === text ? <div style={{ marginBottom: 8 }}>{notice.message}</div> : null}
+      </div>
+    </>
+  );
+
+  return { menu, inputProps, onKeyDown, submit };
+}
