@@ -60,7 +60,7 @@ async fn fake_engine(turns: Vec<Vec<&'static str>>) -> (std::net::SocketAddr, Ar
     let seen_bg = seen.clone();
     tokio::spawn(async move {
         for chunks in turns {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let mut req = Vec::new();
             let mut buf = vec![0u8; 8192];
             loop {
