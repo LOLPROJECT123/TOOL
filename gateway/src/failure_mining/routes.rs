@@ -23,19 +23,25 @@ pub fn routes() -> Router<AppState> {
         .route("/failures/cases", get(list_handler).post(save_handler))
 }
 
+/// The scan reads many rows, so it runs off the request threads.
+async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| internal(e.into()))
+}
+
 fn internal(e: anyhow::Error) -> Response {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
 }
 
 async fn report_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
-    match finder::scan(&state.db, Limits::default()) {
+    blocking(move || match finder::scan(&state.db, Limits::default()) {
         Ok(report) => {
             let mut v = serde_json::to_value(report).unwrap_or_default();
             v["types"] = json!(TYPES);
             Json(v).into_response()
         }
         Err(e) => internal(e),
-    }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -59,15 +65,16 @@ struct SaveRequest {
 const NOT_FOUND: &str = "That finding is not in the records any more.";
 
 async fn draft_handler(_o: OwnerOnly, State(state): State<AppState>, Query(q): Query<Source>) -> Response {
-    match cases::draft(&state.db, &q.table, &q.row_id, &q.type_id) {
+    blocking(move || match cases::draft(&state.db, &q.table, &q.row_id, &q.type_id) {
         Ok(Some(d)) => Json(json!({ "digest": d.digest(), "draft": d })).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, NOT_FOUND),
         Err(e) => internal(e),
-    }
+    })
+    .await
 }
 
 async fn save_handler(_o: OwnerOnly, State(state): State<AppState>, Json(req): Json<SaveRequest>) -> Response {
-    match cases::save(&state.db, &req.table, &req.row_id, &req.type_id, &req.digest) {
+    blocking(move || match cases::save(&state.db, &req.table, &req.row_id, &req.type_id, &req.digest) {
         Ok(case) => (StatusCode::CREATED, Json(case)).into_response(),
         Err(SaveError::NotFound) => json_error(StatusCode::NOT_FOUND, NOT_FOUND),
         Err(SaveError::Changed) => json_error(
@@ -80,7 +87,8 @@ async fn save_handler(_o: OwnerOnly, State(state): State<AppState>, Json(req): J
             &format!("{MAX_CASES} cases are saved, which is the limit. Nothing was saved."),
         ),
         Err(SaveError::Other(e)) => internal(e),
-    }
+    })
+    .await
 }
 
 async fn list_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {

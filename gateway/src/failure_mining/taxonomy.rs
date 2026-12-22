@@ -9,6 +9,9 @@ pub enum Kind {
     Failure,
     /// A gate refused on purpose. Listed apart and never counted as a failure.
     Refusal,
+    /// The record uses one word for a refusal and for other ways of not
+    /// finishing. Counted as neither.
+    Unclear,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -35,6 +38,17 @@ const fn failure(
 
 const fn refusal(id: &'static str, name: &'static str, rule: &'static str, example: &'static str) -> FailureType {
     FailureType { id, name, kind: Kind::Refusal, rule, example, expected: "The same gate refuses it again." }
+}
+
+const fn unclear(id: &'static str, name: &'static str, rule: &'static str, example: &'static str) -> FailureType {
+    FailureType {
+        id,
+        name,
+        kind: Kind::Unclear,
+        rule,
+        example,
+        expected: "Someone reads the source row and says whether it was a refusal or a failure.",
+    }
 }
 
 pub const UNKNOWN: &str = "unknown";
@@ -120,9 +134,9 @@ pub const TYPES: &[FailureType] = &[
     failure(
         "empty_reply",
         "Empty reply",
-        "A saved assistant message whose text is blank.",
+        "A saved assistant message, or a failed eval trial's reply stored whole, whose text is blank.",
         "A reply with no text was stored in a chat.",
-        "The assistant message has text.",
+        "The reply has text.",
     ),
     failure(
         UNKNOWN,
@@ -153,7 +167,7 @@ pub const TYPES: &[FailureType] = &[
     refusal(
         "gate_approval",
         "Approval or step check",
-        "Audit outcome blocked_approval_not_usable or blocked_journal_conflict.",
+        "Audit outcome blocked_approval_not_usable, blocked_approval_lockout, blocked_approval_mismatch, blocked_invalid_approval or blocked_journal_conflict.",
         "An approval used a second time.",
     ),
     refusal(
@@ -175,15 +189,9 @@ pub const TYPES: &[FailureType] = &[
         "A damaged adapter record.",
     ),
     refusal(
-        "gate_egress",
-        "Outgoing request refused",
-        "Audit outcome denied.",
-        "A request to a host with no manifest.",
-    ),
-    refusal(
         "gate_review",
-        "Review or import check",
-        "Audit outcome refused or blocked (skills, adapters, spec changes).",
+        "Spec change check",
+        "Audit outcome blocked on a spec change.",
         "Shown text differs from the current text.",
     ),
     refusal(
@@ -199,6 +207,24 @@ pub const TYPES: &[FailureType] = &[
         "Pinned setting changed",
         "Eval run status stopped_changed.",
         "The skill used by a run was turned off.",
+    ),
+    unclear(
+        "egress_not_completed",
+        "Outgoing request",
+        "Audit outcome denied from the outgoing request proxy. The same word is written for a refusal, a failed connection and a missing key, so the record cannot tell them apart.",
+        "A request to a host that did not answer.",
+    ),
+    unclear(
+        "change_not_completed",
+        "Skill or adapter change",
+        "Audit outcome refused from a skill or adapter action. The same word is written for a refusal, an internal error and a name that was not found, so the record cannot tell them apart.",
+        "Removing an adapter that is not there.",
+    ),
+    unclear(
+        "pr_not_completed",
+        "Pull request feedback action",
+        "Audit outcome denied from pull request feedback. The same word is written for a Local Only refusal and for a pull request that changed after approval.",
+        "New commits arrived before the action was confirmed.",
     ),
 ];
 
@@ -229,12 +255,18 @@ pub fn audit_type(tool: &str, outcome: &str) -> Option<&'static str> {
         "blocked_canary" => "gate_canary",
         "blocked_policy" | "blocked_too_many_approvals" => "gate_policy",
         "blocked_confinement" => "gate_confinement",
-        "blocked_approval_not_usable" | "blocked_journal_conflict" => "gate_approval",
+        "blocked_approval_not_usable"
+        | "blocked_approval_lockout"
+        | "blocked_approval_mismatch"
+        | "blocked_invalid_approval"
+        | "blocked_journal_conflict" => "gate_approval",
         "blocked_workspace_state" => "gate_workspace_state",
         "blocked_model_integrity" => "gate_model_integrity",
         "blocked_lora_adapter" => "gate_adapter",
-        "denied" => "gate_egress",
-        "refused" | "blocked" => "gate_review",
+        "denied" if tool == "egress.proxy" => "egress_not_completed",
+        "denied" if tool == "pr_feedback" => "pr_not_completed",
+        "refused" if tool.starts_with("skill_pack.") || tool.starts_with("lora_adapter.") => "change_not_completed",
+        "blocked" if tool.starts_with("openspec.") => "gate_review",
         "stopped_revoked" | "stopped_expired" => "gate_revoked",
         "timed_out" => "timeout",
         "error" | "failed" if EXEC.contains(&tool) => "sandbox_error",

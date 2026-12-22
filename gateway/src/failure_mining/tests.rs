@@ -202,14 +202,14 @@ fn report(e: &Env) -> Report {
 }
 
 fn count(r: &Report, id: &str) -> usize {
-    r.failures.iter().chain(&r.refusals).find(|c| c.type_id == id).map_or(0, |c| c.count)
+    r.failures.iter().chain(&r.refusals).chain(&r.unclear).find(|c| c.type_id == id).map_or(0, |c| c.count)
 }
 
 /// Only these failure types were found, and each finding's row is real.
 fn only(e: &Env, r: &Report, expected: &[(&str, usize)]) {
     let got: Vec<(&str, usize)> = r.failures.iter().map(|c| (c.type_id, c.count)).collect();
     assert_eq!(got, expected, "{:?}", r.findings);
-    for f in r.findings.iter().chain(&r.refusal_findings) {
+    for f in r.findings.iter().chain(&r.refusal_findings).chain(&r.unclear_findings) {
         assert!(row_exists(&e.db, f.table, &f.row_id), "{} {}", f.table, f.row_id);
     }
 }
@@ -282,8 +282,8 @@ async fn regression_a_run_that_stopped_on_an_internal_error() {
     assert!(r.incomplete, "{:?}", r.incomplete_reasons);
 }
 
-/// Happened: commit 0827377 added stopping a run after repeated errored
-/// trials. The errors are filed once each; the stop adds nothing more.
+/// Constructed; the stop was added in 0827377. The errors are filed once
+/// each; the stop adds nothing more.
 #[tokio::test]
 async fn regression_a_model_server_that_keeps_failing() {
     let e = env();
@@ -421,7 +421,22 @@ async fn regression_a_blank_chat_reply() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    only(&e, &report(&e), &[("empty_reply", 1)]);
+    let r = report(&e);
+    only(&e, &r, &[("empty_reply", 1)]);
+    assert_eq!(r.findings[0].session_id.as_deref(), Some(s.as_str()));
+    assert_eq!(r.findings[0].chat_title.as_deref(), Some("s"));
+    let d = cases::draft(&e.db, "events", &r.findings[0].row_id, "empty_reply").unwrap().unwrap();
+    assert_eq!(d.session_id.as_deref(), Some(s.as_str()));
+    cases::save(&e.db, "events", &r.findings[0].row_id, "empty_reply", &d.digest()).unwrap();
+    assert_eq!(cases::list(&e.db).unwrap()[0].draft.session_id.as_deref(), Some(s.as_str()));
+}
+
+/// Constructed: a tool-call task answered with nothing.
+#[tokio::test]
+async fn regression_a_blank_reply_to_a_tool_call_task() {
+    let e = env();
+    eval(&e, json!({}), verifier(), all_right_but("tc-01", "")).await;
+    only(&e, &report(&e), &[("empty_reply", 2)]);
 }
 
 /// Constructed: a gate that refuses is doing its job.
@@ -432,11 +447,35 @@ async fn refusals_are_listed_apart_and_are_not_failures() {
     exec(&e, &s, "shell_exec", "echo hi", "read_only", "untrusted_web").await;
     exec(&e, &s, "file_write", "a.txt hi", "read_only", "user").await;
     exec(&e, &s, "file_read", "../../outside.txt", "read_only", "user").await;
+    // An approval code that belongs to another command, then one that is wrong.
+    exec(&e, &s, "file_write", "a.txt one", "workspace_write", "user").await;
+    let code: String = e
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT code FROM approvals WHERE status = 'pending'", [], |r| r.get(0))?))
+        .unwrap();
+    for (command, code) in [("b.txt two", code.as_str()), ("b.txt two", "ZZZZZZZZ")] {
+        let body = json!({ "session_id": s, "actor": "owner", "tool_name": "file_write", "command": command,
+                           "source_trust": "user", "sandbox_mode": "workspace_write",
+                           "approval_policy": "on_request", "approval_code": code });
+        let (st, v) = call(&e.app, "POST", "/api/sandbox/exec", ROOT, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let outcomes: Vec<String> =
+        e.db.list_audit_log().unwrap().iter().map(|a| a["outcome"].as_str().unwrap().to_string()).collect();
+    for written in ["blocked_approval_mismatch", "blocked_invalid_approval"] {
+        assert!(outcomes.iter().any(|o| o == written), "{written}: {outcomes:?}");
+    }
     let r = report(&e);
     only(&e, &r, &[]);
     assert!(r.findings.is_empty());
     let got: Vec<&str> = r.refusals.iter().map(|c| c.type_id).collect();
-    assert_eq!(got, ["gate_untrusted_source", "gate_policy", "gate_confinement"], "{:?}", r.refusal_findings);
+    assert_eq!(
+        got,
+        ["gate_untrusted_source", "gate_policy", "gate_confinement", "gate_approval"],
+        "{:?}",
+        r.refusal_findings
+    );
+    assert_eq!(count(&r, "gate_approval"), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -461,15 +500,23 @@ fn audit_rules_match_exact_tool_and_outcome() {
         ("x", "blocked_canary", Some("gate_canary")),
         ("x", "blocked_confinement", Some("gate_confinement")),
         ("x", "blocked_approval_not_usable", Some("gate_approval")),
+        ("x", "blocked_approval_lockout", Some("gate_approval")),
+        ("x", "blocked_approval_mismatch", Some("gate_approval")),
+        ("x", "blocked_invalid_approval", Some("gate_approval")),
         ("x", "blocked_workspace_state", Some("gate_workspace_state")),
         ("model_integrity", "blocked_model_integrity", Some("gate_model_integrity")),
         ("model_integrity", "model_accepted", None),
         ("lora_adapter", "blocked_lora_adapter", Some("gate_adapter")),
-        ("egress", "denied", Some("gate_egress")),
-        ("egress", "allowed", None),
+        ("egress.proxy", "denied", Some("egress_not_completed")),
+        ("egress.proxy", "allowed", None),
+        ("pr_feedback", "denied", Some("pr_not_completed")),
+        ("something_else", "denied", Some(UNKNOWN)),
+        ("lora_adapter.remove", "refused", Some("change_not_completed")),
+        ("something_else", "refused", Some(UNKNOWN)),
+        ("something_else", "blocked", Some(UNKNOWN)),
         ("openspec.decide", "denied", None),
         ("openspec.apply", "blocked", Some("gate_review")),
-        ("skill_pack.import", "refused", Some("gate_review")),
+        ("skill_pack.import", "refused", Some("change_not_completed")),
         ("skill_pack.import", "ok", None),
         ("shell_bg", "stopped_revoked", Some("gate_revoked")),
         ("eval_finish", "stopped_spend", None),
@@ -504,6 +551,7 @@ fn run_rules_match_exact_status() {
     // Every id a rule can give is in the list, and refusals are marked.
     assert_eq!(taxonomy::get("gate_spend").unwrap().kind, Kind::Refusal);
     assert_eq!(taxonomy::get("stopped_at_limit").unwrap().kind, Kind::Failure);
+    assert_eq!(taxonomy::get("egress_not_completed").unwrap().kind, Kind::Unclear);
 }
 
 fn hash(s: &str) -> String {
@@ -539,6 +587,104 @@ fn a_reply_that_is_not_stored_whole_is_unknown() {
     old.prompt_sha256 = hash("an earlier wording");
     assert_eq!(failed_trial_type(&old, Some(&task)), UNKNOWN);
     assert_eq!(failed_trial_type(&t, None), UNKNOWN);
+}
+
+#[test]
+fn a_tool_call_trial_needs_a_whole_reply_before_it_is_called_wrong() {
+    let task = tasks::tasks().into_iter().find(|t| t.id == "tc-01").unwrap();
+    let t = failed_trial(&task, r#"{"tool":"read","arguments":{"path":"nope.txt"}}"#);
+    assert_eq!(failed_trial_type(&t, Some(&task)), "wrong_tool_call");
+    let mut cut = t.clone();
+    cut.excerpt = "{".into();
+    assert_eq!(failed_trial_type(&cut, Some(&task)), UNKNOWN);
+    for blank in ["", " \n "] {
+        assert_eq!(failed_trial_type(&failed_trial(&task, blank), Some(&task)), "empty_reply");
+    }
+}
+
+#[test]
+fn refused_or_not_completed_counts_as_neither() {
+    let e = env();
+    for (tool, outcome) in [("egress.proxy", "denied"), ("pr_feedback", "denied"), ("skill_pack.decide", "refused")] {
+        e.db.record_audit("s", "owner", tool, "x", "none", None, None, outcome, "r").unwrap();
+    }
+    let r = report(&e);
+    assert!(r.failures.is_empty() && r.refusals.is_empty() && r.findings.is_empty() && r.refusal_findings.is_empty());
+    assert_eq!((r.unclear.len(), r.unclear_findings.len()), (3, 3));
+}
+
+#[test]
+fn an_outcome_gatelog_could_not_record_makes_the_counts_incomplete() {
+    let e = env();
+    assert!(!report(&e).incomplete);
+    e.db.record_audit("s", "owner", "shell_exec", "x", "ReadOnly", None, None, "gatelog_unrecorded", "r").unwrap();
+    let r = report(&e);
+    assert!(r.incomplete_reasons.iter().any(|x| x.contains("GateLog")), "{:?}", r.incomplete_reasons);
+}
+
+#[test]
+fn a_chat_reply_too_long_to_read_makes_the_counts_incomplete() {
+    let e = env();
+    let s = session(&e);
+    let say = |text: String| {
+        e.db.append_event(&s, "assistant", "m", "message", json!({ "text": text }), false).unwrap();
+    };
+    say("short".into());
+    assert!(!report(&e).incomplete);
+    say("x".repeat(70_000));
+    let r = report(&e);
+    assert!(r.findings.is_empty());
+    assert!(r.incomplete_reasons.iter().any(|x| x.contains("long chat")), "{:?}", r.incomplete_reasons);
+}
+
+#[test]
+fn only_the_newest_chat_records_are_searched_and_the_report_says_so() {
+    let e = env();
+    let s = session(&e);
+    for text in ["", "a", "b", "\t\n"] {
+        e.db.append_event(&s, "assistant", "m", "message", json!({ "text": text }), false).unwrap();
+    }
+    let all = finder::scan(&e.db, Limits::default()).unwrap();
+    assert_eq!((count(&all, "empty_reply"), all.incomplete), (2, false));
+    let some = finder::scan(&e.db, Limits { events: 2, ..Limits::default() }).unwrap();
+    assert_eq!((count(&some, "empty_reply"), some.incomplete), (1, true));
+}
+
+#[test]
+fn each_type_keeps_its_own_rows_in_the_list() {
+    let e = env();
+    e.db.record_audit("s", "owner", "shell_bg", "old", "ReadOnly", None, None, "timed_out", "r").unwrap();
+    for _ in 0..finder::MAX_LISTED + 5 {
+        e.db.record_audit("s", "owner", "file_read", "f", "ReadOnly", None, None, "error", "r").unwrap();
+    }
+    let r = report(&e);
+    assert_eq!((count(&r, "timeout"), count(&r, "tool_error")), (1, finder::MAX_LISTED + 5));
+    assert_eq!(r.findings.iter().filter(|f| f.type_id == "timeout").count(), 1);
+    assert_eq!(r.findings.iter().filter(|f| f.type_id == "tool_error").count(), finder::MAX_LISTED);
+}
+
+#[test]
+fn the_scan_cannot_write_and_the_connection_is_writable_afterwards() {
+    let e = env();
+    let write = |c: &rusqlite::Connection| Ok(c.execute("UPDATE audit_log SET reason = 'x'", [])?);
+    let err = finder::read_only(&e.db, write).unwrap_err().to_string();
+    assert!(err.contains("readonly"), "{err}");
+    e.db.with_conn(write).unwrap();
+}
+
+#[test]
+fn text_is_redacted_before_it_is_cut() {
+    let e = env();
+    let secret = format!("sk-ant-api03-{}", "Q7".repeat(30));
+    let task = tasks::tasks().remove(0);
+    store::insert_run(&e.db, "eval_c", 1, &json!({})).unwrap();
+    // Only the first eight characters of the key are inside the cut.
+    let reply = format!("{} {secret}", "a".repeat(MAX_FIELD_BYTES - 9));
+    store::insert_trial(&e.db, "eval_c", &failed_trial(&task, &reply), 0).unwrap();
+    let (found, _) = finder::scan_all(&e.db, Limits::default()).unwrap();
+    let d = cases::draft(&e.db, found[0].table, &found[0].row_id, found[0].type_id).unwrap().unwrap();
+    let shown = d.input["reply"].as_str().unwrap();
+    assert!(!shown.contains("sk-ant") && shown.len() <= MAX_FIELD_BYTES, "{shown}");
 }
 
 #[test]
@@ -586,11 +732,11 @@ fn row_limits_keep_the_newest_and_say_so() {
     for i in 0..5 {
         e.db.record_audit("s", "owner", "file_read", &format!("f{i}"), "ReadOnly", None, None, "error", "r").unwrap();
     }
-    let all = finder::scan(&e.db, Limits { rows: 5, runs: 5 }).unwrap();
+    let all = finder::scan(&e.db, Limits { rows: 5, runs: 5, ..Limits::default() }).unwrap();
     assert_eq!((count(&all, "tool_error"), all.incomplete), (5, false));
-    let some = finder::scan(&e.db, Limits { rows: 3, runs: 5 }).unwrap();
+    let some = finder::scan(&e.db, Limits { rows: 3, runs: 5, ..Limits::default() }).unwrap();
     assert_eq!((count(&some, "tool_error"), some.incomplete), (3, true));
-    let (found, _) = finder::scan_all(&e.db, Limits { rows: 3, runs: 5 }).unwrap();
+    let (found, _) = finder::scan_all(&e.db, Limits { rows: 3, runs: 5, ..Limits::default() }).unwrap();
     assert!(found.iter().all(|f| f.source["command"] != "f0" && f.source["command"] != "f1"));
 }
 
@@ -712,7 +858,7 @@ fn saving_stops_at_the_limit_and_nothing_is_removed() {
     e.db.with_conn(|c| {
         for i in 0..MAX_CASES {
             c.execute(
-                "INSERT INTO failure_cases VALUES (?1, 'tool_error', 'audit_log', ?1, 't', NULL, 'e', '{}', 't')",
+                "INSERT INTO failure_cases VALUES (?1, 'tool_error', 'audit_log', ?1, 't', NULL, NULL, 'e', '{}', 't')",
                 [format!("old{i}")],
             )?;
         }

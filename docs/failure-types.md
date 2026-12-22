@@ -7,6 +7,8 @@ failure types, and lets the owner keep a finding as a regression case.
   the wording of an error is never read to guess a cause.
 - Anything unclear is **Unknown**, and Unknown is counted.
 - A gate that refused on purpose is listed apart. It is not a failure.
+- Where one recorded word covers a refusal and other ways of not finishing, it
+  is listed as **Refused or not completed** and counted as neither.
 - Owner only. Agents, helpers and phones get 403.
 
 It is on the Eval Arena screen.
@@ -18,19 +20,20 @@ It is on the Eval Arena screen.
 | Eval runs | newest 200 |
 | Eval trials | newest 5000 |
 | Tool audit log | newest 5000 |
-| Saved assistant chat messages | newest 5000 |
+| Saved assistant chat messages | the newest 10000 event rows are searched |
 
 The scan only reads. Each finding names its table, row id, time and, for eval
 runs and trials, the app version. A trial has no time of its own, so it shows
-when its run started. Audit and chat rows do not record a version. At most 200
-failures and 200 refusals are listed, and the counts cover every row read.
+when its run started. Audit and chat rows do not record a version. A chat
+finding names its chat. Each type lists at most its newest 200 rows, and the
+counts cover every row read.
 
 ## Failure types
 
 | Type | Exact rule |
 | --- | --- |
 | Malformed tool call | trial failed, category `tool_call`, marked malformed |
-| Wrong tool or arguments | trial failed, category `tool_call`, not marked malformed |
+| Wrong tool or arguments | trial failed, category `tool_call`, not marked malformed, reply stored whole and not blank |
 | Wrong format | trial failed, reply stored whole, not the asked-for shape (or category `format`) |
 | Unsupported quote | evidence trial failed, right shape, and the quote is not in the source or the answer is right |
 | Wrong answer | trial failed, reply stored whole, right shape, nothing above matched |
@@ -40,21 +43,31 @@ failures and 200 refusals are listed, and the counts cover every row read.
 | Provider error | trial `error` with at least one call sent |
 | Stopped at a limit | run `stopped_token_limit` |
 | Result changed between trials | one run, arm and task has a passed and a failed trial |
-| Empty reply | saved assistant message with blank text |
+| Empty reply | saved assistant message with blank text, or a failed trial's reply stored whole and blank |
 | Unknown | recorded as not successful, or unreadable, and no rule fits |
 
-A trial reply is looked at only when the stored text hashes to the reply's
-hash (so it was not cut or redacted) and the task still reads the same.
-Otherwise a failed trial is Unknown. Tool-call trials are sorted by the stored
-malformed mark and need no reply text.
+Apart from the malformed mark, a failed trial is sorted only when the stored
+text hashes to the reply's hash (so it was not cut or redacted); otherwise it
+is Unknown. Rules about the shape of a reply also need the task to read the
+same as when it was asked.
 
 ## Refusals (not failures)
 
 Untrusted-text command, secret trap, read-only or approval-limit policy,
-workspace boundary, approval or step check, workspace state check, model
-integrity, adapter check, outgoing request, review or import check, agent
-access ended (audit outcomes), and spend limit, Local Only and pinned setting
-changed (eval run status).
+workspace boundary, approval or step check (unusable, locked out, wrong or
+mismatched approval), workspace state check, model integrity, adapter check,
+spec change check, agent access ended (audit outcomes), and spend limit, Local
+Only and pinned setting changed (eval run status).
+
+## Refused or not completed
+
+The record uses one word for both, so it cannot say which:
+
+- outgoing request `denied`: a refusal, a failed connection or a missing key
+- skill or adapter action `refused`: a refusal, an internal error or a name
+  that was not found
+- pull request feedback `denied`: Local Only, or the pull request changed
+  after approval
 
 ## Incomplete
 
@@ -62,8 +75,16 @@ The report says **incomplete**, with the reason, when: an eval run lacks some
 of its trials, a stored trial cannot be read, older rows were past a limit, a
 long chat reply was skipped, or GateLog could not record an outcome.
 
-Some things are never kept as rows, so no count includes them: chat replies
-that fail, and tool calls refused for bad arguments.
+## What the counts miss
+
+No failure listed does not mean nothing failed:
+
+- Chat replies that fail, and tool calls refused for bad arguments, are never
+  kept as rows.
+- A command that ends with an error code is stored as `executed`, so it is not
+  counted.
+- A command stopped at its time limit can be stored as a sandbox error rather
+  than a timeout.
 
 ## Regression cases
 

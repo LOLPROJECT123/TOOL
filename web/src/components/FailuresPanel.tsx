@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 // Failure types and regression cases (#67). Owner-only screen.
 // Counts come from recorded runs by fixed rules. A case is saved only after
@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 interface FailureType {
   id: string;
   name: string;
-  kind: 'failure' | 'refusal';
+  kind: 'failure' | 'refusal' | 'unclear';
   rule: string;
   example: string;
   expected: string;
@@ -20,13 +20,17 @@ interface Finding {
   at: string;
   app_version: string | null;
   detail: string;
+  session_id: string | null;
+  chat_title: string | null;
 }
 
 interface Report {
   failures: { type_id: string; count: number }[];
   refusals: { type_id: string; count: number }[];
+  unclear: { type_id: string; count: number }[];
   findings: Finding[];
   refusal_findings: Finding[];
+  unclear_findings: Finding[];
   incomplete: boolean;
   incomplete_reasons: string[];
   not_recorded: string[];
@@ -39,6 +43,7 @@ interface Draft {
   origin_id: string;
   origin_at: string;
   app_version: string | null;
+  session_id: string | null;
   expected: string;
   input: unknown;
 }
@@ -70,6 +75,19 @@ export function FailuresPanel() {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // The review opens below the lists, so bring it into view and focus it.
+  const reviewRef = useRef<HTMLElement>(null);
+  const openedFrom = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    reviewRef.current?.focus({ preventScroll: true });
+    reviewRef.current?.scrollIntoView({ block: 'start' });
+  }, [open]);
+  const close = () => {
+    setOpen(null);
+    openedFrom.current?.focus();
+  };
+
   const load = useCallback(async () => {
     setError(null);
     setBusy(true);
@@ -92,7 +110,8 @@ export function FailuresPanel() {
 
   const nameOf = (id: string) => report?.types.find((t) => t.id === id)?.name ?? id;
 
-  const review = async (finding: Finding) => {
+  const review = async (finding: Finding, from: HTMLElement) => {
+    openedFrom.current = from;
     setError(null);
     setNotice(null);
     const q = new URLSearchParams({ table: finding.table, row_id: finding.row_id, type_id: finding.type_id });
@@ -148,7 +167,12 @@ export function FailuresPanel() {
                     <div style={{ ...small, ...wrap }}>
                       From {f.table}, row {f.row_id} · {f.at} · app version {f.app_version ?? 'not recorded'}
                     </div>
-                    <button className="btn sm" onClick={() => void review(f)}>
+                    {f.session_id && (
+                      <div style={{ ...small, ...wrap }}>
+                        Chat: {f.chat_title ?? 'no title'} ({f.session_id})
+                      </div>
+                    )}
+                    <button className="btn sm" onClick={(e) => void review(f, e.currentTarget)}>
                       Review
                     </button>
                   </li>
@@ -190,20 +214,32 @@ export function FailuresPanel() {
                 </ul>
               </div>
             )}
-            {group('Failures', report.failures, report.findings, 'No failure is recorded.')}
+            {group('Failures', report.failures, report.findings, 'No failure is recorded in the rows read. Some failures are not recorded, listed below.')}
             {group(
               'Refused on purpose (not failures)',
               report.refusals,
               report.refusal_findings,
-              'No refusal is recorded.',
+              'No refusal is recorded in the rows read.',
             )}
-            <p style={small}>
-              Each list shows at most the newest 200 rows. Not counted: {report.not_recorded.join(' ')}
-            </p>
+            {group(
+              'Refused or not completed (the record cannot tell which; in neither count)',
+              report.unclear,
+              report.unclear_findings,
+              'Nothing of this kind is recorded in the rows read.',
+            )}
+            <h4 style={{ marginTop: 16 }}>What these counts miss</h4>
+            <ul style={{ paddingLeft: 18 }}>
+              {report.not_recorded.map((n) => (
+                <li key={n} style={small}>
+                  {n}
+                </li>
+              ))}
+            </ul>
+            <p style={small}>Each type lists at most its newest 200 rows.</p>
           </>
         )}
         {open && (
-          <section aria-label="Review before saving" style={{ marginTop: 16 }}>
+          <section ref={reviewRef} tabIndex={-1} aria-label="Review before saving" style={{ marginTop: 16 }}>
             <h4>Review before saving: {nameOf(open.draft.type_id)}</h4>
             <p style={small}>
               This is everything that would be saved. Secrets the gateway recognizes are removed and long text is cut.
@@ -213,7 +249,7 @@ export function FailuresPanel() {
             <button className="btn sm primary" onClick={() => void save()}>
               Save as regression case
             </button>{' '}
-            <button className="btn sm" onClick={() => setOpen(null)}>
+            <button className="btn sm" onClick={close}>
               Close
             </button>
           </section>

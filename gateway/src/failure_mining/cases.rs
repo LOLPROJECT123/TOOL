@@ -28,6 +28,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             origin_id TEXT NOT NULL,
             origin_at TEXT NOT NULL,
             app_version TEXT,
+            session_id TEXT,
             expected TEXT NOT NULL,
             input_json TEXT NOT NULL,
             created_at TEXT NOT NULL,
@@ -44,6 +45,8 @@ pub struct Draft {
     pub origin_id: String,
     pub origin_at: String,
     pub app_version: Option<String>,
+    /// The chat, for a saved message.
+    pub session_id: Option<String>,
     pub expected: String,
     pub input: Value,
 }
@@ -108,6 +111,7 @@ pub fn draft(db: &Database, table: &str, row_id: &str, type_id: &str) -> Result<
         origin_id: f.row_id,
         origin_at: f.at,
         app_version: f.app_version,
+        session_id: f.session_id,
         expected: kind.expected.into(),
         input: clean(&f.source),
     }))
@@ -135,8 +139,8 @@ pub fn save(db: &Database, table: &str, row_id: &str, type_id: &str, digest: &st
         }
         c.execute(
             "INSERT INTO failure_cases
-             (id, type_id, origin_table, origin_id, origin_at, app_version, expected, input_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, type_id, origin_table, origin_id, origin_at, app_version, session_id, expected, input_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 case.id,
                 d.type_id,
@@ -144,6 +148,7 @@ pub fn save(db: &Database, table: &str, row_id: &str, type_id: &str, digest: &st
                 d.origin_id,
                 d.origin_at,
                 d.app_version,
+                d.session_id,
                 d.expected,
                 d.input.to_string(),
                 case.created_at
@@ -160,7 +165,7 @@ pub fn save(db: &Database, table: &str, row_id: &str, type_id: &str, digest: &st
 pub fn list(db: &Database) -> Result<Vec<Case>> {
     db.with_conn(|c| {
         Ok(c.prepare(
-            "SELECT id, type_id, origin_table, origin_id, origin_at, app_version, expected, input_json, created_at
+            "SELECT id, type_id, origin_table, origin_id, origin_at, app_version, expected, input_json, created_at, session_id
              FROM failure_cases ORDER BY created_at DESC LIMIT ?1",
         )?
         .query_map([MAX_CASES], |r| {
@@ -173,6 +178,7 @@ pub fn list(db: &Database) -> Result<Vec<Case>> {
                     origin_id: r.get(3)?,
                     origin_at: r.get(4)?,
                     app_version: r.get(5)?,
+                    session_id: r.get(9)?,
                     expected: r.get(6)?,
                     input: serde_json::from_str(&input).unwrap_or(Value::Null),
                 },
