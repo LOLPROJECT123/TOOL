@@ -22,6 +22,7 @@ mod model_integrity;
 mod offline;
 mod packages;
 mod policy;
+mod pr_feedback;
 mod pricing;
 mod principal;
 mod privacy;
