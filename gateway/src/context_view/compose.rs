@@ -15,7 +15,7 @@ use serde_json::Value;
 
 /// Fixed labels; nothing else is ever stored as a part name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "String")]
 pub enum Part {
     BaseInstructions,
     Preamble,
@@ -28,6 +28,25 @@ pub enum Part {
     ToolOutput,
     CurrentMessage,
     Other,
+}
+
+/// A stored label this version does not know reads as "Other".
+impl From<String> for Part {
+    fn from(label: String) -> Self {
+        match label.as_str() {
+            "base_instructions" => Part::BaseInstructions,
+            "preamble" => Part::Preamble,
+            "skills" => Part::Skills,
+            "notes" => Part::Notes,
+            "summaries" => Part::Summaries,
+            "tool_pointers" => Part::ToolPointers,
+            "earlier_user" => Part::EarlierUser,
+            "earlier_replies" => Part::EarlierReplies,
+            "tool_output" => Part::ToolOutput,
+            "current_message" => Part::CurrentMessage,
+            _ => Part::Other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +196,22 @@ fn content_bytes(v: &Value) -> u64 {
     }
 }
 
+/// The size of Claude's body, and for each message what was sent in place of
+/// its text. Only a reply sent back as content blocks is sized from the body:
+/// a plain string that differs from the message is a difference to report.
+pub fn claude_wire(messages: &[ChatMessage], body: &Value) -> (u64, Vec<Option<u64>>) {
+    let sent = body["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut instead = vec![None; messages.len()];
+    let others = messages.iter().enumerate().filter(|(_, m)| m.role != "system");
+    for ((i, _), wire) in others.zip(sent) {
+        if wire["content"].is_array() {
+            instead[i] = Some(content_bytes(&wire["content"]));
+        }
+    }
+    let total = content_bytes(&body["system"]) + sent.iter().map(|m| content_bytes(&m["content"])).sum::<u64>();
+    (total, instead)
+}
+
 /// Bytes of the separator the providers put between joined system messages.
 const JOIN: u64 = 2;
 
@@ -195,15 +230,9 @@ fn lay_out(req: &GenerationRequest, history: &ReplayHistory, kinds: &[Vec<(Part,
     let total = match req.provider.as_str() {
         "claude" => {
             let body = crate::providers::anthropic_session_body(req, history).0;
-            let sent = body["messages"].as_array().cloned().unwrap_or_default();
-            let others = req.messages.iter().enumerate().filter(|(_, m)| m.role != "system");
-            for ((i, m), wire) in others.zip(&sent) {
-                let len = content_bytes(&wire["content"]);
-                if len != m.content.len() as u64 {
-                    sent_instead[i] = Some(len);
-                }
-            }
-            content_bytes(&body["system"]) + sent.iter().map(|m| content_bytes(&m["content"])).sum::<u64>()
+            let (total, instead) = claude_wire(&req.messages, &body);
+            sent_instead = instead;
+            total
         }
         "gemini" => {
             let system: Vec<&str> = std::iter::once(base)

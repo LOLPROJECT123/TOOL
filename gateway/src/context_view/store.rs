@@ -14,6 +14,8 @@ use serde::Serialize;
 pub const MAX_ROWS_PER_SESSION: i64 = 2000;
 /// Longest stored provider or model name, in characters.
 const NAME_CHARS: usize = 200;
+/// How `parts_json` is written. A row with another number is unreadable.
+const FORMAT: i64 = 1;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -26,6 +28,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             model_asked TEXT NOT NULL,
             model_served TEXT,
             context_limit INTEGER NOT NULL,
+            limit_stated INTEGER NOT NULL,
+            format INTEGER NOT NULL,
             parts_json TEXT NOT NULL,
             total_bytes INTEGER NOT NULL,
             adds_up INTEGER NOT NULL,
@@ -38,7 +42,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             prefix_index INTEGER,
             prefix_reason TEXT
         );
-        CREATE INDEX IF NOT EXISTS idx_context_requests_session ON context_requests(session_id, user_seq);",
+        CREATE INDEX IF NOT EXISTS idx_context_requests_session ON context_requests(session_id, user_seq);
+        -- The Context tab reads one chat's audit rows by time.
+        CREATE INDEX IF NOT EXISTS idx_audit_session_created ON audit_log(session_id, created_at);",
     )
 }
 
@@ -68,6 +74,8 @@ pub struct NewRequest {
     pub provider: String,
     pub model_asked: String,
     pub context_limit: i64,
+    /// The client named the window; otherwise TOOL assumed one.
+    pub limit_stated: bool,
     pub composition: Composition,
     /// `None`: no reply came back.
     pub usage: Option<Usage>,
@@ -95,8 +103,8 @@ pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
         c.execute(
             "INSERT INTO context_requests (session_id, user_seq, created_at, provider, model_asked, model_served,
                 context_limit, parts_json, total_bytes, adds_up, summary_seqs, replied, input_tokens,
-                cached_tokens, cache_write_tokens, prefix_status, prefix_index, prefix_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                cached_tokens, cache_write_tokens, prefix_status, prefix_index, prefix_reason, limit_stated, format)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 r.session_id,
                 r.user_seq,
@@ -116,6 +124,8 @@ pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
                 r.prefix.as_ref().map(|p| p.status.clone()),
                 r.prefix.as_ref().and_then(|p| p.divergence_index).map(|i| i as i64),
                 r.prefix.as_ref().and_then(|p| p.reason.clone()),
+                r.limit_stated,
+                FORMAT,
             ],
         )?;
         Ok(())
@@ -135,6 +145,9 @@ pub struct RequestRow {
     /// Set only when the reply named a different model.
     pub model_served: Option<String>,
     pub context_limit: i64,
+    pub limit_stated: bool,
+    /// The stored parts cannot be read by this version.
+    pub unreadable: bool,
     pub parts: Vec<PartSize>,
     pub total_bytes: i64,
     pub adds_up: bool,
@@ -145,19 +158,24 @@ pub struct RequestRow {
     pub prefix_status: Option<String>,
     pub prefix_index: Option<i64>,
     pub prefix_reason: Option<String>,
-    /// A first request that has earlier rows: the gateway restarted (or
-    /// forgot this chat), so there was nothing to compare with.
+    /// A first request after an earlier one that was compared: the gateway
+    /// restarted (or forgot this chat), so there was nothing to compare with.
     pub after_restart: bool,
 }
 
 const COLS: &str = "user_seq, created_at, provider, model_asked, model_served, context_limit, parts_json,
     total_bytes, adds_up, replied, input_tokens, cached_tokens, cache_write_tokens, prefix_status,
     prefix_index, prefix_reason,
-    EXISTS(SELECT 1 FROM context_requests e WHERE e.session_id = r.session_id AND e.id < r.id)";
+    EXISTS(SELECT 1 FROM context_requests e WHERE e.session_id = r.session_id AND e.id < r.id
+        AND e.prefix_status IS NOT NULL), limit_stated, format";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
     let status: Option<String> = r.get(13)?;
     let earlier: bool = r.get(16)?;
+    let parts: Option<Vec<PartSize>> = (r.get::<_, i64>(18)? == FORMAT)
+        .then(|| serde_json::from_str(&r.get::<_, String>(6).unwrap_or_default()).ok())
+        .flatten();
+    let unreadable = parts.is_none();
     Ok(RequestRow {
         user_seq: r.get(0)?,
         created_at: r.get(1)?,
@@ -165,9 +183,11 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
         model_asked: r.get(3)?,
         model_served: r.get(4)?,
         context_limit: r.get(5)?,
-        parts: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        parts: parts.unwrap_or_default(),
+        limit_stated: r.get(17)?,
+        unreadable,
         total_bytes: r.get(7)?,
-        adds_up: r.get(8)?,
+        adds_up: !unreadable && r.get(8)?,
         replied: r.get(9)?,
         input_tokens: r.get(10)?,
         cached_tokens: r.get(11)?,
@@ -183,6 +203,16 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
 pub fn row_for_turn(conn: &Connection, session_id: &str, user_seq: i64) -> rusqlite::Result<Option<RequestRow>> {
     conn.query_row(
         &format!("SELECT {COLS} FROM context_requests r WHERE session_id = ?1 AND user_seq = ?2 ORDER BY id DESC LIMIT 1"),
+        params![session_id, user_seq],
+        map_row,
+    )
+    .optional()
+}
+
+/// The newest row for an earlier user message.
+pub fn row_before(conn: &Connection, session_id: &str, user_seq: i64) -> rusqlite::Result<Option<RequestRow>> {
+    conn.query_row(
+        &format!("SELECT {COLS} FROM context_requests r WHERE session_id = ?1 AND user_seq < ?2 ORDER BY user_seq DESC, id DESC LIMIT 1"),
         params![session_id, user_seq],
         map_row,
     )

@@ -12,7 +12,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -73,7 +73,7 @@ async fn turns(
     }
     let limit = q.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX);
     let before = q.before.unwrap_or(i64::MAX);
-    answer(state.db.with_conn(|c| Ok(turns_page(c, &session_id, before, limit, store::MAX_ROWS_PER_SESSION)?)))
+    answer(turns_page(&state, &session_id, before, limit, store::MAX_ROWS_PER_SESSION))
 }
 
 /// Said plainly, so a missing request is never read as "nothing was sent".
@@ -87,41 +87,88 @@ pub fn limit_note(recorded: i64, max_rows: i64) -> Option<String> {
         .then(|| format!("Recording stopped after {shown} requests in this chat. Newer requests are not shown."))
 }
 
-pub fn turns_page(c: &Connection, sid: &str, before: i64, limit: i64, max_rows: i64) -> rusqlite::Result<Value> {
-    const TURN: &str = "session_id = ?1 AND event_type = 'message' AND actor_kind = 'user'";
-    let mut stmt = c.prepare(&format!("SELECT seq, ts FROM events WHERE {TURN} AND seq < ?2 ORDER BY seq DESC LIMIT ?3"))?;
-    let page = stmt
-        .query_map(params![sid, before, limit + 1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let now = Utc::now();
-    let mut out = Vec::new();
-    for (seq, ts) in page.iter().take(limit as usize) {
-        let next: Option<String> = c
-            .query_row(
-                &format!("SELECT ts FROM events WHERE {TURN} AND seq > ?2 ORDER BY seq ASC LIMIT 1"),
-                params![sid, seq],
-                |r| r.get(0),
+const TURN: &str = "session_id = ?1 AND event_type = 'message' AND actor_kind = 'user'";
+
+/// How many of this chat's events were copied from the chat it was branched
+/// from. Known only until the gateway restarts.
+fn copied_through(state: &AppState, session_id: &str) -> i64 {
+    state
+        .engine
+        .session_branches
+        .read()
+        .ok()
+        .and_then(|l| l.iter().find(|b| b.branch_id == session_id).map(|b| b.fork_at_event_index as i64))
+        .unwrap_or(0)
+}
+
+pub const COPIED: &str = "Copied from another chat. Actions are recorded there.";
+
+/// The database lock is taken for one step at a time, never for the page.
+pub fn turns_page(state: &AppState, sid: &str, before: i64, limit: i64, max_rows: i64) -> anyhow::Result<Value> {
+    let db = &state.db;
+    let copied = copied_through(state, sid);
+    let (mut page, newer, first) = db.with_conn(|c| {
+        let mut stmt =
+            c.prepare(&format!("SELECT seq, ts FROM events WHERE {TURN} AND seq < ?2 ORDER BY seq DESC LIMIT ?3"))?;
+        let page = stmt
+            .query_map(params![sid, before, limit + 1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let one = |filter: &str, bound: i64| {
+            c.query_row(
+                &format!("SELECT ts FROM events WHERE {TURN} AND {filter} ORDER BY seq ASC LIMIT 1"),
+                params![sid, bound],
+                |r| r.get::<_, String>(0),
             )
-            .optional()?;
-        let actions = evidence::in_window(c, sid, ts, next.as_deref(), now)?;
+            .optional()
+        };
+        // The end of the newest turn on the page, and this chat's own start.
+        Ok((page, one("seq >= ?2", before)?, one("seq > ?2", copied)?))
+    })?;
+    let more = page.len() as i64 > limit;
+    page.truncate(limit as usize);
+    let now = Utc::now();
+
+    let mut records = evidence::Records::default();
+    let oldest_own = page.iter().rev().find(|(seq, _)| *seq > copied).map(|(_, ts)| ts.clone());
+    if let Some(from) = &oldest_own {
+        db.with_conn(|c| Ok(evidence::read_audit_range(c, sid, from, newer.as_deref(), &mut records)?))?;
+        db.with_conn(|c| Ok(evidence::read_events(c, sid, from, &mut records)?))?;
+    }
+    let rows = db.with_conn(|c| {
+        page.iter()
+            .map(|(seq, _)| Ok((store::row_for_turn(c, sid, *seq)?, store::row_before(c, sid, *seq)?)))
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    })?;
+
+    let mut out = Vec::new();
+    for (i, ((seq, ts), (request, previous))) in page.iter().zip(rows).enumerate() {
+        let until = if i == 0 { newer.as_deref() } else { Some(page[i - 1].1.as_str()) };
+        let is_copy = *seq <= copied;
+        let (actions, more_actions) =
+            if is_copy { (Vec::new(), false) } else { records.window(ts, until, now) };
+        let note = if is_copy { Some(COPIED) } else { evidence::note_for(&actions) };
         out.push(json!({
             "seq": seq,
             "at": ts,
-            // Null: "not recorded" (older chat, limit reached, or a failed write).
-            "request": store::row_for_turn(c, sid, *seq)?,
-            "no_actions_note": actions.is_empty().then_some(evidence::NOTHING),
+            // Null: "not recorded" (older chat, limit reached, never sent, or
+            // a failed write).
+            "request": request,
+            "previous": previous,
+            "note": note,
             "actions": actions,
+            "more_actions": more_actions,
         }));
     }
-    let first: Option<String> = c
-        .query_row(&format!("SELECT ts FROM events WHERE {TURN} ORDER BY seq ASC LIMIT 1"), params![sid], |r| r.get(0))
-        .optional()?;
-    let more = page.len() as i64 > limit;
+    let count = db.with_conn(|c| Ok(store::row_count(c, sid)?))?;
+    let (not_linked, more_not_linked) =
+        db.with_conn(|c| Ok(evidence::not_linked(c, sid, first.as_deref(), now)?))?;
     Ok(json!({
         "turns": out,
-        "next_before": if more { page.get(limit as usize - 1).map(|p| p.0) } else { None },
-        "limit_note": limit_note(store::row_count(c, sid)?, max_rows),
-        "not_linked": evidence::not_linked(c, sid, first.as_deref(), now)?,
+        "next_before": if more { page.last().map(|p| p.0) } else { None },
+        "limit_note": limit_note(count, max_rows),
+        "not_linked": not_linked,
+        "more_not_linked": more_not_linked,
     }))
 }
 
@@ -135,7 +182,10 @@ async fn tucked(
     if let Err(r) = known(&state, &session_id) {
         return r;
     }
-    answer(tucked_page(&state, &session_id, q.before.unwrap_or(i64::MAX)))
+    let before = q.before.unwrap_or(i64::MAX);
+    // Stored copies are read and hashed away from the async workers.
+    let read = tokio::task::spawn_blocking(move || tucked_page(&state, &session_id, before)).await;
+    answer(read.unwrap_or_else(|e| Err(e.into())))
 }
 
 struct Snapshot {
@@ -149,7 +199,6 @@ struct Snapshot {
 
 struct Member {
     blob_id: String,
-    size: Option<i64>,
 }
 
 fn tucked_page(state: &AppState, sid: &str, before: i64) -> anyhow::Result<Value> {
@@ -178,37 +227,58 @@ fn tucked_page(state: &AppState, sid: &str, before: i64) -> anyhow::Result<Value
     Ok(json!({ "tucked": out, "next_before": if more { shown.last().map(|s| s.row) } else { None } }))
 }
 
+/// Bytes of a text as the egress gate would send it.
+fn sent_bytes(text: &str) -> i64 {
+    crate::egress::redact_secrets_and_pii(text).0.len() as i64
+}
+
+/// What the stored originals were in the prompt, and their size on disk.
+struct Originals {
+    in_prompt: i64,
+    on_disk: i64,
+}
+
 /// Every stored original present and matching its recorded hash, checked by
-/// the same verified read the owner uses to open one.
-fn can_put_back(state: &AppState, members: &[Member]) -> Result<(), String> {
+/// the same verified read the owner uses to open one, and measured as the
+/// prompt carried it: the message text, or the pointer for a large tool
+/// output.
+fn read_originals(state: &AppState, members: &[Member]) -> Result<Originals, String> {
     if members.is_empty() {
         return Err("The list of tucked-away messages is missing.".into());
     }
     let owner = Principal::Owner(OwnerPrincipal { session_id: None });
+    let mut out = Originals { in_prompt: 0, on_disk: 0 };
     for m in members {
-        offload::read_blob_as(&state.db, &owner, &m.blob_id).map_err(|e| match e {
+        let (meta, body) = offload::read_blob_as(&state.db, &owner, &m.blob_id).map_err(|e| match e {
             offload::ContextError::NotFound(_) => "A stored copy is missing.".to_string(),
             offload::ContextError::Conflict { message, .. } => message,
             _ => "A stored copy could not be read.".to_string(),
         })?;
+        let payload: Value = serde_json::from_slice(&body).map_err(|_| "A stored copy could not be read.".to_string())?;
+        let text = payload["text"].as_str().unwrap_or("");
+        let tool = payload["tool"].as_str();
+        out.in_prompt += match tool {
+            Some(tool) if text.len() > offload::OFFLOAD_THRESHOLD_BYTES => {
+                sent_bytes(&offload::pointer_text(&meta, tool, text))
+            }
+            Some(tool) => sent_bytes(&format!("[Tool output: {tool}]\n{text}")),
+            None => sent_bytes(text),
+        };
+        out.on_disk += body.len() as i64;
     }
-    Ok(())
+    Ok(out)
 }
 
 fn one_snapshot(state: &AppState, sid: &str, s: &Snapshot) -> anyhow::Result<Value> {
     let (members, summary) = state.db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT m.blob_id, b.size FROM compaction_members m LEFT JOIN context_blobs b ON b.id = m.blob_id
-             WHERE m.snapshot_id = ?1 ORDER BY m.seq ASC",
-        )?;
+        let mut stmt = c.prepare("SELECT blob_id FROM compaction_members WHERE snapshot_id = ?1 ORDER BY seq ASC")?;
         let members = stmt
-            .query_map(params![s.id], |r| Ok(Member { blob_id: r.get(0)?, size: r.get(1)? }))?
+            .query_map(params![s.id], |r| Ok(Member { blob_id: r.get(0)? }))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let summary: Option<(i64, Option<i64>)> = match &s.summary_event_id {
+        let summary: Option<(i64, Option<String>)> = match &s.summary_event_id {
             Some(id) => c
                 .query_row(
-                    "SELECT seq, CASE WHEN json_valid(payload_json)
-                        THEN length(CAST(json_extract(payload_json, '$.text') AS BLOB)) END
+                    "SELECT seq, CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.text') END
                      FROM events WHERE id = ?1 AND session_id = ?2",
                     params![id, sid],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -219,34 +289,35 @@ fn one_snapshot(state: &AppState, sid: &str, s: &Snapshot) -> anyhow::Result<Val
         Ok((members, summary))
     })?;
 
-    // All or nothing: a missing copy leaves the size unknown, not smaller.
-    let originals: Option<i64> = if s.verified_format && !members.is_empty() {
-        members.iter().map(|m| m.size).sum()
-    } else {
-        None
-    };
-    let summary_bytes = summary.and_then(|(_, len)| len);
+    // All or nothing: a copy that fails leaves the sizes unknown.
+    let mut originals = None;
     let (state_name, reason) = if !s.verified_format {
         ("unknown", Some("unknown (older version)".to_string()))
     } else {
-        match can_put_back(state, &members) {
-            Ok(()) if s.put_back => ("already_put_back", None),
-            Ok(()) => ("yes", None),
-            Err(why) => ("no", Some(why)),
+        match read_originals(state, &members) {
+            Ok(o) => {
+                originals = Some(o);
+                (if s.put_back { "already_put_back" } else { "intact" }, None)
+            }
+            Err(why) => ("damaged", Some(why)),
         }
     };
+    let summary_bytes = summary.as_ref().and_then(|(_, text)| text.as_deref()).map(sent_bytes);
     let (before_row, after_row) = match summary {
         Some((seq, _)) => state.db.with_conn(|c| Ok(store::around_summary(c, sid, seq)?))?,
         None => (None, None),
     };
+    let prompt_bytes = originals.as_ref().map(|o| o.in_prompt);
     Ok(json!({
         "snapshot_id": s.id,
         "at": s.created_at,
         "messages": members.len(),
-        "original_bytes": originals,
+        "prompt_bytes": prompt_bytes,
         "summary_bytes": summary_bytes,
-        "saved_bytes": originals.zip(summary_bytes).map(|(a, b)| a - b),
-        "can_put_back": state_name,
+        // Negative: the summary is longer than what it replaced.
+        "saved_bytes": prompt_bytes.zip(summary_bytes).map(|(a, b)| a - b),
+        "stored_bytes": originals.as_ref().map(|o| o.on_disk),
+        "stored_copies": state_name,
         "reason": reason,
         "input_tokens_before": before_row.and_then(|r| r.input_tokens),
         "input_tokens_after": after_row.and_then(|r| r.input_tokens),

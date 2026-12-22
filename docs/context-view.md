@@ -12,11 +12,18 @@ For the open chat, the Context tab shows what each request to the model was made
 
 ## Said versus recorded
 
-For each of your messages, TOOL lists the tool runs, approvals, refusals and tool results it wrote down before your next message. It does not read the reply to guess what it claims, and no model judges it. So it cannot tell you that a sentence in a reply is false, only what is on record.
+For each of your messages, TOOL lists the tool runs, approvals, refusals and tool results it wrote down in this chat before your next message, grouped by who did them: the assistant or its agents, you, TOOL itself, or "the record does not say". Your own actions are never counted as the reply's. It does not read the reply to guess what it claims, and no model judges it. So it cannot tell you that a sentence in a reply is false, only what is on record.
 
 - "Done" means TOOL recorded that the action ran. The audit log does not hold exit codes, so it does not mean the action worked.
+- A request for approval shows what really answered it. A code for a different request does not answer it.
+- At most 200 actions per message and 50 unlinked ones are shown; the tab says when there are more.
+- In a branched chat, copied messages point to the other chat for their actions. This is known until TOOL restarts.
 - A denied approval is not written to the audit log. An unanswered request shows "Waiting" for 15 minutes, then "Unknown".
 - Records that cannot be tied to one chat and message are listed as "not linked".
+
+## Tucked away
+
+The difference compares the text that was in the prompt (for a large tool output, its pointer) with the summary. It can show that the prompt grew. The size of the stored copy on disk includes metadata and is shown separately. "Intact" means the stored copies match their recorded hashes; putting them back runs further checks.
 
 ## What is stored
 
@@ -26,6 +33,7 @@ One row per request: sizes, counts, part labels, provider and model names, and r
 
 - Recording stops at 2,000 requests per chat, and the tab says so.
 - TOOL has no way to delete a chat yet. When one is added, it must also remove these records.
-- A request that was blocked before sending, or stopped with the Stop button, shows "not recorded". So do messages from before this feature.
+- A request is recorded only if it was sent. One that was blocked first (Local Only, a missing key) shows "not recorded", as do messages from before this feature. One stopped after it was sent is recorded without a reply.
+- When neither the client nor the engine named a context window, the tab says the window is assumed.
 - Requests from outside the chat screen (`/v1`, bots, teams) are not covered.
 - If Claude rejects replayed reasoning and the request is sent again without it, the row shows the first attempt.

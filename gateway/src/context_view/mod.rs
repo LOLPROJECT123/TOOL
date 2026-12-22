@@ -27,6 +27,8 @@ pub struct Injected<'a> {
     pub skills: usize,
     /// The small-window preamble, when that profile was applied.
     pub preamble: Option<&'a str>,
+    /// The client named the context window.
+    pub limit_stated: bool,
 }
 
 /// The measured make-up of one request, taken before it is sent.
@@ -36,6 +38,7 @@ pub struct Capture {
     provider: String,
     model_asked: String,
     context_limit: i64,
+    limit_stated: bool,
     composition: Option<compose::Composition>,
 }
 
@@ -61,6 +64,7 @@ impl Capture {
             provider: req.provider.clone(),
             model_asked: req.model_id.clone(),
             context_limit: req.context_limit,
+            limit_stated: injected.limit_stated,
             composition,
         }
     }
@@ -75,6 +79,7 @@ impl Capture {
             provider: self.provider,
             model_asked: self.model_asked,
             context_limit: self.context_limit,
+            limit_stated: self.limit_stated,
             composition,
             usage: response.map(|r| store::Usage::from_metrics(&r.metrics, &r.provider_used)),
             model_served: response.map(|r| r.model_used.clone()),

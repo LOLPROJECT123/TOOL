@@ -1109,6 +1109,7 @@ async fn send_message(
             notes: notes_used,
             skills: skills_used,
             preamble: sw_profile.as_ref().filter(|_| sw_report.applied).map(|p| p.preamble.as_str()),
+            limit_stated: req.context_limit.is_some(),
         },
     );
 
@@ -1125,7 +1126,10 @@ async fn send_message(
             &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
         )
         .await;
-        context_capture.record(&db_bg, res.as_ref().ok().map(|o| &o.response));
+        // A request that was refused before it left is not recorded (#48).
+        if permit.was_sent() {
+            context_capture.record(&db_bg, res.as_ref().ok().map(|o| &o.response));
+        }
         match res {
             Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
                 permit.settle(&mut gen_resp.metrics);
@@ -1635,6 +1639,7 @@ async fn send_message_stream(
             notes: notes_used,
             skills: skills_used,
             preamble: sw_profile.as_ref().filter(|_| sw_report.applied).map(|p| p.preamble.as_str()),
+            limit_stated: req.context_limit.is_some(),
         },
     );
     let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
@@ -1899,11 +1904,13 @@ async fn send_message_stream(
           )),
       };
 
-      // A blocked request was never sent; a stopped one has no outcome (#48).
-      match &outcome {
-          RunOutcome::Completed(o) => context_capture.record(&db_bg, Some(&o.response)),
-          RunOutcome::Failed(_) => context_capture.record(&db_bg, None),
-          RunOutcome::Blocked(_) | RunOutcome::Cancelled => {}
+      // A request that was refused before it left is not recorded (#48).
+      if permit.was_sent() {
+          let reply = match &outcome {
+              RunOutcome::Completed(o) => Some(&o.response),
+              _ => None,
+          };
+          context_capture.record(&db_bg, reply);
       }
 
       // Policy blocks keep the old `idle` row status; real failures `error`.

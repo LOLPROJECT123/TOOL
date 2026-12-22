@@ -1,4 +1,4 @@
-use super::compose::{finish, Part};
+use super::compose::{claude_wire, compose, finish, Part};
 use super::store::{self, NewRequest, Usage};
 use crate::api::AppState;
 use crate::db::Database;
@@ -279,6 +279,7 @@ fn row(sid: &str, user_seq: i64, total: u64) -> NewRequest {
         provider: "ollama".into(),
         model_asked: "qwen3".into(),
         context_limit: 8192,
+        limit_stated: true,
         composition: finish(&[(Part::CurrentMessage, 10)], total, vec![]),
         usage: None,
         model_served: None,
@@ -324,28 +325,76 @@ fn compacted(e: &Env) -> (String, crate::runtime::CompactionResult) {
     (sid, done)
 }
 
-#[tokio::test]
-async fn tucked_away_numbers_match_the_stored_originals() {
-    let e = env();
-    let (sid, done) = compacted(&e);
-    let summary: i64 = e
-        .db
-        .list_events_since(&sid, 0)
+/// Bytes the tucked-away messages took in the prompt, from the chat itself.
+fn tucked_text_bytes(e: &Env, sid: &str) -> i64 {
+    e.db.list_events_since(sid, 0)
+        .unwrap()
+        .iter()
+        .filter(|ev| ev.compacted && ev.event_type == "message")
+        .map(|ev| ev.payload["text"].as_str().unwrap().len() as i64)
+        .sum()
+}
+
+fn summary_bytes(e: &Env, sid: &str) -> i64 {
+    e.db.list_events_since(sid, 0)
         .unwrap()
         .iter()
         .find(|ev| ev.event_type == "compaction_summary")
         .map(|ev| ev.payload["text"].as_str().unwrap().len() as i64)
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tucked_away_numbers_compare_prompt_text_with_the_summary() {
+    let e = env();
+    let (sid, done) = compacted(&e);
+    let (before, summary) = (tucked_text_bytes(&e, &sid), summary_bytes(&e, &sid));
     let item = tucked(&e, &sid).await[0].clone();
-    assert_eq!(item["original_bytes"], done.bytes_offloaded, "{item}");
+    assert_eq!(item["prompt_bytes"], before, "{item}");
     assert_eq!(item["summary_bytes"], summary);
-    assert_eq!(item["saved_bytes"], done.bytes_offloaded - summary);
-    assert_eq!(item["can_put_back"], "yes");
+    assert_eq!(item["saved_bytes"], before - summary);
+    assert_eq!(item["stored_bytes"], done.bytes_offloaded);
+    assert!(done.bytes_offloaded > before, "the stored copy includes metadata");
+    assert_eq!(item["stored_copies"], "intact");
     assert!(item["input_tokens_after"].is_null());
 }
 
 #[tokio::test]
-async fn a_damaged_or_missing_copy_cannot_be_put_back() {
+async fn a_summary_longer_than_the_messages_shows_the_prompt_grew() {
+    let e = env();
+    let sid = chat(&e);
+    for i in 0..6 {
+        say(&e, &sid, if i % 2 == 0 { "user" } else { "assistant" }, "hi");
+    }
+    crate::runtime::compile_context_and_maybe_compact(&e.db, &sid, 300, 0.5, true).unwrap().1.unwrap();
+    let (before, summary) = (tucked_text_bytes(&e, &sid), summary_bytes(&e, &sid));
+    let item = tucked(&e, &sid).await[0].clone();
+    assert!(summary > before);
+    assert_eq!(item["saved_bytes"], before - summary, "{item}");
+}
+
+#[tokio::test]
+async fn an_offloaded_output_counts_as_its_pointer() {
+    let e = env();
+    let sid = chat(&e);
+    let output = "line\n".repeat(3000);
+    let ev = e.db.append_event(&sid, "system", "tool", "tool_output", json!({ "tool": "shell", "text": output }), false).unwrap();
+    for i in 0..6 {
+        say(&e, &sid, if i % 2 == 0 { "user" } else { "assistant" }, "hi");
+    }
+    crate::runtime::compile_context_and_maybe_compact(&e.db, &sid, 300, 0.5, true).unwrap().1.unwrap();
+    let events = e.db.list_events_since(&sid, 0).unwrap();
+    let mut first = events.iter().find(|x| x.id == ev.id).unwrap().clone();
+    assert!(first.compacted);
+    first.compacted = false;
+    let pointer = crate::runtime::offload::offload_oversized(&e.db, &sid, &[first], u64::MAX)[&ev.id].len() as i64;
+    let item = tucked(&e, &sid).await[0].clone();
+    assert_eq!(item["prompt_bytes"], pointer + tucked_text_bytes(&e, &sid), "{item}");
+    assert!(item["stored_bytes"].as_i64().unwrap() > output.len() as i64);
+}
+
+#[tokio::test]
+async fn a_damaged_or_missing_copy_is_not_intact() {
     let e = env();
     let (sid, done) = compacted(&e);
     // A copy whose bytes do not match its recorded hash.
@@ -360,14 +409,14 @@ async fn a_damaged_or_missing_copy_cannot_be_put_back() {
     })
     .unwrap();
     let item = tucked(&e, &sid).await[0].clone();
-    assert_eq!(item["can_put_back"], "no", "{item}");
+    assert_eq!(item["stored_copies"], "damaged", "{item}");
     assert!(item["reason"].as_str().unwrap().contains("hash"), "{item}");
 
     e.db.with_conn(|c| Ok(c.execute("UPDATE compaction_members SET blob_id = 'gone' WHERE blob_id = 'damaged'", [])?))
         .unwrap();
     let item = tucked(&e, &sid).await[0].clone();
-    assert_eq!(item["can_put_back"], "no", "{item}");
-    assert!(item["original_bytes"].is_null() && item["saved_bytes"].is_null(), "{item}");
+    assert_eq!(item["stored_copies"], "damaged", "{item}");
+    assert!(item["prompt_bytes"].is_null() && item["saved_bytes"].is_null(), "{item}");
 }
 
 #[tokio::test]
@@ -376,14 +425,18 @@ async fn an_older_tucking_away_is_unknown() {
     let (sid, _) = compacted(&e);
     e.db.with_conn(|c| Ok(c.execute("UPDATE compaction_snapshots SET format = NULL", [])?)).unwrap();
     let item = tucked(&e, &sid).await[0].clone();
-    assert_eq!(item["can_put_back"], "unknown", "{item}");
+    assert_eq!(item["stored_copies"], "unknown", "{item}");
     assert_eq!(item["reason"], "unknown (older version)");
-    assert!(item["original_bytes"].is_null());
+    assert!(item["prompt_bytes"].is_null());
 }
 
-fn audit(e: &Env, sid: &str, tool: &str, outcome: &str, approval: Option<&str>, approver: Option<&str>) {
-    e.db.record_audit(sid, "owner", tool, &format!("run {MARKER} {}", secret()), "ReadOnly", approval, approver, outcome, MARKER)
+fn audit_by(e: &Env, sid: &str, actor: &str, tool: &str, outcome: &str, approval: Option<&str>) {
+    e.db.record_audit(sid, actor, tool, &format!("run {MARKER} {}", secret()), "ReadOnly", approval, None, outcome, MARKER)
         .unwrap();
+}
+
+fn audit(e: &Env, sid: &str, tool: &str, outcome: &str, approval: Option<&str>) {
+    audit_by(e, sid, "agent:coder", tool, outcome, approval);
 }
 
 fn statuses(turn: &Value) -> Vec<(String, String)> {
@@ -400,39 +453,104 @@ async fn said_versus_recorded_uses_records_only() {
     let e = env();
     let before_chat = "not-a-chat";
     let sid = chat(&e);
-    audit(&e, &sid, "early", "executed", None, None);
-    audit(&e, before_chat, "stray", "executed", None, None);
+    audit(&e, &sid, "early", "executed", None);
+    audit(&e, before_chat, "stray", "executed", None);
     say(&e, &sid, "user", "first");
     say(&e, &sid, "assistant", "I ran the tests and they passed.");
     say(&e, &sid, "user", "second");
     // Recorded during a turn, but naming no chat: it stays unlinked.
-    audit(&e, before_chat, "stray_later", "executed", None, None);
-    audit(&e, &sid, "shell", "executed", None, None);
-    audit(&e, &sid, "file_write", "error", None, None);
-    audit(&e, &sid, "network_fetch", "blocked_policy", None, None);
-    audit(&e, &sid, "shell_exec", "approval_required", Some("a1"), None);
-    audit(&e, &sid, "file_edit", "approval_required", Some("a2"), None);
-    audit(&e, &sid, "file_edit", "executed", Some("a2"), Some("owner"));
-    audit(&e, &sid, "mystery", "something_new", None, None);
+    audit(&e, before_chat, "stray_later", "executed", None);
+    audit(&e, &sid, "shell", "executed", None);
+    audit(&e, &sid, "file_write", "error", None);
+    audit(&e, &sid, "network_fetch", "blocked_policy", None);
+    audit(&e, &sid, "shell_exec", "approval_required", Some("a1"));
+    audit(&e, &sid, "mystery", "something_new", None);
     e.db.append_event(&sid, "system", "tool", "tool_output", json!({ "tool": "search", "text": MARKER }), false).unwrap();
 
     let v = context(&e, &sid).await;
     assert!(!v.to_string().contains(MARKER) && !v.to_string().contains(&secret()), "{v}");
     let (second, first) = (&v["turns"][0], &v["turns"][1]);
     assert_eq!(first["actions"].as_array().unwrap().len(), 0, "{first}");
-    assert_eq!(first["no_actions_note"], super::evidence::NOTHING);
+    assert_eq!(first["note"], super::evidence::NOTHING);
     let want: Vec<(String, String)> = [
         ("shell", "done"), ("file_write", "failed"), ("network_fetch", "refused"), ("shell_exec", "waiting"),
-        ("file_edit", "done"), ("file_edit", "done"), ("mystery", "unknown"), ("search", "done"),
+        ("mystery", "unknown"), ("search", "done"),
     ]
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
     .collect();
     assert_eq!(statuses(second), want);
-    assert!(second["no_actions_note"].is_null());
+    assert!(second["note"].is_null());
     let mut loose: Vec<&str> = v["not_linked"].as_array().unwrap().iter().map(|a| a["tool"].as_str().unwrap()).collect();
     loose.sort();
     assert_eq!(loose, ["early", "stray", "stray_later"]);
+    assert_eq!(v["more_not_linked"], false);
+}
+
+#[tokio::test]
+async fn an_approval_request_shows_what_answered_it() {
+    for (answer, want) in [
+        ("executed", "done"), ("error", "failed"), ("refused", "refused"), ("blocked_confinement", "refused"),
+        ("blocked_approval_mismatch", "waiting"),
+    ] {
+        let e = env();
+        let sid = chat(&e);
+        say(&e, &sid, "user", "q");
+        audit(&e, &sid, "asked", "approval_required", Some("a1"));
+        audit(&e, &sid, "answer", answer, Some("a1"));
+        let v = context(&e, &sid).await;
+        assert_eq!(statuses(&v["turns"][0])[0].1, want, "{answer}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn every_action_names_who_did_it() {
+    use super::evidence::{NOTHING_BY_ASSISTANT, NOTHING_UNCLEAR};
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, "user", "one");
+    audit_by(&e, &sid, "owner", "shell", "executed", None);
+    audit_by(&e, &sid, "gateway", "model_integrity", "executed", None);
+    say(&e, &sid, "user", "two");
+    audit_by(&e, &sid, "somebody", "shell", "executed", None);
+    say(&e, &sid, "user", "three");
+    audit_by(&e, &sid, "agent", "shell", "executed", None);
+    audit_by(&e, &sid, &format!("agent:{}{}", secret(), "x".repeat(200)), "shell", "executed", None);
+    let v = context(&e, &sid).await;
+    let turns = v["turns"].as_array().unwrap();
+    let who = |t: &Value| -> Vec<(String, String)> {
+        t["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["by"].as_str().unwrap().into(), a["actor"].as_str().unwrap().into()))
+            .collect()
+    };
+    assert_eq!(who(&turns[2]), [("you".into(), "owner".into()), ("tool".into(), "gateway".into())]);
+    assert_eq!(turns[2]["note"], NOTHING_BY_ASSISTANT);
+    assert_eq!(who(&turns[1]), [("unclear".into(), "somebody".into())]);
+    assert_eq!(turns[1]["note"], NOTHING_UNCLEAR);
+    assert!(turns[0]["note"].is_null());
+    let long = &who(&turns[0])[1];
+    assert!(long.0 == "agent" && !long.1.contains(&secret()) && long.1.len() <= 60, "{long:?}");
+}
+
+#[tokio::test]
+async fn cut_lists_say_more_is_not_shown() {
+    let e = env();
+    let sid = chat(&e);
+    for _ in 0..super::evidence::MAX_NOT_LINKED + 1 {
+        audit(&e, "not-a-chat", "stray", "executed", None);
+    }
+    say(&e, &sid, "user", "q");
+    for _ in 0..super::evidence::MAX_ACTIONS + 1 {
+        audit(&e, &sid, "shell", "executed", None);
+    }
+    let v = context(&e, &sid).await;
+    assert_eq!(v["turns"][0]["actions"].as_array().unwrap().len(), super::evidence::MAX_ACTIONS);
+    assert_eq!(v["turns"][0]["more_actions"], true);
+    assert_eq!(v["not_linked"].as_array().unwrap().len(), super::evidence::MAX_NOT_LINKED);
+    assert_eq!(v["more_not_linked"], true);
 }
 
 #[tokio::test]
@@ -440,14 +558,163 @@ async fn an_old_unanswered_approval_is_unknown() {
     let e = env();
     let sid = chat(&e);
     say(&e, &sid, "user", "q");
-    audit(&e, &sid, "shell_exec", "approval_required", Some("a1"), None);
+    audit(&e, &sid, "shell_exec", "approval_required", Some("a1"));
     let later = chrono::Utc::now() + chrono::Duration::hours(1);
-    let turn_at = "2000";
-    let actions = e
-        .db
-        .with_conn(|c| Ok(super::evidence::in_window(c, &sid, turn_at, None, later)?))
-        .unwrap();
-    assert_eq!(actions[0].status, super::evidence::Status::Unknown);
+    let mut records = super::evidence::Records::default();
+    e.db.with_conn(|c| Ok(super::evidence::read_audit_range(c, &sid, "2000", None, &mut records)?)).unwrap();
+    assert_eq!(records.window("2000", None, later).0[0].status, super::evidence::Status::Unknown);
+}
+
+#[tokio::test]
+async fn copied_messages_point_to_the_other_chat() {
+    let e = env();
+    let parent = chat(&e);
+    say(&e, &parent, "user", "q");
+    say(&e, &parent, "assistant", "a");
+    let (st, v) = call(&e.app, "POST", &format!("/api/sessions/{parent}/branch"), ROOT, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let branch = v["branch_id"].as_str().unwrap().to_string();
+    say(&e, &branch, "user", "new");
+    let v = context(&e, &branch).await;
+    assert_eq!(v["turns"][0]["note"], super::evidence::NOTHING);
+    assert_eq!(v["turns"][1]["note"], super::routes::COPIED);
+}
+
+/// The request before is found even when it is on the next page.
+#[tokio::test]
+async fn the_last_turn_on_a_page_still_compares() {
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, "user", "one");
+    say(&e, &sid, "user", "two");
+    for seq in [1, 2] {
+        store::insert(&e.db, &row(&sid, seq, 10), store::MAX_ROWS_PER_SESSION).unwrap();
+    }
+    let (_, v) = call(&e.app, "GET", &format!("/api/sessions/{sid}/context?limit=1"), ROOT, None).await;
+    assert_eq!(v["turns"][0]["previous"]["total_bytes"], 10, "{v}");
+}
+
+#[tokio::test]
+async fn after_restart_needs_an_earlier_compared_request() {
+    let e = env();
+    let sid = chat(&e);
+    let first = || Some(crate::providers::prefix::PrefixReport {
+        status: crate::providers::prefix::FIRST.into(),
+        stable_messages: 0,
+        divergence_index: None,
+        reason: None,
+        sent_messages: 0,
+    });
+    for (seq, prefix, after) in [(1, None, false), (2, first(), false), (3, first(), true)] {
+        say(&e, &sid, "user", "q");
+        let mut r = row(&sid, seq, 10);
+        r.prefix = prefix;
+        store::insert(&e.db, &r, store::MAX_ROWS_PER_SESSION).unwrap();
+        let v = context(&e, &sid).await;
+        assert_eq!(v["turns"][0]["request"]["after_restart"], after, "{seq}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn stored_parts_from_another_version_are_never_shown_as_adding_up() {
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, "user", "q");
+    store::insert(&e.db, &row(&sid, 1, 10), store::MAX_ROWS_PER_SESSION).unwrap();
+    e.db.with_conn(|c| {
+        Ok(c.execute("UPDATE context_requests SET parts_json = replace(parts_json, 'current_message', 'novel_thing')", [])?)
+    })
+    .unwrap();
+    let request = context(&e, &sid).await["turns"][0]["request"].clone();
+    assert_eq!((part(&request, "other"), &request["unreadable"]), (10, &json!(false)), "{request}");
+    e.db.with_conn(|c| Ok(c.execute("UPDATE context_requests SET format = 99", [])?)).unwrap();
+    let request = context(&e, &sid).await["turns"][0]["request"].clone();
+    assert_eq!((&request["unreadable"], &request["adds_up"]), (&json!(true), &json!(false)), "{request}");
+}
+
+#[test]
+fn a_trimmed_text_does_not_add_up() {
+    let message = |content: &str| crate::providers::ChatMessage { role: "assistant".into(), content: content.into() };
+    let body = json!({ "system": "", "messages": [ { "role": "assistant", "content": "trimmed" } ] });
+    let (total, instead) = claude_wire(&[message("trimmed   ")], &body);
+    assert_eq!((total, instead.clone()), (7, vec![None]));
+    assert!(!finish(&[(Part::EarlierReplies, instead[0].unwrap_or(10))], total, vec![]).adds_up);
+
+    let body = json!({ "system": "", "messages": [ { "role": "assistant", "content": [ { "type": "text", "text": "x" } ] } ] });
+    let (total, instead) = claude_wire(&[message("x")], &body);
+    assert_eq!(instead, vec![Some(total)]);
+}
+
+/// Exact sizes, so that no part can stand in for another.
+#[test]
+fn each_part_is_given_its_own_bytes() {
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, "user", &"u".repeat(50));
+    say(&e, &sid, "assistant", &"a".repeat(70));
+    let current = e.db.append_event(&sid, "user", "owner", "message", json!({ "text": "c".repeat(90) }), false).unwrap();
+    let message = |role: &str, letter: &str, n: usize| crate::providers::ChatMessage { role: role.into(), content: letter.repeat(n) };
+    let req = crate::providers::GenerationRequest {
+        provider: "ollama".into(),
+        messages: vec![
+            message("system", "n", 100),
+            message("system", "s", 300),
+            message("user", "u", 50),
+            message("assistant", "a", 70),
+            message("user", "c", 90),
+        ],
+        model_id: "m".into(),
+        endpoint: None,
+        privacy_class: "local_only".into(),
+        explanation_level: "Standard".into(),
+        temperature: 0.0,
+        max_tokens: 1,
+        context_limit: 8192,
+    };
+    let injected = super::Injected { notes: 1, skills: 1, preamble: None, limit_stated: true };
+    let got = compose(&e.db, &sid, &current, &req, &Default::default(), &injected).unwrap();
+    let bytes = |p: Part| got.parts.iter().find(|x| x.part == p).map_or(0, |x| x.bytes);
+    assert_eq!(
+        [bytes(Part::Notes), bytes(Part::Skills), bytes(Part::EarlierUser), bytes(Part::EarlierReplies), bytes(Part::CurrentMessage)],
+        [102, 302, 50, 70, 90]
+    );
+    assert!(got.adds_up);
+}
+
+/// A request refused before it leaves is not recorded as sent, on either path.
+#[tokio::test]
+async fn a_request_that_never_left_is_not_recorded() {
+    for (privacy, why) in [("local_only", "Local Only"), ("api_ok", "API key")] {
+        for stream in [false, true] {
+            let mut e = env();
+            e.state.vault = crate::providers::SecretVault::with_backend(Arc::new(
+                crate::providers::keychain::MemoryFallbackKeychain::default(),
+            ));
+            e.app = crate::api::build_router(e.state.clone());
+            let sid = e.db.create_session("c", privacy, "deepseek-v4-flash", "deepseek", "Auto", "Standard", "native").unwrap().id;
+            let (addr, seen) = fake_engine().await;
+            // A key in this machine's environment would make this a real call.
+            assert!(e.state.vault.get_key("deepseek").is_none());
+            // The missing key is reached only on the provider's own address.
+            let endpoint = (privacy == "local_only").then(|| format!("http://{addr}"));
+            let tail = if stream { "/stream" } else { "" };
+            let (_, v) = call(
+                &e.app,
+                "POST",
+                &format!("/api/sessions/{sid}/messages{tail}"),
+                ROOT,
+                Some(json!({ "text": "hello", "endpoint": endpoint, "privacy_class": privacy })),
+            )
+            .await;
+            assert!(v.to_string().contains(why), "{privacy} stream={stream}: {v}");
+            assert!(seen.lock().unwrap().is_empty());
+            // The non-streamed reply can come back before the row would be written.
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                assert_eq!(e.db.with_conn(|c| Ok(store::row_count(c, &sid)?)).unwrap(), 0, "{privacy} stream={stream}");
+            }
+        }
+    }
 }
 
 fn agent(sid: &str) -> Principal {

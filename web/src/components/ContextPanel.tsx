@@ -16,6 +16,8 @@ interface RequestRow {
   model_asked: string;
   model_served: string | null;
   context_limit: number;
+  limit_stated: boolean;
+  unreadable: boolean;
   parts: Part[];
   total_bytes: number;
   adds_up: boolean;
@@ -30,6 +32,8 @@ interface RequestRow {
 }
 
 interface Action {
+  by: 'agent' | 'you' | 'tool' | 'unclear';
+  actor: string;
   tool: string;
   status: 'done' | 'failed' | 'refused' | 'waiting' | 'unknown';
   outcome: string;
@@ -40,8 +44,10 @@ interface Turn {
   seq: number;
   at: string;
   request: RequestRow | null;
+  previous: RequestRow | null;
   actions: Action[];
-  no_actions_note: string | null;
+  more_actions: boolean;
+  note: string | null;
 }
 
 interface TurnsPage {
@@ -49,16 +55,18 @@ interface TurnsPage {
   next_before: number | null;
   limit_note: string | null;
   not_linked: Action[];
+  more_not_linked: boolean;
 }
 
 interface Tucked {
   snapshot_id: string;
   at: string;
   messages: number;
-  original_bytes: number | null;
+  prompt_bytes: number | null;
+  stored_bytes: number | null;
   summary_bytes: number | null;
   saved_bytes: number | null;
-  can_put_back: 'yes' | 'no' | 'unknown' | 'already_put_back';
+  stored_copies: 'intact' | 'damaged' | 'unknown' | 'already_put_back';
   reason: string | null;
   input_tokens_before: number | null;
   input_tokens_after: number | null;
@@ -87,9 +95,9 @@ const STATUS: Record<Action['status'], string> = {
   unknown: 'Unknown',
 };
 
-const PUT_BACK = {
-  yes: 'Yes',
-  no: 'No',
+const COPIES = {
+  intact: 'Intact',
+  damaged: 'Damaged or missing',
   unknown: 'Unknown',
   already_put_back: 'Already put back',
 };
@@ -101,7 +109,17 @@ const REASONS: Record<string, string> = {
   history_shortened: 'the history got shorter',
 };
 
+// Who the record names. The assistant's actions come first.
+const BY: [Action['by'], string][] = [
+  ['agent', 'By the assistant or its agents'],
+  ['unclear', 'The record does not say who'],
+  ['tool', 'By TOOL itself'],
+  ['you', 'By you'],
+];
+
 const n = (x: number) => x.toLocaleString();
+const difference = (x: number | null) =>
+  x == null ? 'unknown' : x < 0 ? `the prompt grew by ${n(-x)} bytes` : `${n(x)} bytes smaller`;
 const reported = (x: number | null) => (x == null ? 'not reported' : n(x));
 const partName = (p: string) => PARTS[p]?.[1] ?? 'Other';
 const estimated = (r: RequestRow) => r.parts.reduce((sum, p) => sum + p.est_tokens, 0);
@@ -188,7 +206,7 @@ function cacheSentence(r: RequestRow) {
   }
   if (r.prefix_status === 'first_request') {
     return r.after_restart
-      ? 'First request after restart: there was nothing to compare with.'
+      ? 'First request after a restart, or after TOOL forgot this chat: there was nothing to compare with.'
       : 'First request of this chat: there was nothing to compare with.';
   }
   return 'Whether the start matched the request before is unknown.';
@@ -207,10 +225,11 @@ function Request({ r, previous }: { r: RequestRow; previous: RequestRow | null }
           <strong>Does not add up:</strong> the parts below do not equal the total that was sent. Nothing was adjusted.
         </p>
       )}
+      {r.unreadable && <p role="alert">The stored parts of this request cannot be read by this version of TOOL.</p>}
       <Bar r={r} />
       <PartsTable r={r} previous={previous} />
       <ul>
-        <li>Context window used: about {share(estimated(r), r.context_limit)} of {n(r.context_limit)} tokens (estimate).</li>
+        <li>Context window used: about {share(estimated(r), r.context_limit)} of {r.limit_stated ? '' : 'the window TOOL assumed, '}{n(r.context_limit)} tokens (estimate).</li>
         <li>Input tokens the provider reported: {reported(r.input_tokens)}.</li>
         <li>
           Read from cache: {reported(r.cached_tokens)}. Written to cache: {reported(r.cache_write_tokens)}.
@@ -221,12 +240,31 @@ function Request({ r, previous }: { r: RequestRow; previous: RequestRow | null }
   );
 }
 
-function Actions({ actions }: { actions: Action[] }) {
+function Actions({ actions, more }: { actions: Action[]; more: boolean }) {
+  return (
+    <>
+      {BY.map(([by, label]) => {
+        const group = actions.filter((a) => a.by === by);
+        if (group.length === 0) return null;
+        return (
+          <div key={by}>
+            <h5>{label}</h5>
+            <ActionTable actions={group} />
+          </div>
+        );
+      })}
+      {more && <p>More actions were recorded than are shown here.</p>}
+    </>
+  );
+}
+
+function ActionTable({ actions }: { actions: Action[] }) {
   return (
     <div style={scroll}>
       <table>
         <thead>
           <tr>
+            <th style={cell}>Who</th>
             <th style={cell}>What</th>
             <th style={cell}>Status</th>
             <th style={cell}>Recorded as</th>
@@ -236,6 +274,7 @@ function Actions({ actions }: { actions: Action[] }) {
         <tbody>
           {actions.map((a, i) => (
             <tr key={i}>
+              <td style={cell}>{a.actor}</td>
               <td style={cell}>{a.tool}</td>
               <td style={cell}>{STATUS[a.status]}</td>
               <td style={cell}>{a.outcome}</td>
@@ -294,9 +333,6 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
     }
   };
 
-  // Turns are newest first; "the last request" is the next recorded one down.
-  const previousOf = (i: number) => page?.turns.slice(i + 1).find((t) => t.request)?.request ?? null;
-
   return (
     <>
       <button className="btn sm" onClick={() => void load()}>Refresh</button>
@@ -321,20 +357,24 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
                 : 'not recorded'}
             </summary>
             {t.request ? (
-              <Request r={t.request} previous={previousOf(i)} />
+              <Request r={t.request} previous={t.previous} />
             ) : (
               <p>What was sent for this message was not recorded.</p>
             )}
-            <h4>What did it really do?</h4>
-            {t.no_actions_note ? <p>{t.no_actions_note}</p> : <Actions actions={t.actions} />}
+            <h4>What was recorded in this chat before your next message?</h4>
+            {t.note && <p>{t.note}</p>}
+            <Actions actions={t.actions} more={t.more_actions} />
           </details>
         ))}
         {page?.next_before != null && <button className="btn sm" onClick={() => void older()}>Show older</button>}
         {page && page.not_linked.length > 0 && (
           <details>
-            <summary>Not linked to a message ({page.not_linked.length})</summary>
+            <summary>
+              Not linked to a message ({page.not_linked.length}
+              {page.more_not_linked ? ', more not shown' : ''})
+            </summary>
             <p>TOOL recorded these but cannot tie them to one chat and message, so they are not counted for any reply.</p>
-            <Actions actions={page.not_linked} />
+            <Actions actions={page.not_linked} more={page.more_not_linked} />
           </details>
         )}
       </div>
@@ -346,7 +386,8 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
           <>
             <p>
               The input token figures are from the request before and after. They are not a controlled comparison,
-              because the new message differs too. For a controlled A/B test use the Eval Arena.
+              because the new message differs too. For a controlled A/B test use the Eval Arena. Putting messages back runs
+              further checks, so intact copies do not guarantee it will be allowed.
             </p>
             <div style={scroll}>
               <table>
@@ -354,10 +395,11 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
                   <tr>
                     <th style={cell}>When</th>
                     <th style={cell}>Messages</th>
-                    <th style={cell}>Stored originals (bytes)</th>
+                    <th style={cell}>In the prompt before (bytes)</th>
                     <th style={cell}>Summary (bytes)</th>
-                    <th style={cell}>Difference (bytes)</th>
-                    <th style={cell}>Can be put back</th>
+                    <th style={cell}>Difference</th>
+                    <th style={cell}>Stored copy on disk, including metadata (bytes)</th>
+                    <th style={cell}>Stored copies</th>
                     <th style={cell}>Input tokens before</th>
                     <th style={cell}>Input tokens after</th>
                   </tr>
@@ -367,10 +409,11 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
                     <tr key={s.snapshot_id}>
                       <td style={cell}>{new Date(s.at).toLocaleString()}</td>
                       <td style={cell}>{s.messages === 0 ? 'unknown' : n(s.messages)}</td>
-                      <td style={cell}>{s.original_bytes == null ? 'unknown' : n(s.original_bytes)}</td>
+                      <td style={cell}>{s.prompt_bytes == null ? 'unknown' : n(s.prompt_bytes)}</td>
                       <td style={cell}>{s.summary_bytes == null ? 'unknown' : n(s.summary_bytes)}</td>
-                      <td style={cell}>{s.saved_bytes == null ? 'unknown' : n(s.saved_bytes)}</td>
-                      <td style={cell}>{PUT_BACK[s.can_put_back]}{s.reason ? `: ${s.reason}` : ''}</td>
+                      <td style={cell}>{difference(s.saved_bytes)}</td>
+                      <td style={cell}>{s.stored_bytes == null ? 'unknown' : n(s.stored_bytes)}</td>
+                      <td style={cell}>{COPIES[s.stored_copies]}{s.reason ? `: ${s.reason}` : ''}</td>
                       <td style={cell}>{reported(s.input_tokens_before)}</td>
                       <td style={cell}>{reported(s.input_tokens_after)}</td>
                     </tr>
