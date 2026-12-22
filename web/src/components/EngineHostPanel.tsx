@@ -34,10 +34,12 @@ export const HOSTED_STOPPED_MESSAGE =
   'The llama.cpp server that TOOL started is not running. Start it again, or pick another model.';
 
 const POLL_MS = 3000;
+/** An answer that takes longer than this counts as none. */
+const SLOW_MS = 10000;
 
 async function fetchStatus(): Promise<Status | null> {
   try {
-    const res = await fetch('/api/engine-host');
+    const res = await fetch('/api/engine-host', { signal: AbortSignal.timeout(SLOW_MS) });
     return res.ok ? await res.json() : null;
   } catch {
     return null;
@@ -54,13 +56,14 @@ interface Snapshot {
 let snapshot: Snapshot = { status: null, unknown: true };
 const listeners = new Set<() => void>();
 let timer: number | undefined;
-let asked = 0;
+let inFlight = false;
 
 async function poll() {
-  const mine = ++asked;
+  // One request at a time, so an old answer never replaces a newer one.
+  if (inFlight) return;
+  inFlight = true;
   const status = await fetchStatus();
-  // A newer request has been sent since: its answer counts, not this one.
-  if (mine !== asked) return;
+  inFlight = false;
   snapshot = status ? { status, unknown: false } : { status: snapshot.status, unknown: true };
   listeners.forEach((tell) => tell());
 }

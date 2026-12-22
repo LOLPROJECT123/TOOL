@@ -146,7 +146,35 @@ impl Process {
 
     /// Checked now, without waiting.
     pub(super) fn is_running(&mut self) -> bool {
-        !self.ended && matches!(self.child.try_wait(), Ok(None))
+        if self.ended {
+            return false;
+        }
+        let running = matches!(self.child.try_wait(), Ok(None));
+        // Nothing left to signal, ever: the id may be used again.
+        #[cfg(unix)]
+        if !running && !self.group_exists() {
+            self.ended = true;
+        }
+        running
+    }
+
+    /// Is anything left in the server's process group? Its id is the watcher's
+    /// pid, and stays ours while the group has a member.
+    #[cfg(unix)]
+    fn group_exists(&self) -> bool {
+        let group = self.child.id() as libc::pid_t;
+        // SAFETY: signal 0 sends nothing.
+        group > 1
+            && (unsafe { libc::killpg(group, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
+    }
+
+    /// The watcher has been waited for and, on Unix, its group is empty.
+    fn all_gone(&mut self) -> bool {
+        let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+        #[cfg(unix)]
+        let reaped = reaped && !self.group_exists();
+        reaped
     }
 
     pub(super) fn exit_code(&mut self) -> Option<i32> {
@@ -156,21 +184,20 @@ impl Process {
     /// End the server and everything it started. Only ever this process.
     /// `false` if it was still running after `limit`.
     pub(super) fn end(&mut self, limit: Duration) -> bool {
-        if self.ended {
+        if self.ended || self.all_gone() {
+            self.ended = true;
             return true;
         }
         #[cfg(windows)]
         self.job.terminate();
-        // The group id is the watcher's pid and stays ours while it has members.
         #[cfg(unix)]
-        if self.child.id() > 1 {
-            unsafe {
-                libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL);
-            }
+        if self.group_exists() {
+            // SAFETY: the group exists, so the id is still the one we made.
+            unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
         }
         let _ = self.child.kill();
         let deadline = Instant::now() + limit;
-        while !matches!(self.child.try_wait(), Ok(Some(_))) {
+        while !self.all_gone() {
             if Instant::now() >= deadline {
                 return false;
             }

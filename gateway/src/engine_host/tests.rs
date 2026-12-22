@@ -648,7 +648,7 @@ async fn the_key_is_only_for_our_port_on_127_0_0_1() {
     let (port, key) = t.ready().await;
     let url = |s: String| reqwest::Url::parse(&s).unwrap();
     let ours = url(format!("http://127.0.0.1:{port}/v1/chat/completions"));
-    assert!(key_for(&ours) == Some(key), "no key for our own server");
+    assert!(key_for(&ours).as_ref() == Some(&key), "no key for our own server");
     // The cases are numbered: nothing from `secret_for_test` is printed.
     for (case, other) in [
         format!("http://localhost:{port}/v1"),
@@ -656,7 +656,6 @@ async fn the_key_is_only_for_our_port_on_127_0_0_1() {
         format!("http://127.0.0.2:{port}/v1"),
         format!("https://127.0.0.1:{port}/v1"),
         format!("http://user@127.0.0.1:{port}/v1"),
-        format!("http://127.0.0.1:{}/v1", port.wrapping_add(1)),
         "http://127.0.0.1/v1".to_string(),
     ]
     .into_iter()
@@ -664,6 +663,9 @@ async fn the_key_is_only_for_our_port_on_127_0_0_1() {
     {
         assert!(key_for(&url(other)).is_none(), "a key was given in case {case}");
     }
+    // The next port may belong to another test's server, which has its own key.
+    let next = url(format!("http://127.0.0.1:{}/v1", port.wrapping_add(1)));
+    assert!(key_for(&next) != Some(key), "our key was given for another port");
     t.host.stop(&t.db, "owner").await;
 }
 
@@ -721,6 +723,8 @@ async fn chats_carry_the_key_only_to_our_llama_server() {
     let endpoint = t.host.status().await.endpoint.unwrap();
     let bearer = format!("Bearer {key}");
     assert_eq!(send_both(&t, &chat("llamacpp", endpoint.clone())).await, [bearer.clone(), bearer]);
+    // Anything else asked of the server before a chat carries no key.
+    assert!(t.read("other-auth").lines().all(|l| l == "none"), "the key went with another request");
     for req in [chat("llamacpp", format!("http://localhost:{port}/v1")), chat("ollama", endpoint)] {
         assert_eq!(send_both(&t, &req).await, ["none".to_string(), "none".to_string()], "{:?}", req.endpoint);
     }
