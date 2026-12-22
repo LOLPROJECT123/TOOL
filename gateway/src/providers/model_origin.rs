@@ -84,6 +84,51 @@ pub async fn check_request(req: &GenerationRequest) -> Result<()> {
     }
 }
 
+/// One path segment with percent-escapes undone, repeatedly. `None` if it
+/// still changes after a few rounds.
+fn decoded(segment: &str) -> Option<Vec<u8>> {
+    let mut bytes = segment.as_bytes().to_vec();
+    for _ in 0..4 {
+        let mut next = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+            match (bytes[i], hex(i + 1), hex(i + 2)) {
+                (b'%', Some(high), Some(low)) => {
+                    next.push((high * 16 + low) as u8);
+                    i += 3;
+                }
+                (byte, ..) => {
+                    next.push(byte);
+                    i += 1;
+                }
+            }
+        }
+        if next == bytes {
+            return Some(bytes);
+        }
+        bytes = next;
+    }
+    None
+}
+
+/// Paths that aren't a plain model API can't be checked.
+fn is_plain_path(path: &str) -> bool {
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        let Some(bytes) = decoded(segment) else {
+            return false;
+        };
+        // A decoded '/' separates segments like a written one.
+        for part in bytes.split(|b| *b == b'/') {
+            if !matches!(part, b"" | b"." | b"..") {
+                segments.push(part.to_ascii_lowercase());
+            }
+        }
+    }
+    !segments.windows(2).any(|pair| pair[0] == b"api" && pair[1] == b"codex")
+}
+
 /// Refuse `model_id` if the engine at `base_url` would not run it itself.
 /// Applies to local engines and `openai_compat` on this computer or the local
 /// network; an internet address is already treated as a third-party API.
@@ -97,6 +142,10 @@ pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()>
     }
     // An address that cannot be read cannot be checked.
     let parsed = parse_endpoint(base_url).map_err(|_| anyhow!(UNCHECKED))?;
+    // Before any request, whatever the label.
+    if !is_plain_path(parsed.path()) {
+        return Err(anyhow!(UNCHECKED));
+    }
     if destination(provider, Some(base_url)) == Destination::Internet {
         return Ok(());
     }
@@ -447,10 +496,71 @@ pub(crate) mod tests {
         drop(listener);
         for provider in ["ollama", "llamacpp"] {
             let req = request(provider, &base, "m", "local_only");
-            let failed = (Some(Unreachable.to_string()), true);
+            let failed = (Some(Unreachable.to_string()), false);
             assert_eq!(complete(&req).await, failed, "{provider}");
             assert_eq!(stream(&req).await, failed, "{provider}");
         }
+    }
+
+    #[test]
+    fn only_plain_model_api_paths_can_be_checked() {
+        for path in [
+            "/api/codex",
+            "/api/codex/v1",
+            "/API/Codex/v1",
+            "/%61pi/codex/v1",
+            "/%2561pi/codex",
+            "/api%2Fcodex/v1",
+            "//api//codex",
+            "/api/./codex",
+            "/api/%2E/codex",
+            "/ollama/api/codex/v1",
+            "/%25252525252561/v1",
+        ] {
+            assert!(!is_plain_path(path), "{path}");
+        }
+        for path in ["", "/", "/v1", "/upstream/model/v1", "/api/v1", "/codex/api/v1", "/api/codex-proxy/v1"] {
+            assert!(is_plain_path(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_that_is_not_a_model_api_gets_no_request() {
+        for path in ["/api/codex/v1", "/API/Codex/v1", "/%61pi/codex/v1", "//api//codex/v1", "/x/../api/codex/v1", "/ollama/api/codex/v1"] {
+            for provider in ["ollama", "lmstudio", "llamacpp", "vllm", "openai_compat"] {
+                let mock = with((401, ""), (404, "")).await;
+                let req = request(provider, &format!("{}{path}", mock.base), "m", "api_ok");
+                let refused = (Some(UNCHECKED.to_string()), false);
+                assert_eq!(complete(&req).await, refused, "{provider} {path}");
+                if is_local_engine(provider) {
+                    assert_eq!(stream(&req).await, refused, "{provider} {path}");
+                }
+                assert!(mock.requests().is_empty(), "{provider} {path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_paths_still_work() {
+        for path in ["/v1", "/upstream/model/v1", "/api/v1"] {
+            let mock = with((404, ""), (404, "")).await;
+            let req = request("vllm", &format!("{}{path}", mock.base), "m", "local_only");
+            assert_eq!(complete(&req).await, (None, true), "{path}");
+            assert_eq!(stream(&req).await, (None, true), "{path}");
+            assert_eq!(mock.chats(), 2, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_network_addresses_are_checked_too() {
+        let mock = with((200, REMOTE), (404, "")).await;
+        // `localhost` as a name counts as the local network.
+        let base = mock.v1().replace("127.0.0.1", "localhost");
+        assert_eq!(destination("ollama", Some(&base)), Destination::LocalNetwork);
+        let req = request("ollama", &base, "m", "local_only");
+        assert_eq!(complete(&req).await, (Some(FORWARDED.to_string()), false));
+        assert_eq!(stream(&req).await, (Some(FORWARDED.to_string()), false));
+        assert_eq!(mock.chats(), 0);
     }
 
     #[tokio::test]

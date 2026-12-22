@@ -752,5 +752,13 @@ mod tests {
         assert!(run_live_three_prompt_bench(&mock.v1(), "m:cloud", "llamacpp").await.is_err());
         assert_eq!(mock.chats(), 0);
         assert_eq!(mock.requests().len(), 1);
+        // A path that isn't a plain model API gets no request at all.
+        for path in ["/api/codex/v1", "/API/Codex/v1", "/%61pi/codex/v1", "//api//codex/v1", "/x/../api/codex/v1", "/ollama/api/codex/v1"] {
+            let mock = engine(|_, _| Reply::json(200, "{}")).await;
+            let base = format!("{}{path}", mock.v1().trim_end_matches("/v1"));
+            let err = run_live_three_prompt_bench(&base, "m", "llamacpp").await.unwrap_err();
+            assert_eq!(err, crate::providers::model_origin::UNCHECKED, "{path}");
+            assert!(mock.requests().is_empty(), "{path}");
+        }
     }
 }

@@ -872,13 +872,7 @@ async fn dispatch(
         ));
     }
     // A model the engine would run on another computer is refused here.
-    if let Err(e) = model_origin::check_request(req).await {
-        // An engine that is not running is a failed call, not a refusal.
-        if e.is::<model_origin::Unreachable>() {
-            permit.mark_sent();
-        }
-        return Err(e);
-    }
+    model_origin::check_request(req).await?;
     // The reservation must cover the body actually sent (#101 review).
     permit.check_input_bound(body_token_bound(req, history))?;
     permit.mark_sent();
@@ -1134,8 +1128,8 @@ pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::
     }
     // Before `start`, so the check is not counted in the measured times.
     if let Err(e) = model_origin::check_request(req).await {
+        // An engine that is not running is a failed call, not a refusal.
         if e.is::<model_origin::Unreachable>() {
-            permit.mark_sent();
             return LocalStreamStart::Failed(e);
         }
         return LocalStreamStart::Blocked(e.to_string());
