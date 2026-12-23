@@ -53,6 +53,7 @@ fn router(loads: load::Loads) -> Router<AppState> {
         .route("/model-picker/use", post(use_model))
         .route("/model-picker/pin", get(read_pin).put(set_pin))
         .route("/model-picker/allow-paid", put(set_allow_paid))
+        .route("/model-picker/starting-model", get(starting_model))
         .route("/model-picker/loads", get(load::view))
         .route("/model-picker/load", post(load::load))
         .route("/model-picker/unload", post(load::unload))
@@ -204,6 +205,7 @@ async fn list(
         .map(|e| {
             let mut v = json!(e);
             v["allowed_by_privacy"] = json!(privacy_allows(&privacy, e));
+            v["context_short"] = json!(choose::context_short(e, needed));
             v
         })
         .collect();
@@ -335,6 +337,17 @@ async fn set_pin(
     match state.db.set_setting(&pin_key(&req.session_id), &json!(req.model), true) {
         Ok(()) => Json(json!({ "pin": req.model })).into_response(),
         Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "The pin could not be saved."),
+    }
+}
+
+/// The model a new chat starts with. Reads only.
+async fn starting_model(_o: OwnerOnly, State(state): State<AppState>, Extension(engines): Extension<Engines>) -> Response {
+    let Some(report) = state.discovery.read().unwrap().clone() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "The hardware scan has not finished.");
+    };
+    match gather::starting_model(&report, &engines).await {
+        Ok(starting) => Json(starting).into_response(),
+        Err(why) => fail(StatusCode::SERVICE_UNAVAILABLE, why),
     }
 }
 
