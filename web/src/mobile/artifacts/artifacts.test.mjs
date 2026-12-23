@@ -2,15 +2,30 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TEMPLATES,
+  addArtifactToSession,
   buildExportMarkdown,
+  chatCreationFailureMessage,
+  clearArtifactDraft,
+  clearComposerDraft,
   computeLineDiff,
   createArtifact,
   currentContent,
   formatAttribution,
+  getArtifactDraft,
+  getComposerDraft,
+  getSessionArtifacts,
+  hasUnexportedWork,
+  isArtifactDraftDirty,
+  isComposerDraftDirty,
+  markArtifactExported,
   restoreVersion,
   safeFileSlug,
   saveNewVersion,
+  setArtifactDraft,
+  setComposerDraft,
+  setSessionArtifacts,
   slideCount,
+  updateArtifactInSession,
 } from './artifacts.ts';
 
 test('TEMPLATES are strictly local starter templates covering Doc, Deck, Checklist, ADR, Spec', () => {
@@ -40,7 +55,7 @@ test('createArtifact scaffolds a doc or deck with v1 and attribution', () => {
   assert.equal(formatAttribution(deck.createdBy), 'You (local editor)');
 });
 
-test('saveNewVersion and restoreVersion preserve immutable history and update attribution', () => {
+test('saveNewVersion and restoreVersion keep prior versions and update attribution', () => {
   const v1 = createArtifact({
     kind: 'doc',
     title: 'Notes',
@@ -68,6 +83,55 @@ test('saveNewVersion and restoreVersion preserve immutable history and update at
   assert.equal(v3.versions[0].note, 'Restored from v1');
 });
 
+test('unsaved artifact and composer drafts persist in memory until explicitly cleared', () => {
+  setSessionArtifacts([]);
+  clearComposerDraft();
+  const art = createArtifact({ kind: 'doc', title: 'Draft Test', outline: 'Start' });
+  addArtifactToSession(art);
+
+  assert.equal(isArtifactDraftDirty(art, getArtifactDraft(art.id)), false);
+  setArtifactDraft(art.id, { text: '# Draft Test\n\nEdited text', note: 'wip' });
+  assert.equal(isArtifactDraftDirty(art, getArtifactDraft(art.id)), true);
+  assert.equal(hasUnexportedWork(), true);
+
+  clearArtifactDraft(art.id);
+  assert.equal(isArtifactDraftDirty(art, getArtifactDraft(art.id)), false);
+
+  markArtifactExported(art.id, art.currentVersion);
+  assert.equal(hasUnexportedWork(), false);
+
+  setComposerDraft({ templateId: 'doc-brief', kind: 'doc', title: 'My Doc', outline: 'Key points', alsoStartChat: false });
+  assert.equal(isComposerDraftDirty(getComposerDraft()), true);
+  assert.equal(hasUnexportedWork(), true);
+  clearComposerDraft();
+  assert.equal(hasUnexportedWork(), false);
+});
+
+test('addArtifactToSession and updateArtifactInSession never overwrite concurrent saved versions', () => {
+  setSessionArtifacts([]);
+  const first = createArtifact({ kind: 'doc', title: 'First', outline: 'One' });
+  const second = createArtifact({ kind: 'doc', title: 'Second', outline: 'Two' });
+
+  addArtifactToSession(first);
+  const firstV2 = saveNewVersion(first, { content: '# First\n\nUpdated One\n' });
+  updateArtifactInSession(firstV2);
+
+  // Adding a second artifact reads the latest store instead of an older snapshot.
+  addArtifactToSession(second);
+  const all = getSessionArtifacts();
+  assert.equal(all.length, 2);
+  const storedFirst = all.find((a) => a.id === first.id);
+  assert.equal(storedFirst.currentVersion, 2);
+  assert.match(currentContent(storedFirst), /Updated One/);
+});
+
+test('chatCreationFailureMessage states honestly that the artifact exists', () => {
+  assert.equal(
+    chatCreationFailureMessage('This device may not do this.'),
+    'Artifact created, but the chat was not created: This device may not do this.',
+  );
+});
+
 test('computeLineDiff detects same, removed, and added lines', () => {
   const diff = computeLineDiff('a\nb\nc', 'a\nx\nc\nd');
   assert.deepEqual(diff, [
@@ -79,15 +143,17 @@ test('computeLineDiff detects same, removed, and added lines', () => {
   ]);
 });
 
-test('buildExportMarkdown includes version and attribution header', () => {
+test('buildExportMarkdown sanitizes --> and safeFileSlug preserves non-ASCII filenames', () => {
   const art = createArtifact({
     kind: 'note',
-    title: 'My Checklist!',
+    title: 'Café Plan --> v2!',
     outline: 'Do the thing',
     now: '2026-12-23T08:00:00Z',
   });
   const exported = buildExportMarkdown(art);
-  assert.match(exported, /My Checklist! \| Note \| v1 \| Last edited by: You \(local editor\)/);
-  assert.match(exported, /Do the thing/);
-  assert.equal(safeFileSlug('My Checklist!'), 'my-checklist');
+  assert.doesNotMatch(exported.split('\n')[0], /-->.*-->/);
+  assert.match(exported, /- - >/);
+  assert.match(exported, /Note \| v1 \| Last edited by: You \(local editor\)/);
+  assert.equal(safeFileSlug('Café Résumé'), 'café-résumé');
+  assert.equal(safeFileSlug('!!!'), 'artifact');
 });

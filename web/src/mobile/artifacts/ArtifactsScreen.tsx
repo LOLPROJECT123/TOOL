@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
@@ -8,36 +8,56 @@ import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
   TEMPLATES,
+  UNSAVED_WARNING_COPY,
   USER_LOCAL_ATTRIBUTION,
+  addArtifactToSession,
   buildExportMarkdown,
+  chatCreationFailureMessage,
+  clearArtifactDraft,
+  clearComposerDraft,
   computeLineDiff,
   createArtifact,
   currentContent,
   formatAttribution,
+  getArtifactDraft,
+  getComposerDraft,
   getSessionArtifacts,
+  hasUnexportedWork,
+  isArtifactDraftDirty,
+  isComposerDraftDirty,
   kindLabel,
+  markArtifactExported,
   restoreVersion,
   safeFileSlug,
   saveNewVersion,
-  setSessionArtifacts,
+  setArtifactDraft,
+  setComposerDraft,
   slideCount,
+  updateArtifactInSession,
 } from './artifacts';
-import type { Artifact, ArtifactKind } from './artifacts';
+import type { Artifact, ArtifactKind, ComposerDraft } from './artifacts';
 import './artifacts.css';
 
 type Tab = 'explore' | 'yours';
 type EditorMode = 'preview' | 'edit' | 'history';
+type CopyState = 'idle' | 'copied' | 'failed';
+
+const EMPTY_COMPOSER: ComposerDraft = {
+  templateId: 'doc-brief',
+  kind: 'doc',
+  title: '',
+  outline: '',
+  alsoStartChat: false,
+};
 
 export default function ArtifactsScreen() {
   const [tab, setTab] = useState<Tab>('explore');
   const [artifacts, setArtifacts] = useState<Artifact[]>(() => getSessionArtifacts());
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [composerOpen, setComposerOpen] = useState(false);
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('doc-brief');
-  const [draftKind, setDraftKind] = useState<ArtifactKind>('doc');
-  const [draftTitle, setDraftTitle] = useState('');
-  const [draftOutline, setDraftOutline] = useState('');
-  const [alsoStartChat, setAlsoStartChat] = useState(false);
+  const composerOpenRef = useRef(false);
+  const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
   const [composerProblem, setComposerProblem] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -46,60 +66,128 @@ export default function ArtifactsScreen() {
   const [editText, setEditText] = useState('');
   const [editNote, setEditNote] = useState('');
   const [diffVersion, setDiffVersion] = useState<number | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  const updateArtifacts = (next: Artifact[]) => {
-    setSessionArtifacts(next);
-    setArtifacts(next);
-  };
+  const [copyState, setCopyState] = useState<CopyState>('idle');
 
   const activeArtifact = useMemo(
     () => artifacts.find((a) => a.id === activeId) ?? null,
     [artifacts, activeId],
   );
 
-  const openComposer = (templateId: string) => {
-    setSelectedTemplateId(templateId);
-    const tpl = TEMPLATES.find((t) => t.id === templateId);
-    if (tpl) {
-      setDraftKind(tpl.kind);
-      setDraftTitle(tpl.defaultTitle);
-    } else {
-      setDraftTitle('');
+  const activeDraftDirty = useMemo(() => {
+    if (!activeArtifact) return false;
+    return isArtifactDraftDirty(activeArtifact, { text: editText, note: editNote });
+  }, [activeArtifact, editText, editNote]);
+
+  const composerDirty = isComposerDraftDirty(composer);
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasUnexportedWork(getSessionArtifacts())) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  const updateComposer = (patch: Partial<ComposerDraft>) => {
+    setComposer((prev) => {
+      const next = { ...prev, ...patch };
+      setComposerDraft(next);
+      return next;
+    });
+  };
+
+  const openComposer = (templateId?: string) => {
+    const saved = getComposerDraft();
+    let next = saved ?? { ...EMPTY_COMPOSER };
+    if (templateId) {
+      const tpl = TEMPLATES.find((t) => t.id === templateId);
+      next = {
+        ...next,
+        templateId,
+        kind: tpl ? tpl.kind : next.kind,
+        // Never overwrite a title the owner already started typing.
+        title: next.title.trim() ? next.title : (tpl?.defaultTitle ?? ''),
+      };
+      setComposerDraft(next);
     }
-    setDraftOutline('');
-    setAlsoStartChat(false);
+    setComposer(next);
     setComposerProblem(null);
+    composerOpenRef.current = true;
     setComposerOpen(true);
   };
 
+  const closeComposer = () => {
+    // Draft stays stored in memory and restores on reopen.
+    composerOpenRef.current = false;
+    setComposerOpen(false);
+  };
+
+  const discardComposer = () => {
+    clearComposerDraft();
+    setComposer({ ...EMPTY_COMPOSER });
+    setComposerProblem(null);
+  };
+
   const openEditor = (artifact: Artifact) => {
+    const savedDraft = getArtifactDraft(artifact.id);
     setActiveId(artifact.id);
-    setEditorMode('preview');
-    setEditText(currentContent(artifact));
-    setEditNote('');
+    setEditorMode(savedDraft && isArtifactDraftDirty(artifact, savedDraft) ? 'edit' : 'preview');
+    setEditText(savedDraft ? savedDraft.text : currentContent(artifact));
+    setEditNote(savedDraft ? savedDraft.note : '');
     setDiffVersion(null);
-    setCopied(false);
+    setCopyState('idle');
+  };
+
+  const handleEditTextChange = (value: string) => {
+    setEditText(value);
+    if (activeArtifact) {
+      setArtifactDraft(activeArtifact.id, { text: value, note: editNote });
+    }
+  };
+
+  const handleEditNoteChange = (value: string) => {
+    setEditNote(value);
+    if (activeArtifact) {
+      setArtifactDraft(activeArtifact.id, { text: editText, note: value });
+    }
+  };
+
+  const handleDiscardDraft = () => {
+    if (!activeArtifact) return;
+    clearArtifactDraft(activeArtifact.id);
+    setEditText(currentContent(activeArtifact));
+    setEditNote('');
   };
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
     setCreating(true);
     setComposerProblem(null);
+    setNotice(null);
 
-    try {
-      const created = createArtifact({
-        templateId: selectedTemplateId === 'blank' ? null : selectedTemplateId,
-        kind: draftKind,
-        title: draftTitle,
-        outline: draftOutline,
-        attribution: USER_LOCAL_ATTRIBUTION,
-      });
+    const created = createArtifact({
+      templateId: composer.templateId === 'blank' ? null : composer.templateId,
+      kind: composer.kind,
+      title: composer.title,
+      outline: composer.outline,
+      attribution: USER_LOCAL_ATTRIBUTION,
+    });
 
-      if (alsoStartChat) {
+    // Save the artifact FIRST using the latest session list so concurrent edits are never overwritten.
+    const nextList = addArtifactToSession(created);
+    setArtifacts(nextList);
+    clearComposerDraft();
+    setComposer({ ...EMPTY_COMPOSER });
+    setTab('yours');
+
+    const wantsChat = composer.alsoStartChat;
+    if (wantsChat) {
+      try {
         await getJson<SessionRecord>(
           '/api/sessions',
-          'Created the local artifact, but could not start a draft chat.',
+          'Could not create the chat.',
           postJson({
             title: created.title,
             privacy_class: 'local_only',
@@ -110,16 +198,21 @@ export default function ArtifactsScreen() {
             runtime_adapter: 'native',
           }),
         );
+      } catch (err) {
+        const msg = chatCreationFailureMessage(messageOf(err, 'Could not create the chat.'));
+        setNotice(msg);
+        if (composerOpenRef.current) {
+          setComposerProblem(msg);
+        }
       }
+    }
 
-      updateArtifacts([created, ...artifacts]);
+    setCreating(false);
+    // Do not reopen or hijack focus if the owner cancelled the sheet while waiting.
+    if (composerOpenRef.current) {
+      composerOpenRef.current = false;
       setComposerOpen(false);
-      setTab('yours');
       openEditor(created);
-    } catch (err) {
-      setComposerProblem(messageOf(err, 'Could not create artifact.'));
-    } finally {
-      setCreating(false);
     }
   };
 
@@ -130,7 +223,9 @@ export default function ArtifactsScreen() {
       note: editNote,
       attribution: USER_LOCAL_ATTRIBUTION,
     });
-    updateArtifacts(artifacts.map((a) => (a.id === updated.id ? updated : a)));
+    const nextList = updateArtifactInSession(updated);
+    setArtifacts(nextList);
+    clearArtifactDraft(activeArtifact.id);
     setEditNote('');
     setEditorMode('preview');
   };
@@ -138,20 +233,27 @@ export default function ArtifactsScreen() {
   const handleRestore = (version: number) => {
     if (!activeArtifact) return;
     const updated = restoreVersion(activeArtifact, version, USER_LOCAL_ATTRIBUTION);
-    updateArtifacts(artifacts.map((a) => (a.id === updated.id ? updated : a)));
+    const nextList = updateArtifactInSession(updated);
+    setArtifacts(nextList);
+    clearArtifactDraft(activeArtifact.id);
     setEditText(currentContent(updated));
+    setEditNote('');
     setDiffVersion(null);
     setEditorMode('preview');
   };
 
   const handleCopy = async () => {
     if (!activeArtifact) return;
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      setCopyState('failed');
+      return;
+    }
     try {
       await navigator.clipboard.writeText(buildExportMarkdown(activeArtifact));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      setCopyState('copied');
+      window.setTimeout(() => setCopyState('idle'), 1800);
     } catch {
-      setCopied(false);
+      setCopyState('failed');
     }
   };
 
@@ -164,6 +266,7 @@ export default function ArtifactsScreen() {
     a.href = url;
     a.download = `${safeFileSlug(activeArtifact.title)}-v${activeArtifact.currentVersion}.md`;
     a.click();
+    markArtifactExported(activeArtifact.id, activeArtifact.currentVersion);
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
@@ -186,11 +289,17 @@ export default function ArtifactsScreen() {
             Yours ({artifacts.length})
           </button>
         </div>
-        <button type="button" className="m-pill m-strong" onClick={() => openComposer('doc-brief')}>
+        <button type="button" className="m-pill m-strong" onClick={() => openComposer()}>
           <Icon path={ICONS.new} size={18} />
           <span>Make doc / deck</span>
         </button>
       </div>
+
+      {notice && (
+        <p className="m-problem" role="alert">
+          {notice}
+        </p>
+      )}
 
       {tab === 'explore' ? (
         <>
@@ -216,54 +325,67 @@ export default function ArtifactsScreen() {
       ) : artifacts.length === 0 ? (
         <div className="m-art-empty">
           <strong>No artifacts yet</strong>
-          <p>Start from a local template or blank doc/deck. Items stay in memory for this session; export Markdown to keep a copy.</p>
-          <button type="button" className="m-pill m-strong" onClick={() => openComposer('doc-brief')}>
+          <p>{UNSAVED_WARNING_COPY}</p>
+          <button type="button" className="m-pill m-strong" onClick={() => openComposer()}>
             Make doc / deck
           </button>
         </div>
       ) : (
         <>
-          <p className="m-note">Kept in memory for this session. Use Export .md to save a copy.</p>
+          <p className="m-note">{UNSAVED_WARNING_COPY}</p>
           <ul className="m-art-grid">
-            {artifacts.map((art) => (
-              <li key={art.id} className="m-art-card">
-                <button
-                  type="button"
-                  className="m-art-card-btn"
-                  onClick={() => openEditor(art)}
-                  aria-label={`Open ${art.title}`}
-                >
-                  <div className="m-art-badges">
-                    <span className={art.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
-                      {kindLabel(art.kind)}
-                    </span>
-                    <span className="m-art-badge m-art-badge-ver">v{art.currentVersion}</span>
-                    {art.kind === 'deck' && (
-                      <span className="m-art-badge">{slideCount(currentContent(art))} slides</span>
-                    )}
-                  </div>
-                  <span className="m-art-title">{art.title}</span>
-                  <span className="m-art-meta">Edited by {formatAttribution(art.lastEditedBy)}</span>
-                </button>
-              </li>
-            ))}
+            {artifacts.map((art) => {
+              const dirty = isArtifactDraftDirty(art, getArtifactDraft(art.id));
+              return (
+                <li key={art.id} className="m-art-card">
+                  <button
+                    type="button"
+                    className="m-art-card-btn"
+                    onClick={() => openEditor(art)}
+                    aria-label={`Open ${art.title}`}
+                  >
+                    <div className="m-art-badges">
+                      <span className={art.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
+                        {kindLabel(art.kind)}
+                      </span>
+                      <span className="m-art-badge m-art-badge-ver">v{art.currentVersion}</span>
+                      {art.kind === 'deck' && (
+                        <span className="m-art-badge">{slideCount(currentContent(art))} slides</span>
+                      )}
+                      {dirty && <span className="m-art-badge">Unsaved changes</span>}
+                    </div>
+                    <span className="m-art-title">{art.title}</span>
+                    <span className="m-art-meta">Edited by {formatAttribution(art.lastEditedBy)}</span>
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         </>
       )}
 
       {composerOpen && (
-        <Sheet title="Make doc or deck" onClose={() => setComposerOpen(false)}>
+        <Sheet title="Make doc or deck" onClose={closeComposer}>
           <form onSubmit={(e) => void handleCreate(e)}>
+            <p className="m-note">{UNSAVED_WARNING_COPY}</p>
+            {composerDirty && (
+              <div className="m-art-badges">
+                <span className="m-art-badge">Unsaved changes</span>
+                <button type="button" className="m-text-button" onClick={discardComposer}>
+                  Discard draft
+                </button>
+              </div>
+            )}
+
             <div className="m-art-field">
               <label htmlFor="m-art-tpl">Template</label>
               <select
                 id="m-art-tpl"
-                value={selectedTemplateId}
+                value={composer.templateId}
                 onChange={(e) => {
                   const val = e.target.value;
-                  setSelectedTemplateId(val);
                   const tpl = TEMPLATES.find((t) => t.id === val);
-                  if (tpl) setDraftKind(tpl.kind);
+                  updateComposer({ templateId: val, kind: tpl ? tpl.kind : composer.kind });
                 }}
               >
                 {TEMPLATES.map((tpl) => (
@@ -275,13 +397,13 @@ export default function ArtifactsScreen() {
               </select>
             </div>
 
-            {selectedTemplateId === 'blank' && (
+            {composer.templateId === 'blank' && (
               <div className="m-art-field">
                 <label htmlFor="m-art-kind">Kind</label>
                 <select
                   id="m-art-kind"
-                  value={draftKind}
-                  onChange={(e) => setDraftKind(e.target.value as ArtifactKind)}
+                  value={composer.kind}
+                  onChange={(e) => updateComposer({ kind: e.target.value as ArtifactKind })}
                 >
                   <option value="doc">Doc</option>
                   <option value="deck">Deck</option>
@@ -295,8 +417,8 @@ export default function ArtifactsScreen() {
               <input
                 id="m-art-title"
                 type="text"
-                value={draftTitle}
-                onChange={(e) => setDraftTitle(e.target.value)}
+                value={composer.title}
+                onChange={(e) => updateComposer({ title: e.target.value })}
                 placeholder="e.g. Q1 roadmap"
               />
             </div>
@@ -305,8 +427,8 @@ export default function ArtifactsScreen() {
               <label htmlFor="m-art-outline">Outline or notes</label>
               <textarea
                 id="m-art-outline"
-                value={draftOutline}
-                onChange={(e) => setDraftOutline(e.target.value)}
+                value={composer.outline}
+                onChange={(e) => updateComposer({ outline: e.target.value })}
                 placeholder="Optional key points to seed the draft"
               />
             </div>
@@ -314,10 +436,10 @@ export default function ArtifactsScreen() {
             <label className="m-note">
               <input
                 type="checkbox"
-                checked={alsoStartChat}
-                onChange={(e) => setAlsoStartChat(e.target.checked)}
+                checked={composer.alsoStartChat}
+                onChange={(e) => updateComposer({ alsoStartChat: e.target.checked })}
               />
-              <span>Also create a Local Only chat thread for this draft</span>
+              <span>Also create an empty Local Only chat with this title</span>
             </label>
 
             {composerProblem && (
@@ -330,8 +452,8 @@ export default function ArtifactsScreen() {
               <button type="submit" className="m-pill m-strong" disabled={creating}>
                 {creating ? 'Creating…' : 'Create artifact'}
               </button>
-              <button type="button" className="m-pill" onClick={() => setComposerOpen(false)}>
-                Cancel
+              <button type="button" className="m-pill" onClick={closeComposer}>
+                Close
               </button>
             </div>
           </form>
@@ -341,6 +463,7 @@ export default function ArtifactsScreen() {
       {activeArtifact && (
         <Sheet title={activeArtifact.title} onClose={() => setActiveId(null)}>
           <div className="m-scroll">
+            <p className="m-note">{UNSAVED_WARNING_COPY}</p>
             <div className="m-art-badges">
               <span className={activeArtifact.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
                 {kindLabel(activeArtifact.kind)}
@@ -349,6 +472,7 @@ export default function ArtifactsScreen() {
               {activeArtifact.kind === 'deck' && (
                 <span className="m-art-badge">{slideCount(activeText)} slides</span>
               )}
+              {activeDraftDirty && <span className="m-art-badge">Unsaved changes</span>}
             </div>
             <p className="m-art-meta">
               Created by {formatAttribution(activeArtifact.createdBy)} · Last edited by{' '}
@@ -362,10 +486,7 @@ export default function ArtifactsScreen() {
               <button
                 type="button"
                 aria-pressed={editorMode === 'edit'}
-                onClick={() => {
-                  setEditText(activeText);
-                  setEditorMode('edit');
-                }}
+                onClick={() => setEditorMode('edit')}
               >
                 Edit
               </button>
@@ -376,12 +497,18 @@ export default function ArtifactsScreen() {
 
             <div className="m-art-actions">
               <button type="button" className="m-pill" onClick={() => void handleCopy()}>
-                {copied ? 'Copied' : 'Copy Markdown'}
+                {copyState === 'copied' ? 'Copied' : 'Copy Markdown'}
               </button>
               <button type="button" className="m-pill" onClick={handleExport}>
                 Export .md
               </button>
             </div>
+
+            {copyState === 'failed' && (
+              <p className="m-problem" role="alert">
+                Could not copy to clipboard. Select the text or use Export .md.
+              </p>
+            )}
 
             {editorMode === 'preview' && (
               <div className="m-art-preview" style={{ marginTop: '0.75rem' }}>
@@ -398,7 +525,7 @@ export default function ArtifactsScreen() {
                   <textarea
                     id="m-art-body"
                     value={editText}
-                    onChange={(e) => setEditText(e.target.value)}
+                    onChange={(e) => handleEditTextChange(e.target.value)}
                   />
                 </div>
                 <div className="m-art-field">
@@ -407,7 +534,7 @@ export default function ArtifactsScreen() {
                     id="m-art-note"
                     type="text"
                     value={editNote}
-                    onChange={(e) => setEditNote(e.target.value)}
+                    onChange={(e) => handleEditNoteChange(e.target.value)}
                     placeholder="What changed?"
                   />
                 </div>
@@ -415,8 +542,13 @@ export default function ArtifactsScreen() {
                   <button type="button" className="m-pill m-strong" onClick={handleSaveVersion}>
                     Save as v{activeArtifact.currentVersion + 1}
                   </button>
+                  {activeDraftDirty && (
+                    <button type="button" className="m-pill" onClick={handleDiscardDraft}>
+                      Discard
+                    </button>
+                  )}
                   <button type="button" className="m-pill" onClick={() => setEditorMode('preview')}>
-                    Cancel
+                    Preview
                   </button>
                 </div>
               </div>

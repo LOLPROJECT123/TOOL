@@ -2,10 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PINNED_KEY,
+  aggregateProjects,
   buildProjects,
   filterProjects,
+  formatCheckedTime,
   formatRelativeTime,
   loadPinnedIds,
+  modelLabel,
+  parseSessionsResponse,
+  privacyLabel,
   savePinnedIds,
   togglePinnedId,
 } from './projects.ts';
@@ -65,7 +70,7 @@ test('loadPinnedIds reports storageOk=false when storage throws', () => {
   assert.equal(savePinnedIds(['alpha'], broken), false);
 });
 
-test('buildProjects aggregates open needs_you cards honestly', () => {
+test('aggregateProjects counts open needs_you cards for listed and unlisted chats', () => {
   const sessions = [
     makeSession({ id: 's1', workspace_id: 'alpha', updated_at: '2026-12-23T08:00:00Z' }),
     makeSession({ id: 's2', workspace_id: 'alpha', updated_at: '2026-12-23T08:05:00Z' }),
@@ -75,21 +80,25 @@ test('buildProjects aggregates open needs_you cards honestly', () => {
     { id: 'c1', session_id: 's1', bucket: 'needs_you', kind: 'approval', title: 'Run test', summary: '', status: 'open', created_at: '2026-12-23T08:01:00Z' },
     { id: 'c2', session_id: 's2', bucket: 'needs_you', kind: 'question', title: 'Pick mode', summary: '', status: 'resolved', created_at: '2026-12-23T08:02:00Z' },
     { id: 'c3', session_id: 's3', bucket: 'needs_you', kind: 'question', title: 'Confirm', summary: '', status: 'open', created_at: '2026-12-23T08:03:00Z' },
-    { id: 'c4', session_id: 's3', bucket: 'needs_you', kind: 'approval', title: 'Deploy', summary: '', status: 'open', created_at: '2026-12-23T08:04:00Z' },
+    { id: 'c4', session_id: 'missing-chat', bucket: 'needs_you', kind: 'approval', title: 'Orphan', summary: '', status: 'open', created_at: '2026-12-23T08:04:00Z' },
   ];
 
-  const projects = buildProjects(sessions, needsYou, ['alpha']);
-  assert.equal(projects.length, 2);
-  // Pinned project comes first even though beta has more waiting cards.
-  assert.equal(projects[0].id, 'alpha');
-  assert.equal(projects[0].pinned, true);
-  assert.equal(projects[0].threadCount, 2);
-  assert.equal(projects[0].waitingCount, 1);
-  assert.equal(projects[0].lastActive, '2026-12-23T08:05:00Z');
+  const agg = aggregateProjects(sessions, needsYou, ['alpha']);
+  assert.equal(agg.projects.length, 2);
+  assert.equal(agg.projects[0].id, 'alpha');
+  assert.equal(agg.projects[0].waitingCount, 1);
+  assert.equal(agg.projects[1].id, 'beta');
+  assert.equal(agg.projects[1].waitingCount, 1);
+  assert.equal(agg.orphanWaitingCards.length, 1);
+  assert.equal(agg.orphanWaitingCards[0].id, 'c4');
+  assert.equal(agg.waitingTotal, 3);
+});
 
-  assert.equal(projects[1].id, 'beta');
-  assert.equal(projects[1].pinned, false);
-  assert.equal(projects[1].waitingCount, 2);
+test('parseSessionsResponse rejects malformed payloads', () => {
+  assert.equal(parseSessionsResponse(null), null);
+  assert.equal(parseSessionsResponse({ sessions: [] }), null);
+  assert.equal(parseSessionsResponse([{ title: 'no id' }]), null);
+  assert.equal(parseSessionsResponse([makeSession()]).length, 1);
 });
 
 test('buildProjects keeps waitingCount null when inbox could not be read', () => {
@@ -98,6 +107,16 @@ test('buildProjects keeps waitingCount null when inbox could not be read', () =>
   assert.equal(projects[0].name, 'Default workspace');
   assert.equal(projects[0].waitingCount, null);
   assert.deepEqual(filterProjects(projects, 'waiting'), []);
+});
+
+test('privacyLabel matches Home names and modelLabel reports unknown when empty', () => {
+  assert.equal(privacyLabel('local_only'), 'Local Only');
+  assert.equal(privacyLabel('fleet'), 'Fleet only');
+  assert.equal(privacyLabel('self_hosted'), 'Self-hosted only');
+  assert.equal(privacyLabel('api_ok'), 'API allowed');
+  assert.equal(modelLabel(''), 'unknown');
+  assert.equal(modelLabel(null), 'unknown');
+  assert.equal(modelLabel('qwen3-4b-local'), 'qwen3-4b-local');
 });
 
 test('filterProjects supports all, waiting, and pinned', () => {
@@ -115,11 +134,12 @@ test('filterProjects supports all, waiting, and pinned', () => {
   assert.deepEqual(filterProjects(projects, 'pinned').map((p) => p.id), ['gamma']);
 });
 
-test('formatRelativeTime formats plain-language durations', () => {
+test('formatRelativeTime and formatCheckedTime format plain-language times', () => {
   const now = Date.parse('2026-12-23T08:10:00Z');
   assert.equal(formatRelativeTime('2026-12-23T08:09:40Z', now), 'Just now');
   assert.equal(formatRelativeTime('2026-12-23T08:05:00Z', now), '5m ago');
   assert.equal(formatRelativeTime('2026-12-23T05:10:00Z', now), '3h ago');
   assert.equal(formatRelativeTime('2026-12-21T08:10:00Z', now), '2d ago');
   assert.equal(formatRelativeTime('not-a-date', now), 'Unknown time');
+  assert.equal(formatCheckedTime(new Date(2026, 11, 23, 8, 5)), 'Checked 08:05');
 });

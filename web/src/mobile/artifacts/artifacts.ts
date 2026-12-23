@@ -27,6 +27,19 @@ export interface Artifact {
   templateId: string | null;
 }
 
+export interface ArtifactDraft {
+  text: string;
+  note: string;
+}
+
+export interface ComposerDraft {
+  templateId: string;
+  kind: ArtifactKind;
+  title: string;
+  outline: string;
+  alsoStartChat: boolean;
+}
+
 export interface ArtifactTemplate {
   id: string;
   kind: ArtifactKind;
@@ -40,6 +53,8 @@ export interface DiffLine {
   type: 'same' | 'added' | 'removed';
   text: string;
 }
+
+export const UNSAVED_WARNING_COPY = 'Not saved by TOOL. Gone when the page reloads or the phone closes it. Export to keep it.';
 
 export const USER_LOCAL_ATTRIBUTION: ArtifactAttribution = {
   actorKind: 'user',
@@ -344,16 +359,23 @@ export function computeLineDiff(oldText: string, newText: string): DiffLine[] {
   return out;
 }
 
+function sanitizeCommentField(value: string): string {
+  return value.replaceAll('-->', '- - >').replace(/[\r\n]+/g, ' ').trim();
+}
+
 export function buildExportMarkdown(artifact: Artifact): string {
   const body = currentContent(artifact).trimEnd();
-  const meta = `<!-- ${artifact.title} | ${kindLabel(artifact.kind)} | v${artifact.currentVersion} | Last edited by: ${formatAttribution(artifact.lastEditedBy)} -->`;
+  const title = sanitizeCommentField(artifact.title);
+  const attr = sanitizeCommentField(formatAttribution(artifact.lastEditedBy));
+  const meta = `<!-- ${title} | ${kindLabel(artifact.kind)} | v${artifact.currentVersion} | Last edited by: ${attr} -->`;
   return `${meta}\n\n${body}\n`;
 }
 
 export function safeFileSlug(title: string): string {
   const slug = title
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48);
   return slug || 'artifact';
@@ -363,11 +385,28 @@ export function slideCount(content: string): number {
   return content.split(/^\s*---\s*$/m).length;
 }
 
+export function chatCreationFailureMessage(reason: string): string {
+  return `Artifact created, but the chat was not created: ${reason}`;
+}
+
+export function isArtifactDraftDirty(artifact: Artifact, draft: ArtifactDraft | undefined): boolean {
+  if (!draft) return false;
+  return draft.text !== currentContent(artifact) || draft.note.trim().length > 0;
+}
+
+export function isComposerDraftDirty(draft: ComposerDraft | null): boolean {
+  if (!draft) return false;
+  return draft.outline.trim().length > 0 || draft.title.trim().length > 0;
+}
+
 /**
- * In-memory session store so user artifacts survive switching tabs inside the
- * mobile shell without storing any document titles or text in localStorage.
+ * In-memory session store so user artifacts and unsaved drafts survive tab switches
+ * and sheet closes without storing any document titles or text in localStorage.
  */
 let sessionArtifacts: Artifact[] = [];
+const artifactDrafts = new Map<string, ArtifactDraft>();
+const exportedVersions = new Map<string, number>();
+let composerDraft: ComposerDraft | null = null;
 
 export function getSessionArtifacts(): Artifact[] {
   return sessionArtifacts;
@@ -375,4 +414,52 @@ export function getSessionArtifacts(): Artifact[] {
 
 export function setSessionArtifacts(next: Artifact[]): void {
   sessionArtifacts = next;
+}
+
+/** Append to the latest in-memory list so async operations never overwrite concurrent saves. */
+export function addArtifactToSession(artifact: Artifact): Artifact[] {
+  sessionArtifacts = [artifact, ...sessionArtifacts];
+  return sessionArtifacts;
+}
+
+export function updateArtifactInSession(updated: Artifact): Artifact[] {
+  sessionArtifacts = sessionArtifacts.map((a) => (a.id === updated.id ? updated : a));
+  return sessionArtifacts;
+}
+
+export function getArtifactDraft(artifactId: string): ArtifactDraft | undefined {
+  return artifactDrafts.get(artifactId);
+}
+
+export function setArtifactDraft(artifactId: string, draft: ArtifactDraft): void {
+  artifactDrafts.set(artifactId, draft);
+}
+
+export function clearArtifactDraft(artifactId: string): void {
+  artifactDrafts.delete(artifactId);
+}
+
+export function getComposerDraft(): ComposerDraft | null {
+  return composerDraft;
+}
+
+export function setComposerDraft(draft: ComposerDraft): void {
+  composerDraft = draft;
+}
+
+export function clearComposerDraft(): void {
+  composerDraft = null;
+}
+
+export function markArtifactExported(artifactId: string, version: number): void {
+  exportedVersions.set(artifactId, version);
+}
+
+export function hasUnexportedWork(artifacts: Artifact[] = sessionArtifacts): boolean {
+  if (isComposerDraftDirty(composerDraft)) return true;
+  for (const art of artifacts) {
+    if (isArtifactDraftDirty(art, artifactDrafts.get(art.id))) return true;
+    if (exportedVersions.get(art.id) !== art.currentVersion) return true;
+  }
+  return false;
 }

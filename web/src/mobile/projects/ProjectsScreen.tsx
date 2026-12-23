@@ -6,11 +6,14 @@ import { ICONS } from '../shell/iconPaths';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
-  buildProjects,
+  aggregateProjects,
   cardKindLabel,
   filterProjects,
+  formatCheckedTime,
   formatRelativeTime,
   loadPinnedIds,
+  modelLabel,
+  parseSessionsResponse,
   privacyLabel,
   savePinnedIds,
   togglePinnedId,
@@ -21,9 +24,10 @@ import './projects.css';
 const PIN_ICON = 'M12 3l2.4 5.2 5.6.6-4.2 3.8 1.2 5.4L12 15.2 7 18l1.2-5.4L4 8.8l5.6-.6Z';
 const REFRESH_ICON = 'M4 12a8 8 0 0 1 13.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.7L4 15.5M4 20v-4.5h4.5';
 
-const COULD_NOT_PROJECTS = 'Could not load your projects.';
+const COULD_NOT_CHATS = 'Could not load your chats.';
 const COULD_NOT_INBOX = 'Could not check what needs you.';
-const COULD_NOT_CREATE = 'Could not create the project.';
+const COULD_NOT_CREATE = 'Could not create the chat.';
+const THREAD_PAGE_SIZE = 50;
 
 export default function ProjectsScreen() {
   const [sessions, setSessions] = useState<SessionRecord[] | null>(null);
@@ -31,6 +35,7 @@ export default function ProjectsScreen() {
 
   const [needsYou, setNeedsYou] = useState<InboxCard[] | null>(null);
   const [inboxProblem, setInboxProblem] = useState<string | null>(null);
+  const [checkedAt, setCheckedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedIds().ids);
@@ -38,6 +43,7 @@ export default function ProjectsScreen() {
 
   const [filter, setFilter] = useState<ProjectFilter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [visibleThreads, setVisibleThreads] = useState(THREAD_PAGE_SIZE);
   const [showNew, setShowNew] = useState(false);
 
   const [newTitle, setNewTitle] = useState('');
@@ -46,15 +52,22 @@ export default function ProjectsScreen() {
 
   const applySnapshot = useCallback(async () => {
     const [sessionsRes, inboxRes] = await Promise.allSettled([
-      getJson<SessionRecord[]>('/api/sessions', COULD_NOT_PROJECTS),
+      getJson<unknown>('/api/sessions', COULD_NOT_CHATS),
       getJson<InboxSnapshot>('/api/inbox', COULD_NOT_INBOX),
     ]);
 
     if (sessionsRes.status === 'fulfilled') {
-      setSessions(Array.isArray(sessionsRes.value) ? sessionsRes.value : []);
-      setSessionsProblem(null);
+      const parsed = parseSessionsResponse(sessionsRes.value);
+      if (parsed === null) {
+        setSessions(null);
+        setSessionsProblem(COULD_NOT_CHATS);
+      } else {
+        setSessions(parsed);
+        setSessionsProblem(null);
+      }
     } else {
-      setSessionsProblem(messageOf(sessionsRes.reason, COULD_NOT_PROJECTS));
+      setSessions(null);
+      setSessionsProblem(messageOf(sessionsRes.reason, COULD_NOT_CHATS));
     }
 
     if (inboxRes.status === 'fulfilled' && Array.isArray(inboxRes.value?.needs_you)) {
@@ -68,6 +81,7 @@ export default function ProjectsScreen() {
       setInboxProblem(COULD_NOT_INBOX);
     }
 
+    setCheckedAt(formatCheckedTime(new Date()));
     setLoading(false);
   }, []);
 
@@ -80,16 +94,23 @@ export default function ProjectsScreen() {
     let active = true;
     const loadInitial = async () => {
       const [sessionsRes, inboxRes] = await Promise.allSettled([
-        getJson<SessionRecord[]>('/api/sessions', COULD_NOT_PROJECTS),
+        getJson<unknown>('/api/sessions', COULD_NOT_CHATS),
         getJson<InboxSnapshot>('/api/inbox', COULD_NOT_INBOX),
       ]);
       if (!active) return;
 
       if (sessionsRes.status === 'fulfilled') {
-        setSessions(Array.isArray(sessionsRes.value) ? sessionsRes.value : []);
-        setSessionsProblem(null);
+        const parsed = parseSessionsResponse(sessionsRes.value);
+        if (parsed === null) {
+          setSessions(null);
+          setSessionsProblem(COULD_NOT_CHATS);
+        } else {
+          setSessions(parsed);
+          setSessionsProblem(null);
+        }
       } else {
-        setSessionsProblem(messageOf(sessionsRes.reason, COULD_NOT_PROJECTS));
+        setSessions(null);
+        setSessionsProblem(messageOf(sessionsRes.reason, COULD_NOT_CHATS));
       }
 
       if (inboxRes.status === 'fulfilled' && Array.isArray(inboxRes.value?.needs_you)) {
@@ -103,6 +124,7 @@ export default function ProjectsScreen() {
         setInboxProblem(COULD_NOT_INBOX);
       }
 
+      setCheckedAt(formatCheckedTime(new Date()));
       setLoading(false);
     };
     void loadInitial();
@@ -111,10 +133,12 @@ export default function ProjectsScreen() {
     };
   }, []);
 
-  const projects = useMemo(
-    () => (sessions === null ? [] : buildProjects(sessions, needsYou, pinnedIds)),
+  const aggregated = useMemo(
+    () => (sessions === null ? { projects: [], orphanWaitingCards: [], waitingTotal: null } : aggregateProjects(sessions, needsYou, pinnedIds)),
     [sessions, needsYou, pinnedIds],
   );
+
+  const { projects, orphanWaitingCards, waitingTotal } = aggregated;
 
   const visibleProjects = useMemo(() => filterProjects(projects, filter), [projects, filter]);
   const selectedProject: ProjectItem | null = useMemo(
@@ -122,12 +146,11 @@ export default function ProjectsScreen() {
     [projects, selectedId],
   );
 
-  const waitingTotal = useMemo(() => {
-    if (needsYou === null) return null;
-    return projects.reduce((sum, p) => sum + (p.waitingCount ?? 0), 0);
-  }, [needsYou, projects]);
-
   const pinnedTotal = useMemo(() => projects.filter((p) => p.pinned).length, [projects]);
+  const showOtherRequests =
+    sessions !== null &&
+    orphanWaitingCards.length > 0 &&
+    (filter === 'all' || filter === 'waiting');
 
   const handleTogglePin = (projectId: string) => {
     setPinnedIds((prev) => {
@@ -137,11 +160,16 @@ export default function ProjectsScreen() {
     });
   };
 
+  const handleOpenProject = (projectId: string) => {
+    setSelectedId(projectId);
+    setVisibleThreads(THREAD_PAGE_SIZE);
+  };
+
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = newTitle.trim();
     if (!trimmed) {
-      setCreateProblem('Enter a project name.');
+      setCreateProblem('Enter a chat title.');
       return;
     }
     setCreating(true);
@@ -175,18 +203,23 @@ export default function ProjectsScreen() {
       <div className="m-proj-toolbar">
         <button type="button" className="m-pill m-strong" onClick={() => setShowNew(true)}>
           <Icon path={ICONS.new} size={18} />
-          <span>New project</span>
+          <span>New chat</span>
         </button>
-        <button
-          type="button"
-          className="m-icon"
-          onClick={() => void refresh()}
-          disabled={loading}
-          aria-label="Refresh projects"
-        >
-          <Icon path={REFRESH_ICON} size={20} />
-        </button>
+        <div className="m-proj-badges">
+          {checkedAt && <span className="m-proj-meta">{checkedAt}</span>}
+          <button
+            type="button"
+            className="m-icon"
+            onClick={() => void refresh()}
+            disabled={loading}
+            aria-label="Refresh projects"
+          >
+            <Icon path={REFRESH_ICON} size={20} />
+          </button>
+        </div>
       </div>
+
+      <p className="m-note">Separate projects aren&apos;t available yet. All chats currently share one workspace.</p>
 
       <div className="m-proj-filters" role="group" aria-label="Filter projects">
         <button
@@ -211,7 +244,7 @@ export default function ProjectsScreen() {
           aria-pressed={filter === 'pinned'}
           onClick={() => setFilter('pinned')}
         >
-          Pinned ({pinnedTotal})
+          Pinned{sessions !== null ? ` (${pinnedTotal})` : ''}
         </button>
       </div>
 
@@ -234,26 +267,26 @@ export default function ProjectsScreen() {
       )}
 
       {loading && sessions === null ? (
-        <p className="m-note">Loading projects…</p>
-      ) : visibleProjects.length === 0 ? (
+        <p className="m-note">Loading chats…</p>
+      ) : sessions === null ? null : visibleProjects.length === 0 && !showOtherRequests ? (
         <div className="m-proj-empty">
-          {sessions !== null && projects.length === 0 ? (
+          {projects.length === 0 ? (
             <>
-              <strong>No projects yet</strong>
-              <p>Start a local-only project thread to keep work organized.</p>
+              <strong>No chats yet</strong>
+              <p>Start a Local Only chat on the computer running TOOL.</p>
               <button type="button" className="m-pill m-strong" onClick={() => setShowNew(true)}>
-                New project
+                New chat
               </button>
             </>
           ) : filter === 'waiting' && needsYou === null ? (
             <>
               <strong>Waiting status unavailable</strong>
-              <p>Harness could not read open requests right now, so waiting projects cannot be filtered.</p>
+              <p>TOOL could not read open requests right now, so waiting items cannot be filtered.</p>
             </>
           ) : (
             <>
-              <strong>No matching projects</strong>
-              <p>Try switching back to All projects.</p>
+              <strong>No matching items</strong>
+              <p>Try switching back to All.</p>
               <button type="button" className="m-pill" onClick={() => setFilter('all')}>
                 Show all
               </button>
@@ -268,7 +301,7 @@ export default function ProjectsScreen() {
                 <button
                   type="button"
                   className="m-proj-open"
-                  onClick={() => setSelectedId(project.id)}
+                  onClick={() => handleOpenProject(project.id)}
                   aria-label={`Open ${project.name}`}
                 >
                   <span className="m-proj-title">{project.name}</span>
@@ -295,12 +328,33 @@ export default function ProjectsScreen() {
               </div>
               <div className="m-proj-meta">
                 <span>
-                  {project.threadCount} {project.threadCount === 1 ? 'thread' : 'threads'}
+                  {project.threadCount} {project.threadCount === 1 ? 'chat' : 'chats'}
                 </span>
                 <span>Active {formatRelativeTime(project.lastActive)}</span>
               </div>
             </li>
           ))}
+
+          {showOtherRequests && (
+            <li className="m-proj-card">
+              <div className="m-proj-card-head">
+                <span className="m-proj-title">Other requests</span>
+                <span className="m-proj-badge m-proj-badge-wait">
+                  {orphanWaitingCards.length} waiting on you
+                </span>
+              </div>
+              <p className="m-proj-meta">Open requests whose chat is not in the list above.</p>
+              {orphanWaitingCards.map((card) => (
+                <div key={card.id} className="m-proj-wait-card">
+                  <strong>{cardKindLabel(card.kind)}:</strong> {card.title}
+                  {card.summary ? <div>{card.summary}</div> : null}
+                  {card.kind === 'secret_request' ? (
+                    <div className="m-note">Enter API keys in the full layout.</div>
+                  ) : null}
+                </div>
+              ))}
+            </li>
+          )}
         </ul>
       )}
 
@@ -308,19 +362,19 @@ export default function ProjectsScreen() {
         <Sheet title={selectedProject.name} onClose={() => setSelectedId(null)}>
           <div className="m-scroll">
             <p className="m-note">
-              {selectedProject.threadCount} {selectedProject.threadCount === 1 ? 'thread' : 'threads'} ·{' '}
+              {selectedProject.threadCount} {selectedProject.threadCount === 1 ? 'chat' : 'chats'} ·{' '}
               {selectedProject.waitingCount === null
                 ? 'Waiting status unknown'
                 : `${selectedProject.waitingCount} waiting on you`}
             </p>
-            {selectedProject.sessions.map((thread) => {
+            {selectedProject.sessions.slice(0, visibleThreads).map((thread) => {
               const cards = selectedProject.waitingBySessionId[thread.id] ?? [];
               return (
                 <article key={thread.id} className="m-proj-thread">
                   <span className="m-proj-thread-title">{thread.title || 'Untitled chat'}</span>
                   <div className="m-proj-meta">
                     <span>{privacyLabel(thread.privacy_class)}</span>
-                    <span>{thread.model_id || 'Local model'}</span>
+                    <span>{modelLabel(thread.model_id)}</span>
                     <span>{formatRelativeTime(thread.updated_at || thread.created_at)}</span>
                   </div>
                   {cards.map((card) => (
@@ -335,18 +389,29 @@ export default function ProjectsScreen() {
                 </article>
               );
             })}
+            {selectedProject.sessions.length > visibleThreads && (
+              <div className="m-proj-actions">
+                <button
+                  type="button"
+                  className="m-pill"
+                  onClick={() => setVisibleThreads((n) => n + THREAD_PAGE_SIZE)}
+                >
+                  Show more ({selectedProject.sessions.length - visibleThreads} remaining)
+                </button>
+              </div>
+            )}
           </div>
         </Sheet>
       )}
 
       {showNew && (
-        <Sheet title="New project" onClose={() => setShowNew(false)}>
+        <Sheet title="New chat" onClose={() => setShowNew(false)}>
           <form onSubmit={(e) => void handleCreate(e)}>
             <p className="m-note">
-              Creates a Local Only project thread on this device using the built-in local model.
+              Creates a Local Only chat on the computer running TOOL using the built-in local model. Separate projects aren&apos;t available yet.
             </p>
             <div className="m-proj-field">
-              <label htmlFor="m-proj-name">Project name</label>
+              <label htmlFor="m-proj-name">Chat title</label>
               <input
                 id="m-proj-name"
                 type="text"
@@ -364,7 +429,7 @@ export default function ProjectsScreen() {
             )}
             <div className="m-proj-actions">
               <button type="submit" className="m-pill m-strong" disabled={creating}>
-                {creating ? 'Creating…' : 'Create project'}
+                {creating ? 'Creating…' : 'Create chat'}
               </button>
               <button type="button" className="m-pill" onClick={() => setShowNew(false)} disabled={creating}>
                 Cancel

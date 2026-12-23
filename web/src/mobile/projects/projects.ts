@@ -38,6 +38,14 @@ export interface ProjectItem {
   pinned: boolean;
 }
 
+export interface AggregatedProjects {
+  projects: ProjectItem[];
+  /** Open `needs_you` cards whose `session_id` is not in the listed chats. */
+  orphanWaitingCards: InboxCard[];
+  /** Total open `needs_you` cards across projects and unlisted chats, or `null` when inbox was unread. */
+  waitingTotal: number | null;
+}
+
 export interface PinnedStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -50,6 +58,14 @@ export interface PinnedStorage {
 export const PINNED_KEY = 'harness.mobile.projects.pinned.v1';
 
 const SAFE_PROJECT_ID = /^[a-zA-Z0-9._:@/-]{1,128}$/;
+
+/** Same privacy class names used by Home (`web/src/mobile/home/models.ts`). */
+const PRIVACY_NAMES: Record<string, string> = {
+  local_only: 'Local Only',
+  fleet: 'Fleet only',
+  self_hosted: 'Self-hosted only',
+  api_ok: 'API allowed',
+};
 
 function browserStorage(): PinnedStorage | null {
   try {
@@ -94,25 +110,37 @@ export function projectNameFromId(workspaceId: string): string {
   return trimmed;
 }
 
+/** Validate `/api/sessions` payload so malformed responses are never shown as empty lists or `0`. */
+export function parseSessionsResponse(data: unknown): SessionRecord[] | null {
+  if (!Array.isArray(data)) return null;
+  const ok = data.every((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const rec = item as Partial<SessionRecord>;
+    return typeof rec.id === 'string' && rec.id.length > 0;
+  });
+  return ok ? (data as SessionRecord[]) : null;
+}
+
 function isoTime(value: string): number {
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : 0;
 }
 
 /**
- * Group sessions into projects by `workspace_id`, aggregating open `needs_you`
- * inbox cards honestly. Pass `needsYouCards = null` when `/api/inbox` failed so
- * `waitingCount` stays `null` instead of silently reporting `0`.
+ * Group sessions into projects by `workspace_id`, aggregating ALL open `needs_you`
+ * inbox cards honestly — including requests whose session isn't in the listed chats.
  */
-export function buildProjects(
+export function aggregateProjects(
   sessions: SessionRecord[],
   needsYouCards: InboxCard[] | null,
   pinnedIds: string[],
-): ProjectItem[] {
+): AggregatedProjects {
   const pinnedSet = new Set(pinnedIds);
   const grouped = new Map<string, SessionRecord[]>();
+  const knownSessionIds = new Set<string>();
 
   for (const session of sessions) {
+    knownSessionIds.add(session.id);
     const key = session.workspace_id?.trim() || 'default';
     const list = grouped.get(key);
     if (list) list.push(session);
@@ -120,9 +148,18 @@ export function buildProjects(
   }
 
   const openBySession = new Map<string, InboxCard[]>();
+  const orphanWaitingCards: InboxCard[] = [];
+  let waitingTotal: number | null = null;
+
   if (needsYouCards !== null) {
+    waitingTotal = 0;
     for (const card of needsYouCards) {
       if (card.status !== 'open') continue;
+      waitingTotal += 1;
+      if (!knownSessionIds.has(card.session_id)) {
+        orphanWaitingCards.push(card);
+        continue;
+      }
       const list = openBySession.get(card.session_id);
       if (list) list.push(card);
       else openBySession.set(card.session_id, [card]);
@@ -160,7 +197,7 @@ export function buildProjects(
     });
   }
 
-  return projects.sort((a, b) => {
+  projects.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     const wa = a.waitingCount ?? 0;
     const wb = b.waitingCount ?? 0;
@@ -168,6 +205,16 @@ export function buildProjects(
     if (wa !== wb) return wb - wa;
     return isoTime(b.lastActive) - isoTime(a.lastActive);
   });
+
+  return { projects, orphanWaitingCards, waitingTotal };
+}
+
+export function buildProjects(
+  sessions: SessionRecord[],
+  needsYouCards: InboxCard[] | null,
+  pinnedIds: string[],
+): ProjectItem[] {
+  return aggregateProjects(sessions, needsYouCards, pinnedIds).projects;
 }
 
 export function filterProjects(projects: ProjectItem[], filter: ProjectFilter): ProjectItem[] {
@@ -190,6 +237,12 @@ export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
   return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+export function formatCheckedTime(date: Date): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `Checked ${hh}:${mm}`;
+}
+
 export function cardKindLabel(kind: InboxCard['kind']): string {
   if (kind === 'approval') return 'Approval';
   if (kind === 'secret_request') return 'Key needed';
@@ -197,8 +250,10 @@ export function cardKindLabel(kind: InboxCard['kind']): string {
 }
 
 export function privacyLabel(privacyClass: string): string {
-  if (privacyClass === 'local_only') return 'Local only';
-  if (privacyClass === 'redacted_cloud') return 'Redacted';
-  if (privacyClass === 'cloud_allowed') return 'Cloud';
-  return privacyClass || 'Unknown';
+  return PRIVACY_NAMES[privacyClass] ?? (privacyClass || 'Unknown');
+}
+
+export function modelLabel(modelId: string | null | undefined): string {
+  const trimmed = modelId?.trim();
+  return trimmed ? trimmed : 'unknown';
 }
