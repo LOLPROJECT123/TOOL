@@ -384,8 +384,106 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
     assert_eq!(converted.next_run_at.as_deref(), Some("2027-04-01T10:00:00+00:00"));
 }
 
+#[test]
+fn rejects_impossible_cron_date_and_past_one_time_dates() {
+    let (_dir, db) = temp_db();
+
+    // Impossible calendar date never matches a future occurrence.
+    let bad_cron = create_task(
+        &db,
+        TaskInput {
+            title: "Never".into(),
+            prompt: "Won't happen".into(),
+            schedule_kind: ScheduleKind::Recurring,
+            run_at: None,
+            interval: None,
+            cron_expr: Some("0 9 31 2 *".into()),
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    );
+    assert!(matches!(bad_cron, Err(Refusal::Bad(_))));
+
+    // Past one-time date rejected on create.
+    let past_create = create_task(
+        &db,
+        TaskInput {
+            title: "Past".into(),
+            prompt: "Too late".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2020-01-01T00:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    );
+    assert!(matches!(past_create, Err(Refusal::Bad(_))));
+
+    // Create a valid future one-time task, then reject changing run_at to the past.
+    let created = create_task(
+        &db,
+        TaskInput {
+            title: "Future".into(),
+            prompt: "Check".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2030-01-01T00:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+
+    let past_edit = update_task(
+        &db,
+        &created.id,
+        TaskInput {
+            title: "Future".into(),
+            prompt: "Check".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2020-01-01T00:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    );
+    assert!(matches!(past_edit, Err(Refusal::Bad(_))));
+
+    // Simulate a task whose stored run_at has already passed; editing title with
+    // the SAME run_at is allowed.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE scheduled_tasks SET run_at = '2020-05-01T09:00:00+00:00' WHERE id = ?1",
+            params![created.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let unchanged_ok = update_task(
+        &db,
+        &created.id,
+        TaskInput {
+            title: "Renamed past task".into(),
+            prompt: "Updated notes".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2020-05-01T09:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+    assert_eq!(unchanged_ok.title, "Renamed past task");
+}
+
 #[tokio::test]
 async fn http_routes_require_owner_auth() {
+    use crate::principal::{AgentPrincipal, Cap, DevicePrincipal, DeviceScope, Principal};
     use axum::body::Body;
     use axum::http::Request;
     use std::sync::{Arc, RwLock};
@@ -406,8 +504,8 @@ async fn http_routes_require_owner_auth() {
         &db,
         &crate::principal::IssueAgent {
             agent_id: "sched-agent".into(),
-            session_id: session.id,
-            caps: vec![crate::principal::Cap::ToolsCall],
+            session_id: session.id.clone(),
+            caps: vec![Cap::ToolsCall],
             max_sandbox_mode: None,
             ttl_minutes: None,
             max_calls: None,
@@ -419,14 +517,14 @@ async fn http_routes_require_owner_auth() {
         &db,
         &crate::principal::IssueDevice {
             name: "Test Phone".into(),
-            scopes: vec![crate::principal::DeviceScope::ReadApprovals],
+            scopes: vec![DeviceScope::ReadApprovals, DeviceScope::DecideApprovals],
             ttl_days: None,
         },
     )
     .unwrap();
 
     let state = crate::api::AppState {
-        db,
+        db: db.clone(),
         durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
         superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
         collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
@@ -445,44 +543,104 @@ async fn http_routes_require_owner_auth() {
         ecosystem: crate::local_engines::EcosystemState::default(),
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
-    let app = crate::api::build_router(state);
 
-    // Unauthenticated -> 401
-    let r = Request::builder()
-        .method("GET")
-        .uri("/api/scheduled")
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(r).await.unwrap();
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let sample_body = json!({
+        "title": "Blocked",
+        "prompt": "Should not save",
+        "schedule_kind": "recurring",
+        "interval": "daily",
+        "notify_channel": "inbox"
+    })
+    .to_string();
 
-    // Device token -> 403
-    let r = Request::builder()
-        .method("GET")
-        .uri("/api/scheduled")
-        .header("authorization", format!("Bearer {device_tok}"))
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(r).await.unwrap();
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let endpoints = [
+        ("GET", "/api/scheduled", String::new()),
+        ("POST", "/api/scheduled", sample_body.clone()),
+        ("PUT", "/api/scheduled/x", sample_body),
+        ("POST", "/api/scheduled/x/pause", String::new()),
+        ("POST", "/api/scheduled/x/resume", String::new()),
+        ("DELETE", "/api/scheduled/x", String::new()),
+        ("GET", "/api/scheduled/x/history", String::new()),
+    ];
 
-    // Agent token -> 403
-    let r = Request::builder()
-        .method("GET")
-        .uri("/api/scheduled")
-        .header("authorization", format!("Bearer {agent_tok}"))
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(r).await.unwrap();
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // 1. With full router + auth middleware
+    let app = crate::api::build_router(state.clone());
+    for (m, uri, body) in &endpoints {
+        // Unauthenticated -> 401
+        let r = Request::builder()
+            .method(*m)
+            .uri(*uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(r).await.unwrap().status(), StatusCode::UNAUTHORIZED, "anon {m} {uri}");
 
-    // Owner token -> 200
+        // Device token -> 403
+        let r = Request::builder()
+            .method(*m)
+            .uri(*uri)
+            .header("authorization", format!("Bearer {device_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(r).await.unwrap().status(), StatusCode::FORBIDDEN, "device {m} {uri}");
+
+        // Agent token -> 403
+        let r = Request::builder()
+            .method(*m)
+            .uri(*uri)
+            .header("authorization", format!("Bearer {agent_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(r).await.unwrap().status(), StatusCode::FORBIDDEN, "agent {m} {uri}");
+    }
+
+    // Owner token -> 200 on list
     let r = Request::builder()
         .method("GET")
         .uri("/api/scheduled")
         .header("authorization", format!("Bearer {OWNER_TOKEN}"))
         .body(Body::empty())
         .unwrap();
-    let res = app.clone().oneshot(r).await.unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(r).await.unwrap().status(), StatusCode::OK);
+
+    // 2. Without middleware (defense in depth via OwnerOnly extractor)
+    let bare: Router = Router::new().nest("/api", routes()).with_state(state);
+    let callers = [
+        Principal::Agent(AgentPrincipal {
+            id: "a".into(),
+            agent_id: "coder".into(),
+            session_id: session.id,
+            caps: vec![Cap::ToolsCall],
+            max_sandbox_mode: crate::sandbox::SandboxMode::ReadOnly,
+            expires_at: i64::MAX,
+            lineage: Default::default(),
+        }),
+        Principal::Device(DevicePrincipal {
+            id: "d".into(),
+            name: "phone".into(),
+            scopes: vec![DeviceScope::ReadApprovals, DeviceScope::DecideApprovals],
+            expires_at: i64::MAX,
+        }),
+    ];
+    for p in callers {
+        for (m, uri, body) in &endpoints {
+            let mut r = Request::builder()
+                .method(*m)
+                .uri(*uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            r.extensions_mut().insert(p.clone());
+            assert_eq!(
+                bare.clone().oneshot(r).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "bare {p:?} {m} {uri}"
+            );
+        }
+    }
+
+    // Nothing was saved by any refused caller.
+    assert!(list_tasks(&db).unwrap().is_empty());
 }

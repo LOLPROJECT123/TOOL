@@ -1,23 +1,23 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import {
   buildTaskPayload,
   draftFromTask,
+  draftsEqual,
   emptyDraft,
   EVENT_TRIGGER_LABELS,
   EVENT_TRIGGERS,
   formatTimestamp,
+  formatUtcAndLocalTime,
+  HONEST_NOTE,
   INTERVAL_LABELS,
-  NOTIFY_CHANNEL_LABELS,
-  NOTIFY_CHANNELS,
   RUN_STATUS_LABELS,
   SCHEDULE_KIND_LABELS,
   scheduleSummary,
   STATUS_LABELS,
   type EventTrigger,
-  type NotifyChannel,
   type RecurringInterval,
   type ScheduledRunRecord,
   type ScheduledTask,
@@ -32,10 +32,6 @@ const CLOCK_ICON = 'M12 8v4l3 2M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z';
 const EDIT_ICON = 'M4 20h4l10.5-10.5a2 2 0 0 0-2.8-2.8L5.2 17.2 4 20z';
 const TRASH_ICON = 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3';
 
-interface ScreenProps {
-  itemId: string | null;
-}
-
 const cardStyle: React.CSSProperties = {
   background: 'var(--bg-surface-subtle)',
   borderRadius: '1.25rem',
@@ -44,6 +40,16 @@ const cardStyle: React.CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   gap: '0.5rem',
+};
+
+const noteBoxStyle: React.CSSProperties = {
+  background: 'var(--bg-surface-subtle)',
+  border: '1px solid var(--border)',
+  borderRadius: '1rem',
+  padding: '0.625rem 0.875rem',
+  marginBottom: '0.75rem',
+  fontSize: '0.875rem',
+  color: 'var(--text-secondary)',
 };
 
 const pillRowStyle: React.CSSProperties = {
@@ -89,7 +95,7 @@ const actionsRowStyle: React.CSSProperties = {
   paddingTop: '0.25rem',
 };
 
-export default function ScheduledScreen({ itemId }: ScreenProps) {
+export default function ScheduledScreen() {
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -98,12 +104,15 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
 
   // Create / Edit Sheet state
   const [editingTask, setEditingTask] = useState<ScheduledTask | 'new' | null>(null);
+  const [initialDraft, setInitialDraft] = useState<TaskDraft>(emptyDraft);
   const [draft, setDraft] = useState<TaskDraft>(emptyDraft);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // History Sheet state
+  // History Sheet state (with ref guard so stale responses never show under another task)
   const [historyTask, setHistoryTask] = useState<ScheduledTask | null>(null);
+  const historyTaskIdRef = useRef<string | null>(null);
   const [historyRuns, setHistoryRuns] = useState<ScheduledRunRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -141,7 +150,16 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
     };
   }, []);
 
-  const openHistory = useCallback(async (task: ScheduledTask) => {
+  const closeHistory = () => {
+    historyTaskIdRef.current = null;
+    setHistoryTask(null);
+    setHistoryRuns([]);
+    setHistoryError(null);
+    setHistoryLoading(false);
+  };
+
+  const openHistory = async (task: ScheduledTask) => {
+    historyTaskIdRef.current = task.id;
     setHistoryTask(task);
     setHistoryRuns([]);
     setHistoryError(null);
@@ -151,60 +169,51 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
         `/api/scheduled/${encodeURIComponent(task.id)}/history`,
         'Could not load run history',
       );
+      if (historyTaskIdRef.current !== task.id) return;
       setHistoryRuns(Array.isArray(data.history) ? data.history : []);
     } catch (e) {
+      if (historyTaskIdRef.current !== task.id) return;
       setHistoryError(messageOf(e, 'Could not load run history.'));
     } finally {
-      setHistoryLoading(false);
+      if (historyTaskIdRef.current === task.id) {
+        setHistoryLoading(false);
+      }
     }
-  }, []);
-
-  useEffect(() => {
-    if (!itemId || tasks.length === 0) return;
-    const match = tasks.find((t) => t.id === itemId);
-    if (!match) return;
-    let stale = false;
-    void getJson<{ history: ScheduledRunRecord[] }>(
-      `/api/scheduled/${encodeURIComponent(match.id)}/history`,
-      'Could not load run history',
-    )
-      .then((data) => {
-        if (!stale) {
-          setHistoryTask(match);
-          setHistoryError(null);
-          setHistoryRuns(Array.isArray(data.history) ? data.history : []);
-        }
-      })
-      .catch((e) => {
-        if (!stale) {
-          setHistoryTask(match);
-          setHistoryError(messageOf(e, 'Could not load run history.'));
-        }
-      })
-      .finally(() => {
-        if (!stale) setHistoryLoading(false);
-      });
-    return () => {
-      stale = true;
-    };
-  }, [itemId, tasks]);
+  };
 
   const openNew = () => {
+    const fresh = emptyDraft();
     setFormError(null);
-    setDraft(emptyDraft());
+    setConfirmDiscard(false);
+    setInitialDraft(fresh);
+    setDraft(fresh);
     setEditingTask('new');
   };
 
   const openEdit = (task: ScheduledTask) => {
+    const fromTask = draftFromTask(task);
     setFormError(null);
-    setDraft(draftFromTask(task));
+    setConfirmDiscard(false);
+    setInitialDraft(fromTask);
+    setDraft(fromTask);
     setEditingTask(task);
+  };
+
+  const requestCloseForm = () => {
+    if (!saving && !draftsEqual(draft, initialDraft)) {
+      setConfirmDiscard(true);
+      return;
+    }
+    setConfirmDiscard(false);
+    setEditingTask(null);
   };
 
   const saveTask = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    const built = buildTaskPayload(draft);
+    const built = buildTaskPayload(draft, {
+      existingRunAt: editingTask && editingTask !== 'new' ? editingTask.run_at : null,
+    });
     if (!built.ok) {
       setFormError(built.error);
       return;
@@ -226,6 +235,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
         );
         setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
       }
+      setConfirmDiscard(false);
       setEditingTask(null);
     } catch (err) {
       setFormError(messageOf(err, 'Could not save task.'));
@@ -273,21 +283,26 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
     }
   };
 
-  const activeCount = tasks.filter((t) => t.status === 'active').length;
+  const savedCount = tasks.filter((t) => t.status === 'active').length;
 
   return (
     <div style={{ paddingBottom: '1rem' }}>
-      <div
-        className="m-strip"
-        style={{ marginBottom: '0.75rem' }}
-      >
+      <p style={noteBoxStyle} role="note">
+        {HONEST_NOTE}
+      </p>
+
+      <div className="m-strip" style={{ marginBottom: '0.75rem' }}>
         <div>
           <div style={{ fontWeight: 600 }}>
-            {loading ? 'Loading…' : `${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`}
+            {loading
+              ? 'Loading…'
+              : error
+                ? 'Could not load tasks'
+                : `${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`}
           </div>
           {!loading && !error && (
             <small style={{ color: 'var(--text-muted)' }}>
-              {activeCount} active · Local Only safe
+              {savedCount} saved
             </small>
           )}
         </div>
@@ -319,7 +334,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
           <Icon path={CLOCK_ICON} size={32} />
           <p>No scheduled tasks yet.</p>
           <p style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>
-            Set up one-time, recurring, or event-triggered reminders.
+            Write down one-time, recurring, or event reminders.
           </p>
           <button type="button" className="m-pill m-strong" onClick={openNew}>
             Create first task
@@ -331,6 +346,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
         <ul className="m-rows">
           {tasks.map((task) => {
             const isBusy = busyId === task.id;
+            const pauseLabel = task.status === 'active' ? `Pause ${task.title}` : `Resume ${task.title}`;
             return (
               <li key={task.id} style={cardStyle}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
@@ -340,7 +356,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
 
                 <div style={pillRowStyle}>
                   <span style={badgeStyle('neutral')}>{SCHEDULE_KIND_LABELS[task.schedule_kind]}</span>
-                  <span style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
+                  <span style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>
                     {scheduleSummary(task)}
                   </span>
                 </div>
@@ -350,14 +366,8 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                 </div>
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem 1rem', fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-                  <span>Next run: {task.status === 'paused' ? 'Paused' : formatTimestamp(task.next_run_at)}</span>
+                  <span>Planned for: {task.status === 'paused' ? 'Paused' : formatTimestamp(task.next_run_at)}</span>
                   <span>Last run: {formatTimestamp(task.last_run_at)}</span>
-                </div>
-
-                <div style={pillRowStyle}>
-                  <span style={badgeStyle('neutral')}>
-                    Notify: {NOTIFY_CHANNEL_LABELS[task.notify_channel]}
-                  </span>
                 </div>
 
                 <div style={actionsRowStyle}>
@@ -365,6 +375,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                     type="button"
                     className="m-pill"
                     disabled={isBusy}
+                    aria-label={pauseLabel}
                     onClick={() => void togglePause(task)}
                   >
                     <Icon path={task.status === 'active' ? PAUSE_ICON : PLAY_ICON} size={16} />
@@ -374,6 +385,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                     type="button"
                     className="m-pill"
                     disabled={isBusy}
+                    aria-label={`Edit ${task.title}`}
                     onClick={() => openEdit(task)}
                   >
                     <Icon path={EDIT_ICON} size={16} />
@@ -383,6 +395,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                     type="button"
                     className="m-pill"
                     disabled={isBusy}
+                    aria-label={`History for ${task.title}`}
                     onClick={() => void openHistory(task)}
                   >
                     <Icon path={CLOCK_ICON} size={16} />
@@ -409,9 +422,39 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
       {editingTask !== null && (
         <Sheet
           title={editingTask === 'new' ? 'New scheduled task' : 'Edit scheduled task'}
-          onClose={() => setEditingTask(null)}
+          onClose={requestCloseForm}
         >
           <form className="m-scroll" onSubmit={(e) => void saveTask(e)}>
+            <p style={noteBoxStyle} role="note">
+              {HONEST_NOTE}
+            </p>
+
+            {confirmDiscard && (
+              <div style={{ ...noteBoxStyle, borderColor: 'var(--danger-text)' }} role="alert">
+                <p style={{ marginTop: 0 }}>Discard your unsaved changes?</p>
+                <div style={pillRowStyle}>
+                  <button
+                    type="button"
+                    className="m-pill"
+                    onClick={() => setConfirmDiscard(false)}
+                  >
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    className="m-pill"
+                    style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-text)', fontWeight: 600 }}
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      setEditingTask(null);
+                    }}
+                  >
+                    Discard
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div style={fieldStyle}>
               <label htmlFor="sched-title" style={{ fontWeight: 600, fontSize: '0.875rem' }}>
                 Title
@@ -420,7 +463,10 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                 id="sched-title"
                 type="text"
                 value={draft.title}
-                onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                onChange={(e) => {
+                  setConfirmDiscard(false);
+                  setDraft({ ...draft, title: e.target.value });
+                }}
                 placeholder="Morning PR digest"
                 maxLength={200}
                 style={inputStyle}
@@ -429,15 +475,18 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
             </div>
 
             <div style={fieldStyle}>
-              <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>Schedule</span>
-              <div className="m-switch" role="group" aria-label="Schedule kind" style={{ width: '100%' }}>
+              <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>Type</span>
+              <div role="group" aria-label="Task type" style={pillRowStyle}>
                 {(['one_time', 'recurring', 'event'] as ScheduleKind[]).map((kind) => (
                   <button
                     key={kind}
                     type="button"
+                    className={draft.schedule_kind === kind ? 'm-pill m-strong' : 'm-pill'}
                     aria-pressed={draft.schedule_kind === kind}
-                    onClick={() => setDraft({ ...draft, schedule_kind: kind })}
-                    style={{ flex: 1 }}
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      setDraft({ ...draft, schedule_kind: kind });
+                    }}
                   >
                     {SCHEDULE_KIND_LABELS[kind]}
                   </button>
@@ -454,15 +503,26 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                   id="sched-run-at"
                   type="datetime-local"
                   value={draft.run_at_local}
-                  onChange={(e) => setDraft({ ...draft, run_at_local: e.target.value })}
+                  onChange={(e) => {
+                    setConfirmDiscard(false);
+                    setDraft({ ...draft, run_at_local: e.target.value });
+                  }}
                   style={inputStyle}
                 />
+                <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>
+                  Shown in your device&apos;s local time.
+                </small>
               </div>
             )}
 
             {draft.schedule_kind === 'recurring' && (
               <div style={fieldStyle}>
-                <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>Cadence</span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '0.25rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>Schedule</span>
+                  <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>
+                    Times are in UTC.
+                  </small>
+                </div>
                 <div style={pillRowStyle}>
                   {(['hourly', 'daily', 'weekly'] as RecurringInterval[]).map((iv) => (
                     <button
@@ -470,7 +530,10 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                       type="button"
                       className={draft.interval === iv ? 'm-pill m-strong' : 'm-pill'}
                       aria-pressed={draft.interval === iv}
-                      onClick={() => setDraft({ ...draft, interval: iv })}
+                      onClick={() => {
+                        setConfirmDiscard(false);
+                        setDraft({ ...draft, interval: iv });
+                      }}
                     >
                       {INTERVAL_LABELS[iv]}
                     </button>
@@ -479,21 +542,42 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                     type="button"
                     className={draft.interval === 'custom' ? 'm-pill m-strong' : 'm-pill'}
                     aria-pressed={draft.interval === 'custom'}
-                    onClick={() => setDraft({ ...draft, interval: 'custom' })}
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      setDraft({ ...draft, interval: 'custom' });
+                    }}
                   >
-                    Custom cron
+                    Custom
                   </button>
                 </div>
+                {draft.interval === 'daily' && (
+                  <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>
+                    Daily at {formatUtcAndLocalTime(9, 0)}
+                  </small>
+                )}
+                {draft.interval === 'weekly' && (
+                  <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>
+                    Weekly on Monday at {formatUtcAndLocalTime(9, 0)}
+                  </small>
+                )}
+                {draft.interval === 'hourly' && (
+                  <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>
+                    Hourly on the hour (UTC)
+                  </small>
+                )}
                 {draft.interval === 'custom' && (
                   <div style={{ marginTop: '0.5rem' }}>
                     <label htmlFor="sched-cron" style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-                      5-field cron (min hour day month weekday)
+                      Cron schedule (times are in UTC: minute, hour, day, month, weekday)
                     </label>
                     <input
                       id="sched-cron"
                       type="text"
                       value={draft.cron_expr}
-                      onChange={(e) => setDraft({ ...draft, cron_expr: e.target.value })}
+                      onChange={(e) => {
+                        setConfirmDiscard(false);
+                        setDraft({ ...draft, cron_expr: e.target.value });
+                      }}
                       placeholder="0 9 * * 1-5"
                       style={{ ...inputStyle, fontFamily: 'var(--font-mono)', marginTop: '0.25rem' }}
                     />
@@ -505,12 +589,15 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
             {draft.schedule_kind === 'event' && (
               <div style={fieldStyle}>
                 <label htmlFor="sched-event" style={{ fontWeight: 600, fontSize: '0.875rem' }}>
-                  Trigger event
+                  Event
                 </label>
                 <select
                   id="sched-event"
                   value={draft.event_trigger}
-                  onChange={(e) => setDraft({ ...draft, event_trigger: e.target.value as EventTrigger })}
+                  onChange={(e) => {
+                    setConfirmDiscard(false);
+                    setDraft({ ...draft, event_trigger: e.target.value as EventTrigger });
+                  }}
                   style={inputStyle}
                 >
                   {EVENT_TRIGGERS.map((trigger) => (
@@ -530,32 +617,14 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
                 id="sched-prompt"
                 rows={4}
                 value={draft.prompt}
-                onChange={(e) => setDraft({ ...draft, prompt: e.target.value })}
+                onChange={(e) => {
+                  setConfirmDiscard(false);
+                  setDraft({ ...draft, prompt: e.target.value });
+                }}
                 placeholder="What should Harness prepare when this runs?"
                 style={inputStyle}
                 required
               />
-            </div>
-
-            <div style={fieldStyle}>
-              <label htmlFor="sched-notify" style={{ fontWeight: 600, fontSize: '0.875rem' }}>
-                Notify channel
-              </label>
-              <select
-                id="sched-notify"
-                value={draft.notify_channel}
-                onChange={(e) => setDraft({ ...draft, notify_channel: e.target.value as NotifyChannel })}
-                style={inputStyle}
-              >
-                {NOTIFY_CHANNELS.map((ch) => (
-                  <option key={ch} value={ch}>
-                    {NOTIFY_CHANNEL_LABELS[ch]}
-                  </option>
-                ))}
-              </select>
-              <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>
-                Preferences stay on this computer unless you opt in to push.
-              </small>
             </div>
 
             {formError && (
@@ -565,11 +634,11 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
             )}
 
             <div className="m-bottom-bar" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="m-pill" onClick={() => setEditingTask(null)} disabled={saving}>
+              <button type="button" className="m-pill" onClick={requestCloseForm} disabled={saving}>
                 Cancel
               </button>
               <button type="submit" className="m-pill m-strong" disabled={saving}>
-                {saving ? 'Saving…' : editingTask === 'new' ? 'Create task' : 'Save changes'}
+                {saving ? 'Saving…' : editingTask === 'new' ? 'Save task' : 'Save changes'}
               </button>
             </div>
           </form>
@@ -577,7 +646,7 @@ export default function ScheduledScreen({ itemId }: ScreenProps) {
       )}
 
       {historyTask && (
-        <Sheet title={`History: ${historyTask.title}`} onClose={() => setHistoryTask(null)}>
+        <Sheet title={`History: ${historyTask.title}`} onClose={closeHistory}>
           <div className="m-scroll">
             {historyLoading && <p className="m-note">Loading run history…</p>}
             {!historyLoading && historyError && (

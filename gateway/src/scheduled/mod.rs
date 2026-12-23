@@ -34,6 +34,7 @@ pub const MAX_PROMPT_LEN: usize = 16_000;
 pub const MAX_SUMMARY_LEN: usize = 4_000;
 pub const MAX_CRON_LEN: usize = 128;
 pub const MAX_HISTORY_LIMIT: i64 = 200;
+pub const MAX_TASKS: i64 = 1_000;
 
 pub const EVENT_TRIGGERS: &[&str] = &[
     "on_session_complete",
@@ -507,7 +508,11 @@ struct NormalizedInput {
     notify_channel: NotifyChannel,
 }
 
-fn normalize_input(input: TaskInput) -> Result<NormalizedInput, Refusal> {
+fn normalize_input(
+    input: TaskInput,
+    now: DateTime<Utc>,
+    existing_run_at: Option<&str>,
+) -> Result<NormalizedInput, Refusal> {
     let title = input.title.trim();
     if title.is_empty() {
         return Err(Refusal::Bad("Title is required.".into()));
@@ -533,8 +538,16 @@ fn normalize_input(input: TaskInput) -> Result<NormalizedInput, Refusal> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| Refusal::Bad("One-time tasks require an ISO timestamp in run_at.".into()))?;
             let parsed = DateTime::parse_from_rfc3339(raw)
-                .map_err(|_| Refusal::Bad("run_at must be a valid ISO-8601 / RFC 3339 timestamp.".into()))?;
-            (Some(parsed.with_timezone(&Utc).to_rfc3339()), None, None, None)
+                .map_err(|_| Refusal::Bad("run_at must be a valid ISO-8601 / RFC 3339 timestamp.".into()))?
+                .with_timezone(&Utc);
+            let unchanged = existing_run_at
+                .and_then(|prev| DateTime::parse_from_rfc3339(prev).ok())
+                .map(|prev| prev.with_timezone(&Utc) == parsed)
+                .unwrap_or(false);
+            if !unchanged && parsed <= now {
+                return Err(Refusal::Bad("One-time date must be in the future.".into()));
+            }
+            (Some(parsed.to_rfc3339()), None, None, None)
         }
         ScheduleKind::Recurring => {
             let iv = input
@@ -555,7 +568,10 @@ fn normalize_input(input: TaskInput) -> Result<NormalizedInput, Refusal> {
                             "Unknown interval '{iv_str}'. Use hourly, daily, or weekly."
                         )));
                     }
-                    CronExpr::parse(c).map_err(Refusal::Bad)?;
+                    let expr = CronExpr::parse(c).map_err(Refusal::Bad)?;
+                    if expr.next_after(now).is_none() {
+                        return Err(Refusal::Bad("That cron schedule never matches a future date.".into()));
+                    }
                     (Some(iv_str.to_string()), Some(c.to_string()))
                 }
                 (Some(iv_str), None) => {
@@ -567,7 +583,10 @@ fn normalize_input(input: TaskInput) -> Result<NormalizedInput, Refusal> {
                     (Some(parsed.as_str().to_string()), Some(parsed.default_cron().to_string()))
                 }
                 (None, Some(c)) => {
-                    CronExpr::parse(c).map_err(Refusal::Bad)?;
+                    let expr = CronExpr::parse(c).map_err(Refusal::Bad)?;
+                    if expr.next_after(now).is_none() {
+                        return Err(Refusal::Bad("That cron schedule never matches a future date.".into()));
+                    }
                     (None, Some(c.to_string()))
                 }
                 (None, None) => {
@@ -716,14 +735,18 @@ pub fn get_task(db: &Database, id: &str) -> Result<ScheduledTask, Refusal> {
 }
 
 pub fn create_task(db: &Database, input: TaskInput) -> Result<ScheduledTask, Refusal> {
-    let norm = normalize_input(input)?;
-    let id = Uuid::new_v4().to_string();
     let now = Utc::now();
+    let norm = normalize_input(input, now, None)?;
+    let id = Uuid::new_v4().to_string();
     let now_str = now.to_rfc3339();
     let status = TaskStatus::Active;
 
-    db.with_conn(|conn| {
+    let too_many = db.with_conn(|conn| {
         migrate(conn)?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM scheduled_tasks", [], |r| r.get(0))?;
+        if count >= MAX_TASKS {
+            return Ok(true);
+        }
         conn.execute(
             "INSERT INTO scheduled_tasks (
                 id, title, prompt, schedule_kind, run_at, interval, cron_expr,
@@ -743,8 +766,11 @@ pub fn create_task(db: &Database, input: TaskInput) -> Result<ScheduledTask, Ref
                 now_str,
             ],
         )?;
-        Ok(())
+        Ok(false)
     })?;
+    if too_many {
+        return Err(Refusal::Bad(format!("Too many saved tasks (limit is {MAX_TASKS}).")));
+    }
 
     let next_run_at = compute_next_run(
         norm.schedule_kind,
@@ -775,8 +801,20 @@ pub fn create_task(db: &Database, input: TaskInput) -> Result<ScheduledTask, Ref
 }
 
 pub fn update_task(db: &Database, id: &str, input: TaskInput) -> Result<ScheduledTask, Refusal> {
-    let norm = normalize_input(input)?;
-    let now_str = Utc::now().to_rfc3339();
+    let now = Utc::now();
+    let existing = db.with_conn(|conn| {
+        migrate(conn)?;
+        let row: Option<Option<String>> = conn
+            .query_row("SELECT run_at FROM scheduled_tasks WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        Ok(row)
+    })?;
+    let existing_run_at = match existing {
+        Some(r) => r,
+        None => return Err(Refusal::NotFound("Scheduled task not found.".into())),
+    };
+    let norm = normalize_input(input, now, existing_run_at.as_deref())?;
+    let now_str = now.to_rfc3339();
     let changed = db.with_conn(|conn| {
         migrate(conn)?;
         let n = conn.execute(

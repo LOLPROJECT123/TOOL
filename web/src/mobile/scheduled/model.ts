@@ -57,6 +57,9 @@ export interface TaskPayload {
   notify_channel: NotifyChannel;
 }
 
+export const HONEST_NOTE =
+  "TOOL can't run tasks yet. You can write them down here, but nothing starts by itself.";
+
 export const SCHEDULE_KIND_LABELS: Record<ScheduleKind, string> = {
   one_time: 'One-time',
   recurring: 'Recurring',
@@ -81,17 +84,8 @@ export const EVENT_TRIGGERS: readonly EventTrigger[] = [
   'on_workspace_change',
 ];
 
-export const NOTIFY_CHANNEL_LABELS: Record<NotifyChannel, string> = {
-  inbox: 'Inbox',
-  local_toast: 'Local toast',
-  phone_push: 'Phone push',
-  none: 'None',
-};
-
-export const NOTIFY_CHANNELS: readonly NotifyChannel[] = ['inbox', 'local_toast', 'phone_push', 'none'];
-
 export const STATUS_LABELS: Record<TaskStatus, string> = {
-  active: 'Active',
+  active: 'Saved',
   paused: 'Paused',
 };
 
@@ -102,8 +96,8 @@ export const RUN_STATUS_LABELS: Record<RunStatus, string> = {
   running: 'Running',
 };
 
-export function emptyDraft(): TaskDraft {
-  const soon = new Date(Date.now() + 60 * 60 * 1000);
+export function emptyDraft(nowMs = Date.now()): TaskDraft {
+  const soon = new Date(nowMs + 60 * 60 * 1000);
   soon.setSeconds(0, 0);
   return {
     title: '',
@@ -131,6 +125,18 @@ export function draftFromTask(task: ScheduledTask): TaskDraft {
   };
 }
 
+export function draftsEqual(a: TaskDraft, b: TaskDraft): boolean {
+  return (
+    a.title === b.title &&
+    a.prompt === b.prompt &&
+    a.schedule_kind === b.schedule_kind &&
+    a.run_at_local === b.run_at_local &&
+    a.interval === b.interval &&
+    a.cron_expr === b.cron_expr &&
+    a.event_trigger === b.event_trigger
+  );
+}
+
 /** Format an ISO string into `YYYY-MM-DDTHH:mm` for `<input type="datetime-local">`. */
 export function toLocalDateTimeInput(iso: string): string {
   const d = new Date(iso);
@@ -139,35 +145,65 @@ export function toLocalDateTimeInput(iso: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-/** Format an ISO timestamp for compact mobile display. */
-export function formatTimestamp(iso: string | null): string {
+/** Format an ISO timestamp for compact mobile display, including the year when it differs from `now`. */
+export function formatTimestamp(iso: string | null, now = new Date()): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'Unknown';
-  return d.toLocaleString(undefined, {
+  const opts: Intl.DateTimeFormatOptions = {
     month: 'short',
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
-  });
+  };
+  if (d.getFullYear() !== now.getFullYear()) {
+    opts.year = 'numeric';
+  }
+  return d.toLocaleString(undefined, opts);
 }
 
-/** Short human-readable description of a task's schedule. */
+/** Format a UTC hour/minute as `"09:00 UTC (4:00 AM here)"`. */
+export function formatUtcAndLocalTime(utcHour: number, utcMinute = 0): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const utcLabel = `${pad(utcHour)}:${pad(utcMinute)} UTC`;
+  const ref = new Date(Date.UTC(2026, 0, 5, utcHour, utcMinute, 0));
+  const localLabel = ref.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return `${utcLabel} (${localLabel} here)`;
+}
+
+/** Short human-readable description of a task's schedule, noting UTC + local time. */
 export function scheduleSummary(task: ScheduledTask): string {
   if (task.schedule_kind === 'one_time') {
-    return task.run_at ? `Runs ${formatTimestamp(task.run_at)}` : 'One-time';
+    return task.run_at ? `Planned for ${formatTimestamp(task.run_at)}` : 'One-time';
   }
   if (task.schedule_kind === 'event') {
-    return task.event_trigger ? EVENT_TRIGGER_LABELS[task.event_trigger] ?? task.event_trigger : 'Event trigger';
+    return task.event_trigger ? EVENT_TRIGGER_LABELS[task.event_trigger] ?? task.event_trigger : 'Event';
   }
-  if (task.interval) {
-    return INTERVAL_LABELS[task.interval] ?? task.interval;
+  if (task.interval === 'hourly') {
+    return 'Hourly on the hour (UTC)';
   }
-  return task.cron_expr ? `Cron: ${task.cron_expr}` : 'Recurring';
+  if (task.interval === 'daily') {
+    return `Daily at ${formatUtcAndLocalTime(9, 0)}`;
+  }
+  if (task.interval === 'weekly') {
+    return `Weekly on Monday at ${formatUtcAndLocalTime(9, 0)}`;
+  }
+  return task.cron_expr ? `Cron: ${task.cron_expr} (UTC)` : 'Recurring (UTC)';
+}
+
+export interface BuildPayloadOptions {
+  /** Existing stored ISO `run_at` when editing an existing task. */
+  existingRunAt?: string | null;
+  /** Override current time for deterministic tests. */
+  nowMs?: number;
 }
 
 /** Validate a draft and build the API request payload, or return an error string. */
-export function buildTaskPayload(draft: TaskDraft): { ok: true; payload: TaskPayload } | { ok: false; error: string } {
+export function buildTaskPayload(
+  draft: TaskDraft,
+  options: BuildPayloadOptions = {},
+): { ok: true; payload: TaskPayload } | { ok: false; error: string } {
+  const nowMs = options.nowMs ?? Date.now();
   const title = draft.title.trim();
   if (!title) return { ok: false, error: 'Title is required.' };
   if (title.length > 200) return { ok: false, error: 'Title must be at most 200 characters.' };
@@ -180,6 +216,12 @@ export function buildTaskPayload(draft: TaskDraft): { ok: true; payload: TaskPay
     if (!draft.run_at_local.trim()) return { ok: false, error: 'Pick a date and time.' };
     const parsed = new Date(draft.run_at_local);
     if (Number.isNaN(parsed.getTime())) return { ok: false, error: 'Date and time is not valid.' };
+    const existingMs = options.existingRunAt ? new Date(options.existingRunAt).getTime() : NaN;
+    const unchanged =
+      !Number.isNaN(existingMs) && Math.floor(existingMs / 60000) === Math.floor(parsed.getTime() / 60000);
+    if (!unchanged && parsed.getTime() <= nowMs) {
+      return { ok: false, error: 'Pick a date and time in the future.' };
+    }
     return {
       ok: true,
       payload: {
@@ -195,9 +237,9 @@ export function buildTaskPayload(draft: TaskDraft): { ok: true; payload: TaskPay
   if (draft.schedule_kind === 'recurring') {
     if (draft.interval === 'custom') {
       const cron = draft.cron_expr.trim();
-      if (!cron) return { ok: false, error: 'Enter a 5-field cron expression.' };
+      if (!cron) return { ok: false, error: 'Enter a cron schedule.' };
       if (cron.split(/\s+/).length !== 5) {
-        return { ok: false, error: 'Cron expression must have 5 fields: min hour day month weekday.' };
+        return { ok: false, error: 'Cron schedule must have 5 parts: minute, hour, day, month, weekday.' };
       }
       return {
         ok: true,
