@@ -268,9 +268,9 @@ fn a_local_path_in_its_canonical_form_works() {
 #[test]
 fn the_work_tree_is_the_folder_holding_dot_git_whatever_the_config_says() {
     let root = tempfile::tempdir().unwrap();
-    let r = repo(root.path(), "repo");
-    for elsewhere in [SHARE.to_string(), fwd(root.path())] {
-        git(&r, &["config", "core.worktree", &elsewhere]);
+    for (i, elsewhere) in [SHARE.to_string(), fwd(root.path())].iter().enumerate() {
+        let r = repo(root.path(), &format!("repo-{i}"));
+        git(&r, &["config", "core.worktree", elsewhere]);
         let top = stdout(hardened_git(&GitAt::repo(&r)).unwrap(), &["rev-parse", "--show-toplevel"]);
         assert_eq!(local_canonical(Path::new(&top)).unwrap(), local_canonical(&r).unwrap());
     }
