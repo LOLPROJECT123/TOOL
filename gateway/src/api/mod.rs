@@ -167,6 +167,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::benchmark::routes::routes())
         // Context tab (#48): owner only, read only.
         .merge(crate::context_view::routes())
+        // Local tracing (#48): owner only.
+        .merge(crate::trace_log::routes())
         // Failure types and regression cases (#67), owner only.
         .merge(crate::failure_mining::routes::routes())
         // Phase 2: Auto-router, Cross-provider teams
@@ -1046,6 +1048,8 @@ async fn send_message(
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
     let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    // Trace (#48): metadata only.
+    let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
         match crate::runtime::compile_context_for_replay(
             &state.db,
@@ -1056,10 +1060,12 @@ async fn send_message(
         ) {
             Ok(v) => v,
             Err(e) => {
+                trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
                 let _ = state.db.update_session_status(&session_id, "error");
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
+    trace.prepared(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
@@ -1108,6 +1114,7 @@ async fn send_message(
     let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
         Ok(p) => p,
         Err(resp) => {
+            trace.stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::SpendRefused);
             let _ = state.db.update_session_status(&session_id, "idle");
             return resp;
         }
@@ -1132,11 +1139,12 @@ async fn send_message(
     let vault_bg = state.vault.clone();
     let sid_bg = session_id.clone();
 
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(trace.clone().scope(async move {
         let res = crate::providers::generate_session_completion(
             &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
         )
         .await;
+        trace.replied(permit.was_sent(), res.as_ref().ok().map(|o| &o.response), false);
         // A request that was refused before it left is not recorded (#48).
         if permit.was_sent() {
             context_capture.record(&db_bg, res.as_ref().ok().map(|o| &o.response));
@@ -1175,7 +1183,7 @@ async fn send_message(
                 Err(err)
             }
         }
-    });
+    }));
 
     match handle.await {
         Ok(Ok((assistant_event, metrics))) => Json(serde_json::json!({
@@ -1573,6 +1581,8 @@ async fn send_message_stream(
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
     let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    // Trace (#48): metadata only.
+    let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
         match crate::runtime::compile_context_for_replay(
             &state.db,
@@ -1584,6 +1594,7 @@ async fn send_message_stream(
             Ok(v) => v,
             Err(e) => {
                 hub.abandon(&session_id, &epoch);
+                trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
                 let _ = state.db.update_session_status(&session_id, "error");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1592,6 +1603,7 @@ async fn send_message_stream(
                     .into_response();
             }
         };
+    trace.prepared(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
@@ -1639,6 +1651,7 @@ async fn send_message_stream(
     let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
         Ok(p) => p,
         Err(resp) => {
+            trace.stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::SpendRefused);
             hub.abandon(&session_id, &epoch);
             let _ = state.db.update_session_status(&session_id, "idle");
             return resp;
@@ -1659,6 +1672,7 @@ async fn send_message_stream(
     let attachment = match hub.attach(&session_id, Some(&Cursor { epoch: epoch.clone(), seq: 0 })) {
         Some(a) => a,
         None => {
+            trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "run registry lost the new run" })),
@@ -1672,7 +1686,7 @@ async fn send_message_stream(
     let hub_bg = hub.clone();
     let epoch_bg = epoch.clone();
 
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(trace.clone().scope(async move {
       let emit = |event: &str, data: serde_json::Value| hub_bg.publish(&sid_bg, &epoch_bg, event, data);
       // Producer body keeps its previous indentation so the diff stays reviewable.
       let produce = async {
@@ -1915,6 +1929,7 @@ async fn send_message_stream(
           )),
       };
 
+      trace.replied(permit.was_sent(), match &outcome { RunOutcome::Completed(o) => Some(&o.response), _ => None }, matches!(outcome, RunOutcome::Cancelled));
       // A request that was refused before it left is not recorded (#48).
       if permit.was_sent() {
           let reply = match &outcome {
@@ -1978,7 +1993,7 @@ async fn send_message_stream(
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
             RunOutcome::Failed(msg) => fail_run("error", msg),
       }
-    });
+    }));
     hub.set_abort(&session_id, &epoch, handle.abort_handle());
 
     let status = if hub.is_working(&session_id) { "working" } else { "idle" };
