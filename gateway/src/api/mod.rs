@@ -4053,7 +4053,25 @@ struct SendBotMessageReq {
     simulate_only: Option<bool>,
 }
 
+/// One turn of a bot, however it was started, with its state kept true.
 async fn execute_bot_turn(
+    state: &AppState,
+    bot: &crate::superbot::BotProfile,
+    user_text: &str,
+    simulate_only: bool,
+) -> Result<(String, String, f64, bool), (StatusCode, String)> {
+    use crate::durable::AgentLifecycleState::{Done, Idle};
+    let mut turn = BotTurn::start(state, &bot.id, &bot.name);
+    let out = run_bot_turn(state, bot, user_text, simulate_only).await;
+    match &out {
+        Ok((.., true)) => turn.end("done", Done, REPLY_CUT_OFF),
+        Ok(_) => turn.end("done", Done, "Replied cleanly"),
+        Err(_) => turn.end("idle", Idle, TURN_FAILED),
+    }
+    out
+}
+
+async fn run_bot_turn(
     state: &AppState,
     bot: &crate::superbot::BotProfile,
     user_text: &str,
@@ -4172,37 +4190,70 @@ async fn execute_bot_turn(
     Ok((gen.text, model_used, cost, gen.metrics.cut_off))
 }
 
-// Why a bot's turn produced no reply, as shown with its state. Fixed words:
-// none of the message is repeated.
+// What a bot's state says. Fixed words: none of the message is repeated.
+const WRITING_REPLY: &str = "Writing a reply.";
+const REPLY_CUT_OFF: &str = "The last reply was cut off: it reached the length limit.";
 const WAITING_FOR_OWNER: &str = "Waiting for you: type the password, code or payment detail yourself. The bot does not.";
 const TURN_FAILED: &str = "The last reply failed. Nothing is running.";
 const TURN_UNFINISHED: &str = "The last reply did not finish. Nothing is running.";
 const TURN_RESTARTED: &str = "TOOL was restarted while this was running. Nothing is running now.";
+
+/// The turns this gateway is running for one bot.
+#[derive(Default)]
+struct BotTurns {
+    running: usize,
+    /// One of them paused for the owner.
+    waiting: bool,
+}
+
+static BOT_TURNS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, BotTurns>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Held while the state is written too, so a turn that ends cannot write
+/// over one that starts.
+fn bot_turns() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, BotTurns>> {
+    BOT_TURNS.lock().unwrap_or_else(|held| held.into_inner())
+}
 
 /// The setting that says this gateway is running a turn for a bot.
 fn turn_key(bot_id: &str) -> String {
     format!("bot_turn:{bot_id}")
 }
 
+fn write_bot_state(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    status: &str,
+    lifecycle: crate::durable::AgentLifecycleState,
+    detail: &str,
+) {
+    let _ = state.superbot.update_bot_config(id, None, None, None, None, Some(status));
+    state.durable.update_lifecycle(id, Some(name), lifecycle, detail, None);
+}
+
+fn set_turn_mark(state: &AppState, id: &str, running: bool) {
+    let _ = state.db.set_setting(&turn_key(id), &serde_json::Value::Bool(running), false);
+}
+
 /// At start: a turn this gateway was running ended with it. A "working" that
 /// something outside set may still be true, and is left alone.
 pub(crate) fn settle_turns_cut_off_by_restart(state: &AppState) {
     for bot in state.superbot.list_bots().unwrap_or_default() {
-        let key = turn_key(&bot.id);
-        if !matches!(state.db.get_setting(&key), Ok(Some((serde_json::Value::Bool(true), _)))) {
+        if !matches!(state.db.get_setting(&turn_key(&bot.id)), Ok(Some((serde_json::Value::Bool(true), _)))) {
             continue;
         }
         if bot.status == "working" {
-            let mut turn = BotTurn { state: state.clone(), id: bot.id, name: bot.name, settled: false };
-            turn.end("idle", crate::durable::AgentLifecycleState::Idle, TURN_RESTARTED);
-        } else {
-            let _ = state.db.set_setting(&key, &serde_json::Value::Bool(false), false);
+            let idle = crate::durable::AgentLifecycleState::Idle;
+            write_bot_state(state, &bot.id, &bot.name, "idle", idle, TURN_RESTARTED);
         }
+        set_turn_mark(state, &bot.id, false);
     }
 }
 
 /// Held while a bot's turn runs. If it is dropped without an outcome (the
 /// request was given up, or the turn crashed), the bot is not left "working".
+/// With several turns at once, the last one to end writes the state.
 struct BotTurn {
     state: AppState,
     id: String,
@@ -4211,11 +4262,34 @@ struct BotTurn {
 }
 
 impl BotTurn {
+    fn start(state: &AppState, id: &str, name: &str) -> Self {
+        let mut turns = bot_turns();
+        turns.entry(id.to_string()).or_default().running += 1;
+        set_turn_mark(state, id, true);
+        let working = crate::durable::AgentLifecycleState::Working;
+        write_bot_state(state, id, name, "working", working, WRITING_REPLY);
+        Self { state: state.clone(), id: id.to_string(), name: name.to_string(), settled: false }
+    }
+
     fn end(&mut self, status: &str, lifecycle: crate::durable::AgentLifecycleState, detail: &str) {
         self.settled = true;
-        let _ = self.state.db.set_setting(&turn_key(&self.id), &serde_json::Value::Bool(false), false);
-        let _ = self.state.superbot.update_bot_config(&self.id, None, None, None, None, Some(status));
-        self.state.durable.update_lifecycle(&self.id, Some(&self.name), lifecycle, detail, None);
+        let mut turns = bot_turns();
+        let held = turns.entry(self.id.clone()).or_default();
+        held.running = held.running.saturating_sub(1);
+        held.waiting |= status == "blocked";
+        if held.running > 0 {
+            return;
+        }
+        let waiting = held.waiting;
+        turns.remove(&self.id);
+        let (status, lifecycle, detail) = if waiting {
+            ("blocked", crate::durable::AgentLifecycleState::Blocked, WAITING_FOR_OWNER)
+        } else {
+            (status, lifecycle, detail)
+        };
+        // The state first: a stop in between leaves the mark for the next start.
+        write_bot_state(&self.state, &self.id, &self.name, status, lifecycle, detail);
+        set_turn_mark(&self.state, &self.id, false);
     }
 }
 
@@ -4244,21 +4318,10 @@ async fn send_bot_message_handler(
     };
 
     let _ = state.superbot.append_message(&id, "user", "You", &req.content, None, None, None);
-    let _ = state.db.set_setting(&turn_key(&id), &serde_json::Value::Bool(true), false);
-    let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("working"));
-    state.durable.update_lifecycle(
-        &id,
-        Some(&bot.name),
-        crate::durable::AgentLifecycleState::Working,
-        &format!("Handling: {}", req.content.chars().take(60).collect::<String>()),
-        None,
-    );
-    let mut turn = BotTurn { state: state.clone(), id: id.clone(), name: bot.name.clone(), settled: false };
-
     // Check Optimus action reversibility guardrail
     let action_class = crate::harness_engine::classify_action_reversibility(&req.content);
     if action_class == crate::harness_engine::ActionReversibility::OwnerOnlySecret {
-        turn.end("blocked", crate::durable::AgentLifecycleState::Blocked, WAITING_FOR_OWNER);
+        BotTurn::start(&state, &id, &bot.name).end("blocked", crate::durable::AgentLifecycleState::Blocked, WAITING_FOR_OWNER);
         let msg = state
             .superbot
             .append_message(
@@ -4276,7 +4339,6 @@ async fn send_bot_message_handler(
 
     match execute_bot_turn(&state, &bot, &req.content, req.simulate_only.unwrap_or(false)).await {
         Ok((reply_text, model_used, cost, cut_off)) => {
-            turn.end("done", crate::durable::AgentLifecycleState::Done, "Replied cleanly");
             let msg = state
                 .superbot
                 .append_message(
@@ -4291,10 +4353,7 @@ async fn send_bot_message_handler(
                 .ok();
             (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost, "cut_off": cut_off }))).into_response()
         }
-        Err((status, e)) => {
-            turn.end("idle", crate::durable::AgentLifecycleState::Idle, TURN_FAILED);
-            (status, Json(serde_json::json!({ "error": e }))).into_response()
-        }
+        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
 

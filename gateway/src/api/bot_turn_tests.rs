@@ -66,7 +66,8 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
 }
 
 /// A bot whose model is a loopback mock that answers `status` to every chat
-/// request, or never answers (`None`). The receiver hears each request.
+/// request (200: with a reply the length limit cut off), or never answers
+/// (`None`). The receiver hears each request.
 async fn bot(e: &Env, model: &str, status: Option<u16>) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -80,7 +81,11 @@ async fn bot(e: &Env, model: &str, status: Option<u16>) -> (String, tokio::sync:
             let _ = heard.send(());
             match status {
                 Some(code) => {
-                    let reply = format!("HTTP/1.1 {code} Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                    let body = match code {
+                        200 => r#"{"choices":[{"message":{"content":"Part"},"finish_reason":"length"}]}"#,
+                        _ => "{}",
+                    };
+                    let reply = format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     let _ = sock.write_all(reply.as_bytes()).await;
                 }
                 None => held.push(sock),
@@ -136,24 +141,100 @@ async fn an_empty_agent_list_is_shown_as_empty() {
 }
 
 #[tokio::test]
-async fn a_long_message_is_cut_by_characters() {
-    // A character that lies across byte 60: accented, emoji, combined.
-    let cases = [
-        ("bot-turn-accent", format!("{}é and more", "a".repeat(59))),
-        ("bot-turn-emoji", format!("{}🙂 and more", "a".repeat(58))),
-        ("bot-turn-combined", format!("{}e\u{301} and more", "a".repeat(59))),
-    ];
-    for (model, content) in cases {
+async fn no_text_of_the_message_is_in_the_state() {
+    let e = env();
+    let (id, mut heard) = bot(&e, "bot-turn-words", None).await;
+    let uri = format!("/api/bots/{id}/messages");
+    let turn = tokio::spawn(e.app.clone().oneshot(request("POST", &uri, Some(json!({ "content": "PRIVATEWORDS 🙂" })))));
+    tokio::time::timeout(Duration::from_secs(20), heard.recv()).await.expect("the turn reaches the model");
+    assert_eq!(shown(&e, &id).await, ("working".into(), WRITING_REPLY.into(), "working".into()));
+    turn.abort();
+}
+
+fn marked(e: &Env, id: &str) -> bool {
+    matches!(e.state.db.get_setting(&turn_key(id)), Ok(Some((Value::Bool(true), _))))
+}
+
+#[tokio::test]
+async fn two_turns_at_once_are_working_until_the_last_one_ends() {
+    for (model, first_to_go) in [("bot-turn-two-a", 0), ("bot-turn-two-b", 1)] {
         let e = env();
         let (id, mut heard) = bot(&e, model, None).await;
         let uri = format!("/api/bots/{id}/messages");
-        let turn = tokio::spawn(e.app.clone().oneshot(request("POST", &uri, Some(json!({ "content": content })))));
-        tokio::time::timeout(Duration::from_secs(20), heard.recv()).await.expect("the turn reaches the model");
-        let (state, detail, status) = shown(&e, &id).await;
-        assert_eq!((state.as_str(), status.as_str()), ("working", "working"));
-        assert_eq!(detail, format!("Handling: {}", content.chars().take(60).collect::<String>()));
-        turn.abort();
+        let mut turns = Vec::new();
+        for text in ["one", "two"] {
+            turns.push(tokio::spawn(e.app.clone().oneshot(request("POST", &uri, Some(json!({ "content": text }))))));
+            tokio::time::timeout(Duration::from_secs(20), heard.recv()).await.expect("the turn reaches the model");
+        }
+        let first = turns.remove(first_to_go);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(shown(&e, &id).await, ("working".into(), WRITING_REPLY.into(), "working".into()), "{model}");
+        assert!(marked(&e, &id), "{model}");
+
+        let last = turns.remove(0);
+        last.abort();
+        assert!(last.await.unwrap_err().is_cancelled());
+        assert_eq!(shown(&e, &id).await, ("idle".into(), TURN_UNFINISHED.into(), "idle".into()), "{model}");
+        assert!(!marked(&e, &id), "{model}");
     }
+}
+
+#[tokio::test]
+async fn a_pause_during_another_turn_shows_once_that_turn_ends() {
+    let e = env();
+    let (id, mut heard) = bot(&e, "bot-turn-pause-two", None).await;
+    let uri = format!("/api/bots/{id}/messages");
+    let turn = tokio::spawn(e.app.clone().oneshot(request("POST", &uri, Some(json!({ "content": "hello" })))));
+    tokio::time::timeout(Duration::from_secs(20), heard.recv()).await.expect("the turn reaches the model");
+    call(&e.app, "POST", &uri, Some(json!({ "content": "Log in with password hunter2" }))).await;
+    assert_eq!(shown(&e, &id).await.0, "working");
+    turn.abort();
+    let _ = turn.await;
+    assert_eq!(shown(&e, &id).await, ("blocked".into(), WAITING_FOR_OWNER.into(), "blocked".into()));
+}
+
+#[tokio::test]
+async fn a_delegated_task_is_shown_on_the_bot_that_runs_it() {
+    let e = env();
+    let (from, _) = bot(&e, "bot-turn-sender", None).await;
+    let (to, mut heard) = bot(&e, "bot-turn-delegated", None).await;
+    let uri = format!("/api/bots/{from}/delegate");
+    let body = json!({ "target_bot_id": to, "task": "PRIVATEWORDS" });
+    let turn = tokio::spawn(e.app.clone().oneshot(request("POST", &uri, Some(body))));
+    tokio::time::timeout(Duration::from_secs(20), heard.recv()).await.expect("the task reaches the model");
+    assert_eq!(shown(&e, &to).await, ("working".into(), WRITING_REPLY.into(), "working".into()));
+    turn.abort();
+    let _ = turn.await;
+    assert_eq!(shown(&e, &to).await, ("idle".into(), TURN_UNFINISHED.into(), "idle".into()));
+}
+
+#[tokio::test]
+async fn a_channel_mention_is_shown_on_the_bot_it_names() {
+    let e = env();
+    let (id, _heard) = bot(&e, "bot-turn-mention", None).await;
+    let (status, channel) = call(
+        &e.app,
+        "POST",
+        "/api/channels",
+        Some(json!({ "name": "room", "topic": "t", "owner_bot_id": id, "member_bot_ids": [id] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let uri = format!("/api/channels/{}/messages", channel["id"].as_str().unwrap());
+    let body = json!({ "content": format!("@{id} hello"), "simulate_only": true });
+    let (status, posted) = call(&e.app, "POST", &uri, Some(body)).await;
+    assert_eq!((status, &posted["mentioned_bots_dispatched"]), (StatusCode::CREATED, &json!(1)), "{posted}");
+    assert_eq!(shown(&e, &id).await, ("done".into(), "Replied cleanly".into(), "done".into()));
+}
+
+#[tokio::test]
+async fn a_reply_that_was_cut_off_says_so() {
+    let e = env();
+    let (id, _heard) = bot(&e, "bot-turn-cut", Some(200)).await;
+    let (status, reply) = call(&e.app, "POST", &format!("/api/bots/{id}/messages"), Some(json!({ "content": "hello" }))).await;
+    assert_eq!((status, &reply["cut_off"]), (StatusCode::OK, &json!(true)), "{reply}");
+    assert_eq!(shown(&e, &id).await, ("done".into(), REPLY_CUT_OFF.into(), "done".into()));
 }
 
 #[tokio::test]
@@ -212,7 +293,7 @@ async fn a_turn_given_up_on_is_not_left_working() {
 async fn a_turn_that_crashes_is_not_left_working() {
     let e = env();
     let (id, _heard) = bot(&e, "bot-turn-crash", None).await;
-    let held = BotTurn { state: e.state.clone(), id: id.clone(), name: "Helper".into(), settled: false };
+    let held = BotTurn::start(&e.state, &id, "Helper");
     let crashed = tokio::spawn(async move {
         let _held = held;
         panic!("made-up crash");
