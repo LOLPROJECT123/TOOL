@@ -205,6 +205,8 @@ struct Computer<'a> {
     path: Vec<PathBuf>,
     /// The folders Git for Windows' installer recorded in the registry.
     installed: Vec<PathBuf>,
+    /// The home folders: the same ones `~` stands for in a setting.
+    homes: Vec<PathBuf>,
 }
 
 /// The settings files of the owner and of every git found in a usual place.
@@ -216,6 +218,7 @@ fn outer_settings_files(workspace: &Path) -> Result<Vec<PathBuf>, String> {
         var: &var,
         path: var("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default(),
         installed: installed_git(),
+        homes: home_folders(),
     };
     let ws = canonical(workspace).map_err(|e| format!("the workspace could not be read: {}", e))?;
     windows_settings_files(&computer, &ws)
@@ -249,17 +252,17 @@ fn windows_homes(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBu
 #[cfg(windows)]
 fn windows_settings_files(computer: &Computer, ws: &Path) -> Result<Vec<PathBuf>, String> {
     let var = |k: &str| (computer.var)(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let homes = windows_homes(computer.var);
+    let homes = &computer.homes;
     let mut files = Vec::new();
     files.extend(var("GIT_CONFIG_GLOBAL"));
     files.extend(var("GIT_CONFIG_SYSTEM"));
     files.extend(var("XDG_CONFIG_HOME").map(|x| x.join("git").join("config")));
-    for home in &homes {
+    for home in homes {
         files.push(home.join(".gitconfig"));
         files.push(home.join(".config").join("git").join("config"));
     }
     files.extend(var("ProgramData").map(|p| p.join("Git").join("config")));
-    for root in install_roots(computer, &homes)? {
+    for root in install_roots(computer, homes)? {
         files.extend(system_files(&root));
     }
     // A project must not be able to steer commands through `PATH`.
@@ -278,9 +281,14 @@ fn windows_settings_files(computer: &Computer, ws: &Path) -> Result<Vec<PathBuf>
     Ok(files)
 }
 
+/// The folders of an installation that hold the programs of one platform.
 #[cfg(windows)]
-fn system_files(root: &Path) -> [PathBuf; 2] {
-    [root.join("etc").join("gitconfig"), root.join("mingw64").join("etc").join("gitconfig")]
+const PLATFORMS: [&str; 5] = ["mingw64", "mingw32", "clangarm64", "ucrt64", "clang64"];
+
+#[cfg(windows)]
+fn system_files(root: &Path) -> Vec<PathBuf> {
+    let prefixes = std::iter::once(root.to_path_buf()).chain(PLATFORMS.iter().map(|p| root.join(p)));
+    prefixes.map(|p| p.join("etc").join("gitconfig")).collect()
 }
 
 /// The usual places of an installation. Only named folders are listed.
@@ -354,7 +362,7 @@ fn path_roots(path: &[PathBuf], inside: &dyn Fn(&Path) -> bool) -> Result<Vec<Pa
         }
         let Some(mut root) = folder.parent() else { continue };
         let platform = |p: &Path| {
-            p.file_name().is_some_and(|n| ["mingw64", "mingw32", "clangarm64", "usr"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+            p.file_name().is_some_and(|n| PLATFORMS.iter().chain(&["usr"]).any(|k| n.eq_ignore_ascii_case(k)))
         };
         if platform(root) {
             root = root.parent().unwrap_or(root);
@@ -677,9 +685,9 @@ impl Scan {
                 // A repository without a working folder runs hooks in itself.
                 trees.insert(g.clone());
             }
-            for value in &hooks_paths {
+            for (value, file) in &hooks_paths {
                 for tree in &trees {
-                    self.hooks_path(tree, value)?;
+                    self.hooks_path(tree, value, file)?;
                 }
             }
         }
@@ -692,7 +700,13 @@ impl Scan {
     fn hooks_from_outside(&mut self, outer: &[PathBuf]) -> Result<(), String> {
         let mut shared = Found::default();
         for file in outer {
-            self.read_settings(file, 0, &mut shared)?;
+            self.no_links(file).map_err(|a| format!("{} is a link", a.display()))?;
+            let mut file = file.clone();
+            if self.would_be_inside(&file) {
+                file = canonical(&file).map_err(|e| format!("the settings file {} could not be read: {}", file.display(), e))?;
+                self.freeze_file(&file)?;
+            }
+            self.read_settings(&file, 0, &mut shared)?;
         }
         let mut trees: BTreeSet<PathBuf> = self.trees.values().flatten().cloned().collect();
         let above: Vec<PathBuf> = self.ws.ancestors().skip(1).map(Path::to_path_buf).collect();
@@ -717,19 +731,19 @@ impl Scan {
             for file in [common.join("config"), git_dir.join("config.worktree")] {
                 self.read_settings(&file, 0, &mut found)?;
             }
-            for value in &found.hooks_paths {
-                self.hooks_path(&tree, value)?;
+            for (value, file) in &found.hooks_paths {
+                self.hooks_path(&tree, value, file)?;
             }
             trees.insert(tree);
         }
-        for value in &shared.hooks_paths {
+        for (value, file) in &shared.hooks_paths {
             // With `~` in front it is absolute, whichever home it stands for.
-            let absolute = expand_home(value, &self.homes)?.iter().all(|p| Path::new(p).is_absolute());
-            if absolute {
-                self.hooks_path(&self.ws.clone(), value)?;
+            let expanded = expand_home(value, &self.homes).map_err(|e| in_file(e, file))?;
+            if expanded.iter().all(|p| Path::new(p).is_absolute()) {
+                self.hooks_path(&self.ws.clone(), value, file)?;
             } else {
                 for tree in &trees {
-                    self.hooks_path(tree, value)?;
+                    self.hooks_path(tree, value, file)?;
                 }
             }
         }
@@ -747,14 +761,14 @@ impl Scan {
         // Some editors start a file with a byte order mark; git accepts it.
         let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
         let s = parse_settings(text).ok_or_else(|| format!("{} could not be understood", file.display()))?;
-        found.hooks_paths.extend(s.hooks_path);
+        found.hooks_paths.extend(s.hooks_path.map(|value| (value, file.to_path_buf())));
         found.worktree = found.worktree.take().or(s.worktree);
         let folder = file.parent().unwrap_or(file);
         for include in &s.includes {
             if level == MAX_INCLUDE_LEVELS {
                 return Err(format!("{} includes too many levels of settings files", file.display()));
             }
-            for expanded in expand_home(include, &self.homes)? {
+            for expanded in expand_home(include, &self.homes).map_err(|e| in_file(e, file))? {
                 let mut target = normalize(folder, &expanded)?;
                 self.no_links(&target).map_err(|a| format!("{} is a link", a.display()))?;
                 if self.would_be_inside(&target) {
@@ -768,12 +782,12 @@ impl Scan {
         Ok(())
     }
 
-    fn hooks_path(&mut self, tree: &Path, value: &str) -> Result<(), String> {
+    fn hooks_path(&mut self, tree: &Path, value: &str, file: &Path) -> Result<(), String> {
         // The usual ways to say "no hooks".
         if value == "/dev/null" || (cfg!(windows) && value.eq_ignore_ascii_case("nul")) {
             return Ok(());
         }
-        for expanded in expand_home(value, &self.homes)? {
+        for expanded in expand_home(value, &self.homes).map_err(|e| in_file(e, file))? {
             self.hooks_folder(normalize(tree, &expanded)?)?;
         }
         Ok(())
@@ -990,7 +1004,8 @@ fn local_form(text: &Path) -> Result<PathBuf, &'static str> {
 #[derive(Default)]
 struct Found {
     seen: BTreeSet<PathBuf>,
-    hooks_paths: Vec<String>,
+    /// Each value, with the file that has it.
+    hooks_paths: Vec<(String, PathBuf)>,
     worktree: Option<String>,
 }
 
@@ -1036,6 +1051,24 @@ fn normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
         }
     }
     Ok(super::strip_verbatim_prefix(&out))
+}
+
+/// The longest file name a message about a setting shows.
+const SHOWN_NAME: usize = 120;
+
+/// A file's name for a message: no control characters, and only its end when
+/// it is long.
+fn shown_name(file: &Path) -> String {
+    let name: Vec<char> = file.display().to_string().chars().filter(|c| !c.is_control()).collect();
+    match name.len().checked_sub(SHOWN_NAME) {
+        Some(cut) if cut > 0 => format!("...{}", name[cut..].iter().collect::<String>()),
+        _ => name.into_iter().collect(),
+    }
+}
+
+/// Says which settings file a message is about.
+fn in_file(message: String, file: &Path) -> String {
+    format!("{message} (in {})", shown_name(file))
 }
 
 /// The paths a setting can stand for: one, or one for each home folder.
@@ -1493,6 +1526,54 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_settings_file_of_the_owner_in_the_workspace_is_kept() {
+        let (t, ws) = workspace();
+        git_dir(&ws.join(".git"), "");
+        write(&ws.join("mine"), "[core]\n\thooksPath = h-direct\n");
+        write(&ws.join("set/config"), "[core]\n\thooksPath = h-linked\n");
+        let base = canonical(t.path()).unwrap();
+        folder_link(&base.join("linked"), &ws.join("set"));
+        let outside = base.join("outside");
+        write(&outside, "[core]\n\thooksPath = h-outside\n");
+        let outer = [ws.join("mine"), base.join("linked/config"), outside];
+        let map = scan_with(&ws, 100, &outer).unwrap();
+        assert_eq!(rel(&map, &map.files), [".git/config", "mine", "set/config"]);
+        assert_eq!(rel(&map, &map.hooks_dirs), [".git/hooks", "h-direct", "h-linked", "h-outside"]);
+
+        // A settings file that is itself a link into the workspace.
+        let link = base.join("file-link");
+        if file_link(&link, "ws/mine") {
+            let map = scan_with(&ws, 100, &[link]).unwrap();
+            assert_eq!(rel(&map, &map.files), [".git/config", "mine"]);
+        }
+    }
+
+    #[test]
+    fn a_message_about_a_setting_names_its_file_and_not_what_is_in_it() {
+        let (t, ws) = workspace();
+        git_dir(&ws.join(".git"), "");
+        let file = canonical(t.path()).unwrap().join("owners");
+        for (text, said) in [
+            ("[core]\n\thooksPath = ~somebody/h\n", "names another user's folder"),
+            ("[include]\n\tpath = ~somebody/h\n", "names another user's folder"),
+            ("[include]\n\tpath = %(prefix)/h\n", "could not be understood"),
+        ] {
+            write(&file, text);
+            let message = scan_with(&ws, 100, std::slice::from_ref(&file)).unwrap_err();
+            assert!(message.contains(said) && message.contains("owners"), "{message}");
+            assert!(!message.contains("somebody") && !message.contains("prefix"), "{message}");
+        }
+        git_dir(&ws.join(".git"), "[core]\n\thooksPath = ~somebody/h\n");
+        let message = scan_with(&ws, 100, &[]).unwrap_err();
+        assert!(message.contains("another user") && message.contains("config"), "{message}");
+
+        let long = PathBuf::from(format!("{}\u{7}\n/end", "a".repeat(300)));
+        let name = shown_name(&long);
+        assert!(!name.chars().any(char::is_control), "{name:?}");
+        assert!(name.starts_with("...") && name.ends_with("a/end") && name.len() == SHOWN_NAME + 3, "{name}");
+    }
+
+    #[test]
     fn a_link_named_git_is_an_error() {
         let (t, ws) = workspace();
         let other = t.path().join("other");
@@ -1726,7 +1807,8 @@ pub(super) mod tests {
     #[cfg(windows)]
     fn computer_files(vars: &[(&str, &Path)], path: &[PathBuf], installed: &[PathBuf], ws: &Path) -> Result<Vec<PathBuf>, String> {
         let var = |k: &str| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.as_os_str().to_os_string());
-        windows_settings_files(&Computer { var: &var, path: path.to_vec(), installed: installed.to_vec() }, ws)
+        let homes = windows_homes(&var);
+        windows_settings_files(&Computer { var: &var, path: path.to_vec(), installed: installed.to_vec(), homes }, ws)
     }
 
     /// A settings file that names its own hooks folder.
@@ -1743,6 +1825,7 @@ pub(super) mod tests {
         let at = |p: &str| base.join(p);
         let [home, pf, pf86, pfw, data, local, scoop, shared_scoop, xdg, registry, on_path, on_path64] =
             ["home", "pf", "pf86", "pfw", "data", "local", "scoop", "shared-scoop", "xdg", "registry", "on-path", "on-path64"].map(at);
+        let [on_ucrt, on_clang] = ["on-ucrt", "on-clang"].map(at);
         let studio = r"Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git";
         let system = r"etc\gitconfig";
         let files = [
@@ -1765,12 +1848,20 @@ pub(super) mod tests {
             ("registry", registry.join(system)),
             ("path", on_path.join(system)),
             ("path-mingw", on_path64.join(system)),
+            ("path-ucrt", on_ucrt.join(system)),
+            ("path-ucrt-own", on_ucrt.join("ucrt64").join(system)),
+            ("path-clang", on_clang.join(system)),
+            ("mingw32", registry.join("mingw32").join(system)),
+            ("clangarm64", registry.join("clangarm64").join(system)),
+            ("clang64", registry.join("clang64").join(system)),
         ];
         for (name, file) in &files {
             names_hooks(file.clone(), &format!("h-{name}"));
         }
         write(&on_path.join(r"cmd\git.exe"), "");
         write(&on_path64.join(r"mingw64\bin\git.exe"), "");
+        write(&on_ucrt.join(r"ucrt64\bin\git.exe"), "");
+        write(&on_clang.join(r"clang64\bin\git.exe"), "");
         let [global, system_var] = [at("global-var"), at("system-var")];
         let vars: [(&str, &Path); 10] = [
             ("GIT_CONFIG_GLOBAL", &global),
@@ -1787,7 +1878,7 @@ pub(super) mod tests {
         let vars: Vec<(&str, &Path)> = vars.into_iter().chain([("SCOOP_GLOBAL", shared_scoop.as_path())]).collect();
         let found = computer_files(
             &vars,
-            &[on_path.join("cmd"), on_path64.join(r"mingw64\bin")],
+            &[on_path.join("cmd"), on_path64.join(r"mingw64\bin"), on_ucrt.join(r"ucrt64\bin"), on_clang.join(r"clang64\bin")],
             std::slice::from_ref(&registry),
             &ws,
         )
@@ -1872,6 +1963,12 @@ pub(super) mod tests {
         kept.sort();
         assert_eq!(kept, [".git/hooks", "h-drive", "h-profile"]);
 
+        // The files are looked for in the same homes `~` stands for.
+        let extra = base.join("extra");
+        names_hooks(extra.join(".gitconfig"), "h-extra");
+        let computer = Computer { var: &|_| None, path: vec![], installed: vec![], homes: vec![extra.clone()] };
+        assert_eq!(windows_settings_files(&computer, &ws).unwrap(), [extra.join(".gitconfig")]);
+
         // `~` in a setting stands for each home.
         let outer = base.join("outer");
         names_hooks(outer.clone(), "~/mine");
@@ -1904,7 +2001,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn settings_reader_follows_the_format() {        let s = |t: &str| parse_settings(t.as_bytes());
+    fn settings_reader_follows_the_format() {
+        let s = |t: &str| parse_settings(t.as_bytes());
         assert_eq!(s("[core] hooksPath = a\n").unwrap().hooks_path.as_deref(), Some("a"));
         assert_eq!(s("[Core]\r\n  HOOKSPATH = \"a # b\" ; c\r\n").unwrap().hooks_path.as_deref(), Some("a # b"));
         assert_eq!(s("[core]\n\thooksPath = a\\\nb\n").unwrap().hooks_path.as_deref(), Some("ab"));

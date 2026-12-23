@@ -65,8 +65,10 @@ A command is not started when:
 - a git folder, a hooks folder or a folder above one is a link;
 - a hook, a settings file or the `index` has a second name (a hard link)
   elsewhere, or something directly in a git folder is a link;
-- a settings file that git includes lies in the work tree (move it into `.git`
-  or out of the project);
+- a settings file of yours, or one that git includes, lies in the work tree
+  (move it into `.git` or out of the project);
+- a git settings file of yours or of an installed git cannot be read or
+  understood;
 - something in a git folder has a permission of its own that lets sandboxed
   programs change it;
 - a git folder holds more than 20,000 files besides its objects (Git LFS
@@ -85,8 +87,13 @@ A command is not started when:
 
 The message says which and why.
 
-Git settings are read from every usual place Git for Windows is installed, and
-from each git on `PATH`, so a `core.hooksPath` set in any of them counts.
+Git settings are read from your own settings files, from the usual places Git
+for Windows is installed, and from each git on `PATH` as TOOL was started, so a
+`core.hooksPath` set in any of them counts. A git somewhere else is not looked
+at (a portable copy that is not on `PATH`, a git on a network drive, git inside
+WSL, Cygwin or MSYS2), so a `core.hooksPath` set only there does not count. If
+your home folder is on a network drive, each command waits until that drive has
+answered.
 
 If `core.hooksPath` names a folder in the workspace that does not exist, TOOL
 makes it, empty, so that a command cannot.
