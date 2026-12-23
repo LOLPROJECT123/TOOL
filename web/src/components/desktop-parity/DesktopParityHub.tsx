@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import { getDesktopParityRegistry } from './discover.ts';
+import { loadDesktopParityRegistry } from './discover.ts';
 import {
   filterParitySlots,
   nextNavIndex,
@@ -16,6 +16,7 @@ import {
   resolveInitialSlotId,
   summarizeAvailability,
   type MobileEntry,
+  type ParityRegistry,
   type ParitySlot,
   type Recent,
 } from './registry.ts';
@@ -26,8 +27,6 @@ export interface DesktopParityHubProps {
   initialScreenId?: string;
   /** Optional callback to return to the main desktop chat view. */
   onClose?: () => void;
-  /** Optional callback to switch to a native desktop tab (e.g. 'agent', 'code', 'settings'). */
-  onOpenDesktopTab?: (tab: string) => void;
   /** Optional override for tests or custom embedding. */
   slots?: ParitySlot[];
   /** Optional registry discovery problems to display quietly. */
@@ -205,7 +204,7 @@ function RecentsPanel({ entry, onPick, onRetry, onClose }: RecentsPanelProps) {
 
 /**
  * Self-contained desktop/web parity view that auto-discovers and mounts
- * mobile `entry.tsx` screen modules without duplicating screen logic.
+ * allowlisted mobile `entry.tsx` screen modules without duplicating screen logic.
  */
 export function DesktopParityHub({
   initialScreenId,
@@ -213,12 +212,26 @@ export function DesktopParityHub({
   slots: slotsProp,
   problems: problemsProp,
 }: DesktopParityHubProps) {
-  const registry = useMemo(() => {
+  const [loadedRegistry, setLoadedRegistry] = useState<ParityRegistry | null>(null);
+
+  useEffect(() => {
+    if (slotsProp) return;
+    let stale = false;
+    void loadDesktopParityRegistry().then((result) => {
+      if (!stale) setLoadedRegistry(result);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [slotsProp]);
+
+  const loading = !slotsProp && loadedRegistry === null;
+  const registry = useMemo<ParityRegistry>(() => {
     if (slotsProp) {
       return { slots: slotsProp, problems: problemsProp ?? [] };
     }
-    return getDesktopParityRegistry();
-  }, [slotsProp, problemsProp]);
+    return loadedRegistry ?? { slots: [], problems: [] };
+  }, [slotsProp, problemsProp, loadedRegistry]);
 
   const { slots, problems } = registry;
   const [selection, setSelection] = useState<{
@@ -226,7 +239,7 @@ export function DesktopParityHub({
     id: string;
   }>(() => ({
     initialScreenId,
-    id: resolveInitialSlotId(slots, initialScreenId),
+    id: slotsProp ? resolveInitialSlotId(slotsProp, initialScreenId) : '',
   }));
   const [filterQuery, setFilterQuery] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -236,11 +249,14 @@ export function DesktopParityHub({
 
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const drawerToggleRef = useRef<HTMLButtonElement | null>(null);
+  const recentsAnchorRef = useRef<HTMLDivElement | null>(null);
   const recentsButtonRef = useRef<HTMLButtonElement | null>(null);
   const paneTitleRef = useRef<HTMLHeadingElement | null>(null);
 
   const activeId =
-    selection.initialScreenId === initialScreenId
+    selection.initialScreenId === initialScreenId &&
+    selection.id &&
+    slots.some((slot) => slot.id === selection.id)
       ? selection.id
       : resolveInitialSlotId(slots, initialScreenId);
 
@@ -258,6 +274,22 @@ export function DesktopParityHub({
   const activeEntry = activeSlot?.entry ?? null;
   const activeItemId = activeSlot ? (selectedItems[activeSlot.id] ?? null) : null;
   const recentsOpen = activeSlot !== null && recentsOpenFor === activeSlot.id;
+
+  useEffect(() => {
+    if (!recentsOpen) return;
+    const handleOutside = (event: PointerEvent | MouseEvent) => {
+      const anchor = recentsAnchorRef.current;
+      if (anchor && event.target instanceof Node && !anchor.contains(event.target)) {
+        setRecentsOpenFor(null);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    document.addEventListener('mousedown', handleOutside);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutside);
+      document.removeEventListener('mousedown', handleOutside);
+    };
+  }, [recentsOpen]);
 
   const focusDrawerToggle = () => {
     requestAnimationFrame(() => {
@@ -302,7 +334,7 @@ export function DesktopParityHub({
     navRefs.current[nextIndex]?.focus();
   };
 
-  const handleRailKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+  const handleShellKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape' && drawerOpen) {
       event.preventDefault();
       closeDrawer(true);
@@ -323,7 +355,7 @@ export function DesktopParityHub({
   const ActiveComponent = activeEntry?.Component ?? null;
 
   return (
-    <section className="dph-shell" aria-label="More screens">
+    <div className="dph-shell" onKeyDown={handleShellKeyDown}>
       <div className="dph-mobile-bar">
         <button
           ref={drawerToggleRef}
@@ -352,14 +384,13 @@ export function DesktopParityHub({
       <nav
         id="dph-rail-panel"
         className={`dph-rail${drawerOpen ? ' is-open' : ''}`}
-        aria-label="More screens"
-        onKeyDown={handleRailKeyDown}
+        aria-label="More screens navigation"
       >
         <div className="dph-rail-header">
           <div className="dph-rail-heading">
             <h2 className="dph-rail-title">More screens</h2>
             <p className="dph-summary" aria-live="polite">
-              {availability.label}
+              {loading ? 'Loading…' : availability.label}
             </p>
           </div>
           {onClose && (
@@ -392,7 +423,11 @@ export function DesktopParityHub({
           />
         </div>
 
-        {visibleSlots.length === 0 ? (
+        {loading ? (
+          <div className="dph-loading" role="status">
+            Loading…
+          </div>
+        ) : visibleSlots.length === 0 ? (
           <div className="dph-empty-filter" role="status">
             <p className="dph-state-body">No matching screens.</p>
             <button
@@ -448,8 +483,17 @@ export function DesktopParityHub({
         )}
       </nav>
 
-      <section className="dph-pane" aria-label="More screens">
-        {activeSlot ? (
+      <section
+        className="dph-pane"
+        aria-label={activeSlot ? activeSlot.title : 'More screens'}
+      >
+        {loading ? (
+          <div className="dph-pane-inner">
+            <div className="dph-loading" role="status">
+              Loading…
+            </div>
+          </div>
+        ) : activeSlot ? (
           <div className="dph-pane-inner">
             <header className="dph-pane-header">
               <div className="dph-pane-heading">
@@ -463,7 +507,7 @@ export function DesktopParityHub({
               </div>
 
               {activeEntry?.recents && (
-                <div className="dph-recents-anchor">
+                <div ref={recentsAnchorRef} className="dph-recents-anchor">
                   <button
                     ref={recentsButtonRef}
                     type="button"
@@ -477,6 +521,7 @@ export function DesktopParityHub({
                     onKeyDown={(event) => {
                       if (event.key === 'Escape' && recentsOpen) {
                         event.preventDefault();
+                        event.stopPropagation();
                         closeRecents(true);
                       }
                     }}
@@ -529,6 +574,6 @@ export function DesktopParityHub({
           </div>
         )}
       </section>
-    </section>
+    </div>
   );
 }

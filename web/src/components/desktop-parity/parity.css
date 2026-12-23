@@ -187,11 +187,16 @@
 }
 
 .dph-pane {
+  --m-on-accent: #ffffff;
   display: flex;
   flex-direction: column;
   min-width: 0;
   padding: 1.5rem 2rem;
   background: var(--bg-app);
+}
+
+[data-theme='dark'] .dph-pane {
+  --m-on-accent: #131314;
 }
 
 .dph-pane-inner {
@@ -493,8 +498,90 @@
 .dph-pane .m-strong {
   background: var(--accent);
   border-color: var(--accent);
-  color: #ffffff;
+  color: var(--m-on-accent);
   font-weight: 600;
+}
+
+.dph-pane .m-pill.m-strong:hover,
+.dph-pane .m-strong:hover {
+  background: var(--accent-hover, var(--accent));
+  border-color: var(--accent-hover, var(--accent));
+  color: var(--m-on-accent);
+}
+
+.dph-pane .m-switch {
+  display: flex;
+  margin: 0 auto;
+  padding: 2px;
+  border-radius: 999rem;
+  background: var(--bg-surface-subtle);
+}
+
+.dph-pane .m-switch button {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 999rem;
+  padding: 0 0.75rem;
+  min-height: 2.25rem;
+}
+
+.dph-pane .m-switch button[aria-pressed='true'] {
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+.dph-pane .m-model {
+  max-width: 100%;
+}
+
+.dph-pane .m-model span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dph-pane .m-subhead {
+  color: var(--text-secondary);
+  margin: 1.25rem 0 0.5rem;
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+
+.dph-pane .m-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+  border-radius: 1.25rem;
+  background: var(--bg-surface-subtle);
+}
+
+.dph-pane .m-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.dph-pane .m-dock {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0.25rem 0 0.5rem;
+}
+
+.dph-pane .m-dock > .m-problem {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .dph-pane .m-text-button {
@@ -650,7 +737,12 @@
   border: none;
   border-radius: 999rem;
   background: var(--accent);
-  color: #ffffff;
+  color: var(--m-on-accent);
+}
+
+.dph-pane .m-round:hover {
+  background: var(--accent-hover, var(--accent));
+  color: var(--m-on-accent);
 }
 
 .dph-pane .m-grid {
@@ -689,6 +781,7 @@
   max-height: 85dvh;
   margin: auto;
   padding: 0;
+  overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 1rem;
   background: var(--bg-surface);
@@ -704,6 +797,8 @@
   display: flex;
   flex-direction: column;
   max-height: 85dvh;
+  min-height: 0;
+  overflow: hidden;
   padding: 0.875rem 1rem;
 }
 

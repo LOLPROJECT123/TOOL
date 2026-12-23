@@ -24,14 +24,29 @@ export interface ParitySlot extends CanonicalSlotDef {
 }
 
 /**
- * Screens already provided as native desktop tabs (`agent`, `code`, `settings`).
- * Phone `settings` is excluded from mounting inside desktop because it refers
- * to mobile-only UI ("Change it on Home, under the privacy button").
+ * Explicit allowlist of mobile screen ids approved to mount inside the
+ * desktop/web parity hub. Phone-only screens (`agent`, `os-integration`,
+ * `voice`, `settings`, `projects`, and any future phone-only screen) are
+ * intentionally excluded by default.
  */
-export const EXCLUDED_MOBILE_IDS: ReadonlySet<string> = new Set(['settings']);
+export const DESKTOP_ALLOWED_IDS: readonly string[] = [
+  'temp-chat',
+  'images',
+  'library',
+  'artifacts',
+  'scheduled',
+  'plugins',
+] as const;
 
-/** Canonical 8 desktop parity slots (mobile-extra screens, not desktop-native tabs). */
+const DESKTOP_ALLOWED_ID_SET: ReadonlySet<string> = new Set(DESKTOP_ALLOWED_IDS);
+
+/** Canonical desktop parity slots matching `DESKTOP_ALLOWED_IDS`. */
 export const CANONICAL_SLOTS: readonly CanonicalSlotDef[] = [
+  {
+    id: 'temp-chat',
+    title: 'Temporary chat',
+    icon: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4V6Z',
+  },
   {
     id: 'images',
     title: 'Images',
@@ -41,11 +56,6 @@ export const CANONICAL_SLOTS: readonly CanonicalSlotDef[] = [
     id: 'library',
     title: 'Library',
     icon: 'M4 5h6v14H4zM10 5h6v14h-6zM16 7l4-1v13l-4 1z',
-  },
-  {
-    id: 'projects',
-    title: 'Projects',
-    icon: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z',
   },
   {
     id: 'artifacts',
@@ -62,16 +72,6 @@ export const CANONICAL_SLOTS: readonly CanonicalSlotDef[] = [
     title: 'Plugins',
     icon: 'M9 3v4m6-4v4M6 7h12v4a6 6 0 0 1-12 0V7Zm6 10v4',
   },
-  {
-    id: 'voice',
-    title: 'Voice',
-    icon: 'M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3ZM5 11a7 7 0 0 0 14 0M12 18v3',
-  },
-  {
-    id: 'temp-chat',
-    title: 'Temporary chat',
-    icon: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4V6Z',
-  },
 ] as const;
 
 export interface ParityRegistry {
@@ -79,12 +79,55 @@ export interface ParityRegistry {
   problems: string[];
 }
 
+export type ModuleLoader = () => Promise<unknown>;
+
 /**
- * Merge discovered mobile `entry.tsx` modules with the canonical mobile-extra
- * parity slots. Slots without a matching valid module remain honestly marked
- * `available: false`. Phone `settings` is excluded from mounting in desktop.
- * Any extra valid discovered entries are appended in deterministic id order.
- * Each discovered entry is validated individually so one bad entry never breaks the rest.
+ * Load all discovered entry modules asynchronously via `Promise.allSettled`
+ * so a top-level throw or rejected dynamic import in any one `entry.tsx` is
+ * isolated and never blanks the hub.
+ */
+export async function loadParityRegistry(
+  modules: Record<string, ModuleLoader>,
+): Promise<ParityRegistry> {
+  const paths = Object.keys(modules);
+  const results = await Promise.allSettled(
+    paths.map((path) => {
+      try {
+        return Promise.resolve(modules[path]());
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }),
+  );
+
+  const found: Found[] = [];
+  const loadProblems: string[] = [];
+
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i];
+    const result = results[i];
+    if (result.status === 'fulfilled') {
+      found.push({ path, module: result.value });
+    } else {
+      const message =
+        result.reason instanceof Error ? result.reason.message : 'failed to load';
+      loadProblems.push(`${path}: ${message}`);
+    }
+  }
+
+  const built = buildParitySlots(found);
+  return {
+    slots: built.slots,
+    problems: [...loadProblems, ...built.problems],
+  };
+}
+
+/**
+ * Merge discovered mobile `entry.tsx` modules with the explicit desktop
+ * allowlist (`DESKTOP_ALLOWED_IDS`). Slots without a matching valid module
+ * remain honestly marked `available: false`. Any entry whose id is not in
+ * `DESKTOP_ALLOWED_IDS` is ignored so phone-only screens never mount inside
+ * the desktop hub.
  */
 export function buildParitySlots(found: Found[]): ParityRegistry {
   const safeFound: Found[] = [];
@@ -112,11 +155,10 @@ export function buildParitySlots(found: Found[]): ParityRegistry {
   const { entries, problems } = readEntries(safeFound);
   const byId = new Map<string, MobileEntry>();
   for (const entry of entries) {
-    if (EXCLUDED_MOBILE_IDS.has(entry.id)) continue;
+    if (!DESKTOP_ALLOWED_ID_SET.has(entry.id)) continue;
     byId.set(entry.id, entry);
   }
 
-  const canonicalIds = new Set(CANONICAL_SLOTS.map((slot) => slot.id));
   const slots: ParitySlot[] = CANONICAL_SLOTS.map((slot) => {
     const entry = byId.get(slot.id) ?? null;
     return {
@@ -128,21 +170,6 @@ export function buildParitySlots(found: Found[]): ParityRegistry {
       isExtra: false,
     };
   });
-
-  const extras = entries
-    .filter((entry) => !EXCLUDED_MOBILE_IDS.has(entry.id) && !canonicalIds.has(entry.id))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-
-  for (const entry of extras) {
-    slots.push({
-      id: entry.id,
-      title: entry.title,
-      icon: entry.icon,
-      available: true,
-      entry,
-      isExtra: true,
-    });
-  }
 
   return { slots, problems: [...isolationProblems, ...problems] };
 }

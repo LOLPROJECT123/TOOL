@@ -1,36 +1,25 @@
-import { buildParitySlots, type Found, type ParityRegistry } from './registry.ts';
+import {
+  loadParityRegistry,
+  type ModuleLoader,
+  type ParityRegistry,
+} from './registry.ts';
 
 /**
  * Browser-only discovery module.
  * Vite statically rewrites bare `import.meta.glob(...)` calls — do NOT wrap
  * this in a runtime type-check guard or Vite will skip it.
+ * Intentionally non-eager so each entry loads in its own chunk and a top-level
+ * throw in one `entry.tsx` is isolated by `Promise.allSettled`.
  */
-const DISCOVERED_MODULES: Record<string, unknown> = import.meta.glob(
+const DISCOVERED_MODULES: Record<string, ModuleLoader> = import.meta.glob(
   '../../mobile/*/entry.tsx',
-  { eager: true },
 );
 
-let cachedRegistry: ParityRegistry | null = null;
+let cachedPromise: Promise<ParityRegistry> | null = null;
 
-export function getDesktopParityRegistry(): ParityRegistry {
-  if (!cachedRegistry) {
-    const found: Found[] = [];
-    const loadProblems: string[] = [];
-
-    for (const [path, module] of Object.entries(DISCOVERED_MODULES)) {
-      try {
-        found.push({ path, module });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'failed to load';
-        loadProblems.push(`${path}: ${message}`);
-      }
-    }
-
-    const built = buildParitySlots(found);
-    cachedRegistry = {
-      slots: built.slots,
-      problems: [...loadProblems, ...built.problems],
-    };
+export function loadDesktopParityRegistry(): Promise<ParityRegistry> {
+  if (!cachedPromise) {
+    cachedPromise = loadParityRegistry(DISCOVERED_MODULES);
   }
-  return cachedRegistry;
+  return cachedPromise;
 }

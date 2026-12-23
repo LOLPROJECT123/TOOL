@@ -1,12 +1,13 @@
 export { DesktopParityHub, type DesktopParityHubProps } from './DesktopParityHub.tsx';
-export { getDesktopParityRegistry } from './discover.ts';
+export { loadDesktopParityRegistry } from './discover.ts';
 export {
   CANONICAL_SLOTS,
-  EXCLUDED_MOBILE_IDS,
+  DESKTOP_ALLOWED_IDS,
   buildParitySlots,
   filterParitySlots,
   getAvailableSlots,
   getUnavailableSlots,
+  loadParityRegistry,
   nextNavIndex,
   readEntries,
   readRecents,
@@ -16,6 +17,7 @@ export {
   type CanonicalSlotDef,
   type Found,
   type MobileEntry,
+  type ModuleLoader,
   type ParityRegistry,
   type ParitySlot,
   type Recent,
