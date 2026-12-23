@@ -8,7 +8,14 @@ import type { Chat } from './useChat';
 /** A tap meant for Send must not land on the Stop that took its place. */
 const STOP_AFTER_MS = 500;
 
-export function Composer({ chat, chatId }: { chat: Chat; chatId: string | null }) {
+interface Props {
+  chat: Chat;
+  chatId: string | null;
+  /** Opens model and privacy, when there is no height to show them. */
+  onSettings: () => void;
+}
+
+export function Composer({ chat, chatId, onSettings }: Props) {
   const { prompt, slash, sending, btw } = chat;
   const since = useRef(0);
   useEffect(() => {
@@ -43,7 +50,7 @@ export function Composer({ chat, chatId }: { chat: Chat; chatId: string | null }
         </div>
       )}
       {chat.asking && (
-        <div className="m-problem" role="alert">
+        <div className="m-problem m-ask" role="alert">
           Harness can't tell yet whether this message arrived.
           <button type="button" className="m-text-button" onClick={chat.sendAnyway}>
             Send it again
@@ -63,6 +70,16 @@ export function Composer({ chat, chatId }: { chat: Chat; chatId: string | null }
         </div>
       )}
       <div className="m-composer">
+        <button
+          type="button"
+          className="m-icon m-settings"
+          aria-label="Model and privacy"
+          // Keeps the keyboard up, so the button does not move under the finger.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onSettings}
+        >
+          <Icon path={ICONS.sliders} />
+        </button>
         <textarea
           aria-label="Message"
           placeholder="Message"
