@@ -351,10 +351,13 @@ pub fn cleanup(db: &Database, ws: &Path, task_id: &str, force: bool) -> Result<A
         })?
         .ok_or_else(|| LeaseError::NotFound("No agent worktree has this task id.".into()))?;
     let kept = crate::worktrees::remove_worktree(ws, &row.task_id, force).map_err(|e| {
-        LeaseError::Conflict(format!(
-            "The worktree was not removed (it is still recorded): {}. If it has changes you want to drop, delete it with ?force=true.",
-            e
-        ))
+        // Only when changes are what stopped it is there something to force.
+        let hint = if e.downcast_ref::<crate::worktrees::UncommittedChanges>().is_some() {
+            " If it has changes you want to drop, delete it with ?force=true."
+        } else {
+            ""
+        };
+        LeaseError::Conflict(format!("The worktree was not removed (it is still recorded): {}.{}", e.to_string().trim_end_matches('.'), hint))
     })?;
     let now = now_unix();
     db.with_conn(|c| {

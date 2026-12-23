@@ -201,3 +201,29 @@ fn a_link_further_down_must_stay_in_the_git_folder() {
         assert!(e.contains(LINKED_OUT), "{at}: {e}");
     }
 }
+
+#[test]
+fn force_is_offered_only_when_changes_are_what_stopped_the_removal() {
+    use agent_lifecycle::{cleanup, LeaseError};
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    let db = crate::db::Database::open(&root.path().join("harness.db")).unwrap();
+    db.with_conn(|c| {
+        Ok(c.execute(
+            "INSERT INTO agent_worktrees (principal_id, task_id, path, branch, created_at) VALUES ('p', 't', ?1, 'harness/t', 0)",
+            rusqlite::params![wt.to_string_lossy()],
+        )?)
+    })
+    .unwrap();
+    let said = || match cleanup(&db, &r, "t", false) {
+        Err(LeaseError::Conflict(m)) => m,
+        _ => panic!("the removal should have been stopped"),
+    };
+    std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+    assert!(said().ends_with("delete it with ?force=true."), "{}", said());
+    // Stopped for another reason, with the same changes in it.
+    std::fs::write(r.join(".git/worktrees/t/locked"), "mine").unwrap();
+    let m = said();
+    assert!(m.contains("is locked") && !m.contains("force=true") && !m.contains(".."), "{m}");
+}

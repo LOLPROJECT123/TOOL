@@ -1340,6 +1340,19 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
     })
 }
 
+/// git would not remove a worktree, without force, because it holds changes
+/// that are not committed.
+#[derive(Debug)]
+pub struct UncommittedChanges(String);
+
+impl std::fmt::Display for UncommittedChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UncommittedChanges {}
+
 /// A branch TOOL meant to delete that is still there.
 #[derive(Debug, Clone)]
 pub struct KeptBranch {
@@ -1455,10 +1468,12 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<O
 
         let out = cmd.output().context("failed to execute git worktree remove")?;
         if !out.status.success() {
-            return Err(anyhow!(
-                "git worktree remove failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            let why = format!("git worktree remove failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            // Asked of git itself, not read from its message.
+            if !force && git_dirty_count(&wt_at).is_ok_and(|(n, _)| n > 0) {
+                return Err(anyhow::Error::new(UncommittedChanges(why)));
+            }
+            return Err(anyhow!(why));
         }
     }
     // Folder already gone (or a link removed above): prune forgets it.
