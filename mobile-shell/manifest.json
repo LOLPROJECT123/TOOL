@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "status": "contract_scaffold",
+  "scheme": "harness://intent/",
+  "security": {
+    "tokens_in_urls": false,
+    "secrets_in_push_payloads": false,
+    "approval_binding": "exact_payload_hash_and_single_use_code",
+    "default_privacy": "local_only",
+    "watch_later_stores_transcripts": false,
+    "gateway_auth_reuse": true
+  },
+  "scopes": {
+    "read_inbox": "Read waiting and working item counts from the paired gateway.",
+    "approve_only": "View redacted pending approvals and submit exact-hash approve/deny decisions.",
+    "share_capture": "Open Quick Ask, route sanitized share-sheet payloads, and manage Watch Later."
+  },
+  "entry_points": [
+    {
+      "id": "widget",
+      "required_scope": "read_inbox",
+      "platforms": ["ios_widgetkit", "android_appwidget"],
+      "uri_template": "harness://intent/approve_pending",
+      "api_endpoints": ["GET /api/inbox/lanes"],
+      "native_required": true
+    },
+    {
+      "id": "ios_app_intent",
+      "required_scope": "share_capture",
+      "platforms": ["ios_app_intents"],
+      "uri_template": "harness://intent/quick_ask",
+      "api_endpoints": [],
+      "native_required": true
+    },
+    {
+      "id": "android_shortcut",
+      "required_scope": "share_capture",
+      "platforms": ["android_static_shortcuts"],
+      "uri_template": "harness://intent/quick_ask",
+      "api_endpoints": [],
+      "native_required": true
+    },
+    {
+      "id": "android_tile",
+      "required_scope": "share_capture",
+      "platforms": ["android_quick_settings_tile"],
+      "uri_template": "harness://intent/quick_ask",
+      "api_endpoints": [],
+      "native_required": true
+    },
+    {
+      "id": "share_sheet",
+      "required_scope": "share_capture",
+      "platforms": ["ios_share_extension", "android_action_send"],
+      "uri_template": "harness://intent/share_to_harness?kind=url",
+      "api_endpoints": [],
+      "native_required": true
+    },
+    {
+      "id": "notification_action",
+      "required_scope": "approve_only",
+      "platforms": ["ios_unnotification", "android_notification_compat"],
+      "uri_template": "harness://intent/approve_pending?card_id={card_id}",
+      "api_endpoints": [
+        "GET /api/phone/approvals",
+        "POST /api/phone/approvals/{id}/decide"
+      ],
+      "actions": ["approve_exact_hash", "deny", "quick_reply"],
+      "native_required": true
+    },
+    {
+      "id": "watch_later",
+      "required_scope": "share_capture",
+      "platforms": ["mobile_web_pwa", "ios_app_intents", "android_action_send"],
+      "uri_template": "harness://intent/watch_later?kind=url",
+      "api_endpoints": [],
+      "native_required": false
+    }
+  ]
+}

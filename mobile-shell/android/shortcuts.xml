@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Contract scaffold — requires native Android target (res/xml/shortcuts.xml).
+     ZERO auth tokens, codes, or credentials in deep-link URIs. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="quick_ask"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_quick_ask_short"
+        android:shortcutLongLabel="@string/shortcut_quick_ask_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="harness://intent/quick_ask?privacy=local_only" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="approve_pending"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_approve_short"
+        android:shortcutLongLabel="@string/shortcut_approve_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="harness://intent/approve_pending" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="share_to_harness"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_share_short"
+        android:shortcutLongLabel="@string/shortcut_share_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="harness://intent/share_to_harness?kind=url&amp;privacy=local_only" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="watch_later"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_watch_later_short"
+        android:shortcutLongLabel="@string/shortcut_watch_later_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="harness://intent/watch_later?kind=url" />
+    </shortcut>
+</shortcuts>
