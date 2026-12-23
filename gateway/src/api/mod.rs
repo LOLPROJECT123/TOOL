@@ -914,11 +914,13 @@ struct PreloadReq {
 }
 
 async fn preload_model(
+    crate::principal::OwnerOnly(p): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Json(req): Json<PreloadReq>,
 ) -> impl IntoResponse {
-    let entry = state.warm_pool.preload_predicted(&req.provider, &req.model_id);
-    Json(serde_json::json!({ "ok": true, "entry": entry }))
+    // Loads only if the owner turned it on; the engine says what is loaded.
+    let outcome = crate::model_picker::load::global().predict(&state, p.label(), &req.provider, &req.model_id).await;
+    Json(serde_json::json!({ "ok": true, "started": outcome.is_ok(), "reason": outcome.err() }))
 }
 
 async fn list_sessions(State(state): State<AppState>) -> impl IntoResponse {
@@ -2079,6 +2081,7 @@ async fn router_decide(
 }
 
 async fn router_predict_and_preload(
+    principal: Option<axum::Extension<crate::principal::Principal>>,
     State(state): State<AppState>,
     Json(req): Json<RouterApiReq>,
 ) -> impl IntoResponse {
@@ -2096,13 +2099,18 @@ async fn router_predict_and_preload(
         measured_spec_acceptance: req.measured_spec_acceptance,
         available_api_providers: available,
     });
-    // Router prediction feeds fast startup warm pool!
-    let warm_entry = state
-        .warm_pool
-        .preload_predicted(&decision.chosen_provider, &decision.chosen_model);
+    // Only the owner's call may load the predicted model, and only if they
+    // turned loading while typing on.
+    let mut preloaded = None;
+    if let Some(axum::Extension(p)) = principal.filter(|p| p.0.is_owner()) {
+        let (provider, model) = (&decision.chosen_provider, &decision.chosen_model);
+        if crate::model_picker::load::global().predict(&state, p.label(), provider, model).await.is_ok() {
+            preloaded = Some(serde_json::json!({ "provider": provider, "model_id": model, "state": "loading" }));
+        }
+    }
     Json(serde_json::json!({
         "decision": decision,
-        "preloaded": warm_entry
+        "preloaded": preloaded
     }))
     .into_response()
 }

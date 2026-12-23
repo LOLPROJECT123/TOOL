@@ -17,7 +17,7 @@ import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
-import { ModelPicker, UNAVAILABLE_MESSAGE, resolveSelection } from './components/ModelPicker';
+import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
 import { FailuresPanel } from './components/FailuresPanel';
@@ -425,7 +425,8 @@ export default function App() {
     }
   };
 
-  // Predictive preload while typing (debounced)
+  // Tell the gateway what is being typed for (debounced). It loads a model only
+  // if the owner turned that on.
   const handlePromptChange = (val: string) => {
     setPrompt(val);
     if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
@@ -438,9 +439,7 @@ export default function App() {
             provider: selectedModel.provider,
             model_id: selectedModel.model_id,
           }),
-        })
-          .then(() => fetch('/api/warm-pool').then((r) => r.json()).then(setWarmPool))
-          .catch(() => {});
+        }).catch(() => {});
       }, 450);
     }
   };
@@ -1319,7 +1318,6 @@ export default function App() {
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
-                          {ev.payload.metrics.warm_start ? ' (warm)' : ` (cold +${ev.payload.metrics.cold_load_ms}ms)`}
                           {' · '}{cacheLabel(ev.payload.metrics)}
                           {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
                           {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
@@ -1418,7 +1416,7 @@ export default function App() {
               <div className="composer-box">
                 <textarea
                   id="chat-composer"
-                  placeholder="Ask anything… (typing preloads your selected model in the warm pool)"
+                  placeholder="Ask anything…"
                   value={prompt}
                   onChange={(e) => handlePromptChange(e.target.value)}
                   {...slash.inputProps}
@@ -1556,12 +1554,13 @@ export default function App() {
 
                 <div className="card">
                   <div className="card-header">
-                    <h3 className="card-title">Warm Pool (Fast Model Startup)</h3>
-                    <span className="badge">{warmPool.length} warm</span>
+                    <h3 className="card-title">Models in memory</h3>
                   </div>
+                  <ModelsInMemory />
+                  <h4>Used recently by TOOL</h4>
                   {warmPool.length === 0 ? (
                     <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-                      No models warmed yet. Start typing in Chat to trigger predictive preload.
+                      No model has been used since TOOL started.
                     </p>
                   ) : (
                     <table className="data-table">
@@ -1569,8 +1568,6 @@ export default function App() {
                         <tr>
                           <th>Provider</th>
                           <th>Model</th>
-                          <th>Cold Load</th>
-                          <th>Prefix KV</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1578,8 +1575,6 @@ export default function App() {
                           <tr key={idx}>
                             <td>{w.provider}</td>
                             <td className="mono">{w.model_id}</td>
-                            <td className="mono">{w.cold_load_ms} ms</td>
-                            <td>{w.prefix_kv_warm ? 'Warm' : 'Cold'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1606,7 +1601,7 @@ export default function App() {
                         <th>In / Out / Cached</th>
                         <th>Prompt cache</th>
                         <th>Speed</th>
-                        <th>TTFT / Cold</th>
+                        <th>Time to first token</th>
                         <th>Cost</th>
                       </tr>
                     </thead>
@@ -1629,7 +1624,7 @@ export default function App() {
                             )}
                           </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
-                          <td className="mono">{u.ttft_ms}ms / {u.cold_load_ms}ms</td>
+                          <td className="mono">{u.ttft_ms}ms</td>
                           <td className="mono">{u.cost_source === 'free_destination' ? '$0 (free: not sent to a paid service)' : `$${u.est_cost_usd.toFixed(5)}`}</td>
                         </tr>
                       ))}

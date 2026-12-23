@@ -53,7 +53,58 @@ entry.
 Choosing a model here does not skip any check: privacy, spend and file checks
 run again when you send a message. Only the owner can use the picker.
 
+## Load and unload
+
+What is shown as loaded is what the engine reports. A request the engine only
+accepted is not enough: TOOL asks again and shows loading, loaded (with memory
+and until when), not loaded, or that it could not tell.
+
+**Ollama.** Load, Unload and "Keep loaded" (5 minutes, 30 minutes, until you
+unload it) use Ollama's empty `/api/generate` request with `keep_alive`, and
+the loaded list comes from `/api/ps`. Sources: "Load a model", "Unload a model"
+and "List Running Models" in
+<https://github.com/ollama/ollama/blob/main/docs/api.md>, and `keep_alive` in
+<https://github.com/ollama/ollama/blob/main/docs/faq.mdx>. TOOL does this only
+over plain http on this computer, and never for a model that runs elsewhere. A
+later request can change how long a model stays.
+
+**llama.cpp.** Start and Stop use the same path and checks as the panel on
+Hardware & Models (see engine-host.md). The server starts with the context size
+the memory estimate was worked out for. It runs one model: before another is
+started, TOOL names the one that will stop and asks.
+
+**LM Studio.** Load it in LM Studio.
+
+Before loading, the estimate is shown against free memory. A model marked "too
+large" needs a second confirmation. TOOL never unloads a model on its own to
+make room. It does not unload a model that is answering in TOOL. A request
+record that was never marked finished (for example after the gateway ended)
+shows as "may still be answering", and you decide.
+
+One load or unload runs at a time per engine. A load has a time limit of 5
+minutes (llama.cpp: the server's own limit). Cancel closes TOOL's request to
+Ollama, which may still finish loading; for llama.cpp it stops the server.
+
+**Load while I type** is off by default. When on, typing in a chat with an
+Ollama model loads it, only if it is installed here, is not loaded, is estimated
+to fit, and no check of it failed. TOOL records no file check for Ollama's own
+copies, so these show as "not checked by TOOL". At most one such load runs, with
+a minute between loads, also after you unload something.
+
+Loading, unloading and these settings are for the owner only, and each is
+written to the audit log with the model (a file path as its file name).
+
 ## Limits
+
+- Requests that other programs send to an engine are not seen, so TOOL cannot
+  tell that a model is answering them.
+- A message sent at the same instant as an unload is not held back.
+- Ollama decides by itself what to remove from memory when it loads a model and
+  has no room, or has reached its own limit of loaded models.
+- Loading while you type does not start llama.cpp.
+- Not available: several hosted servers, automatic unloading of the least used
+  model, downloads, presets, tuning, speculative decoding, embeddings, vision,
+  a command line, fleet devices.
 
 - File checks compare size and modified time between full checks.
 - Ollama and llama.cpp are asked for live facts; LM Studio's list comes from

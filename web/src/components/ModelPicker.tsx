@@ -177,6 +177,286 @@ function sumText(s: Sum) {
   return `Estimate: model ${gb(s.weights_gb)} + context memory for ${s.context_tokens} tokens ${gb(s.context_gb)} + extra ${s.extra_gb} GB = ${gb(s.total_gb)}, against ${free}.`;
 }
 
+// ---- Load and unload. Only what the engine reports counts as loaded. ----
+
+type Engine = 'ollama' | 'llamacpp';
+
+interface EngineWork {
+  busy: { model: string; action: 'load' | 'unload' | 'start' | 'stop' } | null;
+  last: { model: string; action: string; result: string; message: string } | null;
+}
+
+interface Resident {
+  model: string;
+  memory_gb: number | null;
+  gpu_memory_gb: number | null;
+  until: string | null;
+  in_use: 'no' | 'maybe' | 'yes';
+}
+
+interface LoadsView {
+  predictive: boolean;
+  /** `loaded` is null when Ollama did not answer. */
+  ollama: EngineWork & { loaded: Resident[] | null };
+  llamacpp: EngineWork & {
+    server: { state: string; model: string | null; reason: string | null; in_use: 'no' | 'maybe' | 'yes' };
+  };
+}
+
+/** What the gateway asked the owner to confirm before it goes on. */
+interface Question {
+  url: string;
+  body: Record<string, unknown>;
+  needs: 'confirm_too_large' | 'replace' | 'confirm_in_use' | 'program';
+  why: string;
+  programs?: { path: string; version: string | null }[];
+}
+
+const ANSWER: Record<Exclude<Question['needs'], 'program'>, { label: string; field: string }> = {
+  confirm_too_large: { label: 'Load anyway', field: 'confirm_too_large' },
+  replace: { label: 'Stop it and start this one', field: 'replace' },
+  confirm_in_use: { label: 'Unload anyway', field: 'confirm_in_use' },
+};
+
+const LOADS_EVERY_MS = 3000;
+
+const sameName = (a: string, b: string) => {
+  const full = (s: string) => (s.split('/').pop()!.includes(':') ? s : `${s}:latest`).toLowerCase();
+  return full(a) === full(b);
+};
+
+function untilText(until: string | null) {
+  if (!until) return 'how long it stays is unknown';
+  const at = new Date(until);
+  if (Number.isNaN(at.getTime())) return 'how long it stays is unknown';
+  // Ollama reports "until unloaded" as a date centuries away.
+  if (at.getTime() - Date.now() > 365 * 24 * 3600 * 1000) return 'stays until you unload it';
+  return `stays until ${at.toLocaleTimeString()} unless used again`;
+}
+
+function useLoads() {
+  const [view, setView] = useState<LoadsView | null>(null);
+  const [error, setError] = useState('');
+  const [question, setQuestion] = useState<Question | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await fetch('/api/model-picker/loads', { signal: AbortSignal.timeout(10000) });
+      setView(res.ok ? await res.json() : null);
+    } catch {
+      setView(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    let stopped = false;
+    let timer: number | undefined;
+    // The next look starts after this one ended, so answers stay in order.
+    const tick = async () => {
+      await refresh();
+      if (!stopped) timer = window.setTimeout(tick, LOADS_EVERY_MS);
+    };
+    void tick();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [refresh]);
+
+  const send = async (url: string, body: Record<string, unknown>, method = 'POST') => {
+    setError('');
+    setQuestion(null);
+    try {
+      const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (typeof d.needs === 'string') setQuestion({ url, body, needs: d.needs, why: String(d.error), programs: d.programs });
+        else setError(typeof d.error === 'string' ? d.error : `Request failed (HTTP ${res.status}).`);
+      }
+    } catch {
+      setError('The gateway could not be reached.');
+    }
+    await refresh();
+  };
+
+  return { view, error, question, send, dismiss: () => setQuestion(null) };
+}
+
+type Loading = ReturnType<typeof useLoads>;
+
+function Asking({ loading }: { loading: Loading }) {
+  const q = loading.question;
+  if (!q) return null;
+  const go = (extra: Record<string, unknown>) => void loading.send(q.url, { ...q.body, ...extra });
+  return (
+    <div role="alertdialog" aria-label="Please confirm" className="card">
+      <p>{q.why}</p>
+      {q.needs === 'program' ? (
+        q.programs?.map((p) => (
+          <button type="button" className="btn sm" key={p.path} style={{ overflowWrap: 'anywhere' }} onClick={() => go({ program: p.path })}>
+            {p.path} ({p.version ? `says ${p.version}, not verified` : 'version not reported'})
+          </button>
+        ))
+      ) : (
+        <button type="button" className="btn sm" onClick={() => go({ [ANSWER[q.needs as keyof typeof ANSWER].field]: true })}>
+          {ANSWER[q.needs].label}
+        </button>
+      )}
+      <button type="button" className="btn sm" onClick={loading.dismiss}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+/** What is loaded and what TOOL is doing about it. */
+function Memory({ loading }: { loading: Loading }) {
+  const { view, error, send } = loading;
+  if (!view) return <p className="muted-sm">TOOL could not tell what is loaded.</p>;
+  const { ollama, llamacpp } = view;
+  const server = llamacpp.server;
+  const serving = server.state === 'ready' || server.state === 'starting';
+  const cancel = (engine: Engine) => (
+    <button type="button" className="btn sm" onClick={() => void send('/api/model-picker/cancel', { engine })}>
+      Cancel
+    </button>
+  );
+  return (
+    <div style={{ overflowWrap: 'anywhere' }}>
+      {error && <p role="alert">{error}</p>}
+      <Asking loading={loading} />
+      <div role="status">
+        {ollama.busy && (
+          <p>
+            Ollama: {ollama.busy.action === 'load' ? 'loading' : 'unloading'} {ollama.busy.model}…{' '}
+            {ollama.busy.action === 'load' && cancel('ollama')}
+          </p>
+        )}
+        {(llamacpp.busy || server.state === 'starting') && (
+          <p>
+            llama.cpp: {llamacpp.busy?.action === 'stop' ? 'stopping' : 'loading'} {llamacpp.busy?.model.split(/[\\/]/).pop() ?? server.model}…{' '}
+            {llamacpp.busy?.action !== 'stop' && cancel('llamacpp')}
+          </p>
+        )}
+        {[ollama, llamacpp].map(
+          (e, i) =>
+            !e.busy &&
+            e.last && (
+              <p className="muted-sm" key={i}>
+                {e.last.model.split(/[\\/]/).pop()}: {e.last.message}
+              </p>
+            ),
+        )}
+        {server.state === 'failed' && server.reason && <p className="muted-sm">llama.cpp: {server.reason}</p>}
+      </div>
+      {ollama.loaded === null && <p className="muted-sm">Ollama did not answer, so TOOL cannot tell what it has loaded.</p>}
+      <ul>
+        {ollama.loaded?.map((m) => (
+          <li key={m.model}>
+            {m.model} (Ollama): {m.memory_gb === null ? 'memory unknown' : `${m.memory_gb} GB`}
+            {m.gpu_memory_gb !== null && `, ${m.gpu_memory_gb} GB on the graphics card`} (reported), {untilText(m.until)}
+            {m.in_use === 'yes' && ', answering now'}
+            {m.in_use === 'maybe' && ', may still be answering'}{' '}
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!!ollama.busy || m.in_use === 'yes'}
+              onClick={() => void send('/api/model-picker/unload', { provider: 'ollama', model_id: m.model })}
+            >
+              Unload
+            </button>
+          </li>
+        ))}
+        {serving && (
+          <li>
+            {server.model ?? 'A model'} (llama.cpp, started by TOOL): {server.state === 'ready' ? 'loaded' : 'loading'}
+            {server.in_use === 'yes' && ', answering now'}{' '}
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!server.model || !!llamacpp.busy || server.in_use === 'yes'}
+              onClick={() => void send('/api/model-picker/unload', { provider: 'llamacpp', model_id: server.model, hosted: true })}
+            >
+              Stop
+            </button>
+          </li>
+        )}
+      </ul>
+      {ollama.loaded?.length === 0 && !serving && <p className="muted-sm">Ollama and TOOL's llama.cpp server report no loaded model.</p>}
+      <label className="kv-row">
+        <span>Load an Ollama model while I type (uses memory)</span>
+        <input type="checkbox" checked={view.predictive} onChange={(e) => void send('/api/model-picker/predictive', { on: e.target.checked }, 'PUT')} />
+      </label>
+    </div>
+  );
+}
+
+/** The loaded models, for screens outside the picker. */
+export function ModelsInMemory() {
+  return <Memory loading={useLoads()} />;
+}
+
+const KEEP = [
+  ['default', "Ollama's own time"],
+  ['five_minutes', '5 minutes'],
+  ['thirty_minutes', '30 minutes'],
+  ['until_unload', 'Until I unload it'],
+] as const;
+
+/** Load controls for one entry of the list. */
+function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
+  const [keep, setKeep] = useState<string>('default');
+  const view = loading.view;
+  if (entry.provider === 'lmstudio') return <p className="muted-sm">Load it in LM Studio.</p>;
+  if (entry.group !== 'device' || entry.not_for_chat || entry.file_check?.blocked || entry.file_check?.status === 'unreadable') return null;
+  if (entry.provider === 'ollama') {
+    const busy = view?.ollama.busy;
+    const listed = view?.ollama.loaded?.some((r) => sameName(r.model, entry.model_id));
+    const state =
+      busy && sameName(busy.model, entry.model_id)
+        ? busy.action === 'load'
+          ? 'loading'
+          : 'unloading'
+        : listed === undefined
+          ? 'could not tell'
+          : listed
+            ? 'loaded'
+            : 'not loaded';
+    return (
+      <p className="muted-sm">
+        In memory: {state}.{' '}
+        <select className="select-pill" aria-label={`Keep ${entry.name} loaded for`} value={keep} onChange={(e) => setKeep(e.target.value)}>
+          {KEEP.map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>{' '}
+        <button
+          type="button"
+          className="btn sm"
+          disabled={!!busy}
+          onClick={() => void loading.send('/api/model-picker/load', { provider: 'ollama', model_id: entry.model_id, keep })}
+        >
+          {listed ? 'Keep loaded' : 'Load'}
+        </button>
+      </p>
+    );
+  }
+  // A model file TOOL can start. The running server is listed with its own controls above.
+  if (entry.provider !== 'llamacpp' || entry.hosted || entry.endpoint) return null;
+  return (
+    <button
+      type="button"
+      className="btn sm"
+      disabled={!!view?.llamacpp.busy}
+      onClick={() => void loading.send('/api/model-picker/load', { provider: 'llamacpp', model_id: entry.model_id })}
+    >
+      Start with llama.cpp
+    </button>
+  );
+}
+
 async function errorText(res: Response): Promise<string> {
   try {
     const d = await res.json();
@@ -244,6 +524,14 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
     setLoaded(null);
     load();
   }, [load, sessionId]);
+
+  const loading = useLoads();
+  const working = !!(loading.view?.ollama.busy || loading.view?.llamacpp.busy || loading.view?.llamacpp.server.state === 'starting');
+  const wasWorking = useRef(false);
+  useEffect(() => {
+    if (wasWorking.current && !working) void latestLoad.current();
+    wasWorking.current = working;
+  }, [working]);
 
   const stillShown = () => {
     const chat = sessionId;
@@ -344,6 +632,11 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
             </label>
           </section>
 
+          <section aria-label="Models in memory">
+            <h4>In memory now</h4>
+            <Memory loading={loading} />
+          </section>
+
           <div className="control-group" style={{ flexWrap: 'wrap' }}>
             <input className="select-pill" aria-label="Search models" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
             <input className="select-pill" aria-label="Largest size in GB" type="number" min="0" placeholder="Max size GB" value={maxSize} onChange={(e) => setMaxSize(e.target.value)} />
@@ -396,12 +689,15 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                       )}
                       {e.file_check && (
                         <p className="muted-sm">
-                          {CHECK[e.file_check.status]}: {e.file_check.detail}
+                          {e.provider === 'ollama' && e.file_check.status === 'not_checked' ? 'Not checked by TOOL' : CHECK[e.file_check.status]}: {e.file_check.detail}
                         </p>
                       )}
                       {e.not_for_chat && <p className="muted-sm">{e.not_for_chat}</p>}
                       {e.split_unknown && <p className="muted-sm">TOOL could not tell whether this model is split over several files.</p>}
-                      {!e.running && <p className="muted-sm">Start it in your engine first.</p>}
+                      {!e.running && (e.provider !== 'llamacpp' || !!e.endpoint) && e.provider !== 'lmstudio' && (
+                        <p className="muted-sm">Start it in your engine first.</p>
+                      )}
+                      <LoadControls entry={e} loading={loading} />
                       {!e.allowed_by_privacy && (
                         <p className="muted-sm">
                           {e.device === 'Location unknown' ? 'Ollama did not say where it runs.' : 'The privacy level does not allow this model.'}
