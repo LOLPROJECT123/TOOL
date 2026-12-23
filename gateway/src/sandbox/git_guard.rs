@@ -150,17 +150,16 @@ fn in_git_folder(target: &Path) -> io::Result<bool> {
     // The entry of `dir` that leads to `target`; writing makes it exist.
     let mut next = target;
     for dir in target.ancestors().skip(1) {
-        let adds_folder = next != target;
         let adds = next.file_name();
         next = dir;
-        if is_git_folder(dir, adds, adds_folder)? {
+        if is_git_folder(dir, adds)? {
             return Ok(true);
         }
         let dot_git = dir.join(".git");
         let Some(meta) = found(std::fs::symlink_metadata(&dot_git))? else { continue };
         // A link named `.git` must lead somewhere for this to be decided.
         let meta = if meta.is_dir() { meta } else { std::fs::metadata(&dot_git)? };
-        if !meta.is_file() {
+        if meta.is_dir() {
             continue;
         }
         let text = read_pointer(&dot_git)?;
@@ -180,24 +179,28 @@ fn in_git_folder(target: &Path) -> io::Result<bool> {
 }
 
 /// Whether `dir` is a git folder once it also holds `adds`, the entry the
-/// write goes through (a folder when more of the path follows it).
-fn is_git_folder(dir: &Path, adds: Option<&OsStr>, adds_folder: bool) -> io::Result<bool> {
+/// write goes through. Each of the names counts whatever kind of entry it is;
+/// a `HEAD` that is neither a file, a folder nor a link is not decided.
+fn is_git_folder(dir: &Path, adds: Option<&OsStr>) -> io::Result<bool> {
     // As the filesystem will name it: without a stream suffix or trailing
     // dots and spaces, in any case.
     let adds = adds.map(|n| n.to_string_lossy());
     let adds = adds.as_deref().map(|n| n.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']));
     let added = |name: &str| adds.is_some_and(|a| a.eq_ignore_ascii_case(name));
     let has = |name: &str| Ok::<_, io::Error>(added(name) || found(std::fs::symlink_metadata(dir.join(name)))?.is_some());
+    if let Some(head) = found(std::fs::symlink_metadata(dir.join("HEAD")))? {
+        let kind = head.file_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
     if !has("HEAD")? {
         return Ok(false);
     }
     if has("commondir")? {
         return Ok(true);
     }
-    let folder = |name: &str| {
-        Ok::<_, io::Error>((adds_folder && added(name)) || found(std::fs::metadata(dir.join(name)))?.is_some_and(|m| m.is_dir()))
-    };
-    Ok(folder("objects")? && folder("refs")?)
+    Ok(has("objects")? && has("refs")?)
 }
 
 /// `None` when nothing is there; any other failure stays an error.
@@ -210,6 +213,10 @@ fn found<T>(r: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 fn read_pointer(file: &Path) -> io::Result<String> {
+    // Looked at before it is opened: opening a named pipe would wait for a writer.
+    if !std::fs::metadata(file)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let mut text = String::new();
     std::fs::File::open(file)?.take(MAX_POINTER_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_POINTER_BYTES {

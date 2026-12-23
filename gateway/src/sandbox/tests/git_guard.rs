@@ -472,3 +472,94 @@ async fn a_write_that_would_complete_head_with_commondir_is_refused() {
     e.all_write("three/HEAD").await;
     e.all_write("four/commondir").await;
 }
+
+/// `objects` and `refs` count whatever kind of entry they are.
+#[tokio::test]
+async fn a_write_beside_plain_objects_and_refs_entries_is_refused() {
+    let e = env();
+    // Both are files.
+    for name in ["objects", "refs", "config"] {
+        put(&e.ws, &format!("files/{name}"), "a\n");
+    }
+    e.all_refuse("files/HEAD").await;
+    // One folder and one file, each way round.
+    for (at, folder, file) in [("one", "objects", "refs"), ("two", "refs", "objects")] {
+        std::fs::create_dir_all(e.ws.join(at).join(folder)).unwrap();
+        put(&e.ws, &format!("{at}/{file}"), "a\n");
+        e.all_refuse(&format!("{at}/HEAD")).await;
+    }
+    // The write that adds the last one, as a plain file.
+    put(&e.ws, "last/HEAD", "a\n");
+    put(&e.ws, "last/objects", "a\n");
+    e.all_refuse("last/refs").await;
+}
+
+/// What the guard reads must be a regular file.
+#[tokio::test]
+async fn a_folder_in_place_of_a_pointer_file_is_refused() {
+    let e = env();
+    put(&e.ws, "q/.git", "gitdir: store\n");
+    std::fs::create_dir_all(e.ws.join("q/store/commondir")).unwrap();
+    e.all_refuse("q/file.txt").await;
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_in_place_of_a_file_the_guard_reads_is_refused_at_once() {
+    fn pipe(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "{:?}", io::Error::last_os_error());
+    }
+    let e = env();
+    put(&e.ws, "a/.git", "gitdir: store\n");
+    pipe(&e.ws.join("a/store/commondir"));
+    pipe(&e.ws.join("b/.git"));
+    pipe(&e.ws.join("c/HEAD"));
+    for path in ["a/file.txt", "b/file.txt", "c/file.txt"] {
+        let (said, answer) = std::sync::mpsc::channel();
+        let ws = e.ws.clone();
+        // A thread left waiting must not keep the test waiting.
+        std::thread::spawn(move || said.send(resolve_for_write(&ws, path)));
+        let got = answer.recv_timeout(std::time::Duration::from_secs(60)).expect(path);
+        assert_eq!(got, Err(REFUSAL.to_string()), "{path}");
+    }
+}
+
+/// The whole path is looked at before any folder is made.
+#[test]
+fn a_refused_openspec_change_leaves_no_folder_behind() {
+    use crate::workspace_collab::openspec::create_change;
+    let e = env();
+    put(&e.ws, "openspec/changes/HEAD", "a\n");
+    put(&e.ws, "openspec/changes/refs", "a\n");
+    // This name would be the last entry a git folder needs.
+    let req = change(&e, "objects");
+    let before = snapshot(&e.ws);
+    let err = create_change(&e.db, &e.ws, "owner", "owner", &req).unwrap_err();
+    assert!(format!("{err:?}").contains(REFUSAL), "{err:?}");
+    assert_eq!(snapshot(&e.ws), before);
+}
+
+#[test]
+fn openspec_archive_follows_the_same_rule() {
+    use crate::workspace_collab::openspec::{archive_change, create_change};
+    // The change folder is a git folder; then the archive folder would become one.
+    for (id, at) in [("one", "openspec/changes/one"), ("objects", "openspec/archive")] {
+        let e = env();
+        let req = change(&e, id);
+        create_change(&e.db, &e.ws, "owner", "owner", &req).unwrap();
+        e.db.with_conn(|c| Ok(c.execute("UPDATE openspec_changes SET state = 'applied'", [])?)).unwrap();
+        put(&e.ws, &format!("{at}/HEAD"), "a\n");
+        put(&e.ws, &format!("{at}/refs"), "a\n");
+        if id == "one" {
+            put(&e.ws, &format!("{at}/objects"), "a\n");
+        }
+        let before = snapshot(&e.ws);
+        let err = archive_change(&e.db, &e.ws, "owner", id).unwrap_err();
+        assert!(format!("{err:?}").contains(REFUSAL), "{at}: {err:?}");
+        assert_eq!(snapshot(&e.ws), before, "{at}");
+    }
+}

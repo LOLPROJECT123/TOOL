@@ -265,10 +265,6 @@ fn spec_dir(ws: &Path, sub: &str, create: bool) -> SResult<PathBuf> {
     // created through a link that leads out of the workspace.
     let open = ws.join("openspec");
     confine(ws, "openspec")?;
-    if create {
-        // Asked for a name inside `<sub>`, so `<sub>` itself is checked too.
-        confine_write(ws, &format!("openspec/{}/new", sub))?;
-    }
     real_dir(&open, create)?;
     let d = open.join(sub);
     confine(ws, &format!("openspec/{}", sub))?;
@@ -508,6 +504,8 @@ pub fn create_change(db: &Database, ws: &Path, actor: &str, requested_by: &str, 
     }
 
     let ws_canon = workspace_canon(ws)?;
+    // The whole path first, so a refusal leaves no folder behind.
+    confine_write(ws, &format!("openspec/changes/{}/proposal.md", id))?;
     let changes = spec_dir(ws, "changes", true)?;
     let dir = changes.join(id);
     confine(ws, &format!("openspec/changes/{}", id))?;
@@ -764,6 +762,10 @@ pub fn archive_change(db: &Database, ws: &Path, actor: &str, id: &str) -> SResul
         return Err(err(StatusCode::CONFLICT, "Only a change marked as applied can be archived."));
     }
     let src = change_dir(ws, id)?;
+    // Both ends of the move, before any folder is made.
+    for folder in ["changes", "archive"] {
+        confine_write(ws, &format!("openspec/{}/{}/proposal.md", folder, id))?;
+    }
     let archive = spec_dir(ws, "archive", true)?;
     let dest = archive.join(id);
     match std::fs::symlink_metadata(&dest) {
