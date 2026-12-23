@@ -1040,3 +1040,24 @@ fn zero_has_no_sign() {
     let v = parse::read_json(r#"{"balance_infos":[{"currency":"USD","total_balance":"-0.00"}]}"#).unwrap();
     assert_eq!(parse::deepseek(&v).unwrap().amounts[0].value.as_deref(), Some("0.00"));
 }
+#[tokio::test]
+async fn a_key_replaced_between_two_questions_gets_neither_the_second_nor_the_refusal() {
+    const NEW_KEY: &str = "sk-or-test-router-000000000004";
+    let e = env().await;
+    e.on("openrouter").await;
+    e.stand_in.answer(CREDITS_PATH, status(403));
+    let (db, vault) = (e.state.db.clone(), e.state.vault.clone());
+    *e.stand_in.on_hit.lock().unwrap() = Some(Box::new(move || {
+        vault.set_key("openrouter", NEW_KEY.into());
+        super::key_stored(&db, "openrouter");
+    }));
+    e.refresh("openrouter").await;
+    assert_eq!((e.stand_in.hits(CREDITS_PATH), e.stand_in.hits(KEY_PATH)), (1, 0));
+    *e.stand_in.on_hit.lock().unwrap() = None;
+    e.stand_in.answer(CREDITS_PATH, ok(CREDITS_OK));
+    e.pass(60);
+    e.refresh("openrouter").await;
+    assert_eq!((e.stand_in.hits(CREDITS_PATH), e.stand_in.hits(KEY_PATH)), (2, 1));
+    let seen = e.stand_in.seen.lock().unwrap();
+    assert!(seen.last().unwrap().1.contains(NEW_KEY));
+}
