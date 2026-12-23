@@ -7,6 +7,7 @@
 
 pub mod choose;
 pub mod gather;
+pub mod load;
 #[cfg(test)]
 mod tests;
 
@@ -37,16 +38,28 @@ fn pin_key(session_id: &str) -> String {
 }
 
 pub fn routes() -> Router<AppState> {
-    routes_with(Engines::default())
+    router(load::global().clone())
 }
 
+#[cfg(test)]
 fn routes_with(engines: Engines) -> Router<AppState> {
+    router(load::Loads::new(engines, load::LoadConfig::default()))
+}
+
+fn router(loads: load::Loads) -> Router<AppState> {
+    let engines = loads.engines.clone();
     Router::new()
         .route("/model-picker", post(list))
         .route("/model-picker/use", post(use_model))
         .route("/model-picker/pin", get(read_pin).put(set_pin))
         .route("/model-picker/allow-paid", put(set_allow_paid))
+        .route("/model-picker/loads", get(load::view))
+        .route("/model-picker/load", post(load::load))
+        .route("/model-picker/unload", post(load::unload))
+        .route("/model-picker/cancel", post(load::cancel))
+        .route("/model-picker/predictive", get(load::read_predictive).put(load::set_predictive))
         .layer(Extension(engines))
+        .layer(Extension(loads))
 }
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {

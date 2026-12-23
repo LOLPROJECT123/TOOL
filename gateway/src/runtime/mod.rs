@@ -10,15 +10,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-/// Budget-aware LRU warm pool for fast model startup (Phase 1: Cold vs Warm TTFT tracking + predictive preload).
+/// The models TOOL used last. This is TOOL's own record: it says nothing about
+/// what an engine has in memory (`model_picker::load` asks the engine).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarmModelEntry {
     pub model_id: String,
     pub provider: String,
-    pub loaded_at: String,
     pub last_used_at: String,
-    pub cold_load_ms: f64,
-    pub prefix_kv_warm: bool,
 }
 
 #[derive(Clone)]
@@ -35,7 +33,8 @@ impl WarmPool {
         }
     }
 
-    /// Touch or warm-load a model. Returns `(was_warm, cold_load_ms)`.
+    /// Note that a model is being used. Returns `(used_recently, cold_load_ms)`.
+    /// The load time is always 0: nothing here measures one.
     pub fn ensure_warm(&self, provider: &str, model_id: &str) -> (bool, f64) {
         let mut pool = self.entries.lock().unwrap();
         let now = Utc::now().to_rfc3339();
@@ -45,19 +44,9 @@ impl WarmPool {
         {
             let mut entry = pool.remove(pos).unwrap();
             entry.last_used_at = now;
-            entry.prefix_kv_warm = true;
             pool.push_back(entry);
             return (true, 0.0);
         }
-
-        // Simulate/measure cold load overhead (in real llama.cpp/Ollama, this records actual load latency)
-        let cold_ms = if provider == "local_builtin" {
-            42.0
-        } else if matches!(provider, "claude" | "gemini") {
-            15.0 // TLS + HTTP/2 pool warm-up
-        } else {
-            320.0
-        };
 
         if pool.len() >= self.capacity {
             pool.pop_front();
@@ -65,19 +54,9 @@ impl WarmPool {
         pool.push_back(WarmModelEntry {
             model_id: model_id.to_string(),
             provider: provider.to_string(),
-            loaded_at: now.clone(),
             last_used_at: now,
-            cold_load_ms: cold_ms,
-            prefix_kv_warm: false,
         });
-        (false, cold_ms)
-    }
-
-    /// Predictive preload triggered while typing / on session focus.
-    pub fn preload_predicted(&self, provider: &str, model_id: &str) -> WarmModelEntry {
-        self.ensure_warm(provider, model_id);
-        let pool = self.entries.lock().unwrap();
-        pool.back().cloned().unwrap()
+        (false, 0.0)
     }
 
     pub fn list(&self) -> Vec<WarmModelEntry> {
