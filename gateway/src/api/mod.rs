@@ -4055,9 +4055,8 @@ struct SendBotMessageReq {
     simulate_only: Option<bool>,
 }
 
-/// What is said instead of a message that looks as if it holds a password or
-/// a key. Fixed words: none of the message is repeated.
-const HELD_BACK: &str = "A message was held back because it seems to contain a password or key. It was not saved or sent to a model.";
+/// What is said instead of a message that the owner-only word list matches. Fixed words: none of the message is repeated.
+const HELD_BACK: &str = "A message was held back because it seems to contain a password, one-time code, card detail, social security number or captcha. It was not saved or sent to a model.";
 const HELD_BACK_NEXT: &str = "Take it out and send again.";
 const PAUSED: &str = "I stopped before doing anything.";
 
@@ -4067,19 +4066,13 @@ fn looks_secret(text: &str) -> bool {
 }
 
 /// The check every way to a bot's turn passes before anything is written.
-/// `bots` are those the text would start. When it is held back, they wait for
-/// the owner and this is the answer to the sender; the caller stores only
-/// fixed words.
-fn hold_back(state: &AppState, bots: &[&crate::superbot::BotProfile], text: &str) -> Option<serde_json::Value> {
+/// `bots` are those the text would start. When it is held back this is the
+/// answer to the sender; the caller stores only fixed words.
+fn hold_back(bots: &[&crate::superbot::BotProfile], text: &str) -> Option<serde_json::Value> {
     if bots.is_empty() || !looks_secret(text) {
         return None;
     }
-    for bot in bots {
-        let blocked = crate::durable::AgentLifecycleState::Blocked;
-        BotTurn::start(state, &bot.id, &bot.name).end("blocked", blocked, WAITING_FOR_OWNER);
-    }
     Some(serde_json::json!({
-        "blocked": true,
         "held_back": true,
         "notice": format!("{HELD_BACK} {HELD_BACK_NEXT}"),
     }))
@@ -4365,7 +4358,11 @@ async fn send_bot_message_handler(
         }
     };
 
-    if let Some(mut held) = hold_back(&state, &[&bot], &req.content) {
+    if let Some(mut held) = hold_back(&[&bot], &req.content) {
+        // The owner's own message: the bot waits for them.
+        let blocked = crate::durable::AgentLifecycleState::Blocked;
+        BotTurn::start(&state, &id, &bot.name).end("blocked", blocked, WAITING_FOR_OWNER);
+        held["blocked"] = serde_json::json!(true);
         let msg = state
             .superbot
             .append_message(&id, "bot", &bot.name, &format!("{PAUSED} {HELD_BACK}"), None, None, Some(0.0))
@@ -4430,7 +4427,7 @@ async fn delegate_bot_handler(
         }
     };
 
-    if let Some(held) = hold_back(&state, &[&target_bot], &req.task) {
+    if let Some(held) = hold_back(&[&target_bot], &req.task) {
         // Both sides see that a task was held back, and whose it was.
         for (log, other, line) in [
             (&from_id, &target_bot, format!("Task for **{}** held back. {HELD_BACK}", target_bot.name)),
@@ -4961,7 +4958,7 @@ async fn post_channel_message_handler(
         .iter()
         .filter(|b| named.iter().any(|h| b.id.eq_ignore_ascii_case(h) || b.name.eq_ignore_ascii_case(h)))
         .collect();
-    if let Some(mut held) = hold_back(&state, &started, &req.content) {
+    if let Some(mut held) = hold_back(&started, &req.content) {
         return match state.collab.append_channel_message(&channel_id, "tool", "agent", HELD_BACK, 0.0) {
             Ok(line) => {
                 held["message"] = serde_json::json!(line);

@@ -1,6 +1,7 @@
-//! A message that seems to hold a password or key, on every way to a bot's
-//! turn. Loopback only: the "model" is a local mock that must not be called.
-use super::bot_turn_tests::{bot, call, env, shown, Env};
+//! A message the owner-only word list matches, on every way to a bot's turn.
+//! Loopback only: the "model" is a local mock that must not be called; where
+//! it must not, it answers at once with an error, so a miss fails quickly.
+use super::bot_turn_tests::{bot, call, env, restarted, shown, Env};
 use super::*;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -9,6 +10,13 @@ const SECRET: &str = "hunter2-ZQX";
 
 fn secret_text() -> String {
     format!("my password is {SECRET}")
+}
+
+/// No turn started and the bot's state is as it was.
+async fn untouched(e: &Env, id: &str) {
+    let (_, agents) = call(&e.app, "GET", "/api/agents/lifecycle", None).await;
+    assert_eq!(agents["agents"], json!([]));
+    assert_eq!(e.state.superbot.get_bot(id).unwrap().unwrap().status, "idle");
 }
 
 /// Every file the gateway wrote, and every list it can show.
@@ -33,18 +41,19 @@ fn not_called(heard: &mut UnboundedReceiver<()>) {
 
 fn held(status: StatusCode, answer: &Value) {
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!((&answer["blocked"], &answer["held_back"]), (&json!(true), &json!(true)), "{answer}");
+    assert_eq!(answer["held_back"], json!(true), "{answer}");
     assert_eq!(answer["notice"], json!(format!("{HELD_BACK} {HELD_BACK_NEXT}")));
 }
 
 #[tokio::test]
 async fn a_direct_message_is_held_back() {
     let e = env();
-    let (id, mut heard) = bot(&e, "bot-check-direct", None).await;
+    let (id, mut heard) = bot(&e, "bot-check-direct", Some(400)).await;
     let (status, answer) =
         call(&e.app, "POST", &format!("/api/bots/{id}/messages"), Some(json!({ "content": secret_text() }))).await;
     held(status, &answer);
     not_called(&mut heard);
+    assert_eq!(answer["blocked"], json!(true));
     assert_eq!(answer["reply"]["content"], json!(format!("I stopped before doing anything. {HELD_BACK}")));
     assert!(!logged(&e, &id).contains("Owner Task"));
     assert_eq!(shown(&e, &id).await.0, "blocked");
@@ -55,13 +64,14 @@ async fn a_direct_message_is_held_back() {
 async fn a_delegated_task_is_held_back() {
     let e = env();
     let (from, _) = bot(&e, "bot-check-sender", None).await;
-    let (to, mut heard) = bot(&e, "bot-check-delegated", None).await;
+    let (to, mut heard) = bot(&e, "bot-check-delegated", Some(400)).await;
     let body = json!({ "target_bot_id": to, "task": secret_text() });
     let (status, answer) = call(&e.app, "POST", &format!("/api/bots/{from}/delegate"), Some(body)).await;
     held(status, &answer);
     not_called(&mut heard);
     assert!(logged(&e, &from).contains("held back") && logged(&e, &to).contains("held back"));
-    assert_eq!(shown(&e, &to).await.0, "blocked");
+    untouched(&e, &to).await;
+    assert_eq!(answer["blocked"], Value::Null);
     nowhere_stored(&e, &answer).await;
 }
 
@@ -74,7 +84,7 @@ async fn channel(e: &Env, id: &str) -> String {
 #[tokio::test]
 async fn a_channel_mention_is_held_back() {
     let e = env();
-    let (id, mut heard) = bot(&e, "bot-check-mention", None).await;
+    let (id, mut heard) = bot(&e, "bot-check-mention", Some(400)).await;
     let uri = channel(&e, &id).await;
     let body = json!({ "content": format!("@{id} {}", secret_text()) });
     let (status, answer) = call(&e.app, "POST", &uri, Some(body)).await;
@@ -82,7 +92,7 @@ async fn a_channel_mention_is_held_back() {
     not_called(&mut heard);
     let (_, list) = call(&e.app, "GET", &uri, None).await;
     assert!(list.to_string().contains(HELD_BACK), "{list}");
-    assert_eq!(shown(&e, &id).await.0, "blocked");
+    untouched(&e, &id).await;
     nowhere_stored(&e, &answer).await;
 }
 
@@ -111,7 +121,7 @@ async fn an_ordinary_direct_message_still_gets_its_turn() {
 #[tokio::test]
 async fn a_turn_that_was_not_checked_does_not_start() {
     let e = env();
-    let (id, mut heard) = bot(&e, "bot-check-net", None).await;
+    let (id, mut heard) = bot(&e, "bot-check-net", Some(400)).await;
     let made = e.state.superbot.get_bot(&id).unwrap().unwrap();
     let out = execute_bot_turn(&e.state, &made, &secret_text(), false).await;
     assert_eq!(out.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
@@ -142,4 +152,25 @@ async fn a_wait_for_the_owner_outlasts_other_work() {
     let next = json!({ "content": "done, go on", "simulate_only": true });
     call(&e.app, "POST", &direct, Some(next)).await;
     assert_eq!(shown(&e, &id).await.0, "done");
+}
+
+#[tokio::test]
+async fn a_wait_for_the_owner_outlasts_a_restart_during_other_work() {
+    let e = env();
+    let (from, _) = bot(&e, "bot-check-restart-from", None).await;
+    let (id, mut heard) = bot(&e, "bot-check-restart", None).await;
+    call(&e.app, "POST", &format!("/api/bots/{id}/messages"), Some(json!({ "content": secret_text() }))).await;
+    let app = e.app.clone();
+    let uri = format!("/api/bots/{from}/delegate");
+    let task = json!({ "target_bot_id": id, "task": "tidy up" });
+    let turn = tokio::spawn(async move { call(&app, "POST", &uri, Some(task)).await });
+    tokio::time::timeout(std::time::Duration::from_secs(20), heard.recv()).await.expect("the task reaches the model");
+    assert_eq!(shown(&e, &id).await.0, "working");
+
+    let state = restarted(&e);
+    settle_turns_cut_off_by_restart(&state);
+    let listed = state.durable.lifecycles.read().unwrap().get(&id).map(|a| a.detail.clone());
+    assert_eq!(listed.as_deref(), Some(WAITING_FOR_OWNER));
+    assert_eq!(state.superbot.get_bot(&id).unwrap().unwrap().status, "blocked");
+    turn.abort();
 }

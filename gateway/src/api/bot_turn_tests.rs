@@ -303,7 +303,7 @@ async fn a_turn_that_crashes_is_not_left_working() {
 }
 
 /// The same data as a gateway that has just started sees it.
-fn restarted(e: &Env) -> AppState {
+pub(super) fn restarted(e: &Env) -> AppState {
     let mut state = e.state.clone();
     state.durable = crate::durable::DurableStore::open(&state.config.db_path).unwrap();
     state
