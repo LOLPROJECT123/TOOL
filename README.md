@@ -76,6 +76,16 @@ Not included in this archive (the AppImage/.deb/APK binaries were omitted to kee
 
 ---
 
+## Phone Layout, Usage Meter & Side Questions
+
+- **Phone layout ([docs/mobile-shell.md](docs/mobile-shell.md)):** Tabs (`Home`, `Agent`, `Images`) and tiles under `More` (`Temporary chat`, `Library`, `Projects`, `Artifacts`, `Plugins`, `Settings`, `Device & OS`). Honest limits: the Images tab makes local geometric patterns only (no image model yet), agents cannot be started from the phone, Watch Later is unencrypted on this phone only, and remote chat from a real phone is not wired yet. Native OS integration contracts live in [mobile-shell/README.md](mobile-shell/README.md) (not wired yet; no iOS target in this repo).
+- **Temporary chat ([docs/temporary-chat.md](docs/temporary-chat.md)):** In-memory only (`POST /api/temp-chat/reply`), wiped on close or reload. No chat, history, memory, search entry, context record, or trace is saved.
+- **Usage meter API ([docs/usage-meter.md](docs/usage-meter.md)):** Owner-only gateway routes (`GET /api/usage-meter`, `GET /api/usage-meter/history`, `PUT/DELETE /api/usage-meter/balance/<provider>`) with `exact` / `estimated` / `unknown` certainty labels — unknown values are never shown as `0`. The composer meter UI is not merged yet.
+- **Slash commands & `/btw` side questions ([docs/commands.md](docs/commands.md)):** Context-aware, read-only side questions (`gateway/src/btw/`, `web/src/components/BtwPanel.tsx`) with citations, local-model default, and no main-history mutation.
+- **Onboarding & state cards (components on `main`):** Reusable `FirstLaunchFlow`, `EmptyStateCard`, and `ErrorStateCard` live in `web/src/components/onboarding/` (pending wiring into `App.tsx`).
+
+---
+
 ## Running the Automated Test Suite
 
 ```bash

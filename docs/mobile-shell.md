@@ -127,12 +127,59 @@ and unmounted when the owner leaves it.
   elsewhere, the screen says so and the words stay in the box. While it cannot be read, privacy shows
   as unknown and messages are sent as Local Only.
 
+## Screens on `main`
+
+### Tabs
+
+- **Home** (`web/src/mobile/home/`): Chat, queue / send-now, `/btw` side
+  questions, model picker, and the `Local Only` privacy chip.
+- **Agent** (`web/src/mobile/agent/`, tab `agent`): View active and recent
+  agents, owner-only steps, and stop background commands. Starting agents from
+  the phone is not available yet.
+- **Images** (`web/src/mobile/images/`, tab `images`): Local geometric pattern
+  maker. There is no image generation model yet.
+
+### Tiles under More
+
+- **Temporary chat** (`web/src/mobile/temp/`, tile `temp-chat`): In-memory
+  only, wiped on close or reload. See [temporary-chat.md](temporary-chat.md).
+- **Library** (`web/src/mobile/library/`, tile `library`): Search across
+  workspace files, images, and chats.
+- **Projects** (`web/src/mobile/projects/`, tile `projects`): Groups workspace
+  chats and waiting-on-you requests.
+- **Artifacts** (`web/src/mobile/artifacts/`, tile `artifacts`): In-memory
+  Markdown doc and deck editor with export (no titles or text stored in
+  `localStorage`).
+- **Plugins** (`web/src/mobile/plugins/`, tile `plugins`): Review,
+  approve/reject, activate/disable plugins and skill packs, lockfile check,
+  LoRA adapters, and agent descriptions.
+- **Settings** (`web/src/mobile/settings/`, tile `settings`): Read-only
+  `Local Only` status, record-timing toggle, paired devices list, spending
+  summary, and gateway info.
+- **Device & OS** (`web/src/mobile/os/`, tile `os-integration`): OS
+  integration plan and phone-only Watch Later list. Native widgets, shortcuts,
+  share sheet, and notifications are not wired yet — see
+  [../mobile-shell/README.md](../mobile-shell/README.md).
+
 ## What is kept on the device
 
-`localStorage` only: the layout choice, the appearance choice, and the
-profiles (name, pinned tiles, recently opened tiles, last tab, screen and chat
-id). Profiles only change how the app looks. They don't protect or separate
-chats. If the device refuses to store, More says so.
+`localStorage` only:
+
+- `harness-layout` — the layout choice (phone or full layout).
+- `harness-mobile-theme` — the appearance choice.
+- `harness-mobile-profiles` — profiles (name, pinned tiles, recently opened
+  tiles, last tab, screen, and chat id). Profiles only change how the app
+  looks; they don't protect or separate chats.
+- `harness.mobile.projects.pinned.v1` — pinned project IDs only.
+- `harness-mobile-watch-later` — Watch Later titles and links saved on purpose
+  by the owner, **unencrypted on this phone** (anyone who can open the browser
+  can read them).
+- `harness.onboarding.dismissed.v1` — onboarding dismissal flag (used by the
+  reusable components in `web/src/components/onboarding/`, pending wiring into
+  `App.tsx`).
+
+The shell also writes and immediately removes `harness-mobile-check` to detect
+whether storage works. If the device refuses to store, More says so.
 
 ## Offline
 
@@ -142,10 +189,23 @@ time while offline cannot load.
 
 ## Not there yet
 
-Agents, images, library, projects, scheduled tasks, code,
-plugins, voice, settings and widgets. Starting a task from the phone layout.
-Some slash commands answer that their screen is in the full layout. Chat from a
-real phone is not possible yet: the gateway answers only on its own computer,
-and a phone's sign-in covers approvals only. That follows separately. Not tried
-on a real phone. There is no iOS project in the repository.
+- Starting a task or agent from the phone layout.
+- A real image generation model (the Images tab makes local geometric patterns
+  only).
+- Separate multi-workspace projects.
+- Scheduled tasks UI/runner (open PR #158; task execution is not built yet).
+- Voice screen (open PR #162; phone mic upload is not built yet).
+- Code / worktrees mobile screen (open PR #165).
+- Composer metrics meter UI (open PR #161; the owner-only gateway API is on
+  `main`, see [usage-meter.md](usage-meter.md)).
+- Desktop parity hub (open PR #173), accessibility/i18n helpers (open PR #174),
+  and text-selection Quote + Side Question toolbar (open PR #178).
+- Native iOS/Android widgets, shortcuts, share sheet, and push notifications
+  (contracts only in [../mobile-shell/README.md](../mobile-shell/README.md);
+  there is no Xcode iOS target in the repository).
+- Some slash commands answer that their screen is in the full layout.
+- Chat from a real phone over a remote transport: the gateway answers only on
+  its own computer, and a phone's sign-in covers approvals only. Not tried on a
+  real phone.
+
 The temporary chat is described in [temporary-chat.md](temporary-chat.md).
