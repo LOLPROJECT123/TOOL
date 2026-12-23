@@ -332,13 +332,11 @@ pub fn set_balance(conn: &Connection, b: &Balance) -> Result<()> {
     Ok(())
 }
 
-/// Whether a ledger row written after the balance was typed is stamped before
-/// it: the clock was put back, and the dated sums cannot be trusted.
-pub fn clock_moved_back(conn: &Connection, b: &Balance) -> Result<bool> {
-    let Some(rowid) = b.ledger_rowid else { return Ok(false) };
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM spend_ledger WHERE rowid > ?1 AND created_at < ?2 LIMIT 1")?
-        .exists(params![rowid, b.entered_at])?)
+pub const BEFORE_SQL: &str = "SELECT 1 FROM spend_ledger NOT INDEXED WHERE rowid > ?1 AND created_at < ?2 LIMIT 1";
+
+/// Whether a ledger row after `rowid` is stamped before `at`.
+pub fn stamped_before(conn: &Connection, rowid: i64, at: &str) -> Result<bool> {
+    Ok(conn.prepare_cached(BEFORE_SQL)?.exists(params![rowid, at])?)
 }
 
 pub fn delete_balance(conn: &Connection, provider: &str) -> Result<()> {

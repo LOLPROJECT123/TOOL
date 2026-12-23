@@ -623,7 +623,7 @@ fn reading_writes_nothing_and_the_dated_reads_use_the_indexes() {
         })
         .unwrap()
     };
-    for sql in [store::ROWS_AFTER_SQL, store::ROW_SQL] {
+    for sql in [store::ROWS_AFTER_SQL, store::ROW_SQL, store::BEFORE_SQL] {
         assert!(plan(sql).contains("INTEGER PRIMARY KEY"), "{}", plan(sql));
     }
     for sql in [store::ROWS_BETWEEN_SQL, store::BEGAN_SQL] {

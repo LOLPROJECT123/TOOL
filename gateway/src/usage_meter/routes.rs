@@ -369,7 +369,10 @@ fn balance_rows<Z: TimeZone>(
             let mut remaining = Value::unknown(&b.currency);
             let note = if b.currency != USD {
                 Some(format!("Spending is recorded in US dollars, so it is not taken from a balance in {}.", b.currency))
-            } else if store::clock_moved_back(conn, b)? {
+            } else if match b.ledger_rowid {
+                Some(rowid) => cache.clock_moved_back(conn, rowid, &b.entered_at)?,
+                None => false,
+            } {
                 Some("This computer's clock was put back after you entered this. Enter the current balance.".to_string())
             } else {
                 let from = spent_since(zone, b)?;

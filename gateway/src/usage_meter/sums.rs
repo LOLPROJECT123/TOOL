@@ -44,6 +44,9 @@ pub struct Cache {
     open: BTreeSet<i64>,
     held: Quarters,
     checked: Option<Instant>,
+    /// For each balance: how far the ledger was searched for a row stamped
+    /// before it, and whether one was found.
+    clock: BTreeMap<(i64, String), (i64, bool)>,
     /// Ledger rows read so far, to show what a request costs.
     pub rows_read: u64,
 }
@@ -245,6 +248,15 @@ impl Cache {
             self.checked = Some(Instant::now());
         }
         due
+    }
+
+    /// Whether a row written after `rowid` is stamped before `at`: the clock
+    /// was put back. Only rows not searched before are looked at.
+    pub fn clock_moved_back(&mut self, conn: &Connection, rowid: i64, at: &str) -> Result<bool> {
+        let (from, found) = self.clock.get(&(rowid, at.to_string())).copied().unwrap_or((rowid, false));
+        let found = found || (self.last_rowid > from && store::stamped_before(conn, from, at)?);
+        self.clock.insert((rowid, at.to_string()), (self.last_rowid.max(rowid), found));
+        Ok(found)
     }
 
     /// Everything, carried-over spend included.
