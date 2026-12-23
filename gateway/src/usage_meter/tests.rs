@@ -1,5 +1,6 @@
 use super::routes::{history, meter, Clock};
 use super::store::{self, day_start};
+use super::sums::Cache;
 use super::window::{catalogue_window, engine_window, Windows};
 use super::{Kind, Source, Value, USD};
 use crate::api::AppState;
@@ -28,6 +29,7 @@ struct Env {
     db: Database,
     state: AppState,
     app: Router,
+    cache: std::sync::Mutex<Cache>,
 }
 
 fn env() -> Env {
@@ -56,7 +58,7 @@ fn env() -> Env {
         ecosystem: crate::local_engines::EcosystemState::default(),
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
-    let env = Env { _dir: dir, db: state.db.clone(), app: crate::api::build_router(state.clone()), state };
+    let env = Env { _dir: dir, db: state.db.clone(), app: crate::api::build_router(state.clone()), state, cache: Default::default() };
     // The price rows behind the hand-written ledger rows.
     for provider in ["claude", "openai", "gemini", "openrouter"] {
         price(&env.db, provider, "m", "price table", Some(0.1));
@@ -178,7 +180,7 @@ fn clock(now: &str) -> Clock<Zone> {
 fn answer_by(e: &Env, sid: &str, clock: &Clock<Zone>) -> Json {
     let conn = store::open_read(&e.state.config.db_path).unwrap();
     let chat = store::chat(&conn, sid).unwrap().unwrap();
-    meter(&conn, &chat, clock, |_| Windows::default()).unwrap()
+    meter(&conn, &e.cache, &chat, clock, |_| Windows::default()).unwrap()
 }
 
 fn answer(e: &Env, sid: &str, now: &str) -> Json {
@@ -187,7 +189,7 @@ fn answer(e: &Env, sid: &str, now: &str) -> Json {
 
 fn days(e: &Env, now: &str, n: i64) -> Json {
     let conn = store::open_read(&e.state.config.db_path).unwrap();
-    history(&conn, &clock(now), n).unwrap()
+    history(&conn, &e.cache, &clock(now), n).unwrap()
 }
 
 fn reply(e: &Env, sid: &str, provider: &str, residency: &str, cost: f64, source: &str, tokens: (i64, i64), speed: f64) {
@@ -399,15 +401,14 @@ async fn a_local_engine_states_its_own_window() {
     let app = super::routes::routes_with(engines)
         .layer(axum::Extension(Principal::Owner(crate::principal::OwnerPrincipal { session_id: None })))
         .with_state(e.state.clone());
-    let get = || call(&app, "GET", "/usage-meter?session=SID", ROOT, None);
-    let _ = get;
     // The engine's window wins over the one the request named.
     request(&e, &sid, 1, "ollama", "qwen3", true, Some(1000), true);
     reply(&e, &sid, "ollama", "Local", 0.0, "free_destination", (1000, 24), 5.0);
     let (st, v) = call(&app, "GET", &format!("/usage-meter?session={sid}"), ROOT, None).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    is(&v["context"]["total"], "exact", 4096.0, "engine reported");
-    is(&v["context"]["percent"], "exact", 25.0, "TOOL's estimate");
+    // The address the chat used is not recorded, so this is an estimate.
+    is(&v["context"]["total"], "estimated", 4096.0, "engine reported");
+    is(&v["context"]["percent"], "estimated", 25.0, "TOOL's estimate");
 }
 
 #[test]
@@ -622,7 +623,10 @@ fn reading_writes_nothing_and_the_dated_reads_use_the_indexes() {
         })
         .unwrap()
     };
-    for sql in [store::BETWEEN_SQL, store::HISTORY_SQL, store::BEGAN_SQL] {
+    for sql in [store::ROWS_AFTER_SQL, store::ROW_SQL] {
+        assert!(plan(sql).contains("INTEGER PRIMARY KEY"), "{}", plan(sql));
+    }
+    for sql in [store::ROWS_BETWEEN_SQL, store::BEGAN_SQL] {
         assert!(plan(sql).contains("idx_spend_created"), "{}", plan(sql));
     }
     assert!(plan(store::CHAT_SQL).contains("idx_usage_session"), "{}", plan(store::CHAT_SQL));
@@ -636,6 +640,12 @@ async fn balances_are_owner_entered_estimates_and_keep_their_currency() {
         let (app, uri) = (e.app.clone(), format!("/api/usage-meter/balance/{p}"));
         async move { call(&app, "PUT", &uri, ROOT, Some(body)).await.0 }
     };
+    // Spending before the date is not taken off.
+    settled(&e.db, "claude", 100.0, "2026-04-30T12:00:00+00:00");
+    settled(&e.db, "claude", 3.0, "2026-05-01T12:00:00+00:00");
+    settled(&e.db, "openai", 4.0, "2026-05-02T12:00:00+00:00");
+    settled(&e.db, "gemini", 5.0, "2026-05-02T12:00:00+00:00");
+    row(&e.db, "claude", true, "unconfirmed", 2.0, None, "", "2026-05-03T12:00:00+00:00");
     let date = "2026-05-01";
     for (p, amount, currency) in [("claude", 10.0, "USD"), ("openai", 1.0, "USD"), ("gemini", 20.0, "EUR")] {
         assert_eq!(put(p, json!({ "amount": amount, "currency": currency, "date": date })).await, StatusCode::NO_CONTENT);
@@ -653,12 +663,6 @@ async fn balances_are_owner_entered_estimates_and_keep_their_currency() {
     }
     assert_eq!(put("claude", json!({ "amount": 1.0, "currency": "USD", "date": date, "owner": "x" })).await, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Spending before the date is not taken off.
-    settled(&e.db, "claude", 100.0, "2026-04-30T12:00:00+00:00");
-    settled(&e.db, "claude", 3.0, "2026-05-01T12:00:00+00:00");
-    settled(&e.db, "openai", 4.0, "2026-05-02T12:00:00+00:00");
-    settled(&e.db, "gemini", 5.0, "2026-05-02T12:00:00+00:00");
-    row(&e.db, "claude", true, "unconfirmed", 2.0, None, "", "2026-05-03T12:00:00+00:00");
     let v = answer(&e, &sid, "2026-06-01T12:00:00Z");
     check_values(&v);
     let of = |p: &str| v["balances"].as_array().unwrap().iter().find(|b| b["provider"] == p).unwrap().clone();
@@ -836,7 +840,7 @@ fn a_call_held_since_before_this_start_is_unconfirmed() {
         is(&v["money"][period]["unconfirmed"], "estimated", 2.0, "spend ledger");
     }
     let conn = store::open_read(&e.state.config.db_path).unwrap();
-    let h = history(&conn, &c, 3).unwrap();
+    let h = history(&conn, &e.cache, &c, 3).unwrap();
     is(&h["rows"][0]["unconfirmed"], "estimated", 2.0, "spend ledger");
 }
 
@@ -853,6 +857,7 @@ fn a_balance_typed_today_counts_spend_from_that_moment() {
             currency: "USD".into(),
             as_of: as_of.into(),
             entered_at: "2026-05-01T19:00:00+00:00".into(),
+            ledger_rowid: None,
         };
         e.db.with_conn(|c| store::set_balance(c, &b)).unwrap();
         let v = answer(&e, &sid, "2026-05-01T22:00:00Z");
@@ -900,4 +905,220 @@ async fn the_meter_does_not_wait_for_the_database_lock_and_cannot_write() {
     conn.execute_batch("BEGIN; SELECT COUNT(*) FROM spend_ledger;").unwrap();
     settled(&e.db, "claude", 1.0, "2026-05-01T12:00:00+00:00");
     assert!(conn.execute("UPDATE sessions SET title = 'x'", []).is_err());
+}
+
+fn read_so_far(e: &Env) -> u64 {
+    super::sums::lock(&e.cache).rows_read
+}
+
+#[test]
+fn a_request_reads_only_what_is_new_or_still_open() {
+    let e = env();
+    let sid = chat(&e);
+    for i in 0..40 {
+        settled(&e.db, "claude", 0.5, &format!("2026-05-{:02}T12:00:00+00:00", 1 + i % 28));
+    }
+    row(&e.db, "claude", true, "reserved", 2.0, None, "price table", "2026-06-01T11:00:00+00:00");
+    let now = "2026-06-01T12:00:00Z";
+    answer(&e, &sid, now);
+    assert_eq!(read_so_far(&e), 41);
+    // The open row again, and nothing else.
+    answer(&e, &sid, now);
+    days(&e, now, 400);
+    assert_eq!(read_so_far(&e), 43);
+    settled(&e.db, "claude", 1.0, "2026-06-01T11:30:00+00:00");
+    let v = answer(&e, &sid, now);
+    assert_eq!(read_so_far(&e), 45);
+    is(&v["money"]["all_time"]["spent"], "exact", 21.0, "spend ledger");
+    // Settled: read once more, then never again.
+    e.db.with_conn(|c| Ok(c.execute("UPDATE spend_ledger SET status = 'settled', actual_usd = 2.0 WHERE status = 'reserved'", [])?)).unwrap();
+    let v = answer(&e, &sid, now);
+    is(&v["money"]["all_time"]["spent"], "exact", 23.0, "spend ledger");
+    answer(&e, &sid, now);
+    assert_eq!(read_so_far(&e), 46);
+}
+
+fn assert_same(kept: &[store::Totals], plain: &[store::Totals], what: &str) {
+    let key = |t: &store::Totals| {
+        let micro = |v: f64| (v * 1e6).round() as i64;
+        (
+            (t.provider.clone(), t.paid_rows, t.rough, t.reserved, t.unconfirmed, t.latest.clone()),
+            (micro(t.settled_usd), micro(t.reserved_usd), micro(t.unconfirmed_usd)),
+        )
+    };
+    assert_eq!(kept.iter().map(key).collect::<Vec<_>>(), plain.iter().map(key).collect::<Vec<_>>(), "{what}");
+}
+
+#[test]
+fn kept_sums_match_plain_sums_through_many_changes() {
+    let e = env();
+    let mut seed: u64 = 145;
+    let mut pick = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let started = "2026-05-04T00:00:00+00:00";
+    let cache = std::sync::Mutex::new(Cache::default());
+    let conn = store::open_read(&e.state.config.db_path).unwrap();
+    let time = |pick: &mut dyn FnMut(u64) -> u64| {
+        let minute = [0, 7, 15, 29, 30, 44, 45, 59][pick(8) as usize];
+        format!("2026-05-{:02}T{:02}:{minute:02}:{:02}+00:00", 1 + pick(8), pick(24), pick(2) * 30)
+    };
+    for step in 0..600 {
+        let op = pick(11);
+        let at = time(&mut pick);
+        let provider = ["claude", "openai"][pick(2) as usize];
+        let status = ["reserved", "settled", "unconfirmed"][pick(3) as usize];
+        let run = if pick(10) == 0 { "carryover" } else { "run" };
+        let source = ["price table", "not sent", "page (entered by owner)", "other"][pick(4) as usize];
+        let (paid, cost, priced) = (pick(8) != 0, pick(1000) as f64 / 64.0, pick(2) == 0);
+        e.db.with_conn(|c| {
+            let open = "rowid = (SELECT rowid FROM spend_ledger WHERE status = 'reserved' ORDER BY rowid LIMIT 1)";
+            match op {
+                0..=5 => {
+                    c.execute(
+                        "INSERT INTO spend_ledger (id, run_id, principal, provider, model_id, paid, reserved_usd, actual_usd, status, price_source, created_at)
+                         VALUES (?1, ?2, 'owner', ?3, 'm', ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![uuid::Uuid::new_v4().to_string(), run, provider, paid, cost, (status == "settled").then_some(cost), status, source, at],
+                    )?;
+                }
+                6 | 7 => { c.execute(&format!("UPDATE spend_ledger SET status = 'settled', actual_usd = ?1 WHERE {open}"), params![cost])?; }
+                8 => { c.execute(&format!("UPDATE spend_ledger SET status = 'unconfirmed' WHERE {open}"), [])?; }
+                // The newest rowid now holds another row, as after a reuse.
+                9 => {
+                    c.execute(
+                        "UPDATE spend_ledger SET id = ?1, actual_usd = ?2, reserved_usd = ?2, created_at = ?3
+                         WHERE rowid = (SELECT MAX(rowid) FROM spend_ledger)",
+                        params![uuid::Uuid::new_v4().to_string(), cost, at],
+                    )?;
+                }
+                _ => {
+                    c.execute(
+                        "INSERT OR REPLACE INTO model_prices (provider, model_pattern, match_kind, input_per_m, output_per_m, cache_read_per_m, source, effective_from, expires_on)
+                         VALUES (?1, 'other', 'exact', 1.0, 1.0, ?2, 'other', '2000-01-01', '2999-01-01')",
+                        params![provider, priced.then_some(0.1)],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Several changes can land between two requests.
+        if pick(3) == 0 {
+            continue;
+        }
+        let mut kept = super::sums::lock(&cache);
+        let tx = conn.unchecked_transaction().unwrap();
+        kept.refresh(&tx, started).unwrap();
+        assert_same(&kept.all(), &store::all_time(&tx, started).unwrap(), &format!("step {step}: all"));
+        let (a, b) = (time(&mut pick), time(&mut pick));
+        let (from, to) = if a <= b { (a, b) } else { (b, a) };
+        let kept_dated = kept.between(&tx, &from, &to).unwrap();
+        assert_same(&kept_dated, &store::between(&tx, started, &from, &to).unwrap(), &format!("step {step}: {from} to {to}"));
+    }
+}
+
+#[test]
+fn a_full_read_replaces_kept_sums_that_differ() {
+    let e = env();
+    let sid = chat(&e);
+    settled(&e.db, "claude", 1.0, "2026-06-01T11:00:00+00:00");
+    let now = "2026-06-01T12:00:00Z";
+    answer(&e, &sid, now);
+    let db = e.state.config.db_path.clone();
+    assert!(!super::sums::check(&e.cache, &db).unwrap());
+    // A final row changed in place, which the gateway never does.
+    e.db.with_conn(|c| Ok(c.execute("UPDATE spend_ledger SET actual_usd = 5.0", [])?)).unwrap();
+    assert!(super::sums::check(&e.cache, &db).unwrap());
+    is(&answer(&e, &sid, now)["money"]["all_time"]["spent"], "exact", 5.0, "spend ledger");
+    assert!(!super::sums::check(&e.cache, &db).unwrap());
+    let mut cache = super::sums::lock(&e.cache);
+    assert!(!cache.check_due(std::time::Duration::from_secs(3600)));
+    assert!(cache.check_due(std::time::Duration::ZERO));
+}
+
+#[test]
+fn one_answer_is_read_from_one_moment() {
+    let e = env();
+    let sid = chat(&e);
+    request(&e, &sid, 1, "claude", "claude-opus-5", true, Some(10), true);
+    reply(&e, &sid, "claude", "Third-party API", 0.5, "price_row", (10, 2), 3.0);
+    let conn = store::open_read(&e.state.config.db_path).unwrap();
+    let chat = store::chat(&conn, &sid).unwrap().unwrap();
+    let v = meter(&conn, &e.cache, &chat, &clock("2026-06-01T12:00:00Z"), |_| {
+        reply(&e, &sid, "claude", "Third-party API", 9.0, "price_row", (10, 2), 3.0);
+        Windows::default()
+    })
+    .unwrap();
+    is(&v["money"]["chat"]["spent"], "estimated", 0.5, "price table");
+}
+
+#[test]
+fn context_is_unknown_past_what_the_context_view_records() {
+    let e = env();
+    let sid = chat(&e);
+    request(&e, &sid, 1, "claude", "claude-opus-5", true, Some(10), true);
+    reply(&e, &sid, "claude", "Third-party API", 0.5, "price_row", (10, 2), 3.0);
+    let more = |from: i64, to: i64| {
+        e.db.with_conn(|c| {
+            Ok(c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 INSERT INTO context_requests (session_id, user_seq, created_at, provider, model_asked, model_served,
+                     context_limit, limit_stated, format, parts_json, total_bytes, adds_up, summary_seqs, replied,
+                     input_tokens, cached_tokens, cache_write_tokens)
+                 SELECT session_id, i, created_at, provider, model_asked, model_served, context_limit, limit_stated,
+                     format, parts_json, total_bytes, adds_up, summary_seqs, replied, input_tokens, cached_tokens,
+                     cache_write_tokens
+                 FROM context_requests, n WHERE context_requests.user_seq = 1",
+                params![from, to],
+            )?)
+        })
+        .unwrap();
+    };
+    more(2, context::MAX_ROWS_PER_SESSION - 1);
+    let now = "2026-06-01T12:00:00Z";
+    is(&answer(&e, &sid, now)["context"]["used"], "exact", 12.0, "provider reported");
+    more(context::MAX_ROWS_PER_SESSION, context::MAX_ROWS_PER_SESSION);
+    let v = answer(&e, &sid, now);
+    unknown(&v["context"]["used"]);
+    unknown(&v["context"]["percent"]);
+    unknown(&v["speed"]["last_reply"]);
+}
+
+#[test]
+fn context_is_unknown_after_twenty_failed_requests_in_a_row() {
+    let e = env();
+    let sid = chat(&e);
+    request(&e, &sid, 1, "claude", "claude-opus-5", true, Some(10), true);
+    reply(&e, &sid, "claude", "Third-party API", 0.5, "price_row", (10, 2), 3.0);
+    let now = "2026-06-01T12:00:00Z";
+    for seq in 2..21 {
+        request(&e, &sid, seq, "claude", "claude-opus-5", true, None, false);
+    }
+    is(&answer(&e, &sid, now)["context"]["used"], "exact", 12.0, "provider reported");
+    request(&e, &sid, 21, "claude", "claude-opus-5", true, None, false);
+    unknown(&answer(&e, &sid, now)["context"]["used"]);
+}
+
+#[tokio::test]
+async fn a_clock_put_back_after_a_balance_was_typed_makes_the_rest_unknown() {
+    let e = env();
+    let sid = chat(&e);
+    settled(&e.db, "claude", 1.0, "2026-05-01T12:00:00+00:00");
+    let body = json!({ "amount": 10.0, "currency": "USD", "date": "2026-05-01" });
+    let (st, _) = call(&e.app, "PUT", "/api/usage-meter/balance/claude", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let claude = || {
+        let v = answer(&e, &sid, "2999-01-01T00:00:00Z");
+        v["balances"].as_array().unwrap().iter().find(|b| b["provider"] == "claude").unwrap().clone()
+    };
+    is(&claude()["remaining"], "estimated", 9.0, "TOOL's estimate");
+    // Written after the balance, stamped before it.
+    settled(&e.db, "openai", 1.0, "2026-04-01T12:00:00+00:00");
+    let b = claude();
+    unknown(&b["remaining"]);
+    assert!(b["note"].as_str().unwrap().contains("clock"), "{b}");
+    // A balance stored before the ledger position was kept is as before.
+    e.db.with_conn(|c| Ok(c.execute("UPDATE usage_meter_balances SET ledger_rowid = NULL", [])?)).unwrap();
+    is(&claude()["remaining"], "estimated", 9.0, "TOOL's estimate");
 }

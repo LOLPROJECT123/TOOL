@@ -2,6 +2,7 @@
 //! as arguments; the handlers pass this computer's.
 
 use super::store::{self, day_start, stamp, Chat, Reply, Totals};
+use super::sums::{self, Cache};
 use super::window::{catalogue_window, engine_window, Windows};
 use super::{Kind, Source, Value, PERCENT, TIME, TOKENS, TOKENS_PER_SECOND, USD};
 use crate::api::AppState;
@@ -23,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value as Body};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 pub const HISTORY_MAX_DAYS: i64 = 400;
 const MAX_AMOUNT: f64 = 1e12;
@@ -33,6 +35,9 @@ pub fn routes() -> Router<AppState> {
     routes_with(Engines::default())
 }
 
+/// The kept ledger sums, one for this router's database.
+type Shared = Arc<Mutex<Cache>>;
+
 /// `routes` asking these engines for their windows.
 pub fn routes_with(engines: Engines) -> Router<AppState> {
     Router::new()
@@ -40,6 +45,7 @@ pub fn routes_with(engines: Engines) -> Router<AppState> {
         .route("/usage-meter/history", get(history_handler))
         .route("/usage-meter/balance/{provider}", put(put_balance).delete(delete_balance))
         .layer(Extension(engines))
+        .layer(Extension(Shared::default()))
 }
 
 fn fail(status: StatusCode, message: &str) -> Response {
@@ -76,6 +82,11 @@ pub struct Finished {
 /// A failed or stopped request has no saved reply and is stepped over (a
 /// bounded number of them).
 pub fn last_finished(conn: &Connection, sid: &str) -> anyhow::Result<Option<Finished>> {
+    // The context view records no more after its limit, so the newest row it
+    // has is then not the last request.
+    if context::row_count(conn, sid)? >= context::MAX_ROWS_PER_SESSION {
+        return Ok(None);
+    }
     let mut next = context::row_before(conn, sid, i64::MAX)?;
     for _ in 0..20 {
         let Some(row) = next else { break };
@@ -333,9 +344,9 @@ fn spent_since<Z: TimeZone>(zone: &Z, b: &store::Balance) -> anyhow::Result<Stri
 
 fn balance_rows<Z: TimeZone>(
     conn: &Connection,
+    cache: &mut Cache,
     zone: &Z,
     now: DateTime<Utc>,
-    started: &str,
 ) -> anyhow::Result<Vec<Body>> {
     let entered = store::balances(conn)?;
     let at = now.to_rfc3339();
@@ -358,10 +369,12 @@ fn balance_rows<Z: TimeZone>(
             let mut remaining = Value::unknown(&b.currency);
             let note = if b.currency != USD {
                 Some(format!("Spending is recorded in US dollars, so it is not taken from a balance in {}.", b.currency))
+            } else if store::clock_moved_back(conn, b)? {
+                Some("This computer's clock was put back after you entered this. Enter the current balance.".to_string())
             } else {
                 let from = spent_since(zone, b)?;
                 if !reads.contains_key(&from) {
-                    let totals = store::between(conn, started, &from, &until)?;
+                    let totals = cache.between(conn, &from, &until)?;
                     reads.insert(from.clone(), totals);
                 }
                 let mine = reads[&from].iter().find(|t| t.provider == *p).cloned().unwrap_or_default();
@@ -401,85 +414,93 @@ pub struct Clock<Z> {
     pub started: DateTime<Utc>,
 }
 
-/// `conn` is the meter's own read-only connection. `windows` is asked for
-/// what is known about the last reply's model.
+/// Everything in one answer is read in one transaction of `conn`, the meter's
+/// own read-only connection, so the figures fit together. `windows` is asked
+/// for what is known about the last reply's model.
 pub fn meter<Z: TimeZone>(
     conn: &Connection,
+    shared: &Mutex<Cache>,
     chat: &Chat,
     clock: &Clock<Z>,
     windows: impl FnOnce(&Finished) -> Windows,
 ) -> anyhow::Result<Body> {
     let Clock { zone, now, started } = clock;
-    let (now, started) = (*now, stamp(*started));
+    let now = *now;
     let sid = chat.id.as_str();
     let at = now.to_rfc3339();
-    let last = last_finished(conn, sid)?;
-    let windows = last.as_ref().map(windows).unwrap_or_default();
+    // Locked before the transaction's first read: the kept sums are then never
+    // newer than what it sees.
+    let mut cache = sums::lock(shared);
+    let tx = conn.unchecked_transaction()?;
+    cache.refresh(&tx, &stamp(*started))?;
     let today = now.with_timezone(zone).date_naive();
     let from = stamp(day_start(zone, today));
     let to = stamp(day_start(zone, today.succ_opt().unwrap_or(today)));
-    let mut today_json = ledger_period(&store::between(conn, &started, &from, &to)?, &at);
+    let mut today_json = ledger_period(&cache.between(&tx, &from, &to)?, &at);
     today_json["date"] = json!(today.to_string());
-    let mut all_json = ledger_period(&store::all_time(conn, &started)?, &at);
-    all_json["since"] = json!(store::ledger_began(conn)?);
+    let mut all_json = ledger_period(&cache.all(), &at);
+    all_json["since"] = json!(store::ledger_began(&tx)?);
+    let balances = balance_rows(&tx, &mut cache, zone, now)?;
+    drop(cache);
+    let last = last_finished(&tx, sid)?;
+    let windows = last.as_ref().map(windows).unwrap_or_default();
     Ok(json!({
         "session_id": sid,
         "generated_at": at,
         "context": context_part(chat, last.as_ref(), windows),
         "speed": { "last_reply": speed(last.as_ref()) },
-        "money": { "currency": USD, "chat": chat_period(conn, sid, now)?, "today": today_json, "all_time": all_json },
-        "balances": balance_rows(conn, zone, now, &started)?,
+        "money": { "currency": USD, "chat": chat_period(&tx, sid, now)?, "today": today_json, "all_time": all_json },
+        "balances": balances,
         "plans": plan_slots(),
     }))
 }
 
 /// Spend per local day and provider over the last `days` days (at most 400).
 /// Days with no paid call have no row.
-pub fn history<Z: TimeZone>(conn: &Connection, clock: &Clock<Z>, days: i64) -> anyhow::Result<Body> {
+pub fn history<Z: TimeZone>(
+    conn: &Connection,
+    shared: &Mutex<Cache>,
+    clock: &Clock<Z>,
+    days: i64,
+) -> anyhow::Result<Body> {
     let Clock { zone, now, started } = clock;
-    let (now, started) = (*now, stamp(*started));
+    let now = *now;
     let days = days.clamp(1, HISTORY_MAX_DAYS);
     let today = now.with_timezone(zone).date_naive();
     let first = today - chrono::Duration::days(days - 1);
-    let mut lines: BTreeMap<(NaiveDate, String), Totals> = BTreeMap::new();
-    store::history_rows(conn, &stamp(day_start(zone, first)), |r| {
-        let Ok(t) = DateTime::parse_from_rfc3339(&r.created_at) else { return };
-        let day = t.with_timezone(zone).date_naive();
-        if day > today {
-            return;
-        }
-        let line = lines.entry((day, r.provider)).or_default();
-        line.paid_rows += 1;
-        match r.status.as_str() {
-            "settled" => {
-                line.settled_usd += r.actual_usd.unwrap_or(r.reserved_usd);
-                line.rough += i64::from(r.rough);
-            }
-            // Held since before this start: it will never be settled.
-            "reserved" if r.created_at >= started => {
-                line.reserved += 1;
-                line.reserved_usd += r.reserved_usd;
-            }
-            _ => {
-                line.unconfirmed += 1;
-                line.unconfirmed_usd += r.reserved_usd;
-            }
-        }
-        if r.created_at > line.latest {
-            line.latest = r.created_at;
-        }
-    })?;
     let at = now.to_rfc3339();
-    let rows: Vec<Body> = lines
-        .into_iter()
-        .map(|((day, provider), mut t)| {
-            t.provider = provider;
-            let mut row = ledger_line(&t, &at).json();
-            row["date"] = json!(day.to_string());
-            row
-        })
-        .collect();
+    let mut cache = sums::lock(shared);
+    let tx = conn.unchecked_transaction()?;
+    cache.refresh(&tx, &stamp(*started))?;
+    let mut rows: Vec<Body> = Vec::new();
+    let mut day = first;
+    let mut from = day_start(zone, day);
+    while day <= today {
+        let Some(next) = day.succ_opt() else { break };
+        let to = day_start(zone, next);
+        for t in cache.between(&tx, &stamp(from), &stamp(to))? {
+            if t.paid_rows > 0 {
+                let mut row = ledger_line(&t, &at).json();
+                row["date"] = json!(day.to_string());
+                rows.push(row);
+            }
+        }
+        (day, from) = (next, to);
+    }
     Ok(json!({ "from": first.to_string(), "to": today.to_string(), "currency": USD, "rows": rows }))
+}
+
+/// Compare the kept sums with a full read now and then, away from the answer.
+fn check_later(shared: &Shared, path: PathBuf) {
+    if !sums::lock(shared).check_due(sums::CHECK_EVERY) {
+        return;
+    }
+    let shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = sums::check(&shared, &path) {
+            tracing::warn!(error = %e, "usage meter: the kept sums could not be checked");
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -504,20 +525,22 @@ async fn meter_handler(
     _owner: OwnerOnly,
     State(state): State<AppState>,
     Extension(engines): Extension<Engines>,
+    Extension(shared): Extension<Shared>,
     Query(q): Query<MeterQuery>,
 ) -> Response {
     let path: PathBuf = state.config.db_path.clone();
     let pricing = state.pricing.clone();
     let runtime = tokio::runtime::Handle::current();
+    check_later(&shared, path.clone());
     blocking(move || {
         let conn = store::open_read(&path)?;
         let Some(chat) = store::chat(&conn, &q.session)? else { return Ok(None) };
-        let answer = meter(&conn, &chat, &this_computer(), |last| {
+        let answer = meter(&conn, &shared, &chat, &this_computer(), |last| {
             let (row, local) = (&last.row, last.record.residency == "Local");
             let engine = local
                 .then(|| runtime.block_on(engine_window(&engines, &row.provider, &row.model_asked)))
                 .flatten()
-                .map(|n| Value::exact(n as f64, Source::EngineReported, &Utc::now().to_rfc3339(), TOKENS));
+                .map(|n| Value::estimated(n as f64, Source::EngineReported, &Utc::now().to_rfc3339(), TOKENS));
             let catalogue = catalogue_window(&pricing, &row.provider, &row.model_asked, &row.created_at);
             Windows { engine, catalogue }
         })?;
@@ -531,9 +554,15 @@ struct HistoryQuery {
     days: Option<i64>,
 }
 
-async fn history_handler(_owner: OwnerOnly, State(state): State<AppState>, Query(q): Query<HistoryQuery>) -> Response {
+async fn history_handler(
+    _owner: OwnerOnly,
+    State(state): State<AppState>,
+    Extension(shared): Extension<Shared>,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
     let path = state.config.db_path.clone();
-    blocking(move || history(&store::open_read(&path)?, &this_computer(), q.days.unwrap_or(30)).map(Some)).await
+    check_later(&shared, path.clone());
+    blocking(move || history(&store::open_read(&path)?, &shared, &this_computer(), q.days.unwrap_or(30)).map(Some)).await
 }
 
 #[derive(Deserialize)]
@@ -562,6 +591,7 @@ fn checked(provider: &str, body: BalanceBody, today: NaiveDate) -> Result<store:
         return Err("The date cannot be in the future.");
     }
     Ok(store::Balance {
+        ledger_rowid: None,
         provider: provider.into(),
         amount: body.amount,
         currency: body.currency,

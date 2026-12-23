@@ -27,7 +27,9 @@ reported, owner entered, TOOL's estimate.
 ## Context and speed
 
 "Last reply" means the chat's last finished one. A request that failed or was
-stopped is stepped over.
+stopped is stepped over, up to 19 in a row; after 20, the context and speed are
+unknown. They are also unknown once a chat has 2,000 recorded requests, because
+the context view records no more after that.
 
 - `context.used` is what the next request carries from that one: its input
   tokens plus the reply's output tokens. It is exact when the provider or
@@ -36,7 +38,12 @@ stopped is stepped over.
 - `context.total` is a window that is really known: the one a local engine
   says it has loaded (or TOOL started it with), the one the request named, or
   a limit the price catalogue states for that model (an estimate). A size TOOL
-  only assumed is not shown: then `total` and `percent` are unknown.
+  only assumed is not shown: then `total` and `percent` are unknown. When more
+  than one is known, the engine's is shown, then the request's, then the
+  catalogue's. A catalogue value of exactly 128,000 from the live OpenRouter
+  sync counts as unknown, because the sync fills that in for a model that states
+  none. An engine's window is an estimate: the address a chat used is not
+  recorded, so the usual address is asked.
 - `context.model` is the model of that last reply (`model_is_last_request:
   true`). If you have just picked another model, its context is not known yet,
   and a screen should show it as unknown.
@@ -60,6 +67,9 @@ Amounts are in US dollars.
   call may not have been billed, or when it was carried over from before the
   ledger existed. Carried-over spend has no date, so it is only in the total
   since the ledger began.
+  A price row counts as gone once no row with that provider and source is on
+  file, for example after a later price sync. This also goes for a cost
+  OpenRouter billed: the ledger does not record how a cost was found.
 - Local models show "no cost".
 
 ### Why this chat and today can differ
@@ -70,12 +80,23 @@ estimate, marked "at least" unless a price behind it may be too high. A call tha
 so it counts in today's and the all-time figures but not in this chat's. This
 chat's reserved and unconfirmed amounts are unknown.
 
+## How the totals are kept
+
+Settled and unconfirmed calls do not change again, so their sums are kept in
+memory and a request reads only newer and still running calls. Everything is
+read again after a restart, when a price row changes, or when the ledger does
+not hold what was read before. About every 15 minutes of use a full read is
+compared with the kept sums, and the fresh one is used if they differ. Each
+answer is read from one moment of the database.
+
 ## Balances and plans
 
 No provider is asked for a balance yet, so `reported` is unknown, and so are
 the subscription plan slots. A balance you typed, minus the spend recorded
 from then on, is an estimate. For a balance dated the day you typed it, spend
 is counted from the moment you typed it; for an earlier date, from the start of
-that day. Dates are from the year 2000 on. Spend outside TOOL is not counted. If more
+that day. Dates are from the year 2000 on. If this computer's clock was put
+back after you typed a balance, what is left is unknown until you enter it
+again. Spend outside TOOL is not counted. If more
 was used than you entered, the answer says so instead of showing a negative
 number. A balance in another currency is kept as typed and never converted.
