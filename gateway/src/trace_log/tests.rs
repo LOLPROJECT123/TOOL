@@ -209,7 +209,8 @@ async fn a_whole_reply_records_a_turn_and_its_model_call() {
     assert_eq!((call.status.as_str(), of(&rows, "turn").status.as_str()), ("ok", "ok"));
     assert_eq!(call.provider.as_deref(), Some("ollama"));
     assert_eq!(call.model_asked.as_deref(), Some("qwen3"));
-    assert_eq!(call.model_served, None);
+    // The engine named the model it was asked for; the name is kept as reported (#48).
+    assert_eq!(call.model_served.as_deref(), Some("qwen3"));
     assert_eq!((call.input_tokens, call.output_tokens), (Some(41), Some(1)));
     assert_eq!(call.cached_tokens, None);
     assert_eq!(call.ttft_source.as_deref(), Some("upper_bound_full_response"));
@@ -728,7 +729,7 @@ async fn only_a_reply_shows_that_a_request_left_this_computer() {
         let reply = answered.then_some(&reply);
         turn.scope(async move {
             super::call_started(&req);
-            super::call_finished(reply, sent, false);
+            super::call_finished(reply, sent, false, None);
         })
         .await;
         let rows = recorded(&e, &sid).await;

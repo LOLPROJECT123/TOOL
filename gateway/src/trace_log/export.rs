@@ -60,6 +60,7 @@ fn span(r: &Row) -> Value {
     add("harness.ttft_ms", r.ttft_ms.map(|ms| json!({ "doubleValue": ms })));
     add("harness.ttft_source", r.ttft_source.as_deref().map(s));
     add("error.type", r.error_class.as_deref().map(s));
+    add("harness.decline_category", r.decline_category.as_deref().map(s));
     add("harness.status", Some(s(&r.status)));
     add("harness.retry_count", r.retry_count.map(i));
     add("harness.privacy_class", r.privacy_class.as_deref().map(s));

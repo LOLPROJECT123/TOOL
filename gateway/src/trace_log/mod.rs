@@ -18,7 +18,7 @@ mod tests;
 pub use routes::routes;
 
 use crate::db::Database;
-use crate::providers::{Destination, GenerationRequest, GenerationResponse};
+use crate::providers::{Declined, Destination, GenerationMetrics, GenerationRequest, GenerationResponse};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -36,6 +36,8 @@ pub enum Status {
     Running,
     Ok,
     Refused,
+    /// The provider declined the request (#48). Counted apart from errors.
+    Declined,
     Failed,
     Cancelled,
     Interrupted,
@@ -46,6 +48,7 @@ pub enum Status {
 pub enum ErrorClass {
     RefusedBeforeSending,
     SpendRefused,
+    ProviderDeclined,
     EngineUnreachable,
     CallFailed,
     Cancelled,
@@ -64,12 +67,12 @@ macro_rules! labels {
 }
 labels!(Kind { Turn => "turn", ModelCall => "model_call", Compaction => "compaction" });
 labels!(Status {
-    Running => "running", Ok => "ok", Refused => "refused", Failed => "failed",
+    Running => "running", Ok => "ok", Refused => "refused", Declined => "declined", Failed => "failed",
     Cancelled => "cancelled", Interrupted => "interrupted",
 });
 labels!(ErrorClass {
     RefusedBeforeSending => "refused_before_sending", SpendRefused => "spend_refused",
-    EngineUnreachable => "engine_unreachable", CallFailed => "call_failed", Cancelled => "cancelled", Interrupted => "interrupted",
+    ProviderDeclined => "provider_declined", EngineUnreachable => "engine_unreachable", CallFailed => "call_failed", Cancelled => "cancelled", Interrupted => "interrupted",
     Internal => "internal",
 });
 
@@ -89,6 +92,8 @@ pub struct Attrs {
     pub retry_count: Option<i64>,
     pub privacy_class: Option<&'static str>,
     pub left_computer: Option<bool>,
+    /// A provider's refusal category, never its explanation.
+    pub decline_category: Option<String>,
 }
 
 /// One span as it is stored.
@@ -164,12 +169,6 @@ pub fn clean_model(raw: &str) -> Option<String> {
     (!s.is_empty() && s.len() <= NAME_CHARS && plain).then_some(s)
 }
 
-/// The name a provider gave back. Only one that differs from the name asked
-/// says anything.
-fn served_name(asked: Option<&str>, raw: &str) -> Option<String> {
-    clean_model(raw).filter(|s| Some(s.as_str()) != asked)
-}
-
 fn new_trace_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
@@ -191,6 +190,8 @@ struct State {
     outcome: Option<(Status, Option<ErrorClass>)>,
     /// The engine could not be reached: the turn failed, nothing refused it.
     unreachable: bool,
+    /// The provider declined the request.
+    declined: bool,
 }
 
 /// One chat turn. Spans' start times are one clock reading plus monotonic
@@ -290,7 +291,7 @@ impl Turn {
             file,
             turn,
             started: Instant::now(),
-            state: Mutex::new(State { call: None, outcome: None, unreachable: false }),
+            state: Mutex::new(State { call: None, outcome: None, unreachable: false, declined: false }),
         };
         inner.send(inner.turn.clone());
         Turn(Some(Arc::new(inner)))
@@ -341,6 +342,7 @@ impl Turn {
                 Status::Refused | Status::Failed if state.unreachable => {
                     (Status::Failed, Some(ErrorClass::EngineUnreachable))
                 }
+                Status::Failed if state.declined => (Status::Declined, Some(ErrorClass::ProviderDeclined)),
                 _ => outcome,
             };
             state.outcome = Some(outcome);
@@ -367,6 +369,16 @@ fn after_reply() -> &'static Mutex<std::collections::HashMap<String, Box<dyn FnO
     HOOKS.get_or_init(Default::default)
 }
 
+/// The model the provider named and the token counts it reported.
+fn fill_reported(a: &mut Attrs, m: &GenerationMetrics) {
+    // Stored as reported, also when it is the name that was asked for. `None`
+    // is "not reported".
+    a.model_served = m.model_answered.as_deref().and_then(clean_model);
+    a.input_tokens = m.usage_reported.then_some(m.input_tokens);
+    a.output_tokens = m.usage_reported.then_some(m.output_tokens);
+    a.cached_tokens = m.cache_reported.then_some(m.cached_tokens);
+}
+
 fn fill(open: &mut Open, reply: Option<&GenerationResponse>, sent: bool) {
     let a = &mut open.span.attrs;
     if !sent {
@@ -377,10 +389,7 @@ fn fill(open: &mut Open, reply: Option<&GenerationResponse>, sent: bool) {
     }
     let Some(r) = reply else { return };
     let m = &r.metrics;
-    a.model_served = served_name(a.model_asked.as_deref(), &r.model_used);
-    a.input_tokens = m.usage_reported.then_some(m.input_tokens);
-    a.output_tokens = m.usage_reported.then_some(m.output_tokens);
-    a.cached_tokens = m.cache_reported.then_some(m.cached_tokens);
+    fill_reported(a, m);
     // No text, no first token. The built-in engine's delay is made up.
     let timed = !r.text.is_empty() && a.provider != Some("local_builtin");
     a.ttft_source = known_ttft_source(&m.ttft_source).filter(|_| timed);
@@ -411,19 +420,27 @@ pub fn call_started(req: &GenerationRequest) {
 }
 
 /// The call that [`call_started`] opened has ended. `unreachable`: the engine
-/// did not answer at all.
-pub fn call_finished(reply: Option<&GenerationResponse>, sent: bool, unreachable: bool) {
+/// did not answer at all. `declined`: the provider refused the request.
+pub fn call_finished(reply: Option<&GenerationResponse>, sent: bool, unreachable: bool, declined: Option<&Declined>) {
     let _ = CURRENT.try_with(|turn| {
         let Some(t) = &turn.0 else { return };
         let mut open = {
             let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
             state.unreachable = unreachable;
+            state.declined = declined.is_some();
             let Some(open) = state.call.take() else { return };
             open
         };
         fill(&mut open, reply, sent);
+        if let Some(d) = declined {
+            let a = &mut open.span.attrs;
+            fill_reported(a, &d.metrics);
+            a.decline_category = d.category.clone();
+            a.left_computer = a.left_computer.or(open.remote.then_some(true));
+        }
         let (status, error) = match (reply, sent) {
             (Some(_), _) => (Status::Ok, None),
+            _ if declined.is_some() => (Status::Declined, Some(ErrorClass::ProviderDeclined)),
             _ if unreachable => (Status::Failed, Some(ErrorClass::EngineUnreachable)),
             (None, false) => (Status::Refused, Some(ErrorClass::RefusedBeforeSending)),
             (None, true) => (Status::Failed, Some(ErrorClass::CallFailed)),

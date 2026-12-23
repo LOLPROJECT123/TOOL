@@ -41,6 +41,7 @@ async fn status(_owner: OwnerOnly, State(state): State<AppState>) -> Response {
             "spans": spans,
             "max_spans": store::MAX_SPANS,
             "dropped": store::Recorder::global().dropped(),
+            "declined": store::declined_count(&state.db).unwrap_or_default(),
         }))
         .into_response(),
         Err(e) => unreadable(e),

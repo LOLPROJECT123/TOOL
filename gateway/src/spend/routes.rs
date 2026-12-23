@@ -2,7 +2,7 @@
 //! suggestion (#71). Agent tokens are refused by the route allowlist and,
 //! again, by the `OwnerOnly` extractor.
 
-use super::{prices, slots};
+use super::{account_notes, prices, slots};
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use axum::{
@@ -20,6 +20,8 @@ pub fn routes() -> Router<AppState> {
         .route("/utility-slots/{slot}", axum::routing::put(put_slot))
         .route("/spend/prices", get(list_prices).put(put_price))
         .route("/spend/summary", get(summary))
+        .route("/spend/account-notes", get(account_notes::list))
+        .route("/spend/account-notes/{provider}", axum::routing::put(account_notes::put))
         .route("/router/pareto", get(pareto))
 }
 
