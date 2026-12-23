@@ -127,6 +127,12 @@ fn all_text(e: &Env) -> String {
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
+thread_local! {
+    /// The egress proxy's "are you a model engine" questions, kept apart from
+    /// the requests. Tests run on one thread each.
+    static QUESTIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Loopback HTTP server: records each request, answers `respond(request)`.
 async fn server(respond: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (std::net::SocketAddr, Seen) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -160,8 +166,13 @@ async fn server(respond: impl Fn(&str) -> (u16, String) + Send + Sync + 'static)
                     }
                 }
                 let text = String::from_utf8_lossy(&buf).to_string();
-                s3.lock().unwrap().push(text.clone());
-                let (status, body) = respond(&text);
+                let question = text.starts_with("GET /api/version ");
+                if question {
+                    QUESTIONS.with(|q| q.borrow_mut().push(text.clone()));
+                } else {
+                    s3.lock().unwrap().push(text.clone());
+                }
+                let (status, body) = if question { (404, "{}".to_string()) } else { respond(&text) };
                 let resp = format!(
                     "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     status,
@@ -598,6 +609,10 @@ async fn local_only_blocks_fetch_and_fetch_uses_the_egress_proxy() {
     let reqs = seen.lock().unwrap().join("\n");
     assert_eq!(seen.lock().unwrap().len(), 4);
     assert!(reqs.contains(&format!("Bearer {}", EGRESS_KEY)), "the proxy added the key");
+    QUESTIONS.with(|q| {
+        let q = q.borrow();
+        assert!(!q.is_empty() && q.iter().all(|r| !r.contains(EGRESS_KEY) && !r.to_ascii_lowercase().contains("authorization") && r.ends_with("\r\n\r\n")), "{q:?}");
+    });
     assert!(!all_text(&e).contains(EGRESS_KEY));
 }
 

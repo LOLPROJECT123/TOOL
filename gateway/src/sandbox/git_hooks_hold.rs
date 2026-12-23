@@ -46,6 +46,10 @@ const NAME_SURROGATE: u32 = 0x2000_0000;
 const FILE_PERSISTENT_ACLS: u32 = 0x8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_DATA: u32 = 13;
+/// What `OpenFileById` says of a number that no item has any more.
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 const SE_FILE_OBJECT: u32 = 1;
 const DACL_INFO: u32 = 0x4;
@@ -81,6 +85,9 @@ const RECORD_PREFIX: &str = "git-";
 const RECORD_SUFFIX: &str = ".held";
 /// Added to the name of a record that could not be read.
 const DAMAGED_SUFFIX: &str = ".damaged";
+/// In a record's name: the folder did not inherit before the first run. It is
+/// in the name so that a damaged record cannot lose it.
+const OWN_MARK: &str = ".own";
 const RECORD_VERSION: u32 = 1;
 
 #[link(name = "advapi32")]
@@ -129,6 +136,19 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+// A test makes every open by number fail with this error.
+#[cfg(test)]
+thread_local! {
+    static ID_OPEN_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn not_opened(what: &str, error: u32) -> String {
+    match error {
+        ERROR_ACCESS_DENIED => format!("{what} cannot be kept read-only: this account may not change its permissions"),
+        _ => format!("{what} could not be opened (error {error})"),
+    }
+}
+
 /// What an open item is.
 struct About {
     /// Volume and file number: the same for as long as the item exists.
@@ -168,10 +188,14 @@ impl Item {
         Ok(Item(h))
     }
 
-    /// The item with this number on the volume of `volume`, if there is one.
-    fn open_by_id(volume: &Item, id: &str) -> Option<Item> {
+    /// The item with this number on the volume of `volume`.
+    fn open_by_id(volume: &Item, id: &str) -> Result<Item, u32> {
+        #[cfg(test)]
+        if ID_OPEN_ERROR.with(|e| e.get()) != 0 {
+            return Err(ID_OPEN_ERROR.with(|e| e.get()));
+        }
         let part = |at: usize| id.get(at..at + 16).and_then(|h| u64::from_str_radix(h, 16).ok());
-        let (high, low) = (part(17)?, part(33)?);
+        let (Some(high), Some(low)) = (part(17), part(33)) else { return Err(ERROR_INVALID_DATA) };
         let mut wanted = FileId { size: std::mem::size_of::<FileId>() as u32, kind: EXTENDED_FILE_ID_TYPE, id: [0; 16] };
         wanted.id[..8].copy_from_slice(&low.to_le_bytes());
         wanted.id[8..].copy_from_slice(&high.to_le_bytes());
@@ -185,7 +209,10 @@ impl Item {
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             )
         };
-        (h != INVALID_HANDLE).then(|| Item(h))
+        if h == INVALID_HANDLE {
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(Item(h))
     }
 
     fn info<const N: usize>(&self, class: u32) -> Result<[u64; N], String> {
@@ -426,8 +453,26 @@ struct Record {
     sids: Vec<Vec<u8>>,
 }
 
-fn record_path(journal: &Path, id: &str) -> PathBuf {
-    journal.join(format!("{}{}{}", RECORD_PREFIX, id, RECORD_SUFFIX))
+fn record_path(journal: &Path, id: &str, was_protected: bool) -> PathBuf {
+    let mark = if was_protected { OWN_MARK } else { "" };
+    journal.join(format!("{RECORD_PREFIX}{id}{mark}{RECORD_SUFFIX}"))
+}
+
+/// The record of the item `id`, whole or damaged; the unmarked name when there
+/// is none. A record loses its mark when the owner lets the folder inherit
+/// again, so the unmarked one is the newer.
+fn find_record(journal: &Path, id: &str) -> PathBuf {
+    let [plain, marked] = [false, true].map(|own| record_path(journal, id, own));
+    let there = |p: &PathBuf| p.exists() || damaged_path(p).exists();
+    if !there(&plain) && there(&marked) {
+        marked
+    } else {
+        plain
+    }
+}
+
+fn is_marked(record: &Path) -> bool {
+    record.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&format!("{OWN_MARK}{RECORD_SUFFIX}")))
 }
 
 fn damaged_path(record: &Path) -> PathBuf {
@@ -443,6 +488,10 @@ fn load(path: &Path) -> Result<Option<Record>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("the record {} could not be read: {}", path.display(), e)),
     };
+    let version = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("version")?.as_u64());
+    if version.is_some_and(|v| v != u64::from(RECORD_VERSION)) {
+        return Err(format!("the record {} is from another version of TOOL and is left as it is", path.display()));
+    }
     let record = serde_json::from_slice::<Record>(&body)
         .ok()
         .filter(|r| r.version == RECORD_VERSION && r.sids.iter().all(|s| is_container_sid(s)));
@@ -486,7 +535,7 @@ fn is_inside(path: &Path, folder: &Path) -> bool {
 }
 
 fn open_plain(ws: &Path, path: &Path) -> Result<(Item, About), String> {
-    let item = Item::open(path).map_err(|e| format!("{} could not be opened (error {})", shown(ws, path), e))?;
+    let item = Item::open(path).map_err(|e| not_opened(&shown(ws, path), e))?;
     let about = item.about()?;
     if about.is_link {
         return Err(link_refusal(ws, path, LINK_FIX));
@@ -585,10 +634,13 @@ fn walk(top: &Path, max: usize, open: fn(&Path) -> Result<Item, u32>) -> Result<
     let mut out = Vec::new();
     let mut queue = std::collections::VecDeque::from([top.to_path_buf()]);
     while let Some(path) = queue.pop_front() {
-        let item = open(&path).map_err(|e| format!("{} could not be opened (error {})", path.display(), e))?;
+        let item = open(&path).map_err(|e| not_opened(&path.display().to_string(), e))?;
         let about = item.about()?;
-        let objects = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("objects"))
-            && path.parent().is_some_and(|g| g.join("HEAD").is_file());
+        // Git's objects and Git LFS's are not listed or counted.
+        let named = |p: &Path, name: &str| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name));
+        let in_git_folder = |p: Option<&Path>| p.is_some_and(|g| g.join("HEAD").is_file());
+        let objects = named(&path, "objects")
+            && (in_git_folder(path.parent()) || path.parent().is_some_and(|l| named(l, "lfs") && in_git_folder(l.parent())));
         if about.is_dir && !about.is_link && !objects {
             let listed = |e: std::io::Error| format!("{} could not be listed: {}", path.display(), e);
             for e in std::fs::read_dir(&path).map_err(listed)? {
@@ -718,25 +770,34 @@ fn others_are_running(journal: &Path, me: &str) -> bool {
 }
 
 /// The record of `path` was damaged: let it inherit again, without the run
-/// entries and the copies it was left with.
-fn repair(item: &Item) -> Result<(), String> {
+/// entries and the copies it was left with. `was_protected`: it did not inherit
+/// before either, and stays so.
+fn repair(item: &Item, was_protected: bool) -> Result<(), String> {
     let now = read_perms(item)?;
     if !now.protected || !now.aces.iter().any(|a| looks_like_a_run_entry(a)) {
         return Ok(());
     }
     let own: Vec<_> = now.aces.iter().filter(|a| !looks_like_a_run_entry(a)).cloned().collect();
+    if was_protected {
+        return set_inheriting(item, true, &own);
+    }
     set_inheriting(item, false, &own)?;
     let inherited: Vec<_> = read_perms(item)?.aces.iter().filter(|a| a[1] & INHERITED != 0).map(|a| as_own(a)).collect();
     let (only_own, _) = minus(&own, &inherited);
     set_inheriting(item, false, &only_own)
 }
 
-/// Record what `path` has, with one more run keeping it. `None`: it needs no
-/// change (it does not inherit already, and only has to keep its name).
-fn note_down(journal: &Path, scope: &mut RunScope, ws: &Path, path: &Path, kind: Kind) -> Result<Option<PathBuf>, String> {
+/// Record what `path` has, with one more run keeping it, and give its number.
+/// `None`: it needs no change (it does not inherit already, and only has to
+/// keep its name).
+fn note_down(journal: &Path, scope: &mut RunScope, ws: &Path, path: &Path, kind: Kind) -> Result<Option<String>, String> {
     let (item, about) = open_plain(ws, path)?;
+    // It is given back by this number if it is moved: that has to work.
+    if !Item::open_by_id(&item, &about.id).is_ok_and(|i| i.about().is_ok_and(|a| a.id == about.id)) {
+        return Err(format!("{} cannot be opened by its number, so it could not be given back", shown(ws, path)));
+    }
     let name = scope.container().name().to_string();
-    let file = record_path(journal, &about.id);
+    let file = find_record(journal, &about.id);
     let mut record = load(&file)?;
     if record.is_none() && damaged_path(&file).exists() {
         if others_are_running(journal, &name) {
@@ -745,7 +806,7 @@ fn note_down(journal: &Path, scope: &mut RunScope, ws: &Path, path: &Path, kind:
                 shown(ws, path)
             ));
         }
-        repair(&item)?;
+        repair(&item, is_marked(&file))?;
         std::fs::remove_file(damaged_path(&file)).map_err(|e| format!("a damaged record could not be removed: {}", e))?;
     }
     let current = read_perms(&item)?;
@@ -785,13 +846,24 @@ fn note_down(journal: &Path, scope: &mut RunScope, ws: &Path, path: &Path, kind:
     record.holders.push(name);
     record.sids.push(sid_bytes(&scope.container().sid_string())?);
     // On disk before anything changes.
-    save(&file, &record)?;
-    Ok(Some(file))
+    let target = record_path(journal, &about.id, record.was_protected);
+    save(&target, &record)?;
+    if target != file {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("the old record could not be removed: {e}")),
+            _ => {}
+        }
+    }
+    Ok(Some(about.id))
 }
 
-/// Put `path` in the kept state for the run of `scope`.
-fn apply(scope: &RunScope, ws: &Path, path: &Path, kind: Kind, write: bool) -> Result<(), String> {
+/// Put `path`, the item `id` that was recorded, in the kept state for the run
+/// of `scope`.
+fn apply(scope: &RunScope, ws: &Path, path: &Path, id: &str, kind: Kind, write: bool) -> Result<(), String> {
     let (item, about) = open_plain(ws, path)?;
+    if about.id != id {
+        return Err(format!("{} was replaced just now: run the command again", shown(ws, path)));
+    }
     let sid = sid_bytes(&scope.container().sid_string())?;
     let current = read_perms(&item)?;
     let mut list: Vec<Vec<u8>> = match current.protected {
@@ -823,42 +895,58 @@ fn verify(ws: &Path, path: &Path) -> Result<(), String> {
 
 // ---- Letting go --------------------------------------------------------------
 
-/// The item a record names, wherever it is now. `None`: it no longer exists.
+/// The item a record names, wherever it is now. `None`: its volume says that
+/// it no longer exists. Anything less certain is an error, and the record is
+/// kept.
 fn locate(record: &Record) -> Result<Option<Item>, String> {
+    let at = record.path.display();
     match Item::open(&record.path) {
         Ok(item) if item.about()?.id == record.id => return Ok(Some(item)),
         Ok(_) | Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_PATH_NOT_FOUND) => {}
-        Err(e) => return Err(format!("{} could not be opened (error {})", record.path.display(), e)),
+        Err(e) => return Err(format!("{at} could not be opened (error {e})")),
     }
-    // Moved: look it up by its number, on the volume it was on.
-    let Some(volume) = record.path.ancestors().skip(1).find_map(|a| Item::open_to_read(a).ok()) else {
-        return Ok(None);
-    };
-    let Some(item) = Item::open_by_id(&volume, &record.id) else { return Ok(None) };
-    Ok((item.about()?.id == record.id).then_some(item))
+    // Moved: look it up by its number, on the volume it was on (the number
+    // starts with the volume's).
+    let volume = record
+        .path
+        .ancestors()
+        .skip(1)
+        .filter_map(|a| Item::open_to_read(a).ok())
+        .find(|i| i.about().is_ok_and(|a| a.id.get(..17) == record.id.get(..17)));
+    let Some(volume) = volume else { return Err(format!("the drive {at} was on is not there")) };
+    match Item::open_by_id(&volume, &record.id) {
+        Ok(item) if item.about()?.id == record.id => Ok(Some(item)),
+        Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_INVALID_PARAMETER) => Ok(None),
+        Ok(_) => Err(format!("{at} could not be looked up by its number")),
+        Err(e) => Err(format!("{at} could not be looked up (error {e})")),
+    }
 }
 
-/// Let the item inherit again. Only an item as TOOL left it is changed, and
-/// nothing from the record is ever added to it.
-fn restore(record: &Record, item: &Item) -> Result<bool, String> {
+/// Let the item inherit again, and say what was done. Only an item as TOOL left
+/// it is changed, and nothing from the record is ever added to it.
+fn restore(record: &Record, item: &Item) -> Result<&'static str, String> {
     let now = read_perms(item)?;
     if !now.protected || !now.aces.iter().any(|a| is_for(a, &record.sids)) {
-        return Ok(false);
+        return Ok("it was changed since; nothing done");
     }
     let own: Vec<_> = now.aces.iter().filter(|a| !is_for(a, &record.sids)).cloned().collect();
     if record.was_protected {
         set_inheriting(item, true, &own)?;
-        return Ok(true);
+        return Ok("restored");
     }
     let (left, missing) = minus(&own, &record.copied);
-    match missing {
-        0 => set_inheriting(item, false, &left)?,
-        // The owner took entries out: what the owner left stays.
-        _ => set_inheriting(item, true, &own)?,
+    if missing == 0 {
+        set_inheriting(item, false, &left)?;
+        return Ok("restored");
     }
-    Ok(true)
+    // The owner took entries out: what the owner left stays.
+    set_inheriting(item, true, &own)?;
+    tracing::warn!(
+        folder = %record.path.display(),
+        "Left without inheritance: permission entries were removed from it while a sandboxed command ran"
+    );
+    Ok("left without inheritance, as entries were removed from it")
 }
-
 /// Drop `run`, and every holder that is gone, from the record. The last one
 /// out lets the item inherit again and removes the record.
 fn release(journal: &Path, file: &Path, run: Option<&str>) -> Result<String, String> {
@@ -872,8 +960,7 @@ fn release(journal: &Path, file: &Path, run: Option<&str>) -> Result<String, Str
             return Err(STOPPED.to_string());
         }
         let done = match locate(&record)? {
-            Some(item) if restore(&record, &item)? => "restored",
-            Some(_) => "it was changed since; nothing done",
+            Some(item) => restore(&record, &item)?,
             None => "it is gone; nothing done",
         };
         std::fs::remove_file(file).map_err(|e| format!("the record of {} could not be removed: {}", at, e))?;
@@ -901,7 +988,8 @@ fn release(journal: &Path, file: &Path, run: Option<&str>) -> Result<String, Str
 struct Held {
     journal: PathBuf,
     run: String,
-    records: Vec<PathBuf>,
+    /// The numbers of the recorded items.
+    records: Vec<String>,
 }
 
 impl Drop for Held {
@@ -913,8 +1001,8 @@ impl Drop for Held {
                 return;
             }
         };
-        for record in &self.records {
-            if let Err(e) = release(&self.journal, record, Some(&self.run)) {
+        for id in &self.records {
+            if let Err(e) = release(&self.journal, &find_record(&self.journal, id), Some(&self.run)) {
                 tracing::warn!(error = %e, "A git folder could not be restored yet; it will be retried at the next start");
             }
         }
@@ -966,26 +1054,26 @@ fn hold_inner(scope: &mut RunScope, map: &GitMap, write: bool, private: &[PathBu
     for &(path, kind) in &targets {
         match note_down(&journal, scope, &ws, path, kind) {
             // Listed first: a failure part-way is undone when `held` goes.
-            Ok(Some(record)) => {
-                held.records.push(record);
-                change.push((path, kind));
+            Ok(Some(id)) => {
+                held.records.push(id.clone());
+                change.push((path, kind, id));
             }
             Ok(None) => {}
             Err(e) => return Err(stopped(held, e)),
         }
     }
     // The folders that keep their names are let go of first, parents first.
-    held.records.sort_by_key(|r| !load(r).ok().flatten().is_some_and(|r| r.kind == Kind::KeepName));
+    held.records.sort_by_key(|id| !load(&find_record(&journal, id)).ok().flatten().is_some_and(|r| r.kind == Kind::KeepName));
     let done = (|| -> Result<(), String> {
         test_stop!(1);
         scope.mark_holding()?;
         test_stop!(2);
-        for &(path, kind) in &change {
-            apply(scope, &ws, path, kind, write)?;
+        for (path, kind, id) in &change {
+            apply(scope, &ws, path, id, *kind, write)?;
             test_stop!(3);
         }
-        for &(path, kind) in &change {
-            if kind == Kind::ReadOnly {
+        for (path, kind, _) in &change {
+            if *kind == Kind::ReadOnly {
                 verify(&ws, path)?;
             }
         }
@@ -1018,7 +1106,8 @@ pub(super) fn recorded(journal: &Path) -> impl Fn(&Path) -> bool {
             let name = e.file_name().to_string_lossy().into_owned();
             let rest = name.strip_prefix(RECORD_PREFIX)?;
             let rest = rest.strip_suffix(DAMAGED_SUFFIX).unwrap_or(rest);
-            rest.strip_suffix(RECORD_SUFFIX).map(str::to_string)
+            let id = rest.strip_suffix(RECORD_SUFFIX)?;
+            Some(id.strip_suffix(OWN_MARK).unwrap_or(id).to_string())
         })
         .collect();
     move |path| !ids.is_empty() && Item::open_to_read(path).ok().and_then(|i| i.about().ok()).is_some_and(|a| ids.contains(&a.id))
@@ -1176,7 +1265,7 @@ mod tests {
     }
 
     fn record_of(r: &Repo, p: &Path) -> PathBuf {
-        record_path(&r.journal, &Item::open(p).unwrap().about().unwrap().id)
+        find_record(&r.journal, &Item::open(p).unwrap().about().unwrap().id)
     }
 
     fn system32() -> PathBuf {
@@ -1640,8 +1729,164 @@ mod tests {
         assert!(said.contains("run the command again when no other sandboxed command is running"), "{said}");
     }
 
-    // ---- Refusals --------------------------------------------------------
+    fn set_record(file: &Path, change: impl Fn(&mut serde_json::Value)) {
+        let mut body: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        change(&mut body);
+        std::fs::write(file, serde_json::to_vec(&body).unwrap()).unwrap();
+    }
 
+    #[test]
+    fn a_record_stays_until_its_volume_says_the_folder_is_gone() {
+        let _serial = serial();
+        let r = repo();
+        let original = entries(&r.ws);
+        let g = r.ws.join(".git");
+        start(&r).simulate_crash();
+        let file = record_of(&r, &g);
+        let body = std::fs::read(&file).unwrap();
+        // Moved, and the open by number fails for another reason.
+        std::fs::rename(&g, r.ws.join("moved")).unwrap();
+        ID_OPEN_ERROR.with(|e| e.set(21));
+        recover(&r.journal);
+        ID_OPEN_ERROR.with(|e| e.set(0));
+        assert_eq!(records(&r.journal), 1, "another error");
+        // Its volume is not there.
+        let nowhere = r.ws.join("nowhere").join(".git");
+        set_record(&file, |b| {
+            let id = b["id"].as_str().unwrap().to_string();
+            b["id"] = format!("{}{}", "0".repeat(16), &id[16..]).into();
+            b["path"] = nowhere.display().to_string().into();
+        });
+        recover(&r.journal);
+        assert_eq!(records(&r.journal), 1, "no volume");
+        std::fs::write(&file, &body).unwrap();
+        recover_stale_runs(&r.journal);
+        assert_eq!(records(&r.journal), 0);
+        std::fs::rename(r.ws.join("moved"), &g).unwrap();
+        assert_eq!(entries(&r.ws), original);
+
+        // Gone for certain: the record goes.
+        start(&r).simulate_crash();
+        std::fs::remove_dir_all(&g).unwrap();
+        recover(&r.journal);
+        assert_eq!(records(&r.journal), 0, "gone");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_opened_by_its_number_is_not_run() {
+        let _serial = serial();
+        let r = repo();
+        let map = git_map::scan(&r.ws).unwrap();
+        ID_OPEN_ERROR.with(|e| e.set(1));
+        assert_refused(&r, &map, "cannot be opened by its number");
+        ID_OPEN_ERROR.with(|e| e.set(0));
+    }
+
+    #[test]
+    fn a_folder_replaced_after_it_was_recorded_is_not_changed() {
+        let _serial = serial();
+        let r = repo();
+        let g = r.ws.join(".git");
+        let mut scope = RunScope::begin(&r.journal, &new_run_name(), &r.ws).unwrap();
+        let id = note_down(&r.journal, &mut scope, &r.ws, &g, Kind::ReadOnly).unwrap().unwrap();
+        std::fs::rename(&g, r.ws.join("earlier")).unwrap();
+        std::fs::create_dir(&g).unwrap();
+        let before = perms(&g);
+        let said = apply(&scope, &r.ws, &g, &id, Kind::ReadOnly, true).unwrap_err();
+        assert!(said.contains("was replaced just now"), "{said}");
+        assert_eq!(perms(&g), before);
+        release(&r.journal, &find_record(&r.journal, &id), Some(scope.container().name())).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_given_back_is_given_back_at_the_next_start() {
+        let _serial = serial();
+        let r = nested_repo();
+        let original = entries(&r.ws);
+        let scope = start(&r);
+        STOP_AT.with(|s| s.set(4));
+        drop(scope);
+        STOP_AT.with(|s| s.set(0));
+        assert!(records(&r.journal) > 0);
+        assert!(perms(&r.ws.join(".git")).aces.iter().any(|a| looks_like_a_run_entry(a)), "its entries stay");
+        recover_stale_runs(&r.journal);
+        assert_eq!(entries(&r.ws), original);
+        assert_eq!(records(&r.journal), 0);
+    }
+
+    #[test]
+    fn an_entry_for_the_creator_above_is_given_back_exactly() {
+        let _serial = serial();
+        let r = folder();
+        let mut aces = own_entries(&perms(&r.ws));
+        aces.push(entry_for(&sid_bytes("S-1-3-0").unwrap(), OBJECT_INHERIT | CONTAINER_INHERIT | INHERIT_ONLY, 0x001F_01FF));
+        set_inheriting(&Item::open(&r.ws).unwrap(), false, &aces).unwrap();
+        git_folder(&r.ws.join(".git"), "");
+        settle(&r);
+        let original = entries(&r.ws);
+        for write in [true, false] {
+            drop(start_mode(&r, write));
+            assert_eq!(entries(&r.ws), original, "write: {write}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_did_not_inherit_stays_so_after_a_damaged_record() {
+        let _serial = serial();
+        let r = repo();
+        let g = r.ws.join(".git");
+        let kept = copies(&perms(&g));
+        set_inheriting(&Item::open(&g).unwrap(), true, &kept).unwrap();
+        let original = entries(&r.ws);
+        start(&r).simulate_crash();
+        for e in std::fs::read_dir(&r.journal).unwrap().flatten() {
+            if e.file_name().to_string_lossy().ends_with(RECORD_SUFFIX) {
+                std::fs::write(e.path(), "{ not a record").unwrap();
+            }
+        }
+        clean_up_left_overs(&r.journal);
+        drop(start(&r));
+        assert_eq!(entries(&r.ws), original);
+        assert_eq!(records(&r.journal), 0);
+    }
+
+    #[test]
+    fn a_record_of_another_version_is_left_as_it_is() {
+        let _serial = serial();
+        let r = repo();
+        let original = entries(&r.ws);
+        start(&r).simulate_crash();
+        let file = record_of(&r, &r.ws.join(".git"));
+        set_record(&file, |b| b["version"] = 2.into());
+        let body = std::fs::read(&file).unwrap();
+        clean_up_left_overs(&r.journal);
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        assert!(!damaged_path(&file).exists());
+        let mut scope = RunScope::begin(&r.journal, &new_run_name(), &r.ws).unwrap();
+        let said = keep(&mut scope, &r, true).unwrap_err();
+        assert!(said.contains("another version"), "{said}");
+        drop(scope);
+        set_record(&file, |b| b["version"] = RECORD_VERSION.into());
+        recover_stale_runs(&r.journal);
+        assert_eq!(entries(&r.ws), original);
+        assert_eq!(records(&r.journal), 0);
+    }
+
+    #[test]
+    fn lfs_objects_are_not_counted_and_cannot_be_changed() {
+        let _serial = serial();
+        let r = repo();
+        for i in 0..30 {
+            put(&r.ws.join(format!(r".git\lfs\objects\ab\cd\{i}")), "o");
+        }
+        let mut scope = RunScope::begin(&r.journal, &new_run_name(), &r.ws).unwrap();
+        hold_inner(&mut scope, &git_map::scan(&r.ws).unwrap(), true, &[], 20).unwrap();
+        scope.grant(true).unwrap();
+        cmd(&scope, &r.ws, r"echo x>.git\lfs\objects\ab\cd\new");
+        assert!(!r.ws.join(r".git\lfs\objects\ab\cd\new").exists());
+    }
+
+    // ---- Refusals --------------------------------------------------------
     fn assert_refused(r: &Repo, map: &GitMap, text: &str) {
         let before = entries(&r.ws);
         let mut scope = RunScope::begin(&r.journal, &new_run_name(), &r.ws).unwrap();

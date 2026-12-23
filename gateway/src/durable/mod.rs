@@ -696,39 +696,13 @@ impl DurableStore {
             },
         );
 
-        let mut initial_lifecycles = HashMap::new();
-        initial_lifecycles.insert(
-            "muse-coordinator".to_string(),
-            AgentLifecycleRecord {
-                agent_id: "muse-coordinator".into(),
-                label: "Muse Coordinator".into(),
-                state: AgentLifecycleState::Idle,
-                detail: "Ready for multi-agent delegation".into(),
-                worktree: None,
-                unseen_done: false,
-                updated_at: Utc::now().to_rfc3339(),
-            },
-        );
-        initial_lifecycles.insert(
-            "grok-verifier".to_string(),
-            AgentLifecycleRecord {
-                agent_id: "grok-verifier".into(),
-                label: "Grok Fast Verifier".into(),
-                state: AgentLifecycleState::Idle,
-                detail: "Standing by for verifier-gated cascade".into(),
-                worktree: None,
-                unseen_done: false,
-                updated_at: Utc::now().to_rfc3339(),
-            },
-        );
-
         let memory = crate::memory::MemoryStore::open(db_path)?;
         memory.backfill_project_memories()?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             memory,
-            lifecycles: Arc::new(RwLock::new(initial_lifecycles)),
+            lifecycles: Arc::new(RwLock::new(HashMap::new())),
             manifests: Arc::new(RwLock::new(default_manifests)),
         })
     }
@@ -977,6 +951,8 @@ impl DurableStore {
     }
 }
 
+#[cfg(test)]
+mod agents_tests;
 #[cfg(test)]
 mod checkpoint_tests;
 

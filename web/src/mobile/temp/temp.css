@@ -45,4 +45,6 @@
 .m-temp > .m-scroll { min-height: 3rem; padding-left: 0; padding-right: 0; }
 /* The box is never squeezed: the banner and the messages give way first. */
 .m-temp > .m-dock { flex: none; padding: 0.25rem 0 0; }
+/* A long error scrolls rather than push the box off a short screen. */
+.m-temp .m-error { max-height: min(20dvh, max(2rem, calc(var(--m-height, 100dvh) - 16rem))); }
 .m-temp-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
