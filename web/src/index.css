@@ -1248,3 +1248,6 @@ textarea:focus-visible {
   .composer-controls select{min-width:0;max-width:100%}
   .msg.user .msg-bubble{max-width:92%}
 }
+
+/* A very small screen: room for a notice without pushing Send off it. */
+@media (max-width:360px) and (max-height:600px){.composer-box textarea{min-height:32px;height:32px}.composer-dock{padding-bottom:4px}}

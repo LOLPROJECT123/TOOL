@@ -64,10 +64,12 @@ struct Refusal(StatusCode, &'static str, String);
 
 /// The one refusal that comes after a request went out to the model.
 const MODEL_ERROR: &str = "model_error";
+/// The provider refused the request it was sent (#48).
+const DECLINED: &str = "provider_declined";
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        let sent = self.1 == MODEL_ERROR;
+        let sent = self.1 == MODEL_ERROR || self.1 == DECLINED;
         (self.0, Json(json!({ "error": self.2, "type": self.1, "sent": sent }))).into_response()
     }
 }
@@ -363,6 +365,13 @@ async fn ask(state: &AppState, principal: &str, req: &AskReq) -> Result<Value, R
     let mut resp = crate::providers::generate_completion(&gen, &permit, &state.vault, true, 0.0)
         .await
         .map_err(|e| {
+            if let Some(d) = e.downcast_ref::<crate::providers::Declined>() {
+                // Already settled; the usage figures are kept, no answer is.
+                if let Err(e) = state.db.record_usage(&d.usage_record(&session.id)) {
+                    tracing::warn!(error = %e, "side question: usage not recorded");
+                }
+                return Refusal(StatusCode::UNPROCESSABLE_ENTITY, DECLINED, scrub.clean(&d.message()));
+            }
             let kind = if permit.was_sent() { MODEL_ERROR } else { "model_refused" };
             Refusal(StatusCode::BAD_GATEWAY, kind, scrub.clean(&format!("The model did not answer: {}", e)))
         })?;
@@ -393,6 +402,7 @@ async fn ask(state: &AppState, principal: &str, req: &AskReq) -> Result<Value, R
         "residency": resp.metrics.residency,
         "cost_usd": resp.metrics.est_cost_usd,
         "cost_source": resp.metrics.cost_source,
+        "cut_off": resp.metrics.cut_off,
     });
     // The answer is returned either way; `saved` says whether it was kept.
     let not_saved = match usage {

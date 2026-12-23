@@ -10,7 +10,8 @@ use super::Verifier;
 use crate::db::Database;
 use crate::providers::replay::ReplayHistory;
 use crate::providers::{
-    effective_max_tokens, generate_completion, input_token_bound, ChatMessage, GenerationRequest, SecretVault,
+    effective_max_tokens, generate_completion, input_token_bound, ChatMessage, Declined, GenerationRequest,
+    SecretVault,
 };
 use crate::spend::{prices, RunLimits};
 use axum::http::StatusCode;
@@ -198,6 +199,8 @@ enum CallFail {
     Stop(Stop),
     /// The call failed; the run goes on.
     Error(String),
+    /// The provider declined (#48): counted apart from errors and grades.
+    Declined(String),
 }
 
 struct Job {
@@ -288,6 +291,21 @@ impl Job {
         };
         let mut resp = match result {
             Some(Ok(resp)) => resp,
+            Some(Err(e)) if e.is::<Declined>() => {
+                // Already settled, on the reported tokens when there are any.
+                let paid = permit.is_paid();
+                let Some(d) = e.downcast_ref::<Declined>() else { return Err(CallFail::Error(e.to_string())) };
+                let m = &d.metrics;
+                let (input, output) =
+                    if m.usage_reported { (m.input_tokens, m.output_tokens) } else { (in_bound, out_bound) };
+                self.add(acc, input, output, if paid { m.est_cost_usd } else { 0.0 }, &m.cost_source);
+                acc.t.usage_reported &= m.usage_reported;
+                acc.t.cache_reported = false;
+                return Err(CallFail::Declined(match &d.category {
+                    Some(c) => format!("The provider declined ({c})."),
+                    None => "The provider declined.".into(),
+                }));
+            }
             failed => {
                 // A request that went out may have been billed and generated.
                 if permit.was_sent() {
@@ -325,8 +343,11 @@ impl Job {
         } else {
             acc.t.cache_reported = false;
         }
-        if resp.model_used != req.model_id {
-            self.served.insert(clip(&resp.model_used, 200));
+        // Only a name the provider gave, and only when it is another one.
+        if let Some(answered) = &resp.metrics.model_answered {
+            if Some(answered) != crate::trace_log::clean_model(&req.model_id).as_ref() {
+                self.served.insert(clip(answered, 200));
+            }
         }
         Ok(resp.text)
     }
@@ -399,6 +420,11 @@ impl Job {
                 t.malformed = g.malformed;
                 t.reply_sha256 = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
                 t.excerpt = clip(&redacted(&clip(&text, MAX_REPLY_BYTES)), MAX_EXCERPT_BYTES);
+                None
+            }
+            Err(CallFail::Declined(why)) => {
+                t.outcome = "declined".into();
+                t.reason = why;
                 None
             }
             Err(CallFail::Error(why)) => {

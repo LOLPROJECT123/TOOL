@@ -19,7 +19,7 @@
 use super::code_verify::{self, Verdict};
 use super::{model_integrity_refusal, spend_refusal, start_run, AppState};
 use crate::db::UsageRecord;
-use crate::providers::{generate_completion, ChatMessage, GenerationRequest, GenerationResponse};
+use crate::providers::{generate_completion, ChatMessage, Declined, GenerationRequest, GenerationResponse};
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::Utc;
 use serde::Deserialize;
@@ -191,7 +191,15 @@ pub(super) async fn cascade_solve(
     let g0 = std::time::Instant::now();
     let mut draft_resp = match generate_completion(&draft_req, &permit, &state.vault, was_warm1, cold1).await {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => {
+            // A declined draft is not sent on to the strong model (#48).
+            if let Some(d) = e.downcast_ref::<Declined>() {
+                let _ = state.db.record_usage(&d.usage_record("cascade-solve"));
+                let body = serde_json::json!({ "error": d.message(), "declined": d.to_json() });
+                return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
+            }
+            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+        }
     };
     let draft_ms = g0.elapsed().as_secs_f64() * 1000.0;
     let draft_cost = permit.settle(&mut draft_resp.metrics);
@@ -248,10 +256,21 @@ pub(super) async fn cascade_solve(
                     let (was_warm2, cold2) = state.warm_pool.ensure_warm(&strong_prov, &strong_model);
                     let g1 = std::time::Instant::now();
                     match generate_completion(&repair_req, &permit2, &state.vault, was_warm2, cold2).await {
-                        Err(e) => {
-                            escalation_error = Some(e.to_string());
-                            "escalation_failed"
-                        }
+                        Err(e) => match e.downcast_ref::<Declined>() {
+                            Some(d) => {
+                                total_cost += d.metrics.est_cost_usd;
+                                total_in += d.metrics.input_tokens;
+                                total_out += d.metrics.output_tokens;
+                                total_cached += d.metrics.cached_tokens;
+                                let _ = state.db.record_usage(&d.usage_record("cascade-solve"));
+                                escalation_error = Some(d.message());
+                                "escalation_declined"
+                            }
+                            None => {
+                                escalation_error = Some(e.to_string());
+                                "escalation_failed"
+                            }
+                        },
                         Ok(mut rep_resp) => {
                             escalated = true;
                             let rep_ms = g1.elapsed().as_secs_f64() * 1000.0;

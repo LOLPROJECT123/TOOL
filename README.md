@@ -67,6 +67,8 @@ curl -H "Authorization: Bearer $HARNESS_TOKEN" http://127.0.0.1:7700/api/health
 
 Limits: a program running as your own OS user can read `<data_dir>/auth-token` and the database, so this protects you from agents that only hold their own token and from commands in the sandbox (which cannot read the data folder), not from an unsandboxed program running as you.
 
+**Git settings and hooks:** TOOL's file tools work on a repository's files; its git settings and hooks are changed from a normal terminal. Files linked under more than one name aren't changed in place.
+
 State-changing requests with a foreign `Origin`/`Referer` are rejected (CSRF defense), and CORS is limited to the gateway UI and Vite dev origins.
 
 ### Option B: Prebuilt Native Installers

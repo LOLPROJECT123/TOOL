@@ -571,8 +571,12 @@ impl Database {
         crate::chat_queue::store::migrate(&conn)?;
         // Local timing spans, metadata only (#48).
         crate::trace_log::store::migrate(&conn)?;
+        // The owner's own slash commands (#110).
+        crate::commands::own::migrate(&conn)?;
         // Saved regression cases (#67).
         crate::failure_mining::migrate(&conn)?;
+        // Usage meter (#145): owner-entered balances and a date index.
+        crate::usage_meter::store::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         for (col, ddl) in [
