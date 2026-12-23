@@ -142,6 +142,19 @@ async fn undo_compact(
             }
         }
     }
+    // Newest first: an older round's messages are listed in the newer summary.
+    if principal.is_owner() {
+        match offload::newer_holds(&state.db, &snapshot_id) {
+            Ok(true) => {
+                return context_error(&ContextError::Conflict {
+                    code: "newer_first",
+                    message: "Put the newer ones back first.".into(),
+                })
+            }
+            Ok(false) => {}
+            Err(e) => return context_error(&e),
+        }
+    }
     match offload::restore(&state.db, &snapshot_id, &principal) {
         Ok(out) => {
             // What the owner put back stays until automatic compaction is

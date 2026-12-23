@@ -11,14 +11,16 @@ Only when the window is really known. In this order:
 
 1. what a local engine on this computer says it has loaded,
 2. the window the request names,
-3. a limit the price catalogue states for that model.
+3. a limit the price catalogue states for that model,
+4. what Ollama last reported for that model while the gateway has been running:
+   it unloads an idle model and then says nothing about it.
 
 Otherwise nothing is compacted automatically, and the settings answer says so.
 If a provider then answers that the message is too long, the error says that
 `/compact` helps. Nothing is compacted or sent again because of it. A local
 engine's error carries only a status code, so nothing is added to it.
 
-It starts at 85% of the window, or the window less the room for the reply
+An engine is asked before your message is stored. It starts at 85% of the window, or the window less the room for the reply
 (4096 tokens, or a quarter of a small window), whichever is lower. A limit you
 set, for every chat or for one, applies when it is lower still. The size of the
 next request is the estimate of the chat's history, or what the last reply's
@@ -26,11 +28,13 @@ request was reported to take plus what was added since, whichever is more.
 
 ## What stays
 
-The last four messages, pinned messages and everything the summary says. A
-message and the tool results after it stay or go together. A later compaction
-takes an earlier summary's lines over whole into the new one. If what stays
-fills the window and folding would free little, nothing is done and the answer
-says so.
+The last four messages and pinned messages. A message and the tool results
+after it stay or go together. A later compaction takes an earlier summary's
+lines over into the new one, which keeps the whole list. The model is sent at
+most an eighth of the window of it (less where a small window cuts every
+message shorter): the newest lines, and how many earlier ones are left out. If
+what stays fills the window and folding would free little, nothing is done and
+the answer says so.
 
 A chat with a reply being written is not touched, and `/compact` is refused
 for it.
@@ -38,7 +42,8 @@ for it.
 ## Undo
 
 Putting messages back pauses automatic compaction for that chat until you turn
-it on again.
+it on again. A later round's list holds the earlier rounds' lines, so rounds
+are put back newest first.
 
 ## Routes (owner only)
 

@@ -522,6 +522,60 @@ fn listed_lines(lines: &[String]) -> String {
     )
 }
 
+/// The most of a summary put in the prompt. The stored list keeps every line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryLimit {
+    pub bytes: usize,
+    pub lines: usize,
+}
+
+impl SummaryLimit {
+    /// An eighth of the window, and within the cut a small window makes to
+    /// every message (`cut`), so that cut never reaches the newest lines.
+    pub fn of(window: Option<i64>, cut: Option<&crate::runtime::small_window::TruncationContract>) -> Option<Self> {
+        let share = window.map(|w| (w.max(0) as f64 / 8.0 * 3.8) as usize);
+        let bytes = match (share, cut.map(|c| c.max_bytes)) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
+        Some(Self { bytes, lines: cut.map_or(usize::MAX, |c| c.max_lines) })
+    }
+}
+
+/// A summary's text as it goes into the prompt: unchanged if it fits, else the
+/// header, how many earlier lines are left out, and the newest lines that fit
+/// (at least one).
+pub fn summary_in_prompt(text: &str, payload: &serde_json::Value, limit: Option<SummaryLimit>) -> String {
+    let Some(limit) = limit.filter(|l| text.len() > l.bytes || text.lines().count() > l.lines) else {
+        return text.to_string();
+    };
+    let lines: Vec<&str> = payload["summary"]["lines"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|l| l.as_str()).collect())
+        .unwrap_or_default();
+    if lines.is_empty() {
+        return text.to_string();
+    }
+    let header = text.lines().next().unwrap_or_default();
+    let note = |n: usize| format!("... {n} earlier messages not listed here (all are kept and can be put back) ...");
+    let mut bytes = header.len() + 1 + note(lines.len()).len();
+    let mut kept = 0;
+    while kept < lines.len() {
+        let next = bytes + 1 + lines[lines.len() - 1 - kept].len();
+        if kept > 0 && (next > limit.bytes || kept + 3 > limit.lines) {
+            break;
+        }
+        bytes = next;
+        kept += 1;
+    }
+    let mut out = vec![header.to_string()];
+    if kept < lines.len() {
+        out.push(note(lines.len() - kept));
+    }
+    out.extend(lines[lines.len() - kept..].iter().map(|l| l.to_string()));
+    out.join("\n")
+}
+
 /// Plan passed from the compiler: the events to fold away (pinned ones are
 /// skipped here), and token counts for the result.
 pub struct CompactPlan<'a> {
@@ -531,6 +585,7 @@ pub struct CompactPlan<'a> {
     pub tokens_kept: i64,
     pub recent_kept: usize,
     pub blob_cap_bytes: u64,
+    pub summary_limit: Option<SummaryLimit>,
 }
 
 /// Fold `plan.candidates` into one range summary. Order matters and is the
@@ -592,8 +647,11 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
             let payload: serde_json::Value = serde_json::from_str(&r.payload_json).unwrap_or(serde_json::Value::Null);
             if r.event_type == "compaction_summary" {
                 if let Some(earlier) = payload["summary"]["lines"].as_array() {
-                    carried.extend(earlier.iter().filter_map(|l| l.as_str().map(str::to_string)));
-                    first_seq = first_seq.min(payload["range_seq"][0].as_i64().unwrap_or(first_seq));
+                    // The same check as new lines: a secret known only by now.
+                    carried.extend(earlier.iter().filter_map(|l| l.as_str().map(redacted_flat)));
+                    // Summaries stored without `covers_from` have `range_seq` only.
+                    let covered = payload["covers_from"].as_i64().or_else(|| payload["range_seq"][0].as_i64());
+                    first_seq = first_seq.min(covered.unwrap_or(first_seq));
                     continue;
                 }
             }
@@ -619,12 +677,15 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
             lines.len(),
             listed_lines(&lines)
         );
-        let tokens_after = crate::providers::approx_tokens(&text) + plan.tokens_kept;
+
         let summary = serde_json::json!({
             "kind": "extractive",
             "method": SUMMARY_METHOD,
             "lines": lines,
         });
+
+        let in_prompt = summary_in_prompt(&text, &serde_json::json!({ "summary": summary }), plan.summary_limit);
+        let tokens_after = crate::providers::approx_tokens(&in_prompt) + plan.tokens_kept;
 
         let snapshot_id = Uuid::new_v4().to_string();
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -652,7 +713,9 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
             serde_json::json!({
                 "snapshot_id": snapshot_id,
                 "through_seq": through_seq,
-                "range_seq": [from_seq, through_seq],
+                // Everything the summary covers, earlier rounds included.
+                "range_seq": [first_seq, through_seq],
+                "covers_from": first_seq,
                 "blob_ids": blob_ids,
                 "digest": digest,
                 "summary": summary,
@@ -674,7 +737,7 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
         Ok(Some(CompactionResult {
             snapshot_id,
             compacted_through_seq: through_seq,
-            range_seq: [from_seq, through_seq],
+            range_seq: [first_seq, through_seq],
             events_compacted: raws.len(),
             pinned_preserved,
             recent_verbatim_kept: plan.recent_kept,
@@ -733,6 +796,24 @@ fn snapshot_row(conn: &Connection, id: &str) -> rusqlite::Result<Option<Snapshot
 /// The chat a snapshot belongs to (`None`: no such snapshot).
 pub fn snapshot_session(db: &Database, snapshot_id: &str) -> Result<Option<String>, ContextError> {
     on_conn(db, |conn| Ok(snapshot_row(conn, snapshot_id)?.map(|s| s.session_id)))
+}
+
+/// Whether a later compaction, still in place, took this one's summary over.
+/// Putting this one back then would leave its messages listed there as well.
+pub fn newer_holds(db: &Database, snapshot_id: &str) -> Result<bool, ContextError> {
+    on_conn(db, |conn| {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM compaction_snapshots a
+                   JOIN compaction_members m ON m.event_id = a.summary_event_id
+                   JOIN compaction_snapshots b ON b.id = m.snapshot_id
+                  WHERE a.id = ?1 AND a.undone = 0 AND b.undone = 0",
+                params![snapshot_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    })
 }
 
 /// A summary event whose own snapshot was put back stays retired even when a

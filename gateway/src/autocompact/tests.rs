@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value as Json};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, RwLock};
 use tower::ServiceExt;
 
@@ -458,4 +458,234 @@ async fn an_address_elsewhere_is_not_asked_for_its_window() {
     let target = Target { provider: "ollama", model: "m", stated: Some(32_000), endpoint: Some(&address) };
     // What the engine has loaded wins over what the request names.
     assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
+}
+
+/// Ollama's stand-in: `/api/ps` answers after `slow` ms, and lists the model
+/// only while `loaded`; it counts the messages sent to it.
+async fn ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let app = Router::new()
+        .route(
+            "/api/ps",
+            axum::routing::get(move || async move {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+                let models = if loaded.load(SeqCst) { json!([{ "name": "m", "context_length": window }]) } else { json!([]) };
+                axum::Json(json!({ "models": models }))
+            }),
+        )
+        .fallback(move |uri: axum::http::Uri, body: String| {
+            let count = count.clone();
+            async move {
+                if uri.path().ends_with("/chat/completions") {
+                    count.fetch_add(1, SeqCst);
+                    let reply = if body.contains("\"stream\":true") {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                    } else {
+                        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
+                    };
+                    return (StatusCode::OK, reply.to_string());
+                }
+                (StatusCode::OK, "{}".to_string())
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, sent)
+}
+
+#[tokio::test]
+async fn leaving_while_the_window_is_asked_leaves_the_chat_free() {
+    for path in ["messages/stream", "messages"] {
+        let e = env();
+        let (address, sent) = ollama(8_000, 500, Arc::new(AtomicBool::new(true))).await;
+        let sid = chat_with(&e, "ollama", "m", "local_only");
+        seed(&e, &sid, 12, 600);
+        let before = events(&e, &sid).len();
+        let uri = format!("/sessions/{sid}/{path}");
+        let body = json!({ "text": "please answer", "endpoint": address });
+        let gone = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            call_as(&e, ROOT, "POST", &uri, Some(body.clone())),
+        )
+        .await;
+        assert!(gone.is_err(), "{path}: the client was to leave before the answer");
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        assert!(!e.state.agents.runs.is_working(&sid), "{path}");
+        assert_ne!(e.db.get_session(&sid).unwrap().unwrap().status, "running", "{path}");
+        assert_eq!((events(&e, &sid).len(), sent.load(SeqCst)), (before, 0), "{path}: nothing is half done");
+        let (st, v) = call_as(&e, ROOT, "POST", &uri, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {v}");
+        assert_eq!(sent.load(SeqCst), 1, "{path}");
+        let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+        assert_ne!(st, StatusCode::CONFLICT, "{path}: {v}");
+    }
+}
+
+/// A message that says its number, so that it can be found again.
+fn say(e: &Env, sid: &str, n: usize, tokens: usize) {
+    let who = if n % 2 == 0 { "user" } else { "assistant" };
+    let body = format!("MSG{n:04} {}", text(tokens));
+    e.db.append_event(sid, who, "x", "message", json!({ "text": body }), false).unwrap();
+}
+
+fn compact_by_hand(e: &Env, sid: &str) -> crate::runtime::CompactionResult {
+    let opts = crate::runtime::CompactOptions::new(8_000, 0.0, true);
+    crate::runtime::maybe_compact(&e.db, sid, &opts).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn the_range_covers_every_round_and_undo_is_newest_first() {
+    let e = env();
+    let sid = chat(&e);
+    let mut rounds = Vec::new();
+    for round in 0..3 {
+        for i in 0..10 {
+            say(&e, &sid, round * 10 + i, 20);
+        }
+        rounds.push(compact_by_hand(&e, &sid));
+    }
+    let first = rounds[0].range_seq[0];
+    for (n, summary) in summaries(&e, &sid).iter().enumerate() {
+        let p = &summary.payload;
+        assert_eq!(p["covers_from"].as_i64(), Some(first), "round {n}");
+        assert_eq!(p["range_seq"][0].as_i64(), Some(first), "round {n}");
+        assert_eq!(rounds[n].range_seq[0], first, "round {n}");
+        assert!(p["text"].as_str().unwrap().starts_with(&format!("[Earlier messages #{first}-")), "round {n}");
+    }
+    let originals = |sid: &str| events(&e, sid).iter().filter(|v| v.event_type == "message" && !v.compacted).count();
+    let undo = |snapshot: String| {
+        let e = &e;
+        let sid = sid.clone();
+        async move { call(e, "POST", &format!("/compaction/{snapshot}/undo"), Some(json!({ "session_id": sid }))).await }
+    };
+    for older in &rounds[..2] {
+        let (st, v) = undo(older.snapshot_id.clone()).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some("Put the newer ones back first.")), "{v}");
+    }
+    let before = originals(&sid);
+    let (st, v) = undo(rounds[2].snapshot_id.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // The third round's own messages and nothing older.
+    let messages = rounds[2].events_compacted - 1;
+    assert_eq!(originals(&sid), before + messages, "{v}");
+    for older in [&rounds[1], &rounds[0]] {
+        let (st, v) = undo(older.snapshot_id.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    assert_eq!(originals(&sid), 30);
+}
+
+#[test]
+fn a_summary_stored_without_covers_from_still_hands_on_its_range() {
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, 0, 20);
+    e.db.append_event(
+        &sid, "system", "auto_compactor", "compaction_summary",
+        json!({ "text": "[Earlier messages #1-#3]", "range_seq": [1, 3], "summary": { "lines": ["#1 user: old"] } }),
+        false,
+    )
+    .unwrap();
+    for i in 1..8 {
+        say(&e, &sid, i, 20);
+    }
+    let done = compact_by_hand(&e, &sid);
+    assert_eq!(done.range_seq[0], 1);
+    let new = summaries(&e, &sid).pop().unwrap();
+    assert_eq!(new.payload["covers_from"], 1);
+    assert_eq!(new.payload["summary"]["lines"][0], "#1 user: old");
+}
+
+#[test]
+fn a_secret_known_later_is_not_carried_into_the_next_summary() {
+    let e = env();
+    let sid = chat(&e);
+    let secret = "zq-later-known-value-31415926";
+    e.db.append_event(&sid, "user", "x", "message", json!({ "text": format!("code {secret}") }), false).unwrap();
+    for i in 0..8 {
+        say(&e, &sid, i, 10);
+    }
+    compact_by_hand(&e, &sid);
+    crate::sandbox::register_secret_value(secret);
+    for i in 8..16 {
+        say(&e, &sid, i, 10);
+    }
+    compact_by_hand(&e, &sid);
+    let new = summaries(&e, &sid).pop().unwrap().payload.to_string();
+    assert!(new.contains("code ") && !new.contains(secret), "{new}");
+}
+
+#[tokio::test]
+async fn a_small_window_compacts_seldom_and_keeps_the_newest_lines() {
+    for (window, tokens) in [(4_096_i64, 40_usize), (4_096, 150), (8_192, 40), (8_192, 150)] {
+        let e = env();
+        let sid = chat(&e);
+        let target = Target { provider: "local_builtin", model: "m", stated: Some(window), endpoint: None };
+        let profile = crate::runtime::small_window::profile_for_request(Some(window), "local_builtin", window).unwrap();
+        let cut = &profile.truncation;
+        let (turns, mut compactions) = (200, 0);
+        for turn in 0..turns {
+            say(&e, &sid, turn * 2, tokens);
+            let asked = super::ask(&e.state, &sid, &target, "").await;
+            let plan = super::decide(&e.state, &sid, asked, target.stated, Some(cut), false);
+            let (messages, done, used, _) = plan.compile(&e.db, &sid, window).unwrap();
+            compactions += usize::from(done.is_some());
+            assert!(used < threshold(window, None), "{window}/{tokens} turn {turn}: {used} tokens");
+            if let Some(newest) = summaries(&e, &sid).pop() {
+                let sent = &messages.iter().find(|m| m.role == "system").unwrap().content;
+                let last = newest.payload["summary"]["lines"].as_array().unwrap().last().unwrap().as_str().unwrap();
+                assert!(sent.contains(last), "{window}/{tokens} turn {turn}: the newest line is missing");
+                assert!(sent.len() <= cut.max_bytes && sent.lines().count() <= cut.max_lines, "{} bytes", sent.len());
+                assert!(sent.len() as i64 <= window * 38 / 80, "{} bytes of an eighth", sent.len());
+                let stored = newest.payload["summary"]["lines"].as_array().unwrap().len();
+                if stored > 70 {
+                    assert!(sent.contains("earlier messages not listed here"), "{sent}");
+                }
+            }
+            say(&e, &sid, turn * 2 + 1, tokens);
+        }
+        assert!(compactions > 0 && compactions * 4 <= turns, "{window}/{tokens}: {compactions} compactions");
+    }
+}
+
+#[tokio::test]
+async fn folding_that_would_free_next_to_nothing_is_not_done() {
+    let e = env();
+    let sid = chat(&e);
+    add(&e, &sid, "user", 5_950, true);
+    seed(&e, &sid, 12, 10);
+    // Over the threshold, and folding the short messages would only move
+    // their words into a summary.
+    let now = look(&e, &sid, Some(8_000)).await;
+    assert!(now.next_message_tokens >= 6_000, "{}", now.next_message_tokens);
+    assert_eq!(now.state, State::CannotHelp);
+}
+
+#[tokio::test]
+async fn the_notice_names_the_owners_limit_when_that_decided() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    call(&e, "PUT", &format!("/sessions/{sid}/autocompact"), Some(json!({ "limit_tokens": 3_000 }))).await;
+    let v = send(&e, &sid, Some(200_000)).await;
+    let notice = v["auto_compaction_notice"].as_str().unwrap();
+    assert!(notice.contains("your limit of 3000 tokens") && !notice.contains("model's window"), "{notice}");
+    assert!(notice.ends_with("Undo puts back the latest round."), "{notice}");
+}
+
+#[tokio::test]
+async fn an_unloaded_model_keeps_the_window_ollama_last_reported() {
+    let e = env();
+    let loaded = Arc::new(AtomicBool::new(false));
+    let (address, _) = ollama(8_000, 0, loaded.clone()).await;
+    let target = Target { provider: "ollama", model: "m", stated: None, endpoint: Some(&address) };
+    assert!(super::window(&e.state, &target).await.value.is_none(), "none known stays unknown");
+    loaded.store(true, SeqCst);
+    assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
+    loaded.store(false, SeqCst);
+    assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
+    let other = Target { model: "another", ..target };
+    assert!(super::window(&e.state, &other).await.value.is_none());
 }

@@ -1037,6 +1037,17 @@ async fn send_message(
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
         return refusal;
     }
+    // Automatic compaction (#145): a local engine may be asked for its window.
+    // Waited for here, before anything is reserved or stored.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    // Read after the wait.
+    let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
     if state.agents.runs.is_working(&session_id) {
         return (
             StatusCode::CONFLICT,
@@ -1068,18 +1079,12 @@ async fn send_message(
     // guess and must not truncate ordinary cloud chats.
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
-    // Automatic compaction (#145), only against a window that is known.
-    let target = crate::autocompact::Target {
-        provider: &provider,
-        model: &model_id,
-        stated: req.context_limit,
-        endpoint: req.endpoint.as_deref(),
-    };
-    let auto = crate::autocompact::plan(&state, &session_id, &target, session.status == "running").await;
+    let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
+    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
-        match crate::runtime::compile_context_with(&state.db, &session_id, &auto.options(context_limit)) {
+        match auto.compile(&state.db, &session_id, context_limit) {
             Ok(v) => v,
             Err(e) => {
                 trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
@@ -1593,6 +1598,18 @@ pub(crate) async fn stream_message(
         return refusal;
     }
 
+    // Automatic compaction (#145): a local engine may be asked for its window.
+    // Waited for here, before anything is reserved or stored.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    // Read after the wait.
+    let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
+
     // One run per session: reserve before the user message is stored.
     let hub = state.agents.runs.clone();
     let epoch = match hub.begin(&session_id) {
@@ -1634,18 +1651,12 @@ pub(crate) async fn stream_message(
     // guess and must not truncate ordinary cloud chats.
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
-    // Automatic compaction (#145), only against a window that is known.
-    let target = crate::autocompact::Target {
-        provider: &provider,
-        model: &model_id,
-        stated: req.context_limit,
-        endpoint: req.endpoint.as_deref(),
-    };
-    let auto = crate::autocompact::plan(&state, &session_id, &target, session.status == "running").await;
+    let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
+    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
-        match crate::runtime::compile_context_with(&state.db, &session_id, &auto.options(context_limit)) {
+        match auto.compile(&state.db, &session_id, context_limit) {
             Ok(v) => v,
             Err(e) => {
                 hub.abandon(&session_id, &epoch);

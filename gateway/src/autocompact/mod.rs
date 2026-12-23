@@ -15,10 +15,16 @@ pub use routes::routes;
 use crate::api::AppState;
 use crate::context_view::store as context;
 use crate::model_picker::gather::Engines;
-use crate::runtime::{CompactOptions, History};
+use crate::db::Database;
+use crate::providers::replay::ReplayHistory;
+use crate::providers::{approx_tokens, ChatMessage};
+use crate::runtime::small_window::TruncationContract;
+use crate::runtime::{compile_capped, CompactOptions, CompactionResult, History, SummaryLimit};
 use crate::usage_meter::window::{catalogue_window, engine_window};
 use crate::usage_meter::{Source, Value, TOKENS};
 use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 /// Room kept for the reply: this, or a quarter of a small window.
 const RESERVE: i64 = 4096;
@@ -27,9 +33,25 @@ const SHARE_PERCENT: i64 = 85;
 const SOON_PERCENT: i64 = 90;
 
 pub const COMPACTED: &str =
-    "Earlier messages were tucked away before sending, to fit the model's window. Undo puts them back.";
+    "Earlier messages were tucked away before sending, to fit the model's window. Undo puts back the latest round.";
 const CANNOT_HELP: &str = "The chat is near the model's window, and tucking away more would not make room: \
      the pinned and recent messages, the summary and notes take it up. Unpin something or start a new chat.";
+
+/// The owner's limit, when it and not the window decides where compaction
+/// starts.
+fn own_limit(window: i64, limit: Option<i64>) -> Option<i64> {
+    limit.filter(|l| *l < threshold(window, None))
+}
+
+/// `text`, naming the owner's limit in place of the window where that decided.
+fn worded(text: &str, limit: Option<i64>) -> String {
+    match limit {
+        None => text.to_string(),
+        Some(n) => text
+            .replace("to fit the model's window", &format!("to stay under your limit of {n} tokens"))
+            .replace("near the model's window", &format!("near your limit of {n} tokens")),
+    }
+}
 
 /// Where compaction starts: 85% of the window or the window less the reply's
 /// room, whichever is lower, and the owner's own limit if that is lower still.
@@ -70,19 +92,36 @@ fn engines_for(provider: &str, endpoint: Option<&str>) -> Option<Engines> {
     Some(engines)
 }
 
+/// The last window Ollama reported for a model, by address and model. In
+/// memory only: it unloads an idle model and then says nothing about it.
+static REPORTED: LazyLock<Mutex<HashMap<(String, String), (u64, String)>>> = LazyLock::new(Mutex::default);
+
 /// The window the loaded engine reports, else the one the request names, else
-/// the catalogue's, else unknown.
+/// the catalogue's, else what Ollama last reported for the model, else unknown.
 pub async fn window(state: &AppState, target: &Target<'_>) -> Value {
     let now = chrono::Utc::now().to_rfc3339();
+    let mut ollama = None;
     if let Some(engines) = engines_for(target.provider, target.endpoint) {
+        let key = (target.provider == "ollama").then(|| (engines.ollama.clone(), target.model.to_string()));
         if let Some(n) = engine_window(&engines, target.provider, target.model).await {
+            if let Some(key) = key {
+                REPORTED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (n, now.clone()));
+            }
             return Value::estimated(n as f64, Source::EngineReported, &now, TOKENS);
         }
+        ollama = key;
     }
     if let Some(n) = target.stated.filter(|n| *n > 0) {
         return Value::exact(n as f64, Source::OwnerEntered, &now, TOKENS);
     }
-    catalogue_window(&state.pricing, target.provider, target.model, &now).unwrap_or_else(|| Value::unknown(TOKENS))
+    if let Some(value) = catalogue_window(&state.pricing, target.provider, target.model, &now) {
+        return value;
+    }
+    let last = ollama.and_then(|key| REPORTED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned());
+    match last {
+        Some((n, at)) => Value::estimated(n as f64, Source::EngineReported, &at, TOKENS),
+        None => Value::unknown(TOKENS),
+    }
 }
 
 /// Tokens the next request is likely to carry: the history's estimate, or
@@ -129,11 +168,17 @@ pub struct Outlook {
 
 /// What would happen to this chat if a message were sent to `target` now.
 pub async fn outlook(state: &AppState, sid: &str, target: &Target<'_>) -> anyhow::Result<Outlook> {
-    let setting = state.db.with_conn(|c| Ok(store::effective(c, sid)?))?;
-    let history = crate::runtime::history(&state.db, sid)?;
-    let used = next_tokens(state, sid, &history)?;
     let window = window(state, target).await;
-    let at = window.value.map(|w| threshold(w as i64, setting.limit_tokens));
+    assess(state, sid, window, None)
+}
+
+fn assess(state: &AppState, sid: &str, window: Value, cut: Option<&TruncationContract>) -> anyhow::Result<Outlook> {
+    let setting = state.db.with_conn(|c| Ok(store::effective(c, sid)?))?;
+    let size = window.value.map(|w| w as i64);
+    let history = crate::runtime::history(&state.db, sid, SummaryLimit::of(size, cut))?;
+    let used = next_tokens(state, sid, &history)?;
+    let at = size.map(|w| threshold(w, setting.limit_tokens));
+    let limit = size.and_then(|w| own_limit(w, setting.limit_tokens));
     let (kind, message) = match at {
         _ if setting.paused => (
             State::Off,
@@ -145,81 +190,108 @@ pub async fn outlook(state: &AppState, sid: &str, target: &Target<'_>) -> anyhow
             State::UnknownWindow,
             "This model's window is unknown, so nothing is compacted automatically. /compact still works.".to_string(),
         ),
-        Some(at) if used >= at && !history.compaction_helps(used, at) => (State::CannotHelp, CANNOT_HELP.to_string()),
+        Some(at) if used >= at && !history.compaction_helps(used, at) => {
+            (State::CannotHelp, worded(CANNOT_HELP, limit))
+        }
         Some(at) if used >= at => (
             State::NextMessage,
             "Earlier messages will be tucked away before the next message is sent.".to_string(),
         ),
         Some(at) if used >= at.saturating_mul(SOON_PERCENT) / 100 => (
             State::Soon,
-            "Earlier messages will soon be tucked away to fit the model's window.".to_string(),
+            worded("Earlier messages will soon be tucked away to fit the model's window.", limit),
         ),
         Some(_) => (State::Ok, "Nothing needs tucking away yet.".to_string()),
     };
     Ok(Outlook { state: kind, message, window, threshold: at, next_message_tokens: used })
 }
 
+/// What `runtime::compile_context_with` returns.
+pub type Compiled = (Vec<ChatMessage>, Option<CompactionResult>, i64, ReplayHistory);
+
 /// What a send does about compaction.
 pub struct Plan {
     compact: bool,
     cannot_help: bool,
+    /// The owner's limit, when that is what decided.
+    limit: Option<i64>,
+    summary: Option<SummaryLimit>,
 }
 
 impl Plan {
-    pub const NONE: Plan = Plan { compact: false, cannot_help: false };
-
-    /// The options for `runtime::compile_context_with`. A refused compaction
-    /// leaves the history as it is and the message is still sent.
-    pub fn options(&self, context_limit: i64) -> CompactOptions {
-        CompactOptions::new(context_limit, if self.compact { 0.0 } else { f64::INFINITY }, false)
+    /// The prompt of this send, compacted first if decided. A refused
+    /// compaction leaves the history as it is and the message is still sent.
+    pub fn compile(&self, db: &Database, sid: &str, context_limit: i64) -> anyhow::Result<Compiled> {
+        let ratio = if self.compact { 0.0 } else { f64::INFINITY };
+        compile_capped(db, sid, &CompactOptions::new(context_limit, ratio, false), self.summary)
     }
 
     /// The sentence for the answer, if there is one to say.
-    pub fn notice(&self, compacted: bool) -> Option<&'static str> {
-        if compacted {
-            Some(COMPACTED)
-        } else {
-            self.cannot_help.then_some(CANNOT_HELP)
-        }
+    pub fn notice(&self, compacted: bool) -> Option<String> {
+        let text = if compacted { Some(COMPACTED) } else { self.cannot_help.then_some(CANNOT_HELP) };
+        text.map(|t| worded(t, self.limit))
     }
 }
 
 /// The smallest window allowed for.
 const SMALLEST_WINDOW: i64 = 1024;
 
-/// Whether compaction is on and the chat is long enough to need it in some
-/// window.
-fn worth_asking(state: &AppState, sid: &str) -> anyhow::Result<bool> {
+/// Whether compaction is on and the chat, with the new message, is long enough
+/// to need it in some window.
+fn worth_asking(state: &AppState, sid: &str, new_text: &str) -> anyhow::Result<bool> {
     let setting = state.db.with_conn(|c| Ok(store::effective(c, sid)?))?;
     if !setting.enabled || setting.paused {
         return Ok(false);
     }
-    let history = crate::runtime::history(&state.db, sid)?;
-    Ok(next_tokens(state, sid, &history)? >= threshold(SMALLEST_WINDOW, setting.limit_tokens))
+    let history = crate::runtime::history(&state.db, sid, None)?;
+    let used = next_tokens(state, sid, &history)?.saturating_add(approx_tokens(new_text));
+    Ok(used >= threshold(SMALLEST_WINDOW, setting.limit_tokens))
 }
 
-/// Decided after the new message is stored and before it is sent. `running`:
-/// a reply to this chat is already being written, so nothing is touched.
-pub async fn plan(state: &AppState, sid: &str, target: &Target<'_>, running: bool) -> Plan {
-    if running {
-        return Plan::NONE;
-    }
+/// The window, when the decision will need it. This is the only wait of the
+/// whole decision and belongs BEFORE the run is reserved and the message is
+/// stored: a client that leaves meanwhile leaves nothing half done.
+pub async fn ask(state: &AppState, sid: &str, target: &Target<'_>, new_text: &str) -> Option<Value> {
     // A short chat is under any window's threshold: no engine is asked for it.
-    match worth_asking(state, sid) {
-        Ok(false) => return Plan::NONE,
-        Ok(true) => {}
+    match worth_asking(state, sid, new_text) {
+        Ok(true) => Some(window(state, target).await),
+        Ok(false) => None,
         Err(e) => {
             tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged");
-            return Plan::NONE;
+            None
         }
     }
-    match outlook(state, sid, target).await {
-        Ok(o) => Plan { compact: o.state == State::NextMessage, cannot_help: o.state == State::CannotHelp },
-        Err(e) => {
-            tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged");
-            Plan::NONE
+}
+
+/// Decided after the new message is stored and before it is sent, without
+/// waiting. `asked` is what `ask` returned, `stated` the window the request
+/// names, `cut` the small-window cut of this request. `running`: a reply to
+/// this chat is already being written, so nothing is touched.
+pub fn decide(
+    state: &AppState,
+    sid: &str,
+    asked: Option<Value>,
+    stated: Option<i64>,
+    cut: Option<&TruncationContract>,
+    running: bool,
+) -> Plan {
+    let size = asked.as_ref().and_then(|w| w.value).map(|w| w as i64).or(stated.filter(|n| *n > 0));
+    let mut plan = Plan { compact: false, cannot_help: false, limit: None, summary: SummaryLimit::of(size, cut) };
+    let Some(window) = asked.filter(|_| !running) else {
+        return plan;
+    };
+    let decided = state.db.with_conn(|c| Ok(store::effective(c, sid)?)).and_then(|setting| {
+        plan.limit = size.and_then(|w| own_limit(w, setting.limit_tokens));
+        assess(state, sid, window, cut)
+    });
+    match decided {
+        Ok(o) => {
+            plan.compact = o.state == State::NextMessage;
+            plan.cannot_help = o.state == State::CannotHelp;
         }
+        Err(e) => tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged"),
     }
+    plan
 }
 
 /// A provider's "too long" answer, with what the owner can do about it.

@@ -64,7 +64,7 @@ impl WarmPool {
     }
 }
 
-pub use offload::CompactionResult;
+pub use offload::{CompactionResult, SummaryLimit};
 use offload::ContextError;
 
 /// Options for one compile / compaction pass.
@@ -92,8 +92,11 @@ fn is_context_event(e: &EventRecord) -> bool {
 /// Role and prompt text of one event. Offloaded tool outputs use their
 /// pointer; other tool outputs are labelled user-turn text (every provider
 /// accepts it).
-fn render_event(ev: &EventRecord, pointers: &HashMap<String, String>) -> (&'static str, String) {
+fn render_event(ev: &EventRecord, pointers: &HashMap<String, String>, limit: Option<SummaryLimit>) -> (&'static str, String) {
     let text = ev.payload["text"].as_str().unwrap_or("");
+    if ev.event_type == "compaction_summary" {
+        return ("system", offload::summary_in_prompt(text, &ev.payload, limit));
+    }
     if ev.event_type == "tool_output" {
         let content = match pointers.get(&ev.id) {
             Some(p) => p.clone(),
@@ -146,9 +149,13 @@ fn foldable<'a>(active: &[&'a EventRecord]) -> (Vec<&'a EventRecord>, usize) {
 /// The history as compaction sees it, by estimate.
 pub struct History {
     pub total: i64,
-    /// Tokens of the messages a compaction would fold away. Earlier summaries
-    /// are not counted: their lines move into the new one.
+    /// Tokens of the messages a compaction would fold away, earlier summaries
+    /// not included.
     pub foldable: i64,
+    /// What the summaries take in the prompt now, and what the one summary
+    /// after a compaction would take.
+    summary_now: i64,
+    summary_after: i64,
     pub last_summary_seq: Option<i64>,
     events: Vec<(i64, i64)>,
 }
@@ -159,23 +166,33 @@ impl History {
         self.events.iter().filter(|(s, _)| *s > seq).map(|(_, t)| *t).sum()
     }
 
-    /// Whether folding is worth doing: it brings `used` below `threshold`, or
-    /// it frees at least a quarter of it (one very large message can keep the
-    /// chat over). Without this a chat whose pinned and latest messages fill
-    /// the window would be compacted again on every turn.
+    /// Whether folding is worth doing, counting what the new summary takes
+    /// itself: it frees at least a quarter of `threshold` (one very large
+    /// message can keep the chat over), or it brings `used` below it with a
+    /// gain that is not next to nothing. Without this a chat whose pinned and
+    /// latest messages fill the window would be compacted again on every turn.
     pub fn compaction_helps(&self, used: i64, threshold: i64) -> bool {
-        self.foldable > 0 && (used - self.foldable < threshold || self.foldable >= threshold / 4)
+        let gain = self.foldable + self.summary_now - self.summary_after;
+        self.foldable > 0
+            && (gain >= threshold / 4 || (used - gain < threshold && gain >= WORTHWHILE.min(threshold / 8)))
     }
 }
 
+/// A gain in tokens worth a compaction that brings a chat under its threshold.
+const WORTHWHILE: i64 = 256;
+/// About what a summary takes: its header, a line's excerpt and its number.
+const SUMMARY_HEADER_TOKENS: i64 = 65;
+const SUMMARY_EXCERPT_TOKENS: i64 = 36;
+const SUMMARY_PREFIX_TOKENS: i64 = 4;
+
 /// Read only. A large tool output counts as no more than the pointer that
 /// replaces it in the prompt.
-pub fn history(db: &Database, session_id: &str) -> Result<History> {
+pub fn history(db: &Database, session_id: &str, limit: Option<SummaryLimit>) -> Result<History> {
     let all = db.list_events_since(session_id, 0)?;
     let active = active_events(&all);
     let none = HashMap::new();
     let size = |e: &EventRecord| {
-        let tokens = approx_tokens(&render_event(e, &none).1);
+        let tokens = approx_tokens(&render_event(e, &none, limit).1);
         let large = e.payload["text"].as_str().is_some_and(|t| t.len() > offload::OFFLOAD_THRESHOLD_BYTES);
         if e.event_type == "tool_output" && large {
             tokens.min((offload::POINTER_MAX_BYTES as f64 / 3.8) as i64)
@@ -185,9 +202,23 @@ pub fn history(db: &Database, session_id: &str) -> Result<History> {
     };
     let events: Vec<(i64, i64)> = active.iter().map(|e| (e.seq, size(e))).collect();
     let (candidates, _) = foldable(&active);
+    let folded: Vec<i64> =
+        candidates.iter().filter(|e| !e.pinned && e.event_type != "compaction_summary").map(|e| size(e)).collect();
+    let summaries = active.iter().filter(|e| e.event_type == "compaction_summary");
+    let carried: i64 = summaries
+        .clone()
+        .filter_map(|e| e.payload["summary"]["lines"].as_array())
+        .flatten()
+        .filter_map(|l| l.as_str())
+        .map(approx_tokens)
+        .sum();
+    let added: i64 = folded.iter().map(|t| (*t).min(SUMMARY_EXCERPT_TOKENS) + SUMMARY_PREFIX_TOKENS).sum();
+    let cap = limit.map_or(i64::MAX, |l| (l.bytes as f64 / 3.8) as i64);
     Ok(History {
         total: events.iter().map(|(_, t)| *t).sum(),
-        foldable: candidates.iter().filter(|e| !e.pinned && e.event_type != "compaction_summary").map(|e| size(e)).sum(),
+        foldable: folded.iter().sum(),
+        summary_now: summaries.map(|e| size(e)).sum(),
+        summary_after: (SUMMARY_HEADER_TOKENS + carried + added).min(cap),
         last_summary_seq: all.iter().filter(|e| e.event_type == "compaction_summary").map(|e| e.seq).max(),
         events,
     })
@@ -196,11 +227,22 @@ pub fn history(db: &Database, session_id: &str) -> Result<History> {
 /// Offload oversized tool outputs, then compact if over the threshold (or
 /// forced). Returns `Ok(None)` when there is nothing to compact.
 pub fn maybe_compact(db: &Database, session_id: &str, opts: &CompactOptions) -> std::result::Result<Option<CompactionResult>, ContextError> {
+    compact_capped(db, session_id, opts, None)
+}
+
+/// `maybe_compact`, counting a summary as no more than `limit` lets into the
+/// prompt.
+fn compact_capped(
+    db: &Database,
+    session_id: &str,
+    opts: &CompactOptions,
+    limit: Option<SummaryLimit>,
+) -> std::result::Result<Option<CompactionResult>, ContextError> {
     let all_events = db.list_events_since(session_id, 0)?;
     // Offload runs first, so the ratio below already counts pointers.
     let pointers = offload::offload_oversized(db, session_id, &all_events, opts.blob_cap_bytes);
     let active = active_events(&all_events);
-    let tokens: Vec<i64> = active.iter().map(|e| approx_tokens(&render_event(e, &pointers).1)).collect();
+    let tokens: Vec<i64> = active.iter().map(|e| approx_tokens(&render_event(e, &pointers, limit).1)).collect();
     let total_tokens: i64 = tokens.iter().sum();
     let ratio = (total_tokens as f64) / (opts.context_limit.max(512) as f64);
     if !((opts.force || ratio >= opts.threshold_ratio) && active.len() > offload::KEEP_RECENT) {
@@ -224,6 +266,7 @@ pub fn maybe_compact(db: &Database, session_id: &str, opts: &CompactOptions) -> 
             tokens_kept,
             recent_kept: recent,
             blob_cap_bytes: opts.blob_cap_bytes,
+            summary_limit: limit,
         },
     )
 }
@@ -276,7 +319,23 @@ pub fn compile_context_with(
     i64,
     crate::providers::replay::ReplayHistory,
 )> {
-    let compaction_result = match maybe_compact(db, session_id, opts) {
+    compile_capped(db, session_id, opts, None)
+}
+
+/// `compile_context_with`, with no more of an earlier summary than `limit`
+/// lets into the prompt (#145).
+pub fn compile_capped(
+    db: &Database,
+    session_id: &str,
+    opts: &CompactOptions,
+    limit: Option<SummaryLimit>,
+) -> Result<(
+    Vec<ChatMessage>,
+    Option<CompactionResult>,
+    i64,
+    crate::providers::replay::ReplayHistory,
+)> {
+    let compaction_result = match compact_capped(db, session_id, opts, limit) {
         Ok(c) => c,
         Err(e) if opts.force => return Err(anyhow::Error::new(e)),
         Err(e) => {
@@ -303,7 +362,7 @@ pub fn compile_context_with(
         if !is_context_event(ev) {
             continue;
         }
-        let (role, content) = render_event(ev, &pointers);
+        let (role, content) = render_event(ev, &pointers, limit);
         compiled_tokens += approx_tokens(&content);
         records.push(if role == "assistant" {
             stored
