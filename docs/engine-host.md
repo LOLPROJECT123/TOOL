@@ -35,6 +35,10 @@ Models screen, for the owner only.
 
 One server runs at a time. After TOOL restarts, it is stopped.
 
+The model picker can also start and stop it (see model-picker.md). It uses the
+same start and every check above, with default settings and the context size of
+the picker's memory estimate.
+
 ## What it does not do
 
 * **It is not sandboxed.** GPU access does not work inside TOOL's OS sandbox, so
