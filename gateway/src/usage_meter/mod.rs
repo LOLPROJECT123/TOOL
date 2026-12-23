@@ -6,6 +6,7 @@
 
 pub mod routes;
 pub mod store;
+pub mod sums;
 pub mod window;
 
 #[cfg(test)]
