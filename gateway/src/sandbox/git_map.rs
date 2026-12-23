@@ -24,6 +24,10 @@ const MAX_SETTINGS_BYTES: u64 = 1 << 20;
 const MAX_INCLUDE_LEVELS: usize = 10;
 /// Links followed from one entry of a hooks folder.
 const MAX_LINKS_FOLLOWED: usize = 40;
+/// Places looked at for Git for Windows' own settings, and folders listed in
+/// one folder to find them.
+#[cfg(windows)]
+const MAX_PLACES: usize = 256;
 pub(crate) const LINK_FIX: &str = "is a link: replace it with a real copy (folder or file) from a normal terminal";
 pub(crate) const SECOND_NAME_FIX: &str =
     "has another name outside the hooks folders: replace it with a real copy from a normal terminal";
@@ -136,7 +140,7 @@ impl GitMap {
 
 /// List what stays read-only in `workspace`.
 pub(crate) fn scan(workspace: &Path) -> Result<GitMap, String> {
-    scan_with(workspace, MAX_ENTRIES, &outer_settings_files())
+    scan_with(workspace, MAX_ENTRIES, &outer_settings_files(workspace)?)
 }
 
 #[cfg(test)]
@@ -147,8 +151,13 @@ fn scan_capped(workspace: &Path, max_entries: usize) -> Result<GitMap, String> {
 /// `outer` are the settings files that apply to every repository (the
 /// owner's and the system's). They are only read.
 fn scan_with(workspace: &Path, max_entries: usize, outer: &[PathBuf]) -> Result<GitMap, String> {
+    scan_in(workspace, max_entries, outer, home_folders())
+}
+
+/// `homes` are the folders a leading `~` in a setting can stand for.
+fn scan_in(workspace: &Path, max_entries: usize, outer: &[PathBuf], homes: Vec<PathBuf>) -> Result<GitMap, String> {
     let ws = canonical(workspace).map_err(|e| format!("the workspace could not be read: {}", e))?;
-    let mut s = Scan { ws: ws.clone(), left: max_entries, max: max_entries, ..Default::default() };
+    let mut s = Scan { ws: ws.clone(), left: max_entries, max: max_entries, homes, ..Default::default() };
     if looks_like_git_dir(&ws) && ws.join("objects").is_dir() {
         s.add_git_dir(ws.clone());
     }
@@ -162,7 +171,8 @@ fn scan_with(workspace: &Path, max_entries: usize, outer: &[PathBuf]) -> Result<
 }
 
 /// The owner's and the system's git settings files, where git looks for them.
-fn outer_settings_files() -> Vec<PathBuf> {
+#[cfg(not(windows))]
+fn outer_settings_files(_workspace: &Path) -> Result<Vec<PathBuf>, String> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = var("HOME").or_else(|| var("USERPROFILE"));
     let mut files = Vec::new();
@@ -176,19 +186,233 @@ fn outer_settings_files() -> Vec<PathBuf> {
     }
     match var("GIT_CONFIG_SYSTEM") {
         Some(f) => files.push(f),
-        None if cfg!(windows) => {
-            files.extend(var("ProgramData").map(|p| p.join("Git").join("config")));
-            files.extend(var("ProgramFiles").map(|p| p.join("Git").join("etc").join("gitconfig")));
-        }
         None => files.extend(["/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig"].map(PathBuf::from)),
     }
     files.retain(|f| f.is_absolute() && f.is_file());
-    files
+    Ok(files)
+}
+
+#[cfg(not(windows))]
+fn home_folders() -> Vec<PathBuf> {
+    dirs::home_dir().into_iter().collect()
+}
+
+/// What this computer says about where git may be.
+#[cfg(windows)]
+struct Computer<'a> {
+    var: &'a dyn Fn(&str) -> Option<std::ffi::OsString>,
+    /// The entries of `PATH`.
+    path: Vec<PathBuf>,
+    /// The folders Git for Windows' installer recorded in the registry.
+    installed: Vec<PathBuf>,
+}
+
+/// The settings files of the owner and of every git found in a usual place.
+/// Which of those gits the owner uses is not guessed: every file is read.
+#[cfg(windows)]
+fn outer_settings_files(workspace: &Path) -> Result<Vec<PathBuf>, String> {
+    let var = |k: &str| std::env::var_os(k);
+    let computer = Computer {
+        var: &var,
+        path: var("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default(),
+        installed: installed_git(),
+    };
+    let ws = canonical(workspace).map_err(|e| format!("the workspace could not be read: {}", e))?;
+    windows_settings_files(&computer, &ws)
+}
+
+#[cfg(windows)]
+fn home_folders() -> Vec<PathBuf> {
+    let mut homes = windows_homes(&|k| std::env::var_os(k));
+    homes.extend(dirs::home_dir().filter(|h| !homes.contains(h)));
+    homes
+}
+
+/// Git for Windows takes `HOME`; without it, `HOMEDRIVE` and `HOMEPATH` if
+/// that folder is there, else `USERPROFILE`. All of them count here.
+#[cfg(windows)]
+fn windows_homes(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let set = |k: &str| var(k).filter(|v| !v.is_empty());
+    let joined = set("HOMEDRIVE").zip(set("HOMEPATH")).map(|(mut drive, path)| {
+        drive.push(path);
+        drive
+    });
+    let mut homes = Vec::new();
+    for home in [set("HOME"), joined, set("USERPROFILE")].into_iter().flatten().map(PathBuf::from) {
+        if home.is_absolute() && !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    homes
+}
+
+#[cfg(windows)]
+fn windows_settings_files(computer: &Computer, ws: &Path) -> Result<Vec<PathBuf>, String> {
+    let var = |k: &str| (computer.var)(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let homes = windows_homes(computer.var);
+    let mut files = Vec::new();
+    files.extend(var("GIT_CONFIG_GLOBAL"));
+    files.extend(var("GIT_CONFIG_SYSTEM"));
+    files.extend(var("XDG_CONFIG_HOME").map(|x| x.join("git").join("config")));
+    for home in &homes {
+        files.push(home.join(".gitconfig"));
+        files.push(home.join(".config").join("git").join("config"));
+    }
+    files.extend(var("ProgramData").map(|p| p.join("Git").join("config")));
+    for root in install_roots(computer, &homes)? {
+        files.extend(system_files(&root));
+    }
+    // A project must not be able to steer commands through `PATH`.
+    let inside = |p: &Path| canonical(p).unwrap_or_else(|_| p.to_path_buf()).starts_with(ws);
+    for root in path_roots(&computer.path, &inside)? {
+        files.extend(system_files(&root).into_iter().filter(|f| !inside(f)));
+    }
+    let mut seen = BTreeSet::new();
+    // A file that is there but cannot be looked at stays, so that reading it
+    // stops the command.
+    files.retain(|f| {
+        f.is_absolute()
+            && seen.insert(f.clone())
+            && !matches!(std::fs::metadata(f), Err(e) if e.kind() == ErrorKind::NotFound)
+    });
+    Ok(files)
+}
+
+#[cfg(windows)]
+fn system_files(root: &Path) -> [PathBuf; 2] {
+    [root.join("etc").join("gitconfig"), root.join("mingw64").join("etc").join("gitconfig")]
+}
+
+/// The usual places of an installation. Only named folders are listed.
+#[cfg(windows)]
+fn install_roots(computer: &Computer, homes: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let var = |k: &str| (computer.var)(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut roots = computer.installed.clone();
+    for programs in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].into_iter().filter_map(var) {
+        roots.push(programs.join("Git"));
+        for year in folders(&programs.join("Microsoft Visual Studio"))? {
+            for edition in folders(&year)? {
+                roots.push(edition.join(r"Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git"));
+            }
+        }
+    }
+    if let Some(local) = var("LOCALAPPDATA") {
+        roots.push(local.join("Programs").join("Git"));
+        for app in folders(&local.join("GitHubDesktop"))? {
+            if app.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("app-")) {
+                roots.push(app.join(r"resources\app\git"));
+            }
+        }
+    }
+    let scoop = [var("SCOOP"), var("SCOOP_GLOBAL"), var("ProgramData").map(|p| p.join("scoop"))];
+    for scoop in scoop.into_iter().flatten().chain(homes.iter().map(|h| h.join("scoop"))) {
+        roots.push(scoop.join(r"apps\git\current"));
+    }
+    roots.sort();
+    roots.dedup();
+    if roots.len() > MAX_PLACES {
+        return Err(format!("there are more than {MAX_PLACES} places that could hold git settings"));
+    }
+    Ok(roots)
+}
+
+/// The folders in `dir`; none when `dir` is not there.
+#[cfg(windows)]
+fn folders(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let unreadable = |e: std::io::Error| format!("{} could not be read: {}", dir.display(), e);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let mut out = Vec::new();
+    for (count, entry) in entries.enumerate() {
+        if count == MAX_PLACES {
+            return Err(format!("{} holds too many entries to look for git in", dir.display()));
+        }
+        let path = entry.map_err(unreadable)?.path();
+        if path.is_dir() {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// The installation above each `git.exe` on `PATH`. Nothing is started.
+/// Entries that are not absolute, lie on a network or in the workspace are
+/// left out, without being contacted if they are on a network.
+#[cfg(windows)]
+fn path_roots(path: &[PathBuf], inside: &dyn Fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
+    let mut roots = BTreeSet::new();
+    for entry in path {
+        if !entry.is_absolute() {
+            continue;
+        }
+        let Ok(folder) = follow(Path::new(""), entry, 0) else { continue };
+        if !follow(Path::new(""), &folder.join("git.exe"), 0).is_ok_and(|exe| exe.is_file()) {
+            continue;
+        }
+        let Some(mut root) = folder.parent() else { continue };
+        let platform = |p: &Path| {
+            p.file_name().is_some_and(|n| ["mingw64", "mingw32", "clangarm64", "usr"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+        };
+        if platform(root) {
+            root = root.parent().unwrap_or(root);
+        }
+        if inside(&folder) || inside(root) {
+            continue;
+        }
+        roots.insert(root.to_path_buf());
+        if roots.len() > MAX_PLACES {
+            return Err(format!("there are more than {MAX_PLACES} places on PATH that hold git"));
+        }
+    }
+    Ok(roots.into_iter().collect())
+}
+
+/// Where Git for Windows' installer says it put git.
+#[cfg(windows)]
+fn installed_git() -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut std::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    const RRF_RT_REG_SZ: u32 = 2;
+    // HKEY_LOCAL_MACHINE and HKEY_CURRENT_USER.
+    let hives = [0x8000_0002u32 as i32 as isize, 0x8000_0001u32 as i32 as isize];
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let value = wide("InstallPath");
+    let mut out = Vec::new();
+    for hive in hives {
+        for key in [r"SOFTWARE\GitForWindows", r"SOFTWARE\WOW6432Node\GitForWindows"] {
+            let mut data = [0u16; 2048];
+            let mut size = std::mem::size_of_val(&data) as u32;
+            // SAFETY: the strings end in zero and `size` is the size of `data`.
+            let status = unsafe {
+                RegGetValueW(hive, wide(key).as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut size)
+            };
+            if status == 0 {
+                let length = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+                out.push(PathBuf::from(std::ffi::OsString::from_wide(&data[..length])));
+            }
+        }
+    }
+    out
 }
 
 #[derive(Default)]
 struct Scan {
     ws: PathBuf,
+    homes: Vec<PathBuf>,
     left: usize,
     max: usize,
     git_dirs: BTreeSet<PathBuf>,
@@ -499,7 +723,9 @@ impl Scan {
             trees.insert(tree);
         }
         for value in &shared.hooks_paths {
-            if Path::new(&expand_home(value)?).is_absolute() {
+            // With `~` in front it is absolute, whichever home it stands for.
+            let absolute = expand_home(value, &self.homes)?.iter().all(|p| Path::new(p).is_absolute());
+            if absolute {
                 self.hooks_path(&self.ws.clone(), value)?;
             } else {
                 for tree in &trees {
@@ -528,14 +754,16 @@ impl Scan {
             if level == MAX_INCLUDE_LEVELS {
                 return Err(format!("{} includes too many levels of settings files", file.display()));
             }
-            let mut target = normalize(folder, &expand_home(include)?)?;
-            self.no_links(&target).map_err(|a| format!("{} is a link", a.display()))?;
-            if self.would_be_inside(&target) {
-                target = canonical(&target)
-                    .map_err(|e| format!("the included file {} could not be read: {}", target.display(), e))?;
-                self.freeze_file(&target)?;
+            for expanded in expand_home(include, &self.homes)? {
+                let mut target = normalize(folder, &expanded)?;
+                self.no_links(&target).map_err(|a| format!("{} is a link", a.display()))?;
+                if self.would_be_inside(&target) {
+                    target = canonical(&target)
+                        .map_err(|e| format!("the included file {} could not be read: {}", target.display(), e))?;
+                    self.freeze_file(&target)?;
+                }
+                self.read_settings(&target, level + 1, found)?;
             }
-            self.read_settings(&target, level + 1, found)?;
         }
         Ok(())
     }
@@ -545,7 +773,13 @@ impl Scan {
         if value == "/dev/null" || (cfg!(windows) && value.eq_ignore_ascii_case("nul")) {
             return Ok(());
         }
-        let p = normalize(tree, &expand_home(value)?)?;
+        for expanded in expand_home(value, &self.homes)? {
+            self.hooks_folder(normalize(tree, &expanded)?)?;
+        }
+        Ok(())
+    }
+
+    fn hooks_folder(&mut self, p: PathBuf) -> Result<(), String> {
         if self.ws.starts_with(&p) {
             return Err("core.hooksPath names a folder that holds the whole workspace".into());
         }
@@ -804,18 +1038,21 @@ fn normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(super::strip_verbatim_prefix(&out))
 }
 
-fn expand_home(value: &str) -> Result<String, String> {
+/// The paths a setting can stand for: one, or one for each home folder.
+fn expand_home(value: &str, homes: &[PathBuf]) -> Result<Vec<String>, String> {
     if value.is_empty() || value.starts_with("%(") {
         return Err("a path in the git settings could not be understood".into());
     }
-    let Some(rest) = value.strip_prefix('~') else { return Ok(value.to_string()) };
+    let Some(rest) = value.strip_prefix('~') else { return Ok(vec![value.to_string()]) };
     let rest = match rest.strip_prefix('/') {
         Some(r) => r,
         None if rest.is_empty() => "",
         None => return Err("a path in the git settings names another user's folder".into()),
     };
-    let home = dirs::home_dir().ok_or("the home folder is unknown")?;
-    Ok(home.join(rest).to_string_lossy().into_owned())
+    if homes.is_empty() {
+        return Err("the home folder is unknown".into());
+    }
+    Ok(homes.iter().map(|home| home.join(rest).to_string_lossy().into_owned()).collect())
 }
 
 fn check_plain_file(path: &Path, kind: FileType) -> Result<(), String> {
@@ -1469,9 +1706,172 @@ pub(super) mod tests {
         assert_eq!(rel(&map, &map.hooks_dirs), ["tools"]);
     }
 
+    #[cfg(windows)]
+    fn computer_files(vars: &[(&str, &Path)], path: &[PathBuf], installed: &[PathBuf], ws: &Path) -> Result<Vec<PathBuf>, String> {
+        let var = |k: &str| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.as_os_str().to_os_string());
+        windows_settings_files(&Computer { var: &var, path: path.to_vec(), installed: installed.to_vec() }, ws)
+    }
+
+    /// A settings file that names its own hooks folder.
+    #[cfg(windows)]
+    fn names_hooks(file: PathBuf, folder: &str) {
+        write(&file, &format!("[core]\n\thooksPath = {folder}\n"));
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn settings_reader_follows_the_format() {
-        let s = |t: &str| parse_settings(t.as_bytes());
+    fn settings_of_every_usual_place_are_read_and_all_their_values_kept() {
+        let (t, ws) = repo();
+        let base = canonical(t.path()).unwrap();
+        let at = |p: &str| base.join(p);
+        let [home, pf, pf86, pfw, data, local, scoop, shared_scoop, xdg, registry, on_path, on_path64] =
+            ["home", "pf", "pf86", "pfw", "data", "local", "scoop", "shared-scoop", "xdg", "registry", "on-path", "on-path64"].map(at);
+        let studio = r"Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git";
+        let system = r"etc\gitconfig";
+        let files = [
+            ("global-var", at("global-var")),
+            ("system-var", at("system-var")),
+            ("xdg", xdg.join(r"git\config")),
+            ("home", home.join(".gitconfig")),
+            ("home-config", home.join(r".config\git\config")),
+            ("program-data", data.join(r"Git\config")),
+            ("program-files", pf.join("Git").join(system)),
+            ("program-files-x86", pf86.join(r"Git\mingw64").join(system)),
+            ("program-files-w", pfw.join("Git").join(system)),
+            ("visual-studio", pf.join(studio).join(system)),
+            ("per-user", local.join(r"Programs\Git").join(system)),
+            ("github-desktop", local.join(r"GitHubDesktop\app-3.4.1\resources\app\git\mingw64").join(system)),
+            ("scoop", scoop.join(r"apps\git\current").join(system)),
+            ("scoop-shared", shared_scoop.join(r"apps\git\current").join(system)),
+            ("scoop-program-data", data.join(r"scoop\apps\git\current").join(system)),
+            ("scoop-home", home.join(r"scoop\apps\git\current").join(system)),
+            ("registry", registry.join(system)),
+            ("path", on_path.join(system)),
+            ("path-mingw", on_path64.join(system)),
+        ];
+        for (name, file) in &files {
+            names_hooks(file.clone(), &format!("h-{name}"));
+        }
+        write(&on_path.join(r"cmd\git.exe"), "");
+        write(&on_path64.join(r"mingw64\bin\git.exe"), "");
+        let [global, system_var] = [at("global-var"), at("system-var")];
+        let vars: [(&str, &Path); 10] = [
+            ("GIT_CONFIG_GLOBAL", &global),
+            ("GIT_CONFIG_SYSTEM", &system_var),
+            ("XDG_CONFIG_HOME", &xdg),
+            ("USERPROFILE", &home),
+            ("ProgramData", &data),
+            ("ProgramFiles", &pf),
+            ("ProgramFiles(x86)", &pf86),
+            ("ProgramW6432", &pfw),
+            ("LOCALAPPDATA", &local),
+            ("SCOOP", &scoop),
+        ];
+        let vars: Vec<(&str, &Path)> = vars.into_iter().chain([("SCOOP_GLOBAL", shared_scoop.as_path())]).collect();
+        let found = computer_files(
+            &vars,
+            &[on_path.join("cmd"), on_path64.join(r"mingw64\bin")],
+            std::slice::from_ref(&registry),
+            &ws,
+        )
+        .unwrap();
+        let map = scan_in(&ws, 100, &found, vec![home.clone()]).unwrap();
+        let mut want: Vec<String> = files.iter().map(|(name, _)| format!("h-{name}")).collect();
+        want.push(".git/hooks".into());
+        want.sort();
+        let mut kept = rel(&map, &map.hooks_dirs);
+        kept.sort();
+        assert_eq!(kept, want);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_settings_file_that_cannot_be_read_stops_the_command_and_is_named() {
+        let (t, ws) = repo();
+        let local = canonical(t.path()).unwrap().join("local");
+        let file = local.join(r"Programs\Git\etc\gitconfig");
+        let scan_it = || scan_in(&ws, 100, &computer_files(&[("LOCALAPPDATA", &local)], &[], &[], &ws).unwrap(), vec![]);
+        // A folder where the file belongs.
+        std::fs::create_dir_all(&file).unwrap();
+        let said = scan_it().unwrap_err();
+        assert!(said.contains(&file.display().to_string()), "{said}");
+        std::fs::remove_dir(&file).unwrap();
+        write(&file, "[core\n");
+        let said = scan_it().unwrap_err();
+        assert!(said.contains(&file.display().to_string()) && said.contains("could not be understood"), "{said}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_entries_in_the_workspace_relative_or_on_a_network_are_left_out() {
+        let (t, ws) = repo();
+        let base = canonical(t.path()).unwrap();
+        let (good, inner, linked) = (base.join("good"), ws.join("tool"), base.join("linked"));
+        for root in [&good, &inner, &linked] {
+            write(&root.join(r"cmd\git.exe"), "");
+        }
+        names_hooks(good.join(r"etc\gitconfig"), "h-good");
+        names_hooks(inner.join(r"etc\gitconfig"), "h-inner");
+        // An installation outside whose settings folder leads into the workspace.
+        names_hooks(ws.join(r"their-etc\gitconfig"), "h-linked-etc");
+        folder_link(&linked.join("etc"), &ws.join("their-etc"));
+        // An entry outside that leads into the workspace.
+        folder_link(&base.join("alias"), &inner);
+        let path = [
+            good.join("cmd"),
+            inner.join("cmd"),
+            base.join(r"alias\cmd"),
+            linked.join("cmd"),
+            PathBuf::from(r"ws\tool\cmd"),
+            PathBuf::from(r"\\192.0.2.1\share\cmd"),
+        ];
+        let found = computer_files(&[], &path, &[], &ws).unwrap();
+        assert_eq!(found, [good.join(r"etc\gitconfig")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn without_home_both_folders_git_could_take_count() {
+        let (t, ws) = repo();
+        let base = canonical(t.path()).unwrap();
+        let (network, profile) = (base.join("drive-home"), base.join("profile"));
+        let text = network.to_str().unwrap();
+        let (drive, rest) = (PathBuf::from(&text[..2]), PathBuf::from(&text[2..]));
+        for (home, name) in [(&network, "h-drive"), (&profile, "h-profile")] {
+            write(&home.join(".gitconfig"), "[include]\n\tpath = ~/more\n");
+            names_hooks(home.join("more"), name);
+        }
+        let vars: [(&str, &Path); 3] = [("HOMEDRIVE", &drive), ("HOMEPATH", &rest), ("USERPROFILE", &profile)];
+        let var = |k: &str| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.as_os_str().to_os_string());
+        let homes = windows_homes(&var);
+        assert_eq!(homes, [network.clone(), profile.clone()]);
+        let found = computer_files(&vars, &[], &[], &ws).unwrap();
+        let map = scan_in(&ws, 100, &found, homes).unwrap();
+        let mut kept = rel(&map, &map.hooks_dirs);
+        kept.sort();
+        assert_eq!(kept, [".git/hooks", "h-drive", "h-profile"]);
+
+        // `~` in a setting stands for each home.
+        let outer = base.join("outer");
+        names_hooks(outer.clone(), "~/mine");
+        let map = scan_in(&ws, 100, &[outer], vec![ws.join("a"), ws.join("b")]).unwrap();
+        assert_eq!(rel(&map, &map.hooks_dirs), [".git/hooks", "a/mine", "b/mine"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn too_many_places_to_look_in_is_an_error() {
+        let (t, ws) = repo();
+        let local = canonical(t.path()).unwrap().join("local");
+        for i in 0..=MAX_PLACES {
+            std::fs::create_dir_all(local.join(format!(r"GitHubDesktop\app-{i}"))).unwrap();
+        }
+        let said = computer_files(&[("LOCALAPPDATA", &local)], &[], &[], &ws).unwrap_err();
+        assert!(said.contains("too many"), "{said}");
+    }
+
+    #[test]
+    fn settings_reader_follows_the_format() {        let s = |t: &str| parse_settings(t.as_bytes());
         assert_eq!(s("[core] hooksPath = a\n").unwrap().hooks_path.as_deref(), Some("a"));
         assert_eq!(s("[Core]\r\n  HOOKSPATH = \"a # b\" ; c\r\n").unwrap().hooks_path.as_deref(), Some("a # b"));
         assert_eq!(s("[core]\n\thooksPath = a\\\nb\n").unwrap().hooks_path.as_deref(), Some("ab"));

@@ -78,6 +78,9 @@ A command is not started when:
 
 The message says which and why.
 
+Git settings are read from every usual place Git for Windows is installed, and
+from each git on `PATH`, so a `core.hooksPath` set in any of them counts.
+
 `HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
 `CARGO_HUSKY_DONT_INSTALL_HOOKS=true` are set for sandboxed commands, unless
 the run sets them itself.
