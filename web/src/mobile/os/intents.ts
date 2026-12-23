@@ -1,7 +1,13 @@
 // Pure TypeScript helpers for Mobile OS integration (#141).
 // No React/DOM imports so this module runs directly under `node --test`.
 
-export type DeviceScope = 'read_inbox' | 'approve_only' | 'share_capture';
+/**
+ * Real gateway scopes:
+ * - `read_approvals`: phone device token scope for `GET /api/phone/approvals`
+ * - `decide_approvals`: phone device token scope for `POST /api/phone/approvals/{id}/decide`
+ * - `owner_session`: full owner session (required for `/api/inbox/lanes`, chat, share capture, Watch Later)
+ */
+export type DeviceScope = 'read_approvals' | 'decide_approvals' | 'owner_session';
 
 export type IntentAction =
   | 'quick_ask'
@@ -30,7 +36,7 @@ export const INTENT_DEFINITIONS: readonly IntentDefinition[] = [
     title: 'Quick Ask',
     description: 'Open a new Local Only chat ready for voice or text.',
     uriTemplate: 'harness://intent/quick_ask',
-    requiredScope: 'share_capture',
+    requiredScope: 'owner_session',
     iosSurface: 'App Intent (Siri / Shortcuts / Action Button)',
     androidSurface: 'Static Shortcut / Quick Settings Tile',
     allowedParams: ['privacy'],
@@ -40,7 +46,7 @@ export const INTENT_DEFINITIONS: readonly IntentDefinition[] = [
     title: 'Approve Pending',
     description: 'Review pending exact-hash approval cards waiting on you.',
     uriTemplate: 'harness://intent/approve_pending',
-    requiredScope: 'approve_only',
+    requiredScope: 'read_approvals',
     iosSurface: 'App Intent / Widget Tap',
     androidSurface: 'Static Shortcut / Notification Tap',
     allowedParams: ['card_id'],
@@ -50,7 +56,7 @@ export const INTENT_DEFINITIONS: readonly IntentDefinition[] = [
     title: 'Share to Harness',
     description: 'Pass a sanitized text snippet, link, or file reference from the OS share sheet.',
     uriTemplate: 'harness://intent/share_to_harness?kind=url',
-    requiredScope: 'share_capture',
+    requiredScope: 'owner_session',
     iosSurface: 'Share Extension (planned Xcode target)',
     androidSurface: 'ACTION_SEND Share Target',
     allowedParams: ['kind', 'privacy'],
@@ -60,7 +66,7 @@ export const INTENT_DEFINITIONS: readonly IntentDefinition[] = [
     title: 'Watch Later',
     description: 'Save a sanitized link or short note reference to your device queue.',
     uriTemplate: 'harness://intent/watch_later?kind=url',
-    requiredScope: 'share_capture',
+    requiredScope: 'owner_session',
     iosSurface: 'Share Extension / App Intent',
     androidSurface: 'Static Shortcut / Share Target',
     allowedParams: ['kind'],
@@ -73,6 +79,8 @@ export interface ParsedIntentUri {
   requiredScope: DeviceScope;
   params: Record<string, string>;
   normalizedUri: string;
+  /** Deep links never mutate gateway or app state without explicit user confirmation. */
+  autoExecute: false;
 }
 
 export interface RejectedIntentUri {
@@ -82,7 +90,7 @@ export interface RejectedIntentUri {
 
 export type IntentParseResult = ParsedIntentUri | RejectedIntentUri;
 
-/** Query parameter names that must never appear in a deep-link URI. */
+/** Query/fragment parameter names that must never appear in a deep-link or shared URL. */
 const FORBIDDEN_PARAM_NAMES = new Set([
   'token',
   'auth',
@@ -112,25 +120,43 @@ const FORBIDDEN_PARAM_NAMES = new Set([
   'payload_hash',
   'nonce',
   'otp',
+  'pair',
+  'pairing_code',
 ]);
 
 const SECRET_VALUE_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: 'bearer_token', regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi },
+  { label: 'harness_token', regex: /\bh(?:po|pd|pa)_[A-Za-z0-9_-]{16,}\b/g },
+  { label: 'github_pat', regex: /\bgithub_pat_[A-Za-z0-9_]{20,}/g },
+  { label: 'pem_private_key', regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g },
   { label: 'api_key', regex: /\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|xoxa)[_-][A-Za-z0-9_-]{12,}/g },
   { label: 'aws_key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
   { label: 'jwt', regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g },
-  { label: 'key_value_secret', regex: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|approval[_-]?code|secret)\s*[:=]\s*[^\s&;,]{4,}/gi },
+  {
+    label: 'key_value_secret',
+    regex: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|id[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|password|passwd|approval[_-]?code|pairing[_-]?code|pair|token|code|secret)\s*[:=]\s*[^\s&;,]{4,}/gi,
+  },
 ];
 
-/** Invisible bidi/zero-width/control characters that can disguise text on a phone screen. */
+/**
+ * Invisible bidi, zero-width, control, variation selector, filler, and tag characters
+ * aligned with `gateway/src/api/phone.rs` (`hides_text`).
+ */
 // oxlint-disable-next-line eslint(no-control-regex)
-const HIDDEN_TEXT_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+const HIDDEN_TEXT_CLASS = '[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F\\u00AD\\u034F\\u061C\\u115F-\\u1160\\u17B4-\\u17B5\\u180B-\\u180F\\u200B-\\u200F\\u2028-\\u202E\\u2060-\\u206F\\u3164\\uFE00-\\uFE0F\\uFEFF\\uFFA0\\uFFF9-\\uFFFC\\u{E0000}-\\u{E0FFF}]';
+const HIDDEN_TEXT_TEST_REGEX = new RegExp(HIDDEN_TEXT_CLASS, 'u');
+const HIDDEN_TEXT_REPLACE_REGEX = new RegExp(HIDDEN_TEXT_CLASS, 'gu');
+
+/** Absolute filesystem paths (Windows, POSIX common roots, file://) that must not leak on phone/push. */
+const ABSOLUTE_PATH_REGEX = /(?:file:\/\/[^\s"'<>]+|[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n\s]+\\?)+|\/(?:Users|home|var|private|storage|sdcard)(?:\/[^\s"'<>]+)+)/gi;
+const ABSOLUTE_PATH_TEST_REGEX = /(?:file:\/\/[^\s"'<>]+|[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n\s]+\\?)+|\/(?:Users|home|var|private|storage|sdcard)(?:\/[^\s"'<>]+)+)/i;
 
 const MAX_URI_LENGTH = 512;
 const MAX_SHARE_TEXT_LENGTH = 1000;
 const MAX_SHARE_URL_LENGTH = 512;
 const MAX_WATCH_LATER_ITEMS = 50;
 const MAX_WATCH_LATER_TITLE_LENGTH = 120;
+const MAX_PUSH_DEPTH = 6;
 
 const DEFINITION_BY_ACTION = new Map<string, IntentDefinition>(
   INTENT_DEFINITIONS.map((d) => [d.action, d]),
@@ -158,17 +184,28 @@ function isForbiddenParamName(name: string): boolean {
     lower.includes('api_key') ||
     lower.includes('credential') ||
     lower.includes('cookie') ||
-    lower.includes('signature')
+    lower.includes('signature') ||
+    lower.includes('pairing')
   ) {
     return true;
   }
   return false;
 }
 
+function safeDecode(input: string): string {
+  try {
+    return decodeURIComponent(input);
+  } catch {
+    return input;
+  }
+}
+
 /**
  * Parse and validate a `harness://intent/<action>` deep-link URI.
- * Strictly rejects non-`harness://` schemes, userinfo, fragments, path traversal,
- * unknown actions, disallowed parameters, and anything resembling a token or secret.
+ * Strictly rejects non-`harness://` schemes, userinfo, ports, fragments,
+ * control/hidden characters, internal whitespace, path traversal, duplicate
+ * query parameters, unknown actions, disallowed parameters, and anything
+ * resembling a token or secret. Always returns `autoExecute: false`.
  */
 export function parseIntentUri(raw: string): IntentParseResult {
   if (typeof raw !== 'string') {
@@ -181,8 +218,10 @@ export function parseIntentUri(raw: string): IntentParseResult {
   if (trimmed.length > MAX_URI_LENGTH) {
     return { ok: false, reason: 'URI exceeds the maximum allowed length.' };
   }
-  if (HIDDEN_TEXT_REGEX.test(trimmed)) {
-    HIDDEN_TEXT_REGEX.lastIndex = 0;
+  if (/[\t\n\r\s]/.test(trimmed)) {
+    return { ok: false, reason: 'URI must not contain tabs, newlines, or whitespace.' };
+  }
+  if (HIDDEN_TEXT_TEST_REGEX.test(trimmed)) {
     return { ok: false, reason: 'URI contains hidden or control characters.' };
   }
   if (!/^harness:\/\//i.test(trimmed)) {
@@ -229,8 +268,14 @@ export function parseIntentUri(raw: string): IntentParseResult {
 
   const params: Record<string, string> = {};
   const allowedSet = new Set(definition.allowedParams);
+  const seenKeys = new Set<string>();
 
   for (const [key, value] of parsed.searchParams.entries()) {
+    if (seenKeys.has(key)) {
+      return { ok: false, reason: `Duplicate query parameter "${key}" is not allowed.` };
+    }
+    seenKeys.add(key);
+
     if (isForbiddenParamName(key)) {
       return { ok: false, reason: `Parameter "${key}" is rejected: tokens and credentials are never allowed in URLs.` };
     }
@@ -263,6 +308,7 @@ export function parseIntentUri(raw: string): IntentParseResult {
     requiredScope: definition.requiredScope,
     params,
     normalizedUri,
+    autoExecute: false,
   };
 }
 
@@ -277,9 +323,9 @@ export function buildIntentUri(action: IntentAction, params?: Record<string, str
   return result.normalizedUri;
 }
 
-/** Return true when the device's granted scopes include the required scope. */
+/** Return true when the device's granted scopes include the required scope (or `owner_session`). */
 export function hasRequiredScope(grantedScopes: readonly DeviceScope[], required: DeviceScope): boolean {
-  return grantedScopes.includes(required);
+  return grantedScopes.includes('owner_session') || grantedScopes.includes(required);
 }
 
 export interface SanitizedSharePayload {
@@ -289,6 +335,8 @@ export interface SanitizedSharePayload {
   url: string | null;
   localOnly: boolean;
   allowExternalFetch: boolean;
+  sourceTrust: 'untrusted_share';
+  autoSubmit: false;
   redactedCount: number;
   redactedCategories: string[];
   strippedQueryParams: string[];
@@ -305,7 +353,7 @@ export interface SharePayloadInput {
 
 function stripHiddenChars(input: string): { value: string; removed: number } {
   let removed = 0;
-  const value = input.replace(HIDDEN_TEXT_REGEX, () => {
+  const value = input.replace(HIDDEN_TEXT_REPLACE_REGEX, () => {
     removed += 1;
     return '';
   });
@@ -329,31 +377,55 @@ function redactSecrets(
   return { value, count };
 }
 
+function redactAbsolutePaths(
+  input: string,
+  categories: Set<string>,
+): { value: string; count: number } {
+  let count = 0;
+  ABSOLUTE_PATH_REGEX.lastIndex = 0;
+  const value = input.replace(ABSOLUTE_PATH_REGEX, (match) => {
+    count += 1;
+    categories.add('full_path');
+    const basename = match.replace(/^file:\/\//i, '').split(/[/\\]/).filter(Boolean).at(-1);
+    return basename || '[PATH]';
+  });
+  return { value, count };
+}
+
 function sanitizeShareUrl(
   rawUrl: string,
   categories: Set<string>,
 ): { url: string | null; strippedParams: string[]; redactedCount: number; truncated: boolean } {
-  const trimmed = rawUrl.trim();
+  const hidden = stripHiddenChars(rawUrl);
+  let redactedCount = hidden.removed;
+  if (hidden.removed > 0) {
+    categories.add('hidden_chars');
+  }
+  const trimmed = hidden.value.trim();
   if (!trimmed) {
-    return { url: null, strippedParams: [], redactedCount: 0, truncated: false };
+    return { url: null, strippedParams: [], redactedCount, truncated: false };
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { url: null, strippedParams: [], redactedCount: 0, truncated: false };
+    return { url: null, strippedParams: [], redactedCount, truncated: false };
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     categories.add('unsafe_scheme');
-    return { url: null, strippedParams: [], redactedCount: 1, truncated: false };
+    return { url: null, strippedParams: [], redactedCount: redactedCount + 1, truncated: false };
   }
 
-  let redactedCount = 0;
   if (parsed.username || parsed.password) {
     parsed.username = '';
     parsed.password = '';
     redactedCount += 1;
     categories.add('url_userinfo');
+  }
+
+  if (looksLikeSecretValue(parsed.pathname) || looksLikeSecretValue(safeDecode(parsed.pathname))) {
+    categories.add('url_path_secret');
+    return { url: null, strippedParams: [], redactedCount: redactedCount + 1, truncated: false };
   }
 
   const strippedParams: string[] = [];
@@ -366,10 +438,23 @@ function sanitizeShareUrl(
     }
   }
 
-  if (parsed.hash && looksLikeSecretValue(parsed.hash)) {
-    parsed.hash = '';
-    redactedCount += 1;
-    categories.add('url_fragment_secret');
+  if (parsed.hash) {
+    const rawHash = parsed.hash.slice(1);
+    let dropHash = looksLikeSecretValue(rawHash) || looksLikeSecretValue(safeDecode(rawHash));
+    if (!dropHash) {
+      const hashParams = new URLSearchParams(rawHash);
+      for (const [key, value] of hashParams.entries()) {
+        if (isForbiddenParamName(key) || looksLikeSecretValue(value)) {
+          dropHash = true;
+          break;
+        }
+      }
+    }
+    if (dropHash) {
+      parsed.hash = '';
+      redactedCount += 1;
+      categories.add('url_fragment_secret');
+    }
   }
 
   let url = parsed.toString();
@@ -383,8 +468,9 @@ function sanitizeShareUrl(
 
 /**
  * Sanitize an inbound OS share-sheet payload before routing to New Chat,
- * Watch Later, or Library. Strips tokens/secrets, removes hidden control/bidi
- * characters, and enforces Local Only (no external fetch).
+ * Watch Later, or Library. Strips tokens/secrets, removes hidden control/bidi/tag
+ * characters, redacts absolute paths in both title and text, and enforces
+ * `localOnly` and `sourceTrust: 'untrusted_share'`.
  */
 export function sanitizeSharePayload(input: SharePayloadInput): SanitizedSharePayload {
   const localOnly = input.localOnly !== false;
@@ -392,12 +478,15 @@ export function sanitizeSharePayload(input: SharePayloadInput): SanitizedSharePa
   let redactedCount = 0;
   let truncated = false;
 
-  const cleanTitleRaw = stripHiddenChars(input.title ?? '');
-  if (cleanTitleRaw.removed > 0) {
-    redactedCount += cleanTitleRaw.removed;
+  const cleanTitleHidden = stripHiddenChars(input.title ?? '');
+  if (cleanTitleHidden.removed > 0) {
+    redactedCount += cleanTitleHidden.removed;
     categories.add('hidden_chars');
   }
-  const titleRedacted = redactSecrets(cleanTitleRaw.value.trim(), categories);
+  const singleLineTitle = cleanTitleHidden.value.replace(/[\r\n\t]+/g, ' ').trim();
+  const titlePath = redactAbsolutePaths(singleLineTitle, categories);
+  redactedCount += titlePath.count;
+  const titleRedacted = redactSecrets(titlePath.value, categories);
   redactedCount += titleRedacted.count;
   let title = titleRedacted.value;
   if (title.length > MAX_WATCH_LATER_TITLE_LENGTH) {
@@ -405,12 +494,14 @@ export function sanitizeSharePayload(input: SharePayloadInput): SanitizedSharePa
     truncated = true;
   }
 
-  const cleanTextRaw = stripHiddenChars(input.text ?? '');
-  if (cleanTextRaw.removed > 0) {
-    redactedCount += cleanTextRaw.removed;
+  const cleanTextHidden = stripHiddenChars(input.text ?? '');
+  if (cleanTextHidden.removed > 0) {
+    redactedCount += cleanTextHidden.removed;
     categories.add('hidden_chars');
   }
-  const textRedacted = redactSecrets(cleanTextRaw.value.trim(), categories);
+  const textPath = redactAbsolutePaths(cleanTextHidden.value.trim(), categories);
+  redactedCount += textPath.count;
+  const textRedacted = redactSecrets(textPath.value, categories);
   redactedCount += textRedacted.count;
   let text = textRedacted.value;
   if (text.length > MAX_SHARE_TEXT_LENGTH) {
@@ -428,7 +519,7 @@ export function sanitizeSharePayload(input: SharePayloadInput): SanitizedSharePa
     truncated = truncated || cleanUrl.truncated;
   }
 
-  // Also ensure file_ref never retains full local absolute path prefixes.
+  // Ensure file_ref never retains any leftover directory prefix.
   if (input.kind === 'file_ref' && text) {
     const basename = text.split(/[/\\]/).filter(Boolean).at(-1) ?? text;
     if (basename !== text) {
@@ -459,11 +550,27 @@ export function sanitizeSharePayload(input: SharePayloadInput): SanitizedSharePa
     url,
     localOnly,
     allowExternalFetch: !localOnly,
+    sourceTrust: 'untrusted_share',
+    autoSubmit: false,
     redactedCount,
     redactedCategories: [...categories].sort(),
     strippedQueryParams,
     truncated,
   };
+}
+
+/**
+ * Wrap a sanitized share payload inside `<untrusted_shared_content>` tags for
+ * composer prefill only (never auto-submitted). Any closing tag inside the
+ * untrusted payload is neutralized so prompt framing cannot break out.
+ */
+export function formatUntrustedShareForComposer(payload: SanitizedSharePayload): string {
+  const neutralize = (value: string): string =>
+    value.replace(/<\/?\s*untrusted_shared_content\s*>/gi, '[escaped_tag]');
+  const parts: string[] = [`Title: ${neutralize(payload.title)}`];
+  if (payload.url) parts.push(`URL: ${neutralize(payload.url)}`);
+  if (payload.text) parts.push(neutralize(payload.text));
+  return `<untrusted_shared_content>\n${parts.join('\n')}\n</untrusted_shared_content>`;
 }
 
 export interface WatchLaterItem {
@@ -511,7 +618,10 @@ export function clearWatchLater(): WatchLaterItem[] {
   return [];
 }
 
-/** Safely parse persisted Watch Later items from localStorage JSON. */
+/**
+ * Safely parse and re-sanitize persisted Watch Later items from localStorage JSON.
+ * Drops non-`http(s):` URLs, strips secrets/hidden chars/paths, and enforces bounds.
+ */
 export function parseWatchLaterStorage(raw: string | null): WatchLaterItem[] {
   if (!raw) return [];
   try {
@@ -530,11 +640,17 @@ export function parseWatchLaterStorage(raw: string | null): WatchLaterItem[] {
         typeof item.addedAt === 'string' &&
         typeof item.localOnly === 'boolean'
       ) {
+        const resanitized = sanitizeSharePayload({
+          kind: item.kind,
+          title: item.title,
+          url: item.url ?? undefined,
+          localOnly: item.localOnly,
+        });
         safe.push({
           id: item.id,
           kind: item.kind,
-          title: item.title.slice(0, MAX_WATCH_LATER_TITLE_LENGTH),
-          url: item.url,
+          title: resanitized.title,
+          url: resanitized.url,
           addedAt: item.addedAt,
           localOnly: item.localOnly,
         });
@@ -554,6 +670,9 @@ export interface NotificationActionContract {
   endpoint: string;
   requiresExactHash: boolean;
   requiresSingleUseCode: boolean;
+  autoExecuteFromIntent: false;
+  requiresUnlockedForeground: true;
+  requiresUserConfirmation: true;
   allowsSecretsInPayload: false;
   notes: string;
 }
@@ -562,32 +681,41 @@ export const NOTIFICATION_ACTION_CONTRACTS: readonly NotificationActionContract[
   {
     id: 'approve_exact_hash',
     label: 'Approve (exact hash)',
-    requiredScope: 'approve_only',
+    requiredScope: 'decide_approvals',
     endpoint: 'POST /api/phone/approvals/{id}/decide',
     requiresExactHash: true,
     requiresSingleUseCode: true,
+    autoExecuteFromIntent: false,
+    requiresUnlockedForeground: true,
+    requiresUserConfirmation: true,
     allowsSecretsInPayload: false,
-    notes: 'Binds payload_hash and single-use code. OpenSpec or truncated cards must still be approved on this computer.',
+    notes: 'Requires unlocked foreground confirmation with both exact payload_hash and single-use code (read_approvals to view card, decide_approvals to decide, or owner_session). OpenSpec or truncated cards must be approved on this computer.',
   },
   {
     id: 'deny',
     label: 'Deny',
-    requiredScope: 'approve_only',
+    requiredScope: 'decide_approvals',
     endpoint: 'POST /api/phone/approvals/{id}/decide',
     requiresExactHash: true,
     requiresSingleUseCode: true,
+    autoExecuteFromIntent: false,
+    requiresUnlockedForeground: true,
+    requiresUserConfirmation: true,
     allowsSecretsInPayload: false,
-    notes: 'Denies any pending approval card using exact payload_hash binding.',
+    notes: 'Requires unlocked foreground confirmation with exact payload_hash and single-use code (decide_approvals or owner_session).',
   },
   {
     id: 'quick_reply',
     label: 'Quick reply',
-    requiredScope: 'share_capture',
-    endpoint: 'POST /api/inbox/lanes (read) -> opens chat composer',
+    requiredScope: 'owner_session',
+    endpoint: 'GET /api/inbox/lanes -> opens chat composer',
     requiresExactHash: false,
     requiresSingleUseCode: false,
+    autoExecuteFromIntent: false,
+    requiresUnlockedForeground: true,
+    requiresUserConfirmation: true,
     allowsSecretsInPayload: false,
-    notes: 'Opens the phone composer instead of sending unreviewed text from a locked notification shade.',
+    notes: 'Opens the phone composer in the unlocked foreground instead of sending unreviewed text from a lock screen. Requires owner_session.',
   },
 ] as const;
 
@@ -607,19 +735,51 @@ const FORBIDDEN_PUSH_FIELDS = new Set([
   'messages',
   'prompt',
   'full_path',
+  'pair',
+  'pairing_code',
 ]);
 
-/** Validate that a push notification payload carries no secrets, codes, or transcripts. */
-export function validateNotificationPayload(payload: Record<string, unknown>): PushPayloadValidation {
-  for (const key of Object.keys(payload)) {
-    const lower = key.toLowerCase();
-    if (FORBIDDEN_PUSH_FIELDS.has(lower)) {
-      return { ok: false, reason: `Push payload must not include "${key}".` };
+function validatePushValue(value: unknown, path: string, depth: number): PushPayloadValidation {
+  if (depth > MAX_PUSH_DEPTH) {
+    return { ok: false, reason: `Push payload nesting exceeds max depth at "${path}".` };
+  }
+  if (typeof value === 'string') {
+    if (HIDDEN_TEXT_TEST_REGEX.test(value)) {
+      return { ok: false, reason: `Push payload field "${path}" contains hidden or control characters.` };
     }
-    const value = payload[key];
-    if (typeof value === 'string' && looksLikeSecretValue(value)) {
-      return { ok: false, reason: `Push payload field "${key}" appears to contain a secret.` };
+    if (looksLikeSecretValue(value)) {
+      return { ok: false, reason: `Push payload field "${path}" appears to contain a secret.` };
+    }
+    if (ABSOLUTE_PATH_TEST_REGEX.test(value)) {
+      return { ok: false, reason: `Push payload field "${path}" must not contain an absolute file path.` };
+    }
+    return { ok: true };
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const check = validatePushValue(value[i], `${path}[${i}]`, depth + 1);
+      if (!check.ok) return check;
+    }
+    return { ok: true };
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      const lower = key.toLowerCase();
+      if (FORBIDDEN_PUSH_FIELDS.has(lower) || isForbiddenParamName(key)) {
+        return { ok: false, reason: `Push payload must not include "${key}".` };
+      }
+      const nextPath = path ? `${path}.${key}` : key;
+      const check = validatePushValue(nested, nextPath, depth + 1);
+      if (!check.ok) return check;
     }
   }
   return { ok: true };
+}
+
+/**
+ * Recursively validate that a push notification payload carries no secrets,
+ * approval codes, hidden/bidi chars, absolute file paths, or transcripts.
+ */
+export function validateNotificationPayload(payload: Record<string, unknown>): PushPayloadValidation {
+  return validatePushValue(payload, '', 0);
 }

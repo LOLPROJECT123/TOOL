@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Contract scaffold — requires native Android target (res/xml/shortcuts.xml).
-     ZERO auth tokens, codes, or credentials in deep-link URIs. -->
+<!-- Reference contract scaffold — NOT yet registered in web/src-tauri/gen/android (org.harness.localfirst).
+     ZERO auth tokens, pair codes, or credentials in deep-link URIs. -->
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
         android:shortcutId="quick_ask"

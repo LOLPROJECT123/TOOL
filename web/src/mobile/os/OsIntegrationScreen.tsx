@@ -7,6 +7,7 @@ import {
   NOTIFICATION_ACTION_CONTRACTS,
   addWatchLaterItem,
   clearWatchLater,
+  formatUntrustedShareForComposer,
   parseIntentUri,
   parseWatchLaterStorage,
   removeWatchLaterItem,
@@ -121,8 +122,11 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
     const nextApprovals: ApprovalsState = (() => {
       if (approvalsResult.status === 'fulfilled') {
         const raw = approvalsResult.value;
-        const list = Array.isArray(raw) ? raw : Array.isArray(raw?.approvals) ? raw.approvals : [];
-        return { kind: 'ok', items: list };
+        if (Array.isArray(raw)) return { kind: 'ok', items: raw };
+        if (raw && typeof raw === 'object' && Array.isArray(raw.approvals)) {
+          return { kind: 'ok', items: raw.approvals };
+        }
+        return { kind: 'error', message: 'Pending approvals could not be read.' };
       }
       return {
         kind: 'error',
@@ -194,9 +198,14 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
     setRouteNotice('Saved sanitized reference to Watch Later.');
   };
 
+  const composerPrefillPreview = useMemo(
+    () => formatUntrustedShareForComposer(sanitizedPreview),
+    [sanitizedPreview],
+  );
+
   const handleRouteNewChat = () => {
     const mode = sanitizedPreview.localOnly ? 'Local Only' : 'Standard';
-    setRouteNotice(`Ready for a new ${mode} chat (no text stored on device).`);
+    setRouteNotice(`Ready to prefill a new ${mode} chat as untrusted_share (never auto-sent, nothing stored on device).`);
   };
 
   const handleRouteLibrary = () => {
@@ -230,7 +239,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   } as const;
 
   return (
-    <div className="m-scroll" style={{ paddingBottom: '1.5rem' }}>
+    <div style={{ paddingBottom: '1.5rem' }}>
       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
         Connect home widgets, shortcuts, share sheets, and notification actions using the same device scopes and pairing as your gateway. No account or paywall required.
       </p>
@@ -589,7 +598,23 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                   ? `Stripped ${sanitizedPreview.redactedCount} sensitive item(s): ${sanitizedPreview.redactedCategories.join(', ')}.`
                   : 'No secrets or hidden characters detected.'}
                 {sanitizedPreview.localOnly ? ' Local Only enforced.' : ''}
+                {' '}Tagged as untrusted_share (prefill only, never auto-sent).
               </div>
+              <pre
+                style={{
+                  margin: '0.5rem 0 0',
+                  padding: '0.5rem',
+                  borderRadius: '0.5rem',
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border)',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '0.75rem',
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                {composerPrefillPreview}
+              </pre>
             </div>
 
             {routeNotice && (
