@@ -180,6 +180,29 @@ mod windows {
         }
     }
 
+    /// The command's environment holds the hook installer settings and no
+    /// cargo variable of the gateway's own (cargo sets CARGO_* for this test
+    /// process). A run's own value wins over ours.
+    #[test]
+    fn environment_has_the_hook_installer_settings_and_the_runs_own_win() {
+        assert!(std::env::var("CARGO_MANIFEST_DIR").is_ok(), "control: cargo sets CARGO_MANIFEST_DIR");
+        let f = fx();
+        let cmd = cmd_exe();
+        let set = |o: &RunOptions| {
+            let p = new_run_name();
+            let out = launch_in_appcontainer_opts(&f.journal, &p, &SandboxMode::ReadOnly, &f.ws, &[&cmd, "/C", "set"], o)
+                .expect("launch");
+            assert_eq!(out.exit_code, Some(0), "{}", text(&out.stderr));
+            text(&out.stdout)
+        };
+        let mut o = RunOptions::new(Duration::from_secs(30));
+        super::super::os_confinement::assert_no_gateway_env(&set(&o));
+
+        o.env = env_of(&[("HUSKY", "1")]);
+        let s = set(&o);
+        assert_eq!(s.lines().filter(|l| l.starts_with("HUSKY=")).collect::<Vec<_>>(), ["HUSKY=1"], "{s}");
+    }
+
     /// The home is writable by the command, HOME points at it, and its ACE
     /// is removed when the run ends.
     #[test]
