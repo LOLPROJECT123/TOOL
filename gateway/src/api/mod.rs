@@ -45,6 +45,8 @@ use uuid::Uuid;
 
 mod cascade;
 pub(crate) mod code_verify;
+#[cfg(test)]
+mod bot_turn_tests;
 mod context;
 #[cfg(test)]
 mod context_tests;
@@ -4069,6 +4071,37 @@ async fn execute_bot_turn(
     Ok((gen.text, model_used, cost))
 }
 
+// Why a bot's turn produced no reply, as shown with its state. Fixed words:
+// none of the message is repeated.
+const WAITING_FOR_OWNER: &str = "Waiting for you: type the password, code or payment detail yourself. The bot does not.";
+const TURN_FAILED: &str = "The last reply failed. Nothing is running.";
+const TURN_UNFINISHED: &str = "The last reply did not finish. Nothing is running.";
+
+/// Held while a bot's turn runs. If it is dropped without an outcome (the
+/// request was given up, or the turn crashed), the bot is not left "working".
+struct BotTurn {
+    state: AppState,
+    id: String,
+    name: String,
+    settled: bool,
+}
+
+impl BotTurn {
+    fn end(&mut self, status: &str, lifecycle: crate::durable::AgentLifecycleState, detail: &str) {
+        self.settled = true;
+        let _ = self.state.superbot.update_bot_config(&self.id, None, None, None, None, Some(status));
+        self.state.durable.update_lifecycle(&self.id, Some(&self.name), lifecycle, detail, None);
+    }
+}
+
+impl Drop for BotTurn {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.end("idle", crate::durable::AgentLifecycleState::Idle, TURN_UNFINISHED);
+        }
+    }
+}
+
 async fn send_bot_message_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -4091,14 +4124,15 @@ async fn send_bot_message_handler(
         &id,
         Some(&bot.name),
         crate::durable::AgentLifecycleState::Working,
-        &format!("Handling: {}", &req.content[..req.content.len().min(60)]),
+        &format!("Handling: {}", req.content.chars().take(60).collect::<String>()),
         None,
     );
+    let mut turn = BotTurn { state: state.clone(), id: id.clone(), name: bot.name.clone(), settled: false };
 
     // Check Optimus action reversibility guardrail
     let action_class = crate::harness_engine::classify_action_reversibility(&req.content);
     if action_class == crate::harness_engine::ActionReversibility::OwnerOnlySecret {
-        let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("blocked"));
+        turn.end("blocked", crate::durable::AgentLifecycleState::Blocked, WAITING_FOR_OWNER);
         let msg = state
             .superbot
             .append_message(
@@ -4116,14 +4150,7 @@ async fn send_bot_message_handler(
 
     match execute_bot_turn(&state, &bot, &req.content, req.simulate_only.unwrap_or(false)).await {
         Ok((reply_text, model_used, cost)) => {
-            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("done"));
-            state.durable.update_lifecycle(
-                &id,
-                Some(&bot.name),
-                crate::durable::AgentLifecycleState::Done,
-                "Replied cleanly",
-                None,
-            );
+            turn.end("done", crate::durable::AgentLifecycleState::Done, "Replied cleanly");
             let msg = state
                 .superbot
                 .append_message(
@@ -4139,7 +4166,7 @@ async fn send_bot_message_handler(
             (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost }))).into_response()
         }
         Err(e) => {
-            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("idle"));
+            turn.end("idle", crate::durable::AgentLifecycleState::Idle, TURN_FAILED);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": e })),
