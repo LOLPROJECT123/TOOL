@@ -24,7 +24,7 @@
 use crate::db::{append_event_on, event_chain_hash, Database, EventRecord};
 use crate::principal::Principal;
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -576,7 +576,7 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
 
         // (1) Blobs first, committed on their own.
         let blobs: Vec<BlobMeta> = {
-            let tx = conn.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let metas = raws.iter().map(|r| ensure_blob(&tx, r)).collect::<Result<Vec<_>, _>>()?;
             tx.commit()?;
             metas
@@ -615,7 +615,7 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
         });
 
         let snapshot_id = Uuid::new_v4().to_string();
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO compaction_snapshots (id, session_id, through_seq, summary_json, undone, created_at, format, from_seq)
              VALUES (?1, ?2, ?3, ?4, 0, ?5, 'v2', ?6)",
@@ -835,7 +835,7 @@ pub fn restore(db: &Database, snapshot_id: &str, principal: &Principal) -> Resul
         out.chain_events_verified = verify_chain(conn, &snap.session_id)?;
 
         // --- Apply (one transaction) ---
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         for m in &members {
             if is_retired_summary(&tx, m)? {
                 continue;

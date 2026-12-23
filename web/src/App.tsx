@@ -20,6 +20,7 @@ import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
+import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
@@ -1705,7 +1706,12 @@ export default function App() {
             <FailuresPanel />
           </div>
         )}
-        {tab === 'context' && <ContextPanel sessionId={activeSessionId} />}
+        {tab === 'context' && (
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            <ContextPanel sessionId={activeSessionId} />
+            <TracePanel sessionId={activeSessionId} />
+          </div>
+        )}
         {tab === 'terminal' && (
           <div className="content-scroll">
             <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
