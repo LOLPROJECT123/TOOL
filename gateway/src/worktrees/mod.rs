@@ -188,17 +188,99 @@ fn no_git_data(id: &str) -> anyhow::Error {
     anyhow!("git has no data for the worktree folder .harness-worktrees/{id}. Save anything you need from it, then delete it by hand. Nothing was removed.")
 }
 
+/// One create or remove at a time per repository: each moves through states
+/// the other must not see. Held only inside these synchronous functions, so it
+/// ends with them, whatever happens to the request that called.
+fn repo_lock(repo_path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let key = local_canonical(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    locks.entry(key).or_default().clone()
+}
+
+/// The text in git's `locked` file of a worktree while TOOL checks it. git's
+/// `prune` leaves a locked worktree's record alone.
+const OWN_LOCK: &str = "TOOL: checking that this worktree is free to remove";
+
+/// The reason in git's `locked` file, when there is one.
+fn lock_reason(admin: &Path) -> Option<String> {
+    match std::fs::read_to_string(admin.join("locked")) {
+        Ok(text) => Some(text.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Present but unreadable: treated as somebody else's.
+        Err(_) => Some(String::new()),
+    }
+}
+
+/// A worktree folder left under another name by a check.
+fn renamed_away(id: &str, now: Option<&str>) -> anyhow::Error {
+    let at = now.map(|n| format!("; it is now at .harness-worktrees/{n}")).unwrap_or_default();
+    anyhow!("the worktree folder could not be given its name back{at}. Nothing was removed. Rename it back to .harness-worktrees/{id}, then try again.")
+}
+
+/// Before a worktree is created or removed: a folder that a check left under
+/// its other name is renamed back, and TOOL's own left-over lock goes once the
+/// folder is under its own name again.
+fn settle_check(wt_path: &Path, admin: &Path, id: &str) -> Result<()> {
+    if !admin.is_dir() {
+        return Ok(());
+    }
+    let ours = lock_reason(admin).as_deref() == Some(OWN_LOCK);
+    if std::fs::symlink_metadata(wt_path).is_err() {
+        let prefix = format!("{id}.in-use-check-");
+        let asides: Vec<PathBuf> = std::fs::read_dir(wt_path.parent().unwrap_or(wt_path))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix) && e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        // The one whose `.git` names this record; a lock of ours vouches for
+        // a single one without it.
+        let record = format!("/worktrees/{id}");
+        let names_it = |p: &&PathBuf| std::fs::read_to_string(p.join(".git")).is_ok_and(|t| t.trim_end().ends_with(&record));
+        let aside = asides.iter().find(names_it).or_else(|| asides.first().filter(|_| ours && asides.len() == 1));
+        match aside {
+            Some(aside) => {
+                if std::fs::rename(aside, wt_path).is_err() {
+                    let name = aside.file_name().map(|n| n.to_string_lossy().into_owned());
+                    return Err(renamed_away(id, name.as_deref()));
+                }
+            }
+            None if ours => return Err(renamed_away(id, None)),
+            None => return Ok(()),
+        }
+    }
+    if ours && wt_path.is_dir() && !is_link(wt_path) {
+        std::fs::remove_file(admin.join("locked")).context("could not unlock the worktree; nothing was removed")?;
+    }
+    Ok(())
+}
+
 /// Windows: `git worktree remove` drops its own record before it has removed
 /// the folder, so a program using the folder would leave it half removed. A
-/// folder that can be renamed away and straight back is not in use.
-fn check_not_in_use(wt_path: &Path, id: &str) -> Result<()> {
+/// folder that can be renamed away and straight back is not in use. While it
+/// has the other name, git's own lock keeps its record.
+fn check_not_in_use(wt_path: &Path, id: &str, admin: &Path) -> Result<()> {
     // A name no task can have (ids hold no `.`) and that nothing has yet.
     let (name, aside) = (0..1000)
         .map(|n| format!("{id}.in-use-check-{n}"))
         .map(|name| (name.clone(), wt_path.with_file_name(name)))
         .find(|(_, p)| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
         .ok_or_else(|| anyhow!("could not check that the worktree is free to remove; nothing was removed"))?;
+    // Never over a lock that is already there.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(admin.join("locked"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, OWN_LOCK.as_bytes()))
+        .context("could not check that the worktree is free to remove; nothing was removed")?;
+    let unlock = || {
+        let _ = std::fs::remove_file(admin.join("locked"));
+    };
     if let Err(e) = std::fs::rename(wt_path, &aside) {
+        unlock();
         // Windows: 5 is "access denied", 32 "used by another process".
         let context = match e.raw_os_error() {
             Some(5 | 32) => IN_USE,
@@ -206,6 +288,8 @@ fn check_not_in_use(wt_path: &Path, id: &str) -> Result<()> {
         };
         return Err(anyhow::Error::new(e).context(context));
     }
+    #[cfg(test)]
+    test_window(&aside);
     let mut back = std::fs::rename(&aside, wt_path);
     for _ in 0..20 {
         if back.is_ok() {
@@ -214,9 +298,28 @@ fn check_not_in_use(wt_path: &Path, id: &str) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
         back = std::fs::rename(&aside, wt_path);
     }
-    back.map_err(|e| {
-        anyhow::Error::new(e).context(format!("the worktree folder could not be given its name back; it is now at .harness-worktrees/{name}. Nothing was removed."))
-    })
+    // A folder that keeps the other name keeps the lock too.
+    back.map_err(|_| renamed_away(id, Some(&name)))?;
+    unlock();
+    Ok(())
+}
+
+#[cfg(test)]
+type TestWindow = std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run by the in-use check of this thread while the folder has its other name.
+    static TEST_WINDOW: TestWindow = TestWindow::default();
+}
+
+#[cfg(test)]
+fn test_window(aside: &Path) {
+    TEST_WINDOW.with(|w| {
+        if let Some(run) = w.borrow_mut().as_mut() {
+            run(aside)
+        }
+    });
 }
 
 /// The null device, as git on this platform accepts it.
@@ -894,8 +997,11 @@ pub fn create_worktree(
     // Checked before anything is created, so a refusal leaves no folder.
     let repo_at = GitAt::repo(repo_path);
     let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
+    let lock = repo_lock(repo_path);
+    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
     let wt_path = root.join(&safe_id);
+    settle_check(&wt_path, &repo_path.join(".git").join("worktrees").join(&safe_id), &safe_id)?;
     if wt_path.exists() {
         if !repo_path.join(".git").join("worktrees").join(&safe_id).is_dir() && repo_path.join(".git").is_dir() {
             return Err(no_git_data(&safe_id));
@@ -909,6 +1015,12 @@ pub fn create_worktree(
 
     let branch = format!("harness/{}", safe_id);
     let base = base_ref.unwrap_or("HEAD");
+    let left = hardened_git(&repo_at)?.args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).output();
+    if left.is_ok_and(|o| o.status.success()) {
+        return Err(anyhow!(
+            "The branch {branch} of an earlier worktree is still there. Keep any work on it that you need, then run `git branch -D {branch}` in the repository, or use another name. Nothing was created."
+        ));
+    }
 
     // Two steps, so the checkout's filters are found with the new
     // worktree's own config (includeIf onbranch/gitdir, config.worktree):
@@ -1201,6 +1313,13 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
     refuse_network(&wt_path)?;
     let repo_at = GitAt::repo(repo_path);
     let admin = repo_path.join(".git").join("worktrees").join(&safe_id);
+    let lock = repo_lock(repo_path);
+    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // The owner's `git worktree lock` is respected, also with `force`.
+    if admin.is_dir() && lock_reason(&admin).is_some_and(|reason| reason != OWN_LOCK) {
+        return Err(anyhow!("Worktree '{}' is locked with `git worktree lock`. Unlock it first, then try again. Nothing was removed.", safe_id));
+    }
+    settle_check(&wt_path, &admin, &safe_id)?;
     let present = std::fs::symlink_metadata(&wt_path).is_ok();
     if !present && !admin.exists() {
         return Err(anyhow!("Worktree '{}' not found", safe_id));
@@ -1217,7 +1336,7 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
             return Err(no_git_data(&safe_id));
         }
         if cfg!(windows) {
-            check_not_in_use(&wt_path, &safe_id)?;
+            check_not_in_use(&wt_path, &safe_id, &admin)?;
         }
         // If its .git was replaced, put the trusted one back first: git
         // refuses to remove a worktree whose .git does not match, and the

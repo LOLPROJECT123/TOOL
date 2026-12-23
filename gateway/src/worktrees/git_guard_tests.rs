@@ -680,6 +680,164 @@ fn a_worktree_git_has_no_data_for_is_named_and_left_alone() {
     assert!(snapshot(&wt) == before);
 }
 
+// ---- a check that could not give the name back ----------------------------
+
+/// The commit that exists only on the branch of the worktree `t`.
+fn work_in(wt: &Path) -> String {
+    std::fs::write(wt.join("done.txt"), "committed\n").unwrap();
+    git(wt, &["add", "."]);
+    git(wt, &["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-q", "-m", "work"]);
+    stdout(plain_git(wt), &["rev-parse", "HEAD"])
+}
+
+/// Git's record and the branch are still there, with the commit.
+fn work_is_kept(r: &Path, commit: &str) {
+    assert!(r.join(".git/worktrees/t/gitdir").is_file(), "git's record is gone");
+    assert_eq!(stdout(plain_git(r), &["rev-parse", "harness/t"]), commit);
+}
+
+/// Remove `t` while a file in the folder is held open from the moment it has
+/// its other name, so that it cannot be renamed back. Returns the handle.
+#[cfg(windows)]
+fn remove_with_the_name_stuck(r: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let taken = held.clone();
+    TEST_WINDOW.with(|w| {
+        *w.borrow_mut() = Some(Box::new(move |aside: &Path| {
+            let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(aside.join("a.txt")).unwrap();
+            *taken.borrow_mut() = Some(file);
+        }))
+    });
+    let e = remove_worktree(r, "t", false).unwrap_err().to_string();
+    TEST_WINDOW.with(|w| *w.borrow_mut() = None);
+    assert!(e.contains("it is now at .harness-worktrees/t.in-use-check-0"), "{e}");
+    assert!(e.ends_with("Rename it back to .harness-worktrees/t, then try again."), "{e}");
+    let file = held.borrow_mut().take();
+    file.unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_that_keeps_the_other_name_keeps_its_record_and_branch() {
+    let root = tempfile::tempdir().unwrap();
+    let (r, wt) = repo_with_worktree(root.path());
+    let other = create_worktree(&r, "b", None).unwrap();
+    let commit = work_in(&wt);
+    std::fs::write(wt.join("a.txt"), "not committed\n").unwrap();
+    let held = remove_with_the_name_stuck(&r);
+    let aside = wt.with_file_name("t.in-use-check-0");
+    work_is_kept(&r, &commit);
+
+    for force in [true, false] {
+        let e = remove_worktree(&r, "t", force).unwrap_err().to_string();
+        assert!(e.ends_with("then try again."), "{e}");
+        work_is_kept(&r, &commit);
+    }
+    // Removing another worktree prunes; the locked record stays.
+    remove_worktree(&r, "b", false).unwrap();
+    assert!(!Path::new(&other.path).exists());
+    work_is_kept(&r, &commit);
+    let e = create_worktree(&r, "t", None).map(|_| ()).unwrap_err().to_string();
+    assert!(e.ends_with("then try again."), "{e}");
+    work_is_kept(&r, &commit);
+    assert_eq!(std::fs::read_to_string(aside.join("a.txt")).unwrap(), "not committed\n");
+
+    // Freed: the next removal renames it back and goes on as usual.
+    drop(held);
+    let e = remove_worktree(&r, "t", false).unwrap_err().to_string();
+    assert!(e.starts_with("git worktree remove failed"), "{e}");
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "not committed\n");
+    assert!(!aside.exists() && !r.join(".git/worktrees/t/locked").exists());
+    work_is_kept(&r, &commit);
+    remove_worktree(&r, "t", true).unwrap();
+    assert!(!wt.exists());
+}
+
+/// What an interrupted check leaves, on every system: the lock and the folder
+/// under its other name. A folder renamed away for good is waited for.
+#[test]
+fn an_interrupted_check_is_put_right_or_waited_for() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    let commit = work_in(&wt);
+    std::fs::write(r.join(".git/worktrees/t/locked"), OWN_LOCK).unwrap();
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::rename(&wt, &elsewhere).unwrap();
+    let e = remove_worktree(&r, "t", true).unwrap_err().to_string();
+    assert!(e.ends_with("Rename it back to .harness-worktrees/t, then try again."), "{e}");
+    work_is_kept(&r, &commit);
+
+    std::fs::rename(&elsewhere, wt.with_file_name("t.in-use-check-0")).unwrap();
+    let e = create_worktree(&r, "t", None).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("already exists"), "{e}");
+    assert!(wt.join("done.txt").is_file() && !r.join(".git/worktrees/t/locked").exists());
+    remove_worktree(&r, "t", true).unwrap();
+}
+
+#[test]
+fn an_owners_lock_is_respected_also_with_force() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    let commit = work_in(&wt);
+    for reason in ["on a USB stick", ""] {
+        std::fs::write(r.join(".git/worktrees/t/locked"), reason).unwrap();
+        for force in [false, true] {
+            let e = remove_worktree(&r, "t", force).unwrap_err().to_string();
+            assert!(e.contains("is locked with `git worktree lock`"), "{e}");
+            work_is_kept(&r, &commit);
+            assert!(wt.join("done.txt").is_file());
+            assert_eq!(std::fs::read_to_string(r.join(".git/worktrees/t/locked")).unwrap(), reason);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn create_and_remove_hold_the_repository_while_a_folder_has_its_other_name() {
+    let root = tempfile::tempdir().unwrap();
+    let (r, wt) = repo_with_worktree(root.path());
+    let free = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (seen, repo_path) = (free.clone(), r.clone());
+    TEST_WINDOW.with(|w| *w.borrow_mut() = Some(Box::new(move |_: &Path| seen.set(Some(repo_lock(&repo_path).try_lock().is_ok())))));
+    remove_worktree(&r, "t", false).unwrap();
+    TEST_WINDOW.with(|w| *w.borrow_mut() = None);
+    assert_eq!(free.get(), Some(false), "another create or remove could run during the check");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn two_removals_at_once_keep_the_record_until_one_has_removed_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    for _ in 0..5 {
+        let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+        std::fs::write(wt.join("a.txt"), "not committed\n").unwrap();
+        let both = [false, false].map(|_| {
+            let r = r.clone();
+            std::thread::spawn(move || remove_worktree(&r, "t", false).map_err(|e| e.to_string()))
+        });
+        for one in both.map(|t| t.join().unwrap()) {
+            let e = one.unwrap_err();
+            assert!(e.starts_with("git worktree remove failed"), "{e}");
+        }
+        assert!(r.join(".git/worktrees/t/gitdir").is_file() && wt.join("a.txt").is_file());
+        remove_worktree(&r, "t", true).unwrap();
+    }
+}
+
+#[test]
+fn a_branch_left_by_an_earlier_worktree_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    git(&r, &["branch", "harness/t"]);
+    let e = create_worktree(&r, "t", None).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`git branch -D harness/t`"), "{e}");
+    assert!(!worktrees_root(&r).join("t").exists());
+}
+
 // ---- unusual but normal repositories --------------------------------------
 
 #[test]
