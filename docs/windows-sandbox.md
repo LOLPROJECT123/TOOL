@@ -41,3 +41,94 @@ Python can start in the sandbox.
 Programs installed only for your user, or in a folder that sandboxed programs
 cannot read, do not start in the sandbox. Install them for all users (under
 `C:\Program Files`).
+
+## Git in sandboxed commands
+
+Sandboxed commands can read a repository: `git status`, `git log`, `git diff`
+and `git show` work. They cannot change it. A repository's git folder is
+read-only for them, with its settings and hooks, so **commits are not possible
+in sandboxed commands yet**, nor `git add`, branches, stashes, `git config` or
+downloads into the repository. Commit from a normal terminal. TOOL says so
+under the output of a command that tried.
+
+Your own git keeps working while a sandboxed command runs: TOOL holds no file
+open and changes none of your rights. For the length of the run these stop
+inheriting permissions from the folder above, and get them back afterwards:
+
+- every git folder in the workspace, hooks folders named by `core.hooksPath`,
+  and `.git` files: readable, not changeable;
+- folders between those and the workspace: their content stays writable, the
+  folders themselves cannot be renamed or removed by the command.
+
+A file you move into a git folder from the work tree during a run stays
+writable for that command.
+
+A command is not started when:
+
+- a git folder, a hooks folder or a folder above one is a link;
+- a hook, a settings file or the `index` has a second name (a hard link)
+  elsewhere, or something directly in a git folder is a link;
+- a settings file that git includes lies in the work tree (move it into `.git`
+  or out of the project);
+- something in a git folder has a permission of its own that lets sandboxed
+  programs change it;
+- a git folder holds more than 20,000 files besides its objects;
+- a file TOOL has to read for this is not a plain file, or is over 1 MiB;
+- the workspace is itself a git folder, or holds TOOL's data folder;
+- the drive keeps no permissions (FAT, exFAT, some network shares);
+- the workspace holds more than 1,000,000 files and folders. Open a smaller
+  folder, or move generated files out of it.
+
+The message says which and why.
+
+`HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
+`CARGO_HUSKY_DONT_INSTALL_HOOKS=true` are set for sandboxed commands, unless
+the run sets them itself.
+
+## How long it takes
+
+Before each command TOOL lists the workspace and sets these permissions, and
+afterwards gives them back. For a small project this is a fraction of a second.
+It grows with the number of files: listing takes about a second for each
+100,000 files and folders, so a project near the limit of 1,000,000 adds
+several seconds to each command. A git folder with thousands of unpacked
+object files adds seconds too; `git gc`, from a normal terminal, packs them.
+
+If TOOL reports that its record of a folder was damaged, run the command again
+when no other sandboxed command is running. If it reports that another copy of
+TOOL keeps a folder read-only and none is running, open the folder's
+Properties > Security > Advanced and choose **Enable inheritance**.
+
+## If TOOL says the hooks folder is a link
+
+There is no setting to allow a link or a second name. Put real copies in the
+project instead, from a normal Command Prompt, in the project's top folder.
+
+**The hooks folder is a link.** Either keep a copy in the project and point git
+to it:
+
+```bat
+xcopy /E /I /H .git\hooks githooks
+rmdir .git\hooks
+git config core.hooksPath githooks
+```
+
+Use `rmdir` without `/S`, so that only the link is removed. Or replace the link
+by a real folder with the same files:
+
+```bat
+xcopy /E /I /H .git\hooks .git\hooks.copy
+rmdir .git\hooks
+ren .git\hooks.copy hooks
+```
+
+The folder the link led to is not changed. Changes made there later no longer
+arrive by themselves: copy them again.
+
+**A hook file is a link or has a second name.** Replace it by a copy (here for
+`pre-commit`):
+
+```bat
+copy .git\hooks\pre-commit .git\hooks\pre-commit.new
+move /Y .git\hooks\pre-commit.new .git\hooks\pre-commit
+```
