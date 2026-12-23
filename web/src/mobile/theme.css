@@ -320,6 +320,14 @@
 .m-root[data-tiny] .m-main:has(.m-ask) > .m-head { display: none; }
 .m-root[data-tiny] .m-main:has(.m-ask) > .m-scroll { min-height: 0; }
 .m-root[data-tiny] .m-ask { margin: 0 0 0.25rem; }
+/* While it shows, the box is one line high and the buttons come first, so
+   they are never below the fold. */
+.m-root[data-tiny] .m-ask { display: flex; flex-wrap: wrap; align-content: flex-start; column-gap: 0.5rem; }
+.m-root[data-tiny] .m-ask > button { order: -1; }
+.m-root[data-tiny] .m-main:has(.m-ask) .m-composer textarea {
+  max-height: max(44px, 1.4em + 0.25rem);
+  padding: max(0.125rem, (44px - 1.4em) / 2) 0;
+}
 /* The command menu and "Unknown command" always get at least one row. */
 .m-root[data-tiny] .m-extra:has(#slash-menu, [role='status'] > div) { min-height: 44px; }
 .m-composer {

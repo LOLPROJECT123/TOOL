@@ -101,7 +101,13 @@ and unmounted when the owner leaves it.
   and privacy chips become one button beside the message box. The command menu
   and "Unknown command" still show. While typing or while a reply runs, the
   header makes room too, as it does for the question about a lost message. With
-  very large text on a very small screen, that question scrolls.
+  very large text on a very small screen, its buttons come first and the words
+  scroll; the message box is one line high meanwhile.
+- Send and Stop share a place. For half a second after one turns into the
+  other, a tap does nothing. Enter on a keyboard works at once.
+- When words cannot be queued because it is not known whether they arrived, the
+  reason stays until the owner types, sends or closes it, and changes once the
+  chat can be read.
 
 ## What is kept on the device
 
