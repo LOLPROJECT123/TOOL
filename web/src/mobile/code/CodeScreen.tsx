@@ -1,19 +1,29 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
+  DIFF_PAGE_SIZE,
   classifyDiffLines,
+  diffEmptyState,
+  findMainWorktreePath,
   formatCount,
+  formatPlainLabel,
   formatTimestamp,
+  isAgentWorktree,
+  isCurrentRequest,
+  isManagedWorktree,
   parseCheckpoints,
   parseOpenSpecChanges,
   parsePrFeedbackItems,
   parseWorktreeDiff,
   parseWorktrees,
+  revealHiddenChars,
   shortSha,
+  shouldShowForceDelete,
   validateBaseRef,
   validateWorktreeTaskId,
+  worktreeStatusBadge,
   type CheckpointItem,
   type CodeSegment,
   type OpenSpecChangeEntry,
@@ -27,10 +37,18 @@ interface ScreenProps {
   itemId: string | null;
 }
 
-type LoadState<T> =
+interface ListState<T> {
+  loading: boolean;
+  data: T | null;
+  error: string | null;
+}
+
+type DiffLoadState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
-  | { status: 'ready'; data: T };
+  | { status: 'ready'; data: WorktreeDiff };
+
+const INITIAL_LIST = { loading: true, data: null, error: null } as const;
 
 const SEGMENTS: { id: CodeSegment; label: string }[] = [
   { id: 'worktrees', label: 'Worktrees' },
@@ -41,14 +59,17 @@ const SEGMENTS: { id: CodeSegment; label: string }[] = [
 export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [segment, setSegment] = useState<CodeSegment>('worktrees');
 
-  const [worktrees, setWorktrees] = useState<LoadState<WorktreeInfo[]>>({ status: 'loading' });
-  const [changes, setChanges] = useState<LoadState<OpenSpecChangeEntry[]>>({ status: 'loading' });
-  const [prItems, setPrItems] = useState<LoadState<PrFeedbackItem[]>>({ status: 'loading' });
-  const [checkpoints, setCheckpoints] = useState<LoadState<CheckpointItem[]>>({ status: 'loading' });
+  const [worktrees, setWorktrees] = useState<ListState<WorktreeInfo[]>>({ ...INITIAL_LIST });
+  const [changes, setChanges] = useState<ListState<OpenSpecChangeEntry[]>>({ ...INITIAL_LIST });
+  const [prItems, setPrItems] = useState<ListState<PrFeedbackItem[]>>({ ...INITIAL_LIST });
+  const [checkpoints, setCheckpoints] = useState<ListState<CheckpointItem[]>>({ ...INITIAL_LIST });
 
   const [diffTarget, setDiffTarget] = useState<WorktreeInfo | null>(null);
-  const [diffState, setDiffState] = useState<LoadState<WorktreeDiff>>({ status: 'loading' });
+  const [diffState, setDiffState] = useState<DiffLoadState>({ status: 'loading' });
+  const [diffLimit, setDiffLimit] = useState(DIFF_PAGE_SIZE);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const diffGenRef = useRef(0);
+  const diffTargetIdRef = useRef<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [taskInput, setTaskInput] = useState('');
@@ -60,44 +81,82 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [forceDelete, setForceDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const deleteGenRef = useRef(0);
+  const deleteTargetIdRef = useRef<string | null>(null);
 
   const loadWorktrees = useCallback(async () => {
-    setWorktrees({ status: 'loading' });
+    setWorktrees((prev) => ({ loading: true, data: prev.data, error: null }));
     try {
       const raw = await getJson<unknown>('/api/worktrees', 'Could not load worktrees.');
       const parsed = parseWorktrees(raw);
-      setWorktrees(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+      setWorktrees((prev) =>
+        parsed.ok
+          ? { loading: false, data: parsed.value, error: null }
+          : { loading: false, data: prev.data, error: parsed.error },
+      );
     } catch (e) {
-      setWorktrees({ status: 'error', message: messageOf(e, 'Could not load worktrees.') });
+      setWorktrees((prev) => ({
+        loading: false,
+        data: prev.data,
+        error: messageOf(e, 'Could not load worktrees.'),
+      }));
     }
   }, []);
 
   const loadChanges = useCallback(async () => {
-    setChanges({ status: 'loading' });
+    setChanges((prev) => ({ loading: true, data: prev.data, error: null }));
     try {
       const raw = await getJson<unknown>('/api/openspec/changes', 'Could not load changes.');
       const parsed = parseOpenSpecChanges(raw);
-      setChanges(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+      setChanges((prev) =>
+        parsed.ok
+          ? { loading: false, data: parsed.value, error: null }
+          : { loading: false, data: prev.data, error: parsed.error },
+      );
     } catch (e) {
-      setChanges({ status: 'error', message: messageOf(e, 'Could not load changes.') });
+      setChanges((prev) => ({
+        loading: false,
+        data: prev.data,
+        error: messageOf(e, 'Could not load changes.'),
+      }));
     }
   }, []);
 
   const loadReviews = useCallback(async () => {
-    setPrItems({ status: 'loading' });
-    setCheckpoints({ status: 'loading' });
+    setPrItems((prev) => ({ loading: true, data: prev.data, error: null }));
+    setCheckpoints((prev) => ({ loading: true, data: prev.data, error: null }));
     const prTask = getJson<unknown>('/api/pr-feedback/items', 'Could not load PR feedback.')
       .then((raw) => {
         const parsed = parsePrFeedbackItems(raw);
-        setPrItems(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+        setPrItems((prev) =>
+          parsed.ok
+            ? { loading: false, data: parsed.value, error: null }
+            : { loading: false, data: prev.data, error: parsed.error },
+        );
       })
-      .catch((e) => setPrItems({ status: 'error', message: messageOf(e, 'Could not load PR feedback.') }));
+      .catch((e) =>
+        setPrItems((prev) => ({
+          loading: false,
+          data: prev.data,
+          error: messageOf(e, 'Could not load PR feedback.'),
+        })),
+      );
     const cpTask = getJson<unknown>('/api/checkpoints', 'Could not load checkpoints.')
       .then((raw) => {
         const parsed = parseCheckpoints(raw);
-        setCheckpoints(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+        setCheckpoints((prev) =>
+          parsed.ok
+            ? { loading: false, data: parsed.value, error: null }
+            : { loading: false, data: prev.data, error: parsed.error },
+        );
       })
-      .catch((e) => setCheckpoints({ status: 'error', message: messageOf(e, 'Could not load checkpoints.') }));
+      .catch((e) =>
+        setCheckpoints((prev) => ({
+          loading: false,
+          data: prev.data,
+          error: messageOf(e, 'Could not load checkpoints.'),
+        })),
+      );
     await Promise.all([prTask, cpTask]);
   }, []);
 
@@ -108,44 +167,76 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
         .then((raw) => {
           if (!active) return;
           const parsed = parseWorktrees(raw);
-          setWorktrees(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+          setWorktrees((prev) =>
+            parsed.ok
+              ? { loading: false, data: parsed.value, error: null }
+              : { loading: false, data: prev.data, error: parsed.error },
+          );
         })
         .catch((e) => {
           if (!active) return;
-          setWorktrees({ status: 'error', message: messageOf(e, 'Could not load worktrees.') });
+          setWorktrees((prev) => ({
+            loading: false,
+            data: prev.data,
+            error: messageOf(e, 'Could not load worktrees.'),
+          }));
         });
     } else if (segment === 'changes') {
       getJson<unknown>('/api/openspec/changes', 'Could not load changes.')
         .then((raw) => {
           if (!active) return;
           const parsed = parseOpenSpecChanges(raw);
-          setChanges(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+          setChanges((prev) =>
+            parsed.ok
+              ? { loading: false, data: parsed.value, error: null }
+              : { loading: false, data: prev.data, error: parsed.error },
+          );
         })
         .catch((e) => {
           if (!active) return;
-          setChanges({ status: 'error', message: messageOf(e, 'Could not load changes.') });
+          setChanges((prev) => ({
+            loading: false,
+            data: prev.data,
+            error: messageOf(e, 'Could not load changes.'),
+          }));
         });
     } else {
       getJson<unknown>('/api/pr-feedback/items', 'Could not load PR feedback.')
         .then((raw) => {
           if (!active) return;
           const parsed = parsePrFeedbackItems(raw);
-          setPrItems(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+          setPrItems((prev) =>
+            parsed.ok
+              ? { loading: false, data: parsed.value, error: null }
+              : { loading: false, data: prev.data, error: parsed.error },
+          );
         })
         .catch((e) => {
           if (!active) return;
-          setPrItems({ status: 'error', message: messageOf(e, 'Could not load PR feedback.') });
+          setPrItems((prev) => ({
+            loading: false,
+            data: prev.data,
+            error: messageOf(e, 'Could not load PR feedback.'),
+          }));
         });
 
       getJson<unknown>('/api/checkpoints', 'Could not load checkpoints.')
         .then((raw) => {
           if (!active) return;
           const parsed = parseCheckpoints(raw);
-          setCheckpoints(parsed.ok ? { status: 'ready', data: parsed.value } : { status: 'error', message: parsed.error });
+          setCheckpoints((prev) =>
+            parsed.ok
+              ? { loading: false, data: parsed.value, error: null }
+              : { loading: false, data: prev.data, error: parsed.error },
+          );
         })
         .catch((e) => {
           if (!active) return;
-          setCheckpoints({ status: 'error', message: messageOf(e, 'Could not load checkpoints.') });
+          setCheckpoints((prev) => ({
+            loading: false,
+            data: prev.data,
+            error: messageOf(e, 'Could not load checkpoints.'),
+          }));
         });
     }
     return () => {
@@ -153,13 +244,24 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     };
   }, [segment]);
 
+  const closeDiff = useCallback(() => {
+    diffGenRef.current += 1;
+    diffTargetIdRef.current = null;
+    setDiffTarget(null);
+  }, []);
+
   const openDiff = useCallback(async (wt: WorktreeInfo) => {
+    const gen = diffGenRef.current + 1;
+    diffGenRef.current = gen;
+    diffTargetIdRef.current = wt.task_id;
     setDiffTarget(wt);
+    setDiffLimit(DIFF_PAGE_SIZE);
     setCopyStatus('idle');
     setDiffState({ status: 'loading' });
     try {
       const encoded = encodeURIComponent(wt.task_id);
       const raw = await getJson<unknown>(`/api/worktrees/${encoded}/diff`, 'Could not load diff.');
+      if (!isCurrentRequest(diffTargetIdRef.current, wt.task_id, diffGenRef.current, gen)) return;
       const parsed = parseWorktreeDiff(raw);
       if (!parsed.ok) {
         setDiffState({ status: 'error', message: parsed.error });
@@ -167,6 +269,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       }
       setDiffState({ status: 'ready', data: parsed.value });
     } catch (e) {
+      if (!isCurrentRequest(diffTargetIdRef.current, wt.task_id, diffGenRef.current, gen)) return;
       setDiffState({ status: 'error', message: messageOf(e, 'Could not load diff.') });
     }
   }, []);
@@ -221,25 +324,42 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   };
 
   const openDelete = (wt: WorktreeInfo) => {
+    const gen = deleteGenRef.current + 1;
+    deleteGenRef.current = gen;
+    deleteTargetIdRef.current = wt.task_id;
     setDeleteTarget(wt);
     setForceDelete(false);
     setDeleteError(null);
   };
 
+  const closeDelete = useCallback(() => {
+    if (deleting) return;
+    deleteGenRef.current += 1;
+    deleteTargetIdRef.current = null;
+    setDeleteTarget(null);
+  }, [deleting]);
+
   const handleDelete = async () => {
     if (!deleteTarget) return;
+    const targetId = deleteTarget.task_id;
+    const gen = deleteGenRef.current;
     setDeleteError(null);
     setDeleting(true);
     try {
-      const encoded = encodeURIComponent(deleteTarget.task_id);
+      const encoded = encodeURIComponent(targetId);
       const query = forceDelete ? '?force=true' : '';
       await getJson<unknown>(`/api/worktrees/${encoded}${query}`, 'Could not delete worktree.', { method: 'DELETE' });
+      if (!isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) return;
+      deleteTargetIdRef.current = null;
       setDeleteTarget(null);
       await loadWorktrees();
     } catch (e) {
+      if (!isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) return;
       setDeleteError(messageOf(e, 'Could not delete worktree.'));
     } finally {
-      setDeleting(false);
+      if (deleteGenRef.current === gen) {
+        setDeleting(false);
+      }
     }
   };
 
@@ -249,11 +369,15 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     else void loadReviews();
   };
 
-  const diffLines = diffState.status === 'ready' ? classifyDiffLines(diffState.data.diff) : [];
+  const mainPath = worktrees.data ? findMainWorktreePath(worktrees.data) : null;
+  const allDiffLines = diffState.status === 'ready' ? classifyDiffLines(diffState.data.diff) : [];
+  const visibleDiffLines = allDiffLines.slice(0, diffLimit);
+  const remainingDiffLines = Math.max(0, allDiffLines.length - visibleDiffLines.length);
+  const emptyDiffKind = diffState.status === 'ready' ? diffEmptyState(diffState.data) : 'empty';
 
   return (
     <div className="m-code">
-      <div className="m-switch" role="group" aria-label="Code sections">
+      <div className="m-switch m-code-switch" role="group" aria-label="Code sections">
         {SEGMENTS.map((s) => (
           <button
             key={s.id}
@@ -281,55 +405,59 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
 
       {segment === 'worktrees' && (
         <>
-          {worktrees.status === 'loading' && <p className="m-note">Loading worktrees…</p>}
-          {worktrees.status === 'error' && (
-            <p className="m-problem" role="alert">
-              {worktrees.message}
+          {worktrees.loading && !worktrees.data && <p className="m-note">Loading worktrees…</p>}
+          {worktrees.error && (
+            <p className={worktrees.data ? 'm-code-stale' : 'm-problem'} role="alert">
+              {worktrees.data
+                ? `Could not refresh — showing the last list loaded. ${worktrees.error}`
+                : worktrees.error}
             </p>
           )}
-          {worktrees.status === 'ready' && worktrees.data.length === 0 && (
+          {!worktrees.loading && !worktrees.error && worktrees.data && worktrees.data.length === 0 && (
             <p className="m-code-empty">No worktrees found for this workspace.</p>
           )}
-          {worktrees.status === 'ready' && worktrees.data.length > 0 && (
+          {worktrees.data && worktrees.data.length > 0 && (
             <ul className="m-code-list">
-              {worktrees.data.map((wt) => (
-                <li key={`${wt.task_id}:${wt.path}`} className="m-code-card">
-                  <div className="m-code-card-head">
-                    <p className="m-code-title">{wt.task_id}</p>
-                    <div className="m-code-badges">
-                      {wt.is_main && <span className="m-code-badge m-code-badge-accent">Main</span>}
-                      <span
-                        className={
-                          wt.dirty_files !== null && wt.dirty_files > 0
-                            ? 'm-code-badge m-code-badge-warn'
-                            : 'm-code-badge'
-                        }
-                      >
-                        {wt.dirty_files === null
-                          ? 'Changes unreadable'
-                          : wt.dirty_files === 0
-                            ? 'Clean'
-                            : `${formatCount(wt.dirty_files, 'change')}`}
-                      </span>
+              {worktrees.data.map((wt) => {
+                const managed = isManagedWorktree(wt, mainPath);
+                const agentCopy = isAgentWorktree(wt);
+                const badge = worktreeStatusBadge(wt);
+                return (
+                  <li key={`${wt.task_id}:${wt.path}`} className="m-code-card">
+                    <div className="m-code-card-head">
+                      <p className="m-code-title">{revealHiddenChars(wt.task_id)}</p>
+                      <div className="m-code-badges">
+                        {wt.is_main && <span className="m-code-badge m-code-badge-accent">Main</span>}
+                        {agentCopy && <span className="m-code-badge">Agent copy</span>}
+                        <span
+                          className={
+                            badge.warn ? 'm-code-badge m-code-badge-warn' : 'm-code-badge'
+                          }
+                        >
+                          {badge.text}
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                  <div className="m-code-meta">
-                    <span className="m-code-mono">{wt.branch}</span>
-                    <span className="m-code-mono">HEAD {shortSha(wt.head)}</span>
-                  </div>
-                  {wt.notice && <p className="m-code-notice">{wt.notice}</p>}
-                  <div className="m-code-card-actions">
-                    <button type="button" className="m-code-btn" onClick={() => void openDiff(wt)}>
-                      View diff
-                    </button>
-                    {!wt.is_main && (
-                      <button type="button" className="m-code-btn m-code-btn-danger" onClick={() => openDelete(wt)}>
-                        Delete
-                      </button>
+                    <div className="m-code-meta">
+                      <span className="m-code-mono">{revealHiddenChars(wt.branch)}</span>
+                      <span className="m-code-mono">Latest commit {shortSha(wt.head)}</span>
+                    </div>
+                    {wt.notice && <p className="m-code-notice">{revealHiddenChars(wt.notice)}</p>}
+                    {managed && (
+                      <div className="m-code-card-actions">
+                        <button type="button" className="m-code-btn" onClick={() => void openDiff(wt)}>
+                          View diff
+                        </button>
+                        {!agentCopy && (
+                          <button type="button" className="m-code-btn m-code-btn-danger" onClick={() => openDelete(wt)}>
+                            Delete
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </div>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </>
@@ -337,28 +465,30 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
 
       {segment === 'changes' && (
         <>
-          {changes.status === 'loading' && <p className="m-note">Loading changes…</p>}
-          {changes.status === 'error' && (
-            <p className="m-problem" role="alert">
-              {changes.message}
+          {changes.loading && !changes.data && <p className="m-note">Loading changes…</p>}
+          {changes.error && (
+            <p className={changes.data ? 'm-code-stale' : 'm-problem'} role="alert">
+              {changes.data
+                ? `Could not refresh — showing the last list loaded. ${changes.error}`
+                : changes.error}
             </p>
           )}
-          {changes.status === 'ready' && changes.data.length === 0 && (
+          {!changes.loading && !changes.error && changes.data && changes.data.length === 0 && (
             <p className="m-code-empty">No OpenSpec changes recorded yet.</p>
           )}
-          {changes.status === 'ready' && changes.data.length > 0 && (
+          {changes.data && changes.data.length > 0 && (
             <ul className="m-code-list">
               {changes.data.map((ch) => (
                 <li key={ch.change_id} className="m-code-card">
                   <div className="m-code-card-head">
-                    <p className="m-code-title">{ch.title}</p>
+                    <p className="m-code-title">{revealHiddenChars(ch.title)}</p>
                     <div className="m-code-badges">
-                      <span className="m-code-badge m-code-badge-accent">{ch.state}</span>
-                      <span className="m-code-badge">Approval: {ch.approval_status}</span>
+                      <span className="m-code-badge m-code-badge-accent">{formatPlainLabel(ch.state)}</span>
+                      <span className="m-code-badge">Approval: {formatPlainLabel(ch.approval_status)}</span>
                     </div>
                   </div>
                   <div className="m-code-meta">
-                    <span className="m-code-mono">{ch.change_id}</span>
+                    <span className="m-code-mono">{revealHiddenChars(ch.change_id)}</span>
                     <span>{formatTimestamp(ch.updated_at)}</span>
                   </div>
                 </li>
@@ -372,36 +502,38 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
         <>
           <section className="m-code-section" aria-label="PR feedback">
             <h2 className="m-code-section-head">PR feedback</h2>
-            {prItems.status === 'loading' && <p className="m-note">Loading PR feedback…</p>}
-            {prItems.status === 'error' && (
-              <p className="m-problem" role="alert">
-                {prItems.message}
+            {prItems.loading && !prItems.data && <p className="m-note">Loading PR feedback…</p>}
+            {prItems.error && (
+              <p className={prItems.data ? 'm-code-stale' : 'm-problem'} role="alert">
+                {prItems.data
+                  ? `Could not refresh — showing the last list loaded. ${prItems.error}`
+                  : prItems.error}
               </p>
             )}
-            {prItems.status === 'ready' && prItems.data.length === 0 && (
+            {!prItems.loading && !prItems.error && prItems.data && prItems.data.length === 0 && (
               <p className="m-code-empty">No PR feedback items.</p>
             )}
-            {prItems.status === 'ready' && prItems.data.length > 0 && (
+            {prItems.data && prItems.data.length > 0 && (
               <ul className="m-code-list">
                 {prItems.data.map((item) => (
                   <li key={item.id} className="m-code-card">
                     <div className="m-code-card-head">
                       <p className="m-code-title">
-                        {item.repo}#{item.pr_number}
+                        {revealHiddenChars(item.repo)}#{item.pr_number}
                       </p>
                       <div className="m-code-badges">
-                        <span className="m-code-badge">{item.item_class}</span>
-                        <span className="m-code-badge m-code-badge-accent">{item.status}</span>
+                        <span className="m-code-badge">{formatPlainLabel(item.item_class)}</span>
+                        <span className="m-code-badge m-code-badge-accent">{formatPlainLabel(item.status)}</span>
                         {item.outdated && <span className="m-code-badge m-code-badge-warn">Outdated</span>}
                       </div>
                     </div>
                     <div className="m-code-meta">
-                      {item.author_login && <span>{item.author_login}</span>}
+                      {item.author_login && <span>{revealHiddenChars(item.author_login)}</span>}
                       <span className="m-code-mono">{shortSha(item.head_sha)}</span>
                       <span>{formatTimestamp(item.created_at)}</span>
                     </div>
                     <p className="m-code-notice">{item.untrusted_notice}</p>
-                    {item.body_redacted && <p className="m-code-excerpt">{item.body_redacted}</p>}
+                    {item.body_redacted && <p className="m-code-excerpt">{revealHiddenChars(item.body_redacted)}</p>}
                   </li>
                 ))}
               </ul>
@@ -410,25 +542,27 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
 
           <section className="m-code-section" aria-label="Checkpoints">
             <h2 className="m-code-section-head">Checkpoints</h2>
-            {checkpoints.status === 'loading' && <p className="m-note">Loading checkpoints…</p>}
-            {checkpoints.status === 'error' && (
-              <p className="m-problem" role="alert">
-                {checkpoints.message}
+            {checkpoints.loading && !checkpoints.data && <p className="m-note">Loading checkpoints…</p>}
+            {checkpoints.error && (
+              <p className={checkpoints.data ? 'm-code-stale' : 'm-problem'} role="alert">
+                {checkpoints.data
+                  ? `Could not refresh — showing the last list loaded. ${checkpoints.error}`
+                  : checkpoints.error}
               </p>
             )}
-            {checkpoints.status === 'ready' && checkpoints.data.length === 0 && (
+            {!checkpoints.loading && !checkpoints.error && checkpoints.data && checkpoints.data.length === 0 && (
               <p className="m-code-empty">No checkpoints saved yet.</p>
             )}
-            {checkpoints.status === 'ready' && checkpoints.data.length > 0 && (
+            {checkpoints.data && checkpoints.data.length > 0 && (
               <ul className="m-code-list">
                 {checkpoints.data.map((cp) => (
                   <li key={cp.id} className="m-code-card">
                     <div className="m-code-card-head">
-                      <p className="m-code-title">{cp.label}</p>
+                      <p className="m-code-title">{revealHiddenChars(cp.label)}</p>
                       <span className="m-code-badge">{formatCount(cp.event_count, 'event')}</span>
                     </div>
                     <div className="m-code-meta">
-                      <span className="m-code-mono">HEAD {shortSha(cp.git_head)}</span>
+                      <span className="m-code-mono">Latest commit {shortSha(cp.git_head)}</span>
                       <span>{formatTimestamp(cp.created_at)}</span>
                     </div>
                   </li>
@@ -440,7 +574,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       )}
 
       {diffTarget && (
-        <Sheet title={`Diff: ${diffTarget.task_id}`} onClose={() => setDiffTarget(null)}>
+        <Sheet title={`Diff: ${revealHiddenChars(diffTarget.task_id)}`} onClose={closeDiff}>
           <div className="m-scroll">
             {diffState.status === 'loading' && <p className="m-note">Loading diff…</p>}
             {diffState.status === 'error' && (
@@ -468,23 +602,51 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                     </button>
                   )}
                 </div>
-                {diffState.data.notice && <p className="m-code-notice">{diffState.data.notice}</p>}
-                {diffState.data.stat.trim() && <pre className="m-code-diff-stat">{diffState.data.stat}</pre>}
-                {diffLines.length === 0 ? (
+                {diffState.data.notice && (
+                  <p className="m-code-notice">{revealHiddenChars(diffState.data.notice)}</p>
+                )}
+                {diffState.data.stat.trim() && (
+                  <pre className="m-code-diff-stat">{revealHiddenChars(diffState.data.stat)}</pre>
+                )}
+                {emptyDiffKind === 'empty' && (
                   <p className="m-code-empty">No uncommitted changes in this worktree.</p>
-                ) : (
-                  <div className="m-code-diff-wrap">
-                    <pre className="m-code-diff-pre">
-                      {diffLines.map((line) => (
-                        <span
-                          key={line.number}
-                          className={`m-code-diff-line m-code-diff-${line.kind}`}
-                        >
-                          {line.text || ' '}
-                        </span>
+                )}
+                {emptyDiffKind === 'untracked-only' && (
+                  <div className="m-code-card">
+                    <p className="m-code-notice">
+                      Changed files exist, but the contents of new files are not shown in this diff.
+                    </p>
+                    <ul className="m-code-files">
+                      {diffState.data.changed_files.map((file) => (
+                        <li key={file}>{revealHiddenChars(file)}</li>
                       ))}
-                    </pre>
+                    </ul>
                   </div>
+                )}
+                {emptyDiffKind === 'has-diff' && (
+                  <>
+                    <div className="m-code-diff-wrap">
+                      <pre className="m-code-diff-pre">
+                        {visibleDiffLines.map((line) => (
+                          <span
+                            key={line.number}
+                            className={`m-code-diff-line m-code-diff-${line.kind}`}
+                          >
+                            {revealHiddenChars(line.text) || ' '}
+                          </span>
+                        ))}
+                      </pre>
+                    </div>
+                    {remainingDiffLines > 0 && (
+                      <button
+                        type="button"
+                        className="m-code-btn m-code-more"
+                        onClick={() => setDiffLimit((prev) => prev + DIFF_PAGE_SIZE)}
+                      >
+                        Show more ({formatCount(remainingDiffLines, 'line')} remaining)
+                      </button>
+                    )}
+                  </>
                 )}
               </>
             )}
@@ -513,7 +675,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                 </p>
               </div>
               <div className="m-code-field">
-                <label htmlFor="m-code-base-ref">Base ref (optional)</label>
+                <label htmlFor="m-code-base-ref">Base branch (optional)</label>
                 <input
                   id="m-code-base-ref"
                   type="text"
@@ -549,21 +711,26 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       )}
 
       {deleteTarget && (
-        <Sheet title="Delete worktree" onClose={() => setDeleteTarget(null)}>
+        <Sheet title="Delete worktree" onClose={closeDelete}>
           <div className="m-scroll">
             <p>
-              Remove isolated worktree <strong>{deleteTarget.task_id}</strong> on branch{' '}
-              <span className="m-code-mono">{deleteTarget.branch}</span>?
+              Remove isolated worktree <strong>{revealHiddenChars(deleteTarget.task_id)}</strong> on branch{' '}
+              <span className="m-code-mono">{revealHiddenChars(deleteTarget.branch)}</span>?
             </p>
-            {deleteTarget.dirty_files !== null && deleteTarget.dirty_files > 0 && (
+            <p className="m-code-notice">
+              Uncommitted changes are deleted for good. With force delete, the branch is also removed,
+              including commits that were never merged.
+            </p>
+            {shouldShowForceDelete(deleteTarget, deleteError) && (
               <label>
                 <input
                   type="checkbox"
                   checked={forceDelete}
+                  disabled={deleting}
                   onChange={(e) => setForceDelete(e.target.checked)}
                 />
                 <span>
-                  Force remove ({formatCount(deleteTarget.dirty_files, 'uncommitted change')})
+                  Force delete (also removes unmerged branch commits)
                 </span>
               </label>
             )}
@@ -585,7 +752,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                 type="button"
                 className="m-code-btn"
                 disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
+                onClick={closeDelete}
               >
                 Cancel
               </button>

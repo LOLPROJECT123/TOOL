@@ -5,7 +5,28 @@
   flex-direction: column;
   gap: 0.75rem;
   min-width: 0;
+  max-width: 100%;
   padding-bottom: 1rem;
+}
+
+/* Allow the 3 section buttons to wrap cleanly at 320px/390px and 200% text. */
+.m-code-switch {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem;
+  max-width: 100%;
+  box-sizing: border-box;
+  border-radius: 1.25rem;
+}
+
+.m-code-switch button {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 0.75rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .m-code-toolbar {
@@ -166,6 +187,15 @@
   text-align: center;
 }
 
+.m-code-files {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
 .m-code-section {
   display: flex;
   flex-direction: column;
@@ -177,6 +207,17 @@
   font-weight: 600;
   color: var(--text-muted);
   margin: 0.25rem 0 0;
+}
+
+.m-code-stale {
+  font-size: 0.8125rem;
+  color: var(--danger-text);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-strong);
+  border-radius: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Diff viewer */
@@ -248,6 +289,11 @@
 :root[data-shell='mobile'][data-theme='dark'] .m-code-diff-hunk {
   background: #13243f;
   color: #90cdf4;
+}
+
+.m-code-more {
+  margin-top: 0.625rem;
+  width: 100%;
 }
 
 /* Form inside sheets */
