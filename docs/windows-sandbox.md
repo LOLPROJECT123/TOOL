@@ -60,9 +60,6 @@ inheriting permissions from the folder above, and get them back afterwards:
 - folders between those and the workspace: their content stays writable, the
   folders themselves cannot be renamed or removed by the command.
 
-A file you move into a git folder from the work tree during a run stays
-writable for that command.
-
 A command is not started when:
 
 - a git folder, a hooks folder or a folder above one is a link;
