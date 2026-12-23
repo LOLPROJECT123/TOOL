@@ -36,6 +36,7 @@ export interface ComposerDraft {
   templateId: string;
   kind: ArtifactKind;
   title: string;
+  titleEdited: boolean;
   outline: string;
   alsoStartChat: boolean;
 }
@@ -363,11 +364,13 @@ function sanitizeCommentField(value: string): string {
   return value.replaceAll('-->', '- - >').replace(/[\r\n]+/g, ' ').trim();
 }
 
-export function buildExportMarkdown(artifact: Artifact): string {
-  const body = currentContent(artifact).trimEnd();
+export function buildExportMarkdown(artifact: Artifact, overrideContent?: string): string {
+  const hasOverride = overrideContent !== undefined && overrideContent !== currentContent(artifact);
+  const body = (overrideContent !== undefined ? overrideContent : currentContent(artifact)).trimEnd();
   const title = sanitizeCommentField(artifact.title);
   const attr = sanitizeCommentField(formatAttribution(artifact.lastEditedBy));
-  const meta = `<!-- ${title} | ${kindLabel(artifact.kind)} | v${artifact.currentVersion} | Last edited by: ${attr} -->`;
+  const versionLabel = hasOverride ? `v${artifact.currentVersion} + unsaved edits` : `v${artifact.currentVersion}`;
+  const meta = `<!-- ${title} | ${kindLabel(artifact.kind)} | ${versionLabel} | Last edited by: ${attr} -->`;
   return `${meta}\n\n${body}\n`;
 }
 
@@ -394,9 +397,26 @@ export function isArtifactDraftDirty(artifact: Artifact, draft: ArtifactDraft | 
   return draft.text !== currentContent(artifact) || draft.note.trim().length > 0;
 }
 
+export function applyTemplateToComposer(draft: ComposerDraft, templateId: string): ComposerDraft {
+  const tpl = TEMPLATES.find((t) => t.id === templateId);
+  if (!tpl) {
+    return {
+      ...draft,
+      templateId,
+      title: draft.titleEdited ? draft.title : '',
+    };
+  }
+  return {
+    ...draft,
+    templateId,
+    kind: tpl.kind,
+    title: draft.titleEdited ? draft.title : tpl.defaultTitle,
+  };
+}
+
 export function isComposerDraftDirty(draft: ComposerDraft | null): boolean {
   if (!draft) return false;
-  return draft.outline.trim().length > 0 || draft.title.trim().length > 0;
+  return draft.outline.trim().length > 0 || (draft.titleEdited && draft.title.trim().length > 0);
 }
 
 /**
@@ -463,3 +483,22 @@ export function hasUnexportedWork(artifacts: Artifact[] = sessionArtifacts): boo
   }
   return false;
 }
+
+let beforeUnloadRegistered = false;
+
+/**
+ * Register the leave confirmation once at module level so navigating away from
+ * the Artifacts screen (e.g. to Home or More) still warns before a reload.
+ */
+export function ensureBeforeUnloadListener(): void {
+  if (beforeUnloadRegistered) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  beforeUnloadRegistered = true;
+  window.addEventListener('beforeunload', (e: BeforeUnloadEvent) => {
+    if (hasUnexportedWork(sessionArtifacts)) {
+      e.preventDefault();
+    }
+  });
+}
+
+ensureBeforeUnloadListener();

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   TEMPLATES,
   addArtifactToSession,
+  applyTemplateToComposer,
   buildExportMarkdown,
   chatCreationFailureMessage,
   clearArtifactDraft,
@@ -100,11 +101,57 @@ test('unsaved artifact and composer drafts persist in memory until explicitly cl
   markArtifactExported(art.id, art.currentVersion);
   assert.equal(hasUnexportedWork(), false);
 
-  setComposerDraft({ templateId: 'doc-brief', kind: 'doc', title: 'My Doc', outline: 'Key points', alsoStartChat: false });
+  setComposerDraft({ templateId: 'doc-brief', kind: 'doc', title: 'My Doc', titleEdited: true, outline: 'Key points', alsoStartChat: false });
   assert.equal(isComposerDraftDirty(getComposerDraft()), true);
   assert.equal(hasUnexportedWork(), true);
   clearComposerDraft();
   assert.equal(hasUnexportedWork(), false);
+});
+
+test('unsaved edit still counts as unexported even after saved version was exported', () => {
+  setSessionArtifacts([]);
+  clearComposerDraft();
+  const art = createArtifact({ kind: 'doc', title: 'Export Check', outline: 'Saved text' });
+  addArtifactToSession(art);
+
+  markArtifactExported(art.id, art.currentVersion);
+  assert.equal(hasUnexportedWork(), false);
+
+  setArtifactDraft(art.id, { text: '# Export Check\n\nUnsaved new line', note: '' });
+  assert.equal(hasUnexportedWork(), true);
+
+  const draftExport = buildExportMarkdown(art, '# Export Check\n\nUnsaved new line');
+  assert.match(draftExport, /v1 \+ unsaved edits/);
+  assert.match(draftExport, /Unsaved new line/);
+
+  clearArtifactDraft(art.id);
+  assert.equal(hasUnexportedWork(), false);
+});
+
+test('switching templates updates default title without marking draft unsaved unless user typed', () => {
+  setSessionArtifacts([]);
+  clearComposerDraft();
+
+  const initial = { templateId: 'doc-brief', kind: 'doc', title: '', titleEdited: false, outline: '', alsoStartChat: false };
+  const deck = applyTemplateToComposer(initial, 'deck-pitch');
+  assert.equal(deck.title, 'Project Deck');
+  assert.equal(deck.kind, 'deck');
+  assert.equal(deck.titleEdited, false);
+  assert.equal(isComposerDraftDirty(deck), false);
+  setComposerDraft(deck);
+  assert.equal(hasUnexportedWork(), false);
+
+  const adr = applyTemplateToComposer(deck, 'doc-adr');
+  assert.equal(adr.title, 'ADR: Decision Title');
+  assert.equal(adr.kind, 'doc');
+  assert.equal(isComposerDraftDirty(adr), false);
+
+  const custom = { ...adr, title: 'My Custom ADR', titleEdited: true };
+  const switched = applyTemplateToComposer(custom, 'note-checklist');
+  assert.equal(switched.title, 'My Custom ADR');
+  assert.equal(switched.kind, 'note');
+  assert.equal(isComposerDraftDirty(switched), true);
+  clearComposerDraft();
 });
 
 test('addArtifactToSession and updateArtifactInSession never overwrite concurrent saved versions', () => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
@@ -11,6 +11,7 @@ import {
   UNSAVED_WARNING_COPY,
   USER_LOCAL_ATTRIBUTION,
   addArtifactToSession,
+  applyTemplateToComposer,
   buildExportMarkdown,
   chatCreationFailureMessage,
   clearArtifactDraft,
@@ -18,11 +19,11 @@ import {
   computeLineDiff,
   createArtifact,
   currentContent,
+  ensureBeforeUnloadListener,
   formatAttribution,
   getArtifactDraft,
   getComposerDraft,
   getSessionArtifacts,
-  hasUnexportedWork,
   isArtifactDraftDirty,
   isComposerDraftDirty,
   kindLabel,
@@ -46,9 +47,12 @@ const EMPTY_COMPOSER: ComposerDraft = {
   templateId: 'doc-brief',
   kind: 'doc',
   title: '',
+  titleEdited: false,
   outline: '',
   alsoStartChat: false,
 };
+
+ensureBeforeUnloadListener();
 
 export default function ArtifactsScreen() {
   const [tab, setTab] = useState<Tab>('explore');
@@ -66,6 +70,7 @@ export default function ArtifactsScreen() {
   const [editText, setEditText] = useState('');
   const [editNote, setEditNote] = useState('');
   const [diffVersion, setDiffVersion] = useState<number | null>(null);
+  const [confirmRestoreVersion, setConfirmRestoreVersion] = useState<number | null>(null);
   const [copyState, setCopyState] = useState<CopyState>('idle');
 
   const activeArtifact = useMemo(
@@ -80,16 +85,6 @@ export default function ArtifactsScreen() {
 
   const composerDirty = isComposerDraftDirty(composer);
 
-  useEffect(() => {
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasUnexportedWork(getSessionArtifacts())) {
-        e.preventDefault();
-      }
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, []);
-
   const updateComposer = (patch: Partial<ComposerDraft>) => {
     setComposer((prev) => {
       const next = { ...prev, ...patch };
@@ -102,14 +97,7 @@ export default function ArtifactsScreen() {
     const saved = getComposerDraft();
     let next = saved ?? { ...EMPTY_COMPOSER };
     if (templateId) {
-      const tpl = TEMPLATES.find((t) => t.id === templateId);
-      next = {
-        ...next,
-        templateId,
-        kind: tpl ? tpl.kind : next.kind,
-        // Never overwrite a title the owner already started typing.
-        title: next.title.trim() ? next.title : (tpl?.defaultTitle ?? ''),
-      };
+      next = applyTemplateToComposer(next, templateId);
       setComposerDraft(next);
     }
     setComposer(next);
@@ -137,6 +125,7 @@ export default function ArtifactsScreen() {
     setEditText(savedDraft ? savedDraft.text : currentContent(artifact));
     setEditNote(savedDraft ? savedDraft.note : '');
     setDiffVersion(null);
+    setConfirmRestoreVersion(null);
     setCopyState('idle');
   };
 
@@ -230,6 +219,15 @@ export default function ArtifactsScreen() {
     setEditorMode('preview');
   };
 
+  const requestRestore = (version: number) => {
+    if (!activeArtifact) return;
+    if (activeDraftDirty) {
+      setConfirmRestoreVersion(version);
+      return;
+    }
+    handleRestore(version);
+  };
+
   const handleRestore = (version: number) => {
     if (!activeArtifact) return;
     const updated = restoreVersion(activeArtifact, version, USER_LOCAL_ATTRIBUTION);
@@ -239,6 +237,7 @@ export default function ArtifactsScreen() {
     setEditText(currentContent(updated));
     setEditNote('');
     setDiffVersion(null);
+    setConfirmRestoreVersion(null);
     setEditorMode('preview');
   };
 
@@ -249,7 +248,8 @@ export default function ArtifactsScreen() {
       return;
     }
     try {
-      await navigator.clipboard.writeText(buildExportMarkdown(activeArtifact));
+      const contentToCopy = activeDraftDirty ? editText : undefined;
+      await navigator.clipboard.writeText(buildExportMarkdown(activeArtifact, contentToCopy));
       setCopyState('copied');
       window.setTimeout(() => setCopyState('idle'), 1800);
     } catch {
@@ -259,14 +259,18 @@ export default function ArtifactsScreen() {
 
   const handleExport = () => {
     if (!activeArtifact) return;
-    const md = buildExportMarkdown(activeArtifact);
+    const contentToExport = activeDraftDirty ? editText : undefined;
+    const md = buildExportMarkdown(activeArtifact, contentToExport);
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${safeFileSlug(activeArtifact.title)}-v${activeArtifact.currentVersion}.md`;
+    const suffix = activeDraftDirty ? `-v${activeArtifact.currentVersion}-draft` : `-v${activeArtifact.currentVersion}`;
+    a.download = `${safeFileSlug(activeArtifact.title)}${suffix}.md`;
     a.click();
-    markArtifactExported(activeArtifact.id, activeArtifact.currentVersion);
+    if (!activeDraftDirty) {
+      markArtifactExported(activeArtifact.id, activeArtifact.currentVersion);
+    }
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
@@ -383,9 +387,9 @@ export default function ArtifactsScreen() {
                 id="m-art-tpl"
                 value={composer.templateId}
                 onChange={(e) => {
-                  const val = e.target.value;
-                  const tpl = TEMPLATES.find((t) => t.id === val);
-                  updateComposer({ templateId: val, kind: tpl ? tpl.kind : composer.kind });
+                  const next = applyTemplateToComposer(composer, e.target.value);
+                  setComposer(next);
+                  setComposerDraft(next);
                 }}
               >
                 {TEMPLATES.map((tpl) => (
@@ -418,7 +422,7 @@ export default function ArtifactsScreen() {
                 id="m-art-title"
                 type="text"
                 value={composer.title}
-                onChange={(e) => updateComposer({ title: e.target.value })}
+                onChange={(e) => updateComposer({ title: e.target.value, titleEdited: e.target.value.trim().length > 0 })}
                 placeholder="e.g. Q1 roadmap"
               />
             </div>
@@ -464,6 +468,11 @@ export default function ArtifactsScreen() {
         <Sheet title={activeArtifact.title} onClose={() => setActiveId(null)}>
           <div className="m-scroll">
             <p className="m-note">{UNSAVED_WARNING_COPY}</p>
+            {notice && (
+              <p className="m-problem" role="alert">
+                {notice}
+              </p>
+            )}
             <div className="m-art-badges">
               <span className={activeArtifact.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
                 {kindLabel(activeArtifact.kind)}
@@ -497,10 +506,10 @@ export default function ArtifactsScreen() {
 
             <div className="m-art-actions">
               <button type="button" className="m-pill" onClick={() => void handleCopy()}>
-                {copyState === 'copied' ? 'Copied' : 'Copy Markdown'}
+                {copyState === 'copied' ? 'Copied' : activeDraftDirty ? 'Copy draft Markdown' : 'Copy Markdown'}
               </button>
               <button type="button" className="m-pill" onClick={handleExport}>
-                Export .md
+                {activeDraftDirty ? 'Export draft .md' : 'Export .md'}
               </button>
             </div>
 
@@ -577,8 +586,19 @@ export default function ArtifactsScreen() {
                         >
                           {diffVersion === ver.version ? 'Hide diff' : 'Diff vs current'}
                         </button>
-                        <button type="button" className="m-pill m-strong" onClick={() => handleRestore(ver.version)}>
+                        <button type="button" className="m-pill m-strong" onClick={() => requestRestore(ver.version)}>
                           Restore as v{activeArtifact.currentVersion + 1}
+                        </button>
+                      </div>
+                    )}
+                    {confirmRestoreVersion === ver.version && (
+                      <div className="m-art-actions" role="alert">
+                        <span className="m-problem">You have unsaved edits. Restore anyway?</span>
+                        <button type="button" className="m-pill m-strong" onClick={() => handleRestore(ver.version)}>
+                          Restore
+                        </button>
+                        <button type="button" className="m-pill" onClick={() => setConfirmRestoreVersion(null)}>
+                          Cancel
                         </button>
                       </div>
                     )}
