@@ -27,8 +27,11 @@ pub const MAX_TOKENS: i64 = 1_000_000_000;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Clients kept for reuse, because loading certificates is slow on some Macs.
 const MAX_CLIENTS: usize = 32;
-/// Name look-ups running at once. One that hangs keeps a blocking thread until
-/// the system gives up, so there can only be this many.
+/// A bill for one request above this (in USD) is not a bill.
+pub const MAX_BILLED_USD: f64 = 1_000_000.0;
+/// Name look-ups running at once, for `localhost` names and for the others each.
+/// One that hangs keeps a blocking thread until the system gives up, so there
+/// can only be this many.
 const MAX_LOOK_UPS: usize = 4;
 
 /// An answer that was longer than TOOL reads.
@@ -55,9 +58,13 @@ pub fn refuse_redirect(provider: &str, response: &reqwest::Response, api_key: &s
         // A host name can be made to carry the key back.
         .filter(|shown| shown.len() <= 200 && (key.is_empty() || !shown.to_ascii_lowercase().contains(&key)))
         .unwrap_or_else(|| "another address".into());
-    Err(anyhow!(
-        "{provider} answered with a redirect to {host}. TOOL does not follow redirects, so enter the final address in Settings."
-    ))
+    // Claude and Gemini have a fixed address: there is nothing to enter.
+    let next = if matches!(provider, "claude" | "gemini") {
+        "so the request was stopped"
+    } else {
+        "so enter the final address in Settings"
+    };
+    Err(anyhow!("{provider} answered with a redirect to {host}. TOOL does not follow redirects, {next}."))
 }
 
 /// The answer as JSON, read up to its limit. An error answer that is too long
@@ -121,7 +128,7 @@ pub struct Route {
 /// Which addresses a local name may stand for.
 fn allowed(name: &str, ip: IpAddr) -> bool {
     let class = classify_ip(ip);
-    if name == "localhost" || name.ends_with(".localhost") {
+    if is_localhost(name) {
         return class == HostClass::Loopback;
     }
     matches!(class, HostClass::Loopback | HostClass::PrivateLan | HostClass::Mesh)
@@ -157,9 +164,32 @@ pub(crate) async fn bounded_look_up<T: Send + 'static>(
     Ok(done?)
 }
 
+/// `localhost` and `*.localhost`, which stand for this computer only.
+fn is_localhost(host: &str) -> bool {
+    let name = host.trim_end_matches('.');
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// The places look-ups wait for. `localhost` names have their own, so that
+/// other names that hang cannot hold up an engine on this computer.
+pub(crate) struct Places {
+    localhost: Arc<Semaphore>,
+    others: Arc<Semaphore>,
+}
+
+impl Places {
+    pub(crate) fn new(each: usize) -> Self {
+        Places { localhost: Arc::new(Semaphore::new(each)), others: Arc::new(Semaphore::new(each)) }
+    }
+
+    pub(crate) fn for_host(&self, host: &str) -> Arc<Semaphore> {
+        if is_localhost(host) { self.localhost.clone() } else { self.others.clone() }
+    }
+}
+
 async fn look_up(host: &str) -> Result<Vec<IpAddr>> {
-    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let slots = SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_LOOK_UPS))).clone();
+    static PLACES: OnceLock<Places> = OnceLock::new();
+    let slots = PLACES.get_or_init(|| Places::new(MAX_LOOK_UPS)).for_host(host);
     let host = host.to_string();
     bounded_look_up(slots, RESOLVE_TIMEOUT, move || resolve(&host)).await
 }

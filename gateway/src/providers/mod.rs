@@ -1811,7 +1811,7 @@ async fn call_remote_openai_compat(
     // `usage.cost` is OpenRouter's billed figure; from any other endpoint it
     // is just a number the server chose, so it is not trusted.
     let billed = if provider_id == "openrouter" {
-        json["usage"]["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0)
+        json["usage"]["cost"].as_f64().filter(|c| (0.0..=net::MAX_BILLED_USD).contains(c))
     } else {
         None
     };

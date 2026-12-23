@@ -159,7 +159,10 @@ async fn a_redirect_is_not_followed_and_says_where_it_pointed() {
         for req in every_path(&format!("redirect-{i}"), &base) {
             let error = send(&req).await.expect_err("a redirect is not an answer").to_string();
             assert!(error.contains(&other_host), "{}: {error}", req.provider);
-            assert!(error.contains("redirect") && error.contains("Settings"), "{error}");
+            assert!(error.contains("redirect"), "{error}");
+            // Only a provider whose address can be set is told to set it.
+            let settable = !matches!(req.provider.as_str(), "claude" | "gemini");
+            assert_eq!(error.contains("Settings"), settable, "{error}");
             assert!(!error.contains("secret") && !error.contains(KEY), "{error}");
         }
         assert_eq!(at_base.lock().unwrap().len(), 5);
@@ -573,6 +576,35 @@ async fn look_ups_that_hang_are_few_and_time_out() {
     assert!(second.await.is_err() && !ran.load(SeqCst), "no place was free");
     release.send(()).unwrap();
     net::bounded_look_up(slots, Duration::from_secs(5), || Ok(())).await.unwrap();
+}
+
+#[tokio::test]
+async fn look_ups_that_hang_leave_localhost_its_places() {
+    let places = net::Places::new(1);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let hanging = move || {
+        let _ = held.recv();
+        Ok(())
+    };
+    let other = places.for_host("printer.local");
+    assert!(net::bounded_look_up(other, Duration::from_millis(100), hanging).await.is_err());
+    for host in ["localhost", "engine.localhost", "localhost."] {
+        net::bounded_look_up(places.for_host(host), Duration::from_secs(3), || Ok(())).await.expect(host);
+    }
+    let other = places.for_host("engine.local");
+    assert!(net::bounded_look_up(other, Duration::from_millis(100), || Ok(())).await.is_err());
+    release.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn a_bill_no_request_can_have_is_not_taken() {
+    for (i, (cost, billed)) in [("0.25", true), ("1e308", false), ("2000000", false), ("-1", false)].into_iter().enumerate() {
+        let body = format!(r#"{{"choices":[{{"message":{{"content":"hi"}}}}],"usage":{{"prompt_tokens":5,"completion_tokens":5,"cost":{cost}}}}}"#);
+        let (base, _) = stand_in(reply("200 OK", "", &body)).await;
+        let m = send(&vendor("openrouter", &format!("openrouter-bill-{i}"), &base)).await.unwrap().metrics;
+        assert_eq!(m.cost_source == "openrouter_billed", billed, "{cost}: {m:?}");
+        assert!(m.est_cost_usd.is_finite() && (0.0..=1.0).contains(&m.est_cost_usd), "{cost}: {m:?}");
+    }
 }
 
 #[tokio::test]
