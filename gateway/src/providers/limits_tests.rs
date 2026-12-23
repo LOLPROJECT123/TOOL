@@ -457,10 +457,30 @@ async fn the_address_looked_up_is_the_address_connected_to() {
     assert_eq!(net::test_names::look_ups(host), 1);
 }
 
+/// A listener on `bind`'s family, with the same port on the other family held
+/// by a socket that does not listen: a connection there is refused and nothing
+/// else can take it. `None`: this family is not there.
+async fn on_one_family(bind: &str, other: &str) -> Option<(tokio::net::TcpListener, Option<tokio::net::TcpSocket>)> {
+    for _ in 0..20 {
+        let listener = tokio::net::TcpListener::bind(bind).await.ok()?;
+        let mut address: std::net::SocketAddr = other.parse().unwrap();
+        address.set_port(listener.local_addr().unwrap().port());
+        let socket = if address.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() };
+        let Ok(socket) = socket else { return Some((listener, None)) };
+        match socket.bind(address) {
+            Ok(()) => return Some((listener, Some(socket))),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return Some((listener, None)),
+            // Taken on the other family: try another port.
+            Err(_) => {}
+        }
+    }
+    panic!("no port is free on both loopback families");
+}
+
 #[tokio::test]
 async fn an_engine_at_localhost_answers_on_either_address_family() {
-    for bind in ["127.0.0.1:0", "[::1]:0"] {
-        let Ok(listener) = tokio::net::TcpListener::bind(bind).await else {
+    for (bind, other) in [("127.0.0.1:0", "[::1]:0"), ("[::1]:0", "127.0.0.1:0")] {
+        let Some((listener, _held)) = on_one_family(bind, other).await else {
             assert!(bind.starts_with("[::1]"), "no IPv4 loopback");
             continue;
         };
@@ -474,7 +494,10 @@ async fn an_engine_at_localhost_answers_on_either_address_family() {
         });
         let mut req = own_address("ollama", &format!("http://localhost:{port}"));
         req.privacy_class = "local_only".into();
-        assert_eq!(send(&req).await.expect(bind).text, "hi");
+        // The time tells a foreign answer (at once) from the model check's limit.
+        let started = std::time::Instant::now();
+        let answer = send(&req).await.unwrap_or_else(|e| panic!("{bind}, after {} ms: {e}", started.elapsed().as_millis()));
+        assert_eq!(answer.text, "hi");
     }
 }
 
