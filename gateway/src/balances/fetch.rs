@@ -83,7 +83,7 @@ pub fn local_only(db: &Database, session: Option<&str>) -> bool {
 }
 
 /// The fixed address of one question.
-fn url(p: Provider, path: &str) -> String {
+pub fn url(p: Provider, path: &str) -> String {
     format!("https://{}{}", p.host(), path)
 }
 
@@ -139,12 +139,9 @@ impl Engine {
             None => return Err(Failed::Held("No stand-in in this test.".into())),
         };
         // No proxy and no redirects: the key goes to the fixed host or nowhere.
-        let client = reqwest::Client::builder()
-            .timeout(self.timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .https_only(target == real)
-            .build()
+        let client = crate::providers::net::route(&target)
+            .await
+            .and_then(|route| route.client(self.timeout))
             .map_err(|_| Failed::Other("TOOL could not set up the request.".into()))?;
         let Some(key) = state.vault.stored_key(p.id()) else {
             return Err(Failed::Held("No key stored.".into()));
@@ -157,6 +154,9 @@ impl Engine {
             Failed::Other(format!("{} {what}.", p.name()))
         };
         let mut response = request.send().await.map_err(unreachable)?;
+        // Its own words are about an address the owner entered; these hosts are fixed.
+        crate::providers::net::refuse_redirect(p.name(), &response, "")
+            .map_err(|_| Failed::Other(format!("{} sent TOOL elsewhere. TOOL does not follow.", p.name())))?;
         let status = response.status().as_u16();
         match status {
             200 => {}
@@ -166,7 +166,6 @@ impl Engine {
                 let wait = response.headers().get("retry-after").and_then(|v| v.to_str().ok());
                 return Err(Failed::Limited(wait.and_then(|v| retry_after(v, (self.clock)()))));
             }
-            300..=399 => return Err(Failed::Other(format!("{} sent TOOL elsewhere. TOOL does not follow.", p.name()))),
             _ => return Err(Failed::Other(format!("{} answered with error {status}.", p.name()))),
         }
         let too_big = || Failed::Other("The answer was too large to read.".into());

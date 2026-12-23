@@ -833,4 +833,7 @@ fn what_cannot_be_read_is_unknown_never_zero() {
 fn the_key_goes_only_to_these_hosts() {
     let hosts: Vec<&str> = super::Provider::ALL.map(super::Provider::host).to_vec();
     assert_eq!(hosts, ["api.deepseek.com", "openrouter.ai", "ollama.com"]);
+    for p in super::Provider::ALL {
+        assert_eq!(super::fetch::url(p, "/x"), format!("https://{}/x", p.host()));
+    }
 }
