@@ -77,6 +77,25 @@ export const ar: MessageCatalog = {
   'time.daysAgo': 'منذ {{count}} ي',
   'time.inDays': 'خلال {{count}} ي',
 
+  // Onboarding
+  'onboarding.checkComputer': 'فحص هذا الجهاز',
+  'onboarding.privacyPlainWords': 'الخصوصية بكلمات واضحة',
+  'onboarding.skipForNow': 'تخطي الآن',
+  'onboarding.next': 'التالي',
+  'onboarding.back': 'رجوع',
+
+  // Empty & error states
+  'state.couldNotRead': 'تعذرت قراءة هذا الآن.',
+  'state.timedOut': 'استغرق الرد وقتًا طويلاً.',
+  'state.showingOlderCopy': 'يتم عرض نسخة أقدم.',
+  'state.tryAgain': 'إعادة المحاولة',
+  'state.goBack': 'العودة',
+
+  // Desktop parity
+  'parity.filterScreens': 'تصفية الشاشات',
+  'parity.noMatchingScreens': 'لا توجد شاشات مطابقة.',
+  'parity.notIncludedYet': 'غير مضمن في هذا الإصدار بعد.',
+
   // Accessibility labels
   'a11y.skipToMain': 'الانتقال إلى المحتوى الرئيسي',
   'a11y.close': 'إغلاق',

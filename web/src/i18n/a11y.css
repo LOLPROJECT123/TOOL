@@ -60,6 +60,46 @@
   align-items: center;
 }
 
+/* LocaleSwitcher: wraps cleanly at 320px and 200% text zoom, RTL-safe logical spacing */
+.locale-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  max-width: 100%;
+}
+
+.locale-switcher__option {
+  min-height: 2.75rem;
+  min-width: 2.75rem;
+  padding-inline: 0.875rem;
+  padding-block: 0.5rem;
+  border: 1px solid var(--border-strong, #c4cddb);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #1f1f1f);
+  font-size: 0.9375rem;
+  line-height: 1.3;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.locale-switcher__option:hover {
+  background: var(--bg-hover, #e4eaf2);
+}
+
+.locale-switcher__option--active {
+  border-color: var(--accent, #0b57d0);
+  background: var(--accent-soft, #d3e3fd);
+  color: var(--accent-text, #0b57d0);
+  font-weight: 600;
+}
+
+.locale-switcher__label {
+  display: inline-block;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

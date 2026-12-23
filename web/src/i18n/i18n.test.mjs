@@ -2,13 +2,19 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   DEFAULT_LOCALE,
+  MIN_TOUCH_TARGET_PX,
   SUPPORTED_LOCALES,
+  checkHeadingOrder,
+  contrastRatio,
   formatCount,
   formatCurrency,
   formatRelativeMinutes,
   formatShortDate,
   getNextRovingIndex,
+  hasAccessibleName,
   localeDirection,
+  meetsTouchTarget,
+  meetsWcagAA,
   resolveLocale,
   translate,
 } from './index.ts';
@@ -69,6 +75,19 @@ describe('i18n locale catalogs', () => {
     assert.equal(en['usage.badge.estimated'], 'Estimated');
     assert.equal(en['usage.badge.unknown'], 'Unknown');
     assert.equal(en['usage.badge.noCost'], 'No cost');
+    assert.equal(en['onboarding.checkComputer'], 'Check this computer');
+    assert.equal(en['onboarding.privacyPlainWords'], 'Privacy in plain words');
+    assert.equal(en['onboarding.skipForNow'], 'Skip for now');
+    assert.equal(en['onboarding.next'], 'Next');
+    assert.equal(en['onboarding.back'], 'Back');
+    assert.equal(en['state.couldNotRead'], 'Could not read this right now.');
+    assert.equal(en['state.timedOut'], 'That took too long to answer.');
+    assert.equal(en['state.showingOlderCopy'], 'Showing an older copy.');
+    assert.equal(en['state.tryAgain'], 'Try again');
+    assert.equal(en['state.goBack'], 'Go back');
+    assert.equal(en['parity.filterScreens'], 'Filter screens');
+    assert.equal(en['parity.noMatchingScreens'], 'No matching screens.');
+    assert.equal(en['parity.notIncludedYet'], 'Not included in this build yet.');
     assert.equal(en['a11y.skipToMain'], 'Skip to main content');
     assert.equal(en['a11y.close'], 'Close');
     assert.equal(en['a11y.loading'], 'Loading…');
@@ -170,5 +189,56 @@ describe('getNextRovingIndex() (LTR & RTL)', () => {
     assert.equal(getNextRovingIndex('ArrowLeft', 0, 4, 'vertical', 'ltr'), null);
     assert.equal(getNextRovingIndex('Enter', 0, 4, 'both', 'ltr'), null);
     assert.equal(getNextRovingIndex('ArrowRight', 0, 0, 'horizontal', 'ltr'), null);
+  });
+});
+
+describe('a11yAudit helpers', () => {
+  it('computes WCAG contrast ratios and AA thresholds accurately', () => {
+    const blackOnWhite = contrastRatio('#000000', '#ffffff');
+    assert.ok(blackOnWhite !== null && Math.abs(blackOnWhite - 21) < 0.01);
+
+    const shortHex = contrastRatio('#000', '#fff');
+    assert.ok(shortHex !== null && Math.abs(shortHex - 21) < 0.01);
+
+    assert.equal(contrastRatio('not-hex', '#ffffff'), null);
+    assert.equal(meetsWcagAA('#1f1f1f', '#ffffff'), true);
+    assert.equal(meetsWcagAA('#767676', '#ffffff', false), true);
+    assert.equal(meetsWcagAA('#999999', '#ffffff', false), false);
+    assert.equal(meetsWcagAA('#8e8e8e', '#ffffff', true), true);
+    assert.equal(meetsWcagAA('invalid', '#ffffff'), false);
+  });
+
+  it('flags skipped and invalid heading levels', () => {
+    assert.deepEqual(checkHeadingOrder([1, 2, 2, 3, 2, 3, 4]), { ok: true, issues: [] });
+
+    const skipped = checkHeadingOrder([1, 3, 4]);
+    assert.equal(skipped.ok, false);
+    assert.equal(skipped.issues.length, 1);
+    assert.equal(skipped.issues[0].reason, 'skipped-level');
+    assert.equal(skipped.issues[0].previousLevel, 1);
+    assert.equal(skipped.issues[0].level, 3);
+
+    const invalid = checkHeadingOrder([0, 2, 7]);
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.issues.length, 2);
+    assert.equal(invalid.issues[0].reason, 'invalid-level');
+    assert.equal(invalid.issues[1].reason, 'invalid-level');
+  });
+
+  it('checks 44x44px minimum touch targets', () => {
+    assert.equal(MIN_TOUCH_TARGET_PX, 44);
+    assert.equal(meetsTouchTarget(44, 44), true);
+    assert.equal(meetsTouchTarget(48, 52), true);
+    assert.equal(meetsTouchTarget(43, 44), false);
+    assert.equal(meetsTouchTarget(44, 43), false);
+    assert.equal(meetsTouchTarget(Number.NaN, 44), false);
+  });
+
+  it('checks accessible naming props', () => {
+    assert.equal(hasAccessibleName({ text: 'Save' }), true);
+    assert.equal(hasAccessibleName({ ariaLabel: 'Close dialog' }), true);
+    assert.equal(hasAccessibleName({ ariaLabelledBy: 'dialog-title' }), true);
+    assert.equal(hasAccessibleName({ text: '   ', ariaLabel: '' }), false);
+    assert.equal(hasAccessibleName({}), false);
   });
 });

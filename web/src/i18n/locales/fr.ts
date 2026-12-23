@@ -77,6 +77,25 @@ export const fr: MessageCatalog = {
   'time.daysAgo': 'Il y a {{count}} j',
   'time.inDays': 'Dans {{count}} j',
 
+  // Onboarding
+  'onboarding.checkComputer': 'Vérifier cet ordinateur',
+  'onboarding.privacyPlainWords': 'Confidentialité en termes simples',
+  'onboarding.skipForNow': 'Passer pour le moment',
+  'onboarding.next': 'Suivant',
+  'onboarding.back': 'Retour',
+
+  // Empty & error states
+  'state.couldNotRead': 'Impossible de lire ceci pour le moment.',
+  'state.timedOut': 'La réponse a pris trop de temps.',
+  'state.showingOlderCopy': 'Affichage d’une ancienne copie.',
+  'state.tryAgain': 'Réessayer',
+  'state.goBack': 'Revenir en arrière',
+
+  // Desktop parity
+  'parity.filterScreens': 'Filtrer les écrans',
+  'parity.noMatchingScreens': 'Aucun écran correspondant.',
+  'parity.notIncludedYet': 'Pas encore inclus dans cette version.',
+
   // Accessibility labels
   'a11y.skipToMain': 'Aller au contenu principal',
   'a11y.close': 'Fermer',

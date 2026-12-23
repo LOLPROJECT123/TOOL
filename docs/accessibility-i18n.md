@@ -83,6 +83,31 @@ useFocusTrap(sheetRef, isOpen, onClose);
 ### `rovingTabIndexKeyDown(event, currentIndex, count, orientation, dir)`
 Use for tabs, segmented controls, and toolbars. Supports `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`, `Home`, and `End`. In `dir === 'rtl'`, `ArrowRight` moves backward and `ArrowLeft` moves forward.
 
+### `LocaleSwitcher` (`web/src/i18n/LocaleSwitcher.tsx`)
+Ready-to-mount, accessible `>=44px` language picker supporting `en` (English), `es` (Español), `fr` (Français), and `ar` (العربية — RTL):
+
+```tsx
+import { LocaleSwitcher } from '../i18n/LocaleSwitcher.tsx';
+
+function LanguageSettings() {
+  return <LocaleSwitcher />;
+}
+```
+
+- Displays native endonyms with `lang` and `dir` attributes on each option.
+- Uses RTL-aware arrow-key navigation via `rovingTabIndexKeyDown`.
+- Announces language switches politely via `useAnnouncer()`.
+- Wraps cleanly at 320px viewport width and 200% text zoom using `.locale-switcher` styles in `a11y.css`.
+
+### `a11yAudit` Helpers (`web/src/i18n/a11yAudit.ts`)
+Pure, zero-DOM-dependency WCAG 2.2 AA audit functions (re-exported from `web/src/i18n/index.ts`):
+
+- `contrastRatio(hexFg, hexBg)`: Computes WCAG 2.x luminance contrast ratio for 3- or 6-digit hex colors (returns `null` on invalid input).
+- `meetsWcagAA(hexFg, hexBg, largeText?)`: Checks `>= 4.5:1` for normal text or `>= 3.0:1` for large text/UI components.
+- `checkHeadingOrder(levels)`: Reports skipped heading levels (such as `h1 -> h3`) or invalid levels outside `1..6`.
+- `meetsTouchTarget(widthPx, heightPx)`: Verifies both dimensions are `>= 44px`.
+- `hasAccessibleName({ text, ariaLabel, ariaLabelledBy })`: Checks that an interactive control exposes a non-empty accessible name.
+
 ## RTL Layout Rules
 
 - `LocaleProvider` automatically sets `document.documentElement.lang` and `document.documentElement.dir`.

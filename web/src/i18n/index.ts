@@ -9,6 +9,19 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  MIN_TOUCH_TARGET_PX,
+  WCAG_AA_LARGE_TEXT_RATIO,
+  WCAG_AA_NORMAL_TEXT_RATIO,
+  checkHeadingOrder,
+  contrastRatio,
+  hasAccessibleName,
+  meetsTouchTarget,
+  meetsWcagAA,
+  type AccessibleNameProps,
+  type HeadingOrderIssue,
+  type HeadingOrderResult,
+} from './a11yAudit.ts';
+import {
   formatCount,
   formatCurrency,
   formatRelativeMinutes,
@@ -34,14 +47,25 @@ export {
   DEFAULT_LOCALE,
   LOCALE_METADATA,
   LOCALE_STORAGE_KEY,
+  MIN_TOUCH_TARGET_PX,
   SUPPORTED_LOCALES,
+  WCAG_AA_LARGE_TEXT_RATIO,
+  WCAG_AA_NORMAL_TEXT_RATIO,
+  checkHeadingOrder,
+  contrastRatio,
   formatCount,
   formatCurrency,
   formatRelativeMinutes,
   formatShortDate,
+  hasAccessibleName,
+  meetsTouchTarget,
+  meetsWcagAA,
 };
 
 export type {
+  AccessibleNameProps,
+  HeadingOrderIssue,
+  HeadingOrderResult,
   LocaleCode,
   LocaleMeta,
   MessageCatalog,

@@ -77,6 +77,25 @@ export const es: MessageCatalog = {
   'time.daysAgo': 'Hace {{count}} d',
   'time.inDays': 'En {{count}} d',
 
+  // Onboarding
+  'onboarding.checkComputer': 'Revisar este equipo',
+  'onboarding.privacyPlainWords': 'Privacidad en palabras claras',
+  'onboarding.skipForNow': 'Omitir por ahora',
+  'onboarding.next': 'Siguiente',
+  'onboarding.back': 'Atrás',
+
+  // Empty & error states
+  'state.couldNotRead': 'No se pudo leer esto en este momento.',
+  'state.timedOut': 'Tardó demasiado en responder.',
+  'state.showingOlderCopy': 'Mostrando una copia anterior.',
+  'state.tryAgain': 'Reintentar',
+  'state.goBack': 'Volver',
+
+  // Desktop parity
+  'parity.filterScreens': 'Filtrar pantallas',
+  'parity.noMatchingScreens': 'No hay pantallas que coincidan.',
+  'parity.notIncludedYet': 'Aún no incluido en esta compilación.',
+
   // Accessibility labels
   'a11y.skipToMain': 'Saltar al contenido principal',
   'a11y.close': 'Cerrar',

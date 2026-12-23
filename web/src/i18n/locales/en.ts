@@ -76,6 +76,25 @@ export const en = {
   'time.daysAgo': '{{count}} d ago',
   'time.inDays': 'In {{count}} d',
 
+  // Onboarding
+  'onboarding.checkComputer': 'Check this computer',
+  'onboarding.privacyPlainWords': 'Privacy in plain words',
+  'onboarding.skipForNow': 'Skip for now',
+  'onboarding.next': 'Next',
+  'onboarding.back': 'Back',
+
+  // Empty & error states
+  'state.couldNotRead': 'Could not read this right now.',
+  'state.timedOut': 'That took too long to answer.',
+  'state.showingOlderCopy': 'Showing an older copy.',
+  'state.tryAgain': 'Try again',
+  'state.goBack': 'Go back',
+
+  // Desktop parity
+  'parity.filterScreens': 'Filter screens',
+  'parity.noMatchingScreens': 'No matching screens.',
+  'parity.notIncludedYet': 'Not included in this build yet.',
+
   // Accessibility labels
   'a11y.skipToMain': 'Skip to main content',
   'a11y.close': 'Close',
