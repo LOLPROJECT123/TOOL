@@ -26,10 +26,11 @@ request was reported to take plus what was added since, whichever is more.
 
 ## What stays
 
-The last four messages, pinned messages, earlier summaries (they are not
-summarised again) and everything the summary says. A message and the tool
-results after it stay or go together. If those alone fill the window and
-folding would free little, nothing is done and the answer says so.
+The last four messages, pinned messages and everything the summary says. A
+message and the tool results after it stay or go together. A later compaction
+takes an earlier summary's lines over whole into the new one. If what stays
+fills the window and folding would free little, nothing is done and the answer
+says so.
 
 A chat with a reply being written is not touched, and `/compact` is refused
 for it.

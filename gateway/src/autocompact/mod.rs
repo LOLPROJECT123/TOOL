@@ -29,7 +29,7 @@ const SOON_PERCENT: i64 = 90;
 pub const COMPACTED: &str =
     "Earlier messages were tucked away before sending, to fit the model's window. Undo puts them back.";
 const CANNOT_HELP: &str = "The chat is near the model's window, and tucking away more would not make room: \
-     the pinned and recent messages, earlier summaries and notes take it up. Unpin something or start a new chat.";
+     the pinned and recent messages, the summary and notes take it up. Unpin something or start a new chat.";
 
 /// Where compaction starts: 85% of the window or the window less the reply's
 /// room, whichever is lower, and the owner's own limit if that is lower still.

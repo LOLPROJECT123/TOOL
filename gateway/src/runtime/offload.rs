@@ -585,8 +585,18 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
         // (2) Summary, snapshot, members, flags: one transaction.
         let actor_kinds: HashMap<&str, &str> = members.iter().map(|m| (m.id.as_str(), m.actor_kind.as_str())).collect();
         let mut lines = Vec::new();
+        // An earlier summary being folded in hands its lines on whole (#145).
+        let mut carried: Vec<String> = Vec::new();
+        let mut first_seq = raws.first().map(|r| r.seq).unwrap_or(0);
         for r in &raws {
             let payload: serde_json::Value = serde_json::from_str(&r.payload_json).unwrap_or(serde_json::Value::Null);
+            if r.event_type == "compaction_summary" {
+                if let Some(earlier) = payload["summary"]["lines"].as_array() {
+                    carried.extend(earlier.iter().filter_map(|l| l.as_str().map(str::to_string)));
+                    first_seq = first_seq.min(payload["range_seq"][0].as_i64().unwrap_or(first_seq));
+                    continue;
+                }
+            }
             let excerpt = head_chars(&redacted_flat(event_text(&payload)), SUMMARY_LINE_CHARS);
             lines.push(format!(
                 "#{} {}: {}",
@@ -595,6 +605,8 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
                 excerpt
             ));
         }
+        carried.append(&mut lines);
+        let lines = carried;
         let from_seq = raws.first().map(|r| r.seq).unwrap_or(0);
         let through_seq = raws.last().map(|r| r.seq).unwrap_or(0);
         let blob_ids: Vec<String> = blobs.iter().map(|b| b.id.clone()).collect();
@@ -602,9 +614,9 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
         let bytes_offloaded: i64 = blobs.iter().map(|b| b.size).sum();
         let text = format!(
             "[Earlier messages #{}-#{} ({} messages) tucked away to save space. Extractive summary: the first words of each, secrets redacted, not written by a model. The originals are kept on this computer and the owner can put them back.]\n{}",
-            from_seq,
+            first_seq,
             through_seq,
-            raws.len(),
+            lines.len(),
             listed_lines(&lines)
         );
         let tokens_after = crate::providers::approx_tokens(&text) + plan.tokens_kept;

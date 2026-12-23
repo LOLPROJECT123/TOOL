@@ -257,7 +257,7 @@ async fn put_back_messages_stay_until_it_is_turned_on_again() {
 }
 
 #[tokio::test]
-async fn an_earlier_summary_is_not_folded_into_the_next() {
+async fn an_earlier_summary_keeps_its_lines_in_the_next() {
     let e = env();
     let sid = chat(&e);
     seed(&e, &sid, 12, 600);
@@ -268,14 +268,17 @@ async fn an_earlier_summary_is_not_folded_into_the_next() {
     assert!(v["compaction"].is_object(), "{v}");
     let all = summaries(&e, &sid);
     assert_eq!(all.len(), 2);
-    assert!(!all[0].compacted, "the first summary is still sent");
+    assert!(all[0].compacted && !all[1].compacted, "one summary is sent");
     assert_eq!(all[0].payload, first.payload);
-    // By hand as well.
-    seed(&e, &sid, 6, 600);
-    call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
-    assert!(summaries(&e, &sid).iter().all(|s| !s.compacted));
+    let old = first.payload["summary"]["lines"].as_array().unwrap();
+    let new = all[1].payload["summary"]["lines"].as_array().unwrap();
+    assert!(!old.is_empty() && new.starts_with(old), "{new:?}");
+    assert!(new.iter().all(|l| !l.as_str().unwrap().contains("summary:")), "{new:?}");
+    let text = all[1].payload["text"].as_str().unwrap();
+    let from = first.payload["range_seq"][0].as_i64().unwrap();
+    assert!(text.starts_with(&format!("[Earlier messages #{from}-")), "{text}");
+    assert!(text.contains(&format!("({} messages)", new.len())), "{text}");
 }
-
 #[tokio::test]
 async fn pinned_and_recent_messages_over_the_threshold_are_left_alone() {
     let e = env();

@@ -114,9 +114,9 @@ fn active_events(events: &[EventRecord]) -> Vec<&EventRecord> {
 }
 
 /// What a compaction may fold away, oldest first, and how many of the latest
-/// events stay. The last `KEEP_RECENT` messages stay; an earlier summary is
-/// never folded into a new one; a message and the tool results that follow it
-/// stay or go together, and stay if one of them is pinned.
+/// events stay. The last `KEEP_RECENT` messages stay, not counting a summary
+/// among them; a message and the tool results that follow it stay or go
+/// together, and stay if one of them is pinned.
 fn foldable<'a>(active: &[&'a EventRecord]) -> (Vec<&'a EventRecord>, usize) {
     let mut split = active.len();
     let mut recent = 0;
@@ -137,7 +137,7 @@ fn foldable<'a>(active: &[&'a EventRecord]) -> (Vec<&'a EventRecord>, usize) {
         }
         let group = &older[start..end];
         let held = group.iter().any(|e| e.pinned);
-        out.extend(group.iter().filter(|e| e.event_type != "compaction_summary" && (!held || e.pinned)));
+        out.extend(group.iter().filter(|e| !held || e.pinned));
         start = end;
     }
     (out, active.len() - split)
@@ -146,7 +146,8 @@ fn foldable<'a>(active: &[&'a EventRecord]) -> (Vec<&'a EventRecord>, usize) {
 /// The history as compaction sees it, by estimate.
 pub struct History {
     pub total: i64,
-    /// Tokens a compaction would fold away.
+    /// Tokens of the messages a compaction would fold away. Earlier summaries
+    /// are not counted: their lines move into the new one.
     pub foldable: i64,
     pub last_summary_seq: Option<i64>,
     events: Vec<(i64, i64)>,
@@ -186,7 +187,7 @@ pub fn history(db: &Database, session_id: &str) -> Result<History> {
     let (candidates, _) = foldable(&active);
     Ok(History {
         total: events.iter().map(|(_, t)| *t).sum(),
-        foldable: candidates.iter().filter(|e| !e.pinned).map(|e| size(e)).sum(),
+        foldable: candidates.iter().filter(|e| !e.pinned && e.event_type != "compaction_summary").map(|e| size(e)).sum(),
         last_summary_seq: all.iter().filter(|e| e.event_type == "compaction_summary").map(|e| e.seq).max(),
         events,
     })
