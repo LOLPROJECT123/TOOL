@@ -29,6 +29,11 @@
 //!   The response is capped at 1 MiB, every form of the key is removed and
 //!   no response headers are returned. Successes and refusals are audited
 //!   without body or key.
+//! - A model provider's API cannot be named (`model_hosts`), so the
+//!   spending limits count the calls; checked when an entry is requested or
+//!   registered and again on every use.
+//! - A model behind a loopback address must run on this computer
+//!   (`loopback`).
 //!
 //! Limits: a key the upstream echoes in some other encoding (e.g. split,
 //! hex, inside a larger base64 blob) is not caught. The same holds for
@@ -36,6 +41,8 @@
 //! or body is not recognized. The e-mail check is a simple pattern.
 
 pub mod handoff;
+mod loopback;
+mod model_hosts;
 pub mod net;
 
 use crate::db::{Database, GrantOutcome};
@@ -108,9 +115,17 @@ fn header_ok(name: &str) -> bool {
         || lower.starts_with("proxy-"))
 }
 
+/// Does the entry let a request reach a model provider's API?
+fn reaches_a_provider(e: &EgressManifestEntry) -> bool {
+    e.allowed_path_prefixes.iter().any(|p| model_hosts::reaches_model_api(&e.host, p))
+}
+
 /// Check an entry. `gateway_port` is refused for loopback hosts.
 pub fn validate_entry(e: &EgressManifestEntry, gateway_port: u16) -> R<()> {
-    if !name_ok(&e.id, 64, &[]) {
+    if reaches_a_provider(e) {
+        return Err(bad(model_hosts::REFUSAL));
+    }
+    if!name_ok(&e.id, 64, &[]) {
         return Err(bad("id must be 1-64 characters: lowercase letters, digits, '-', '_', '.'."));
     }
     // host[:port] exactly, lowercase, nothing else.
@@ -358,6 +373,10 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
             return Err(deny(StatusCode::FORBIDDEN, "This agent is not listed in the manifest entry.".into()));
         }
     }
+    // Entries registered earlier are judged on every use.
+    if reaches_a_provider(&entry) {
+        return Err(deny(StatusCode::FORBIDDEN, model_hosts::REFUSAL.into()));
+    }
     if validate_entry(&entry, env.gateway_port).is_err() {
         return Err(deny(StatusCode::FORBIDDEN, "The stored manifest entry is not valid; register it again.".into()));
     }
@@ -437,6 +456,20 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
 
     if !entry.vault_secret_ref.starts_with(SECRET_PREFIX) {
         return Err(deny(StatusCode::FORBIDDEN, "The manifest key name is not an egress key.".into()));
+    }
+    // Keep this directly before the send.
+    if loopback {
+        let origin = format!("{}://{}", c.url.scheme(), c.host_port);
+        loopback::check(&loopback::Request {
+            origin: &origin,
+            path: &c.path,
+            method: &req.method,
+            body: req.body.as_deref(),
+            content_type,
+            local_only,
+        })
+        .await
+        .map_err(|msg| deny(StatusCode::FORBIDDEN, msg))?;
     }
     let secret = match (env.secret)(&entry.vault_secret_ref) {
         Some(s) if s.len() >= MIN_SECRET_LEN => s,
@@ -541,7 +574,13 @@ async fn list_handler(_o: OwnerOnly, State(state): State<crate::api::AppState>) 
         Ok(entries) => {
             let rows: Vec<Value> = entries
                 .iter()
-                .map(|e| json!({ "entry": e, "manifest_sha256": manifest_hash(e), "key_stored": state.vault.get_key(&e.vault_secret_ref).is_some() }))
+                .map(|e| {
+                    let mut row = json!({ "entry": e, "manifest_sha256": manifest_hash(e), "key_stored": state.vault.get_key(&e.vault_secret_ref).is_some() });
+                    if reaches_a_provider(e) {
+                        row["note"] = json!("This address belongs to an AI model provider, so this entry isn't used any more. Add it under providers instead.");
+                    }
+                    row
+                })
                 .collect();
             Json(json!({ "entries": rows })).into_response()
         }

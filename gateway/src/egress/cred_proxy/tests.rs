@@ -872,3 +872,5 @@ async fn handoff_lists_files_without_credentials_memory_or_links() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("outside the gateway workspace"), "{body}");
 }
+
+mod model_rules;
