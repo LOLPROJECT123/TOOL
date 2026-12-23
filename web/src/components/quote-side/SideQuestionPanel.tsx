@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { problemText } from '../../mobile/shell/reach.ts';
 import { Sheet } from '../../mobile/shell/Sheet.tsx';
 import {
@@ -9,14 +9,14 @@ import {
   btwModelKey,
   canPersistBtwHistory,
   isLocalBtwModel,
+  isPaidBtwAllowed,
   isRequestCurrent,
   sanitizeQuoteText,
 } from './logic.ts';
 import type { BtwItem, BtwModel, EphemeralAskResult, QuoteItem } from './types.ts';
 import './quote-side.css';
 
-const EPHEMERAL_NO_HANDLER_MESSAGE =
-  "Side questions in a temporary chat aren't saved and need a temporary-chat model handler.";
+const EPHEMERAL_NO_HANDLER_MESSAGE = "Side questions aren't available in this temporary chat.";
 
 export interface SideQuestionPanelProps {
   sessionId: string;
@@ -53,11 +53,13 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
   ephemeral = false,
   onAskEphemeral,
 }) => {
+  const [contextKey, setContextKey] = useState(`${sessionId}::${String(ephemeral)}`);
   const [draft, setDraft] = useState(initialQuestion);
   const [prevInitialQuote, setPrevInitialQuote] = useState(initialQuote);
   const [anchorQuote, setAnchorQuote] = useState<QuoteItem | null>(initialQuote);
   const [editingQuote, setEditingQuote] = useState(false);
   const [quoteDraft, setQuoteDraft] = useState(initialQuote?.text ?? '');
+  const [quoteError, setQuoteError] = useState<string | null>(null);
   const [choice, setChoice] = useState('');
   const [costQuote, setCostQuote] = useState<{ requestKey: string; key: string; label: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -66,14 +68,10 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
   const [limit, setLimit] = useState(20);
   const [shownCitationsId, setShownCitationsId] = useState<string | null>(null);
 
-  if (prevInitialQuote !== initialQuote) {
-    setPrevInitialQuote(initialQuote);
-    setAnchorQuote(initialQuote);
-    setQuoteDraft(initialQuote?.text ?? '');
-    setEditingQuote(false);
-  }
-
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const quoteTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const editQuoteBtnRef = useRef<HTMLButtonElement>(null);
+  const restoreQuoteFocusRef = useRef(false);
   const activeRef = useRef(true);
   const askSeqRef = useRef(0);
   const historySeqRef = useRef(0);
@@ -82,26 +80,120 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
   const historyAbortRef = useRef<AbortController | null>(null);
   const quoteAbortRef = useRef<AbortController | null>(null);
 
+  const nextContextKey = `${sessionId}::${String(ephemeral)}`;
+  if (contextKey !== nextContextKey) {
+    setContextKey(nextContextKey);
+    setItems([]);
+    setBusy(false);
+    setError(null);
+    setCostQuote(null);
+    setChoice('');
+    setShownCitationsId(null);
+    setEditingQuote(false);
+    setQuoteError(null);
+  }
+
+  if (prevInitialQuote !== initialQuote) {
+    setPrevInitialQuote(initialQuote);
+    setAnchorQuote(initialQuote);
+    setQuoteDraft(initialQuote?.text ?? '');
+    setEditingQuote(false);
+    setQuoteError(null);
+  }
+
+  const paidAllowed = isPaidBtwAllowed(ephemeral, privacyClass);
+  if (!paidAllowed && choice !== '') {
+    setChoice('');
+  }
+
   const canPersist = canPersistBtwHistory(ephemeral, sessionId);
   const paidModels = models.filter((m) => !isLocalBtwModel(m) && m.provider !== 'local_builtin');
-  const paid = paidModels.find((m) => btwModelKey(m) === choice);
-  const quoteRequestKey = `${sessionId}|${privacyClass}|${choice}|${draft}|${anchorQuote?.text ?? ''}`;
+  const paid = paidAllowed ? paidModels.find((m) => btwModelKey(m) === choice) : undefined;
+  const fullQuestion = buildBtwQuestionWithQuote(draft, anchorQuote, MAX_BTW_QUESTION);
+  const quoteRequestKey = JSON.stringify([
+    sessionId,
+    privacyClass,
+    choice,
+    paid?.endpoint ?? '',
+    fullQuestion,
+  ]);
   const activeCostQuote =
     paid && costQuote?.requestKey === quoteRequestKey ? costQuote : null;
 
+  const invalidateRequests = useCallback(() => {
+    askSeqRef.current++;
+    historySeqRef.current++;
+    quoteSeqRef.current++;
+    askAbortRef.current?.abort();
+    historyAbortRef.current?.abort();
+    quoteAbortRef.current?.abort();
+  }, []);
+
+  const wipeEphemeralState = useCallback(() => {
+    setDraft('');
+    setAnchorQuote(null);
+    setQuoteDraft('');
+    setEditingQuote(false);
+    setQuoteError(null);
+    setError(null);
+    setItems([]);
+    setCostQuote(null);
+    setChoice('');
+    setShownCitationsId(null);
+    setBusy(false);
+  }, []);
+
+  // Invalidate all in-flight requests whenever sessionId or ephemeral changes.
+  useEffect(() => {
+    return () => {
+      invalidateRequests();
+    };
+  }, [sessionId, ephemeral, invalidateRequests]);
+
+  // Mount/unmount focus management (panel mode) and request teardown.
   useEffect(() => {
     activeRef.current = true;
+    const before = mode === 'panel' ? (document.activeElement as HTMLElement | null) : null;
     inputRef.current?.focus();
     return () => {
       activeRef.current = false;
-      askAbortRef.current?.abort();
-      historyAbortRef.current?.abort();
-      quoteAbortRef.current?.abort();
-      if (ephemeral) {
-        setItems([]);
+      invalidateRequests();
+      if (mode === 'panel') {
+        before?.focus?.();
       }
     };
-  }, [ephemeral]);
+  }, [mode, invalidateRequests]);
+
+  // Clear temporary-chat data on bfcache navigation (pagehide / persisted pageshow).
+  useEffect(() => {
+    if (!ephemeral) return;
+    const onPageHide = () => {
+      invalidateRequests();
+      wipeEphemeralState();
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        invalidateRequests();
+        wipeEphemeralState();
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [ephemeral, invalidateRequests, wipeEphemeralState]);
+
+  // Focus edit textarea on open and return focus to Edit button on Save/Cancel.
+  useEffect(() => {
+    if (editingQuote) {
+      quoteTextareaRef.current?.focus();
+    } else if (restoreQuoteFocusRef.current) {
+      restoreQuoteFocusRef.current = false;
+      editQuoteBtnRef.current?.focus();
+    }
+  }, [editingQuote]);
 
   // Load persisted history only for non-ephemeral chats with a sessionId.
   useEffect(() => {
@@ -152,14 +244,13 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
       : {}),
   });
 
-  // Fetch cost quote before enabling paid Ask (non-ephemeral only).
+  // Fetch cost quote before enabling paid Ask (non-ephemeral + api_ok only).
   useEffect(() => {
     quoteAbortRef.current?.abort();
     const seq = ++quoteSeqRef.current;
 
-    if (!paid || !canPersist) return;
+    if (!paid || !paidAllowed || !canPersist) return;
 
-    const fullQuestion = buildBtwQuestionWithQuote(draft, anchorQuote, MAX_BTW_QUESTION);
     const timer = window.setTimeout(() => {
       const controller = new AbortController();
       quoteAbortRef.current = controller;
@@ -197,11 +288,11 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
       quoteAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [quoteRequestKey, canPersist]);
+  }, [quoteRequestKey, paidAllowed, canPersist]);
 
   const ask = async (rawQuestion: string, picked: BtwModel | undefined) => {
     const trimmed = rawQuestion.trim();
-    if (!trimmed || busy) return;
+    if (!trimmed || busy || editingQuote) return;
 
     if (ephemeral) {
       if (!onAskEphemeral) {
@@ -222,11 +313,11 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
           note: 'Temporary chat answer is not backed by recorded chat history.',
           unknown_citations: [],
           snapshot: [],
-          provider: 'temporary',
           model: result.model ?? current.model_id,
-          residency: 'Local',
-          cost_usd: 0,
-          cost_source: 'temporary_chat',
+          ...(result.provider !== undefined ? { provider: result.provider } : {}),
+          ...(result.residency !== undefined ? { residency: result.residency } : {}),
+          ...(result.cost_usd !== undefined ? { cost_usd: result.cost_usd } : {}),
+          ...(result.cost_source !== undefined ? { cost_source: result.cost_source } : {}),
           saved: false,
           save_note: 'Temporary chat: nothing here is saved.',
           ephemeral: true,
@@ -295,7 +386,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
       if (controller.signal.aborted || !isRequestCurrent(seq, askSeqRef.current, activeRef.current)) {
         return;
       }
-      setError('Could not reach the gateway. The question was not answered.');
+      setError("Can't reach Harness. The question was not answered.");
     } finally {
       if (isRequestCurrent(seq, askSeqRef.current, activeRef.current)) {
         setBusy(false);
@@ -305,25 +396,50 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
 
   const canAsk =
     !busy &&
+    !editingQuote &&
     draft.trim() !== '' &&
     (ephemeral ? Boolean(onAskEphemeral) : canPersist && (!paid || activeCostQuote?.key === choice));
+
+  const cancelQuoteEdit = () => {
+    restoreQuoteFocusRef.current = true;
+    setEditingQuote(false);
+    setQuoteError(null);
+  };
 
   const saveQuoteEdit = () => {
     if (!anchorQuote) return;
     const cleaned = sanitizeQuoteText(quoteDraft, MAX_QUOTE_CHARS);
-    if (!cleaned) return;
+    if (!cleaned) {
+      setQuoteError('Excerpt cannot be empty.');
+      return;
+    }
     setAnchorQuote({ ...anchorQuote, text: cleaned, edited: true });
+    restoreQuoteFocusRef.current = true;
     setEditingQuote(false);
+    setQuoteError(null);
   };
 
   const handleClose = () => {
-    askAbortRef.current?.abort();
-    historyAbortRef.current?.abort();
-    quoteAbortRef.current?.abort();
+    invalidateRequests();
     if (ephemeral) {
-      setItems([]);
+      wipeEphemeralState();
     }
     onClose();
+  };
+
+  const renderItemMeta = (item: BtwItem) => {
+    const parts: string[] = [];
+    const modelLabel = [item.provider, item.model].filter(Boolean).join(' ');
+    if (modelLabel) parts.push(modelLabel);
+    if (item.residency) parts.push(item.residency);
+    if (typeof item.cost_usd === 'number') {
+      const source = item.cost_source ? ` (${item.cost_source.replaceAll('_', ' ')})` : '';
+      parts.push(`$${item.cost_usd.toFixed(5)}${source}`);
+    } else if (item.cost_source) {
+      parts.push(item.cost_source.replaceAll('_', ' '));
+    }
+    if (parts.length === 0) return null;
+    return <p className="qs-panel-note">{parts.join(' · ')}</p>;
   };
 
   const bodyContent = (
@@ -357,7 +473,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
       )}
 
       {anchorQuote && (
-        <div className="qs-quote-card" aria-label="Selected excerpt">
+        <section className="qs-quote-card" aria-label="Selected excerpt">
           <div className="qs-panel-head">
             <div className="qs-row">
               {onJumpToSource ? (
@@ -377,10 +493,12 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
             <div className="qs-row">
               {!editingQuote && (
                 <button
+                  ref={editQuoteBtnRef}
                   type="button"
                   className="qs-btn"
                   onClick={() => {
                     setQuoteDraft(anchorQuote.text);
+                    setQuoteError(null);
                     setEditingQuote(true);
                   }}
                 >
@@ -390,9 +508,9 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
               <button
                 type="button"
                 className="qs-btn"
-                aria-label="Clear selected excerpt"
                 onClick={() => {
                   setEditingQuote(false);
+                  setQuoteError(null);
                   setAnchorQuote(null);
                 }}
               >
@@ -404,18 +522,37 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
           {editingQuote ? (
             <div>
               <textarea
+                ref={quoteTextareaRef}
                 className="qs-textarea"
                 aria-label="Edit selected excerpt"
                 maxLength={MAX_QUOTE_CHARS}
                 rows={3}
+                autoComplete={ephemeral ? 'off' : undefined}
+                autoCorrect={ephemeral ? 'off' : undefined}
+                spellCheck={ephemeral ? false : undefined}
                 value={quoteDraft}
-                onChange={(e) => setQuoteDraft(e.target.value)}
+                onChange={(e) => {
+                  setQuoteDraft(e.target.value);
+                  if (quoteError) setQuoteError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancelQuoteEdit();
+                  }
+                }}
               />
+              {quoteError && (
+                <p className="qs-error" role="alert">
+                  {quoteError}
+                </p>
+              )}
               <div className="qs-row" style={{ marginTop: '0.375rem' }}>
                 <button type="button" className="qs-btn qs-btn-primary" onClick={saveQuoteEdit}>
                   Save excerpt
                 </button>
-                <button type="button" className="qs-btn" onClick={() => setEditingQuote(false)}>
+                <button type="button" className="qs-btn" onClick={cancelQuoteEdit}>
                   Cancel
                 </button>
               </div>
@@ -423,7 +560,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
           ) : (
             <p className="qs-quote-card-text">{anchorQuote.text}</p>
           )}
-        </div>
+        </section>
       )}
 
       <textarea
@@ -433,6 +570,9 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
         placeholder="Ask about this selection or chat"
         maxLength={MAX_BTW_QUESTION}
         rows={2}
+        autoComplete={ephemeral ? 'off' : undefined}
+        autoCorrect={ephemeral ? 'off' : undefined}
+        spellCheck={ephemeral ? false : undefined}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
@@ -461,7 +601,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
               <option
                 key={btwModelKey(m)}
                 value={btwModelKey(m)}
-                disabled={privacyClass === 'local_only'}
+                disabled={!paidAllowed}
               >
                 Paid: {m.label}
               </option>
@@ -501,10 +641,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
             </p>
           )}
           {item.saved === false && item.save_note && <p className="qs-warn">{item.save_note}</p>}
-          <p className="qs-panel-note">
-            {item.provider} {item.model} · {item.residency} · ${item.cost_usd.toFixed(5)} (
-            {item.cost_source.replaceAll('_', ' ')})
-          </p>
+          {renderItemMeta(item)}
           <div className="qs-row">
             {item.snapshot.length > 0 && (
               <button
@@ -520,7 +657,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
               type="button"
               className="qs-btn"
               onClick={() =>
-                onPromoteToMain(buildPromoteText('answer', item, anchorQuote), anchorQuote)
+                onPromoteToMain(buildPromoteText('answer', item, null), null)
               }
             >
               Add answer to composer

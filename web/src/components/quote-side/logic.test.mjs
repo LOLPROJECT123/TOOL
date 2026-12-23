@@ -9,11 +9,14 @@ import {
   buildPromoteText,
   canPersistBtwHistory,
   clampToolbarPosition,
+  codePointLength,
   formatPromptWithQuotes,
+  isPaidBtwAllowed,
   isRequestCurrent,
   parseQuoteShortcut,
   removeQuote,
   sanitizeQuoteText,
+  sliceCodePoints,
   updateQuoteText,
 } from './logic.ts';
 
@@ -190,4 +193,52 @@ test('isRequestCurrent guards stale and inactive responses', () => {
   assert.equal(isRequestCurrent(3, 3, true), true);
   assert.equal(isRequestCurrent(2, 3, true), false);
   assert.equal(isRequestCurrent(3, 3, false), false);
+});
+
+test('codePointLength / sliceCodePoints handle emoji and skip lone surrogates', () => {
+  const emoji = 'A😀B🚀C';
+  assert.equal(codePointLength(emoji), 5);
+  assert.equal(sliceCodePoints(emoji, 2), 'A😀');
+  assert.equal(sliceCodePoints(emoji, 4), 'A😀B🚀');
+
+  // Lone high and low surrogates are dropped cleanly.
+  const withLone = `ok\uD83D!\uDE00end`;
+  assert.equal(codePointLength(withLone), 6);
+  assert.equal(sliceCodePoints(withLone, 10), 'ok!end');
+});
+
+test('sanitizeQuoteText strips C1 controls, Hangul fillers, and keeps emoji intact', () => {
+  const dirty = 'Hi\u0085\u009B\u115F\u1160\u3164\uFFA0\u034F\u17B4\u180E\u2028\uFFF9\u{1D173}😀!';
+  assert.equal(sanitizeQuoteText(dirty), 'Hi😀!');
+
+  const emojiOverflow = '😀'.repeat(MAX_QUOTE_CHARS + 50);
+  const sanitized = sanitizeQuoteText(emojiOverflow);
+  assert.equal(codePointLength(sanitized), MAX_QUOTE_CHARS);
+  assert.equal(/[\uD800-\uDFFF]/.test(sanitized.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false);
+});
+
+test('buildBtwQuestionWithQuote enforces <= 2000 Unicode codepoints with emoji without lone surrogates', () => {
+  const emojiQuote = {
+    messageLabel: 'Assistant reply 9',
+    text: '😀'.repeat(2500),
+  };
+  const question = 'What happened?';
+  const combined = buildBtwQuestionWithQuote(question, emojiQuote);
+  assert.ok(codePointLength(combined) <= MAX_BTW_QUESTION);
+  assert.ok(combined.endsWith(question));
+  assert.equal(/[\uD800-\uDFFF]/.test(combined.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false);
+});
+
+test('parseQuoteShortcut rejects Ctrl+Meta pressed simultaneously', () => {
+  assert.equal(parseQuoteShortcut({ key: 'l', ctrlKey: true, metaKey: true }), null);
+  assert.equal(parseQuoteShortcut({ key: 'e', ctrlKey: true, metaKey: true }), null);
+});
+
+test('isPaidBtwAllowed fails closed unless non-ephemeral and api_ok', () => {
+  assert.equal(isPaidBtwAllowed(false, 'api_ok'), true);
+  assert.equal(isPaidBtwAllowed(true, 'api_ok'), false);
+  assert.equal(isPaidBtwAllowed(false, 'local_only'), false);
+  assert.equal(isPaidBtwAllowed(false, 'unknown'), false);
+  assert.equal(isPaidBtwAllowed(false, ''), false);
+  assert.equal(isPaidBtwAllowed(false, null), false);
 });

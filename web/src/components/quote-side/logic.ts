@@ -25,44 +25,134 @@ export const LOCAL_ENGINES = [
   'magnitude',
 ] as const;
 
-// Characters that hide, reorder, or spoof text (matches gateway hides_text).
-// Applied AFTER capping length so work is strictly bounded.
-const HIDDEN_TEXT_RE =
-  /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u{E0000}-\u{E0FFF}]/gu;
+/**
+ * Whether a Unicode scalar value hides, reorders, or spoofs text (matches
+ * gateway `hides_text`) or is a non-newline/tab control character.
+ */
+function isHiddenOrControlCodePoint(cp: number): boolean {
+  // ASCII C0 controls (except \t=9, \n=10, \r=13), DEL (0x7F), and C1 controls (0x80..0x9F).
+  if ((cp <= 0x1f && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) || (cp >= 0x7f && cp <= 0x9f)) {
+    return true;
+  }
+  return (
+    cp === 0x00ad || // soft hyphen
+    cp === 0x034f || // combining grapheme joiner
+    cp === 0x061c || // Arabic letter mark
+    cp === 0x115f || // Hangul choseong filler
+    cp === 0x1160 || // Hangul jungseong filler
+    cp === 0x17b4 || // Khmer vowel inherent Aq
+    cp === 0x17b5 || // Khmer vowel inherent Aa
+    (cp >= 0x180b && cp <= 0x180f) || // Mongolian free variation selectors / vowel sep
+    (cp >= 0x200b && cp <= 0x200f) || // zero-width & directional marks
+    (cp >= 0x2028 && cp <= 0x202e) || // line/paragraph separators & bidi overrides
+    (cp >= 0x2060 && cp <= 0x206f) || // word joiner, invisible ops, bidi isolates
+    cp === 0x3164 || // Hangul filler
+    cp === 0xfeff || // BOM / ZWNBSP
+    cp === 0xffa0 || // halfwidth Hangul filler
+    (cp >= 0xfff9 && cp <= 0xfffc) || // interlinear annotation / object replacement
+    (cp >= 0x1d173 && cp <= 0x1d17a) || // musical symbol formatting
+    (cp >= 0xe0000 && cp <= 0xe0fff) // Unicode tags
+  );
+}
 
-function stripControlChars(input: string): string {
-  let out = '';
+/**
+ * Count Unicode scalar values (codepoints), skipping lone UTF-16 surrogates.
+ * Matches Rust `str::chars().count()`.
+ */
+export function codePointLength(input: string): number {
+  let count = 0;
   for (let i = 0; i < input.length; i++) {
     const code = input.charCodeAt(i);
-    // Strip ASCII C0 controls (except \t=9, \n=10, \r=13) and DEL (127).
-    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        count++;
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    count++;
+  }
+  return count;
+}
+
+/**
+ * Slice a string to at most `maxCodePoints` valid Unicode scalar values,
+ * never splitting a surrogate pair and skipping lone surrogates.
+ */
+export function sliceCodePoints(input: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0) return '';
+  let out = '';
+  let count = 0;
+  for (let i = 0; i < input.length && count < maxCodePoints; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += input.slice(i, i + 2);
+        count++;
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
       continue;
     }
     out += input[i];
+    count++;
+  }
+  return out;
+}
+
+function stripHiddenAndControl(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        if (!isHiddenOrControlCodePoint(cp)) {
+          out += input.slice(i, i + 2);
+        }
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    if (!isHiddenOrControlCodePoint(code)) {
+      out += input[i];
+    }
   }
   return out;
 }
 
 /**
- * Trim and cap quote length FIRST, then strip hidden/bidi/Unicode-tag and
- * non-newline/tab control characters. Returns '' if nothing remains.
+ * Trim and cap quote length FIRST (by Unicode codepoints, never splitting
+ * surrogate pairs), then strip hidden/bidi/Unicode-tag/filler and control
+ * characters. Returns '' if nothing remains.
  */
 export function sanitizeQuoteText(raw: string, maxChars = MAX_QUOTE_CHARS): string {
   if (typeof raw !== 'string' || maxChars <= 0) return '';
-  const bounded = raw.trim().slice(0, maxChars);
+  const bounded = sliceCodePoints(raw.trim(), maxChars);
   if (!bounded) return '';
-  const cleaned = stripControlChars(bounded.replace(HIDDEN_TEXT_RE, ''));
-  return cleaned.trim();
+  return stripHiddenAndControl(bounded).trim();
 }
 
 /**
  * Parse Quote (`Ctrl+L` / `Cmd+L`) and Side Question (`Ctrl+E` / `Cmd+E`).
- * Ignores events with Alt, Shift, or active IME composition.
+ * Requires exactly one of Ctrl or Meta (not both), and ignores events with
+ * Alt, Shift, or active IME composition.
  */
 export function parseQuoteShortcut(event: KeyboardShortcutLike): QuoteShortcutAction | null {
   if (event.isComposing) return null;
   if (event.altKey || event.shiftKey) return null;
-  const hasPrimaryModifier = Boolean(event.ctrlKey || event.metaKey);
+  const hasPrimaryModifier = Boolean(event.ctrlKey) !== Boolean(event.metaKey);
   if (!hasPrimaryModifier) return null;
   const key = event.key.toLowerCase();
   if (key === 'l') return 'quote';
@@ -183,25 +273,28 @@ export function buildBtwQuestionWithQuote(
 ): string {
   const cleanQuestion = question.trim();
   if (!cleanQuestion) return '';
-  if (!quote) return cleanQuestion.slice(0, maxChars);
+  if (!quote) return sliceCodePoints(cleanQuestion, maxChars);
 
   const cleanQuote = sanitizeQuoteText(quote.text, maxChars);
-  if (!cleanQuote) return cleanQuestion.slice(0, maxChars);
+  if (!cleanQuote) return sliceCodePoints(cleanQuestion, maxChars);
 
   const label = sanitizeQuoteText(quote.messageLabel || 'chat message', 120) || 'chat message';
   const header = `Excerpt from ${label}:\n"""\n`;
   const footer = `\n"""\n\nQuestion: `;
-  const overhead = header.length + footer.length;
+  const overhead = codePointLength(header) + codePointLength(footer);
 
   // If the question alone leaves no room for the excerpt, keep the question intact.
-  const availableForQuote = maxChars - overhead - cleanQuestion.length;
+  const availableForQuote = maxChars - overhead - codePointLength(cleanQuestion);
   if (availableForQuote <= 0) {
-    return cleanQuestion.slice(0, maxChars);
+    return sliceCodePoints(cleanQuestion, maxChars);
   }
 
   let excerpt = cleanQuote;
-  if (excerpt.length > availableForQuote) {
-    excerpt = availableForQuote > 1 ? `${excerpt.slice(0, availableForQuote - 1)}…` : excerpt.slice(0, availableForQuote);
+  if (codePointLength(excerpt) > availableForQuote) {
+    excerpt =
+      availableForQuote > 1
+        ? `${sliceCodePoints(excerpt, availableForQuote - 1)}…`
+        : sliceCodePoints(excerpt, availableForQuote);
   }
 
   return `${header}${excerpt}${footer}${cleanQuestion}`;
@@ -217,7 +310,7 @@ export function buildPromoteText(
   quote?: Pick<QuoteItem, 'messageLabel' | 'text'> | null,
 ): string {
   const mark = item.backed ? '' : ' (not backed by recorded data)';
-  const answer = item.answer.slice(0, 1500);
+  const answer = sliceCodePoints(item.answer, 1500);
   const answerBlock = `Side question: ${item.question}\nAnswer (${item.model}${mark}): ${answer}`;
 
   if (mode === 'quote_and_answer' && quote) {
@@ -246,6 +339,17 @@ export function canPersistBtwHistory(
   if (ephemeral) return false;
   if (!sessionId || !sessionId.trim()) return false;
   return true;
+}
+
+/**
+ * Fail-closed check: paid/third-party side-question models are allowed only in
+ * non-ephemeral chats whose effective privacy class is explicitly `'api_ok'`.
+ */
+export function isPaidBtwAllowed(
+  ephemeral: boolean,
+  privacyClass: string | null | undefined,
+): boolean {
+  return !ephemeral && privacyClass === 'api_ok';
 }
 
 /**

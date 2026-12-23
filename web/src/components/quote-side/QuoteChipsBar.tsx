@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MAX_QUOTE_CHARS, sanitizeQuoteText } from './logic.ts';
 import type { QuoteItem } from './types.ts';
 import './quote-side.css';
@@ -21,16 +21,49 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const restoreFocusIdRef = useRef<string | null>(null);
+
+  // If the edited quote was removed externally, clear editing state cleanly.
+  const activeEditingQuote = editingId ? quotes.find((q) => q.id === editingId) ?? null : null;
+  if (editingId !== null && !activeEditingQuote) {
+    setEditingId(null);
+    setDraft('');
+    setEditError(null);
+  }
+
+  useEffect(() => {
+    if (editingId) {
+      textareaRef.current?.focus();
+    } else if (restoreFocusIdRef.current) {
+      const targetId = restoreFocusIdRef.current;
+      restoreFocusIdRef.current = null;
+      editBtnRefs.current.get(targetId)?.focus();
+    }
+  }, [editingId]);
 
   if (quotes.length === 0) return null;
 
+  const commitDirtyBeforeSwitch = () => {
+    if (!activeEditingQuote) return;
+    const cleaned = sanitizeQuoteText(draft, MAX_QUOTE_CHARS);
+    if (cleaned && cleaned !== activeEditingQuote.text) {
+      onUpdateQuote(activeEditingQuote.id, cleaned);
+    }
+  };
+
   const startEdit = (quote: QuoteItem) => {
+    if (activeEditingQuote && activeEditingQuote.id !== quote.id) {
+      commitDirtyBeforeSwitch();
+    }
     setEditingId(quote.id);
     setDraft(quote.text);
     setEditError(null);
   };
 
-  const cancelEdit = () => {
+  const cancelEdit = (restoreId?: string) => {
+    if (restoreId) restoreFocusIdRef.current = restoreId;
     setEditingId(null);
     setDraft('');
     setEditError(null);
@@ -43,7 +76,7 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
       return;
     }
     onUpdateQuote(quote.id, cleaned);
-    cancelEdit();
+    cancelEdit(quote.id);
   };
 
   return (
@@ -56,7 +89,6 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
           <button
             type="button"
             className="qs-btn"
-            aria-label="Clear all quotes"
             onClick={() => {
               cancelEdit();
               onClearAll();
@@ -86,6 +118,13 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
                 <div className="qs-chip-controls">
                   {!isEditing && (
                     <button
+                      ref={(el) => {
+                        if (el) {
+                          editBtnRefs.current.set(quote.id, el);
+                        } else {
+                          editBtnRefs.current.delete(quote.id);
+                        }
+                      }}
                       type="button"
                       className="qs-btn"
                       aria-label={`Edit quote from ${quote.messageLabel}`}
@@ -111,6 +150,7 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
               {isEditing ? (
                 <div>
                   <textarea
+                    ref={textareaRef}
                     className="qs-textarea"
                     aria-label={`Edit quote text from ${quote.messageLabel}`}
                     maxLength={MAX_QUOTE_CHARS}
@@ -123,7 +163,8 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {
                         e.preventDefault();
-                        cancelEdit();
+                        e.stopPropagation();
+                        cancelEdit(quote.id);
                       }
                     }}
                   />
@@ -140,7 +181,11 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
                     >
                       Save
                     </button>
-                    <button type="button" className="qs-btn" onClick={cancelEdit}>
+                    <button
+                      type="button"
+                      className="qs-btn"
+                      onClick={() => cancelEdit(quote.id)}
+                    >
                       Cancel
                     </button>
                   </div>

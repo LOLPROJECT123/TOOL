@@ -68,11 +68,11 @@ export interface BtwItem {
   note: string | null;
   unknown_citations: string[];
   snapshot: BtwPiece[];
-  provider: string;
+  provider?: string;
   model: string;
-  residency: string;
-  cost_usd: number;
-  cost_source: string;
+  residency?: string;
+  cost_usd?: number;
+  cost_source?: string;
   saved?: boolean;
   save_note?: string | null;
   ephemeral?: boolean;
@@ -89,6 +89,10 @@ export interface BtwModel {
 export interface EphemeralAskResult {
   answer: string;
   model?: string;
+  provider?: string;
+  residency?: string;
+  cost_usd?: number;
+  cost_source?: string;
 }
 
 export interface KeyboardShortcutLike {

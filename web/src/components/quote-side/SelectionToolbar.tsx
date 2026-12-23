@@ -14,7 +14,14 @@ function isMacPlatform(): boolean {
 function isEditableElement(node: Node | null): boolean {
   const el = node instanceof HTMLElement ? node : node?.parentElement ?? null;
   if (!el) return false;
-  return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
+  return (
+    el.isContentEditable ||
+    Boolean(el.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))
+  );
+}
+
+function signatureOf(snapshot: SelectionSnapshot): string {
+  return `${snapshot.messageId}::${snapshot.text}`;
 }
 
 function findMessageElement(node: Node | null, container: HTMLElement): HTMLElement | null {
@@ -31,6 +38,8 @@ function parseAuthor(raw: string | undefined): QuoteAuthor {
 }
 
 function readSelectionSnapshot(container: HTMLElement): SelectionSnapshot | null {
+  if (isEditableElement(document.activeElement)) return null;
+
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
 
@@ -87,12 +96,17 @@ export function useMessageSelection(
 ) {
   const [selection, setSelection] = useState<SelectionSnapshot | null>(null);
   const selectionRef = useRef<SelectionSnapshot | null>(null);
+  const dismissedSigRef = useRef<string | null>(null);
 
   useEffect(() => {
     selectionRef.current = disabled ? null : selection;
   }, [disabled, selection]);
 
   const clearSelection = useCallback(() => {
+    const current = selectionRef.current;
+    if (current) {
+      dismissedSigRef.current = signatureOf(current);
+    }
     setSelection(null);
   }, []);
 
@@ -101,20 +115,44 @@ export function useMessageSelection(
       return;
     }
 
-    const update = () => {
+    const update = (event?: Event) => {
       const container = containerRef.current;
       if (!container) {
         setSelection(null);
         return;
       }
-      setSelection(readSelectionSnapshot(container));
+      const next = readSelectionSnapshot(container);
+      if (!next) {
+        if (event?.type === 'selectionchange') {
+          dismissedSigRef.current = null;
+        }
+        setSelection(null);
+        return;
+      }
+      const nextSig = signatureOf(next);
+      if (dismissedSigRef.current !== null) {
+        if (nextSig === dismissedSigRef.current) {
+          return;
+        }
+        if (event?.type === 'selectionchange') {
+          dismissedSigRef.current = null;
+        } else {
+          return;
+        }
+      }
+      setSelection(next);
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isEditableElement(e.target as Node | null) || isEditableElement(document.activeElement)) {
+        return;
+      }
+
       const current = selectionRef.current;
       if (!current) return;
 
       if (e.key === 'Escape') {
+        dismissedSigRef.current = signatureOf(current);
         setSelection(null);
         return;
       }
@@ -124,6 +162,7 @@ export function useMessageSelection(
 
       // Only handle shortcuts while a non-empty message selection is active.
       e.preventDefault();
+      dismissedSigRef.current = signatureOf(current);
       if (action === 'quote') {
         onQuote(current);
       } else {
@@ -137,6 +176,7 @@ export function useMessageSelection(
     document.addEventListener('keyup', update);
     document.addEventListener('keydown', handleKeyDown);
     window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
 
     return () => {
       document.removeEventListener('selectionchange', update);
@@ -144,6 +184,7 @@ export function useMessageSelection(
       document.removeEventListener('keyup', update);
       document.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
     };
   }, [containerRef, disabled, onQuote, onSideQuestion]);
 
@@ -196,6 +237,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
   const handleToolbarKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       onDismiss();
       return;
     }
