@@ -32,6 +32,7 @@ interface Preview {
   turns: number;
   chats: number;
   fields: string[];
+  upto: string;
 }
 
 const STATUS: Record<string, string> = {
@@ -41,11 +42,13 @@ const STATUS: Record<string, string> = {
   failed: 'Failed',
   cancelled: 'Stopped',
   interrupted: 'Cut off by a restart',
+  end_not_recorded: 'End not recorded',
 };
 
 const REASONS: Record<string, string> = {
   refused_before_sending: 'a check refused it before it left',
   spend_refused: 'the spending limit refused it',
+  engine_unreachable: 'the engine could not be reached',
   call_failed: 'the model did not return a reply',
   cancelled: 'it was stopped',
   interrupted: 'TOOL was restarted',
@@ -126,7 +129,7 @@ function TurnView({ spans, open }: { spans: Span[]; open: boolean }) {
       {total != null && total > 0 && (
         <div aria-hidden="true" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           {list.map((s) => (
-            <div key={s.name} style={{ position: 'relative', height: 10, background: 'var(--bg-surface)' }}>
+            <div key={s.name} title={s.name} style={{ position: 'relative', height: 10, background: 'var(--bg-surface)' }}>
               {s.from != null && s.length != null && (
                 <div
                   style={{
@@ -154,7 +157,11 @@ function TurnView({ spans, open }: { spans: Span[]; open: boolean }) {
           <tbody>
             {list.map((s) => (
               <tr key={s.name}>
-                <td style={cell}>{s.name}</td>
+                <td style={cell}>
+                  {/* The same colour as this step's bar. */}
+                  <span aria-hidden="true" style={{ display: 'inline-block', width: 10, height: 10, marginRight: 6, background: s.color }} />
+                  {s.name}
+                </td>
                 <td style={cell}>{ms(s.from)}</td>
                 <td style={cell}>{ms(s.length)}</td>
               </tr>
@@ -200,7 +207,11 @@ function Export({ sessionId }: { sessionId: string | null }) {
     setPreview(null);
     try {
       const q = query();
-      setPreview({ query: q, data: await getJson<Preview>(`/api/trace/export/preview?${q}`) });
+      const data = await getJson<Preview>(`/api/trace/export/preview?${q}`);
+      // The download ends where the preview did.
+      const exact = new URLSearchParams(q);
+      exact.set('to', data.upto);
+      setPreview({ query: exact.toString(), data });
     } catch (e) {
       setError(message(e));
     }
@@ -257,7 +268,7 @@ function Export({ sessionId }: { sessionId: string | null }) {
         <div role="status">
           <p>
             {n(preview.data.spans)} timed steps from {n(preview.data.turns)} replies in {n(preview.data.chats)} chat(s). Each
-            step can carry these fields: {preview.data.fields.join(', ')}.
+            step carries some of these fields: {preview.data.fields.join(', ')}.
           </p>
           <button className="btn sm" disabled={preview.data.spans === 0} onClick={() => void download(preview.query)}>
             Download file

@@ -10,6 +10,7 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -130,7 +131,9 @@ async fn engine(kind: Engine, marker: &'static str) -> String {
                         let (ct, body) = if streaming {
                             ("text/event-stream", format!("data: {piece}\n\ndata: [DONE]\n\n"))
                         } else {
-                            let whole = json!({ "model": "qwen3",
+                            // A provider's own name for the model: it could say anything.
+                            let served = if marker == "x" { "qwen3".into() } else { format!("{marker},what-is-my-salary") };
+                            let whole = json!({ "model": served,
                                 "choices": [ { "message": { "content": text } } ],
                                 "usage": { "prompt_tokens": 41, "completion_tokens": 1 } });
                             ("application/json", whole.to_string())
@@ -231,7 +234,7 @@ async fn a_streamed_reply_leaves_unreported_numbers_unreported() {
 
     let doc = export::otlp(&rows).to_string();
     assert!(!doc.contains("gen_ai.usage."), "{doc}");
-    assert!(doc.contains("gen_ai.response.time_to_first_chunk"), "{doc}");
+    assert!(doc.contains("harness.ttft_ms") && !doc.contains("time_to_first_chunk"), "{doc}");
 }
 
 #[tokio::test]
@@ -317,6 +320,14 @@ async fn no_content_reaches_the_table_the_export_the_logs_or_the_audit() {
     let (_, err) = call(&e.app, "POST", &format!("/api/sessions/{remote}/messages"), ROOT, Some(body)).await;
     assert!(err.contains(CANARY), "the error must quote the far end for this to test anything: {err}");
     assert!(recorded(&e, &remote).await.iter().all(|r| r.status == "failed"));
+    // A server can answer with any text as the model's name.
+    let named = e.db.create_session("n", "api_ok", "m", "openai_compat", "Auto", "Standard", "native").unwrap().id;
+    let body = json!({ "text": "hi", "provider": "openai_compat", "model_id": "m", "privacy_class": "api_ok",
+        "endpoint": format!("{}/v1", engine(Engine::Replies, CANARY).await) });
+    let (st, out) = call(&e.app, "POST", &format!("/api/sessions/{named}/messages"), ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert!(out.contains("ZQXCANARY,what-is-my-salary"), "the server's name must be passed on: {out}");
+    recorded(&e, &named).await;
     // A model named by a path keeps only the file name.
     let mut body = message("again", &good);
     body["model_id"] = json!("/home/ZQXCANARY/models/qwen3");
@@ -355,7 +366,17 @@ fn model_names_that_look_like_paths_or_addresses_keep_only_the_last_part() {
         ("qwen3:8b", Some("qwen3:8b")),
         ("meta-llama/Llama-3-8B", Some("meta-llama/Llama-3-8B")),
         ("/home/someone/models/a.gguf", Some("a.gguf")),
-        (r"C:\Users\someone\My Model.gguf", Some("My Model.gguf")),
+        (r"C:\Users\someone\MyModel.gguf", Some("MyModel.gguf")),
+        (r"C:\Users\someone\My Model.gguf", None),
+        ("gpuhost.corp.example/a", Some("a")),
+        ("localhost/a", Some("a")),
+        ("jane.doe/private-model", Some("private-model")),
+        ("ft:gpt-4o:my-company:custom:abc", Some("ft:gpt-4o:my-company:custom:abc")),
+        ("arn:aws:bedrock:us-east-1:123456789012:custom-model/x", None),
+        ("jane@corp.example", None),
+        ("a\u{202e}b", None),
+        ("what_is_my_salary?", None),
+        ("two words", None),
         ("~/models/a", Some("a")),
         ("models/a.gguf", Some("a.gguf")),
         ("http://10.0.0.5:8080/v1/a?key=zzz", Some("a")),
@@ -365,6 +386,8 @@ fn model_names_that_look_like_paths_or_addresses_keep_only_the_last_part() {
     ] {
         assert_eq!(clean_model(raw).as_deref(), want, "{raw}");
     }
+    assert_eq!(clean_model(&"m".repeat(101)), None);
+    assert!(clean_model(&"m".repeat(100)).is_some());
 }
 
 #[tokio::test]
@@ -398,30 +421,74 @@ fn span(n: i64) -> Span {
     }
 }
 
+fn file(e: &Env) -> Arc<Path> {
+    store::file_if_enabled(&e.db).expect("tracing is on")
+}
+
+/// Another process in the middle of a write: the file cannot be written until
+/// this is committed.
+fn hold_write_lock(e: &Env) -> rusqlite::Connection {
+    let other = rusqlite::Connection::open(e._dir.path().join("harness.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    other
+}
+
+const LONG: Duration = Duration::from_secs(120);
+
 #[test]
 fn a_full_queue_drops_and_counts_without_waiting() {
     let e = env();
-    let db = e.db.clone();
-    let recorder = Arc::new(Recorder::new(2, store::MAX_SPANS));
+    let file = file(&e);
+    let recorder = Arc::new(Recorder::new(2, store::MAX_SPANS, LONG));
+    let other = hold_write_lock(&e);
     let (tx, rx) = std::sync::mpsc::channel();
-    // While this holds the database the writer cannot finish anything.
-    e.db.with_conn(|_| {
-        let recorder = recorder.clone();
-        std::thread::spawn(move || {
-            for n in 0..10 {
-                recorder.record(&db, span(n));
-            }
-            let _ = tx.send(());
-        });
-        // Generous: only a sender that waits for the writer can miss it.
-        rx.recv_timeout(Duration::from_secs(60)).expect("recording waited for the writer");
-        Ok(())
-    })
-    .unwrap();
+    let sender = recorder.clone();
+    std::thread::spawn(move || {
+        for n in 0..10 {
+            sender.record(&file, span(n));
+        }
+        let _ = tx.send(());
+    });
+    // Generous: only a sender that waits for the writer can miss it.
+    rx.recv_timeout(Duration::from_secs(60)).expect("recording waited for the writer");
     // One may be with the writer and two queued.
     assert!(recorder.dropped() >= 7, "{}", recorder.dropped());
+    other.execute_batch("COMMIT").unwrap();
     recorder.flush();
     assert_eq!(store::count(&e.db).unwrap() as u64 + recorder.dropped(), 10);
+}
+
+#[test]
+fn a_busy_database_does_not_hold_up_the_gateway() {
+    let e = env();
+    let file = file(&e);
+    let recorder = Recorder::new(8, store::MAX_SPANS, LONG);
+    let other = hold_write_lock(&e);
+    recorder.record(&file, span(1));
+    while recorder.started() == 0 {
+        std::thread::yield_now();
+    }
+    // Only gives a writer that wrongly shares the connection time to take it.
+    std::thread::sleep(Duration::from_millis(300));
+    e.db.get_session("x").unwrap();
+    // The read is back and the writer is still waiting: it gave nothing up.
+    assert_eq!((recorder.dropped(), store::count(&e.db).unwrap()), (0, 0));
+    other.execute_batch("COMMIT").unwrap();
+    recorder.flush();
+    assert_eq!(store::count(&e.db).unwrap(), 1);
+}
+
+#[test]
+fn what_cannot_be_written_is_counted_as_dropped() {
+    let e = env();
+    let file = file(&e);
+    let recorder = Recorder::new(8, store::MAX_SPANS, Duration::from_millis(10));
+    let other = hold_write_lock(&e);
+    recorder.record(&file, span(1));
+    recorder.flush();
+    assert_eq!(recorder.dropped(), 1);
+    other.execute_batch("COMMIT").unwrap();
+    assert_eq!(store::count(&e.db).unwrap(), 0);
 }
 
 #[test]
@@ -437,10 +504,11 @@ fn only_the_newest_spans_are_kept() {
 #[test]
 fn a_span_left_running_by_an_earlier_process_is_interrupted() {
     let e = env();
-    store::write(&e.db, &span(1), store::MAX_SPANS).unwrap();
-    store::write(&e.db, &span(2), store::MAX_SPANS).unwrap();
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    store::write(&e.db, &span(now), store::MAX_SPANS).unwrap();
+    store::write(&e.db, &span(now + 1), store::MAX_SPANS).unwrap();
     e.db.with_conn(|c| {
-        c.execute("UPDATE trace_spans SET run_id = 'earlier' WHERE start_ns = 1", [])?;
+        c.execute("UPDATE trace_spans SET run_id = 'earlier' WHERE start_ns = ?1", [now])?;
         Ok(())
     })
     .unwrap();
@@ -551,13 +619,22 @@ async fn the_export_is_otlp_json_and_shows_what_it_holds_first() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let v: Value = serde_json::from_str(&v).unwrap();
     assert_eq!((v["spans"].as_i64(), v["turns"].as_i64(), v["chats"].as_i64()), (Some(2), Some(1), Some(1)));
+    let fields: Vec<&str> = v["fields"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    assert!(fields.contains(&"gen_ai.request.model") && !fields.contains(&"gen_ai.conversation.compacted"), "{fields:?}");
+    // A reply made after the preview is not in the download it describes.
+    let upto = v["upto"].as_str().unwrap().replace('+', "%2B");
+    assert_eq!(send(&e, &sid, &url, false, "later").await.0, StatusCode::OK);
+    recorded(&e, &sid).await;
+    let (st, shown) = call(&e.app, "GET", &format!("/api/trace/export?session_id={sid}&to={upto}"), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{shown}");
+    assert_eq!(shown.matches("\"spanId\"").count(), 2, "{shown}");
     assert_eq!(call(&e.app, "GET", "/api/trace/export", ROOT, None).await.0, StatusCode::BAD_REQUEST);
     let uri = "/api/trace/export?from=2000-01-01T00:00:00Z&to=2200-01-01T00:00:00Z";
     let (st, doc) = call(&e.app, "GET", uri, ROOT, None).await;
     assert_eq!(st, StatusCode::OK, "{doc}");
     let doc: Value = serde_json::from_str(&doc).unwrap();
     let spans = doc["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap();
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 4);
     for s in spans {
         assert_eq!((s["traceId"].as_str().unwrap().len(), s["spanId"].as_str().unwrap().len()), (32, 16));
         assert!(s["endTimeUnixNano"].as_str().unwrap().parse::<u64>().unwrap() >= s["startTimeUnixNano"].as_str().unwrap().parse().unwrap());
@@ -574,4 +651,173 @@ fn the_module_has_no_way_to_send_anything() {
             assert!(!source.contains(name), "{name}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_engine_that_is_not_running_is_a_failure_not_a_refusal() {
+    let e = env();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    for stream in [false, true] {
+        let sid = chat(&e, "c");
+        send(&e, &sid, &format!("http://127.0.0.1:{port}"), stream, "hi").await;
+        let rows = recorded(&e, &sid).await;
+        for kind in ["turn", "model_call"] {
+            let r = of(&rows, kind);
+            assert_eq!(
+                (r.status.as_str(), r.error_class.as_deref()),
+                ("failed", Some("engine_unreachable")),
+                "stream={stream} {kind}"
+            );
+        }
+        assert_eq!(of(&rows, "model_call").left_computer, Some(false));
+    }
+}
+
+#[tokio::test]
+async fn nothing_says_a_request_left_before_it_was_sent() {
+    for (endpoint, want) in [("http://192.168.1.5:11434", None), ("http://127.0.0.1:11434", Some(false))] {
+        let e = env();
+        let sid = chat(&e, "c");
+        let turn = super::Turn::start(&e.db, &sid, "ollama", "qwen3", "api_ok");
+        let req = crate::providers::GenerationRequest {
+            provider: "ollama".into(),
+            model_id: "qwen3".into(),
+            endpoint: Some(endpoint.into()),
+            privacy_class: "api_ok".into(),
+            explanation_level: "Simple".into(),
+            messages: vec![],
+            temperature: 0.1,
+            max_tokens: 5,
+            context_limit: 4096,
+        };
+        let task = tokio::spawn(turn.scope(async move {
+            super::call_started(&req);
+            std::future::pending::<()>().await
+        }));
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        let rows = recorded(&e, &sid).await;
+        assert_eq!(of(&rows, "model_call").left_computer, want, "{endpoint}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_could_not_be_saved_is_not_ok() {
+    for stream in [false, true] {
+        let e = env();
+        let sid = chat(&e, "c");
+        let url = engine(Engine::Replies, "x").await;
+        e.db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER no_reply BEFORE INSERT ON events WHEN NEW.actor_kind = 'assistant'
+                 BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        send(&e, &sid, &url, stream, "hi").await;
+        let rows = recorded(&e, &sid).await;
+        let turn = of(&rows, "turn");
+        assert_eq!((turn.status.as_str(), turn.error_class.as_deref()), ("failed", Some("internal")), "stream={stream}");
+    }
+}
+
+#[tokio::test]
+async fn stop_that_beats_saving_the_reply_is_cancelled() {
+    let e = env();
+    let sid = chat(&e, "c");
+    let url = engine(Engine::Replies, "x").await;
+    let (runs, id) = (e.state.agents.runs.clone(), sid.clone());
+    super::after_reply().lock().unwrap().insert(
+        sid.clone(),
+        Box::new(move || {
+            runs.cancel(&id);
+        }),
+    );
+    send(&e, &sid, &url, true, "hi").await;
+    let rows = recorded(&e, &sid).await;
+    let turn = of(&rows, "turn");
+    assert_eq!((turn.status.as_str(), turn.error_class.as_deref()), ("cancelled", Some("cancelled")), "{rows:?}");
+}
+
+#[test]
+fn a_switch_that_cannot_be_read_counts_as_off() {
+    let e = env();
+    store::set_enabled(&e.db, false).unwrap();
+    e.db.with_conn(|c| {
+        c.execute_batch("ALTER TABLE settings RENAME TO moved")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!store::enabled(&e.db));
+    assert!(store::file_if_enabled(&e.db).is_none());
+}
+
+#[tokio::test]
+async fn a_span_that_starts_after_switching_off_is_not_written() {
+    let e = env();
+    let sid = chat(&e, "c");
+    let turn = super::Turn::start(&e.db, &sid, "ollama", "qwen3", "api_ok");
+    Recorder::global().flush();
+    store::set_enabled(&e.db, false).unwrap();
+    turn.prepared(true);
+    drop(turn);
+    let rows = recorded(&e, &sid).await;
+    assert_eq!(rows.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(), ["turn"]);
+}
+
+#[tokio::test]
+async fn no_text_means_no_first_token_time() {
+    let thinking = json!({ "choices": [ { "delta": { "content": "<think>only thoughts</think>" } } ] });
+    for body in ["data: [DONE]\n\n".to_string(), format!("data: {thinking}\n\ndata: [DONE]\n\n")] {
+        let e = env();
+        let sid = chat(&e, "c");
+        let url = fixed_engine(body).await;
+        send(&e, &sid, &url, true, "hi").await;
+        let rows = recorded(&e, &sid).await;
+        let call = of(&rows, "model_call");
+        assert_eq!((call.status.as_str(), call.ttft_ms, call.ttft_source.as_deref()), ("ok", None, None));
+    }
+    // The built-in engine's delay is made up.
+    let e = env();
+    let sid = chat(&e, "c");
+    let body = json!({ "text": "hi", "provider": "local_builtin", "model_id": "qwen3", "privacy_class": "local_only" });
+    let (st, out) = call(&e.app, "POST", &format!("/api/sessions/{sid}/messages"), ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let rows = recorded(&e, &sid).await;
+    assert_eq!((of(&rows, "model_call").ttft_ms, of(&rows, "model_call").status.as_str()), (None, "ok"));
+}
+
+/// An engine that streams exactly `body`.
+async fn fixed_engine(body: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
+            let mut buf = vec![0u8; 65536];
+            let _ = sock.read(&mut buf).await;
+            let out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(out.as_bytes()).await;
+            let _ = sock.flush().await;
+            let _ = sock.read(&mut buf).await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn a_span_running_past_the_run_limit_has_no_recorded_end() {
+    let e = env();
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    store::write(&e.db, &span(1), store::MAX_SPANS).unwrap();
+    store::write(&e.db, &span(now), store::MAX_SPANS).unwrap();
+    let rows = store::spans(&e.db, Some("s"), 0, i64::MAX).unwrap();
+    let statuses: Vec<&str> = rows.iter().map(|r| r.status.as_str()).collect();
+    assert_eq!(statuses, ["end_not_recorded", "running"]);
 }

@@ -107,8 +107,19 @@ impl Scope {
     }
 }
 
-/// What a download with the same choice would hold.
-async fn preview(_owner: OwnerOnly, State(state): State<AppState>, Query(q): Query<Scope>) -> Response {
+/// What a download with the same choice would hold. `upto` is the end time to
+/// download with, so that newer spans are not added in between.
+async fn preview(_owner: OwnerOnly, State(state): State<AppState>, Query(mut q): Query<Scope>) -> Response {
+    let now = chrono::Utc::now();
+    let upto = q
+        .to
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map_or(now, |t| t.with_timezone(&chrono::Utc).min(now))
+        .to_rfc3339();
+    if q.to.as_deref().is_none_or(str::is_empty) {
+        q.to = Some(upto.clone());
+    }
     let rows = match q.rows(&state) {
         Ok(r) => r,
         Err(r) => return r,
@@ -120,7 +131,8 @@ async fn preview(_owner: OwnerOnly, State(state): State<AppState>, Query(q): Que
         "chats": chats.len(),
         "from_ns": rows.first().map(|r| r.start_ns.to_string()),
         "to_ns": rows.last().map(|r| r.start_ns.to_string()),
-        "fields": export::FIELDS,
+        "upto": upto,
+        "fields": export::present_fields(&rows),
     }))
     .into_response()
 }

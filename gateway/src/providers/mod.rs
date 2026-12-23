@@ -845,7 +845,8 @@ async fn dispatch(
 ) -> Result<Sent> {
     crate::trace_log::call_started(req);
     let sent = dispatch_untraced(req, permit, history, session_cache, vault, warm_start, cold_load_ms).await;
-    crate::trace_log::call_finished(sent.as_ref().ok().map(|(o, _)| &o.response), permit.was_sent());
+    let unreachable = sent.as_ref().is_err_and(|e| e.is::<model_origin::Unreachable>());
+    crate::trace_log::call_finished(sent.as_ref().ok().map(|(o, _)| &o.response), permit.was_sent(), unreachable);
     sent
 }
 
@@ -1124,7 +1125,8 @@ pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::
     let started = start_local_stream_untraced(req, permit).await;
     // An accepted stream stays open until its reply has been read (#48).
     if !matches!(started, LocalStreamStart::Sent { .. }) {
-        crate::trace_log::call_finished(None, permit.was_sent());
+        let unreachable = matches!(&started, LocalStreamStart::Failed(e) if e.is::<model_origin::Unreachable>());
+        crate::trace_log::call_finished(None, permit.was_sent(), unreachable);
     }
     started
 }

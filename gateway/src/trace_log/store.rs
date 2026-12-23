@@ -2,11 +2,13 @@
 
 use super::{ErrorClass, Span, Status};
 use crate::db::Database;
-use anyhow::Result;
-use rusqlite::{params, Connection};
+use anyhow::{anyhow, Result};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// The newest spans kept; older ones are removed.
@@ -15,6 +17,12 @@ pub const MAX_SPANS: i64 = 20_000;
 const REMOVE_BATCH: i64 = 500;
 /// Spans waiting to be written before new ones are dropped.
 const QUEUE: usize = 1024;
+/// How long the writer waits for another write to finish before it drops the
+/// span. Tests wait much longer, so that a slow machine loses nothing.
+const BUSY: Duration = if cfg!(test) { Duration::from_secs(30) } else { Duration::from_millis(50) };
+/// A span still running after this long had its end lost: chat runs are
+/// stopped after 15 minutes.
+const RUN_LIMIT_NS: i64 = 15 * 60 * 1_000_000_000;
 pub const SWITCH_KEY: &str = "trace_log_enabled";
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -54,14 +62,35 @@ fn run_id() -> &'static str {
     RUN.get_or_init(|| Uuid::new_v4().simple().to_string())
 }
 
-/// On unless the owner switched it off. A value that cannot be understood
-/// counts as off.
-pub fn enabled(db: &Database) -> bool {
-    match db.get_setting(SWITCH_KEY) {
-        Ok(Some((v, _))) => v.as_bool().unwrap_or(false),
+/// On unless the owner switched it off. A value that cannot be read or
+/// understood counts as off.
+fn read_switch(c: &Connection) -> bool {
+    let stored = c
+        .query_row("SELECT value_json FROM settings WHERE key = ?1", params![SWITCH_KEY], |r| r.get::<_, String>(0))
+        .optional();
+    match stored {
         Ok(None) => true,
+        Ok(Some(v)) => v == "true",
         Err(_) => false,
     }
+}
+
+pub fn enabled(db: &Database) -> bool {
+    db.with_conn(|c| Ok(read_switch(c))).unwrap_or(false)
+}
+
+/// The database file to write spans to, when tracing is on.
+pub fn file_if_enabled(db: &Database) -> Option<Arc<Path>> {
+    db.with_conn(|c| {
+        if !read_switch(c) {
+            return Ok(None);
+        }
+        let file: String =
+            c.query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0))?;
+        Ok(Some(Arc::from(Path::new(&file))))
+    })
+    .ok()
+    .flatten()
 }
 
 pub fn set_enabled(db: &Database, on: bool) -> Result<()> {
@@ -81,10 +110,10 @@ pub fn close_interrupted(db: &Database) -> Result<()> {
 
 /// Insert or finish one span, then keep the newest `max`. With tracing off no
 /// row is added; one already there is still finished.
-pub fn write(db: &Database, s: &Span, max: i64) -> Result<()> {
-    let on = enabled(db);
+fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
+    let on = read_switch(c);
     let a = &s.attrs;
-    db.with_conn(|c| {
+    {
         let finished = c.execute(
             "UPDATE trace_spans SET status = ?2, duration_ns = ?3, model_served = ?4, input_tokens = ?5,
                 output_tokens = ?6, cached_tokens = ?7, ttft_ms = ?8, ttft_source = ?9, error_class = ?10,
@@ -144,46 +173,84 @@ pub fn write(db: &Database, s: &Span, max: i64) -> Result<()> {
             )?;
         }
         Ok(())
-    })
+    }
+}
+
+#[cfg(test)]
+pub fn write(db: &Database, s: &Span, max: i64) -> Result<()> {
+    db.with_conn(|c| write_on(c, s, max))
 }
 
 enum Message {
-    Write(Database, Box<Span>),
+    Write(Arc<Path>, Box<Span>),
     #[cfg(test)]
     Flush(SyncSender<()>),
 }
 
-/// Writes spans on its own thread, so a chat never waits for the database on
-/// account of tracing.
+/// Writes spans on its own thread and its own database connection, so a chat
+/// never waits on account of tracing.
 pub struct Recorder {
     tx: SyncSender<Message>,
     dropped: Arc<AtomicU64>,
+    #[cfg(test)]
+    started: Arc<AtomicU64>,
 }
 
 impl Recorder {
-    pub fn new(queue: usize, max_spans: i64) -> Self {
+    pub fn new(queue: usize, max_spans: i64, busy: Duration) -> Self {
         let (tx, rx) = sync_channel(queue);
         let dropped = Arc::new(AtomicU64::new(0));
         let lost = dropped.clone();
-        if let Err(e) = std::thread::Builder::new()
-            .name("trace-log".into())
-            .spawn(move || run(rx, max_spans, &lost))
-        {
+        #[cfg(test)]
+        let started = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let count = started.clone();
+        let writer = move || {
+            let mut open = None;
+            while let Ok(message) = rx.recv() {
+                match message {
+                    Message::Write(file, span) => {
+                        #[cfg(test)]
+                        count.fetch_add(1, Ordering::SeqCst);
+                        if let Err(e) = write_to(&mut open, &file, &span, max_spans, busy) {
+                            lost.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(error = %e, "tracing: a span was not written");
+                        }
+                    }
+                    #[cfg(test)]
+                    Message::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("trace-log".into()).spawn(writer) {
             tracing::warn!(error = %e, "tracing: the writer could not start; spans are counted as dropped");
         }
-        Self { tx, dropped }
+        Self {
+            tx,
+            dropped,
+            #[cfg(test)]
+            started,
+        }
     }
 
     pub fn global() -> &'static Recorder {
         static GLOBAL: OnceLock<Recorder> = OnceLock::new();
-        GLOBAL.get_or_init(|| Recorder::new(QUEUE, MAX_SPANS))
+        GLOBAL.get_or_init(|| Recorder::new(QUEUE, MAX_SPANS, BUSY))
     }
 
     /// Queue one span. Never blocks.
-    pub fn record(&self, db: &Database, span: Span) {
-        if self.tx.try_send(Message::Write(db.clone(), Box::new(span))).is_err() {
+    pub fn record(&self, file: &Arc<Path>, span: Span) {
+        if self.tx.try_send(Message::Write(file.clone(), Box::new(span))).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Spans the writer has taken from the queue.
+    #[cfg(test)]
+    pub fn started(&self) -> u64 {
+        self.started.load(Ordering::SeqCst)
     }
 
     /// Spans lost since the gateway started.
@@ -200,21 +267,22 @@ impl Recorder {
     }
 }
 
-fn run(rx: Receiver<Message>, max_spans: i64, dropped: &AtomicU64) {
-    while let Ok(message) = rx.recv() {
-        match message {
-            Message::Write(db, span) => {
-                if let Err(e) = write(&db, &span, max_spans) {
-                    dropped.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(error = %e, "tracing: a span was not written");
-                }
-            }
-            #[cfg(test)]
-            Message::Flush(done) => {
-                let _ = done.send(());
-            }
-        }
+/// The writer's connection, kept for as long as the file stays the same.
+type Writer = Option<(Arc<Path>, Connection)>;
+
+/// One span in one short transaction.
+fn write_to(open: &mut Writer, file: &Arc<Path>, s: &Span, max: i64, busy: Duration) -> Result<()> {
+    if open.as_ref().is_none_or(|(f, _)| f != file) {
+        // Never creates a database: a file that is gone stays gone.
+        let c = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        c.busy_timeout(busy)?;
+        c.pragma_update(None, "synchronous", "NORMAL")?;
+        *open = Some((file.clone(), c));
     }
+    let (_, c) = open.as_ref().ok_or_else(|| anyhow!("no connection"))?;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    write_on(&tx, s, max)?;
+    Ok(tx.commit()?)
 }
 
 /// One stored span, as the screen and the export read it.
@@ -273,6 +341,15 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
+/// A span running for longer than a run may take lost its end.
+fn settled(mut r: Row) -> Row {
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    if r.status == Status::Running.label() && now.saturating_sub(r.start_ns) > RUN_LIMIT_NS {
+        r.status = "end_not_recorded".into();
+    }
+    r
+}
+
 /// Spans of one chat (or all), started in `[from_ns, to_ns]`, oldest first.
 pub fn spans(db: &Database, session_id: Option<&str>, from_ns: i64, to_ns: i64) -> Result<Vec<Row>> {
     close_interrupted(db)?;
@@ -282,7 +359,7 @@ pub fn spans(db: &Database, session_id: Option<&str>, from_ns: i64, to_ns: i64) 
              WHERE (?1 IS NULL OR session_id = ?1) AND start_ns BETWEEN ?2 AND ?3 ORDER BY start_ns, rowid"
         ))?;
         let rows = stmt.query_map(params![session_id, from_ns, to_ns], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        Ok(rows.into_iter().map(settled).collect())
     })
 }
 
@@ -301,7 +378,10 @@ pub fn turns(db: &Database, session_id: &str, limit: i64) -> Result<Vec<Vec<Row>
             "SELECT {COLUMNS} FROM trace_spans WHERE session_id = ?1 AND trace_id = ?2 ORDER BY start_ns, rowid"
         ))?;
         ids.iter()
-            .map(|id| Ok(stmt.query_map(params![session_id, id], row)?.collect::<rusqlite::Result<Vec<_>>>()?))
+            .map(|id| {
+                let rows = stmt.query_map(params![session_id, id], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows.into_iter().map(settled).collect())
+            })
             .collect()
     })
 }

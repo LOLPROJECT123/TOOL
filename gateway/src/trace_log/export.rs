@@ -16,7 +16,6 @@ pub const FIELDS: &[&str] = &[
     "gen_ai.usage.input_tokens",
     "gen_ai.usage.output_tokens",
     "gen_ai.usage.cache_read.input_tokens",
-    "gen_ai.response.time_to_first_chunk",
     "error.type",
     "harness.status",
     "harness.ttft_ms",
@@ -56,12 +55,8 @@ fn span(r: &Row) -> Value {
     add("gen_ai.usage.input_tokens", r.input_tokens.map(i));
     add("gen_ai.usage.output_tokens", r.output_tokens.map(i));
     add("gen_ai.usage.cache_read.input_tokens", r.cached_tokens.map(i));
-    // The GenAI name means a measured first streamed chunk, in seconds.
-    let measured = r.ttft_source.as_deref() == Some("measured");
-    add(
-        "gen_ai.response.time_to_first_chunk",
-        r.ttft_ms.filter(|_| measured).map(|ms| json!({ "doubleValue": ms / 1000.0 })),
-    );
+    // Time to the first visible text. The GenAI "first chunk" name also counts
+    // reasoning, which is not timed, so it is not used.
     add("harness.ttft_ms", r.ttft_ms.map(|ms| json!({ "doubleValue": ms })));
     add("harness.ttft_source", r.ttft_source.as_deref().map(s));
     add("error.type", r.error_class.as_deref().map(s));
@@ -82,7 +77,7 @@ fn span(r: &Row) -> Value {
     };
     let code = match r.status.as_str() {
         "ok" => 1,
-        "running" => 0,
+        "running" | "end_not_recorded" => 0,
         _ => 2,
     };
     let mut out = json!({
@@ -102,6 +97,16 @@ fn span(r: &Row) -> Value {
         out["endTimeUnixNano"] = json!((r.start_ns + d).to_string());
     }
     out
+}
+
+/// The keys of [`FIELDS`] that at least one of these spans carries.
+pub fn present_fields(rows: &[Row]) -> Vec<&'static str> {
+    let used: std::collections::HashSet<String> = rows
+        .iter()
+        .flat_map(|r| span(r)["attributes"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a["key"].as_str().map(str::to_string))
+        .collect();
+    FIELDS.iter().copied().filter(|f| used.contains(*f)).collect()
 }
 
 pub fn otlp(rows: &[Row]) -> Value {

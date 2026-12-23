@@ -5,7 +5,8 @@
 //! prompt, reply, reasoning, title, note, argument, output, path, address,
 //! account name, key or error text. Rows stay in the local database; nothing
 //! here makes a network request. Recording happens beside the chat: it is
-//! queued with `try_send`, and what cannot be queued is counted, not waited for.
+//! queued with `try_send` and written on a separate database connection, and
+//! what cannot be queued or written is counted, not waited for.
 
 pub mod export;
 pub mod routes;
@@ -18,6 +19,7 @@ pub use routes::routes;
 
 use crate::db::Database;
 use crate::providers::{Destination, GenerationRequest, GenerationResponse};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -44,6 +46,7 @@ pub enum Status {
 pub enum ErrorClass {
     RefusedBeforeSending,
     SpendRefused,
+    EngineUnreachable,
     CallFailed,
     Cancelled,
     Interrupted,
@@ -66,7 +69,7 @@ labels!(Status {
 });
 labels!(ErrorClass {
     RefusedBeforeSending => "refused_before_sending", SpendRefused => "spend_refused",
-    CallFailed => "call_failed", Cancelled => "cancelled", Interrupted => "interrupted",
+    EngineUnreachable => "engine_unreachable", CallFailed => "call_failed", Cancelled => "cancelled", Interrupted => "interrupted",
     Internal => "internal",
 });
 
@@ -103,7 +106,7 @@ pub struct Span {
     pub attrs: Attrs,
 }
 
-const NAME_CHARS: usize = 200;
+const NAME_CHARS: usize = 100;
 const MODEL_FILES: [&str; 5] = [".gguf", ".safetensors", ".bin", ".onnx", ".pt"];
 
 fn known_provider(p: &str) -> &'static str {
@@ -123,33 +126,48 @@ fn known_ttft_source(s: &str) -> Option<&'static str> {
     ["measured", "upper_bound_full_response", "estimated"].into_iter().find(|k| *k == s)
 }
 
-/// A model name as it may be stored. A name that looks like a path or an
-/// address keeps only its last part; secrets and email addresses are removed.
+/// A model name as it may be stored, or nothing. A name that looks like a path
+/// or an address keeps only its last part, a leading host is removed, and what
+/// is left may only use the characters model names use. Email addresses, AWS
+/// resource names and secrets are dropped. The name itself is as the user or
+/// the server gave it.
 pub fn clean_model(raw: &str) -> Option<String> {
-    let s: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
-    let s = s.split(['?', '#']).next().unwrap_or("").trim_end_matches(['/', '\\']);
+    let mut s = raw.trim();
+    // A query or fragment only means something in an address.
+    if s.contains('/') {
+        s = s.split(['?', '#']).next().unwrap_or("");
+    }
+    let s = s.trim_end_matches(['/', '\\']);
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("arn:") || s.split_once('@').is_some_and(|(who, at)| !who.is_empty() && at.contains('.')) {
+        return None;
+    }
     let is_ip = |x: &str| x.parse::<std::net::IpAddr>().is_ok() || x.parse::<std::net::SocketAddr>().is_ok();
     let b = s.as_bytes();
-    let first = s.split('/').next().unwrap_or("");
-    let lower = s.to_ascii_lowercase();
     let path_like = s.contains('\\')
         || s.contains("://")
         || s.starts_with(['/', '~', '.'])
         || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':' && b.get(2).is_none_or(|c| *c == b'/'))
         || s.matches('/').count() >= 2
-        || (s.contains('/') && (first.contains(':') || is_ip(first) || MODEL_FILES.iter().any(|e| lower.ends_with(e))));
-    let s = if path_like { s.rsplit(['/', '\\']).next().unwrap_or("") } else { s };
-    if s.is_empty() || is_ip(s) {
+        || (s.contains('/') && MODEL_FILES.iter().any(|e| lower.ends_with(e)));
+    let mut s = if path_like { s.rsplit(['/', '\\']).next().unwrap_or("") } else { s };
+    if let Some((first, rest)) = s.split_once('/') {
+        if first.contains(['.', ':']) || first.eq_ignore_ascii_case("localhost") {
+            s = rest;
+        }
+    }
+    if is_ip(s) {
         return None;
     }
-    let (clean, _) = crate::egress::redact_secrets_and_pii(&crate::sandbox::redact_persisted(s));
-    Some(clean.chars().take(NAME_CHARS).collect()).filter(|c: &String| !c.is_empty())
+    let (s, _) = crate::egress::redact_secrets_and_pii(&crate::sandbox::redact_persisted(s));
+    let plain = s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._:/@+-".contains(&c));
+    (!s.is_empty() && s.len() <= NAME_CHARS && plain).then_some(s)
 }
 
 /// The name a provider gave back. Only one that differs from the name asked
-/// says anything, and one with spaces is not a model name.
+/// says anything.
 fn served_name(asked: Option<&str>, raw: &str) -> Option<String> {
-    clean_model(raw).filter(|s| Some(s.as_str()) != asked && !s.chars().any(char::is_whitespace))
+    clean_model(raw).filter(|s| Some(s.as_str()) != asked)
 }
 
 fn new_trace_id() -> String {
@@ -163,19 +181,23 @@ fn new_span_id() -> String {
 struct Open {
     span: Span,
     started: Instant,
+    /// The request goes to another computer, if it is sent.
+    remote: bool,
 }
 
 struct State {
     call: Option<Open>,
     /// How the turn ended, once known.
     outcome: Option<(Status, Option<ErrorClass>)>,
+    /// The engine could not be reached: the turn failed, nothing refused it.
+    unreachable: bool,
 }
 
 /// One chat turn. Spans' start times are one clock reading plus monotonic
 /// offsets, so children always fall inside their parent.
 struct Inner {
     recorder: &'static store::Recorder,
-    db: Database,
+    file: Arc<Path>,
     turn: Span,
     started: Instant,
     state: Mutex<State>,
@@ -201,7 +223,7 @@ impl Inner {
     }
 
     fn send(&self, span: Span) {
-        self.recorder.record(&self.db, span);
+        self.recorder.record(&self.file, span);
     }
 
     fn close(&self, mut open: Open, status: Status, error: Option<ErrorClass>) {
@@ -245,9 +267,7 @@ impl Turn {
     /// Call once the user's message is stored: a request refused before that
     /// leaves no span.
     pub fn start(db: &Database, session_id: &str, provider: &str, model: &str, privacy_class: &str) -> Self {
-        if !store::enabled(db) {
-            return Turn(None);
-        }
+        let Some(file) = store::file_if_enabled(db) else { return Turn(None) };
         let start_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
         let turn = Span {
             trace_id: new_trace_id(),
@@ -267,10 +287,10 @@ impl Turn {
         };
         let inner = Inner {
             recorder: store::Recorder::global(),
-            db: db.clone(),
+            file,
             turn,
             started: Instant::now(),
-            state: Mutex::new(State { call: None, outcome: None }),
+            state: Mutex::new(State { call: None, outcome: None, unreachable: false }),
         };
         inner.send(inner.turn.clone());
         Turn(Some(Arc::new(inner)))
@@ -285,7 +305,7 @@ impl Turn {
     /// on the way, the time from the start of the turn is a compaction span.
     pub fn prepared(&self, compacted: bool) {
         let Some(t) = self.0.as_ref().filter(|_| compacted) else { return };
-        let open = Open { span: t.child(Kind::Compaction, t.started), started: t.started };
+        let open = Open { span: t.child(Kind::Compaction, t.started), started: t.started, remote: false };
         t.close(open, Status::Ok, None);
     }
 
@@ -293,6 +313,16 @@ impl Turn {
     pub fn stopped_early(&self, status: Status, error: ErrorClass) {
         let Some(t) = &self.0 else { return };
         t.state.lock().unwrap_or_else(|e| e.into_inner()).outcome = Some((status, Some(error)));
+    }
+
+    /// The reply arrived but could not be saved.
+    pub fn not_saved(&self) {
+        self.stopped_early(Status::Failed, ErrorClass::Internal);
+    }
+
+    /// Stop won the race against saving the reply.
+    pub fn stop_won(&self) {
+        self.stopped_early(Status::Cancelled, ErrorClass::Cancelled);
     }
 
     /// The model's part is over: with a reply, without one, or stopped.
@@ -305,22 +335,44 @@ impl Turn {
             (None, _, false) => (Status::Refused, Some(ErrorClass::RefusedBeforeSending)),
             (None, _, true) => (Status::Failed, Some(ErrorClass::CallFailed)),
         };
-        let open = {
+        let (open, outcome) = {
             let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = match outcome.0 {
+                Status::Refused | Status::Failed if state.unreachable => {
+                    (Status::Failed, Some(ErrorClass::EngineUnreachable))
+                }
+                _ => outcome,
+            };
             state.outcome = Some(outcome);
-            state.call.take()
+            (state.call.take(), outcome)
         };
         // A streamed local call is still open: its reply ends here.
         if let Some(mut open) = open {
-            fill(&mut open.span.attrs, reply, sent);
+            fill(&mut open, reply, sent);
             t.close(open, outcome.0, outcome.1);
+        }
+        #[cfg(test)]
+        if let Some(hook) = after_reply().lock().unwrap().remove(&t.turn.session_id) {
+            hook();
         }
     }
 }
 
-fn fill(a: &mut Attrs, reply: Option<&GenerationResponse>, sent: bool) {
+/// Test seam: run something right after a chat's model part ends, before its
+/// reply is saved.
+#[cfg(test)]
+fn after_reply() -> &'static Mutex<std::collections::HashMap<String, Box<dyn FnOnce() + Send>>> {
+    static HOOKS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Box<dyn FnOnce() + Send>>>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(Default::default)
+}
+
+fn fill(open: &mut Open, reply: Option<&GenerationResponse>, sent: bool) {
+    let a = &mut open.span.attrs;
     if !sent {
         a.left_computer = Some(false);
+    } else if open.remote {
+        a.left_computer = Some(true);
     }
     let Some(r) = reply else { return };
     let m = &r.metrics;
@@ -328,7 +380,9 @@ fn fill(a: &mut Attrs, reply: Option<&GenerationResponse>, sent: bool) {
     a.input_tokens = m.usage_reported.then_some(m.input_tokens);
     a.output_tokens = m.usage_reported.then_some(m.output_tokens);
     a.cached_tokens = m.cache_reported.then_some(m.cached_tokens);
-    a.ttft_source = known_ttft_source(&m.ttft_source);
+    // No text, no first token. The built-in engine's delay is made up.
+    let timed = !r.text.is_empty() && a.provider != Some("local_builtin");
+    a.ttft_source = known_ttft_source(&m.ttft_source).filter(|_| timed);
     a.ttft_ms = a.ttft_source.map(|_| m.ttft_ms);
 }
 
@@ -342,26 +396,34 @@ pub fn call_started(req: &GenerationRequest) {
         span.attrs.model_asked = clean_model(&req.model_id);
         span.attrs.privacy_class = known_privacy(&req.privacy_class);
         let destination = crate::providers::destination(&req.provider, req.endpoint.as_deref());
-        span.attrs.left_computer =
-            Some(matches!(destination, Destination::LocalNetwork | Destination::Internet));
+        // Whether it leaves is only known once it has been sent.
+        let remote = matches!(destination, Destination::LocalNetwork | Destination::Internet);
+        span.attrs.left_computer = (!remote).then_some(false);
         // Only the Claude path ever sends a second time, and does not say so.
         span.attrs.retry_count = (req.provider != "claude").then_some(0);
         t.send(span.clone());
-        let previous = t.state.lock().unwrap_or_else(|e| e.into_inner()).call.replace(Open { span, started });
+        let previous = t.state.lock().unwrap_or_else(|e| e.into_inner()).call.replace(Open { span, started, remote });
         if let Some(open) = previous {
             t.close(open, Status::Failed, Some(ErrorClass::CallFailed));
         }
     });
 }
 
-/// The call that [`call_started`] opened has ended.
-pub fn call_finished(reply: Option<&GenerationResponse>, sent: bool) {
+/// The call that [`call_started`] opened has ended. `unreachable`: the engine
+/// did not answer at all.
+pub fn call_finished(reply: Option<&GenerationResponse>, sent: bool, unreachable: bool) {
     let _ = CURRENT.try_with(|turn| {
         let Some(t) = &turn.0 else { return };
-        let Some(mut open) = t.state.lock().unwrap_or_else(|e| e.into_inner()).call.take() else { return };
-        fill(&mut open.span.attrs, reply, sent);
+        let mut open = {
+            let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.unreachable = unreachable;
+            let Some(open) = state.call.take() else { return };
+            open
+        };
+        fill(&mut open, reply, sent);
         let (status, error) = match (reply, sent) {
             (Some(_), _) => (Status::Ok, None),
+            _ if unreachable => (Status::Failed, Some(ErrorClass::EngineUnreachable)),
             (None, false) => (Status::Refused, Some(ErrorClass::RefusedBeforeSending)),
             (None, true) => (Status::Failed, Some(ErrorClass::CallFailed)),
         };

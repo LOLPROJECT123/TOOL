@@ -1153,7 +1153,8 @@ async fn send_message(
             Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
                 permit.settle(&mut gen_resp.metrics);
                 let assistant_ev =
-                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())?;
+                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())
+                        .inspect_err(|_| trace.not_saved())?;
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
@@ -1953,9 +1954,13 @@ async fn send_message_stream(
                 permit.settle(&mut gen_resp.metrics);
                 // From here the reply is saved exactly once; Stop is too late.
                 if !hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+                    trace.stop_won();
                     return;
                 }
                 let assistant_ev = append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref());
+                if assistant_ev.is_err() {
+                    trace.not_saved();
+                }
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
