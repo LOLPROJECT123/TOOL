@@ -4,14 +4,19 @@ import { Sheet } from '../shell/Sheet';
 import { getJson, messageOf } from '../shell/reach';
 import {
   INTENT_DEFINITIONS,
+  MAX_SHARE_TEXT_INPUT_LENGTH,
+  MAX_SHARE_TITLE_INPUT_LENGTH,
+  MAX_SHARE_URL_LENGTH,
   NOTIFICATION_ACTION_CONTRACTS,
   addWatchLaterItem,
   clearWatchLater,
   formatUntrustedShareForComposer,
+  isNonNegativeWholeNumber,
   parseIntentUri,
   parseWatchLaterStorage,
   removeWatchLaterItem,
   sanitizeSharePayload,
+  type DeviceScope,
   type ShareSourceKind,
   type WatchLaterItem,
 } from './intents';
@@ -33,7 +38,6 @@ interface PhoneApprovalSummary {
 }
 
 const WATCH_LATER_KEY = 'harness-mobile-watch-later';
-const WIDGET_PRIVACY_KEY = 'harness-mobile-widget-local-only';
 
 const ICON_PATHS = {
   shield: 'M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3Z',
@@ -53,6 +57,11 @@ type ApprovalsState =
   | { kind: 'ok'; items: PhoneApprovalSummary[] }
   | { kind: 'error'; message: string };
 
+type LocalOnlyState =
+  | { kind: 'loading' }
+  | { kind: 'ok'; enabled: boolean }
+  | { kind: 'error'; message: string };
+
 function readInitialWatchLater(): WatchLaterItem[] {
   try {
     return parseWatchLaterStorage(localStorage.getItem(WATCH_LATER_KEY));
@@ -61,22 +70,25 @@ function readInitialWatchLater(): WatchLaterItem[] {
   }
 }
 
-function readInitialLocalOnly(): boolean {
-  try {
-    return localStorage.getItem(WIDGET_PRIVACY_KEY) !== 'false';
-  } catch {
-    return true;
-  }
-}
-
 function isNativeTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function scopeLabel(scope: DeviceScope): string {
+  switch (scope) {
+    case 'read_approvals':
+      return 'Read approvals';
+    case 'decide_approvals':
+      return 'Decide approvals';
+    case 'needs_new_scope':
+      return 'Needs a new narrow scope';
+  }
 }
 
 export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   const [widgetState, setWidgetState] = useState<WidgetCountState>({ kind: 'loading' });
   const [approvalsState, setApprovalsState] = useState<ApprovalsState>({ kind: 'loading' });
-  const [localOnly, setLocalOnly] = useState<boolean>(readInitialLocalOnly);
+  const [localOnlyState, setLocalOnlyState] = useState<LocalOnlyState>({ kind: 'loading' });
   const [watchLater, setWatchLater] = useState<WatchLaterItem[]>(readInitialWatchLater);
   const [storageWarning, setStorageWarning] = useState<string>('');
 
@@ -88,19 +100,20 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   const [shareText, setShareText] = useState('');
   const [routeNotice, setRouteNotice] = useState('');
 
-  // Deep-link validator sheet state
+  // Link tester sheet state
   const [validatorOpen, setValidatorOpen] = useState(false);
   const [uriInput, setUriInput] = useState('harness://intent/quick_ask');
 
   const nativeShell = useMemo(() => isNativeTauri(), []);
 
   const fetchStatus = useCallback(async () => {
-    const [lanesResult, approvalsResult] = await Promise.allSettled([
+    const [lanesResult, approvalsResult, localOnlyResult] = await Promise.allSettled([
       getJson<{ lanes: Lane[] }>('/api/inbox/lanes', 'Could not read waiting items.'),
       getJson<{ approvals?: PhoneApprovalSummary[] } | PhoneApprovalSummary[]>(
         '/api/phone/approvals',
         'Could not check pending approvals.',
       ),
+      getJson<{ enabled?: unknown }>('/api/settings/local-only', 'Could not read Local Only setting.'),
     ]);
 
     const nextWidget: WidgetCountState = (() => {
@@ -108,7 +121,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         const lanes = Array.isArray(lanesResult.value.lanes) ? lanesResult.value.lanes : [];
         const waiting = lanes.find((l) => l.key === 'waiting')?.count;
         const working = lanes.find((l) => l.key === 'working')?.count;
-        if (waiting === undefined || working === undefined) {
+        if (!isNonNegativeWholeNumber(waiting) || !isNonNegativeWholeNumber(working)) {
           return { kind: 'error', message: 'Waiting count could not be read.' };
         }
         return { kind: 'ok', waiting, working };
@@ -134,23 +147,38 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
       };
     })();
 
-    return { nextWidget, nextApprovals };
+    const nextLocalOnly: LocalOnlyState = (() => {
+      if (localOnlyResult.status === 'fulfilled') {
+        const enabled = localOnlyResult.value?.enabled;
+        if (typeof enabled === 'boolean') return { kind: 'ok', enabled };
+        return { kind: 'error', message: 'Local Only setting could not be read.' };
+      }
+      return {
+        kind: 'error',
+        message: messageOf(localOnlyResult.reason, 'Could not read Local Only setting.'),
+      };
+    })();
+
+    return { nextWidget, nextApprovals, nextLocalOnly };
   }, []);
 
   const loadStatus = useCallback(async () => {
     setWidgetState({ kind: 'loading' });
     setApprovalsState({ kind: 'loading' });
-    const { nextWidget, nextApprovals } = await fetchStatus();
+    setLocalOnlyState({ kind: 'loading' });
+    const { nextWidget, nextApprovals, nextLocalOnly } = await fetchStatus();
     setWidgetState(nextWidget);
     setApprovalsState(nextApprovals);
+    setLocalOnlyState(nextLocalOnly);
   }, [fetchStatus]);
 
   useEffect(() => {
     let stale = false;
-    void fetchStatus().then(({ nextWidget, nextApprovals }) => {
+    void fetchStatus().then(({ nextWidget, nextApprovals, nextLocalOnly }) => {
       if (!stale) {
         setWidgetState(nextWidget);
         setApprovalsState(nextApprovals);
+        setLocalOnlyState(nextLocalOnly);
       }
     });
     return () => {
@@ -158,23 +186,13 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
     };
   }, [fetchStatus]);
 
-  const updateLocalOnly = (next: boolean) => {
-    setLocalOnly(next);
-    try {
-      localStorage.setItem(WIDGET_PRIVACY_KEY, String(next));
-      setStorageWarning('');
-    } catch {
-      setStorageWarning('This device refused to save your preference.');
-    }
-  };
-
   const persistWatchLater = (next: WatchLaterItem[]) => {
     setWatchLater(next);
     try {
       localStorage.setItem(WATCH_LATER_KEY, JSON.stringify(next));
       setStorageWarning('');
     } catch {
-      setStorageWarning('This device refused to save Watch Later items.');
+      setStorageWarning('This phone refused to save Watch Later items.');
     }
   };
 
@@ -185,9 +203,13 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         title: shareTitle,
         url: shareKind === 'url' ? shareUrl : undefined,
         text: shareText,
-        localOnly,
       }),
-    [shareKind, shareTitle, shareUrl, shareText, localOnly],
+    [shareKind, shareTitle, shareUrl, shareText],
+  );
+
+  const composerPrefillPreview = useMemo(
+    () => formatUntrustedShareForComposer(sanitizedPreview),
+    [sanitizedPreview],
   );
 
   const parsedUri = useMemo(() => parseIntentUri(uriInput), [uriInput]);
@@ -195,21 +217,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   const handleSaveWatchLater = () => {
     const next = addWatchLaterItem(watchLater, sanitizedPreview);
     persistWatchLater(next);
-    setRouteNotice('Saved sanitized reference to Watch Later.');
-  };
-
-  const composerPrefillPreview = useMemo(
-    () => formatUntrustedShareForComposer(sanitizedPreview),
-    [sanitizedPreview],
-  );
-
-  const handleRouteNewChat = () => {
-    const mode = sanitizedPreview.localOnly ? 'Local Only' : 'Standard';
-    setRouteNotice(`Ready to prefill a new ${mode} chat as untrusted_share (never auto-sent, nothing stored on device).`);
-  };
-
-  const handleRouteLibrary = () => {
-    setRouteNotice('Library routing is prepared; full upload happens on your paired computer.');
+    setRouteNotice('Saved to Watch Later on this phone only.');
   };
 
   const sectionCardStyle = {
@@ -241,7 +249,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   return (
     <div style={{ paddingBottom: '1.5rem' }}>
       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-        Connect home widgets, shortcuts, share sheets, and notification actions using the same device scopes and pairing as your gateway. No account or paywall required.
+        None of this works yet — this page shows the plan. Watch Later works on this phone only.
       </p>
 
       {storageWarning && (
@@ -250,7 +258,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         </p>
       )}
 
-      {/* Home Widget Preview & Config */}
+      {/* Home Widget Preview */}
       <h2 className="m-subhead">Home Widget</h2>
       <section style={sectionCardStyle} aria-label="Home widget preview">
         <div
@@ -265,9 +273,9 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontWeight: 600 }}>
             <Icon path={ICON_PATHS.shield} size={18} />
-            Harness Widget Preview
+            Widget Preview
           </span>
-          <span style={badgeStyle}>{nativeShell ? 'Tauri app shell' : 'Mobile web (PWA)'}</span>
+          <span style={badgeStyle}>{nativeShell ? 'App shell (not wired yet)' : 'Mobile web (not available yet)'}</span>
         </div>
 
         <div
@@ -291,41 +299,37 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             </p>
           )}
           <p style={{ margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }}>
-            Privacy: {localOnly ? 'Local Only (no external fetch)' : 'Standard (owner-selected providers)'}
+            Computer Local Only:{' '}
+            {localOnlyState.kind === 'loading'
+              ? 'Checking…'
+              : localOnlyState.kind === 'error'
+                ? localOnlyState.message
+                : localOnlyState.enabled
+                  ? 'On (read-only)'
+                  : 'Off (read-only)'}
           </p>
         </div>
-
-        <label className="kv-row" style={{ marginBottom: '0.5rem' }}>
-          <input
-            type="checkbox"
-            checked={localOnly}
-            onChange={(e) => updateLocalOnly(e.target.checked)}
-          />
-          <span>Default widget &amp; share capture to Local Only</span>
-        </label>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
           <button type="button" className="m-pill m-strong" onClick={() => setShareOpen(true)}>
             <Icon path={ICON_PATHS.share} size={18} />
-            <span>Quick capture</span>
+            <span>Try Watch Later</span>
           </button>
           <button type="button" className="m-pill" onClick={() => void loadStatus()}>
-            Refresh count
+            Refresh
           </button>
         </div>
 
         <p style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginTop: '0.625rem', marginBottom: 0 }}>
-          {nativeShell
-            ? 'Native home-screen widgets require the platform Xcode (WidgetKit) or Android AppWidget target described in mobile-shell/.'
-            : 'Plain mobile web cannot install native OS widgets. This preview reflects what the native Tauri/iOS/Android widget contract displays.'}
+          Not available yet. Home-screen widgets are not wired up on Android or iOS.
         </p>
       </section>
 
-      {/* Shortcuts / App Intents & Quick Settings Tiles */}
+      {/* Shortcuts, App Intents & Tiles */}
       <h2 className="m-subhead">Shortcuts, App Intents &amp; Tiles</h2>
       <section style={sectionCardStyle} aria-label="Shortcuts and App Intents">
         <p style={{ marginTop: 0, fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-          Every deep link uses <span style={codeStyle}>harness://intent/…</span> with zero auth tokens in the URL.
+          Not available yet. These links show the planned format. Links may only ask for local-only privacy and never carry sign-in details.
         </p>
 
         <ul className="m-rows">
@@ -347,7 +351,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                 }}
               >
                 <strong>{def.title}</strong>
-                <span style={badgeStyle}>scope: {def.requiredScope}</span>
+                <span style={badgeStyle}>{scopeLabel(def.requiredScope)}</span>
               </div>
               <p style={{ margin: '0.25rem 0', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
                 {def.description}
@@ -367,21 +371,24 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
           onClick={() => setValidatorOpen(true)}
         >
           <Icon path={ICON_PATHS.link} size={18} />
-          <span>Test deep-link validator</span>
+          <span>Test a link</span>
         </button>
       </section>
 
-      {/* Share-Sheet Target & Watch Later Queue */}
+      {/* Share Sheet & Watch Later */}
       <h2 className="m-subhead">Share Sheet &amp; Watch Later</h2>
       <section style={sectionCardStyle} aria-label="Share sheet and watch later">
         <p style={{ marginTop: 0, fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-          Shared text, links, and file names are sanitized before routing. Secrets, hidden characters, and full paths are stripped. Watch Later never stores chat transcripts or secrets.
+          Known token shapes are removed. A link can still be private by itself. A shared link is never opened or fetched automatically.
+        </p>
+        <p style={{ marginTop: 0, fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+          Kept on this phone only, not encrypted. Anyone who can open this browser can read it.
         </p>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
           <button type="button" className="m-pill m-strong" onClick={() => setShareOpen(true)}>
             <Icon path={ICON_PATHS.share} size={18} />
-            <span>Preview share payload</span>
+            <span>Save to Watch Later</span>
           </button>
           {watchLater.length > 0 && (
             <button
@@ -389,14 +396,14 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               className="m-pill"
               onClick={() => persistWatchLater(clearWatchLater())}
             >
-              Clear queue
+              Clear list
             </button>
           )}
         </div>
 
         {watchLater.length === 0 ? (
           <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-muted)' }}>
-            Watch Later is empty. Save a sanitized link or note reference to review later.
+            Watch Later is empty.
           </p>
         ) : (
           <ul className="m-rows">
@@ -415,7 +422,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{item.title}</div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
-                    {item.kind} · {item.localOnly ? 'Local Only' : 'Standard'}
+                    {item.kind}
                     {item.url ? ` · ${item.url}` : ''}
                   </div>
                 </div>
@@ -433,9 +440,9 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         )}
       </section>
 
-      {/* Notification Reply / Approve Bridge */}
-      <h2 className="m-subhead">Notification Actions</h2>
-      <section style={sectionCardStyle} aria-label="Notification action bridge">
+      {/* Notification Actions */}
+      <h2 className="m-subhead">Notifications</h2>
+      <section style={sectionCardStyle} aria-label="Notification action plan">
         <div
           style={{
             display: 'flex',
@@ -446,7 +453,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
           }}
         >
           <Icon path={ICON_PATHS.bell} size={18} />
-          <span>Exact-hash approval bridge</span>
+          <span>Approval notifications (planned)</span>
         </div>
 
         {approvalsState.kind === 'loading' ? (
@@ -465,7 +472,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         )}
 
         <p style={{ marginTop: 0, fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-          Push payloads never carry secrets, approval codes, full file paths, or chat transcripts. Actions use the same device scopes and pairing as the gateway. No push relay ships yet.
+          Notifications are off by default and not built yet. Phone pairing only covers health checks and approvals. Everything else needs a new narrow scope, and your computer sign-in is never stored on a phone.
         </p>
 
         <ul className="m-rows">
@@ -487,9 +494,8 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                 }}
               >
                 <strong>{action.label}</strong>
-                <span style={badgeStyle}>scope: {action.requiredScope}</span>
+                <span style={badgeStyle}>{scopeLabel(action.requiredScope)}</span>
               </div>
-              <div style={codeStyle}>{action.endpoint}</div>
               <p style={{ margin: '0.25rem 0 0', fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
                 {action.notes}
               </p>
@@ -498,9 +504,9 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         </ul>
       </section>
 
-      {/* Share-Sheet Sanitizer Sheet */}
+      {/* Share-Sheet Cleaning Sheet */}
       {shareOpen && (
-        <Sheet title="Share to Harness" onClose={() => setShareOpen(false)}>
+        <Sheet title="Save to Watch Later" onClose={() => setShareOpen(false)}>
           <div className="m-scroll">
             <div className="m-switch" role="group" aria-label="Share content type" style={{ marginBottom: '0.75rem' }}>
               {(['url', 'text', 'file_ref'] as const).map((k) => (
@@ -513,7 +519,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                     setRouteNotice('');
                   }}
                 >
-                  {k === 'file_ref' ? 'File ref' : k.toUpperCase()}
+                  {k === 'file_ref' ? 'File name' : k.toUpperCase()}
                 </button>
               ))}
             </div>
@@ -522,6 +528,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               Title (optional)
               <input
                 type="text"
+                maxLength={MAX_SHARE_TITLE_INPUT_LENGTH}
                 value={shareTitle}
                 onChange={(e) => setShareTitle(e.target.value)}
                 placeholder="Short label"
@@ -540,9 +547,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
 
             {shareKind === 'url' && (
               <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-                Shared link
+                Link
                 <input
                   type="url"
+                  maxLength={MAX_SHARE_URL_LENGTH}
                   value={shareUrl}
                   onChange={(e) => setShareUrl(e.target.value)}
                   placeholder="https://example.com/page"
@@ -561,13 +569,14 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             )}
 
             <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-              {shareKind === 'file_ref' ? 'File name or path' : 'Text snippet'}
+              {shareKind === 'file_ref' ? 'File name or path' : 'Text'}
               <textarea
                 rows={3}
+                maxLength={MAX_SHARE_TEXT_INPUT_LENGTH}
                 value={shareText}
                 onChange={(e) => setShareText(e.target.value)}
                 placeholder={
-                  shareKind === 'file_ref' ? 'notes.md (full paths are stripped)' : 'Paste text to sanitize'
+                  shareKind === 'file_ref' ? 'notes.md (folder paths are removed)' : 'Paste text to clean'
                 }
                 style={{
                   display: 'block',
@@ -583,10 +592,14 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             </label>
 
             <div style={sectionCardStyle}>
-              <div style={{ fontWeight: 600, marginBottom: '0.25rem' }}>Sanitized preview</div>
+              <div style={{ fontWeight: 600, marginBottom: '0.25rem' }}>Cleaned preview</div>
               <div style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>
                 <strong>{sanitizedPreview.title}</strong>
-                {sanitizedPreview.url && <div>{sanitizedPreview.url}</div>}
+                {sanitizedPreview.urlRefused ? (
+                  <div className="m-problem">This link was refused because it is too long, unsafe, or contains a secret.</div>
+                ) : (
+                  sanitizedPreview.url && <div>{sanitizedPreview.url}</div>
+                )}
                 {sanitizedPreview.text && (
                   <div style={{ color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
                     {sanitizedPreview.text}
@@ -595,10 +608,9 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               </div>
               <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.375rem' }}>
                 {sanitizedPreview.redactedCount > 0
-                  ? `Stripped ${sanitizedPreview.redactedCount} sensitive item(s): ${sanitizedPreview.redactedCategories.join(', ')}.`
-                  : 'No secrets or hidden characters detected.'}
-                {sanitizedPreview.localOnly ? ' Local Only enforced.' : ''}
-                {' '}Tagged as untrusted_share (prefill only, never auto-sent).
+                  ? `Removed ${sanitizedPreview.redactedCount} item(s): ${sanitizedPreview.redactedCategories.join(', ')}.`
+                  : 'No known token shapes or hidden characters found.'}
+                {' '}Known token shapes are removed. A link can still be private by itself.
               </div>
               <pre
                 style={{
@@ -627,25 +639,26 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               <button type="button" className="m-pill m-strong" onClick={handleSaveWatchLater}>
                 Save to Watch Later
               </button>
-              <button type="button" className="m-pill" onClick={handleRouteNewChat}>
-                Route to New Chat
+              <button type="button" className="m-pill" disabled>
+                New Chat (not available yet)
               </button>
-              <button type="button" className="m-pill" onClick={handleRouteLibrary}>
-                Save to Library
+              <button type="button" className="m-pill" disabled>
+                Library (not available yet)
               </button>
             </div>
           </div>
         </Sheet>
       )}
 
-      {/* Deep-Link Validator Sheet */}
+      {/* Link Tester Sheet */}
       {validatorOpen && (
-        <Sheet title="Deep-Link Validator" onClose={() => setValidatorOpen(false)}>
+        <Sheet title="Test a link" onClose={() => setValidatorOpen(false)}>
           <div className="m-scroll">
             <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-              Test a <span style={codeStyle}>harness://intent/…</span> URI
+              Try a <span style={codeStyle}>harness://intent/…</span> link
               <input
                 type="text"
+                maxLength={512}
                 value={uriInput}
                 onChange={(e) => setUriInput(e.target.value)}
                 style={{
@@ -670,16 +683,16 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                     Action: <span style={codeStyle}>{parsedUri.action}</span>
                   </div>
                   <div style={{ fontSize: '0.875rem' }}>
-                    Required scope: <span style={codeStyle}>{parsedUri.requiredScope}</span>
+                    Access needed: <span style={badgeStyle}>{scopeLabel(parsedUri.requiredScope)}</span>
                   </div>
                   <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginTop: '0.25rem', overflowWrap: 'anywhere' }}>
-                    Normalized: {parsedUri.normalizedUri}
+                    Link: {parsedUri.normalizedUri}
                   </div>
                 </>
               ) : (
                 <>
                   <div className="m-problem" style={{ fontWeight: 600 }}>
-                    Rejected
+                    Refused
                   </div>
                   <div className="m-problem" style={{ fontSize: '0.875rem', marginTop: '0.25rem' }}>
                     {parsedUri.reason}
