@@ -720,33 +720,45 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     },
   });
 
-  /** Send the draft while a reply is being written. */
-  const queueDraft = async (mode: SendMode) => {
-    const text = prompt.trim();
-    const sid = runSessionRef.current ?? chatId;
-    if (!text || !sid || takingDraft.current) return;
+  /**
+   * Send the draft while a reply is being written. `parsed` is what the
+   * command parser read the draft as. A returned message says why it was not
+   * queued; the words then stay in the box.
+   */
+  const queueDraft = async (mode: SendMode, parsed?: string): Promise<string | null> => {
+    const typed = prompt;
+    const text = parsed ?? typed.trim();
+    // The chat that was open at Enter, even if another one is open by now.
+    const sid = chatId ?? runSessionRef.current;
+    const stays = 'Your words are still in the box.';
+    if (!text || !sid || takingDraft.current) return `This could not be queued. ${stays}`;
     // A command is run, never sent to a model.
-    if (text.startsWith('/')) {
-      void slash.submit();
-      return;
+    if (parsed === undefined && text.startsWith('/')) {
+      void slash.submit(mode);
+      return null;
     }
+    const notQueued = (why: string) => {
+      // Says so when that chat is no longer the one on screen.
+      const elsewhere = activeRef.current !== sid;
+      setError(elsewhere ? `Not queued in the chat you were in: ${why}` : why);
+      return `This could not be queued. ${stays}`;
+    };
     setError(null);
     setKept(null);
     const mine = {};
     takingDraft.current = mine;
     try {
-      if (await lockedMeanwhile()) return;
-      if (await heldBack(text, prompt)) return;
+      // In both cases the screen already says why nothing was queued.
+      if (await lockedMeanwhile()) return null;
+      if (await heldBack(text, typed)) return null;
       const target = await modelForSend(sid);
-      if ('error' in target) {
-        setError(target.error);
-        return;
-      }
+      if ('error' in target) return notQueued(target.error);
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
-      if (problem) setError(problem);
-      else setPrompt((draft) => (draft.trim() === text ? '' : draft));
+      if (problem) return notQueued(problem);
+      setPrompt((draft) => (draft.startsWith(typed) ? draft.slice(typed.length).trimStart() : draft));
+      return null;
     } catch {
-      setError(UNREACHABLE);
+      return notQueued(UNREACHABLE);
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
     }
@@ -863,6 +875,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     sessionId: chatId,
     running: sending,
     send: (text?: string) => void send(text, prompt),
+    queue: (text, mode) => queueDraft(mode, text),
     actions: {
       new: newChat,
       sessions: showList,
