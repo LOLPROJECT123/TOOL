@@ -654,8 +654,8 @@ async fn a_small_window_compacts_seldom_and_keeps_the_newest_lines() {
 async fn folding_that_would_free_next_to_nothing_is_not_done() {
     let e = env();
     let sid = chat(&e);
-    add(&e, &sid, "user", 5_950, true);
-    seed(&e, &sid, 12, 10);
+    add(&e, &sid, "user", 5_900, true);
+    seed(&e, &sid, 40, 10);
     // Over the threshold, and folding the short messages would only move
     // their words into a summary.
     let now = look(&e, &sid, Some(8_000)).await;
