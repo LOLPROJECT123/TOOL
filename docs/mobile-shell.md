@@ -89,9 +89,9 @@ and unmounted when the owner leaves it.
 - If the connection drops while a message is sent and the chat cannot be read,
   the words come back to the box, the app keeps looking, and it removes them
   again once they turn out to be in the chat. It removes whole words only: a
-  longer word typed since stays. Until that is known, sending them
-  again asks first. A message that turns out not to have arrived is said to be
-  back in the box. The same holds for a message typed with `//`.
+  longer word typed since stays. Until that is known, sending a
+  message that is those words, or begins with them, asks first. A message that
+  turns out not to have arrived is said to be back in the box. The same holds for a message typed with `//`.
 - Reading a chat, the chat list, what needs you, the privacy setting and a
   chat's pinned model is given up after 8 seconds, and looking for models after
   30. Changes are not cut off, and reads made by the reused parts (the queue,

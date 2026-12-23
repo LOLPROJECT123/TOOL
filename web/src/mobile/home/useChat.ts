@@ -7,7 +7,7 @@ import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
-import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
+import { beginsWith, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
 // The chat on the phone. The rules for sending, queueing, stopping, picking a
 // reply up again and giving words back are those of App.tsx.
@@ -582,7 +582,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
    */
   const heldBack = async (text: string, typed: string): Promise<{ keep: string } | null> => {
     const open = doubtRef.current;
-    if (!open || open.sid !== chatId || !text.includes(open.text)) return null;
+    if (!open || open.sid !== chatId || !beginsWith(text, open.text)) return null;
     const said = error;
     setError('Looking whether that message already arrived…');
     let list = await loadEvents(open.sid);
