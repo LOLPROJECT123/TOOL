@@ -25,6 +25,7 @@ interface Sum {
   free_gb: number;
   kept_free_gb: number | null;
   left_gb: number | null;
+  gpu_reading_reliable: boolean;
 }
 
 interface Entry {
@@ -190,7 +191,9 @@ function Split({ sum: s }: { sum: Sum }) {
     ? `one memory shared by the system and the graphics processor, ${s.free_gb} GB free (measured)`
     : s.free_gpu_gb === null
       ? `${s.free_ram_gb} GB of memory free (measured)`
-      : `${s.free_gpu_gb} GB free on the graphics card at the last scan and ${s.free_ram_gb} GB of RAM free (measured)`;
+      : s.gpu_reading_reliable
+        ? `${s.free_gpu_gb} GB free on the graphics card at the last scan and ${s.free_ram_gb} GB of RAM free (measured)`
+        : `${s.free_gpu_gb} GB on the graphics card (this reading may be wrong) and ${s.free_ram_gb} GB of RAM free (measured)`;
   return (
     <details className="muted-sm">
       <summary>
@@ -200,7 +203,11 @@ function Split({ sum: s }: { sum: Sum }) {
         {part('Model file', s.weights_gb, s.weights_source)}
         {part(`Context memory for ${s.context_tokens} tokens`, s.context_gb, 'estimated')}
         {part('Extra files and engine working memory', s.extra_gb, 'estimated')}
-        {part('The system keeps free', s.kept_free_gb, 'estimated')}
+        {s.kept_free_gb === 0 ? (
+          <li>The system keeps free: 0 GB (estimated; the scan set nothing aside beyond what is already in use)</li>
+        ) : (
+          part('The system keeps free', s.kept_free_gb, 'estimated')
+        )}
         {s.left_gb !== null && s.left_gb < 0 ? part('Short by', -s.left_gb, 'estimated') : part('Left', s.left_gb, 'estimated')}
       </ul>
     </details>
@@ -439,7 +446,9 @@ function Memory({ loading }: { loading: Loading }) {
               </p>
             ),
         )}
-        {server.state === 'failed' && server.reason && <p className="muted-sm">llama.cpp: {server.reason}</p>}
+        {(server.state === 'failed' || server.state === 'exited') && server.reason && (
+          <p className="muted-sm">llama.cpp: {server.reason}</p>
+        )}
       </div>
       {ollama.loaded === null && <p className="muted-sm">Ollama did not answer, so TOOL cannot tell what it has loaded.</p>}
       <ul>
@@ -539,6 +548,7 @@ function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
   // A model file TOOL can start. The running server is listed with its own controls above.
   if (entry.provider !== 'llamacpp' || entry.hosted || entry.endpoint) return null;
   const suggested = entry.suggested_ctx?.tokens;
+  const limit = entry.declared_ctx.value;
   return (
     <p className="muted-sm">
       <label>
@@ -567,6 +577,11 @@ function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
       >
         Start with llama.cpp
       </button>
+      {limit !== null && Number(context) > limit && (
+        <span role="status" style={{ display: 'block' }}>
+          That is above the model's own limit of {limit} tokens. It may not start, or answer badly past the limit.
+        </span>
+      )}
     </p>
   );
 }

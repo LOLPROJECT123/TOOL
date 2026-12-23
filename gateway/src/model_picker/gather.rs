@@ -47,7 +47,18 @@ const MAX_TAGS: u64 = 64;
 
 /// Does this name say the model was changed to refuse less? Whole words only.
 pub fn says_refusals_removed(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    // Joined words are split where a capital follows a small letter or a
+    // digit: "QwenAbliterated", "Llama3Uncensored", "abliteratedQ4".
+    let mut split = String::with_capacity(text.len() + 8);
+    let mut before = ' ';
+    for c in text.chars() {
+        if c.is_ascii_uppercase() && (before.is_ascii_lowercase() || before.is_ascii_digit()) {
+            split.push(' ');
+        }
+        split.push(c);
+        before = c;
+    }
+    let lower = split.to_ascii_lowercase();
     // A version number may be written against the word: "abliterated-v2", "uncensored2".
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -61,12 +72,17 @@ pub fn says_refusals_removed(text: &str) -> bool {
         matches!(
             w,
             "abliterated" | "abliterate" | "abliteration" | "uncensored" | "uncensor" | "decensored"
-                | "refusalremoved" | "refusalsremoved" | "norefusal" | "norefusals"
+                | "refusalremoved" | "refusalsremoved" | "norefusal" | "norefusals" | "refusalfree"
         )
     };
     words.iter().any(|w| one(w))
         || words.windows(2).any(|p| {
-            matches!(p, ["refusal" | "refusals", "removed"] | ["no", "refusal" | "refusals"] | ["removed", "refusal" | "refusals"])
+            matches!(
+                p,
+                ["refusal" | "refusals", "removed" | "free"]
+                    | ["no" | "removed", "refusal" | "refusals"]
+                    | ["un", "censored"]
+            )
         })
 }
 
@@ -107,6 +123,8 @@ pub struct Engines {
     pub detail_deadline: Duration,
     /// Builds the client for the requests to Ollama.
     pub build_client: fn(Duration) -> Option<reqwest::Client>,
+    /// Reads the free RAM, in GB.
+    pub free_ram_gb: fn() -> f64,
 }
 
 impl Default for Engines {
@@ -119,8 +137,16 @@ impl Default for Engines {
             probe_timeout: PROBE_TIMEOUT,
             detail_deadline: DETAIL_DEADLINE,
             build_client: probe_client,
+            free_ram_gb,
         }
     }
+}
+
+/// The RAM free now.
+pub(super) fn free_ram_gb() -> f64 {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    round2(sys.available_memory() as f64 / GIB)
 }
 
 /// A client for plain `http://` to this computer. It loads no certificates,
@@ -207,16 +233,28 @@ fn skip_bytes<R: Read>(r: &mut R, n: u64) -> Option<()> {
     (std::io::copy(&mut r.by_ref().take(n), &mut std::io::sink()).ok()? == n).then_some(())
 }
 
-/// Step over one metadata value.
-fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
-    let size = |kind: u32| match kind {
-        0 | 1 | 7 => Some(1u64),
+/// Step over the elements of a list.
+fn skip_elements<R: Read>(r: &mut R, element: u32, count: u64, depth: u32) -> Option<()> {
+    match fixed_size(element) {
+        Some(n) => skip_bytes(r, count.checked_mul(n)?),
+        // Each turn reads bytes or fails, so the budget bounds this.
+        None => (0..count).try_for_each(|_| skip_value(r, element, depth + 1)),
+    }
+}
+
+fn fixed_size(kind: u32) -> Option<u64> {
+    match kind {
+        0 | 1 | 7 => Some(1),
         2 | 3 => Some(2),
         4 | 5 | 6 => Some(4),
         10 | 11 | 12 => Some(8),
         _ => None,
-    };
-    if let Some(n) = size(kind) {
+    }
+}
+
+/// Step over one metadata value.
+fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
+    if let Some(n) = fixed_size(kind) {
         return skip_bytes(r, n);
     }
     match kind {
@@ -227,11 +265,7 @@ fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
         9 if depth < 2 => {
             let element = read_u32_le(r).ok()?;
             let count = read_u64_le(r).ok()?;
-            match size(element) {
-                Some(n) => skip_bytes(r, count.checked_mul(n)?),
-                // Each turn reads bytes or fails, so the budget bounds this.
-                None => (0..count).try_for_each(|_| skip_value(r, element, depth + 1)),
-            }
+            skip_elements(r, element, count, depth)
         }
         _ => None,
     }
@@ -248,17 +282,29 @@ fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Opti
             let v = read_u64_le(r).ok()?;
             arch.set(key, (kind == 10 || v <= i64::MAX as u64).then_some(v), None);
         }
-        8 if key == "general.license" || NAME_KEYS.contains(&key) => {
-            let limit = if key == "general.license" { MAX_LICENCE_BYTES } else { MAX_NAME_BYTES };
-            read_text(r, key, limit, arch)?;
+        8 if key == "general.license" => {
+            let len = read_u64_le(r).ok()?;
+            if len > MAX_LICENCE_BYTES {
+                return skip_bytes(r, len);
+            }
+            read_text(r, key, len, len, arch)?;
+        }
+        8 if NAME_KEYS.contains(&key) => {
+            let len = read_u64_le(r).ok()?;
+            read_text(r, key, len, MAX_NAME_BYTES, arch)?;
         }
         9 if key == TAGS_KEY => {
             let element = read_u32_le(r).ok()?;
             let count = read_u64_le(r).ok()?;
+            if element != 8 {
+                return skip_elements(r, element, count, 0);
+            }
             for i in 0..count {
-                match element {
-                    8 if i < MAX_TAGS => read_text(r, key, MAX_NAME_BYTES, arch)?,
-                    _ => skip_value(r, element, 1)?,
+                let len = read_u64_le(r).ok()?;
+                if i < MAX_TAGS {
+                    read_text(r, key, len, MAX_NAME_BYTES, arch)?;
+                } else {
+                    skip_bytes(r, len)?;
                 }
             }
         }
@@ -270,16 +316,13 @@ fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Opti
     Some(())
 }
 
-/// One header string into `arch`, or past it if longer than `limit`.
-fn read_text<R: Read>(r: &mut R, key: &str, limit: u64, arch: &mut Arch) -> Option<()> {
-    let len = read_u64_le(r).ok()?;
-    if len > limit {
-        return skip_bytes(r, len);
-    }
-    let mut text = vec![0u8; len as usize];
+/// The first `limit` bytes of a header string of `len` bytes into `arch`; the
+/// rest is stepped over.
+fn read_text<R: Read>(r: &mut R, key: &str, len: u64, limit: u64, arch: &mut Arch) -> Option<()> {
+    let mut text = vec![0u8; len.min(limit) as usize];
     r.read_exact(&mut text).ok()?;
     arch.set(key, None, Some(&String::from_utf8_lossy(&text)));
-    Some(())
+    skip_bytes(r, len.saturating_sub(limit))
 }
 
 /// `split.count`, in any integer width. None if it is not an integer.
@@ -498,9 +541,7 @@ pub struct Hardware {
     pub kept_free_gb: Option<f64>,
 }
 
-pub(super) fn hardware(report: &SystemDiscoveryReport) -> Hardware {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
+pub(super) fn hardware(report: &SystemDiscoveryReport, free_ram_gb: f64) -> Hardware {
     let memory = &report.memory.value;
     let gpus = &report.gpus.value;
     // What the scan says about the memory, never the vendor or the model name.
@@ -510,7 +551,7 @@ pub(super) fn hardware(report: &SystemDiscoveryReport) -> Hardware {
     // A card with no total could not be read; that is not the same as 0 GB.
     let free_gpu_gb = cards.iter().filter(|g| g.vram_total_gb > 0.0).map(|g| g.vram_free_gb).max_by(f64::total_cmp);
     Hardware {
-        free_ram_gb: round2(sys.available_memory() as f64 / GIB),
+        free_ram_gb,
         free_gpu_gb,
         gpu_reading_reliable: unified
             || (!report.gpus.source.contains("windows-cim") && cards.iter().all(|g| g.vram_total_gb > 0.0)),
@@ -548,6 +589,7 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
         free_gb,
         kept_free_gb: hw.kept_free_gb,
         left_gb,
+        gpu_reading_reliable: hw.gpu_reading_reliable,
     });
     let done = |badge, mut reason: String| {
         if hw.cards > 1 && !loaded {
@@ -622,8 +664,10 @@ pub fn suggest_context(
     if weights_gb.is_none() || arch.context_gb(1, "f16").is_none() {
         return none("its size or its context memory is not known.");
     }
+    // Not one that would also be shown as short of memory.
     let fits = |tokens: &u64| {
-        fit(hw, weights_gb, arch.context_gb(*tokens, "f16"), projector_gb, *tokens, false).badge == Badge::Fits
+        let f = fit(hw, weights_gb, arch.context_gb(*tokens, "f16"), projector_gb, *tokens, false);
+        f.badge == Badge::Fits && f.sum.and_then(|s| s.left_gb).is_none_or(|left| left >= 0.0)
     };
     match SUGGESTED_SIZES.into_iter().filter(|s| *s <= limit).find(fits) {
         Some(tokens) => Suggestion {
@@ -763,6 +807,8 @@ pub struct Starting {
     /// The scan found models on this computer.
     pub local_models: bool,
     pub model: Option<StartingModel>,
+    /// No model was given because of the ones changed to refuse less.
+    pub changed_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -776,40 +822,59 @@ pub struct StartingModel {
 pub async fn starting_model(report: &SystemDiscoveryReport, engines: &Engines) -> Result<Starting, &'static str> {
     const UNREAD: &str = "TOOL could not check the models on this computer in time.";
     let client = is_local_http(&engines.ollama).then(|| (engines.build_client)(engines.probe_timeout)).flatten();
-    let found = |model| Ok(Starting { local_models: !report.local_models.is_empty(), model });
+    let mut changed = false;
+    let local_models = !report.local_models.is_empty();
+    let found = |model: StartingModel| Ok(Starting { local_models, model: Some(model), changed_only: false });
     for m in &report.local_models {
         let model_id = if m.path_or_ref.is_empty() { &m.name } else { &m.path_or_ref };
         let is_path = Path::new(model_id).is_absolute();
         let file_name = Path::new(model_id).file_name().filter(|_| is_path).map(|n| n.to_string_lossy().into_owned());
         if says_refusals_removed(file_name.as_deref().unwrap_or(model_id)) || says_refusals_removed(&m.name) {
+            changed = true;
             continue;
         }
         if m.source_runtime == "ollama" {
-            // A name that sends the question elsewhere is not asked about.
-            if !is_forwarded_name(model_id) {
-                let ask = async {
-                    let url = format!("{}/api/show", engines.ollama);
-                    let request = client.as_ref()?.post(url).json(&serde_json::json!({ "model": model_id }));
-                    bounded_json(request.send().await.ok()?.error_for_status().ok()?).await
-                };
-                let show = tokio::time::timeout(engines.detail_deadline, ask).await.ok().flatten().ok_or(UNREAD)?;
-                let mut arch = Arch::default();
-                set_model_info(&mut arch, &show);
-                if arch.refusals_removed {
-                    continue;
-                }
+            // It runs on another computer: not asked about, and not given.
+            if is_forwarded_name(model_id) {
+                continue;
+            }
+            let ask = async {
+                let url = format!("{}/api/show", engines.ollama);
+                let request = client.as_ref()?.post(url).json(&serde_json::json!({ "model": model_id }));
+                bounded_json(request.send().await.ok()?.error_for_status().ok()?).await
+            };
+            let show = tokio::time::timeout(engines.detail_deadline, ask).await.ok().flatten().ok_or(UNREAD)?;
+            if names_a_remote(&show) {
+                continue;
+            }
+            if !show["model_info"].is_object() {
+                return Err(UNREAD);
+            }
+            let mut arch = Arch::default();
+            set_model_info(&mut arch, &show);
+            if arch.refusals_removed {
+                changed = true;
+                continue;
             }
         } else if m.endpoint.is_none() {
             let wanted = BTreeMap::from([(model_id.clone(), true)]);
             let facts = look_at(Reads::shared(), wanted, engines.file_deadline, look).await;
             let seen = facts.get(model_id).ok_or(UNREAD)?;
-            if !seen.is_file || seen.arch.refusals_removed {
-                continue; // removed since the scan, or of the class
+            if !seen.is_file {
+                continue; // removed since the scan
+            }
+            if seen.arch.refusals_removed {
+                changed = true;
+                continue;
+            }
+            // A header that was not read through says nothing about the model.
+            if seen.arch.split.is_none() {
+                return Err(UNREAD);
             }
         }
-        return found(Some(StartingModel { source_runtime: m.source_runtime.clone(), model_id: model_id.clone() }));
+        return found(StartingModel { source_runtime: m.source_runtime.clone(), model_id: model_id.clone() });
     }
-    found(None)
+    Ok(Starting { local_models, model: None, changed_only: changed })
 }
 
 /// The `model_info` of an `/api/show` answer.
@@ -1024,7 +1089,7 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
     let wanted: Vec<String> = paths.keys().cloned().collect();
     let facts = look_at(Reads::shared(), paths, engines.file_deadline, look).await;
     let missed = |path: &str| wanted.iter().any(|w| w == path) && !facts.contains_key(path);
-    let hw = hardware(&report);
+    let hw = hardware(&report, (engines.free_ram_gb)());
     let mut entries: Vec<Entry> = Vec::new();
     let llama_endpoint = format!("{}/v1", engines.llamacpp);
 
@@ -1109,7 +1174,9 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
 
     if let Some((run, file)) = run.as_ref().zip(hosted_file) {
         let seen = facts.get(file).cloned().unwrap_or_default();
-        add_hosted(&mut entries, &seen, file, &hw, run, context_needed);
+        // What the server says it loaded, not what TOOL asked for.
+        let context = crate::engine_host::handle(engines.host.as_ref()).status().await.metrics.context_per_slot;
+        add_hosted(&mut entries, &seen, file, &hw, run, context, context_needed);
     }
 
     for e in entries.iter_mut() {
@@ -1198,7 +1265,7 @@ fn not_on_this_computer(e: &mut Entry, runs: Runs) {
 
 /// The server TOOL started and the file it serves are one entry, named as the
 /// chat names the server.
-fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardware, run: &Running, needed: u64) {
+fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardware, run: &Running, context: Option<u64>, needed: u64) {
     let serves = |file: &str| crate::engine_host::model_id_of(file) == run.model_file;
     let mut aka = vec![Key { provider: "llamacpp".into(), model_id: file.into(), hosted: false }];
     entries.retain(|e| {
@@ -1215,7 +1282,7 @@ fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardw
     e.hosted = true;
     e.running = run.ready;
     e.loaded = Field::of(Source::Reported, Some(run.ready));
-    e.loaded_ctx = Field::of(Source::Reported, run.context);
+    e.loaded_ctx = Field::of(Source::Reported, context);
     apply_fit(&mut e, hw, &arch, weights, projector, needed);
     entries.push(e);
 }

@@ -70,6 +70,8 @@ pub struct Sum {
     pub kept_free_gb: Option<f64>,
     /// Free memory after the model and what the system keeps. Negative: short.
     pub left_gb: Option<f64>,
+    /// False: the graphics figure may be wrong.
+    pub gpu_reading_reliable: bool,
 }
 
 /// The context size TOOL suggests, and why. No size means "not known".

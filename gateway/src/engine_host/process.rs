@@ -219,7 +219,9 @@ impl Process {
         self.job.terminate();
         #[cfg(unix)]
         if self.group_exists() {
-            // SAFETY: the group exists, so the id is still the one we made.
+            // SAFETY: killpg only sends a signal. The group has not been seen
+            // empty (`ended` is false) and was there a moment ago. After the
+            // watcher was waited for, that does not prove the id is still ours.
             unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
         }
         let _ = self.child.kill();

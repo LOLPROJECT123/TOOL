@@ -199,6 +199,11 @@ export default function App() {
   };
 
   const loadInitial = async () => {
+    // The built-in and Local Only until more is known, also if the gateway
+    // cannot be asked. A model chosen by hand meanwhile stays.
+    const waiting: Selected = { provider: 'local_builtin', model_id: 'qwen3-4b-local' };
+    setChosen((now) => (now === chosen ? waiting : now));
+    setPrivacyClass('local_only');
     try {
       const [discRes, profRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
         fetch('/api/discovery'),
@@ -221,20 +226,32 @@ export default function App() {
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
-        if (d.local_models && d.local_models.length > 0) {
-          const m = d.local_models[0];
-          setChosen({ provider: chatProvider(m.source_runtime), model_id: m.path_or_ref || m.name });
-          setPrivacyClass('local_only');
-        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'gemini' && p.configured)) {
-          setChosen({ provider: 'gemini', model_id: 'gemini-3.5-flash-lite' });
-          setPrivacyClass('api_ok');
-        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'openrouter' && p.configured)) {
-          setChosen({ provider: 'openrouter', model_id: 'openai/gpt-4.1-mini' });
-          setPrivacyClass('api_ok');
-        } else {
-          setChosen({ provider: 'local_builtin', model_id: 'qwen3-4b-local' });
-          setPrivacyClass('local_only');
-        }
+        void (async () => {
+          try {
+            const res = await fetch('/api/model-picker/starting-model', { signal: AbortSignal.timeout(10000) });
+            if (!res.ok) return;
+            const start = await res.json();
+            const first = (provider: string, model_id: string) =>
+              setChosen((now) => (now === waiting ? { provider, model_id } : now));
+            const has = (name: string) => d.api_providers?.some((p) => p.provider === name && p.configured);
+            if (start.model) {
+              first(chatProvider(start.model.source_runtime), start.model.model_id);
+            } else if (start.changed_only) {
+              setChatError('The models on this computer were changed so they refuse less. Choose one yourself to use it.');
+            } else if (start.local_models === false && !d.local_models?.length && !gatewayLocked) {
+              // A paid model may start only where there is none on this computer.
+              if (has('gemini')) {
+                first('gemini', 'gemini-3.5-flash-lite');
+                setPrivacyClass('api_ok');
+              } else if (has('openrouter')) {
+                first('openrouter', 'openai/gpt-4.1-mini');
+                setPrivacyClass('api_ok');
+              }
+            }
+          } catch {
+            // The built-in stays.
+          }
+        })();
       }
       if (profRes.ok) {
         const p = await profRes.json();

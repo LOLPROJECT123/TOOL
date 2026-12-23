@@ -320,6 +320,7 @@ fn closed() -> Engines {
         probe_timeout: PATIENT,
         detail_deadline: PATIENT,
         build_client: gather::probe_client,
+        free_ram_gb: gather::free_ram_gb,
     }
 }
 
@@ -672,7 +673,7 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let run = running(Some(&host)).expect("ready");
-    assert_eq!((run.model_id.as_str(), run.context, run.ready), ("tiny-q4.gguf", Some(4096), true));
+    assert_eq!((run.model_id.as_str(), run.ready), ("tiny-q4.gguf", true));
     assert_eq!(run.model_file, model_id_of(&path));
     let key = crate::engine_host::key_for(&reqwest::Url::parse(&run.base_url).unwrap()).expect("our server");
     assert!(!serde_json::to_string(&run).unwrap().contains(&key));
@@ -680,6 +681,7 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     let got = gather::gather(&s, &engines, 8192).await;
     let ours: Vec<_> = got.entries.iter().filter(|e| e.name.starts_with("tiny-q4")).collect();
     assert_eq!(ours.len(), 1, "one entry, not a file and a server");
+    assert_eq!(ours[0].loaded_ctx, Field::of(Source::Reported, Some(4096)), "what the server says");
     assert_eq!((ours[0].provider.as_str(), ours[0].model_id.as_str()), ("llamacpp", "tiny-q4.gguf"));
     assert_eq!(ours[0].endpoint.as_deref(), Some(run.base_url.as_str()));
     assert!(!serde_json::to_string(&got.entries).unwrap().contains(&key));
@@ -886,7 +888,7 @@ fn report(source: &str, cards: &[(f64, f64)]) -> crate::detect::SystemDiscoveryR
 
 #[test]
 fn a_doubtful_graphics_reading_never_says_too_large() {
-    let h = gather::hardware(&report("windows-cim", &[(4.0, 4.0)]));
+    let h = gather::hardware(&report("windows-cim", &[(4.0, 4.0)]), 16.0);
     assert!(!h.gpu_reading_reliable);
     let mut shaky = hw(2.0, Some(4.0));
     shaky.gpu_reading_reliable = false;
@@ -894,11 +896,11 @@ fn a_doubtful_graphics_reading_never_says_too_large() {
     assert_eq!(fit(&shaky, Some(40.0), None, 0.0, 8192, false).badge, Badge::Unknown);
 
     // Unreadable is not 0 GB.
-    let h = gather::hardware(&report("amd-sysfs", &[(0.0, 0.0)]));
+    let h = gather::hardware(&report("amd-sysfs", &[(0.0, 0.0)]), 16.0);
     assert_eq!((h.free_gpu_gb, h.gpu_reading_reliable), (None, false));
 
     // Two cards: the freer one, not the sum, and it is said.
-    let h = gather::hardware(&report("nvidia-smi", &[(8.0, 6.0), (8.0, 7.0)]));
+    let h = gather::hardware(&report("nvidia-smi", &[(8.0, 6.0), (8.0, 7.0)]), 16.0);
     assert_eq!((h.free_gpu_gb, h.cards), (Some(7.0), 2));
     let f = fit(&hw(16.0, Some(7.0)), Some(4.0), Some(1.0), 0.0, 8192, false);
     assert!(!f.reason.contains("graphics cards"));
@@ -2156,7 +2158,7 @@ fn a_shared_memory_pool_is_counted_once() {
         }
         v["memory"]["value"]["unified_memory"] = json!(unified_memory);
         v["memory"]["value"]["usable_for_models_gb"] = json!(6.5);
-        gather::hardware(&serde_json::from_value(v).unwrap())
+        gather::hardware(&serde_json::from_value(v).unwrap(), 16.0)
     };
     // The scan marks the memory or every graphics processor as shared.
     for h in [with(true, &[true]), with(true, &[false]), with(false, &[true])] {
@@ -2240,6 +2242,14 @@ fn the_class_is_recognised_by_whole_words_only() {
         "gemma_refusals_removed",
         "x-norefusal",
         "x No Refusals",
+        "QwenAbliterated",
+        "Llama3Uncensored",
+        "abliteratedQ4",
+        "Qwen3-8B-abliterated-v2.1",
+        "abliterated_i1-GGUF",
+        "un-censored",
+        "UnCensored-7b",
+        "refusal-free",
     ] {
         assert!(gather::says_refusals_removed(name), "{name}");
     }
@@ -2427,13 +2437,16 @@ async fn the_server_starts_with_the_suggested_or_the_chosen_context() {
     };
     // The first needs almost nothing for its context, the second 1 GB for
     // every 8K tokens.
-    let l = llama_with(true, &shape(1, 1, 8), &shape(32, 8, 128));
-    let context = || crate::engine_host::running(Some(&l.host)).and_then(|r| r.context);
+    let mut l = llama_with(true, &shape(1, 1, 8), &shape(32, 8, 128));
+    // 8 GB free, whatever this computer has.
+    l.loads = Loads::new(Engines { free_ram_gb: || 8.0, ..l.loads.engines.clone() }, quick());
+    let host = l.host.clone();
+    let context = || async { host.status().await.run.and_then(|r| r.settings.context) };
 
     let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", file(&l.one)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{v}");
     l.ready("one-q4.gguf").await;
-    assert_eq!(context(), Some(32768), "the suggested size: the model's own limit");
+    assert_eq!(context().await, Some(32768), "the suggested size: the model's own limit");
 
     let mut body = l.replace();
     body["context"] = json!(100);
@@ -2442,12 +2455,12 @@ async fn the_server_starts_with_the_suggested_or_the_chosen_context() {
     body["context"] = json!(1_048_576);
     let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", body.clone()).await;
     assert_eq!((status, v["needs"].as_str()), (StatusCode::CONFLICT, Some("confirm_too_large")), "{v}");
-    assert_eq!(context(), Some(32768));
+    assert_eq!(context().await, Some(32768));
     body["confirm_too_large"] = json!(true);
     let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{v}");
     l.ready("two-q4.gguf").await;
-    assert_eq!(context(), Some(1_048_576), "the owner's choice");
+    assert_eq!(context().await, Some(1_048_576), "the owner's choice");
     l.host.stop(&l.s.db, "owner").await;
 }
 
@@ -2475,9 +2488,9 @@ async fn a_new_chat_never_starts_with_a_changed_model() {
     assert_eq!(v["model"]["model_id"], plain.to_str().unwrap(), "{v}");
     // Only changed models: said so, and nothing is put in their place.
     let (_, v) = ask(vec![by_name, by_header], closed()).await;
-    assert_eq!(v, json!({"local_models": true, "model": null}));
+    assert_eq!(v, json!({"local_models": true, "model": null, "changed_only": true}));
     let (_, v) = ask(vec![], closed()).await;
-    assert_eq!(v, json!({"local_models": false, "model": null}));
+    assert_eq!(v, json!({"local_models": false, "model": null, "changed_only": false}));
     // No time to read the header: an error, not the unchecked first entry.
     let (status, v) = ask(vec![plain], Engines { file_deadline: std::time::Duration::ZERO, ..closed() }).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
@@ -2497,8 +2510,121 @@ async fn ollamas_header_counts_for_the_starting_model_too() {
     assert_eq!(v["model"], json!({"source_runtime": "ollama", "model_id": "tiny:1b"}), "{v}");
     fake.lock().unwrap().finetune = Some("abliterated");
     let (_, v) = get(engines.clone()).await;
-    assert_eq!(v, json!({"local_models": true, "model": null}));
+    assert_eq!(v, json!({"local_models": true, "model": null, "changed_only": true}));
     assert!(fake.lock().unwrap().generates().is_empty(), "nothing is loaded");
     let (status, v) = get(closed()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+}
+
+#[tokio::test]
+async fn a_file_that_was_not_read_through_is_not_the_starting_model() {
+    let dir = tempfile::tempdir().unwrap();
+    // A value of an unknown type ends the reading before the name.
+    let mut half = header(&[], &[], &[]);
+    half[16..24].copy_from_slice(&2u64.to_le_bytes());
+    for (key, kind, value) in [("a.b", 99u32, &b""[..]), ("general.finetune", 8, b"uncensored")] {
+        half.extend((key.len() as u64).to_le_bytes());
+        half.extend(key.as_bytes());
+        half.extend(kind.to_le_bytes());
+        if kind == 8 {
+            half.extend((value.len() as u64).to_le_bytes());
+        }
+        half.extend(value);
+    }
+    for (name, bytes) in [("half.gguf", half), ("other.gguf", b"XXXX".to_vec())] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let s = state(data.path(), discovery(&[&file], &[]));
+        let (status, v) = call(&s, closed(), owner(&s), "GET", "/model-picker/starting-model", json!({})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}: {v}");
+        assert!(v["model"].is_null(), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_ollama_runs_elsewhere_is_not_the_starting_model() {
+    let found = |name: &str| {
+        let mut found = discovery(&[], &[]);
+        found["local_models"] = json!([{"id": name, "name": name, "source_runtime": "ollama", "format": "GGUF", "quant": "",
+            "size_gb": 1.0, "est_params_b": 1.0, "path_or_ref": name, "license_hint": "", "endpoint": "http://127.0.0.1:11434/v1"}]);
+        found
+    };
+    let elsewhere = json!({"local_models": true, "model": null, "changed_only": false});
+    for (name, show, status) in [
+        ("big:120b-cloud", json!({"model_info": {}}), StatusCode::OK),
+        ("copy:1b", json!({"remote_host": "https://example.com", "remote_model": "x"}), StatusCode::OK),
+        ("odd:1b", json!([]), StatusCode::SERVICE_UNAVAILABLE),
+        ("empty:1b", json!({}), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), found(name));
+        let engines = fake_ollama_with(json!({"models": []}), Some(show)).await;
+        let (got, v) = call(&s, engines, owner(&s), "GET", "/model-picker/starting-model", json!({})).await;
+        assert_eq!(got, status, "{name}: {v}");
+        if status == StatusCode::OK {
+            assert_eq!(v, elsewhere, "{name}");
+        } else {
+            assert!(v["model"].is_null(), "{name}: {v}");
+        }
+    }
+}
+
+#[test]
+fn a_long_list_of_tags_or_a_long_name_is_read_within_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |mut bytes: Vec<u8>, extra: &[u8]| {
+        bytes.extend(extra);
+        let path = dir.path().join("h.gguf");
+        std::fs::write(&path, bytes).unwrap();
+        gather::read_arch(&path).unwrap()
+    };
+    // A list of bytes under the tags key is stepped over in one go: the key
+    // after it is still read.
+    let mut bytes = header(&[], &[], &[]);
+    bytes[16..24].copy_from_slice(&2u64.to_le_bytes());
+    let mut list = (12u64).to_le_bytes().to_vec();
+    list.extend(b"general.tags");
+    list.extend(9u32.to_le_bytes());
+    list.extend(0u32.to_le_bytes());
+    list.extend((8u64 << 20).to_le_bytes());
+    list.extend(vec![0u8; 8 << 20]);
+    let after = header(&[], &[], &[("llama.context_length", 4096)]);
+    list.extend(&after[24..]);
+    assert_eq!(read(bytes, &list).ctx, Some(4096));
+
+    // The start of a long name counts, and what follows it is still read.
+    let long = format!("abliterated {}", "a".repeat(600));
+    let arch = read(header(&[("general.name", &long)], &[], &[("llama.context_length", 4096)]), &[]);
+    assert_eq!((arch.refusals_removed, arch.ctx), (true, Some(4096)));
+}
+
+#[test]
+fn a_size_that_would_also_be_short_of_memory_is_not_suggested() {
+    let mut h = hw(10.65, None);
+    h.kept_free_gb = Some(1.5);
+    let suggested = gather::suggest_context(&h, Some(2.0), &gigabyte_per_8k(), 0.0, Some(131072), false);
+    assert_eq!(suggested.tokens, Some(32768));
+    let left = fit(&h, Some(2.0), gigabyte_per_8k().context_gb(32768, "f16"), 0.0, 32768, false).sum.unwrap().left_gb;
+    assert!(left.unwrap() >= 0.0, "{left:?}");
+}
+
+#[tokio::test]
+async fn the_context_of_tools_server_is_what_it_reports_not_what_was_asked() {
+    let numbers =
+        [("llama.block_count", 1), ("llama.attention.head_count", 1), ("llama.attention.key_length", 8), ("llama.context_length", 32768)];
+    let shape = header(&[], &[], &numbers);
+    let l = llama_with(true, &shape, &shape);
+    let mut body = file(&l.one);
+    body["context"] = json!(131072);
+    let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    l.ready("one-q4.gguf").await;
+    let engines = Engines { host: Some(l.host.clone()), ..closed() };
+    let (_, v) = call(&l.s, engines, owner(&l.s), "POST", "/model-picker", json!({"context_needed": 60000})).await;
+    let e = v["entries"].as_array().unwrap().iter().find(|e| e["hosted"] == true).unwrap();
+    // The stand-in server reports 4096.
+    assert_eq!(e["loaded_ctx"], json!({"value": 4096, "source": "reported"}), "{v}");
+    assert!(e["context_short"].as_str().unwrap().contains("4096"), "{v}");
+    l.host.stop(&l.s.db, "owner").await;
 }
