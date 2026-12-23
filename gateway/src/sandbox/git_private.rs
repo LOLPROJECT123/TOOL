@@ -599,6 +599,11 @@ fn settings_of(tree: &Path, git_dir: &Path, total: &mut u64) -> Result<Own, Stri
         if name == "include.path" || (name.starts_with("includeif.") && name.ends_with(".path")) {
             check_include(tree, git_dir, &origin, &value)?;
         }
+        // The command's git would follow this from the private folder. Read
+        // here as well: TOOL's git may be told its work tree.
+        if name == "core.worktree" && std::fs::canonicalize(git_dir.join(&value)).ok() != std::fs::canonicalize(tree).ok() {
+            return Err(format!("git does not use {} as its work tree (core.worktree)", tree.display()));
+        }
         if name == "core.sparsecheckout" {
             sparse = git_flag(&value)?;
         }
@@ -1180,6 +1185,9 @@ mod tests {
         done(&["config", "core.worktree", &above], &ws);
         let said = refusal(&root, &ws);
         assert!(said.contains("work tree"), "{said}");
+        // The control: the folder itself, as git reads it from the git folder.
+        done(&["--git-dir=.git", "config", "core.worktree", ".."], &ws);
+        snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Copy)).unwrap();
     }
 
     #[test]
