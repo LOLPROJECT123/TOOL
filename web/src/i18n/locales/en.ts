@@ -22,7 +22,6 @@ export const en = {
   'common.showMore': 'Show more',
   'common.showLess': 'Show less',
   'common.language': 'Language',
-  'common.itemCount': '{{count}} items',
   'common.greeting': 'Welcome back, {{name}}',
   'common.updatedAt': 'Updated {{time}}',
 
@@ -41,10 +40,10 @@ export const en = {
 
   // Privacy & Local Only copy
   'privacy.localOnly': 'Local only',
-  'privacy.localOnlyTitle': 'Private on this device',
+  'privacy.localOnlyTitle': 'Local Only',
   'privacy.localOnlyDescription':
     'Nothing is sent to paid or outside AI providers. Models on your own computer or your own network can be used.',
-  'privacy.toggleLabel': 'Keep everything local only',
+  'privacy.toggleLabel': 'Block paid and outside AI providers',
   'privacy.leavesComputer': 'This leaves your computer.',
   'privacy.mayCostMoney': 'This may cost money.',
 
@@ -68,7 +67,7 @@ export const en = {
   'usage.label.summary': '{{amount}} ({{precision}})',
 
   // Relative time formatting
-  'time.justNow': 'Just now',
+  'time.justNow': 'just now',
   'time.minutesAgo': '{{count}} min ago',
   'time.inMinutes': 'In {{count}} min',
   'time.hoursAgo': '{{count}} hr ago',

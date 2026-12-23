@@ -132,6 +132,37 @@ export function resolveLocale(
 }
 
 /**
+ * Returns the full BCP-47 tag from `navigatorLanguages` when it matches the active `locale`
+ * (e.g. `('es', ['es-MX']) -> 'es-MX'`), otherwise falls back to `locale`.
+ */
+export function resolveNumberLocaleTag(
+  locale: LocaleCode,
+  navigatorLanguages?: readonly string[] | null,
+): string {
+  const candidates =
+    navigatorLanguages !== undefined
+      ? navigatorLanguages
+      : typeof navigator !== 'undefined' && Array.isArray(navigator.languages)
+        ? navigator.languages
+        : typeof navigator !== 'undefined' && navigator.language
+          ? [navigator.language]
+          : null;
+
+  if (candidates) {
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string') continue;
+      const trimmed = candidate.trim();
+      if (!trimmed) continue;
+      if (matchLocaleTag(trimmed) === locale) {
+        return trimmed.replace(/_/g, '-');
+      }
+    }
+  }
+
+  return locale;
+}
+
+/**
  * Plain-text message lookup with automatic fallback to English and safe `{{param}}` interpolation.
  * Does not parse or inject HTML.
  */
@@ -140,8 +171,14 @@ export function translate(
   key: MessageKey,
   params?: MessageParams,
 ): string {
-  const activeCatalog = CATALOGS[locale] ?? en;
-  const template = activeCatalog[key] || en[key] || key;
+  const activeCatalog = Object.prototype.hasOwnProperty.call(CATALOGS, locale)
+    ? CATALOGS[locale]
+    : en;
+  const localized = Object.prototype.hasOwnProperty.call(activeCatalog, key)
+    ? activeCatalog[key]
+    : '';
+  const fallback = Object.prototype.hasOwnProperty.call(en, key) ? en[key] : '';
+  const template = localized || fallback || String(key);
 
   if (!params) return template;
 
@@ -220,6 +257,7 @@ export function writeStoredLocale(locale: LocaleCode): void {
 
 export interface I18nContextValue {
   readonly locale: LocaleCode;
+  readonly numberLocale: string;
   readonly dir: TextDirection;
   readonly setLocale: (next: LocaleCode) => void;
   readonly t: (key: MessageKey, params?: MessageParams) => string;
@@ -239,15 +277,18 @@ export interface I18nContextValue {
 }
 
 function createFallbackContext(locale: LocaleCode): I18nContextValue {
+  const numberLocale = locale;
   return {
     locale,
+    numberLocale,
     dir: localeDirection(locale),
     setLocale: () => {},
     t: (key, params) => translate(locale, key, params),
-    formatCount: (value, options) => formatCount(locale, value, options),
-    formatCurrency: (amount, currency, options) => formatCurrency(locale, amount, currency, options),
-    formatShortDate: (value, options) => formatShortDate(locale, value, options),
-    formatRelativeMinutes: (deltaMinutes) => formatRelativeMinutes(locale, deltaMinutes),
+    formatCount: (value, options) => formatCount(numberLocale, value, options),
+    formatCurrency: (amount, currency, options) =>
+      formatCurrency(numberLocale, amount, currency, options),
+    formatShortDate: (value, options) => formatShortDate(numberLocale, value, options),
+    formatRelativeMinutes: (deltaMinutes) => formatRelativeMinutes(numberLocale, deltaMinutes),
     supportedLocales: SUPPORTED_LOCALES,
     localeMetadata: LOCALE_METADATA,
   };
@@ -264,7 +305,7 @@ export interface LocaleProviderProps {
  * Returns the saved locale choice if valid, or defaults to `'en'`.
  * Does NOT auto-switch to browser languages while screens are still in English.
  */
-export function useStoredOrDefaultLocale(stored?: string | null): LocaleCode {
+export function getStoredOrDefaultLocale(stored?: string | null): LocaleCode {
   const candidate = stored !== undefined ? stored : readStoredLocale();
   return matchLocaleTag(candidate) ?? DEFAULT_LOCALE;
 }
@@ -273,7 +314,7 @@ function detectInitialLocale(initialLocale?: LocaleCode): LocaleCode {
   if (initialLocale && SUPPORTED_SET.has(initialLocale)) {
     return initialLocale;
   }
-  return matchLocaleTag(readStoredLocale()) ?? DEFAULT_LOCALE;
+  return getStoredOrDefaultLocale();
 }
 
 /**
@@ -282,6 +323,7 @@ function detectInitialLocale(initialLocale?: LocaleCode): LocaleCode {
  */
 export function LocaleProvider({ initialLocale, children }: LocaleProviderProps) {
   const [locale, setLocaleState] = useState<LocaleCode>(() => detectInitialLocale(initialLocale));
+  const numberLocale = useMemo(() => resolveNumberLocaleTag(locale), [locale]);
   const dir = localeDirection(locale);
 
   useEffect(() => {
@@ -299,17 +341,19 @@ export function LocaleProvider({ initialLocale, children }: LocaleProviderProps)
   const value = useMemo<I18nContextValue>(
     () => ({
       locale,
+      numberLocale,
       dir,
       setLocale,
       t: (key, params) => translate(locale, key, params),
-      formatCount: (val, options) => formatCount(locale, val, options),
-      formatCurrency: (amount, currency, options) => formatCurrency(locale, amount, currency, options),
-      formatShortDate: (val, options) => formatShortDate(locale, val, options),
-      formatRelativeMinutes: (delta) => formatRelativeMinutes(locale, delta),
+      formatCount: (val, options) => formatCount(numberLocale, val, options),
+      formatCurrency: (amount, currency, options) =>
+        formatCurrency(numberLocale, amount, currency, options),
+      formatShortDate: (val, options) => formatShortDate(numberLocale, val, options),
+      formatRelativeMinutes: (delta) => formatRelativeMinutes(numberLocale, delta),
       supportedLocales: SUPPORTED_LOCALES,
       localeMetadata: LOCALE_METADATA,
     }),
-    [locale, dir, setLocale],
+    [locale, numberLocale, dir, setLocale],
   );
 
   return createElement(I18nContext.Provider, { value }, children);

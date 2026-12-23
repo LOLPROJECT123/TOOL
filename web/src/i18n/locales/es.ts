@@ -23,7 +23,6 @@ export const es: MessageCatalog = {
   'common.showMore': 'Mostrar más',
   'common.showLess': 'Mostrar menos',
   'common.language': 'Idioma',
-  'common.itemCount': '{{count}} elementos',
   'common.greeting': 'Hola de nuevo, {{name}}',
   'common.updatedAt': 'Actualizado {{time}}',
 
@@ -42,10 +41,10 @@ export const es: MessageCatalog = {
 
   // Privacy & Local Only copy
   'privacy.localOnly': 'Solo local',
-  'privacy.localOnlyTitle': 'Privado en este dispositivo',
+  'privacy.localOnlyTitle': 'Solo local',
   'privacy.localOnlyDescription':
     'No se envía nada a proveedores de IA de pago ni externos. Se pueden usar modelos en tu propio equipo o en tu propia red.',
-  'privacy.toggleLabel': 'Mantener todo solo en local',
+  'privacy.toggleLabel': 'Bloquear proveedores de IA pagos o externos',
   'privacy.leavesComputer': 'Esto sale de tu equipo.',
   'privacy.mayCostMoney': 'Esto puede costar dinero.',
 
@@ -69,7 +68,7 @@ export const es: MessageCatalog = {
   'usage.label.summary': '{{amount}} ({{precision}})',
 
   // Relative time formatting
-  'time.justNow': 'Ahora mismo',
+  'time.justNow': 'ahora mismo',
   'time.minutesAgo': 'hace {{count}} min',
   'time.inMinutes': 'en {{count}} min',
   'time.hoursAgo': 'hace {{count}} h',

@@ -40,6 +40,7 @@ export function LocaleSwitcher({ className, onChange }: LocaleSwitcherProps) {
       dir,
     );
     if (nextIndex !== null) {
+      selectLocale(supportedLocales[nextIndex]);
       buttonRefs.current[nextIndex]?.focus();
     }
   };

@@ -215,7 +215,7 @@ function isElementVisible(el: HTMLElement): boolean {
   if (el.hasAttribute('hidden') || el.hasAttribute('disabled')) {
     return false;
   }
-  if (el.closest('[hidden], [aria-hidden="true"]')) {
+  if (el.closest('[hidden], [aria-hidden="true"], [inert]')) {
     return false;
   }
   if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
@@ -270,10 +270,25 @@ export function useFocusTrap(
     previousFocusRef.current =
       previouslyFocused instanceof HTMLElement ? previouslyFocused : null;
 
+    let addedTempTabIndex = false;
+    const hadTabIndexAttr = container.hasAttribute('tabindex');
+    const prevTabIndexAttr = hadTabIndexAttr ? container.getAttribute('tabindex') : null;
+
+    const ensureContainerFocusable = () => {
+      if (!container.hasAttribute('tabindex')) {
+        container.tabIndex = -1;
+        addedTempTabIndex = true;
+      }
+    };
+
     if (!container.contains(document.activeElement)) {
       const focusable = getFocusableElements(container);
-      const target = focusable[0] ?? container;
-      target.focus();
+      if (focusable.length > 0) {
+        focusable[0].focus();
+      } else {
+        ensureContainerFocusable();
+        container.focus();
+      }
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -293,6 +308,7 @@ export function useFocusTrap(
       const focusable = getFocusableElements(container);
       if (focusable.length === 0) {
         event.preventDefault();
+        ensureContainerFocusable();
         container.focus();
         return;
       }
@@ -316,6 +332,13 @@ export function useFocusTrap(
     return () => {
       activeTrapStack.remove(trapId);
       document.removeEventListener('keydown', handleKeyDown);
+      if (addedTempTabIndex) {
+        if (prevTabIndexAttr === null) {
+          container.removeAttribute('tabindex');
+        } else {
+          container.setAttribute('tabindex', prevTabIndexAttr);
+        }
+      }
       const restoreTarget = previousFocusRef.current;
       previousFocusRef.current = null;
       if (restoreTarget && restoreTarget.isConnected) {

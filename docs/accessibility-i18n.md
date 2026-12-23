@@ -57,11 +57,11 @@ function UsageSummary({ count, amount }: { count?: number; amount?: number }) {
 
 ### Key Rules
 
-- **Default to English**: `LocaleProvider` uses `useStoredOrDefaultLocale()` and does **not** auto-switch to `navigator.languages` while screens are still in English. `resolveLocale(preferred, navigator.languages)` is kept as a pure helper for when screens are translated.
+- **Default to English**: `LocaleProvider` uses `getStoredOrDefaultLocale()` and does **not** auto-switch to `navigator.languages` while screens are still in English. `resolveLocale(preferred, navigator.languages)` is kept as a pure helper for when screens are translated.
 - **No raw HTML in translations**: `translate()` performs plain-text `{{param}}` interpolation only.
 - **Honest unknown values**: `formatCount`, `formatItemCount`, `formatCurrency`, `formatShortDate`, and `formatRelativeMinutes` never throw and return the localized `Unknown` string (`error.unknown`) for `NaN`, non-finite numbers, or invalid dates—never `0` or `NaN`.
-- **Small positive costs**: `formatCurrency` never rounds `0 < amount < 0.01` down to `$0.00`; it returns localized `"less than $0.01"` (or `"less than 0.01 <CUR>"` for non-USD). Unknown currency codes are appended visibly instead of silently dropped.
-- **BCP-47 tags preserved**: `formatCount`, `formatItemCount`, `formatCurrency`, `formatShortDate`, and `formatRelativeMinutes` pass the full BCP-47 tag (e.g. `es-MX`) to `Intl.*` formatters.
+- **Small positive costs**: `formatCurrency` never rounds `0 < amount < 0.01` down to `$0.00`; it returns localized `"less than <formatted 0.01>"` using `Intl.NumberFormat` (or exact precision when the caller sets `maximumFractionDigits > 2`). Unknown currency codes are appended visibly instead of silently dropped.
+- **BCP-47 tags preserved**: `LocaleProvider` tracks both `locale` (`'en' | 'es' | 'fr' | 'ar'`) and `numberLocale` (via `resolveNumberLocaleTag(locale, navigator.languages)`), passing the full BCP-47 tag (e.g. `es-MX`) into `Intl.*` formatters.
 - **Date-only strings**: `formatShortDate` parses `"YYYY-MM-DD"` in local calendar time (not UTC midnight) and includes the year when it differs from the current calendar year.
 - **Key parity**: Every new key added to `web/src/i18n/locales/en.ts` must also be added to `es.ts`, `fr.ts`, and `ar.ts`. TypeScript enforces this and `node --test src/i18n/i18n.test.mjs` verifies no missing or empty strings.
 
@@ -70,7 +70,7 @@ function UsageSummary({ count, amount }: { count?: number; amount?: number }) {
 ### `SkipLink`
 Renders a keyboard-focusable link targeting `#main-content` (hidden visually until focused, minimum 44x44px hit target). The host page must add `id="main-content"` to its primary `<main>` element when mounting `SkipLink`.
 
-In `a11y.css`, `.skip-link` uses high-contrast defaults in both light mode (`#1a73e8` background, `#ffffff` text) and dark mode (`[data-theme='dark']`: `#8ab4f8` background, `#131314` text).
+In `a11y.css`, `.skip-link` uses `var(--accent)` (with `#1a73e8` only as the light-mode fallback and `#8ab4f8` as the `[data-theme='dark']` fallback) with `#ffffff` / `#131314` text.
 
 ### `AnnouncerProvider`, `useAnnouncer()`, and `LiveRegion`
 Use `announce(message, { politeness: 'polite' | 'assertive' })` for async state changes (such as switching locale, saving settings, or connection errors). Exact consecutive duplicates within `1200ms` are suppressed; distinct messages arriving within `250ms` are FIFO-queued and drained sequentially so none are dropped.

@@ -23,7 +23,6 @@ export const ar: MessageCatalog = {
   'common.showMore': 'عرض المزيد',
   'common.showLess': 'عرض أقل',
   'common.language': 'اللغة',
-  'common.itemCount': '{{count}} عناصر',
   'common.greeting': 'مرحبًا بعودتك، {{name}}',
   'common.updatedAt': 'تم التحديث {{time}}',
 
@@ -42,10 +41,10 @@ export const ar: MessageCatalog = {
 
   // Privacy & Local Only copy
   'privacy.localOnly': 'محلي فقط',
-  'privacy.localOnlyTitle': 'خاص على هذا الجهاز',
+  'privacy.localOnlyTitle': 'محلي فقط',
   'privacy.localOnlyDescription':
     'لا يتم إرسال أي شيء إلى مزودي ذكاء اصطناعي مدفوعين أو خارجيين. يمكن استخدام النماذج الموجودة على جهازك أو شبكتك الخاصة.',
-  'privacy.toggleLabel': 'إبقاء كل شيء محليًا فقط',
+  'privacy.toggleLabel': 'حظر مزوّدي الذكاء الاصطناعي المدفوعين أو الخارجيين',
   'privacy.leavesComputer': 'يغادر هذا جهازك.',
   'privacy.mayCostMoney': 'قد يكلّف هذا مالاً.',
 

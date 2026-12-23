@@ -36,12 +36,37 @@ function interpolateCount(template: string, count: string): string {
   return template.replaceAll('{{count}}', count);
 }
 
-const LESS_THAN_SMALL_COST: Readonly<Record<LocaleCode, { usd: string; other: (cur: string) => string }>> = {
-  en: { usd: 'less than $0.01', other: (cur) => `less than 0.01 ${cur}` },
-  es: { usd: 'menos de $0.01', other: (cur) => `menos de 0.01 ${cur}` },
-  fr: { usd: 'moins de 0,01 $', other: (cur) => `moins de 0,01 ${cur}` },
-  ar: { usd: 'أقل من 0.01 $', other: (cur) => `أقل من 0.01 ${cur}` },
+const LESS_THAN_TEMPLATE: Readonly<Record<LocaleCode, string>> = {
+  en: 'less than {{amount}}',
+  es: 'menos de {{amount}}',
+  fr: 'moins de {{amount}}',
+  ar: 'أقل من {{amount}}',
 };
+
+function formatLessThanSmallCost(
+  localeTag: string,
+  normalizedCurrency: string,
+  fallbackCurrency: string,
+): string {
+  const base = toBaseLocale(localeTag);
+  const template = LESS_THAN_TEMPLATE[base] ?? LESS_THAN_TEMPLATE.en;
+  const code = normalizedCurrency || fallbackCurrency;
+  let threshold: string;
+  try {
+    threshold = new Intl.NumberFormat(localeTag, {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(0.01);
+  } catch {
+    threshold = `${formatCount(localeTag, 0.01, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })} ${code}`.trim();
+  }
+  return template.replaceAll('{{amount}}', threshold);
+}
 
 const ITEM_COUNT_FORMS: Readonly<
   Record<LocaleCode, Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }>
@@ -126,10 +151,10 @@ export function formatCurrency(
     return getUnknownLabel(localeTag);
   }
   const normalizedCurrency = currency.trim().toUpperCase();
-  if (amount > 0 && amount < 0.01) {
-    const base = toBaseLocale(localeTag);
-    const label = LESS_THAN_SMALL_COST[base] ?? LESS_THAN_SMALL_COST.en;
-    return normalizedCurrency === 'USD' ? label.usd : label.other(normalizedCurrency || currency);
+  const hasHighPrecision =
+    typeof options?.maximumFractionDigits === 'number' && options.maximumFractionDigits > 2;
+  if (amount > 0 && amount < 0.01 && !hasHighPrecision) {
+    return formatLessThanSmallCost(localeTag, normalizedCurrency, currency);
   }
   try {
     return new Intl.NumberFormat(localeTag, {
@@ -157,8 +182,14 @@ function parseDateValue(value: Date | number | string): Date {
       const year = Number(match[1]);
       const month = Number(match[2]);
       const day = Number(match[3]);
-      // Parse YYYY-MM-DD in local calendar time so US time zones do not shift to the previous day.
-      return new Date(year, month - 1, day);
+      // Parse YYYY-MM-DD in local calendar time with round-trip validation so invalid dates
+      // (e.g. '2026-02-31', '2026-13-45') and years < 100 (e.g. '0050-05-01') never overflow or shift.
+      const d = new Date(0);
+      d.setFullYear(year, month - 1, day);
+      if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+        return new Date(NaN);
+      }
+      return d;
     }
   }
   return new Date(value);

@@ -18,13 +18,14 @@ import {
   formatRelativeMinutes,
   formatShortDate,
   getNextRovingIndex,
+  getStoredOrDefaultLocale,
   hasAccessibleName,
   localeDirection,
   meetsTouchTarget,
   meetsWcagAA,
   resolveLocale,
+  resolveNumberLocaleTag,
   translate,
-  useStoredOrDefaultLocale,
 } from './index.ts';
 import { ar } from './locales/ar.ts';
 import { en } from './locales/en.ts';
@@ -80,6 +81,16 @@ describe('i18n locale catalogs', () => {
     assert.equal(fr['error.notAllowed'], "Cet appareil n'est pas autorisé à faire cela.");
     assert.equal(ar['error.notAllowed'], 'هذا الجهاز غير مسموح له بالقيام بذلك.');
 
+    assert.equal(en['privacy.localOnlyTitle'], 'Local Only');
+    assert.equal(es['privacy.localOnlyTitle'], 'Solo local');
+    assert.equal(fr['privacy.localOnlyTitle'], 'Local uniquement');
+    assert.equal(ar['privacy.localOnlyTitle'], 'محلي فقط');
+
+    assert.equal(en['privacy.toggleLabel'], 'Block paid and outside AI providers');
+    assert.equal(es['privacy.toggleLabel'], 'Bloquear proveedores de IA pagos o externos');
+    assert.equal(fr['privacy.toggleLabel'], "Bloquer les fournisseurs d'IA payants ou externes");
+    assert.equal(ar['privacy.toggleLabel'], 'حظر مزوّدي الذكاء الاصطناعي المدفوعين أو الخارجيين');
+
     assert.equal(
       en['privacy.localOnlyDescription'],
       'Nothing is sent to paid or outside AI providers. Models on your own computer or your own network can be used.',
@@ -88,6 +99,7 @@ describe('i18n locale catalogs', () => {
     assert.equal(en['privacy.mayCostMoney'], 'This may cost money.');
     assert.equal('privacy.noCloudNotice' in en, false);
     assert.equal('privacy.clearLocalData' in en, false);
+    assert.equal('common.itemCount' in en, false);
 
     assert.equal(en['onboarding.skipForNow'], 'Skip');
     assert.equal(en['common.retry'], 'Try again');
@@ -117,7 +129,10 @@ describe('i18n locale catalogs', () => {
     assert.equal(en['a11y.refresh'], 'Refresh');
   });
 
-  it('uses lowercase mid-sentence relative time templates for es and fr', () => {
+  it('uses lowercase mid-sentence relative time templates for en, es, and fr', () => {
+    assert.equal(formatRelativeMinutes('en', 0), 'just now');
+    assert.equal(formatRelativeMinutes('es', 0), 'ahora mismo');
+    assert.equal(formatRelativeMinutes('fr', 0), "à l'instant");
     assert.equal(formatRelativeMinutes('es', -5), 'hace 5 min');
     assert.equal(formatRelativeMinutes('es', 15), 'en 15 min');
     assert.equal(formatRelativeMinutes('fr', -5), 'il y a 5 min');
@@ -127,12 +142,24 @@ describe('i18n locale catalogs', () => {
 
 describe('translate()', () => {
   it('interpolates {{param}} placeholders as plain text', () => {
-    assert.equal(translate('en', 'common.itemCount', { count: 12 }), '12 items');
-    assert.equal(translate('es', 'common.itemCount', { count: 5 }), '5 elementos');
+    assert.equal(translate('en', 'common.updatedAt', { time: 'just now' }), 'Updated just now');
+    assert.equal(
+      translate('es', 'common.updatedAt', { time: 'ahora mismo' }),
+      'Actualizado ahora mismo',
+    );
+    assert.equal(
+      translate('fr', 'common.updatedAt', { time: "à l'instant" }),
+      "Mis à jour à l'instant",
+    );
     assert.equal(
       translate('en', 'common.greeting', { name: '<script>alert(1)</script>' }),
       'Welcome back, <script>alert(1)</script>',
     );
+  });
+
+  it('guards against Object.prototype keys like toString', () => {
+    assert.equal(translate('en', 'toString', { a: 1 }), 'toString');
+    assert.equal(translate('en', 'constructor'), 'constructor');
   });
 
   it('leaves missing or nullish placeholders intact instead of rendering undefined', () => {
@@ -148,13 +175,13 @@ describe('translate()', () => {
   });
 });
 
-describe('useStoredOrDefaultLocale(), resolveLocale(), and localeDirection()', () => {
+describe('getStoredOrDefaultLocale(), resolveLocale(), resolveNumberLocaleTag(), and localeDirection()', () => {
   it('defaults to English unless a valid stored locale is explicitly chosen', () => {
-    assert.equal(useStoredOrDefaultLocale(null), 'en');
-    assert.equal(useStoredOrDefaultLocale(undefined), 'en');
-    assert.equal(useStoredOrDefaultLocale('de'), 'en');
-    assert.equal(useStoredOrDefaultLocale('ar'), 'ar');
-    assert.equal(useStoredOrDefaultLocale('es-MX'), 'es');
+    assert.equal(getStoredOrDefaultLocale(null), 'en');
+    assert.equal(getStoredOrDefaultLocale(undefined), 'en');
+    assert.equal(getStoredOrDefaultLocale('de'), 'en');
+    assert.equal(getStoredOrDefaultLocale('ar'), 'ar');
+    assert.equal(getStoredOrDefaultLocale('es-MX'), 'es');
   });
 
   it('matches BCP-47 tags accurately in resolveLocale()', () => {
@@ -164,6 +191,13 @@ describe('useStoredOrDefaultLocale(), resolveLocale(), and localeDirection()', (
     assert.equal(resolveLocale(null, ['de-DE', 'es-ES', 'en-US']), 'es');
     assert.equal(resolveLocale('de-DE', ['ja-JP']), 'en');
     assert.equal(resolveLocale(undefined, undefined), 'en');
+  });
+
+  it('preserves full BCP-47 region tag in resolveNumberLocaleTag()', () => {
+    assert.equal(resolveNumberLocaleTag('es', ['es-MX']), 'es-MX');
+    assert.equal(resolveNumberLocaleTag('es', ['fr-FR', 'es_AR']), 'es-AR');
+    assert.equal(resolveNumberLocaleTag('es', ['en-US']), 'es');
+    assert.equal(resolveNumberLocaleTag('en', null), 'en');
   });
 
   it('detects RTL for Arabic and LTR for Latin-script locales', () => {
@@ -193,11 +227,33 @@ describe('safe Intl formatters', () => {
     assert.equal(formatItemCount('en', Number.NaN), 'Unknown');
   });
 
-  it('never shows small positive costs as zero and preserves unknown currency codes', () => {
+  it('never shows small positive costs as zero, honors high precision, and preserves unknown currency codes', () => {
     assert.equal(formatCurrency('en', 0.0004, 'USD'), 'less than $0.01');
     assert.equal(formatCurrency('en', 0.0049, 'USD'), 'less than $0.01');
-    assert.equal(formatCurrency('en', 0.0049, 'EUR'), 'less than 0.01 EUR');
-    assert.equal(formatCurrency('es', 0.0049, 'USD'), 'menos de $0.01');
+    assert.equal(
+      formatCurrency('en-US', 0.00042, 'USD', { maximumFractionDigits: 5 }),
+      '$0.00042',
+    );
+    const eurSmall = formatCurrency('en', 0.0049, 'EUR');
+    assert.equal(
+      eurSmall,
+      `less than ${new Intl.NumberFormat('en', {
+        style: 'currency',
+        currency: 'EUR',
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(0.01)}`,
+    );
+    const esSmall = formatCurrency('es', 0.0049, 'USD');
+    assert.equal(
+      esSmall,
+      `menos de ${new Intl.NumberFormat('es', {
+        style: 'currency',
+        currency: 'USD',
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(0.01)}`,
+    );
     assert.equal(formatCurrency('en', 12.5, 'USD'), '$12.50');
 
     const unknownCur = formatCurrency('en', 12.5, 'INVALID_CODE');
@@ -210,13 +266,20 @@ describe('safe Intl formatters', () => {
     assert.ok(formatted.includes('1,234.50'), `Expected es-MX grouping in "${formatted}"`);
   });
 
-  it('parses date-only YYYY-MM-DD strings as local calendar dates and includes non-current year', () => {
+  it('parses date-only YYYY-MM-DD strings with round-trip validation and accurate years', () => {
     const formatted = formatShortDate('en', '2026-05-01');
     assert.ok(formatted.includes('May'), `Expected May in "${formatted}"`);
     assert.ok(formatted.includes('1'), `Expected day 1 in "${formatted}"`);
 
     const otherYear = formatShortDate('en', '2020-05-01');
     assert.ok(otherYear.includes('2020'), `Expected year 2020 in "${otherYear}"`);
+
+    assert.equal(formatShortDate('en', '2026-02-31'), 'Unknown');
+    assert.equal(formatShortDate('en', '2026-13-45'), 'Unknown');
+
+    const year50 = formatShortDate('en', '0050-05-01');
+    assert.ok(year50.includes('50'), `Expected year 50 in "${year50}"`);
+    assert.ok(!year50.includes('1950'), `Expected exact year 0050, not 1950, in "${year50}"`);
   });
 
   it('handles plurals via Intl.PluralRules across en, es, fr, and ar', () => {
@@ -234,7 +297,7 @@ describe('safe Intl formatters', () => {
 
   it('formats relative minutes and counts', () => {
     assert.equal(formatCount('en', 1234), '1,234');
-    assert.equal(formatRelativeMinutes('en', 0), 'Just now');
+    assert.equal(formatRelativeMinutes('en', 0), 'just now');
     assert.equal(formatRelativeMinutes('en', -5), '5 min ago');
     assert.equal(formatRelativeMinutes('en', 15), 'In 15 min');
     assert.equal(formatRelativeMinutes('en', -120), '2 hr ago');
