@@ -5,8 +5,8 @@ import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } 
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
-import { getJson, messageOf, postJson, problemText, UNREACHABLE } from '../shell/reach';
-import { DEFAULT_MODELS, askStartingModel, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
+import { getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
+import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
 import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
 // The chat on the phone. The rules for sending, queueing, stopping, picking a
@@ -14,16 +14,25 @@ import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words'
 
 const LEVEL = 'Simple';
 /** Pauses between tries to read a chat after a lost connection. */
+/** The first look for models on a slow computer takes a while. */
+const DISCOVERY_MS = 30000;
 const RETRY_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 
 /** Words given back while it was not known whether the chat holds them. */
 interface Doubt {
   sid: string;
+  /** The message as sent: what the chat holds if it arrived. */
   text: string;
+  /** What was in the box. It differs for a message typed with `//`. */
+  typed: string;
   /** The chat's last message before the send, or null when that was not known. */
   after: number | null;
+  /** The chat was read and still cannot say: stop looking by itself. */
+  read?: boolean;
 }
 const LOST = 'Lost the connection to the reply. It may still be running.';
+const LOST_SEND = 'Lost the connection. The reply may still be running.';
+const NOT_ARRIVED = 'That message did not arrive. It is back in the box.';
 
 export interface LiveMetrics {
   tokPerSec: number | null;
@@ -33,7 +42,7 @@ export interface LiveMetrics {
 }
 
 async function readPin(sessionId: string): Promise<Key | null> {
-  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
+  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal: AbortSignal.timeout(READ_MS) });
   if (!res.ok) throw new Error('pin');
   return (await res.json()).pin;
 }
@@ -62,6 +71,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const [privacy, setPrivacy] = useState<Privacy>('local_only');
   const [lockSource, setLockSource] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [startNote, setStartNote] = useState<string | null>(null);
   const [setupProblem, setSetupProblem] = useState<string | null>(null);
   const [setupTry, setSetupTry] = useState(0);
   const [pinned, setPinned] = useState<{ sessionId: string; model: Key } | null>(null);
@@ -97,10 +107,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       try {
         const [lock, found] = await Promise.all([
           getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.'),
-          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.'),
+          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.', undefined, DISCOVERY_MS),
         ]);
-        const start = startingChoice(found, await askStartingModel());
+        const answer = await askStartingModel();
+        const start = startingChoice(found, answer);
         if (stale) return;
+        setStartNote(builtInReason(answer));
         setDiscovery(found);
         setLockSource(lock.source ?? null);
         setChosen(start);
@@ -230,13 +242,21 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         (list) => {
           if (sid === activeRef.current) setLoadedEvents({ sid, list });
           const open = doubtRef.current;
-          if (open && open.sid === sid && open.after !== null) {
-            if (wasStored(list, open.text, open.after)) {
-              setPrompt((draft) => takeBack(draft, open.text));
+          if (open && open.sid === sid) {
+            // With the chat's earlier state unknown, only absence is certain.
+            const seen = wasStored(list, open.text, open.after ?? 0);
+            if (seen && open.after !== null) {
+              setPrompt((draft) => takeBack(draft, open.typed));
               setError(null);
+            } else if (!seen && sid === activeRef.current) {
+              setError((said) => (said === LOST_SEND ? NOT_ARRIVED : said));
             }
-            setAsking(null);
-            setDoubt(null);
+            if (!seen || open.after !== null) {
+              setAsking(null);
+              setDoubt(null);
+            } else if (!open.read) {
+              setDoubt({ ...open, read: true });
+            }
           }
           return list;
         },
@@ -409,20 +429,33 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   });
 
   /**
-   * Before words are sent that may already be in the chat: look again. True
-   * when they must not be sent now.
+   * Before words are sent that may already be in the chat: look again. Null
+   * when they may be sent. Otherwise, what of the box's words should stay in it.
    */
-  const heldBack = async (text: string): Promise<boolean> => {
+  const heldBack = async (text: string, typed: string): Promise<{ keep: string } | null> => {
     const open = doubtRef.current;
-    if (!open || open.sid !== chatId || !text.includes(open.text)) return false;
-    const list = await loadEvents(open.sid);
-    if (list && open.after !== null) {
-      if (!wasStored(list, open.text, open.after)) return false;
-      setError('That message is already in the chat, so it was not sent again.');
-      return true;
+    if (!open || open.sid !== chatId || !text.includes(open.text)) return null;
+    const said = error;
+    setError('Looking whether that message already arrived…');
+    let list = await loadEvents(open.sid);
+    // This read failed, but another one may have settled the matter meanwhile:
+    // then what it saw is read again.
+    if (!list && doubtRef.current?.text !== open.text) {
+      list = await loadEvents(open.sid);
+      // Still unreadable: keep asking, also on the next Send.
+      if (!list) setDoubt(open);
     }
+    if (list) {
+      const seen = wasStored(list, open.text, open.after ?? 0);
+      if (!seen) return null;
+      if (open.after !== null) {
+        setError('That message is already in the chat, so it was not sent again.');
+        return { keep: text === open.text ? '' : takeBack(typed, open.typed) };
+      }
+    }
+    setError(said);
     setAsking(text);
-    return true;
+    return { keep: typed };
   };
 
   // `typed` is what the composer held, when the words came from it.
@@ -454,9 +487,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     }
     const mine = {};
     if (typed !== undefined) takingDraft.current = mine;
-    if (await heldBack(text)) {
+    const held = await heldBack(text, typed ?? '');
+    if (held) {
       if (takingDraft.current === mine) takingDraft.current = null;
-      if (override !== undefined && typed !== undefined) putBack(typed);
+      // Slash input emptied the box before handing the words over.
+      if (override !== undefined && held.keep) putBack(held.keep);
       return;
     }
     setAsking(null);
@@ -472,17 +507,22 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     let cleared = override !== undefined && typed !== undefined;
     let posted = false;
     let answered = false;
+    /** The reply to these words is already being written. */
+    let follow = false;
     // The chat's last message before this one, so an older message with the
     // same words is never taken for this one.
     let before: number | null = null;
     // The gateway may have kept the message with the chat before it failed.
     // If it did not, or that cannot be read yet, the words go back in the box.
-    const putBackUnlessStored = async (sid: string) => {
+    const putBackUnlessStored = async (sid: string): Promise<'stored' | 'absent' | 'unknown'> => {
       const list = await loadEvents(sid);
-      if (typed === undefined) return;
-      if (list && before !== null && wasStored(list, text, before)) return;
-      putBack(typed);
-      if (!list || before === null) setDoubt({ sid, text: typed.trim(), after: before });
+      const seen = list ? wasStored(list, text, before ?? 0) : null;
+      if (seen && before !== null) return 'stored';
+      if (typed !== undefined) {
+        putBack(typed);
+        if (seen !== false) setDoubt({ sid, text, typed, after: before });
+      }
+      return seen === false ? 'absent' : 'unknown';
     };
     try {
       let sid = chatId;
@@ -534,6 +574,22 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setStreamingText(null);
         // Another reply got there first: keep the words by queueing them.
         if (res.status === 409 && data.status === 'working') {
+          // A browser may send a request again by itself. Then the chat holds
+          // the words already, and queueing would store them twice.
+          const list = await loadEvents(sid);
+          const seen = list ? wasStored(list, text, before ?? 0) : null;
+          if (seen && before !== null) {
+            follow = true;
+            return;
+          }
+          if (seen !== false) {
+            if (typed !== undefined) {
+              putBack(typed);
+              setDoubt({ sid, text, typed, after: before });
+            }
+            setError("Harness can't tell yet whether this message arrived, so it was not queued.");
+            return;
+          }
           const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model));
           if (problem) {
             if (typed !== undefined) putBack(typed);
@@ -548,13 +604,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       await finishRun(sid, await consume(res, started, false), controller);
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
-        setError(posted ? 'Lost the connection. The reply may still be running.' : messageOf(err, UNREACHABLE));
+        setError(posted ? LOST_SEND : messageOf(err, UNREACHABLE));
         lost.current = answered;
         if (!answered) setStreamingText(null);
         if (posted && !answered && runSessionRef.current) {
-          await putBackUnlessStored(runSessionRef.current);
+          const found = await putBackUnlessStored(runSessionRef.current);
           // Reading the chat may have failed too: the reply may still be running.
-          if (doubtRef.current) setError('Lost the connection. The reply may still be running.');
+          setError(found === 'absent' ? NOT_ARRIVED : LOST_SEND);
         }
       }
     } finally {
@@ -566,6 +622,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         runSessionRef.current = null;
         setSending(false);
       }
+      // After this send has let go, so the running reply can be picked up.
+      if (follow) window.setTimeout(() => comeBack.current(), 0);
     }
   };
 
@@ -592,7 +650,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const mine = {};
     takingDraft.current = mine;
     try {
-      if (await heldBack(text)) return;
+      if (await heldBack(text, prompt)) return;
       const target = await modelForSend(sid);
       if ('error' in target) {
         setError(target.error);
@@ -652,7 +710,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
 
   // While it is not known whether words arrived, keep trying to read the chat.
   useEffect(() => {
-    if (!doubt || doubt.after === null) return;
+    if (!doubt || doubt.read) return;
     let timer: number;
     let tries = 0;
     const look = () => {
@@ -736,6 +794,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     retrySetup: () => setSetupTry((n) => n + 1),
     options,
     selected,
+    /** Said while the built-in model is the starting choice. */
+    startNote: !chatId && !chosen.fromPicker && !pinModel ? startNote : null,
     pinModel,
     chooseModel,
     modelForSend,
@@ -760,7 +820,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       const words = asking;
       setAsking(null);
       setDoubt(null);
-      if (words !== null) void send();
+      // Through the composer's own path, so a `//` message is read again.
+      if (words !== null) void slash.submit();
     },
     keepWaiting: () => setAsking(null),
   };

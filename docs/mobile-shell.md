@@ -82,13 +82,26 @@ and unmounted when the owner leaves it.
 - A new chat starts on a model on this computer, as Local Only. When the
   gateway has `GET /api/model-picker/starting-model`, its answer is used; if
   that fails, the built-in model. A paid provider is used only after the owner
-  picks it.
+  picks it. When the gateway says it passed over every model found, one line on
+  Home says the built-in model is used.
 - The privacy chip shows the level messages are really sent with: the stricter
   of the chat's own and the chosen one.
 - If the connection drops while a message is sent and the chat cannot be read,
   the words come back to the box, the app keeps looking, and it removes them
   again once they turn out to be in the chat. Until that is known, sending them
-  again asks first.
+  again asks first. A message that turns out not to have arrived is said to be
+  back in the box. The same holds for a message typed with `//`.
+- Reading a chat, the chat list, what needs you, the privacy setting and a
+  chat's pinned model is given up after 8 seconds, and looking for models after
+  30. Changes are not cut off, and reads made by the reused parts (the queue,
+  the model picker, commands) have no limit of their own.
+- If the gateway says a reply is already being written when words are sent, the
+  chat is read before they are queued, so they are not stored twice.
+- With hardly any height (a phone on its side with the keyboard up), the model
+  and privacy chips become one button beside the message box. The command menu
+  and "Unknown command" still show. While typing or while a reply runs, the
+  header makes room too, as it does for the question about a lost message. With
+  very large text on a very small screen, that question scrolls.
 
 ## What is kept on the device
 
