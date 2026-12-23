@@ -507,7 +507,8 @@ impl MemoryStore {
 
     /// Approve or reject a waiting note, once. Approval sets `verified_at`
     /// and `expires_at`, and marks the note it supersedes, in the same
-    /// transaction. Blocked notes can only be rejected.
+    /// transaction. Blocked notes can only be rejected. A note replaces
+    /// another only if it reaches the same places and lasts at least as long.
     ///
     /// `scope` (owner's choice at approval): `Personal` keeps the note in its
     /// source chat, `Accepted` widens it to all chats. A note from a Local
@@ -592,15 +593,15 @@ impl MemoryStore {
                 // A replacement must reach at least everywhere the old note
                 // did: a chat-only (or stricter-privacy) note cannot retire a
                 // note that other chats or wider requests still rely on.
-                let old_row: Option<(String, String, String)> = tx
+                let old_row: Option<(String, String, String, Option<i64>)> = tx
                     .query_row(
-                        "SELECT tier, source_session_id, origin_privacy FROM memory_curation \
+                        "SELECT tier, source_session_id, origin_privacy, expires_at FROM memory_curation \
                          WHERE item_id = ?1 AND state = 'approved'",
                         params![old],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                if let Some((old_tier, old_source, old_origin)) = old_row {
+                if let Some((old_tier, old_source, old_origin, old_expires)) = old_row {
                     let new_final = new_tier.unwrap_or(CurationTier::parse(&tier));
                     let tier_ok = match (CurationTier::parse(&old_tier), new_final) {
                         (CurationTier::Accepted, CurationTier::Personal) => false,
@@ -612,6 +613,23 @@ impl MemoryStore {
                     if !(tier_ok && privacy_ok) {
                         return Err(CurationError::Conflict(
                             "This note would replace one that is used in more places (other chats, or less strict privacy settings). Approve it for all chats, or reject it and keep the old note."
+                                .into(),
+                        ));
+                    }
+                    // No expiry is the longest there is.
+                    let new_expires: Option<i64> = tx.query_row(
+                        "SELECT expires_at FROM memory_curation WHERE item_id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )?;
+                    let lasts = match (new_expires, old_expires) {
+                        (None, _) => true,
+                        (Some(_), None) => false,
+                        (Some(new), Some(old)) => new >= old,
+                    };
+                    if !lasts {
+                        return Err(CurationError::Conflict(
+                            "This note would expire before the one it would replace, so nothing was changed. Reject it to keep the old note, or add it again as a new note that replaces nothing."
                                 .into(),
                         ));
                     }
