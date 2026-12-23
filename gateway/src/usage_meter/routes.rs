@@ -1,25 +1,28 @@
 //! Owner-only routes. `meter` and `history` take the clock and the time zone
 //! as arguments; the handlers pass this computer's.
 
-use super::store::{self, day_start, stamp, Totals};
+use super::store::{self, day_start, stamp, Chat, Reply, Totals};
+use super::window::{catalogue_window, engine_window, Windows};
 use super::{Kind, Source, Value, PERCENT, TIME, TOKENS, TOKENS_PER_SECOND, USD};
 use crate::api::AppState;
 use crate::context_view::store as context;
-use crate::db::{Database, SessionRecord};
+use crate::model_picker::gather::Engines;
 use crate::principal::OwnerOnly;
 use crate::providers::is_local_engine;
-use crate::spend::PAID_PROVIDERS;
+use crate::spend::{prices, PAID_PROVIDERS};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, put},
-    Json, Router,
+    Extension, Json, Router,
 };
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value as Body};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 pub const HISTORY_MAX_DAYS: i64 = 400;
 const MAX_AMOUNT: f64 = 1e12;
@@ -27,10 +30,16 @@ const MAX_AMOUNT: f64 = 1e12;
 const PLAN_PROVIDERS: &[&str] = &["claude", "openai", "gemini"];
 
 pub fn routes() -> Router<AppState> {
+    routes_with(Engines::default())
+}
+
+/// `routes` asking these engines for their windows.
+pub fn routes_with(engines: Engines) -> Router<AppState> {
     Router::new()
         .route("/usage-meter", get(meter_handler))
         .route("/usage-meter/history", get(history_handler))
         .route("/usage-meter/balance/{provider}", put(put_balance).delete(delete_balance))
+        .layer(Extension(engines))
 }
 
 fn fail(status: StatusCode, message: &str) -> Response {
@@ -57,43 +66,60 @@ fn reported_by(provider: &str, local: bool) -> Source {
 
 // ---- context and speed ----------------------------------------------------
 
-/// The newest recorded request, and the newest one that got a reply.
-fn last_requests(db: &Database, sid: &str) -> anyhow::Result<(Option<context::RequestRow>, Option<context::RequestRow>)> {
-    let newest = db.with_conn(|c| Ok(context::row_before(c, sid, i64::MAX)?))?;
-    let mut replied = newest.clone();
-    // A bounded number of failed or stopped turns is stepped over.
-    for _ in 0..20 {
-        match replied {
-            Some(r) if !r.replied => replied = db.with_conn(|c| Ok(context::row_before(c, sid, r.user_seq)?))?,
-            _ => break,
-        }
-    }
-    Ok((newest, replied.filter(|r| r.replied)))
+/// The chat's last finished reply: what was recorded for its request, and
+/// what was saved for the reply.
+pub struct Finished {
+    row: context::RequestRow,
+    record: Reply,
 }
 
-fn context_part(session: &SessionRecord, row: Option<&context::RequestRow>) -> Body {
+/// A failed or stopped request has no saved reply and is stepped over (a
+/// bounded number of them).
+pub fn last_finished(conn: &Connection, sid: &str) -> anyhow::Result<Option<Finished>> {
+    let mut next = context::row_before(conn, sid, i64::MAX)?;
+    for _ in 0..20 {
+        let Some(row) = next else { break };
+        if row.replied {
+            let record = store::reply_record(conn, sid, &row.created_at)?.filter(|rec| {
+                // The record saved for this very reply, not a later side question.
+                let soon = DateTime::parse_from_rfc3339(&rec.created_at)
+                    .ok()
+                    .zip(DateTime::parse_from_rfc3339(&row.created_at).ok())
+                    .is_some_and(|(a, b)| a - b < chrono::Duration::seconds(60));
+                soon && name(&rec.provider) == row.provider && row.input_tokens.is_none_or(|n| n == rec.input_tokens)
+            });
+            if let Some(record) = record {
+                return Ok(Some(Finished { row, record }));
+            }
+        }
+        next = context::row_before(conn, sid, row.user_seq)?;
+    }
+    Ok(None)
+}
+
+/// `used` is what the next request carries from the last one: its input and
+/// its reply.
+fn context_part(chat: &Chat, last: Option<&Finished>, windows: Windows) -> Body {
     let (mut used, mut total) = (Value::unknown(TOKENS), Value::unknown(TOKENS));
-    let (mut provider, mut model) = (name(&session.provider), name(&session.model_id));
-    if let Some(r) = row {
-        provider = r.provider.clone();
-        model = r.model_asked.clone();
-        let at = &r.created_at;
-        used = match r.input_tokens {
-            Some(n) if n > 0 => Value::exact(n as f64, reported_by(&r.provider, false), at, TOKENS),
-            _ if !r.unreadable && !r.parts.is_empty() => {
-                let n: u64 = r.parts.iter().map(|p| p.est_tokens).sum();
-                Value::estimated(n as f64, Source::ToolEstimate, at, TOKENS)
+    let (mut provider, mut model) = (name(&chat.provider), name(&chat.model_id));
+    if let Some(Finished { row, record }) = last {
+        provider = row.provider.clone();
+        model = row.model_asked.clone();
+        let at = &row.created_at;
+        let reply = record.output_tokens.max(0);
+        used = match row.input_tokens {
+            Some(n) if n > 0 => Value::exact((n + reply) as f64, reported_by(&row.provider, false), at, TOKENS),
+            _ if !row.unreadable && !row.parts.is_empty() => {
+                let sent: u64 = row.parts.iter().map(|p| p.est_tokens).sum();
+                Value::estimated(sent as f64 + reply as f64, Source::ToolEstimate, at, TOKENS)
             }
             _ => Value::unknown(TOKENS),
         };
-        if r.context_limit > 0 {
-            total = if r.limit_stated {
-                Value::exact(r.context_limit as f64, Source::OwnerEntered, at, TOKENS)
-            } else {
-                // The request named no window, so TOOL assumed one.
-                Value::estimated(r.context_limit as f64, Source::ToolEstimate, at, TOKENS)
-            };
-        }
+        // The engine's own window is what is enforced; then what the request
+        // named; then the catalogue. A window TOOL merely assumed is not one.
+        let stated = (row.limit_stated && row.context_limit > 0)
+            .then(|| Value::exact(row.context_limit as f64, Source::OwnerEntered, at, TOKENS));
+        total = windows.engine.or(stated).or(windows.catalogue).unwrap_or_else(|| Value::unknown(TOKENS));
     }
     let percent = match (used.value, total.value) {
         (Some(u), Some(t)) if t > 0.0 => {
@@ -110,9 +136,9 @@ fn context_part(session: &SessionRecord, row: Option<&context::RequestRow>) -> B
     json!({
         "provider": provider,
         "model": model,
-        // True: the model of the chat's last recorded request, which may not
-        // be the one picked for the next. False: the chat's starting model.
-        "model_is_last_request": row.is_some(),
+        // True: the model of the chat's last finished reply, which may not be
+        // the one picked for the next. False: the chat's starting model.
+        "model_is_last_request": last.is_some(),
         "used": used,
         "total": total,
         "percent": percent,
@@ -120,19 +146,17 @@ fn context_part(session: &SessionRecord, row: Option<&context::RequestRow>) -> B
 }
 
 /// Exact only when the provider reported this reply's token counts.
-fn speed(db: &Database, sid: &str, replied: Option<&context::RequestRow>) -> anyhow::Result<Value> {
-    let record = db.with_conn(|c| store::reply_record(c, sid, replied.map(|r| r.created_at.as_str())))?;
-    let Some(rec) = record else { return Ok(Value::unknown(TOKENS_PER_SECOND)) };
+fn speed(last: Option<&Finished>) -> Value {
+    let Some(Finished { row, record: rec }) = last else { return Value::unknown(TOKENS_PER_SECOND) };
     if rec.output_tokens <= 0 || rec.tok_per_sec <= 0.0 {
-        return Ok(Value::unknown(TOKENS_PER_SECOND));
+        return Value::unknown(TOKENS_PER_SECOND);
     }
-    let reported = replied.is_some_and(|r| r.input_tokens == Some(rec.input_tokens) && r.provider == name(&rec.provider));
-    Ok(if reported {
+    if row.input_tokens.is_some() {
         let source = reported_by(&rec.provider, rec.residency == "Local");
         Value::exact(rec.tok_per_sec, source, &rec.created_at, TOKENS_PER_SECOND)
     } else {
         Value::estimated(rec.tok_per_sec, Source::ToolEstimate, &rec.created_at, TOKENS_PER_SECOND)
-    })
+    }
 }
 
 // ---- money ----------------------------------------------------------------
@@ -168,8 +192,10 @@ fn ledger_line(t: &Totals, now: &str) -> Line {
     let at = if t.latest.is_empty() { now } else { t.latest.as_str() };
     let spent = (t.paid_rows > 0).then(|| {
         let v = money(t.settled_usd);
+        // A rough figure may be above or below the real one, so it is never
+        // called "at least".
         let spent = if t.rough > 0 {
-            Value::estimated(v, Source::SpendLedger, at, USD)
+            Value::estimated(v, Source::SpendLedger, at, USD).may_be_less()
         } else {
             Value::exact(v, Source::SpendLedger, at, USD)
         };
@@ -183,7 +209,7 @@ fn ledger_line(t: &Totals, now: &str) -> Line {
     // Held amounts are upper bounds, never measured costs.
     let held = |n: i64, usd: f64| {
         if n > 0 {
-            Value::estimated(money(usd), Source::SpendLedger, at, USD)
+            Value::estimated(money(usd), Source::SpendLedger, at, USD).may_be_less()
         } else {
             Value::exact(0.0, Source::SpendLedger, at, USD)
         }
@@ -220,28 +246,72 @@ fn ledger_period(totals: &[Totals], now: &str) -> Body {
     period(lines, Value::exact(0.0, Source::SpendLedger, now, USD))
 }
 
+/// Whether replies priced by the price table for this model may have been
+/// priced above what was really billed.
+fn may_overprice(conn: &Connection, provider: &str, model: &str, now: DateTime<Utc>) -> anyhow::Result<bool> {
+    Ok(match prices::lookup(conn, provider, model, now)? {
+        Ok(row) => {
+            row.cache_read_per_m.is_none()
+                || ["upper bound", "(entered by ", "may not be billed"].iter().any(|w| row.source.contains(w))
+        }
+        Err(_) => true,
+    })
+}
+
 /// This chat, from its saved replies. A call that saved no reply (failed or
-/// stopped) is not tied to a chat, so every figure is "at least".
-fn chat_period(db: &Database, sid: &str) -> anyhow::Result<Body> {
-    let totals = db.with_conn(|c| store::chat_totals(c, sid))?;
-    let lines = totals
-        .iter()
-        .map(|t| {
-            let source = if t.paid > 0 && t.from_table == t.paid {
-                Source::PriceTable
-            } else if t.paid > 0 && t.billed == t.paid {
-                Source::ProviderReported
-            } else {
-                Source::ToolEstimate
-            };
-            let spent = (t.paid + t.missing > 0).then(|| {
-                if t.paid > 0 {
-                    Value::estimated(money(t.paid_usd), source, &t.latest, USD).or_more()
+/// stopped) is not tied to a chat, so a figure is "at least" unless a price
+/// behind it may be too high.
+fn chat_period(conn: &Connection, sid: &str, now: DateTime<Utc>) -> anyhow::Result<Body> {
+    #[derive(Default)]
+    struct Sum {
+        usd: f64,
+        paid: i64,
+        missing: i64,
+        from_table: i64,
+        billed: i64,
+        over: bool,
+        latest: String,
+    }
+    let mut by_provider: BTreeMap<String, Option<Sum>> = BTreeMap::new();
+    for t in store::chat_totals(conn, sid)? {
+        let entry = by_provider.entry(t.provider.clone()).or_default();
+        if t.paid + t.missing == 0 {
+            continue; // local: no cost
+        }
+        let sum = entry.get_or_insert_with(Sum::default);
+        sum.usd += t.paid_usd;
+        sum.paid += t.paid;
+        sum.missing += t.missing;
+        sum.from_table += t.from_table;
+        sum.billed += t.billed;
+        sum.over |= t.paid > t.from_table + t.billed
+            || (t.from_table > 0 && may_overprice(conn, &t.provider, &t.model_id, now)?);
+        if t.latest > sum.latest {
+            sum.latest = t.latest;
+        }
+    }
+    let lines = by_provider
+        .into_iter()
+        .map(|(provider, sum)| {
+            let spent = sum.map(|s| {
+                let source = if s.paid > 0 && s.from_table == s.paid {
+                    Source::PriceTable
+                } else if s.paid > 0 && s.billed == s.paid {
+                    Source::ProviderReported
                 } else {
-                    Value::unknown(USD)
+                    Source::ToolEstimate
+                };
+                if s.paid == 0 {
+                    return Value::unknown(USD);
+                }
+                let v = Value::estimated(money(s.usd), source, &s.latest, USD);
+                if s.over {
+                    v.may_be_less()
+                } else {
+                    v.or_more()
                 }
             });
-            Line { provider: name(&t.provider), spent, reserved: Value::unknown(USD), unconfirmed: Value::unknown(USD) }
+            Line { provider: name(&provider), spent, reserved: Value::unknown(USD), unconfirmed: Value::unknown(USD) }
         })
         .collect();
     Ok(period(lines, Value::unknown(USD)))
@@ -249,10 +319,29 @@ fn chat_period(db: &Database, sid: &str) -> anyhow::Result<Body> {
 
 // ---- balances and plans ---------------------------------------------------
 
-fn balance_rows<Z: TimeZone>(db: &Database, zone: &Z, now: DateTime<Utc>) -> anyhow::Result<Vec<Body>> {
-    let entered = db.with_conn(store::balances)?;
+/// A balance typed for the day it was typed counts spend from that moment on;
+/// one for an earlier day, from the start of that day.
+fn spent_since<Z: TimeZone>(zone: &Z, b: &store::Balance) -> anyhow::Result<String> {
+    let date = NaiveDate::parse_from_str(&b.as_of, "%Y-%m-%d")?;
+    let entered = DateTime::parse_from_rfc3339(&b.entered_at)?.with_timezone(&Utc);
+    Ok(if entered.with_timezone(zone).date_naive() == date {
+        b.entered_at.clone()
+    } else {
+        stamp(day_start(zone, date))
+    })
+}
+
+fn balance_rows<Z: TimeZone>(
+    conn: &Connection,
+    zone: &Z,
+    now: DateTime<Utc>,
+    started: &str,
+) -> anyhow::Result<Vec<Body>> {
+    let entered = store::balances(conn)?;
     let at = now.to_rfc3339();
     let until = stamp(now + chrono::Duration::days(1));
+    // One read per distinct starting point, not per balance.
+    let mut reads: HashMap<String, Vec<Totals>> = HashMap::new();
     PAID_PROVIDERS
         .iter()
         .map(|p| {
@@ -270,9 +359,12 @@ fn balance_rows<Z: TimeZone>(db: &Database, zone: &Z, now: DateTime<Utc>) -> any
             let note = if b.currency != USD {
                 Some(format!("Spending is recorded in US dollars, so it is not taken from a balance in {}.", b.currency))
             } else {
-                let from = stamp(day_start(zone, NaiveDate::parse_from_str(&b.as_of, "%Y-%m-%d")?));
-                let totals = db.with_conn(|c| store::between(c, &from, &until))?;
-                let mine = totals.into_iter().find(|t| t.provider == *p).unwrap_or_default();
+                let from = spent_since(zone, b)?;
+                if !reads.contains_key(&from) {
+                    let totals = store::between(conn, started, &from, &until)?;
+                    reads.insert(from.clone(), totals);
+                }
+                let mine = reads[&from].iter().find(|t| t.provider == *p).cloned().unwrap_or_default();
                 let left = money(b.amount - mine.settled_usd);
                 if left < 0.0 {
                     row["used_more_than_entered"] = json!(true);
@@ -301,65 +393,81 @@ fn plan_slots() -> Vec<Body> {
 
 // ---- the answers ----------------------------------------------------------
 
-/// The database is taken for one read at a time, never for the whole answer.
-pub fn meter<Z: TimeZone>(db: &Database, session: &SessionRecord, zone: &Z, now: DateTime<Utc>) -> anyhow::Result<Body> {
-    let sid = session.id.as_str();
+/// The clock the meter reads by, passed in so tests can set it.
+pub struct Clock<Z> {
+    pub zone: Z,
+    pub now: DateTime<Utc>,
+    /// When this gateway started.
+    pub started: DateTime<Utc>,
+}
+
+/// `conn` is the meter's own read-only connection. `windows` is asked for
+/// what is known about the last reply's model.
+pub fn meter<Z: TimeZone>(
+    conn: &Connection,
+    chat: &Chat,
+    clock: &Clock<Z>,
+    windows: impl FnOnce(&Finished) -> Windows,
+) -> anyhow::Result<Body> {
+    let Clock { zone, now, started } = clock;
+    let (now, started) = (*now, stamp(*started));
+    let sid = chat.id.as_str();
     let at = now.to_rfc3339();
-    let (newest, replied) = last_requests(db, sid)?;
+    let last = last_finished(conn, sid)?;
+    let windows = last.as_ref().map(windows).unwrap_or_default();
     let today = now.with_timezone(zone).date_naive();
     let from = stamp(day_start(zone, today));
     let to = stamp(day_start(zone, today.succ_opt().unwrap_or(today)));
-    let chat = chat_period(db, sid)?;
-    let today_totals = db.with_conn(|c| store::between(c, &from, &to))?;
-    let mut today_json = ledger_period(&today_totals, &at);
+    let mut today_json = ledger_period(&store::between(conn, &started, &from, &to)?, &at);
     today_json["date"] = json!(today.to_string());
-    let all = db.with_conn(store::all_time)?;
-    let mut all_json = ledger_period(&all, &at);
-    all_json["since"] = json!(db.with_conn(store::ledger_began)?);
+    let mut all_json = ledger_period(&store::all_time(conn, &started)?, &at);
+    all_json["since"] = json!(store::ledger_began(conn)?);
     Ok(json!({
         "session_id": sid,
         "generated_at": at,
-        "context": context_part(session, newest.as_ref()),
-        "speed": { "last_reply": speed(db, sid, replied.as_ref())? },
-        "money": { "currency": USD, "chat": chat, "today": today_json, "all_time": all_json },
-        "balances": balance_rows(db, zone, now)?,
+        "context": context_part(chat, last.as_ref(), windows),
+        "speed": { "last_reply": speed(last.as_ref()) },
+        "money": { "currency": USD, "chat": chat_period(conn, sid, now)?, "today": today_json, "all_time": all_json },
+        "balances": balance_rows(conn, zone, now, &started)?,
         "plans": plan_slots(),
     }))
 }
 
 /// Spend per local day and provider over the last `days` days (at most 400).
-pub fn history<Z: TimeZone>(db: &Database, zone: &Z, now: DateTime<Utc>, days: i64) -> anyhow::Result<Body> {
+/// Days with no paid call have no row.
+pub fn history<Z: TimeZone>(conn: &Connection, clock: &Clock<Z>, days: i64) -> anyhow::Result<Body> {
+    let Clock { zone, now, started } = clock;
+    let (now, started) = (*now, stamp(*started));
     let days = days.clamp(1, HISTORY_MAX_DAYS);
     let today = now.with_timezone(zone).date_naive();
     let first = today - chrono::Duration::days(days - 1);
     let mut lines: BTreeMap<(NaiveDate, String), Totals> = BTreeMap::new();
-    db.with_conn(|c| {
-        store::history_rows(c, &stamp(day_start(zone, first)), |r| {
-            let Ok(t) = DateTime::parse_from_rfc3339(&r.created_at) else { return };
-            let day = t.with_timezone(zone).date_naive();
-            if day > today {
-                return;
+    store::history_rows(conn, &stamp(day_start(zone, first)), |r| {
+        let Ok(t) = DateTime::parse_from_rfc3339(&r.created_at) else { return };
+        let day = t.with_timezone(zone).date_naive();
+        if day > today {
+            return;
+        }
+        let line = lines.entry((day, r.provider)).or_default();
+        line.paid_rows += 1;
+        match r.status.as_str() {
+            "settled" => {
+                line.settled_usd += r.actual_usd.unwrap_or(r.reserved_usd);
+                line.rough += i64::from(r.rough);
             }
-            let line = lines.entry((day, r.provider)).or_default();
-            line.paid_rows += 1;
-            match r.status.as_str() {
-                "settled" => {
-                    line.settled_usd += r.actual_usd.unwrap_or(r.reserved_usd);
-                    line.rough += i64::from(r.rough);
-                }
-                "reserved" => {
-                    line.reserved += 1;
-                    line.reserved_usd += r.reserved_usd;
-                }
-                _ => {
-                    line.unconfirmed += 1;
-                    line.unconfirmed_usd += r.reserved_usd;
-                }
+            // Held since before this start: it will never be settled.
+            "reserved" if r.created_at >= started => {
+                line.reserved += 1;
+                line.reserved_usd += r.reserved_usd;
             }
-            if r.created_at > line.latest {
-                line.latest = r.created_at;
+            _ => {
+                line.unconfirmed += 1;
+                line.unconfirmed_usd += r.reserved_usd;
             }
-        })
+        }
+        if r.created_at > line.latest {
+            line.latest = r.created_at;
+        }
     })?;
     let at = now.to_rfc3339();
     let rows: Vec<Body> = lines
@@ -379,22 +487,43 @@ struct MeterQuery {
     session: String,
 }
 
+fn this_computer() -> Clock<Local> {
+    Clock { zone: Local, now: Utc::now(), started: store::started() }
+}
+
 /// Reading and summing run away from the async workers.
-async fn blocking(f: impl FnOnce() -> anyhow::Result<Body> + Send + 'static) -> Response {
+async fn blocking(f: impl FnOnce() -> anyhow::Result<Option<Body>> + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(e.into())) {
-        Ok(v) => Json(v).into_response(),
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "Session not found"),
         Err(e) => unreadable(e),
     }
 }
 
-async fn meter_handler(_owner: OwnerOnly, State(state): State<AppState>, Query(q): Query<MeterQuery>) -> Response {
-    let session = match state.db.get_session(&q.session) {
-        Ok(Some(s)) => s,
-        Ok(None) => return fail(StatusCode::NOT_FOUND, "Session not found"),
-        Err(e) => return unreadable(e),
-    };
-    let db = state.db.clone();
-    blocking(move || meter(&db, &session, &Local, Utc::now())).await
+async fn meter_handler(
+    _owner: OwnerOnly,
+    State(state): State<AppState>,
+    Extension(engines): Extension<Engines>,
+    Query(q): Query<MeterQuery>,
+) -> Response {
+    let path: PathBuf = state.config.db_path.clone();
+    let pricing = state.pricing.clone();
+    let runtime = tokio::runtime::Handle::current();
+    blocking(move || {
+        let conn = store::open_read(&path)?;
+        let Some(chat) = store::chat(&conn, &q.session)? else { return Ok(None) };
+        let answer = meter(&conn, &chat, &this_computer(), |last| {
+            let (row, local) = (&last.row, last.record.residency == "Local");
+            let engine = local
+                .then(|| runtime.block_on(engine_window(&engines, &row.provider, &row.model_asked)))
+                .flatten()
+                .map(|n| Value::exact(n as f64, Source::EngineReported, &Utc::now().to_rfc3339(), TOKENS));
+            let catalogue = catalogue_window(&pricing, &row.provider, &row.model_asked, &row.created_at);
+            Windows { engine, catalogue }
+        })?;
+        Ok(Some(answer))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -403,8 +532,8 @@ struct HistoryQuery {
 }
 
 async fn history_handler(_owner: OwnerOnly, State(state): State<AppState>, Query(q): Query<HistoryQuery>) -> Response {
-    let db = state.db.clone();
-    blocking(move || history(&db, &Local, Utc::now(), q.days.unwrap_or(30))).await
+    let path = state.config.db_path.clone();
+    blocking(move || history(&store::open_read(&path)?, &this_computer(), q.days.unwrap_or(30)).map(Some)).await
 }
 
 #[derive(Deserialize)]
@@ -426,6 +555,9 @@ fn checked(provider: &str, body: BalanceBody, today: NaiveDate) -> Result<store:
         return Err("The currency is three capital letters, such as USD or EUR.");
     }
     let date = NaiveDate::parse_from_str(&body.date, "%Y-%m-%d").map_err(|_| "The date looks like 2026-12-31.")?;
+    if date.year() < 2000 {
+        return Err("The date is from the year 2000 on.");
+    }
     if date > today {
         return Err("The date cannot be in the future.");
     }

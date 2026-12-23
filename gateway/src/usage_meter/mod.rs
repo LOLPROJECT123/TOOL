@@ -6,6 +6,7 @@
 
 pub mod routes;
 pub mod store;
+pub mod window;
 
 #[cfg(test)]
 mod tests;
@@ -60,18 +61,22 @@ pub struct Value {
     /// Some part is missing, so the real figure is this or more.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub at_least: bool,
+    /// The real figure may be less than this (an upper-bound price, say), so
+    /// it is never also "at least".
+    #[serde(skip)]
+    pub may_be_less: bool,
 }
 
 impl Value {
     pub fn unknown(unit: &str) -> Self {
-        Value { kind: Kind::Unknown, value: None, source: None, measured_at: None, unit: unit.into(), at_least: false }
+        Value { kind: Kind::Unknown, value: None, source: None, measured_at: None, unit: unit.into(), at_least: false, may_be_less: false }
     }
 
     fn known(kind: Kind, v: f64, source: Source, at: &str, unit: &str) -> Self {
         if !v.is_finite() || v < 0.0 {
             return Value::unknown(unit);
         }
-        Value { kind, value: Some(v), source: Some(source), measured_at: Some(at.into()), unit: unit.into(), at_least: false }
+        Value { kind, value: Some(v), source: Some(source), measured_at: Some(at.into()), unit: unit.into(), at_least: false, may_be_less: false }
     }
 
     pub fn exact(v: f64, source: Source, at: &str, unit: &str) -> Self {
@@ -82,10 +87,21 @@ impl Value {
         Value::known(Kind::Estimated, v, source, at, unit)
     }
 
-    /// Marks a known number as a lower bound (which makes it an estimate).
+    /// Marks a number that may be above the real figure.
+    pub fn may_be_less(mut self) -> Self {
+        if self.value.is_some() {
+            self.may_be_less = true;
+            self.at_least = false;
+            self.kind = Kind::Estimated;
+        }
+        self
+    }
+
+    /// Some part is missing from a known number: it is an estimate, and a
+    /// lower bound unless it may also be too high.
     pub fn or_more(mut self) -> Self {
         if self.value.is_some() {
-            self.at_least = true;
+            self.at_least = !self.may_be_less;
             self.kind = Kind::Estimated;
         }
         self
@@ -104,13 +120,15 @@ impl Value {
         };
         let partial = known.len() < parts.len() || known.iter().any(|p| p.at_least);
         let estimated = partial || known.iter().any(|p| p.kind != Kind::Exact);
+        let may_be_less = known.iter().any(|p| p.may_be_less);
         Value {
             kind: if estimated { Kind::Estimated } else { Kind::Exact },
             value: Some(known.iter().filter_map(|p| p.value).sum()),
             source,
             measured_at: known.iter().filter_map(|p| p.measured_at.clone()).max(),
             unit: unit.into(),
-            at_least: partial,
+            at_least: partial && !may_be_less,
+            may_be_less,
         }
     }
 }

@@ -3,9 +3,42 @@
 
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, SecondsFormat, TimeZone, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// When this gateway started. A call still held from before then will never
+/// be settled.
+pub fn started() -> DateTime<Utc> {
+    static STARTED: OnceLock<DateTime<Utc>> = OnceLock::new();
+    *STARTED.get_or_init(Utc::now)
+}
+
+/// The meter's own connection: it cannot write, and it does not take the
+/// gateway's database lock, so (in WAL mode) neither waits for the other.
+pub fn open_read(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+/// What the meter needs to know about a chat.
+pub struct Chat {
+    pub id: String,
+    pub provider: String,
+    pub model_id: String,
+}
+
+pub fn chat(conn: &Connection, session_id: &str) -> Result<Option<Chat>> {
+    Ok(conn
+        .query_row("SELECT id, provider, model_id FROM sessions WHERE id = ?1", params![session_id], |r| {
+            Ok(Chat { id: r.get(0)?, provider: r.get(1)?, model_id: r.get(2)? })
+        })
+        .optional()?)
+}
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    started();
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS usage_meter_balances (
             provider TEXT PRIMARY KEY,
@@ -53,20 +86,39 @@ pub struct Totals {
     pub latest: String,
 }
 
-/// A settled figure is rough when the price row was an upper bound, when it
-/// was carried over from before the ledger, or when no actual cost was stored.
+/// A settled figure is rough (not a measured cost) when no actual cost was
+/// stored, when it was carried over from before the ledger, when its price
+/// was typed in or is an upper bound, when the call may not have been billed,
+/// or when its price row has no cache price or is no longer there to check.
+/// A call refused before it was sent cost exactly nothing.
+macro_rules! rough_sql {
+    () => {
+        "(COALESCE(price_source, '') != 'not sent') AND (actual_usd IS NULL OR run_id = 'carryover'
+          OR COALESCE(price_source, '') LIKE '%upper bound%'
+          OR COALESCE(price_source, '') LIKE '%(entered by %'
+          OR COALESCE(price_source, '') LIKE '%may not be billed%'
+          OR (provider, COALESCE(price_source, '')) IN
+             (SELECT provider, source FROM model_prices WHERE cache_read_per_m IS NULL)
+          OR (provider, COALESCE(price_source, '')) NOT IN (SELECT provider, source FROM model_prices))"
+    };
+}
+
+/// `?1` is when this gateway started: a call held since before then counts
+/// as unconfirmed.
 macro_rules! totals_sql {
     ($from:literal, $where:literal) => {
         concat!(
             "SELECT provider,
                 SUM(paid = 1),
                 TOTAL(CASE WHEN paid = 1 AND status = 'settled' THEN COALESCE(actual_usd, reserved_usd) END),
-                SUM(paid = 1 AND status = 'settled' AND (actual_usd IS NULL OR run_id = 'carryover'
-                    OR COALESCE(price_source, '') LIKE '%upper bound%')),
-                SUM(paid = 1 AND status = 'reserved'),
-                TOTAL(CASE WHEN paid = 1 AND status = 'reserved' THEN reserved_usd END),
-                SUM(paid = 1 AND status = 'unconfirmed'),
-                TOTAL(CASE WHEN paid = 1 AND status = 'unconfirmed' THEN reserved_usd END),
+                SUM(paid = 1 AND status = 'settled' AND ",
+            rough_sql!(),
+            "),
+                SUM(paid = 1 AND status = 'reserved' AND created_at >= ?1),
+                TOTAL(CASE WHEN paid = 1 AND status = 'reserved' AND created_at >= ?1 THEN reserved_usd END),
+                SUM(paid = 1 AND (status = 'unconfirmed' OR (status = 'reserved' AND created_at < ?1))),
+                TOTAL(CASE WHEN paid = 1 AND (status = 'unconfirmed' OR (status = 'reserved' AND created_at < ?1))
+                      THEN reserved_usd END),
                 MAX(created_at)
              FROM ",
             $from,
@@ -80,7 +132,7 @@ pub const ALL_TIME_SQL: &str = totals_sql!("spend_ledger", "");
 /// Carried-over spend has no real date, so no dated period includes it.
 pub const BETWEEN_SQL: &str = totals_sql!(
     "spend_ledger INDEXED BY idx_spend_created",
-    " WHERE created_at >= ?1 AND created_at < ?2 AND run_id != 'carryover'"
+    " WHERE created_at >= ?2 AND created_at < ?3 AND run_id != 'carryover'"
 );
 
 fn map_totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<Totals> {
@@ -97,15 +149,15 @@ fn map_totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<Totals> {
     })
 }
 
-pub fn all_time(conn: &Connection) -> Result<Vec<Totals>> {
+pub fn all_time(conn: &Connection, started: &str) -> Result<Vec<Totals>> {
     let mut stmt = conn.prepare(ALL_TIME_SQL)?;
-    let rows = stmt.query_map([], map_totals)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = stmt.query_map(params![started], map_totals)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
-pub fn between(conn: &Connection, from: &str, to: &str) -> Result<Vec<Totals>> {
+pub fn between(conn: &Connection, started: &str, from: &str, to: &str) -> Result<Vec<Totals>> {
     let mut stmt = conn.prepare(BETWEEN_SQL)?;
-    let rows = stmt.query_map(params![from, to], map_totals)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = stmt.query_map(params![started, from, to], map_totals)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
@@ -125,11 +177,12 @@ pub struct Row {
     pub rough: bool,
 }
 
-pub const HISTORY_SQL: &str = "
-    SELECT created_at, provider, status, actual_usd, reserved_usd,
-           actual_usd IS NULL OR COALESCE(price_source, '') LIKE '%upper bound%'
-    FROM spend_ledger INDEXED BY idx_spend_created
-    WHERE created_at >= ?1 AND paid = 1 AND run_id != 'carryover'";
+pub const HISTORY_SQL: &str = concat!(
+    "SELECT created_at, provider, status, actual_usd, reserved_usd, ",
+    rough_sql!(),
+    " FROM spend_ledger INDEXED BY idx_spend_created
+      WHERE created_at >= ?1 AND paid = 1 AND run_id != 'carryover'"
+);
 
 pub fn history_rows(conn: &Connection, from: &str, mut each: impl FnMut(Row)) -> Result<()> {
     let mut stmt = conn.prepare(HISTORY_SQL)?;
@@ -147,10 +200,11 @@ pub fn history_rows(conn: &Connection, from: &str, mut each: impl FnMut(Row)) ->
     Ok(())
 }
 
-/// One chat's saved replies for one provider, from the per-reply records.
+/// One chat's saved replies for one provider and model.
 #[derive(Debug, Default, Clone)]
 pub struct ChatTotals {
     pub provider: String,
+    pub model_id: String,
     pub paid: i64,
     pub paid_usd: f64,
     /// Paid replies with no token counts: their cost is not known.
@@ -162,18 +216,20 @@ pub struct ChatTotals {
 }
 
 pub const CHAT_SQL: &str = "
-    SELECT provider,
+    SELECT provider, model_id,
         SUM(NOT free AND NOT missing),
         TOTAL(CASE WHEN NOT free AND NOT missing THEN est_cost_usd END),
         SUM(NOT free AND missing),
-        SUM(NOT free AND cost_source = 'price_row'),
+        SUM(NOT free AND cost_source IN ('price_row', 'price_row_answering_model')),
         SUM(NOT free AND cost_source = 'openrouter_billed'),
         MAX(created_at)
-    FROM (SELECT provider, est_cost_usd, cost_source, created_at,
+    FROM (SELECT provider, model_id, est_cost_usd, cost_source, created_at,
                  cost_source = 'free_destination' OR (residency != 'Third-party API' AND est_cost_usd <= 0) AS free,
-                 cost_source = 'reserved_upper_bound_usage_not_reported' AS missing
+                 cost_source IN ('reserved_upper_bound_usage_not_reported',
+                                 'declined_usage_not_reported_may_not_be_billed',
+                                 'price_row_other_model_unconfirmed') AS missing
           FROM usage_ledger WHERE session_id = ?1)
-    GROUP BY provider ORDER BY provider";
+    GROUP BY provider, model_id ORDER BY provider, model_id";
 
 pub fn chat_totals(conn: &Connection, session_id: &str) -> Result<Vec<ChatTotals>> {
     let mut stmt = conn.prepare(CHAT_SQL)?;
@@ -181,12 +237,13 @@ pub fn chat_totals(conn: &Connection, session_id: &str) -> Result<Vec<ChatTotals
         .query_map(params![session_id], |r| {
             Ok(ChatTotals {
                 provider: r.get(0)?,
-                paid: r.get(1)?,
-                paid_usd: r.get(2)?,
-                missing: r.get(3)?,
-                from_table: r.get(4)?,
-                billed: r.get(5)?,
-                latest: r.get(6)?,
+                model_id: r.get(1)?,
+                paid: r.get(2)?,
+                paid_usd: r.get(3)?,
+                missing: r.get(4)?,
+                from_table: r.get(5)?,
+                billed: r.get(6)?,
+                latest: r.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -203,19 +260,12 @@ pub struct Reply {
     pub created_at: String,
 }
 
-/// The first reply record of the chat at or after `from`; with `None`, the
-/// newest one.
-pub fn reply_record(conn: &Connection, session_id: &str, from: Option<&str>) -> Result<Option<Reply>> {
-    let (filter, order) = match from {
-        Some(_) => ("AND created_at >= ?2", "ASC"),
-        None => ("AND ?2 IS NULL", "DESC"),
-    };
-    let sql = format!(
-        "SELECT provider, residency, input_tokens, output_tokens, tok_per_sec, created_at FROM usage_ledger
-         WHERE session_id = ?1 {filter} ORDER BY created_at {order} LIMIT 1"
-    );
+/// The first reply record of the chat at or after `from`.
+pub fn reply_record(conn: &Connection, session_id: &str, from: &str) -> Result<Option<Reply>> {
+    let sql = "SELECT provider, residency, input_tokens, output_tokens, tok_per_sec, created_at FROM usage_ledger
+               WHERE session_id = ?1 AND created_at >= ?2 ORDER BY created_at ASC LIMIT 1";
     Ok(conn
-        .query_row(&sql, params![session_id, from], |r| {
+        .query_row(sql, params![session_id, from], |r| {
             Ok(Reply {
                 provider: r.get(0)?,
                 residency: r.get(1)?,
