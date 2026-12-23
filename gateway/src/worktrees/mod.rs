@@ -290,7 +290,7 @@ const NOT_UNICODE: &str = "a repository path is not valid Unicode";
 const LINKED_OUT: &str = "the repository's git data is linked to a folder outside it";
 const IN_USE: &str = "could not remove the worktree: a program is still using it, for example a running command. Try again when it has ended.";
 const OUTSIDE: &str = "the repository's git data points outside the repository";
-const BORROWED: &str = "the repository borrows git objects from outside itself. In a terminal, make a complete copy with `git clone --no-local <this folder> <new folder>` and open that in TOOL. The copy has what is committed on your branches (those not checked out appear as origin/<name>); this folder stays as it is";
+const BORROWED: &str = "the repository borrows git objects from outside itself (objects/info/alternates). In a terminal, make a complete copy with `git clone --no-local <this folder> <new folder>` and open that in TOOL. The copy has what is committed on your branches (those not checked out appear as origin/<name>); this folder stays as it is";
 
 /// `p` made absolute, with every link on the way checked *before* it is
 /// followed, so that a network or device path is refused without being
