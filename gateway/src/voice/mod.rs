@@ -394,7 +394,7 @@ fn resolve_new_wav_target(workspace: &Path, out_rel_path: &str) -> Result<PathBu
     if !lower.ends_with(".wav") {
         return Err(anyhow!("TTS output must be a .wav file."));
     }
-    let out_path = resolve_confined_path(workspace, out_rel_path).map_err(|e| anyhow!(e))?;
+    let out_path = crate::sandbox::git_guard::resolve_for_write(workspace, out_rel_path).map_err(|e| anyhow!(e))?;
     if std::fs::symlink_metadata(&out_path).is_ok() {
         return Err(anyhow!(
             "'{}' already exists; TTS never overwrites files.",

@@ -283,6 +283,9 @@ fn row(sid: &str, user_seq: i64, total: u64) -> NewRequest {
         composition: finish(&[(Part::CurrentMessage, 10)], total, vec![]),
         usage: None,
         model_served: None,
+        declined: false,
+        decline_category: None,
+        cut_off: false,
         prefix: None,
     }
 }
@@ -306,6 +309,8 @@ fn unreported_usage_is_unknown() {
     let metrics = crate::providers::GenerationMetrics { input_tokens: 7, ..Default::default() };
     assert_eq!(Usage::from_metrics(&metrics, "ollama"), Usage::default());
     let metrics = crate::providers::GenerationMetrics {
+        model_answered: None,
+        cut_off: false,
         input_tokens: 7,
         usage_reported: true,
         cache_reported: true,

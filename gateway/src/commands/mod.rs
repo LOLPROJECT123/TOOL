@@ -8,10 +8,14 @@
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod own_tests;
+pub mod own;
 
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -22,6 +26,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/commands", get(list_handler))
         .route("/commands/parse", post(parse_handler))
+        .merge(own::routes())
 }
 
 /// What a command needs before it can do anything.
@@ -109,7 +114,8 @@ pub enum Class {
     Unknown(String),
 }
 
-/// Read composer text. `//x` is the literal message `/x`; a first word holding
+/// Read composer text. `//x` is the literal message `/x` (only that one slash is
+/// taken away, so the rest arrives exactly as written); a first word holding
 /// a path or a file name (`/usr/bin`, `/etc.conf`) is part of a message.
 pub fn classify(text: &str) -> Class {
     let t = text.trim();
@@ -117,7 +123,7 @@ pub fn classify(text: &str) -> Class {
         return Class::Text(text.to_string());
     };
     if rest.starts_with('/') {
-        return Class::Text(rest.to_string());
+        return Class::Text(text.replacen('/', "", 1));
     }
     let (word, args) = match rest.split_once(char::is_whitespace) {
         Some((w, a)) => (w, a.trim()),
@@ -243,7 +249,22 @@ async fn list_handler(_o: OwnerOnly, State(state): State<AppState>, Query(q): Qu
             })
         })
         .collect();
-    Json(json!({ "commands": commands, "skills": skill_entries(&state, q.session_id.as_deref(), ctx) }))
+    // The owner's own commands, without those a built-in name now covers.
+    let (own, own_error) = match own::list(&state.db) {
+        Ok(all) => {
+            let shown: Vec<_> = all
+                .into_iter()
+                .filter(|o| !o.name_taken)
+                .map(|o| json!({ "name": o.name, "help": o.description, "yours": true }))
+                .collect();
+            (shown, None)
+        }
+        Err(_) => (Vec::new(), Some("Your own commands could not be read.")),
+    };
+    Json(json!({
+        "commands": commands, "skills": skill_entries(&state, q.session_id.as_deref(), ctx),
+        "own": own, "own_error": own_error,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,7 +278,7 @@ async fn parse_handler(_o: OwnerOnly, State(state): State<AppState>, Json(req): 
         Class::Text(text) => json!({ "kind": "text", "text": text }),
         Class::Command { word, args } => {
             let Some(c) = lookup(&word) else {
-                return Json(json!({ "kind": "unknown", "name": word, "near": [], "message": "Unknown command." }));
+                return Json(json!({ "kind": "unknown", "name": word, "near": [], "message": "Unknown command." })).into_response();
             };
             let reason = if !args.is_empty() && !c.takes_args {
                 Some(format!("/{} takes no text after it. To send this as a message, start it with //.", c.name))
@@ -266,7 +287,16 @@ async fn parse_handler(_o: OwnerOnly, State(state): State<AppState>, Json(req): 
             };
             json!({ "kind": "command", "name": c.name, "args": args, "available": reason.is_none(), "reason": reason })
         }
+        // Built-in names are matched first, so an own command cannot take one.
         Class::Unknown(word) => {
+            match own::parse(&state.db, &req.text) {
+                Ok(Some(v)) => return Json(v).into_response(),
+                Ok(None) => {}
+                Err(_) => {
+                    let error = json!({ "error": "Could not read your commands." });
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+                }
+            }
             let near = near(&word);
             let hint = if near.is_empty() {
                 "Type /help to see the commands.".to_string()
@@ -279,5 +309,5 @@ async fn parse_handler(_o: OwnerOnly, State(state): State<AppState>, Json(req): 
             })
         }
     };
-    Json(v)
+    Json(v).into_response()
 }

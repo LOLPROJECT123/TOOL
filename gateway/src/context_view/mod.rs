@@ -11,13 +11,15 @@ pub mod routes;
 pub mod store;
 
 #[cfg(test)]
+mod answer_tests;
+#[cfg(test)]
 mod tests;
 
 pub use routes::routes;
 
 use crate::db::{Database, EventRecord};
 use crate::providers::replay::ReplayHistory;
-use crate::providers::{GenerationRequest, GenerationResponse};
+use crate::providers::{Declined, GenerationRequest, GenerationResponse};
 
 /// What the chat path added to the compiled history before sending.
 pub struct Injected<'a> {
@@ -70,8 +72,8 @@ impl Capture {
     }
 
     /// Store the row once the reply is settled. `response` is `None` when no
-    /// reply came back.
-    pub fn record(self, db: &Database, response: Option<&GenerationResponse>) {
+    /// reply came back; `declined` is set when the provider refused.
+    pub fn record(self, db: &Database, response: Option<&GenerationResponse>, declined: Option<&Declined>) {
         let Some(composition) = self.composition else { return };
         let row = store::NewRequest {
             session_id: self.session_id,
@@ -81,8 +83,16 @@ impl Capture {
             context_limit: self.context_limit,
             limit_stated: self.limit_stated,
             composition,
-            usage: response.map(|r| store::Usage::from_metrics(&r.metrics, &r.provider_used)),
-            model_served: response.map(|r| r.model_used.clone()),
+            usage: response
+                .map(|r| store::Usage::from_metrics(&r.metrics, &r.provider_used))
+                .or_else(|| declined.map(|d| store::Usage::from_metrics(&d.metrics, &d.provider))),
+            model_served: response
+                .map(|r| &r.metrics)
+                .or_else(|| declined.map(|d| &d.metrics))
+                .and_then(|m| m.model_answered.clone()),
+            declined: declined.is_some(),
+            decline_category: declined.and_then(|d| d.category.clone()),
+            cut_off: response.is_some_and(|r| r.metrics.cut_off),
             prefix: response.and_then(|r| r.metrics.prefix.clone()),
         };
         if let Err(e) = store::insert(db, &row, store::MAX_ROWS_PER_SESSION) {
