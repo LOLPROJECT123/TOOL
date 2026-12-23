@@ -11,12 +11,19 @@ use std::path::{Path, PathBuf};
 pub(crate) fn prepare(workspace: &Path, home: Option<&Path>) -> Result<GitMap, String> {
     let map = git_map::scan(workspace).map_err(|e| git_map::refused(&e))?;
     check_workspace(&map)?;
-    if cfg!(target_os = "macos") {
-        check_spelling(&map)?;
-    }
     check_link_targets(&map, home).map_err(|e| git_map::refused(&e))?;
-    check_hooks_folders(&map)?;
+    check_work_tree_folders(&map, cfg!(target_os = "macos"))?;
     Ok(map)
+}
+
+/// A missing folder is named as missing: it is in no listing, so only one that
+/// is there can be spelled differently.
+fn check_work_tree_folders(map: &GitMap, macos: bool) -> Result<(), String> {
+    check_hooks_folders(map)?;
+    if macos {
+        check_spelling(map)?;
+    }
+    Ok(())
 }
 
 /// A workspace that is itself a git folder would be read-only as a whole.
@@ -271,6 +278,15 @@ mod tests {
         m.hooks_dirs = vec![ws.join(".HUSKY").join("_")];
         let said = check_spelling(&m).unwrap_err();
         assert!(said.starts_with("Not run:") && said.contains("letter case"), "{said}");
+    }
+
+    #[test]
+    fn a_missing_hooks_folder_is_reported_as_missing() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().to_path_buf();
+        let m = GitMap { hooks_dirs: vec![ws.join(".husky").join("_")], workspace: ws, ..Default::default() };
+        let said = check_work_tree_folders(&m, true).unwrap_err();
+        assert!(said.contains("does not exist") && said.contains("create it"), "{said}");
     }
 
     #[test]
