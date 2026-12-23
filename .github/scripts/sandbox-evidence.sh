@@ -29,6 +29,7 @@ esac
 
 failed=0
 evidence=""
+python_verdict=""
 run_group() {
   local name="$1" filter="$2" min="$3" out rc passed
   echo "::group::$name ($filter)"
@@ -41,6 +42,7 @@ run_group() {
   passed="$(printf '%s\n' "$out" | grep -oE 'test result: [a-zA-Z]+\. [0-9]+ passed' | awk '{s += $4} END {print s + 0}')"
   echo "| $name | \`$filter\` | $passed | >= $min |" >>"$summary"
   evidence+="$(printf '%s\n' "$out" | grep -E '^(SANDBOX_EVIDENCE|APPCONTAINER_PROBE)' || true)"$'\n'
+  python_verdict+="$(printf '%s\n' "$out" | grep -oE 'real run verdict: .*' || true)"
   if [ "$rc" -ne 0 ]; then
     echo "::error::$name: cargo test failed (exit $rc)"
     failed=1
@@ -109,6 +111,17 @@ if [ "$os" = windows ]; then
     conditions+=" scope=\"verified with the CI-only NUL + MountPointManager grants (Windows 11-class device DACLs), not stock Windows Server\""
   fi
   evidence+="$conditions"$'\n'
+  # Did the pinned Python (first on PATH, see ci.yml) start inside the
+  # AppContainer? Taken from the code verifier's real run. Reported only.
+  if [ -n "${PINNED_PYTHON_VERSION:-}" ]; then
+    started=no
+    if grep -q 'real run verdict: Passed on WindowsAppContainer' <<<"$python_verdict"; then
+      started=yes
+    else
+      echo "::warning::the pinned Python did not start inside the AppContainer: ${python_verdict:0:600}"
+    fi
+    evidence+="SANDBOX_EVIDENCE_PYTHON os=windows pinned=$PINNED_PYTHON_VERSION on_path=\"$(command -v python)\" started_in_appcontainer=$started"$'\n'
+  fi
   # The AppContainer must have run the pinned Git for Windows.
   if [ -n "${GIT_FOR_WINDOWS_VERSION:-}" ] &&
     ! grep -qF "APPCONTAINER_PROBE git --version -> exit 0: git version $GIT_FOR_WINDOWS_VERSION" <<<"$evidence"; then
