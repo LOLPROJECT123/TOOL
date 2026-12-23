@@ -291,7 +291,12 @@ async fn improve_handler(
     };
     let mut resp = match crate::providers::generate_completion(&gen_req, &permit, &state.vault, true, 0.0).await {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("The local model did not answer: {}", e)),
+        Err(e) => {
+            return match e.downcast_ref::<crate::providers::Declined>() {
+                Some(d) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("{} Your text is unchanged.", d.message())),
+                None => err(StatusCode::BAD_GATEWAY, format!("The local model did not answer: {}", e)),
+            }
+        }
     };
     permit.settle(&mut resp.metrics);
     let improved = match unmask(resp.text.trim(), &masked) {

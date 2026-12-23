@@ -15,6 +15,10 @@ interface RequestRow {
   provider: string;
   model_asked: string;
   model_served: string | null;
+  served_tracked: boolean;
+  declined: boolean;
+  decline_category: string | null;
+  cut_off: boolean;
   context_limit: number;
   limit_stated: boolean;
   unreadable: boolean;
@@ -215,6 +219,14 @@ function cacheSentence(r: RequestRow) {
   return 'Whether the start matched the request before is unknown.';
 }
 
+// The model the provider named, apart from the one asked for. A longer dated
+// name is shown as given; TOOL does not call it a switch.
+function answeredBy(r: RequestRow) {
+  if (r.model_served) return ` (the reply named ${r.model_served})`;
+  // Older rows kept a name only when it differed, so an empty one says nothing.
+  return r.served_tracked && (r.replied || r.declined) ? ' (answering model not reported)' : '';
+}
+
 function Request({ r, previous }: { r: RequestRow; previous: RequestRow | null }) {
   if (r.unreadable) {
     return <p role="alert">The stored parts of this request cannot be read by this version of TOOL.</p>;
@@ -223,9 +235,14 @@ function Request({ r, previous }: { r: RequestRow; previous: RequestRow | null }
     <>
       <p>
         {r.provider} · {r.model_asked}
-        {r.model_served ? ` (the reply named ${r.model_served})` : ''}
-        {r.replied ? '' : ' · no reply came back, so TOOL cannot say how much reached the model'}
+        {answeredBy(r)}
+        {r.declined
+          ? ` · the provider declined this request${r.decline_category ? ` (${r.decline_category})` : ''}; no reply was kept`
+          : r.replied
+            ? ''
+            : ' · no reply came back, so TOOL cannot say how much reached the model'}
       </p>
+      {r.cut_off && <p><strong>Cut off:</strong> the reply reached the length limit.</p>}
       {!r.adds_up && (
         <p role="alert">
           <strong>Does not add up:</strong> the parts below do not equal the total that was sent. Nothing was adjusted.
