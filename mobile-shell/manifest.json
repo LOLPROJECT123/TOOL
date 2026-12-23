@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "status": "plan_only_not_wired",
+  "scheme": "harness://intent/",
+  "security": {
+    "tokens_in_urls": false,
+    "privacy_allowed": ["local_only"],
+    "auto_execute_from_intent": false,
+    "requires_unlocked_foreground": true,
+    "requires_user_confirmation": true,
+    "share_source_trust": "untrusted_share",
+    "share_auto_submit": false,
+    "share_auto_fetch": false,
+    "owner_sign_in_stored_on_phone": false,
+    "push_enabled_by_default": false,
+    "hosted_service_required": false,
+    "push_fixed_line_example": "Something is waiting in TOOL",
+    "push_payload_allowlist": {
+      "allowed_keys": ["kind", "card_id", "count"],
+      "allowed_kinds": ["approval_waiting", "inbox_update", "reminder"],
+      "card_id_pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "count": "integer >= 0",
+      "max_bytes": 256
+    },
+    "approval_code_location": "computer_only",
+    "android_notification_intent": "explicit_immutable_activity_only",
+    "watch_later_storage": "this_phone_only_unencrypted"
+  },
+  "scopes": {
+    "read_approvals": "Phone pairing scope for reading pending approvals.",
+    "decide_approvals": "Phone pairing scope for submitting approve/deny with the single-use code shown only on the computer.",
+    "needs_new_scope": "Not supported by today's phone pairing. Requires a new, narrow scope decided separately; the owner sign-in is never stored on a phone."
+  },
+  "entry_points": [
+    {
+      "id": "widget",
+      "required_scope": "needs_new_scope",
+      "platforms": ["ios_widgetkit", "android_appwidget"],
+      "uri_template": "harness://intent/approve_pending",
+      "auto_execute": false,
+      "native_required": true,
+      "wired": false
+    },
+    {
+      "id": "ios_app_intent",
+      "required_scope": "needs_new_scope",
+      "platforms": ["ios_app_intents"],
+      "uri_template": "harness://intent/quick_ask",
+      "auto_execute": false,
+      "native_required": true,
+      "wired": false
+    },
+    {
+      "id": "android_shortcut",
+      "required_scope": "needs_new_scope",
+      "shortcuts": [
+        { "id": "quick_ask", "required_scope": "needs_new_scope", "uri_template": "harness://intent/quick_ask?privacy=local_only" },
+        { "id": "approve_pending", "required_scope": "read_approvals", "uri_template": "harness://intent/approve_pending" },
+        { "id": "share_to_harness", "required_scope": "needs_new_scope", "uri_template": "harness://intent/share_to_harness?kind=url&privacy=local_only" },
+        { "id": "watch_later", "required_scope": "needs_new_scope", "uri_template": "harness://intent/watch_later?kind=url" }
+      ],
+      "platforms": ["android_static_shortcuts"],
+      "uri_template": "harness://intent/quick_ask",
+      "auto_execute": false,
+      "native_required": true,
+      "wired": false
+    },
+    {
+      "id": "android_tile",
+      "required_scope": "needs_new_scope",
+      "platforms": ["android_quick_settings_tile"],
+      "uri_template": "harness://intent/quick_ask",
+      "auto_execute": false,
+      "native_required": true,
+      "wired": false
+    },
+    {
+      "id": "share_sheet",
+      "required_scope": "needs_new_scope",
+      "platforms": ["ios_share_extension", "android_action_send"],
+      "uri_template": "harness://intent/share_to_harness?kind=url",
+      "auto_execute": false,
+      "source_trust": "untrusted_share",
+      "auto_submit": false,
+      "native_required": true,
+      "wired": false
+    },
+    {
+      "id": "notification_action",
+      "required_scope": "decide_approvals",
+      "view_scope": "read_approvals",
+      "platforms": ["ios_unnotification", "android_notification_compat"],
+      "uri_template": "harness://intent/approve_pending?card_id={card_id}",
+      "actions": ["approve_exact_hash", "deny", "quick_reply"],
+      "auto_execute_from_intent": false,
+      "requires_unlocked_foreground": true,
+      "requires_user_confirmation": true,
+      "native_required": true,
+      "wired": false
+    },
+    {
+      "id": "watch_later",
+      "required_scope": "needs_new_scope",
+      "platforms": ["mobile_web_pwa", "ios_app_intents", "android_action_send"],
+      "uri_template": "harness://intent/watch_later?kind=url",
+      "auto_execute": false,
+      "native_required": false,
+      "wired": false
+    }
+  ]
+}
