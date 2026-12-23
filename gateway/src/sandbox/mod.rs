@@ -1648,6 +1648,10 @@ pub fn register_protected_dir(dir: &Path) {
     }
 }
 
+/// Data may be written to /dev/null: that one file, and nothing else about
+/// it (it cannot be made, removed, renamed or have its mode changed).
+pub(crate) const SEATBELT_DEV_NULL: &str = "(allow file-write-data (literal \"/dev/null\"))";
+
 /// Seatbelt rules denying the protected directories (contents and writes).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn seatbelt_protected_rules() -> String {
@@ -2006,6 +2010,8 @@ fn build_isolated_command(
             // The gateway data dir (auth token, database) is denied even if
             // it is outside /Users; the workspace is re-allowed below.
             profile.push_str(&seatbelt_protected_rules());
+            // Shells and git open /dev/null for writing.
+            profile.push_str(SEATBELT_DEV_NULL);
             // `file-read-data` is named explicitly: the deny above names it,
             // and on macOS 15 (CI) the `file-read*` wildcard alone did not
             // re-allow reading files in a workspace under /private/var/folders.

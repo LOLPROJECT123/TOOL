@@ -485,3 +485,38 @@ fn linked_hooks_folder(ws: &Path) {
     write(&ws.join("team-hooks/pre-commit"), "as it was\n");
     std::os::unix::fs::symlink("../team-hooks", ws.join(".git/hooks")).unwrap();
 }
+
+#[test]
+fn the_dev_null_rule_is_for_that_one_file_and_its_data() {
+    assert_eq!(SEATBELT_DEV_NULL, r#"(allow file-write-data (literal "/dev/null"))"#);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn dev_null_can_be_written_and_git_runs() {
+    let Some(tier) = tier("dev_null_can_be_written_and_git_runs") else { return };
+    // For the log: the same write with every write denied and no rule for it.
+    let without = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)(deny file-write*)", "/bin/sh", "-c", "echo x > /dev/null"])
+        .status();
+    println!("EVIDENCE writing /dev/null without the rule: {:?}", without.map(|s| s.success()));
+    let t = tempfile::tempdir().unwrap();
+    let ws = std::fs::canonicalize(t.path()).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&ws).status().expect("git is needed for this test").success());
+    write(&ws.join("a.txt"), "a\n");
+    let commands = ["echo x > /dev/null", "git status --porcelain"].map(String::from);
+    assert_eq!(worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await, [true, true]);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn other_device_files_stay_refused() {
+    let Some(tier) = tier("other_device_files_stay_refused") else { return };
+    // The control: without a sandbox these devices take writes.
+    for device in ["/dev/zero", "/dev/random"] {
+        assert!(Command::new("/bin/sh").args(["-c", &format!("echo x > {device}")]).status().unwrap().success(), "{device}");
+    }
+    let (_t, ws) = workspace();
+    let commands = ["echo x > /dev/zero", "echo x > /dev/random", "echo x > /dev/tool-test", "echo x > plain/file"].map(String::from);
+    assert_eq!(worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await, [false, false, false, true]);
+}
