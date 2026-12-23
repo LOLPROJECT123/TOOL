@@ -20,11 +20,15 @@ If a provider then answers that the message is too long, the error says that
 `/compact` helps. Nothing is compacted or sent again because of it. A local
 engine's error carries only a status code, so nothing is added to it.
 
-An engine is asked before your message is stored. It starts at 85% of the window, or the window less the room for the reply
+It starts at 85% of the window, or the window less the room for the reply
 (4096 tokens, or a quarter of a small window), whichever is lower. A limit you
 set, for every chat or for one, applies when it is lower still. The size of the
 next request is the estimate of the chat's history, or what the last reply's
 request was reported to take plus what was added since, whichever is more.
+
+A local engine gets up to 0.8 seconds to say what it has loaded, before your
+message is stored. Leaving the chat meanwhile does not lose the message, and
+Stop keeps it from being sent to the model.
 
 ## What stays
 
@@ -34,7 +38,11 @@ lines over into the new one, which keeps the whole list. The model is sent at
 most an eighth of the window of it (less where a small window cuts every
 message shorter): the newest lines, and how many earlier ones are left out. If
 what stays fills the window and folding would free little, nothing is done and
-the answer says so.
+the answer says so. A request that does not fit the window is compacted
+whenever that makes it fit. If pinned messages keep it from fitting, the
+answer says so once.
+
+Pin messages the model must always see.
 
 A chat with a reply being written is not touched, and `/compact` is refused
 for it.

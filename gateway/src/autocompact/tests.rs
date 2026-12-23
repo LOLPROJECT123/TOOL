@@ -1,7 +1,7 @@
 //! Loopback only: the "model" is the built-in stand-in or a counting server on
 //! this computer. No real provider is called.
 
-use super::{explain_too_long, outlook, threshold, Outlook, State, Target, CANNOT_HELP, COMPACTED};
+use super::{explain_too_long, outlook, threshold, Outlook, State, Target, CANNOT_HELP, COMPACTED, PINNED_TOO_MUCH};
 use crate::api::AppState;
 use crate::context_view::compose::{finish, Part};
 use crate::context_view::store as context;
@@ -463,6 +463,11 @@ async fn an_address_elsewhere_is_not_asked_for_its_window() {
 /// Ollama's stand-in: `/api/ps` answers after `slow` ms, and lists the model
 /// only while `loaded`; it counts the messages sent to it.
 async fn ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
+    slow_ollama(window, slow, loaded, 0).await
+}
+
+/// `ollama`, whose replies take `reply` ms.
+async fn slow_ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>, reply: u64) -> (String, Arc<AtomicUsize>) {
     let sent = Arc::new(AtomicUsize::new(0));
     let count = sent.clone();
     let app = Router::new()
@@ -479,6 +484,7 @@ async fn ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>) -> (String, Arc
             async move {
                 if uri.path().ends_with("/chat/completions") {
                     count.fetch_add(1, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(reply)).await;
                     let reply = if body.contains("\"stream\":true") {
                         "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
                     } else {
@@ -495,32 +501,133 @@ async fn ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>) -> (String, Arc
     (address, sent)
 }
 
+/// A chat long enough for the engine to be asked, on an engine that takes
+/// `slow` ms to answer that and `reply` ms to answer a message.
+async fn waiting_chat(slow: u64, reply: u64) -> (Env, String, Arc<AtomicUsize>, Json) {
+    let e = env();
+    let (address, sent) = slow_ollama(8_000, slow, Arc::new(AtomicBool::new(true)), reply).await;
+    let sid = chat_with(&e, "ollama", "m", "local_only");
+    seed(&e, &sid, 12, 600);
+    (e, sid, sent, json!({ "text": "please answer", "endpoint": address }))
+}
+
+async fn pause(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+fn said(e: &Env, sid: &str, text: &str) -> usize {
+    events(e, sid).iter().filter(|v| v.payload["text"] == text).count()
+}
+
+fn free(e: &Env, sid: &str, path: &str) {
+    assert!(!e.state.agents.runs.is_working(sid), "{path}");
+    assert_ne!(e.db.get_session(sid).unwrap().unwrap().status, "running", "{path}");
+}
+
 #[tokio::test]
-async fn leaving_while_the_window_is_asked_leaves_the_chat_free() {
+async fn leaving_while_the_window_is_asked_loses_nothing() {
     for path in ["messages/stream", "messages"] {
-        let e = env();
-        let (address, sent) = ollama(8_000, 500, Arc::new(AtomicBool::new(true))).await;
-        let sid = chat_with(&e, "ollama", "m", "local_only");
-        seed(&e, &sid, 12, 600);
-        let before = events(&e, &sid).len();
+        let (e, sid, sent, body) = waiting_chat(500, 0).await;
         let uri = format!("/sessions/{sid}/{path}");
-        let body = json!({ "text": "please answer", "endpoint": address });
         let gone = tokio::time::timeout(
             std::time::Duration::from_millis(150),
-            call_as(&e, ROOT, "POST", &uri, Some(body.clone())),
+            call_as(&e, ROOT, "POST", &uri, Some(body)),
         )
         .await;
         assert!(gone.is_err(), "{path}: the client was to leave before the answer");
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-        assert!(!e.state.agents.runs.is_working(&sid), "{path}");
-        assert_ne!(e.db.get_session(&sid).unwrap().unwrap().status, "running", "{path}");
-        assert_eq!((events(&e, &sid).len(), sent.load(SeqCst)), (before, 0), "{path}: nothing is half done");
-        let (st, v) = call_as(&e, ROOT, "POST", &uri, Some(body)).await;
-        assert_eq!(st, StatusCode::OK, "{path}: {v}");
-        assert_eq!(sent.load(SeqCst), 1, "{path}");
-        let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
-        assert_ne!(st, StatusCode::CONFLICT, "{path}: {v}");
+        pause(1_500).await;
+        free(&e, &sid, path);
+        assert_eq!((said(&e, &sid, "please answer"), said(&e, &sid, "ok"), sent.load(SeqCst)), (1, 1, 1), "{path}");
     }
+}
+
+#[tokio::test]
+async fn stop_while_the_window_is_asked_sends_nothing() {
+    for path in ["messages/stream", "messages"] {
+        let (e, sid, sent, body) = waiting_chat(500, 0).await;
+        let uri = format!("/sessions/{sid}/{path}");
+        let stop = format!("/sessions/{sid}/cancel");
+        let (_, (st, v)) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body.clone())), async {
+            pause(150).await;
+            call(&e, "POST", &stop, None).await
+        });
+        assert_eq!((st, v["cancelled"].as_bool()), (StatusCode::OK, Some(true)), "{path}: {v}");
+        pause(300).await;
+        free(&e, &sid, path);
+        assert_eq!((said(&e, &sid, "please answer"), sent.load(SeqCst)), (1, 0), "{path}: kept, not sent");
+        // The Stop is spent: the next message goes out.
+        let (st, v) = call_as(&e, ROOT, "POST", &uri, Some(body)).await;
+        assert_eq!((st, sent.load(SeqCst)), (StatusCode::OK, 1), "{path}: {v}");
+        let (_, v) = call(&e, "POST", &stop, None).await;
+        assert_eq!(v["cancelled"].as_bool(), Some(false), "{path}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_for_a_long_reply() {
+    let (e, sid, _, body) = waiting_chat(0, 4_000).await;
+    let uri = format!("/sessions/{sid}/messages");
+    let stop = format!("/sessions/{sid}/cancel");
+    let (_, waited) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body)), async {
+        pause(1_000).await;
+        let began = std::time::Instant::now();
+        call(&e, "POST", &stop, None).await;
+        began.elapsed()
+    });
+    assert!(waited < std::time::Duration::from_millis(1_500), "{waited:?}");
+}
+
+#[tokio::test]
+async fn two_sends_at_once_keep_their_order() {
+    for path in ["messages", "messages/stream"] {
+        // The second send's own question takes 500 ms: the reply lasts longer.
+        let (e, sid, sent, body) = waiting_chat(500, 2_000).await;
+        let uri = format!("/sessions/{sid}/{path}");
+        let mut second = body.clone();
+        second["text"] = json!("and this");
+        let ((first, _), (next, v)) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body)), async {
+            pause(100).await;
+            call_as(&e, ROOT, "POST", &uri, Some(second)).await
+        });
+        assert_eq!(first, StatusCode::OK, "{path}");
+        let texts: Vec<Json> = events(&e, &sid)
+            .iter()
+            .filter(|ev| ev.payload["text"] == "please answer" || ev.payload["text"] == "and this")
+            .map(|ev| ev.payload["text"].clone())
+            .collect();
+        if path == "messages" {
+            assert_eq!((next, sent.load(SeqCst)), (StatusCode::OK, 2), "{v}");
+            assert_eq!(texts, [json!("please answer"), json!("and this")]);
+        } else {
+            // A streamed reply is one at a time: the second is told so.
+            assert_eq!(next, StatusCode::CONFLICT, "{v}");
+            assert!(v.contains("still working"), "{v}");
+            assert_eq!(texts, [json!("please answer")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_over_the_window_is_compacted_when_that_makes_it_fit() {
+    let e = env();
+    let sid = chat(&e);
+    add(&e, &sid, "user", 6_800, true);
+    seed(&e, &sid, 10, 200);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"].is_object(), "{v}");
+    assert_eq!(v["auto_compaction_notice"], COMPACTED);
+}
+
+#[tokio::test]
+async fn pinned_messages_that_fill_the_window_are_spoken_of_once() {
+    let e = env();
+    let sid = chat(&e);
+    add(&e, &sid, "user", 8_200, true);
+    seed(&e, &sid, 2, 10);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert_eq!(v["auto_compaction_notice"], PINNED_TOO_MUCH, "{v}");
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["auto_compaction_notice"].is_null(), "{v}");
 }
 
 /// A message that says its number, so that it can be found again.
@@ -640,8 +747,13 @@ async fn a_small_window_compacts_seldom_and_keeps_the_newest_lines() {
                 assert!(sent.len() <= cut.max_bytes && sent.lines().count() <= cut.max_lines, "{} bytes", sent.len());
                 assert!(sent.len() as i64 <= window * 38 / 80, "{} bytes of an eighth", sent.len());
                 let stored = newest.payload["summary"]["lines"].as_array().unwrap().len();
+                let listed = sent.lines().filter(|l| l.starts_with('#')).count();
+                let left_out = sent.lines().find_map(|l| l.strip_prefix("... ")?.split_once(" earlier messages not listed"));
+                if let Some((n, _)) = left_out {
+                    assert_eq!(n.parse::<usize>().unwrap() + listed, stored, "{sent}");
+                }
                 if stored > 70 {
-                    assert!(sent.contains("earlier messages not listed here"), "{sent}");
+                    assert!(left_out.is_some(), "{sent}");
                 }
             }
             say(&e, &sid, turn * 2 + 1, tokens);
@@ -661,6 +773,12 @@ async fn folding_that_would_free_next_to_nothing_is_not_done() {
     let now = look(&e, &sid, Some(8_000)).await;
     assert!(now.next_message_tokens >= 6_000, "{}", now.next_message_tokens);
     assert_eq!(now.state, State::CannotHelp);
+    // Nor for a gain of a few dozen tokens that would bring it under.
+    let sid = chat(&e);
+    add(&e, &sid, "user", 5_420, true);
+    seed(&e, &sid, 10, 60);
+    let now = look(&e, &sid, Some(8_000)).await;
+    assert_eq!((now.next_message_tokens, now.state), (6_020, State::CannotHelp));
 }
 
 #[tokio::test]

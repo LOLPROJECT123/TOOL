@@ -23,7 +23,8 @@ use crate::runtime::{compile_capped, CompactOptions, CompactionResult, History, 
 use crate::usage_meter::window::{catalogue_window, engine_window};
 use crate::usage_meter::{Source, Value, TOKENS};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 /// Room kept for the reply: this, or a quarter of a small window.
@@ -36,6 +37,12 @@ pub const COMPACTED: &str =
     "Earlier messages were tucked away before sending, to fit the model's window. Undo puts back the latest round.";
 const CANNOT_HELP: &str = "The chat is near the model's window, and tucking away more would not make room: \
      the pinned and recent messages, the summary and notes take it up. Unpin something or start a new chat.";
+
+pub const PINNED_TOO_MUCH: &str = "Pinned messages take up too much of the model's window, \
+     so the request does not fit it. Unpin something or start a new chat.";
+
+/// Chats that have been told so, until their requests fit again.
+static TOLD: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
 
 /// The owner's limit, when it and not the window decides where compaction
 /// starts.
@@ -164,6 +171,10 @@ pub struct Outlook {
     pub threshold: Option<i64>,
     /// What the next request would carry before the new message's own text.
     pub next_message_tokens: i64,
+    /// Pinned messages keep the request from fitting the window, compacted or
+    /// not.
+    #[serde(skip)]
+    pub pinned_too_much: bool,
 }
 
 /// What would happen to this chat if a message were sent to `target` now.
@@ -179,6 +190,14 @@ fn assess(state: &AppState, sid: &str, window: Value, cut: Option<&TruncationCon
     let used = next_tokens(state, sid, &history)?;
     let at = size.map(|w| threshold(w, setting.limit_tokens));
     let limit = size.and_then(|w| own_limit(w, setting.limit_tokens));
+    let helps = size.zip(at).is_some_and(|(w, at)| history.compaction_helps(used, at, w));
+    let on = setting.enabled && !setting.paused;
+    let pinned_too_much = on
+        && history.pinned > 0
+        && size.zip(at).is_some_and(|(w, at)| {
+            let after = if used >= at && helps { used - history.gain().max(0) } else { used };
+            after >= w
+        });
     let (kind, message) = match at {
         _ if setting.paused => (
             State::Off,
@@ -190,7 +209,7 @@ fn assess(state: &AppState, sid: &str, window: Value, cut: Option<&TruncationCon
             State::UnknownWindow,
             "This model's window is unknown, so nothing is compacted automatically. /compact still works.".to_string(),
         ),
-        Some(at) if used >= at && !history.compaction_helps(used, at) => {
+        Some(at) if used >= at && !helps => {
             (State::CannotHelp, worded(CANNOT_HELP, limit))
         }
         Some(at) if used >= at => (
@@ -203,7 +222,7 @@ fn assess(state: &AppState, sid: &str, window: Value, cut: Option<&TruncationCon
         ),
         Some(_) => (State::Ok, "Nothing needs tucking away yet.".to_string()),
     };
-    Ok(Outlook { state: kind, message, window, threshold: at, next_message_tokens: used })
+    Ok(Outlook { state: kind, message, window, threshold: at, next_message_tokens: used, pinned_too_much })
 }
 
 /// What `runtime::compile_context_with` returns.
@@ -213,6 +232,9 @@ pub type Compiled = (Vec<ChatMessage>, Option<CompactionResult>, i64, ReplayHist
 pub struct Plan {
     compact: bool,
     cannot_help: bool,
+    pinned_too_much: bool,
+    /// The first send of this chat that finds it so.
+    tell_pinned: bool,
     /// The owner's limit, when that is what decided.
     limit: Option<i64>,
     summary: Option<SummaryLimit>,
@@ -226,10 +248,17 @@ impl Plan {
         compile_capped(db, sid, &CompactOptions::new(context_limit, ratio, false), self.summary)
     }
 
-    /// The sentence for the answer, if there is one to say.
+    /// The sentences for the answer, if there is anything to say.
     pub fn notice(&self, compacted: bool) -> Option<String> {
-        let text = if compacted { Some(COMPACTED) } else { self.cannot_help.then_some(CANNOT_HELP) };
-        text.map(|t| worded(t, self.limit))
+        let first = if compacted {
+            Some(COMPACTED)
+        } else {
+            // Pinned messages that fill the window are spoken of once.
+            (self.cannot_help && !self.pinned_too_much).then_some(CANNOT_HELP)
+        };
+        let mut said: Vec<String> = first.map(|t| worded(t, self.limit)).into_iter().collect();
+        said.extend(self.tell_pinned.then(|| PINNED_TOO_MUCH.to_string()));
+        (!said.is_empty()).then(|| said.join(" "))
     }
 }
 
@@ -276,7 +305,14 @@ pub fn decide(
     running: bool,
 ) -> Plan {
     let size = asked.as_ref().and_then(|w| w.value).map(|w| w as i64).or(stated.filter(|n| *n > 0));
-    let mut plan = Plan { compact: false, cannot_help: false, limit: None, summary: SummaryLimit::of(size, cut) };
+    let mut plan = Plan {
+        compact: false,
+        cannot_help: false,
+        pinned_too_much: false,
+        tell_pinned: false,
+        limit: None,
+        summary: SummaryLimit::of(size, cut),
+    };
     let Some(window) = asked.filter(|_| !running) else {
         return plan;
     };
@@ -288,6 +324,14 @@ pub fn decide(
         Ok(o) => {
             plan.compact = o.state == State::NextMessage;
             plan.cannot_help = o.state == State::CannotHelp;
+            plan.pinned_too_much = o.pinned_too_much;
+            let chat = (state.config.db_path.clone(), sid.to_string());
+            let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+            if o.pinned_too_much {
+                plan.tell_pinned = told.insert(chat);
+            } else {
+                told.remove(&chat);
+            }
         }
         Err(e) => tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged"),
     }

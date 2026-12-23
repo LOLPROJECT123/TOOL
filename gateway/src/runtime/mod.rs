@@ -156,6 +156,8 @@ pub struct History {
     /// after a compaction would take.
     summary_now: i64,
     summary_after: i64,
+    /// Tokens of the pinned messages.
+    pub pinned: i64,
     pub last_summary_seq: Option<i64>,
     events: Vec<(i64, i64)>,
 }
@@ -166,15 +168,23 @@ impl History {
         self.events.iter().filter(|(s, _)| *s > seq).map(|(_, t)| *t).sum()
     }
 
-    /// Whether folding is worth doing, counting what the new summary takes
-    /// itself: it frees at least a quarter of `threshold` (one very large
-    /// message can keep the chat over), or it brings `used` below it with a
-    /// gain that is not next to nothing. Without this a chat whose pinned and
-    /// latest messages fill the window would be compacted again on every turn.
-    pub fn compaction_helps(&self, used: i64, threshold: i64) -> bool {
-        let gain = self.foldable + self.summary_now - self.summary_after;
+    /// Tokens a compaction would free, counting what the new summary takes.
+    pub fn gain(&self) -> i64 {
+        self.foldable + self.summary_now - self.summary_after
+    }
+
+    /// Whether folding is worth doing: it frees at least a quarter of
+    /// `threshold` (one very large message can keep the chat over), or it
+    /// brings `used` below it with a gain that is not next to nothing, or it
+    /// brings a request that does not fit `window` back under it. Without this
+    /// a chat whose pinned and latest messages fill the window would be
+    /// compacted again on every turn.
+    pub fn compaction_helps(&self, used: i64, threshold: i64, window: i64) -> bool {
+        let gain = self.gain();
         self.foldable > 0
-            && (gain >= threshold / 4 || (used - gain < threshold && gain >= WORTHWHILE.min(threshold / 8)))
+            && (gain >= threshold / 4
+                || (used - gain < threshold && gain >= WORTHWHILE.min(threshold / 8))
+                || (gain > 0 && used >= window && used - gain < window))
     }
 }
 
@@ -201,6 +211,7 @@ pub fn history(db: &Database, session_id: &str, limit: Option<SummaryLimit>) -> 
         }
     };
     let events: Vec<(i64, i64)> = active.iter().map(|e| (e.seq, size(e))).collect();
+    let pinned = active.iter().filter(|e| e.pinned).map(|e| size(e)).sum();
     let (candidates, _) = foldable(&active);
     let folded: Vec<i64> =
         candidates.iter().filter(|e| !e.pinned && e.event_type != "compaction_summary").map(|e| size(e)).collect();
@@ -219,6 +230,7 @@ pub fn history(db: &Database, session_id: &str, limit: Option<SummaryLimit>) -> 
         foldable: folded.iter().sum(),
         summary_now: summaries.map(|e| size(e)).sum(),
         summary_after: (SUMMARY_HEADER_TOKENS + carried + added).min(cap),
+        pinned,
         last_summary_seq: all.iter().filter(|e| e.event_type == "compaction_summary").map(|e| e.seq).max(),
         events,
     })
