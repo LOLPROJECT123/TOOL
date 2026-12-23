@@ -131,6 +131,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::engine_host::routes())
         // Model picker (#117): owner only.
         .merge(crate::model_picker::routes())
+        // Mobile Images & Library (#138): owner only.
+        .merge(crate::images::routes())
+        .merge(crate::library::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
