@@ -389,6 +389,69 @@ async fn an_ollama_mounted_under_a_prefix_is_found() {
     }
 }
 
+/// `/api/codex` under a mount point: the server is found at that mount
+/// point, whatever follows in the path.
+#[tokio::test]
+async fn an_ollama_under_a_prefix_gets_no_codex_route() {
+    for class in ["api_ok", "local_only"] {
+        let mut l = Loop::new(Kind::Plain, class).await;
+        (l.addr, l.seen) = stand_in(true, |req| {
+            if req.starts_with("GET /x/api/version ") {
+                return http_ok(r#"{"version":"0.40.0"}"#, "");
+            }
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        })
+        .await;
+        let mut x = entry(&l.addr.to_string());
+        x.allowed_path_prefixes = vec!["/".into()];
+        store(&l.env.db, &x);
+        let text = if class == "local_only" { LOCAL_TEXT } else { UNKNOWN_TEXT };
+        for (method, path, body) in [
+            ("POST", "/x/api/codex/v1/images/generations", Some(r#"{"prompt":"PROMPTTEXT"}"#)),
+            ("GET", "/x/api/codex/v1/models?q=words", None),
+            ("POST", "/x//api/codex/v1/moderations", Some(r#"{"input":"PROMPTTEXT"}"#)),
+        ] {
+            let url = format!("http://{}{}", l.addr, path);
+            let (st, b) = proxy_call(&l.env.app, &l.token, &l.session, method, &url, body).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{class} {path}: {b}");
+            assert!(b.contains(text), "{class} {path}: {b}");
+            let seen = l.take();
+            assert!(!seen.is_empty() && seen.iter().all(|r| r.contains("/api/version ") && !r.contains(SECRET)), "{seen:?}");
+        }
+    }
+}
+
+/// A server that gives no answer to the version question isn't taken to be
+/// something other than Ollama.
+#[tokio::test]
+async fn a_server_that_never_answers_the_version_question_gets_no_model_route() {
+    let mut l = Loop::new(Kind::Plain, "local_only").await;
+    (l.addr, l.seen) = stand_in(true, |req| {
+        if req.starts_with("GET /api/version ") {
+            return String::new();
+        }
+        http_ok("done", "")
+    })
+    .await;
+    let mut x = entry(&l.addr.to_string());
+    x.allowed_path_prefixes = vec!["/".into()];
+    store(&l.env.db, &x);
+    l.refused("/v1/moderations", r#"{"input":"PROMPTTEXT"}"#, UNCHECKED_TEXT).await;
+}
+
+/// A list as the body goes to a service that is clearly not Ollama.
+#[tokio::test]
+async fn a_list_body_goes_only_to_a_service_that_is_not_ollama() {
+    let plain = Loop::new(Kind::Plain, "local_only").await;
+    plain.sent("/v1/batch", r#"[{"id":"a"},{"id":"b"}]"#).await;
+    plain.refused("/v1/batch", r#"[{"id":"a"}"#, UNCHECKED_TEXT).await;
+    plain.refused("/v1/chat/completions", "[1]", UNCHECKED_TEXT).await;
+    for kind in [Kind::Ollama, Kind::Unsure, Kind::Login] {
+        let l = Loop::new(kind, "local_only").await;
+        l.refused("/v1/batch", "[1]", UNCHECKED_TEXT).await;
+    }
+}
+
 /// The key is read only after the loopback rules have passed.
 #[tokio::test]
 async fn a_loopback_refusal_reads_no_key() {
@@ -446,6 +509,17 @@ async fn an_address_saved_for_a_small_job_model_counts_as_a_providers() {
     };
     let (_, msg) = proxy(&env, &owner(), &req).await.unwrap_err();
     assert_eq!(msg, PROVIDER_TEXT);
+
+    // The same for an address saved under any other label.
+    for (provider, address, host) in [
+        ("claude", "https://gw.example.test/v1", "gw.example.test"),
+        ("ollama", "http://engine.example.test:8444", "engine.example.test:8444"),
+    ] {
+        crate::spend::slots::set(&e.db, "draft", provider, "m", Some(address), "owner").unwrap();
+        let (st, b) = call(&e.app, "POST", "/api/egress/manifest/request", Some(ROOT), Some(json!({ "entry": at(host, "/v1") }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {b}");
+        assert!(b.contains(PROVIDER_TEXT), "{b}");
+    }
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
 }
 

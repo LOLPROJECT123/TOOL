@@ -163,25 +163,33 @@ pub async fn check(req: &Request<'_>) -> Result<(), String> {
     // `/v1/models/<name>` carries a model's name in the path.
     let in_path = lower.windows(3).position(|w| w[0] == "v1" && w[1] == "models");
     let path_model = in_path.map(|at| parts[at + 2..].join("/"));
-    // Where the API starts, for a server mounted under a prefix.
-    let start = in_path
+    let codex = lower.windows(2).position(|w| w == ["api", "codex"]);
+    // Where the API starts, for a server mounted under a prefix: what comes
+    // after `/api/codex` or a model's name is not part of the mount point.
+    let start = codex
+        .or(in_path)
         .or_else(|| lower.iter().rposition(|s| matches!(*s, "api" | "v1")))
         .unwrap_or(lower.len());
     let prefix: String = parts[..start].iter().map(|s| format!("/{s}")).collect();
     let route = &lower[start..];
-    let codex = lower.windows(2).any(|w| w == ["api", "codex"]);
+    let codex = codex.is_some();
     let engine = engine_route(route) || path_model.is_some();
 
     let body = req.body.unwrap_or("");
     let text = body.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
     let json_like = text.starts_with(['{', '[']) || req.content_type == Some("application/json");
+    // A body that should name a model and can't be read for one.
+    let mut unreadable = false;
     let names = if text.is_empty() {
         Vec::new()
     } else {
         match named_values(body) {
             Ok(names) => names,
-            Err(_) if takes_a_model(route) || (engine && json_like) => return Err(unchecked()),
-            Err(_) => Vec::new(),
+            Err(_) if takes_a_model(route) => return Err(unchecked()),
+            Err(_) => {
+                unreadable = engine && json_like;
+                Vec::new()
+            }
         }
     };
     let has_names = !names.is_empty() || path_model.is_some();
@@ -204,6 +212,11 @@ pub async fn check(req: &Request<'_>) -> Result<(), String> {
                 server = mounted;
             }
         }
+    }
+    // A list is another service's own kind of body.
+    let list = || serde_json::from_str::<Vec<IgnoredAny>>(text).is_ok();
+    if unreadable && !(server == Server::Other && list()) {
+        return Err(unchecked());
     }
     match server {
         Server::Ollama => {

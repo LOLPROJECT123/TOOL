@@ -116,15 +116,14 @@ fn header_ok(name: &str) -> bool {
 }
 
 /// Does the entry let a request reach a model provider's API: a known
-/// provider's, or an internet address saved for a small-job model under
-/// `openai_compat`? Addresses chosen for one chat aren't stored, so they
-/// aren't covered.
+/// provider's, or an internet address saved for a small-job model?
 fn reaches_a_provider(db: &Database, e: &EgressManifestEntry) -> anyhow::Result<bool> {
     let own: Vec<reqwest::Url> = crate::spend::slots::list(db)?
         .into_iter()
-        .filter(|s| s.provider == "openai_compat")
-        .filter_map(|s| s.endpoint)
-        .filter(|ep| crate::providers::destination("openai_compat", Some(ep)) == crate::providers::Destination::Internet)
+        .filter_map(|s| {
+            let ep = s.endpoint?;
+            (crate::providers::destination(&s.provider, Some(&ep)) == crate::providers::Destination::Internet).then_some(ep)
+        })
         .filter_map(|ep| crate::providers::parse_endpoint(&ep).ok())
         .collect();
     Ok(e.allowed_path_prefixes.iter().any(|p| {
