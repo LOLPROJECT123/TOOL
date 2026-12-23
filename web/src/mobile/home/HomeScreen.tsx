@@ -35,6 +35,7 @@ export function HomeScreen(props: Props) {
   const { chat, chatId, sessions, sessionsProblem, modelsOpen, setModelsOpen, openTask } = props;
   const [task, setTask] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelNote, setModelNote] = useState('');
   const openModels = () => {
     setModelNote('');
@@ -44,6 +45,35 @@ export function HomeScreen(props: Props) {
   const fresh = !chatId && chat.streamingText === null;
   const privacyName = !chat.ready ? 'Privacy unknown' : chat.effective.name;
   const stricter = chat.ready && chat.effective.level !== chat.privacy;
+  const chips = (before: () => void) => (
+    <>
+      <button
+        type="button"
+        className="m-pill m-model"
+        onClick={() => {
+          before();
+          openModels();
+        }}
+        disabled={!chat.ready}
+      >
+        <span>
+          Model: {chat.ready ? chat.selected.label : 'unknown'}
+          {chat.pinModel ? ' (pinned)' : ''}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="m-pill"
+        onClick={() => {
+          before();
+          setPrivacyOpen(true);
+        }}
+        disabled={!chat.ready}
+      >
+        {privacyName}
+      </button>
+    </>
+  );
 
   return (
     <>
@@ -85,17 +115,7 @@ export function HomeScreen(props: Props) {
         </div>
       ) : (
         <>
-          <div className="m-chips">
-            <button type="button" className="m-pill m-model" onClick={openModels} disabled={!chat.ready}>
-              <span>
-                Model: {chat.ready ? chat.selected.label : 'unknown'}
-                {chat.pinModel ? ' (pinned)' : ''}
-              </span>
-            </button>
-            <button type="button" className="m-pill" onClick={() => setPrivacyOpen(true)} disabled={!chat.ready}>
-              {privacyName}
-            </button>
-          </div>
+          <div className="m-chips">{chips(() => {})}</div>
           {chat.setupProblem && !props.signedOut && (
             <p className="m-problem">
               {chat.setupProblem}
@@ -108,6 +128,7 @@ export function HomeScreen(props: Props) {
           {fresh ? (
             <div className="m-scroll">
               <h1 className="m-greeting">{hello}</h1>
+              {chat.startNote && <p className="m-note">{chat.startNote}</p>}
               {!props.signedOut && <NeedsYou active={props.active} reachable={props.reachable} />}
               <h2 className="m-subhead">Recent chats</h2>
               {sessionsProblem && !props.signedOut && <p className="m-problem">{sessionsProblem}</p>}
@@ -117,10 +138,15 @@ export function HomeScreen(props: Props) {
           ) : (
             <Messages key={chatId} chat={chat} />
           )}
-          <Composer chat={chat} chatId={chatId} />
+          <Composer chat={chat} chatId={chatId} onSettings={() => setSettingsOpen(true)} />
         </>
       )}
 
+      {settingsOpen && (
+        <Sheet title="Model and privacy" onClose={() => setSettingsOpen(false)}>
+          <div className="m-chips">{chips(() => setSettingsOpen(false))}</div>
+        </Sheet>
+      )}
       {modelsOpen && chat.ready && (
         <Sheet title="Model" onClose={() => setModelsOpen(false)}>
           <div className="m-scroll">

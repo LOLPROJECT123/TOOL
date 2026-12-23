@@ -11,4 +11,5 @@ export const ICONS = {
   stop: 'M7 7h10v10H7z',
   close: 'M6 6l12 12M18 6 6 18',
   dots: 'M6 12h.01M12 12h.01M18 12h.01',
+  sliders: 'M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4',
 } as const;
