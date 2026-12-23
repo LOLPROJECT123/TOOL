@@ -36,8 +36,9 @@ Models screen, for the owner only.
 One server runs at a time. After TOOL restarts, it is stopped.
 
 The model picker can also start and stop it (see model-picker.md). It uses the
-same start and every check above, with default settings and the context size of
-the picker's memory estimate.
+same start and every check above, with default settings and the context size
+you choose there or the one it suggests (see model-picker.md). The panel here
+uses what you type, or the model's own setting.
 
 ## What it does not do
 
