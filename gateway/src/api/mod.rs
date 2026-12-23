@@ -175,6 +175,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        // Provider balances (#145): owner only, off until turned on.
+        .merge(crate::balances::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -591,6 +593,7 @@ async fn set_provider_key(
     Json(req): Json<ProviderKeyReq>,
 ) -> impl IntoResponse {
     state.vault.set_key(&req.provider, req.api_key);
+    crate::balances::key_stored(&state.db, &req.provider);
     // Invalidate discovery cache so api_providers reflects configured status immediately
     *state.discovery.write().unwrap() = None;
     Json(serde_json::json!({
