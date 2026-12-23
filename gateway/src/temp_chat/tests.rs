@@ -28,6 +28,14 @@ enum Mode {
     Hold,
     /// An answer whose names and labels are words from the chat.
     Echo,
+    /// The provider declines, in words from the chat.
+    Decline,
+    /// The length limit ends the reply.
+    CutOff,
+    /// A refusal as Claude sends it, its category a word from the chat.
+    ClaudeRefusal,
+    /// A blocked prompt as Gemini sends it, its reason a word from the chat.
+    GeminiRefusal,
 }
 
 #[derive(Clone)]
@@ -96,9 +104,42 @@ async fn model() -> Model {
                     Mode::Echo => (
                         200,
                         json!({
-                            "id": MARKER, "model": format!("m {MARKER}"), "system_fingerprint": MARKER, "service_tier": MARKER,
-                            "choices": [ { "finish_reason": MARKER, "message": { "role": "assistant", "content": "ok" } } ],
+                            "id": MARKER, "model": MARKER, "provider": MARKER, "system_fingerprint": MARKER, "service_tier": MARKER,
+                            "choices": [ { "finish_reason": MARKER, "message": { "role": "assistant", "content": "ok", "reasoning_content": MARKER } } ],
                             "usage": { "prompt_tokens": 20, "completion_tokens": 10, "note": MARKER }
+                        }),
+                    ),
+                    Mode::Decline => (
+                        200,
+                        json!({
+                            "model": MARKER,
+                            "choices": [ { "finish_reason": "stop", "message": { "role": "assistant", "content": null, "refusal": format!("no: {MARKER}") } } ],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                        }),
+                    ),
+                    Mode::CutOff => (
+                        200,
+                        json!({
+                            "model": MARKER,
+                            "choices": [ { "finish_reason": "length", "message": { "role": "assistant", "content": format!("half {MARKER}") } } ],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                        }),
+                    ),
+                    Mode::ClaudeRefusal => (
+                        200,
+                        json!({
+                            "model": MARKER, "stop_reason": "refusal",
+                            "stop_details": { "category": MARKER, "explanation": format!("why {MARKER}") },
+                            "content": [ { "type": "text", "text": format!("part {MARKER}") } ],
+                            "usage": { "input_tokens": 20, "output_tokens": 10 }
+                        }),
+                    ),
+                    Mode::GeminiRefusal => (
+                        200,
+                        json!({
+                            "modelVersion": MARKER,
+                            "promptFeedback": { "blockReason": MARKER, "blockReasonMessage": MARKER },
+                            "usageMetadata": { "promptTokenCount": 20, "candidatesTokenCount": 10 }
                         }),
                     ),
                     Mode::Fail(code) => (code, json!({ "error": { "message": format!("you sent {body}") } })),
@@ -121,11 +162,15 @@ async fn model() -> Model {
 }
 
 fn price(e: &Env, model_id: &str, m: &Model, output_per_m: f64) {
+    price_of(e, "openai", model_id, m, output_per_m);
+}
+
+fn price_of(e: &Env, provider: &str, model_id: &str, m: &Model, output_per_m: f64) {
     crate::providers::set_test_base_url(model_id, Some(m.endpoint.clone()));
     crate::spend::prices::upsert(
         &e.db,
         crate::spend::prices::PriceRow {
-            provider: "openai".into(),
+            provider: provider.into(),
             model_pattern: model_id.into(),
             match_kind: "exact".into(),
             input_per_m: 1.0,
@@ -579,15 +624,37 @@ async fn nothing_an_answer_names_is_stored_or_logged() {
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    let others = [("claude", "temptest-claude", Mode::ClaudeRefusal), ("gemini", "temptest-gemini", Mode::GeminiRefusal)];
+    for (provider, id, _) in others {
+        price_of(&e, provider, id, &m, 2.0);
+        e.state.vault.set_key(provider, "sk-test-not-real".into());
+    }
     let before = rows(&e);
-    for mode in [Mode::Echo, Mode::Fail(400)] {
+    for mode in [Mode::Echo, Mode::Fail(400), Mode::Decline, Mode::CutOff] {
         m.set(mode);
         for body in [paid(id), local(&m)] {
-            send(&e, body).await;
+            let (status, out) = send(&e, body).await;
+            match mode {
+                Mode::Decline => {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+                    assert_eq!((&out["type"], &out["sent"]), (&json!("provider_declined"), &json!(true)));
+                    let said = out["error"].as_str().unwrap();
+                    assert!(said.contains("declined this request") && said.contains(&format!("\"no: {MARKER}\"")), "{said}");
+                    assert!(said.ends_with("Category: refusal."), "{said}");
+                }
+                Mode::CutOff => assert_eq!((status, &out["cut_off"]), (StatusCode::OK, &json!(true)), "{out}"),
+                Mode::Echo => assert_eq!(out["cut_off"], false, "{out}"),
+                _ => assert!(!status.is_success(), "{out}"),
+            }
         }
     }
-    assert_eq!(m.hits(), 4);
-    nothing_kept(&e, &before, &log, "an answer that names the chat's words");
+    for (provider, id, mode) in others {
+        m.set(mode);
+        let (status, out) = send(&e, with(paid(id), "provider", json!(provider))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+        assert_eq!((&out["type"], &out["sent"]), (&json!("provider_declined"), &json!(true)));
+    }
+    assert_eq!(m.hits(), 10);
     let models: Vec<String> = e
         .db
         .with_conn(|c| {
@@ -596,7 +663,13 @@ async fn nothing_an_answer_names_is_stored_or_logged() {
             Ok(found)
         })
         .unwrap();
-    assert_eq!(models, ["qwen3".to_string(), id.to_string()]);
+    // Echo, cut-off and each refusal leave one row, named as asked.
+    let mut asked: Vec<&str> = ["qwen3", id].iter().flat_map(|m| [*m; 3]).chain(others.map(|o| o.1)).collect();
+    asked.sort_unstable();
+    assert_eq!(models, asked);
+    assert!(ledger(&e).iter().all(|(status, _, _)| status != "reserved"), "{:?}", ledger(&e));
+    // Last, so that the checks above run even when a log line fails this one.
+    nothing_kept(&e, &before, &log, "an answer that names the chat's words");
 }
 
 #[tokio::test]
@@ -701,4 +774,25 @@ async fn a_local_time_limit_is_named_as_one() {
     assert!(no_answer(&e, false).contains("the connection failed"));
     let other = anyhow::anyhow!("Local engine x returned 500 Internal Server Error");
     assert!(no_answer(&other, true).contains("error 500"));
+}
+
+#[tokio::test]
+async fn the_destination_answer_agrees_with_what_a_reply_does() {
+    let e = env();
+    let m = model().await;
+    let ask = |body: Value| call(&e.app, "POST", "/api/temp-chat/destination", ROOT, Some(body));
+    for (provider, endpoint) in [
+        ("ollama", Some(m.endpoint.clone())),
+        ("local_builtin", None),
+        ("ollama", Some("http://203.0.113.7/v1".into())),
+        ("lmstudio", Some("https://models.example.com/v1".into())),
+        ("openai", None),
+        ("ollama", Some("not an address".into())),
+    ] {
+        let (_, judged) = ask(json!({ "provider": provider, "endpoint": endpoint })).await;
+        let body = json!({ "provider": provider, "model_id": "qwen3", "endpoint": endpoint, "messages": messages() });
+        let (_, reply) = send(&e, body).await;
+        // Under Local Only, what leaves is refused and nothing else is.
+        assert_eq!(judged["leaves"] == true, reply["type"] == "local_only", "{provider} {endpoint:?}: {reply}");
+    }
 }

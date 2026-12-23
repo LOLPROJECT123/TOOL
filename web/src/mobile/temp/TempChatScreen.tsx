@@ -48,6 +48,7 @@ function Message({ turn }: { turn: Shown }) {
       <div className="m-bubble">{mine ? turn.content : <MarkdownRenderer content={turn.content || 'The model returned no text.'} />}</div>
       {r && (
         <div className="m-meta">
+          {r.cut_off && <span>Reply cut off at the length limit</span>}
           {r.cut && <span>Reply cut at 100,000 characters</span>}
           <span>
             {r.model} · {r.residency} · {r.input_tokens} in / {r.output_tokens} out ({r.tokens_reported ? 'reported' : 'estimated'}) ·{' '}
@@ -92,6 +93,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   const controller = useRef<AbortController | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const stay = useRef<HTMLButtonElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
   const hosted = useHostedModel();
 
   useEffect(() => {
@@ -262,7 +264,15 @@ function Chat({ onLeft }: { onLeft: () => void }) {
                 <button type="button" className="m-pill m-strong" onClick={onLeft}>
                   Leave
                 </button>
-                <button ref={stay} type="button" className="m-pill" onClick={() => setLeaving(false)}>
+                <button
+                  ref={stay}
+                  type="button"
+                  className="m-pill"
+                  onClick={() => {
+                    setLeaving(false);
+                    box.current?.focus();
+                  }}
+                >
                   Stay
                 </button>
               </div>
@@ -291,6 +301,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
             )}
             <div className="m-composer">
               <textarea
+                ref={box}
                 aria-label="Message"
                 placeholder="Message"
                 autoComplete="off"
