@@ -367,9 +367,8 @@ async fn a_child_that_outlives_the_watcher_blocks_the_next_start() {
     unsafe { libc::kill(group, libc::SIGKILL) };
     std::thread::sleep(Duration::from_millis(500));
     let alive = open(port) && open(child);
+    // Refused while they are there; this look also lets TOOL end them.
     let refused = t.start_with(t.request()).await;
-    // SAFETY: the group still has members, so the id is still the one we made.
-    unsafe { libc::killpg(group, libc::SIGKILL) };
     assert!(alive, "the server and its child outlived the watcher");
     let (code, why) = refused.expect_err("the group is not empty");
     assert_eq!(code, StatusCode::CONFLICT, "{why}");
@@ -890,4 +889,102 @@ async fn only_the_owner_can_use_the_routes() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_process_group_seen_empty_is_not_signalled_again_and_blocks_nothing() {
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    leave_stuck(&t).await;
+    // The process we hold ends by itself.
+    std::fs::write(t.bin.join("quit"), "").unwrap();
+    assert!(closes(port));
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut inner = t.host.shared.inner.lock().unwrap();
+        let process = inner.stuck.as_mut().expect("kept");
+        if process.all_gone() {
+            // As if the system gave the id to something else.
+            process.members_left = true;
+            assert!(process.all_gone());
+            assert!(process.end(Duration::from_secs(1)));
+            assert_eq!(process.signals, 0);
+            break;
+        }
+        drop(inner);
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(t.bin.join("quit")).unwrap();
+    t.ready().await;
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn status_lets_go_of_a_kept_process_that_has_ended() {
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    leave_stuck(&t).await;
+    assert!(t.host.status().await.can_stop);
+    std::fs::write(t.bin.join("quit"), "").unwrap();
+    assert!(closes(port));
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let s = t.host.status().await;
+        if !s.can_stop {
+            assert!(s.state == Phase::Stopped && s.reason.is_none(), "{s:?}");
+            break;
+        }
+        assert!(Instant::now() < until, "{s:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(t.host.shared.inner.lock().unwrap().stuck.is_none());
+    std::fs::remove_file(t.bin.join("quit")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_that_ends_by_itself_leaves_nothing_of_its_group() {
+    let dir = tempfile::tempdir().unwrap();
+    // The "server" starts a helper of its own and ends.
+    let script = "/bin/sleep 600 </dev/null >/dev/null 2>&1 &".to_string();
+    let shell = if cfg!(target_os = "android") { "/system/bin/sh" } else { "/bin/sh" };
+    let mut process =
+        Process::spawn(Path::new(shell), &["-c".into(), script], Vec::new(), dir.path(), &Tail::default()).unwrap();
+    let group = process.group();
+    assert!(group > 1);
+    let until = Instant::now() + Duration::from_secs(60);
+    while !process.all_gone() {
+        assert!(Instant::now() < until, "something of the group is left");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: signal 0 sends nothing.
+    let left = unsafe { libc::killpg(group, 0) };
+    assert_eq!((left, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::ESRCH)));
+    assert_eq!((process.signals, process.exit_code()), (0, Some(0)));
+}
+
+#[cfg(unix)]
+#[test]
+fn ending_after_the_watcher_was_waited_for_signals_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "/bin/sleep 600 </dev/null >/dev/null 2>&1 &".to_string();
+    let shell = if cfg!(target_os = "android") { "/system/bin/sh" } else { "/bin/sh" };
+    let mut process =
+        Process::spawn(Path::new(shell), &["-c".into(), script], Vec::new(), dir.path(), &Tail::default()).unwrap();
+    let group = process.group();
+    assert!(group > 1);
+    let until = Instant::now() + Duration::from_secs(60);
+    // Waits for the watcher and leaves its pipe open.
+    while process.exit_code().is_none() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: signal 0 sends nothing.
+    assert_eq!(unsafe { libc::killpg(group, 0) }, 0, "something was left behind");
+    assert!(process.end(Duration::from_secs(60)));
+    // SAFETY: signal 0 sends nothing.
+    let left = unsafe { libc::killpg(group, 0) };
+    assert_eq!((left, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::ESRCH)));
+    assert_eq!(process.signals, 0);
 }
