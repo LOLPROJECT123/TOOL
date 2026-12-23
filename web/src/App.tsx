@@ -32,6 +32,7 @@ import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import { useSlashCommands } from './components/CommandMenu';
 import { BtwPanel } from './components/BtwPanel';
+import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -604,7 +605,8 @@ export default function App() {
       });
       if (!res.ok || !res.body) return;
       const outcome = await consumeRunStream(res, performance.now(), true);
-      if (outcome === 'done' && !controller.signal.aborted) {
+      // A stopped reply is saved with the chat, so the live copy goes too.
+      if ((outcome === 'done' || outcome === 'cancelled') && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
@@ -624,7 +626,12 @@ export default function App() {
 
   const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
     const text = (overrideText ?? prompt).trim();
-    if (!text || sending) return;
+    if (!text) return;
+    if (sending) {
+      // A typed message waits its turn; the other buttons do nothing meanwhile.
+      if (overrideText === undefined) void queueDraft('queue');
+      return;
+    }
     // With no chat yet there is no pin: check before making one.
     if (!activeSessionId && selection.problem) {
       setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
@@ -663,13 +670,22 @@ export default function App() {
       });
       if (!res.ok || !res.body) {
         const errData = await res.json().catch(() => ({}));
+        // Another reply got there first: keep the words by queueing them.
+        if (res.status === 409 && errData.status === 'working') {
+          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
+          if (!problem) {
+            setStreamingText(null);
+            return;
+          }
+        }
         setChatError(errData.error || `Failed to stream message (${res.status})`);
         setStreamingText(null);
         return;
       }
 
       const outcome = await consumeRunStream(res, reqStart, false);
-      if (outcome === 'done' && !controller.signal.aborted) {
+      // A stopped reply is saved with the chat, so the live copy goes too.
+      if ((outcome === 'done' || outcome === 'cancelled') && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
@@ -685,6 +701,50 @@ export default function App() {
         setSending(false);
       }
     }
+  };
+
+  const queuedModel = (model: ChatOption, level?: typeof explanationLevel) => ({
+    provider: model.provider,
+    model_id: model.model_id,
+    endpoint: model.endpoint,
+    privacy_class: privacyClass,
+    explanation_level: level ?? explanationLevel,
+  });
+
+  const chatQueue = useChatQueue({
+    sessionId: activeSessionId,
+    watching: sending,
+    currentModel: selectedModel.model_id,
+    onSent: (sid) => {
+      fetch(`/api/sessions/${sid}/events?after_seq=0`)
+        .then((r) => r.json())
+        .then((data) => {
+          if (sid === activeSessionRef.current && Array.isArray(data)) setEvents(data);
+        })
+        .then(() => attachToRun(sid))
+        .catch(() => {});
+    },
+  });
+
+  /** Send the draft while a reply is being written. */
+  const queueDraft = async (mode: SendMode) => {
+    const text = prompt.trim();
+    const sid = runSessionRef.current ?? activeSessionId;
+    if (!text || !sid) return;
+    // A command is run, never sent to a model.
+    if (text.startsWith('/')) {
+      void slash.submit();
+      return;
+    }
+    setChatError(null);
+    const target = await modelForSend(sid);
+    if ('error' in target) {
+      setChatError(target.error);
+      return;
+    }
+    const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
+    if (problem) setChatError(problem);
+    else setPrompt((draft) => (draft.trim() === text ? '' : draft));
   };
 
   // Opening a chat loads its history and picks up a reply still being written.
@@ -760,6 +820,7 @@ export default function App() {
     }
   };
 
+  const queueCommand = { queue: chatQueue.show };
   // Slash commands (#110): each calls what its button calls.
   const slash = useSlashCommands({
     text: prompt,
@@ -773,6 +834,7 @@ export default function App() {
         setSidebarOpen(true);
         window.setTimeout(() => document.querySelector<HTMLInputElement>('input[aria-label="Search chats"]')?.focus(), 0);
       },
+      ...queueCommand,
       compact: handleManualCompact,
       stop: stopGeneration,
       model: () => document.getElementById('model-picker')?.focus(),
@@ -1316,6 +1378,9 @@ export default function App() {
                           </>
                         )}
                       </div>
+                      {(ev.payload as { stopped_early?: boolean } | undefined)?.stopped_early && (
+                        <span className="metrics-chip">Stopped early · tokens and cost not reported</span>
+                      )}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
@@ -1414,6 +1479,7 @@ export default function App() {
                   onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
                 />
               )}
+              {chatQueue.panel}
               {slash.menu}
               <div className="composer-box">
                 <textarea
@@ -1426,7 +1492,8 @@ export default function App() {
                     if (slash.onKeyDown(e)) return;
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      void slash.submit();
+                      if (sending && sendModeOf(e) !== 'queue') void queueDraft(sendModeOf(e));
+                      else void slash.submit();
                     }
                   }}
                 />
@@ -1506,6 +1573,8 @@ export default function App() {
                     </select>
                   </div>
                   {sending ? (
+                    <>
+                    <SendChoices disabled={!prompt.trim()} onSend={(mode) => void queueDraft(mode)} />
                     <button
                       id="stop-btn"
                       className="btn danger"
@@ -1513,6 +1582,7 @@ export default function App() {
                     >
                       Stop
                     </button>
+                    </>
                   ) : (
                     <button
                       id="send-btn"

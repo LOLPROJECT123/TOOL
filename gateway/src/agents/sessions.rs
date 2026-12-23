@@ -75,6 +75,8 @@ struct Run {
     frames: VecDeque<Frame>,
     overflowed: bool,
     partial_text: String,
+    /// Provider and model of the reply, from its `meta` frame.
+    model: (String, String),
     tx: broadcast::Sender<Frame>,
     abort: Option<tokio::task::AbortHandle>,
     finished_at: Option<Instant>,
@@ -213,6 +215,7 @@ impl RunHub {
                 frames: VecDeque::new(),
                 overflowed: false,
                 partial_text: String::new(),
+                model: Default::default(),
                 tx,
                 abort: None,
                 finished_at: None,
@@ -249,6 +252,10 @@ impl RunHub {
         let Some(r) = runs.get_mut(session_id) else { return false };
         if r.epoch != epoch || r.state != RunState::Working {
             return false;
+        }
+        if event == "meta" {
+            let field = |k: &str| data.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            r.model = (field("provider"), field("model"));
         }
         if event == "delta" {
             if let Some(d) = data.get("delta").and_then(|v| v.as_str()) {
@@ -292,7 +299,15 @@ impl RunHub {
 
     /// Explicit Stop: abort the generation task (which drops the upstream
     /// request) and end the run as `cancelled`.
+    #[cfg(test)]
     pub fn cancel(&self, session_id: &str) -> CancelOutcome {
+        self.cancel_keeping(session_id, |_, _, _| {})
+    }
+
+    /// `cancel` that first hands the text written so far, with its provider
+    /// and model, to `keep`. No new run can begin until `keep` returns, so
+    /// what it saves lands before the next message (#110).
+    pub fn cancel_keeping(&self, session_id: &str, keep: impl FnOnce(&str, &str, &str)) -> CancelOutcome {
         let mut runs = self.runs.lock().unwrap();
         let Some(r) = runs.get_mut(session_id) else { return CancelOutcome::NotRunning };
         if r.state != RunState::Working {
@@ -304,6 +319,7 @@ impl RunHub {
         if let Some(h) = r.abort.take() {
             h.abort();
         }
+        keep(&r.partial_text, &r.model.0, &r.model.1);
         r.push("cancelled", serde_json::json!({ "reason": "Stopped by you." }).to_string());
         r.state = RunState::Cancelled;
         r.finished_at = Some(Instant::now());
