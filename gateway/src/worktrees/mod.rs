@@ -214,10 +214,39 @@ fn lock_reason(admin: &Path) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next write of the lock's text fail, as on a full disk.
+    static TEST_LOCK_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Write TOOL's `locked` file, never over one that is already there.
+fn write_own_lock(admin: &Path) -> std::io::Result<()> {
+    let path = admin.join("locked");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let written = std::io::Write::write_all(&mut file, OWN_LOCK.as_bytes());
+    #[cfg(test)]
+    let written = match TEST_LOCK_WRITE_FAILS.with(|f| f.replace(false)) {
+        true => Err(std::io::Error::other("no space left")),
+        false => written,
+    };
+    if written.is_err() {
+        // An empty file would read as the owner's lock from then on.
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+    written
+}
+
 /// A worktree folder left under another name by a check.
 fn renamed_away(id: &str, now: Option<&str>) -> anyhow::Error {
     let at = now.map(|n| format!("; it is now at .harness-worktrees/{n}")).unwrap_or_default();
-    anyhow!("the worktree folder could not be given its name back{at}. Nothing was removed. Rename it back to .harness-worktrees/{id}, then try again.")
+    // With no folder under either name, only the owner can say it is gone.
+    let gone = match now {
+        Some(_) => String::new(),
+        None => format!(" If you deleted the folder, run `git worktree unlock {id}` in the repository, then remove it again."),
+    };
+    anyhow!("the worktree folder could not be given its name back{at}. Nothing was removed. Rename it back to .harness-worktrees/{id}, then try again.{gone}")
 }
 
 /// Before a worktree is created or removed: a folder that a check left under
@@ -240,8 +269,16 @@ fn settle_check(wt_path: &Path, admin: &Path, id: &str) -> Result<()> {
         // The one whose `.git` names this record; a lock of ours vouches for
         // a single one without it.
         let record = format!("/worktrees/{id}");
-        let names_it = |p: &&PathBuf| std::fs::read_to_string(p.join(".git")).is_ok_and(|t| t.trim_end().ends_with(&record));
-        let aside = asides.iter().find(names_it).or_else(|| asides.first().filter(|_| ours && asides.len() == 1));
+        let mut named = None;
+        for p in &asides {
+            // Read as every git control file is: never through a network path.
+            let text = read_git_file(&p.join(".git")).map_err(|e| anyhow!("{e}. Nothing was removed."))?;
+            if text.is_some_and(|t| t.trim_end().ends_with(&record)) {
+                named = Some(p);
+                break;
+            }
+        }
+        let aside = named.or_else(|| asides.first().filter(|_| ours && asides.len() == 1));
         match aside {
             Some(aside) => {
                 if std::fs::rename(aside, wt_path).is_err() {
@@ -270,13 +307,7 @@ fn check_not_in_use(wt_path: &Path, id: &str, admin: &Path) -> Result<()> {
         .map(|name| (name.clone(), wt_path.with_file_name(name)))
         .find(|(_, p)| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
         .ok_or_else(|| anyhow!("could not check that the worktree is free to remove; nothing was removed"))?;
-    // Never over a lock that is already there.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(admin.join("locked"))
-        .and_then(|mut f| std::io::Write::write_all(&mut f, OWN_LOCK.as_bytes()))
-        .context("could not check that the worktree is free to remove; nothing was removed")?;
+    write_own_lock(admin).context("could not check that the worktree is free to remove; nothing was removed")?;
     let unlock = || {
         let _ = std::fs::remove_file(admin.join("locked"));
     };

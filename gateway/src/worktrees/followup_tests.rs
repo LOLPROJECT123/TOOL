@@ -227,3 +227,60 @@ fn force_is_offered_only_when_changes_are_what_stopped_the_removal() {
     let m = said();
     assert!(m.contains("is locked") && !m.contains("force=true") && !m.contains(".."), "{m}");
 }
+
+// ---- a check that was cut short -------------------------------------------
+
+/// A repository whose worktree `t` has its record locked by TOOL and its
+/// folder moved to `to`.
+fn moved_away(root: &Path, to: &str) -> (PathBuf, PathBuf) {
+    let r = repo(root, "repo");
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    std::fs::write(r.join(".git/worktrees/t/locked"), OWN_LOCK).unwrap();
+    let aside = wt.with_file_name(to);
+    std::fs::rename(&wt, &aside).unwrap();
+    (r, aside)
+}
+
+#[test]
+fn a_folder_that_is_gone_is_given_a_way_out() {
+    let root = tempfile::tempdir().unwrap();
+    let (r, aside) = moved_away(root.path(), "gone");
+    std::fs::remove_dir_all(&aside).unwrap();
+    let e = remove_worktree(&r, "t", false).unwrap_err().to_string();
+    assert!(e.ends_with("If you deleted the folder, run `git worktree unlock t` in the repository, then remove it again."), "{e}");
+    git(&r, &["worktree", "unlock", "t"]);
+    remove_worktree(&r, "t", false).unwrap();
+    assert!(!r.join(".git/worktrees/t").exists() && !has_branch(&r, "harness/t"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_lock_that_cannot_be_written_leaves_no_file() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    TEST_LOCK_WRITE_FAILS.with(|f| f.set(true));
+    let e = remove_worktree(&r, "t", false).unwrap_err().to_string();
+    assert!(e.starts_with("could not check that the worktree is free to remove"), "{e}");
+    assert!(wt.join("a.txt").is_file() && !r.join(".git/worktrees/t/locked").exists());
+    remove_worktree(&r, "t", false).unwrap();
+}
+
+#[test]
+fn a_link_in_place_of_the_git_file_is_not_followed_blindly() {
+    let root = tempfile::tempdir().unwrap();
+    let (r, aside) = moved_away(root.path(), "t.in-use-check-0");
+    std::fs::remove_file(aside.join(".git")).unwrap();
+    #[cfg(windows)]
+    {
+        let target = root.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        link_folder(&aside.join(".git"), &target);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("//harness.invalid/share/x", aside.join(".git")).unwrap();
+    let e = remove_worktree(&r, "t", true).unwrap_err().to_string();
+    assert!(e.ends_with("Nothing was removed."), "{e}");
+    assert!(e.contains(UNREADABLE) || e.contains(NETWORK_PATH), "{e}");
+    assert!(aside.join("a.txt").is_file() && r.join(".git/worktrees/t").is_dir());
+}
