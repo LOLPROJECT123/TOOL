@@ -1250,4 +1250,4 @@ textarea:focus-visible {
 }
 
 /* A very small screen: room for a notice without pushing Send off it. */
-@media (max-width:360px) and (max-height:600px){.composer-box textarea{min-height:32px;height:32px}.composer-dock{padding-bottom:4px}}
+@media (max-width:360px) and (max-height:600px){.composer-box textarea{min-height:32px;height:32px}.composer-dock{padding-top:2px;padding-bottom:4px}.composer-box{padding-top:6px;padding-bottom:6px}.chat-error span{max-height:2.8em;overflow-y:auto}}

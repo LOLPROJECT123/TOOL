@@ -52,7 +52,7 @@ mod workspace_collab;
 mod worktrees;
 
 use crate::agents::AgentState;
-use crate::api::{build_router, AppState};
+use crate::api::{build_router, settle_turns_cut_off_by_restart, AppState};
 use crate::blackboard::BlackboardState;
 use crate::config::GatewayConfig;
 use crate::db::Database;
@@ -167,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
     // #73: background commands of agents whose token expired (or was
     // revoked outside this process) are stopped within a few seconds.
     bg_procs.spawn_reaper(state.db.clone(), crate::sandbox::lifecycle::REAP_EVERY);
+    settle_turns_cut_off_by_restart(&state);
     let app = build_router(state);
     if cfg.auth_token_source == "generated" {
         eprintln!(
