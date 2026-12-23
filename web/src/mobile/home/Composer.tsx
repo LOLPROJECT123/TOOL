@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { BtwPanel } from '../../components/BtwPanel';
+import { useHeight } from '../shell/device';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import type { Chat } from './useChat';
@@ -17,6 +18,7 @@ interface Props {
 
 export function Composer({ chat, chatId, onSettings }: Props) {
   const { prompt, slash, sending, btw } = chat;
+  const short = useHeight() === 'short';
   const since = useRef(0);
   const was = useRef(sending);
   // Before the new button can be tapped.
@@ -25,9 +27,27 @@ export function Composer({ chat, chatId, onSettings }: Props) {
     was.current = sending;
     since.current = performance.now();
   }, [sending]);
-  const justSwapped = () => performance.now() - since.current < STOP_AFTER_MS;
+  /** A press came too soon after the button changed, and did nothing. */
+  const [early, setEarly] = useState(false);
+  useEffect(() => {
+    if (!early) return;
+    const timer = window.setTimeout(() => setEarly(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [early]);
+  const press = (act: () => void) => () => {
+    if (performance.now() - since.current < STOP_AFTER_MS) setEarly(true);
+    else {
+      setEarly(false);
+      act();
+    }
+  };
+  // A key held down must not press again once the button has changed.
+  const noRepeat = (e: { key: string; repeat: boolean; preventDefault: () => void }) => {
+    if (e.repeat && e.key === 'Enter') e.preventDefault();
+  };
   return (
-    <div className="m-dock">
+    // Its own class: other screens use the dock too, and keep their header.
+    <div className="m-dock m-home-dock" data-short={short || undefined}>
       {chat.error && (
         <div className="m-problem m-error" role="alert">
           {chat.error}
@@ -36,6 +56,9 @@ export function Composer({ chat, chatId, onSettings }: Props) {
               Look again
             </button>
           )}
+          <button type="button" className="m-text-button" onClick={chat.closeError}>
+            Close
+          </button>
         </div>
       )}
       {chat.kept && !chat.asking && (
@@ -46,6 +69,22 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           </button>
         </div>
       )}
+      {chat.lockNote && !chat.asking && (
+        <div className="m-problem m-error" role="alert">
+          {chat.lockNote}
+          <button type="button" className="m-text-button" onClick={chat.closeLockNote}>
+            Close
+          </button>
+        </div>
+      )}
+      {chat.holding && (
+        <p className="m-note" role="status">
+          Still sending. Your new text is kept in the box.
+        </p>
+      )}
+      <p className="m-hidden" role="status">
+        {early ? 'That button had just changed, so the press did nothing.' : ''}
+      </p>
       {btw && btw.sid === chatId && (
         <div className="m-extra">
           <BtwPanel
@@ -110,16 +149,26 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           }}
         />
         {sending ? (
-          <button type="button" className="m-round" onClick={() => {
-              if (!justSwapped()) void chat.stop();
-            }} aria-label="Stop the reply">
+          <button
+            type="button"
+            className="m-round"
+            style={early ? { opacity: 0.45 } : undefined}
+            onClick={press(() => void chat.stop())}
+            onKeyDown={noRepeat}
+            aria-label="Stop the reply"
+          >
             <Icon path={ICONS.stop} />
           </button>
         ) : (
-          <button type="button" className="m-round" onClick={(e) => {
-              // `detail` is 0 for a press from the keyboard, which cannot miss.
-              if (e.detail === 0 || !justSwapped()) void slash.submit();
-            }} disabled={!prompt.trim()} aria-label="Send">
+          <button
+            type="button"
+            className="m-round"
+            style={early ? { opacity: 0.45 } : undefined}
+            onClick={press(() => void slash.submit())}
+            onKeyDown={noRepeat}
+            disabled={!prompt.trim()}
+            aria-label="Send"
+          >
             <Icon path={ICONS.send} />
           </button>
         )}
