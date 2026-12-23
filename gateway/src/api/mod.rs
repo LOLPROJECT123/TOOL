@@ -19,7 +19,7 @@ use crate::messaging::{
 use crate::offline::OfflineState;
 use crate::packages::{builtin_tool_packages, run_security_audit};
 use crate::policy::{evaluate_high_stakes_policy, HighStakesCheckRequest};
-use crate::providers::{generate_completion, GenerationRequest, SecretVault};
+use crate::providers::{generate_completion, Declined, GenerationRequest, SecretVault};
 use crate::router::{decide_route, RouteRequest};
 use crate::runtime::{
     available_runtime_adapters, WarmPool,
@@ -1162,9 +1162,14 @@ async fn send_message(
         )
         .await;
         trace.replied(permit.was_sent(), res.as_ref().ok().map(|o| &o.response), false);
+        let declined = res.as_ref().err().and_then(|e| e.downcast_ref::<Declined>()).cloned();
         // A request that was refused before it left is not recorded (#48).
         if permit.was_sent() {
-            context_capture.record(&db_bg, res.as_ref().ok().map(|o| &o.response));
+            context_capture.record(&db_bg, res.as_ref().ok().map(|o| &o.response), declined.as_ref());
+        }
+        // Already settled; no reply is stored (#48).
+        if let Some(d) = &declined {
+            db_bg.record_usage(&d.usage_record(&sid_bg))?;
         }
         match res {
             Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
@@ -1211,11 +1216,18 @@ async fn send_message(
             "compaction": compaction
         }))
         .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string(), "user_event": user_event })),
-        )
-            .into_response(),
+        Ok(Err(e)) => match e.downcast_ref::<Declined>() {
+            Some(d) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": d.chat_message(), "declined": d.to_json(), "user_event": user_event })),
+            )
+                .into_response(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string(), "user_event": user_event })),
+            )
+                .into_response(),
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Task panicked: {}", e) })),
@@ -1288,6 +1300,8 @@ enum RunOutcome {
     /// Refused by policy before any upstream call (Local Only, egress, endpoint).
     Blocked(String),
     Failed(String),
+    /// The provider declined the request (#48). Already settled.
+    Declined(Box<Declined>),
     /// Run was cancelled while producing; nothing more to do.
     Cancelled,
 }
@@ -1781,8 +1795,11 @@ pub(crate) async fn stream_message(
                         let mut ttft_ms: Option<f64> = None;
                         let mut chunk_count: i64 = 0;
                         let mut stream_err: Option<String> = None;
+                        // What the engine says about the model and why it stopped (#48).
+                        let mut answered: Option<String> = None;
+                        let mut stop = crate::providers::replay::Stop::Complete;
 
-                        while let Some(chunk_res) = byte_stream.next().await {
+                        'read: while let Some(chunk_res) = byte_stream.next().await {
                             let bytes = match chunk_res {
                                 Ok(b) => b,
                                 Err(e) => {
@@ -1800,6 +1817,24 @@ pub(crate) async fn stream_message(
                                         break;
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                                        answered = answered.or_else(|| crate::providers::reported_model(&v["model"]));
+                                        {
+                                            use crate::providers::replay::Stop;
+                                            match (crate::providers::replay::openai_stop(&v["choices"][0]), &mut stop) {
+                                                (Stop::Complete, _) => {}
+                                                // Refusal text arrives in pieces.
+                                                (
+                                                    Stop::Declined { explanation: Some(more), .. },
+                                                    Stop::Declined { explanation: Some(so_far), .. },
+                                                ) => so_far.push_str(&more),
+                                                (_, Stop::Declined { .. }) => {}
+                                                (next, _) => stop = next,
+                                            }
+                                            // Nothing of a filtered reply is shown after this.
+                                            if matches!(&stop, Stop::Declined { category: Some(c), .. } if c == "content_filter") {
+                                                break 'read;
+                                            }
+                                        }
                                         if let Some(raw_delta) =
                                             v["choices"][0]["delta"]["content"].as_str()
                                         {
@@ -1852,7 +1887,8 @@ pub(crate) async fn stream_message(
 
                         // Never fall back to generate_completion after any delta was emitted
                         // (prevents double-generation and duplicated UI text).
-                        if let Some(err_msg) = stream_err {
+                        let declined = matches!(stop, crate::providers::replay::Stop::Declined { .. });
+                        if let Some(err_msg) = stream_err.filter(|_| !declined) {
                             Some(Err(anyhow::anyhow!(err_msg)))
                         } else {
                             // Stored text is exactly what was streamed. Only a
@@ -1886,10 +1922,13 @@ pub(crate) async fn stream_message(
                                 residency: "Local".into(),
                                 warm_start: was_warm,
                                 usage_reported: false,
+                                model_answered: answered,
+                                cut_off: false,
                             };
                             crate::providers::label_destination(&gen_req, &mut metrics);
                             crate::providers::observe_session_prefix(&sid_bg, &mut metrics, plan.fingerprint.clone());
-                            Some(Ok(crate::providers::CompletionOutcome {
+                            let output_started = !stored_text.is_empty();
+                            let outcome = crate::providers::CompletionOutcome {
                                 response: crate::providers::GenerationResponse {
                                     text: stored_text,
                                     metrics,
@@ -1897,7 +1936,13 @@ pub(crate) async fn stream_message(
                                     provider_used: gen_req.provider.clone(),
                                 },
                                 reasoning: crate::providers::replay::think_record(&gen_req, reasoning_text),
-                            }))
+                            };
+                            let mut finished = crate::providers::finish_call(&gen_req, outcome, stop, output_started, "");
+                            if let Some(d) = finished.as_mut().err().and_then(|e| e.downcast_mut::<Declined>()) {
+                                crate::providers::settle_declined(&gen_req, &permit, d);
+                                crate::trace_log::call_finished(None, true, false, Some(d));
+                            }
+                            Some(finished)
                         }
                     }
             }
@@ -1947,7 +1992,10 @@ pub(crate) async fn stream_message(
         };
         match final_res {
             Ok(r) => RunOutcome::Completed(r),
-            Err(e) => RunOutcome::Failed(e.to_string()),
+            Err(e) => match e.downcast::<Declined>() {
+                Ok(d) => RunOutcome::Declined(Box::new(d)),
+                Err(e) => RunOutcome::Failed(e.to_string()),
+            },
         }
       };
 
@@ -1966,7 +2014,11 @@ pub(crate) async fn stream_message(
               RunOutcome::Completed(o) => Some(&o.response),
               _ => None,
           };
-          context_capture.record(&db_bg, reply);
+          let declined = match &outcome {
+              RunOutcome::Declined(d) => Some(d.as_ref()),
+              _ => None,
+          };
+          context_capture.record(&db_bg, reply, declined);
       }
 
       // Policy blocks keep the old `idle` row status; real failures `error`.
@@ -2026,6 +2078,20 @@ pub(crate) async fn stream_message(
             }
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
             RunOutcome::Failed(msg) => fail_run("error", msg),
+            // No reply is stored; the text already shown is not kept (#48).
+            RunOutcome::Declined(d) => {
+                let _ = db_bg.record_usage(&d.usage_record(&sid_bg));
+                if hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+                    let _ = db_bg.update_session_status(&sid_bg, "error");
+                    hub_bg.finish(
+                        &sid_bg,
+                        &epoch_bg,
+                        RunState::Failed,
+                        "error",
+                        serde_json::json!({ "error": d.chat_message(), "declined": d.to_json() }),
+                    );
+                }
+            }
       }
     }));
     hub.set_abort(&session_id, &epoch, handle.abort_handle());
@@ -2202,6 +2268,14 @@ async fn teams_run(
                 &payload,
             );
             Json(res).into_response()
+        }
+        // A member declined: the run stops, and no other model takes its
+        // place (#48).
+        Err(e) if e.is::<Declined>() => {
+            let body = e.downcast_ref::<Declined>().map(|d| {
+                serde_json::json!({ "error": d.message(), "declined": d.to_json() })
+            });
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -2964,7 +3038,7 @@ async fn openai_v1_chat_completions(
                             "role": "assistant",
                             "content": gen_resp.text
                         },
-                        "finish_reason": "stop"
+                        "finish_reason": if gen_resp.metrics.cut_off { "length" } else { "stop" }
                     }],
                     "usage": {
                         "prompt_tokens": gen_resp.metrics.input_tokens,
@@ -2976,7 +3050,8 @@ async fn openai_v1_chat_completions(
                     },
                     "harness_telemetry": {
                         "provider_used": gen_resp.provider_used,
-                        "resolved_model": gen_resp.model_used,
+                        // `null`: the provider did not say which model answered.
+                        "resolved_model": gen_resp.metrics.model_answered,
                         "tok_per_sec": gen_resp.metrics.tok_per_sec,
                         "ttft_ms": gen_resp.metrics.ttft_ms
                     }
@@ -2984,11 +3059,27 @@ async fn openai_v1_chat_completions(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": { "message": e.to_string(), "type": "upstream_error" } })),
-        )
-            .into_response(),
+        Err(e) => match e.downcast_ref::<Declined>() {
+            // Not a gateway error: clients retry those, and the same request
+            // would be declined again (#48).
+            Some(d) => {
+                let _ = state.db.record_usage(&d.usage_record("external-v1-proxy"));
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({ "error": {
+                        "message": d.message(),
+                        "type": "provider_declined",
+                        "code": d.category,
+                    }})),
+                )
+                    .into_response()
+            }
+            None => (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": { "message": e.to_string(), "type": "upstream_error" } })),
+            )
+                .into_response(),
+        },
     }
 }
 
@@ -3963,7 +4054,7 @@ async fn execute_bot_turn(
     bot: &crate::superbot::BotProfile,
     user_text: &str,
     simulate_only: bool,
-) -> Result<(String, String, f64), String> {
+) -> Result<(String, String, f64, bool), (StatusCode, String)> {
     let memories = state.superbot.list_memories(&bot.id).unwrap_or_default();
     let routines = state.superbot.list_routines(&bot.id).unwrap_or_default();
 
@@ -3999,10 +4090,12 @@ async fn execute_bot_turn(
             ),
             bot.model.clone(),
             0.0,
+            false,
         ));
     }
 
-    crate::model_integrity::gate_chat_request(&state.db, &bot.id, &[&bot.model])?;
+    let failed = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    crate::model_integrity::gate_chat_request(&state.db, &bot.id, &[&bot.model]).map_err(failed)?;
 
     let prompt = format!(
         "You are {}, a teammate Bot inside Harness (SuperBot mode).\nYour job: {}\nYour saved plain-file memory:\n{}\nYour scheduled routines:\n{}\n\nRespond clearly in plain English (Gemini style). If the user asks what you remember, list your saved memories cleanly.\n\nUser message:\n{}",
@@ -4031,7 +4124,7 @@ async fn execute_bot_turn(
     // record's id (server-side), never a request field.
     let permit = crate::spend::RunLimits::from_env()
         .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&format!("bot:{}", bot.id), l), &gen_req))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| failed(e.to_string()))?;
     let gen = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_ms).await {
         Ok(mut g) => {
             permit.settle(&mut g.metrics);
@@ -4039,9 +4132,14 @@ async fn execute_bot_turn(
             g
         }
         Err(e) => {
+            // A refusal says nothing about the provider's health (#48).
+            if let Some(d) = e.downcast_ref::<Declined>() {
+                let _ = state.db.record_usage(&d.usage_record(&format!("bot:{}", bot.id)));
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, d.message()));
+            }
             let msg = e.to_string();
             state.ecosystem.record_provider_outcome(&bot.provider, false, Some(msg.clone()));
-            return Err(msg);
+            return Err(failed(msg));
         }
     };
 
@@ -4067,7 +4165,7 @@ async fn execute_bot_turn(
         created_at: Utc::now().to_rfc3339(),
         cache: crate::db::UsageCacheFields::from_metrics(&gen.metrics),
     });
-    Ok((gen.text, model_used, cost))
+    Ok((gen.text, model_used, cost, gen.metrics.cut_off))
 }
 
 async fn send_bot_message_handler(
@@ -4116,7 +4214,7 @@ async fn send_bot_message_handler(
     }
 
     match execute_bot_turn(&state, &bot, &req.content, req.simulate_only.unwrap_or(false)).await {
-        Ok((reply_text, model_used, cost)) => {
+        Ok((reply_text, model_used, cost, cut_off)) => {
             let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("done"));
             state.durable.update_lifecycle(
                 &id,
@@ -4137,15 +4235,11 @@ async fn send_bot_message_handler(
                     Some(cost),
                 )
                 .ok();
-            (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost }))).into_response()
+            (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost, "cut_off": cut_off }))).into_response()
         }
-        Err(e) => {
+        Err((status, e)) => {
             let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("idle"));
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
+            (status, Json(serde_json::json!({ "error": e }))).into_response()
         }
     }
 }
@@ -4203,7 +4297,7 @@ async fn delegate_bot_handler(
     );
 
     match execute_bot_turn(&state, &target_bot, &req.task, req.simulate_only.unwrap_or(false)).await {
-        Ok((reply_text, model_used, cost)) => {
+        Ok((reply_text, model_used, cost, cut_off)) => {
             let target_msg = state
                 .superbot
                 .append_message(
@@ -4235,16 +4329,13 @@ async fn delegate_bot_handler(
                     "to": target_bot.name,
                     "target_reply": target_msg,
                     "coordinator_update": summary_back,
-                    "cost_usd": cost
+                    "cost_usd": cost,
+                    "cut_off": cut_off
                 })),
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
 
@@ -4723,7 +4814,7 @@ async fn post_channel_message_handler(
             .find(|b| b.id.eq_ignore_ascii_case(handle) || b.name.eq_ignore_ascii_case(handle))
         {
             match execute_bot_turn(&state, bot, &req.content, req.simulate_only.unwrap_or(false)).await {
-                Ok((reply_text, _model, cost)) => {
+                Ok((reply_text, _model, cost, _cut_off)) => {
                     let _ = state.collab.record_member_spend(&bot.id, cost);
                     if let Ok(bot_msg) = state.collab.append_channel_message(
                         &channel_id,
@@ -4737,7 +4828,7 @@ async fn post_channel_message_handler(
                 }
                 // Surface why a bot stayed silent (e.g. blocked by Local Only)
                 // instead of dropping the error.
-                Err(e) => agent_errors.push(serde_json::json!({ "bot": bot.id, "error": e })),
+                Err((_, e)) => agent_errors.push(serde_json::json!({ "bot": bot.id, "error": e })),
             }
         }
     }

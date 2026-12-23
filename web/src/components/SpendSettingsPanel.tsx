@@ -126,6 +126,103 @@ const DecisionCalibration: React.FC = () => {
   );
 };
 
+interface AccountNote {
+  provider: string;
+  note: string;
+  ends_on: string | null;
+  days_left: number | null;
+}
+
+const ends = (a: AccountNote) => {
+  if (a.days_left == null) return 'no end date';
+  if (a.days_left < 0) return `ended (${a.ends_on})`;
+  return `ends on ${a.ends_on}, ${a.days_left === 0 ? 'today' : `${a.days_left} day${a.days_left === 1 ? '' : 's'} left`}`;
+};
+
+// The owner's own notes about provider accounts (#48). TOOL checks nothing.
+const AccountNotes: React.FC = () => {
+  const [notes, setNotes] = useState<AccountNote[]>([]);
+  const [providers, setProviders] = useState<string[]>([]);
+  const [provider, setProvider] = useState('');
+  const [note, setNote] = useState('');
+  const [endsOn, setEndsOn] = useState('');
+  const [msg, setMsg] = useState('');
+
+  const show = async (res: Response) => {
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(d.error || `The gateway answered ${res.status}.`);
+    setNotes(d.notes ?? []);
+    setProviders(d.providers ?? []);
+  };
+  const failed = (e: unknown) => setMsg(e instanceof Error ? e.message : String(e));
+
+  useEffect(() => {
+    fetch('/api/spend/account-notes').then(show).catch(failed);
+  }, []);
+
+  const pick = (p: string) => {
+    setProvider(p);
+    const found = notes.find((n) => n.provider === p);
+    setNote(found?.note ?? '');
+    setEndsOn(found?.ends_on ?? '');
+    setMsg('');
+  };
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    try {
+      await show(
+        await fetch(`/api/spend/account-notes/${provider}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note, ends_on: endsOn || null }),
+        }),
+      );
+      setMsg('Saved.');
+    } catch (err) {
+      failed(err);
+    }
+  };
+
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ fontWeight: 600 }}>Your notes on provider accounts</div>
+      <div style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0' }}>
+        Only what you type. TOOL looks nothing up and does not know what your account includes. Kept on this computer. To remove a
+        note, clear both boxes and save.
+      </div>
+      {notes.length > 0 && (
+        <ul style={{ fontSize: 13, margin: '4px 0' }}>
+          {notes.map((n) => (
+            <li key={n.provider}>
+              <strong>{n.provider}</strong>: {n.note || 'no note'} ({ends(n)})
+            </li>
+          ))}
+        </ul>
+      )}
+      <form onSubmit={(e) => void save(e)} style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+        <select className="text-input" aria-label="Provider" value={provider} onChange={(e) => pick(e.target.value)}>
+          <option value="">Choose a provider</option>
+          {providers.map((p) => (
+            <option key={p} value={p}>
+              {p}
+            </option>
+          ))}
+        </select>
+        <input className="text-input" aria-label="Note" placeholder="e.g. personal, not transferable" maxLength={200} value={note} onChange={(e) => setNote(e.target.value)} style={{ width: 260 }} />
+        <label style={{ fontSize: 12.5 }}>
+          Ends on <input className="text-input" type="date" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
+        </label>
+        <button type="submit" className="btn sm" disabled={!provider}>
+          Save
+        </button>
+        {msg && <span role="status" style={{ fontSize: 12.5 }}>{msg}</span>}
+      </form>
+    </div>
+  );
+};
+
 const money = (v: number | null | undefined, digits = 3) => (v == null ? 'not known' : `$${v.toFixed(digits)}`);
 
 const SlotEditor: React.FC<{ name: string; current?: Slot; onSaved: () => void }> = ({ name, current, onSaved }) => {
@@ -228,6 +325,7 @@ export const SpendSettingsPanel: React.FC = () => {
       </div>
 
       {!error && <DecisionCalibration />}
+      {!error && <AccountNotes />}
 
       <div style={{ marginTop: 14 }}>
         <div style={{ fontWeight: 600 }}>Model suggestion</div>

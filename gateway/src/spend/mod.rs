@@ -15,6 +15,7 @@
 //! is 0, the price is missing or expired, an estimate is not a finite
 //! number, or the database cannot be read.
 
+pub mod account_notes;
 pub mod prices;
 pub mod routes;
 pub mod slots;
@@ -434,7 +435,7 @@ pub(crate) fn reserve_ask(
         paid,
         reserved_usd,
         price,
-        done: false,
+        done: false.into(),
         state: std::sync::atomic::AtomicU8::new(UNUSED),
     })
 }
@@ -465,7 +466,7 @@ pub struct Permit {
     paid: bool,
     reserved_usd: f64,
     price: Option<prices::PriceRow>,
-    done: bool,
+    done: std::sync::atomic::AtomicBool,
     /// UNUSED -> CLAIMED (first `claim`; local gates running) -> SENT (just
     /// before the request goes out). Dropped before SENT: released, nothing
     /// was sent. After SENT the reservation stays.
@@ -556,14 +557,66 @@ impl Permit {
     /// when the row has one, else at the input price), or OpenRouter's
     /// billed figure. `metrics.est_cost_usd` is set to the settled cost.
     /// Returns the settled cost.
-    pub fn settle(mut self, metrics: &mut GenerationMetrics) -> f64 {
+    pub fn settle(self, metrics: &mut GenerationMetrics) -> f64 {
+        self.record(metrics, false)
+    }
+
+    /// Settle a call the provider declined (#48): on the tokens it reported,
+    /// marked as perhaps not billed. No field says whether a refusal is
+    /// billed, so it is never settled to zero on a guess, and with no usage
+    /// the whole reservation stays counted, as for any sent call.
+    pub fn settle_declined(&self, metrics: &mut GenerationMetrics) -> f64 {
+        self.record(metrics, true)
+    }
+
+    /// The row to price the answering model with when the reserved row is not
+    /// the right one, and whether that row is that model's own. `None`: keep
+    /// the reserved row (same model, nothing reported, or no row on file).
+    fn answering_price(&self, metrics: &GenerationMetrics) -> Option<(prices::PriceRow, bool)> {
+        let (db, answered) = (self.db.as_ref()?, metrics.model_answered.as_deref()?);
+        let name = prices::normalize(answered);
+        if name == prices::normalize(&self.model) {
+            return None;
+        }
+        let row = db
+            .with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now()))
+            .ok()?
+            .ok()?;
+        // A dated name of the asked model, or of the reserved row (an owner's
+        // exact price), stays on the reserved row unless a longer row is that
+        // model's own. The built-in rows are often shorter than a model name,
+        // and a date can begin like a longer row (`claude-fable-5-2025…`
+        // starts with `claude-fable-5-2`).
+        let asked = prices::normalize(&self.model);
+        let same = |p: &str| dated_form(&name, &asked) || dated_form(&asked, &name) || names_model(&name, p);
+        let reserved = self.price.as_ref().map(|p| p.model_pattern.as_str());
+        let longer_own = |p: &str| row.model_pattern.len() > p.len() && names_model(&name, &row.model_pattern);
+        if reserved.is_some_and(|p| !longer_own(p) && same(p)) {
+            return None;
+        }
+        let own = names_model(&name, &row.model_pattern);
+        Some((row, own))
+    }
+
+    fn record(&self, metrics: &mut GenerationMetrics, declined: bool) -> f64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.done.load(SeqCst) && self.db.is_some() {
+            return metrics.est_cost_usd;
+        }
+        // The row really used, when it is not the reserved one.
+        let mut source = None;
+        let mut unsure = false;
         let actual = if !self.paid {
             0.0
         } else if !metrics.usage_reported {
             // No token counts from the provider: the cost is unknown, so the
             // whole reservation stays counted (marked unconfirmed on drop).
             metrics.est_cost_usd = self.reserved_usd;
-            metrics.cost_source = "reserved_upper_bound_usage_not_reported".into();
+            metrics.cost_source = if declined {
+                "declined_usage_not_reported_may_not_be_billed".into()
+            } else {
+                "reserved_upper_bound_usage_not_reported".into()
+            };
             f64::NAN
         } else if self.provider == "openrouter"
             && metrics.cost_source == "openrouter_billed"
@@ -573,6 +626,18 @@ impl Permit {
             // Only OpenRouter bills a `usage.cost`; any other provider's
             // self-reported cost is ignored in favour of the price row.
             metrics.est_cost_usd
+        } else if let Some((p, own)) = self.answering_price(metrics) {
+            let c = prices::cost_of(&p, metrics);
+            metrics.est_cost_usd = c;
+            unsure = !own;
+            metrics.cost_source = if own {
+                "price_row_answering_model".into()
+            } else {
+                // Another model answered and has no row of its own.
+                "price_row_other_model_unconfirmed".into()
+            };
+            source = Some(p.source);
+            c
         } else if let Some(p) = &self.price {
             let c = prices::cost_of(p, metrics);
             metrics.est_cost_usd = c;
@@ -581,22 +646,41 @@ impl Permit {
         } else {
             f64::NAN
         };
+        if declined && self.paid && actual.is_finite() {
+            metrics.cost_source = "declined_may_not_be_billed".into();
+        }
         if !actual.is_finite() || actual < 0.0 {
-            // Keep the reservation; Drop marks it unconfirmed.
+            // Keep the reservation; Drop marks it unconfirmed. A refused call
+            // is marked now, so it never looks like it is still running.
+            if let Some(db) = self.db.as_ref().filter(|_| declined) {
+                let marked = db.with_conn(|c| {
+                    Ok(c.execute("UPDATE spend_ledger SET status = 'unconfirmed' WHERE id = ?1", params![self.id])?)
+                });
+                if marked.is_ok() {
+                    self.done.store(true, SeqCst);
+                }
+            }
             return self.reserved_usd;
         }
         if let Some(db) = &self.db {
             let ok = db.with_conn(|c| {
                 Ok(c.execute(
-                    "UPDATE spend_ledger SET status = 'settled', actual_usd = ?2, settled_at = ?3 WHERE id = ?1",
-                    params![self.id, actual, Utc::now().to_rfc3339()],
+                    // An unconfirmed row counts its reserved amount, so that
+                    // is raised to the cost when the cost is higher.
+                    "UPDATE spend_ledger SET status = ?5, actual_usd = ?2, settled_at = ?3,
+                         reserved_usd = CASE WHEN ?5 = 'unconfirmed' THEN MAX(reserved_usd, ?2) ELSE reserved_usd END,
+                         price_source = CASE WHEN ?6 THEN
+                             COALESCE(?4 || '; ', price_source || '; ', '') || 'may not be billed'
+                             ELSE COALESCE(?4, price_source) END
+                     WHERE id = ?1",
+                    params![self.id, actual, Utc::now().to_rfc3339(), source, if unsure { "unconfirmed" } else { "settled" }, declined && self.paid],
                 )?)
             });
             if ok.is_err() {
                 return self.reserved_usd;
             }
         }
-        self.done = true;
+        self.done.store(true, SeqCst);
         actual
     }
 
@@ -614,7 +698,7 @@ impl Permit {
             paid: is_paid(&req.provider, req.endpoint.as_deref()),
             reserved_usd: 0.0,
             price: None,
-            done: true,
+            done: true.into(),
             state: std::sync::atomic::AtomicU8::new(UNUSED),
         }
     }
@@ -622,7 +706,7 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if self.done {
+        if self.done.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let Some(db) = &self.db else { return };
@@ -635,6 +719,45 @@ impl Drop for Permit {
         };
         let _ = db.with_conn(|c| Ok(c.execute(sql, params![self.id])?));
     }
+}
+
+/// Whether `long` is `short` with only a date (`-YYYYMMDD`, `-YYYY-MM-DD`) or
+/// `-latest` added. `-5` or `-mini` name another model. Both are normalised.
+fn dated_form(long: &str, short: &str) -> bool {
+    let Some(rest) = long.strip_prefix(short).and_then(|r| r.strip_prefix('-')) else { return false };
+    let shape: String = rest.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+    matches!(shape.as_str(), "latest" | "00000000" | "0000-00-00")
+}
+
+/// Whether `name` is the model a price row's `pattern` names: the pattern
+/// itself, or it with only a date or version suffix. `claude-opus-5-5` is not
+/// `claude-opus-5`. Both are normalised.
+fn names_model(name: &str, pattern: &str) -> bool {
+    let Some(rest) = name.strip_prefix(pattern) else { return false };
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.starts_with(['-', '@']) {
+        return false;
+    }
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = rest[1..].split(['-', '@']).collect();
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i];
+        if digits(part, 4) && parts.get(i + 1).is_some_and(|m| digits(m, 2)) && parts.get(i + 2).is_some_and(|d| digits(d, 2)) {
+            i += 3;
+            continue;
+        }
+        let version = part.strip_prefix('v').is_some_and(|v| {
+            v.split(':').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !(part == "latest" || version || digits(part, 3) || digits(part, 4) || digits(part, 8)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Paid providers listed on the budgets page.
@@ -691,6 +814,7 @@ pub fn budget_rows(db: &Database) -> serde_json::Value {
 
 /// Called from `Database::migrate`, after `usage_ledger` exists.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    account_notes::migrate(conn)?;
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS spend_ledger (
