@@ -1835,7 +1835,8 @@ pub(crate) async fn stream_message(
 
         // Stop pressed while the message was being prepared: nothing is sent.
         if crate::chat_queue::hold_back(&state_bg, &sid_bg, stops) {
-            hub_bg.cancel(&sid_bg);
+            // Nothing was written yet, so there is nothing to keep.
+            hub_bg.cancel_keeping(&sid_bg, |_, _, _| true);
             let _ = db_bg.update_session_status(&sid_bg, "cancelled");
             return RunOutcome::Cancelled;
         }
