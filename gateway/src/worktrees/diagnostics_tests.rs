@@ -340,7 +340,7 @@ fn worktree_git_runs_no_repository_programs() {
     assert!(diff.changed_files.iter().any(|f| f.contains("notes.txt")), "{:?}", diff.changed_files);
     let list = list_worktrees(&repo).unwrap();
     assert_eq!(list.len(), 2);
-    assert_eq!(list.iter().find(|w| !w.is_main).unwrap().dirty_files, 2);
+    assert_eq!(list.iter().find(|w| !w.is_main).unwrap().dirty_files, Some(2));
     remove_worktree(&repo, "probe", true).unwrap();
     assert_eq!(list_worktrees(&repo).unwrap().len(), 1);
 

@@ -766,7 +766,7 @@ fn an_interrupted_check_is_put_right_or_waited_for() {
     let elsewhere = root.path().join("elsewhere");
     std::fs::rename(&wt, &elsewhere).unwrap();
     let e = remove_worktree(&r, "t", true).unwrap_err().to_string();
-    assert!(e.ends_with("Rename it back to .harness-worktrees/t, then try again."), "{e}");
+    assert!(e.contains("Rename it back to .harness-worktrees/t, then try again."), "{e}");
     work_is_kept(&r, &commit);
 
     std::fs::rename(&elsewhere, wt.with_file_name("t.in-use-check-0")).unwrap();

@@ -7,7 +7,7 @@ import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
-import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
+import { beginsWith, cutTaken, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
 // The chat on the phone. The rules for sending, queueing, stopping, picking a
 // reply up again and giving words back are those of App.tsx.
@@ -298,16 +298,19 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     return null;
   };
 
-  /** The model to send to, checked for this chat. Its pin is read now. */
-  const modelForSend = async (sid: string): Promise<{ model: ChatOption } | { error: string }> => {
+  /**
+   * The model to send to, checked for this chat. Its pin is read now. `null` is
+   * a chat that has not been created yet: it has no pin.
+   */
+  const modelForSend = async (sid: string | null): Promise<{ model: ChatOption } | { error: string }> => {
     let pin: Key | null;
     try {
-      pin = await readPin(sid);
+      pin = sid ? await readPin(sid) : null;
     } catch {
       return { error: "Could not check this chat's pinned model, so nothing was sent." };
     }
     const shown = () => (activeRef.current ?? sid) === sid;
-    if (shown()) setPinned(pin ? { sessionId: sid, model: pin } : null);
+    if (shown()) setPinned(sid && pin ? { sessionId: sid, model: pin } : null);
     const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
     const found = resolveSelection([...options, ...hostedModelEntries(hosted, modelKey(want))], want, null);
     if (found.problem === 'stopped') return { error: HOSTED_STOPPED_MESSAGE };
@@ -315,7 +318,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
     const res = await fetch(
       '/api/model-picker/use',
-      postJson({ session_id: sid, privacy_class: sendLevel(), provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
+      postJson({ session_id: sid ?? undefined, privacy_class: sendLevel(), provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -579,7 +582,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
    */
   const heldBack = async (text: string, typed: string): Promise<{ keep: string } | null> => {
     const open = doubtRef.current;
-    if (!open || open.sid !== chatId || !text.includes(open.text)) return null;
+    if (!open || open.sid !== chatId || !beginsWith(text, open.text)) return null;
     const said = error;
     setError('Looking whether that message already arrived…');
     let list = await loadEvents(open.sid);
@@ -718,13 +721,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         return;
       }
       if (dropped()) return;
-      if (!sid) {
-        sid = (await createChat(text.slice(0, 42))).id;
-        if (dropped()) return;
-        activeRef.current = sid;
-        runSessionRef.current = sid;
-        setChatId(sid);
-      }
+      // Checked before a new chat is created, so that a check that fails or is
+      // stopped leaves no empty chat behind.
       const target = await modelForSend(sid);
       if (dropped()) return;
       if ('error' in target) {
@@ -732,9 +730,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setStreamingText(null);
         return;
       }
+      if (!sid) {
+        sid = (await createChat(text.slice(0, 42))).id;
+        if (dropped()) return;
+        activeRef.current = sid;
+        runSessionRef.current = sid;
+        setChatId(sid);
+      }
       if (override === undefined && typed !== undefined) {
         // Only what was sent: more may have been typed meanwhile.
-        setPrompt((draft) => takeBack(draft, typed));
+        setPrompt((draft) => cutTaken(draft, typed));
         cleared = true;
       }
       unsent.current = null;
@@ -860,7 +865,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if ('error' in target) return notQueued(target.error);
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
       if (problem) return notQueued(problem);
-      setPrompt((draft) => takeBack(draft, typed));
+      setPrompt((draft) => cutTaken(draft, typed));
       return null;
     } catch {
       return notQueued(UNREACHABLE);
