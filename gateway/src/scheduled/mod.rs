@@ -327,22 +327,15 @@ fn parse_cron_field(
         let (start, end) = if range_part == "*" {
             (min, max)
         } else if let Some((a, b)) = range_part.split_once('-') {
-            let mut start: u32 = a
+            let start: u32 = a
                 .parse()
                 .map_err(|_| format!("Invalid cron range start '{a}'."))?;
-            let mut end: u32 = b
+            let end: u32 = b
                 .parse()
                 .map_err(|_| format!("Invalid cron range end '{b}'."))?;
-            if allow_seven_as_zero {
-                if start == 7 {
-                    start = 0;
-                }
-                if end == 7 {
-                    end = 0;
-                }
-            }
-            if start < min || end > max || start > end {
-                return Err(format!("Cron range '{range_part}' must be within {min}-{max}."));
+            let range_max = if allow_seven_as_zero { 7 } else { max };
+            if start < min || end > range_max || start > end {
+                return Err(format!("Cron range '{range_part}' must be within {min}-{range_max}."));
             }
             (start, end)
         } else {
@@ -365,7 +358,8 @@ fn parse_cron_field(
 
         let mut v = start;
         while v <= end {
-            allowed[v as usize] = true;
+            let idx = if allow_seven_as_zero && v == 7 { 0 } else { v as usize };
+            allowed[idx] = true;
             match v.checked_add(step) {
                 Some(next) => v = next,
                 None => break,
@@ -795,6 +789,10 @@ pub fn update_task(db: &Database, id: &str, input: TaskInput) -> Result<Schedule
                 cron_expr = ?7,
                 event_trigger = ?8,
                 notify_channel = ?9,
+                last_run_at = CASE
+                    WHEN ?4 = 'one_time' AND (schedule_kind != 'one_time' OR run_at IS NOT ?5) THEN NULL
+                    ELSE last_run_at
+                END,
                 updated_at = ?10
              WHERE id = ?1",
             params![

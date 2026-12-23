@@ -15,6 +15,18 @@ fn cron_validation_accepts_valid_and_rejects_bad() {
     assert!(CronExpr::parse("*/15 * * * *").is_ok());
     assert!(CronExpr::parse("0,30 8-18 1,15 * 0").is_ok());
     assert!(CronExpr::parse("0 0 * * 7").is_ok()); // 7 treated as Sunday (0)
+    assert!(CronExpr::parse("0 9 * * 0-7").is_ok());
+    assert!(CronExpr::parse("0 9 * * 1-7").is_ok());
+    assert!(CronExpr::parse("0 9 * * 5-7").is_ok());
+
+    let every_day = CronExpr::parse("0 9 * * 0-7").unwrap();
+    assert!(every_day.dows.iter().all(|b| *b));
+
+    let mon_to_sun = CronExpr::parse("0 9 * * 1-7").unwrap();
+    assert!(mon_to_sun.dows.iter().all(|b| *b));
+
+    let fri_to_sun = CronExpr::parse("0 9 * * 5-7").unwrap();
+    assert_eq!(fri_to_sun.dows, vec![true, false, false, false, false, true, true]);
 
     assert!(CronExpr::parse("").is_err());
     assert!(CronExpr::parse("0 9 * *").is_err()); // 4 fields
@@ -257,4 +269,220 @@ fn no_artificial_task_count_cap() {
         .unwrap();
     }
     assert_eq!(list_tasks(&db).unwrap().len(), 30);
+}
+
+#[test]
+fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
+    let (_dir, db) = temp_db();
+
+    // 1. One-time task that already ran -> reschedule to a new run_at.
+    let one_time = create_task(
+        &db,
+        TaskInput {
+            title: "One shot".into(),
+            prompt: "Run once".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2027-02-01T12:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+    record_run(
+        &db,
+        &one_time.id,
+        RunStatus::Succeeded,
+        "2027-02-01T12:00:01Z",
+        Some("2027-02-01T12:00:02Z"),
+        "Initial run",
+    )
+    .unwrap();
+    assert!(get_task(&db, &one_time.id).unwrap().next_run_at.is_none());
+
+    // Editing only title with the SAME run_at preserves last_run_at.
+    let same_time = update_task(
+        &db,
+        &one_time.id,
+        TaskInput {
+            title: "One shot renamed".into(),
+            prompt: "Run once".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2027-02-01T12:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+    assert!(same_time.last_run_at.is_some());
+    assert!(same_time.next_run_at.is_none());
+
+    // Editing run_at to a new timestamp clears last_run_at and sets next_run_at.
+    let rescheduled = update_task(
+        &db,
+        &one_time.id,
+        TaskInput {
+            title: "One shot rescheduled".into(),
+            prompt: "Run again".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2027-03-01T12:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+    assert!(rescheduled.last_run_at.is_none());
+    assert_eq!(rescheduled.next_run_at.as_deref(), Some("2027-03-01T12:00:00+00:00"));
+
+    // 2. Recurring task that already ran -> convert to OneTime.
+    let recurring = create_task(
+        &db,
+        TaskInput {
+            title: "Daily".into(),
+            prompt: "Check".into(),
+            schedule_kind: ScheduleKind::Recurring,
+            run_at: None,
+            interval: Some("daily".into()),
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+    record_run(
+        &db,
+        &recurring.id,
+        RunStatus::Succeeded,
+        "2026-06-15T09:00:00Z",
+        Some("2026-06-15T09:00:05Z"),
+        "Daily run",
+    )
+    .unwrap();
+    assert!(get_task(&db, &recurring.id).unwrap().last_run_at.is_some());
+
+    let converted = update_task(
+        &db,
+        &recurring.id,
+        TaskInput {
+            title: "Now one-time".into(),
+            prompt: "Check once".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some("2027-04-01T10:00:00Z".into()),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+    assert!(converted.last_run_at.is_none());
+    assert_eq!(converted.next_run_at.as_deref(), Some("2027-04-01T10:00:00+00:00"));
+}
+
+#[tokio::test]
+async fn http_routes_require_owner_auth() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    const OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef01234567";
+    let dir = TempDir::new().unwrap();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.db_path = dir.path().join("test.db");
+    cfg.auth_token = OWNER_TOKEN.into();
+
+    let db = Database::open(&cfg.db_path).unwrap();
+    let session = db
+        .create_session("sched", "local_only", "qwen3", "ollama", "Auto", "Simple", "native")
+        .unwrap();
+    let (_, agent_tok) = crate::principal::issue_agent(
+        &db,
+        &crate::principal::IssueAgent {
+            agent_id: "sched-agent".into(),
+            session_id: session.id,
+            caps: vec![crate::principal::Cap::ToolsCall],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: None,
+        },
+    )
+    .unwrap();
+    let (_, device_tok) = crate::principal::issue_device(
+        &db,
+        &crate::principal::IssueDevice {
+            name: "Test Phone".into(),
+            scopes: vec![crate::principal::DeviceScope::ReadApprovals],
+            ttl_days: None,
+        },
+    )
+    .unwrap();
+
+    let state = crate::api::AppState {
+        db,
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, OWNER_TOKEN).unwrap(),
+        config: cfg,
+        vault: crate::providers::SecretVault::default(),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+    };
+    let app = crate::api::build_router(state);
+
+    // Unauthenticated -> 401
+    let r = Request::builder()
+        .method("GET")
+        .uri("/api/scheduled")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Device token -> 403
+    let r = Request::builder()
+        .method("GET")
+        .uri("/api/scheduled")
+        .header("authorization", format!("Bearer {device_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Agent token -> 403
+    let r = Request::builder()
+        .method("GET")
+        .uri("/api/scheduled")
+        .header("authorization", format!("Bearer {agent_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Owner token -> 200
+    let r = Request::builder()
+        .method("GET")
+        .uri("/api/scheduled")
+        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }
