@@ -41,6 +41,10 @@ pub enum SandboxTier {
     PolicyOnlyFallback,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+mod git_map;
+#[cfg_attr(windows, allow(dead_code))]
+mod git_rules;
 #[cfg(target_os = "windows")]
 mod win_appcontainer;
 
@@ -204,7 +208,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 filesystem_confined: false,
                 network_isolated: false,
                 verified_on_platform: false,
-                notes: "bwrap not found in PATH: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+                notes: "bwrap not found in PATH: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files. Git folders are not kept read-only here.".into(),
                 device_check: None,
             }
         }
@@ -232,7 +236,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
                 filesystem_confined: false,
                 network_isolated: false,
                 verified_on_platform: false,
-                notes: "sandbox-exec not found: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+                notes: "sandbox-exec not found: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files. Git folders are not kept read-only here.".into(),
                 device_check: None,
             }
         }
@@ -246,7 +250,7 @@ fn host_sandbox_tier() -> SandboxTierInfo {
             filesystem_confined: false,
             network_isolated: false,
             verified_on_platform: false,
-            notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+            notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files. Git folders are not kept read-only here.".into(),
             device_check: None,
         }
     }
@@ -1493,7 +1497,23 @@ async fn run_isolated_inner(
             return Err(format!("Not run: {}", bwrap_unusable_message(why)));
         }
     }
-    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &opts.env, home.as_deref()) else {
+    // Git folders and hooks stay read-only for a confined command that may
+    // write in the workspace.
+    let mut env = opts.env.clone();
+    let mut git = GitKept::default();
+    if matches!(tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt) {
+        let (name, value) = git_map::HOOK_INSTALLER_ENV;
+        if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            env.push((name.into(), value.into()));
+        }
+        if *sandbox_mode != SandboxMode::ReadOnly {
+            let (tier, ws, home) = (tier.clone(), workspace_dir.to_path_buf(), home.clone());
+            git = tokio::task::spawn_blocking(move || keep_git_settings(&tier, &ws, home.as_deref()))
+                .await
+                .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
+        }
+    }
+    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git) else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
     // Own process group, so a stop or timeout can end everything the
@@ -1540,10 +1560,20 @@ async fn run_isolated_inner(
         let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
     }
     let ended_early = timed_out || cancelled;
+    let (stdout, mut stderr) = (tail.stdout_bytes(), tail.stderr_bytes());
+    if let Some(map) = git.map.as_ref() {
+        let macos = *tier == SandboxTier::MacosSeatbelt;
+        let notes: String = [map.note_for_output(&stdout, &stderr), git_rules::note_for_output(map, macos, &stdout, &stderr)]
+            .into_iter()
+            .flatten()
+            .map(|n| format!("{n}\n"))
+            .collect();
+        stderr.splice(0..0, notes.into_bytes());
+    }
     Ok(LaunchOutput {
         exit_code: if ended_early { None } else { status.and_then(|s| s.code()) },
-        stdout: tail.stdout_bytes(),
-        stderr: tail.stderr_bytes(),
+        stdout,
+        stderr,
         timed_out,
         cancelled,
     })
@@ -1865,10 +1895,35 @@ pub(crate) fn launch_in_appcontainer_opts(
     })
 }
 
+/// The git folders and hooks one run keeps read-only, in the form its
+/// sandbox takes them. Empty for a run that keeps nothing.
+#[derive(Default)]
+struct GitKept {
+    map: Option<git_map::GitMap>,
+    bwrap: Vec<PathBuf>,
+    seatbelt: String,
+}
+
+/// `Err` means the command is not to be started.
+fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>) -> std::result::Result<GitKept, String> {
+    #[cfg(target_os = "macos")]
+    git_rules::seatbelt_rules_known()?;
+    let map = git_rules::prepare(workspace_dir, home)?;
+    let mut kept = GitKept::default();
+    if *tier == SandboxTier::LinuxBubblewrap {
+        kept.bwrap = git_rules::bwrap_args(&map, workspace_dir)?;
+    } else {
+        kept.seatbelt = git_rules::seatbelt_rules(&map)?;
+    }
+    kept.map = Some(map);
+    Ok(kept)
+}
+
 /// Build an OS-isolated `Command` for the Linux/macOS/fallback tiers.
 /// Returns `None` for tiers that are not launched through `Command`.
 ///
-/// `env` was checked by `validate_run_env`; `home` by `validate_home`.
+/// `env` was checked by `validate_run_env`; `home` by `validate_home`; `git`
+/// comes from `keep_git_settings`.
 fn build_isolated_command(
     tier: &SandboxTier,
     sandbox_mode: &SandboxMode,
@@ -1876,6 +1931,7 @@ fn build_isolated_command(
     parts: &[&str],
     env: &[(String, String)],
     home: Option<&Path>,
+    git: &GitKept,
 ) -> Option<Command> {
     let home_dir: &Path = home.unwrap_or(workspace_dir);
     Some(match tier {
@@ -1913,6 +1969,8 @@ fn build_isolated_command(
                 let flag = if *sandbox_mode == SandboxMode::ReadOnly { "--ro-bind" } else { "--bind" };
                 cmd.args([flag, &h, &h]);
             }
+            // After every other bind, so nothing makes these writable again.
+            cmd.args(&git.bwrap);
             // Caller variables go to the sandboxed command only (bwrap's own
             // environment stays fixed, so nothing can be injected into bwrap).
             for (k, v) in env {
@@ -1973,6 +2031,8 @@ fn build_isolated_command(
                     profile.push_str(&seatbelt_keep_root(&h));
                 }
             }
+            // Last, so that no rule after these allows it again.
+            profile.push_str(&git.seatbelt);
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg(parts[0]).args(&parts[1..]);
             cmd.current_dir(workspace_dir)
@@ -2967,6 +3027,7 @@ mod tests {
     mod head_binding;
     mod os_confinement;
     mod workspace_swap;
+    mod git_rules_unix;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
