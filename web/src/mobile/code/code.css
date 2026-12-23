@@ -169,8 +169,12 @@
 .m-code-btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--m-on-accent);
+  color: var(--m-on-accent, #ffffff);
   font-weight: 600;
+}
+
+[data-theme='dark'] .m-code-btn-primary {
+  color: var(--m-on-accent, #131314);
 }
 
 .m-code-btn-danger {
@@ -276,17 +280,17 @@
   font-weight: 600;
 }
 
-:root[data-shell='mobile'][data-theme='dark'] .m-code-diff-add {
+[data-theme='dark'] .m-code-diff-add {
   background: #122d1d;
   color: #9ae6b4;
 }
 
-:root[data-shell='mobile'][data-theme='dark'] .m-code-diff-del {
+[data-theme='dark'] .m-code-diff-del {
   background: #351618;
   color: #feb2b2;
 }
 
-:root[data-shell='mobile'][data-theme='dark'] .m-code-diff-hunk {
+[data-theme='dark'] .m-code-diff-hunk {
   background: #13243f;
   color: #90cdf4;
 }

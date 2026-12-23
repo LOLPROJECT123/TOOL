@@ -6,6 +6,7 @@ import {
   DIFF_PAGE_SIZE,
   classifyDiffLines,
   diffEmptyState,
+  extractUntrackedFiles,
   findMainWorktreePath,
   formatCount,
   formatPlainLabel,
@@ -64,6 +65,12 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [prItems, setPrItems] = useState<ListState<PrFeedbackItem[]>>({ ...INITIAL_LIST });
   const [checkpoints, setCheckpoints] = useState<ListState<CheckpointItem[]>>({ ...INITIAL_LIST });
 
+  const [worktreeBanner, setWorktreeBanner] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+
+  const worktreesSeqRef = useRef(0);
+  const changesSeqRef = useRef(0);
+  const reviewsSeqRef = useRef(0);
+
   const [diffTarget, setDiffTarget] = useState<WorktreeInfo | null>(null);
   const [diffState, setDiffState] = useState<DiffLoadState>({ status: 'loading' });
   const [diffLimit, setDiffLimit] = useState(DIFF_PAGE_SIZE);
@@ -76,18 +83,22 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [baseRefInput, setBaseRefInput] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const createGenRef = useRef(0);
+  const createOpenRef = useRef(false);
 
   const [deleteTarget, setDeleteTarget] = useState<WorktreeInfo | null>(null);
   const [forceDelete, setForceDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
   const deleteGenRef = useRef(0);
   const deleteTargetIdRef = useRef<string | null>(null);
 
   const loadWorktrees = useCallback(async () => {
+    const seq = ++worktreesSeqRef.current;
     setWorktrees((prev) => ({ loading: true, data: prev.data, error: null }));
     try {
       const raw = await getJson<unknown>('/api/worktrees', 'Could not load worktrees.');
+      if (worktreesSeqRef.current !== seq) return;
       const parsed = parseWorktrees(raw);
       setWorktrees((prev) =>
         parsed.ok
@@ -95,6 +106,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           : { loading: false, data: prev.data, error: parsed.error },
       );
     } catch (e) {
+      if (worktreesSeqRef.current !== seq) return;
       setWorktrees((prev) => ({
         loading: false,
         data: prev.data,
@@ -104,9 +116,11 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   }, []);
 
   const loadChanges = useCallback(async () => {
+    const seq = ++changesSeqRef.current;
     setChanges((prev) => ({ loading: true, data: prev.data, error: null }));
     try {
       const raw = await getJson<unknown>('/api/openspec/changes', 'Could not load changes.');
+      if (changesSeqRef.current !== seq) return;
       const parsed = parseOpenSpecChanges(raw);
       setChanges((prev) =>
         parsed.ok
@@ -114,6 +128,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           : { loading: false, data: prev.data, error: parsed.error },
       );
     } catch (e) {
+      if (changesSeqRef.current !== seq) return;
       setChanges((prev) => ({
         loading: false,
         data: prev.data,
@@ -123,10 +138,12 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   }, []);
 
   const loadReviews = useCallback(async () => {
+    const seq = ++reviewsSeqRef.current;
     setPrItems((prev) => ({ loading: true, data: prev.data, error: null }));
     setCheckpoints((prev) => ({ loading: true, data: prev.data, error: null }));
     const prTask = getJson<unknown>('/api/pr-feedback/items', 'Could not load PR feedback.')
       .then((raw) => {
+        if (reviewsSeqRef.current !== seq) return;
         const parsed = parsePrFeedbackItems(raw);
         setPrItems((prev) =>
           parsed.ok
@@ -134,15 +151,17 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
             : { loading: false, data: prev.data, error: parsed.error },
         );
       })
-      .catch((e) =>
+      .catch((e) => {
+        if (reviewsSeqRef.current !== seq) return;
         setPrItems((prev) => ({
           loading: false,
           data: prev.data,
           error: messageOf(e, 'Could not load PR feedback.'),
-        })),
-      );
+        }));
+      });
     const cpTask = getJson<unknown>('/api/checkpoints', 'Could not load checkpoints.')
       .then((raw) => {
+        if (reviewsSeqRef.current !== seq) return;
         const parsed = parseCheckpoints(raw);
         setCheckpoints((prev) =>
           parsed.ok
@@ -150,22 +169,24 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
             : { loading: false, data: prev.data, error: parsed.error },
         );
       })
-      .catch((e) =>
+      .catch((e) => {
+        if (reviewsSeqRef.current !== seq) return;
         setCheckpoints((prev) => ({
           loading: false,
           data: prev.data,
           error: messageOf(e, 'Could not load checkpoints.'),
-        })),
-      );
+        }));
+      });
     await Promise.all([prTask, cpTask]);
   }, []);
 
   useEffect(() => {
     let active = true;
     if (segment === 'worktrees') {
+      const seq = ++worktreesSeqRef.current;
       getJson<unknown>('/api/worktrees', 'Could not load worktrees.')
         .then((raw) => {
-          if (!active) return;
+          if (!active || worktreesSeqRef.current !== seq) return;
           const parsed = parseWorktrees(raw);
           setWorktrees((prev) =>
             parsed.ok
@@ -174,7 +195,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           );
         })
         .catch((e) => {
-          if (!active) return;
+          if (!active || worktreesSeqRef.current !== seq) return;
           setWorktrees((prev) => ({
             loading: false,
             data: prev.data,
@@ -182,9 +203,10 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           }));
         });
     } else if (segment === 'changes') {
+      const seq = ++changesSeqRef.current;
       getJson<unknown>('/api/openspec/changes', 'Could not load changes.')
         .then((raw) => {
-          if (!active) return;
+          if (!active || changesSeqRef.current !== seq) return;
           const parsed = parseOpenSpecChanges(raw);
           setChanges((prev) =>
             parsed.ok
@@ -193,7 +215,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           );
         })
         .catch((e) => {
-          if (!active) return;
+          if (!active || changesSeqRef.current !== seq) return;
           setChanges((prev) => ({
             loading: false,
             data: prev.data,
@@ -201,9 +223,10 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           }));
         });
     } else {
+      const seq = ++reviewsSeqRef.current;
       getJson<unknown>('/api/pr-feedback/items', 'Could not load PR feedback.')
         .then((raw) => {
-          if (!active) return;
+          if (!active || reviewsSeqRef.current !== seq) return;
           const parsed = parsePrFeedbackItems(raw);
           setPrItems((prev) =>
             parsed.ok
@@ -212,7 +235,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           );
         })
         .catch((e) => {
-          if (!active) return;
+          if (!active || reviewsSeqRef.current !== seq) return;
           setPrItems((prev) => ({
             loading: false,
             data: prev.data,
@@ -222,7 +245,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
 
       getJson<unknown>('/api/checkpoints', 'Could not load checkpoints.')
         .then((raw) => {
-          if (!active) return;
+          if (!active || reviewsSeqRef.current !== seq) return;
           const parsed = parseCheckpoints(raw);
           setCheckpoints((prev) =>
             parsed.ok
@@ -231,7 +254,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
           );
         })
         .catch((e) => {
-          if (!active) return;
+          if (!active || reviewsSeqRef.current !== seq) return;
           setCheckpoints((prev) => ({
             loading: false,
             data: prev.data,
@@ -288,11 +311,20 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   }, []);
 
   const openCreate = () => {
+    createGenRef.current += 1;
+    createOpenRef.current = true;
     setTaskInput('');
     setBaseRefInput('');
     setCreateError(null);
+    setCreating(false);
     setCreateOpen(true);
   };
+
+  const closeCreate = useCallback(() => {
+    createGenRef.current += 1;
+    createOpenRef.current = false;
+    setCreateOpen(false);
+  }, []);
 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
@@ -309,17 +341,35 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       return;
     }
 
+    const gen = createGenRef.current;
+    const targetName = taskCheck.value;
     setCreating(true);
+    let succeeded = false;
     try {
-      const payload: { task_id: string; base_ref?: string } = { task_id: taskCheck.value };
+      const payload: { task_id: string; base_ref?: string } = { task_id: targetName };
       if (baseCheck.value) payload.base_ref = baseCheck.value;
       await getJson<unknown>('/api/worktrees', 'Could not create worktree.', postJson(payload, 'POST'));
-      setCreateOpen(false);
-      await loadWorktrees();
+      succeeded = true;
     } catch (e) {
-      setCreateError(messageOf(e, 'Could not create worktree.'));
+      const msg = messageOf(e, 'Could not create worktree.');
+      if (createGenRef.current === gen && createOpenRef.current) {
+        setCreateError(msg);
+      } else {
+        setWorktreeBanner({ kind: 'error', text: `Could not create ${targetName}: ${msg}` });
+      }
     } finally {
-      setCreating(false);
+      if (createGenRef.current === gen) {
+        setCreating(false);
+      }
+    }
+
+    if (succeeded) {
+      if (createGenRef.current === gen && createOpenRef.current) {
+        createOpenRef.current = false;
+        setCreateOpen(false);
+      }
+      setWorktreeBanner({ kind: 'info', text: `Created worktree ${targetName}.` });
+      await loadWorktrees();
     }
   };
 
@@ -330,36 +380,63 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     setDeleteTarget(wt);
     setForceDelete(false);
     setDeleteError(null);
+    setDeletingIds((prev) => {
+      if (!prev[wt.task_id]) return prev;
+      const next = { ...prev };
+      delete next[wt.task_id];
+      return next;
+    });
   };
 
   const closeDelete = useCallback(() => {
-    if (deleting) return;
     deleteGenRef.current += 1;
     deleteTargetIdRef.current = null;
     setDeleteTarget(null);
-  }, [deleting]);
+  }, []);
 
   const handleDelete = async () => {
     if (!deleteTarget) return;
-    const targetId = deleteTarget.task_id;
+    const target = deleteTarget;
+    const targetId = target.task_id;
     const gen = deleteGenRef.current;
+    const useForce = forceDelete;
     setDeleteError(null);
-    setDeleting(true);
+    setDeletingIds((prev) => ({ ...prev, [targetId]: true }));
+    let succeeded = false;
     try {
       const encoded = encodeURIComponent(targetId);
-      const query = forceDelete ? '?force=true' : '';
+      const query = useForce ? '?force=true' : '';
       await getJson<unknown>(`/api/worktrees/${encoded}${query}`, 'Could not delete worktree.', { method: 'DELETE' });
-      if (!isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) return;
-      deleteTargetIdRef.current = null;
-      setDeleteTarget(null);
-      await loadWorktrees();
+      succeeded = true;
     } catch (e) {
-      if (!isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) return;
-      setDeleteError(messageOf(e, 'Could not delete worktree.'));
-    } finally {
-      if (deleteGenRef.current === gen) {
-        setDeleting(false);
+      const msg = messageOf(e, 'Could not delete worktree.');
+      if (isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) {
+        setDeleteError(msg);
+        if (!shouldShowForceDelete(target, msg)) {
+          setForceDelete(false);
+        }
+      } else {
+        setWorktreeBanner({ kind: 'error', text: `Could not delete ${targetId}: ${msg}` });
       }
+    } finally {
+      setDeletingIds((prev) => {
+        if (!prev[targetId]) return prev;
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
+    }
+
+    if (succeeded) {
+      if (isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) {
+        deleteTargetIdRef.current = null;
+        setDeleteTarget(null);
+      }
+      setWorktreeBanner({
+        kind: 'info',
+        text: useForce ? `Removed ${targetId} and its branch.` : `Removed ${targetId}. The branch was kept.`,
+      });
+      await loadWorktrees();
     }
   };
 
@@ -374,6 +451,8 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const visibleDiffLines = allDiffLines.slice(0, diffLimit);
   const remainingDiffLines = Math.max(0, allDiffLines.length - visibleDiffLines.length);
   const emptyDiffKind = diffState.status === 'ready' ? diffEmptyState(diffState.data) : 'empty';
+  const untrackedFiles = diffState.status === 'ready' ? extractUntrackedFiles(diffState.data.changed_files) : [];
+  const isDeletingCurrent = deleteTarget ? Boolean(deletingIds[deleteTarget.task_id]) : false;
 
   return (
     <div className="m-code">
@@ -405,6 +484,14 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
 
       {segment === 'worktrees' && (
         <>
+          {worktreeBanner && (
+            <p
+              className={worktreeBanner.kind === 'error' ? 'm-problem' : 'm-code-notice'}
+              role={worktreeBanner.kind === 'error' ? 'alert' : 'status'}
+            >
+              {worktreeBanner.text}
+            </p>
+          )}
           {worktrees.loading && !worktrees.data && <p className="m-note">Loading worktrees…</p>}
           {worktrees.error && (
             <p className={worktrees.data ? 'm-code-stale' : 'm-problem'} role="alert">
@@ -608,10 +695,20 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                 {diffState.data.stat.trim() && (
                   <pre className="m-code-diff-stat">{revealHiddenChars(diffState.data.stat)}</pre>
                 )}
+                {untrackedFiles.length > 0 && (
+                  <div className="m-code-card">
+                    <p className="m-code-notice">New file, contents not shown</p>
+                    <ul className="m-code-files">
+                      {untrackedFiles.map((file) => (
+                        <li key={file}>{revealHiddenChars(file)}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {emptyDiffKind === 'empty' && (
                   <p className="m-code-empty">No uncommitted changes in this worktree.</p>
                 )}
-                {emptyDiffKind === 'untracked-only' && (
+                {emptyDiffKind === 'untracked-only' && untrackedFiles.length === 0 && (
                   <div className="m-code-card">
                     <p className="m-code-notice">
                       Changed files exist, but the contents of new files are not shown in this diff.
@@ -655,7 +752,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       )}
 
       {createOpen && (
-        <Sheet title="New worktree" onClose={() => setCreateOpen(false)}>
+        <Sheet title="New worktree" onClose={closeCreate}>
           <div className="m-scroll">
             <form className="m-code-form" onSubmit={(e) => void handleCreate(e)}>
               <div className="m-code-field">
@@ -699,8 +796,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                 <button
                   type="button"
                   className="m-code-btn"
-                  disabled={creating}
-                  onClick={() => setCreateOpen(false)}
+                  onClick={closeCreate}
                 >
                   Cancel
                 </button>
@@ -726,7 +822,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                 <input
                   type="checkbox"
                   checked={forceDelete}
-                  disabled={deleting}
+                  disabled={isDeletingCurrent}
                   onChange={(e) => setForceDelete(e.target.checked)}
                 />
                 <span>
@@ -743,15 +839,14 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
               <button
                 type="button"
                 className="m-code-btn m-code-btn-danger"
-                disabled={deleting}
+                disabled={isDeletingCurrent}
                 onClick={() => void handleDelete()}
               >
-                {deleting ? 'Deleting…' : 'Delete worktree'}
+                {isDeletingCurrent ? 'Deleting…' : 'Delete worktree'}
               </button>
               <button
                 type="button"
                 className="m-code-btn"
-                disabled={deleting}
                 onClick={closeDelete}
               >
                 Cancel

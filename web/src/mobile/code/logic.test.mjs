@@ -4,6 +4,7 @@ import {
   classifyDiffLine,
   classifyDiffLines,
   diffEmptyState,
+  extractUntrackedFiles,
   findMainWorktreePath,
   formatCount,
   formatPlainLabel,
@@ -71,6 +72,9 @@ test('isManagedWorktree allows only <main>/.harness-worktrees/<task_id> across s
   const winMain = 'C:\\Users\\me\\repo\\';
   const winChild = { task_id: 'wt-win', path: 'C:\\Users\\me\\repo\\.harness-worktrees\\wt-win', branch: 'harness/wt-win', head: 'abc', dirty_files: 0, is_main: false };
   assert.equal(isManagedWorktree(winChild, winMain), true);
+
+  const winMixedChild = { task_id: 't1', path: 'c:/repo/.harness-worktrees/t1', branch: 'harness/t1', head: 'abc', dirty_files: 0, is_main: false };
+  assert.equal(isManagedWorktree(winMixedChild, 'C:/Repo'), true);
 });
 
 test('isAgentWorktree identifies agent-prefixed copies', () => {
@@ -94,6 +98,19 @@ test('worktreeStatusBadge says Not counted instead of Clean when notice reports 
   assert.deepEqual(worktreeStatusBadge({ ...uncounted, notice: undefined, dirty_files: 2 }), { text: '2 changes', warn: true });
 });
 
+test('extractUntrackedFiles pulls ?? entries even alongside tracked modified files', () => {
+  const mixed = [
+    ' M src/app.ts',
+    'M  src/index.ts',
+    '?? src/new-file.ts',
+    'D  src/old.ts',
+    '?? docs/notes.md',
+  ];
+  assert.deepEqual(extractUntrackedFiles(mixed), ['src/new-file.ts', 'docs/notes.md']);
+  assert.deepEqual(extractUntrackedFiles([' M src/app.ts']), []);
+  assert.deepEqual(extractUntrackedFiles([]), []);
+});
+
 test('diffEmptyState distinguishes empty, untracked-only, and non-empty diffs', () => {
   assert.equal(diffEmptyState({ task_id: 'a', path: 'p', stat: '', diff: '', changed_files: [] }), 'empty');
   assert.equal(diffEmptyState({ task_id: 'a', path: 'p', stat: '', diff: '   \n', changed_files: ['new-file.ts'] }), 'untracked-only');
@@ -107,20 +124,29 @@ test('isCurrentRequest rejects stale generations or mismatched ids', () => {
   assert.equal(isCurrentRequest(null, 'wt-1', 3, 3), false);
 });
 
-test('shouldShowForceDelete enables force when dirty, uncounted, or git refused', () => {
+test('shouldShowForceDelete enables force only for modified/untracked files, never locked worktrees', () => {
   const clean = { task_id: 'wt-1', path: '', branch: '', head: '', dirty_files: 0, is_main: false };
   assert.equal(shouldShowForceDelete(clean, null), false);
-  assert.equal(shouldShowForceDelete(clean, 'branch not fully merged'), true);
+  assert.equal(shouldShowForceDelete(clean, 'contains modified or untracked files'), true);
+  assert.equal(shouldShowForceDelete({ ...clean, dirty_files: 2 }, 'is locked with git worktree lock'), false);
+  assert.equal(shouldShowForceDelete(clean, 'is locked with git worktree lock'), false);
   assert.equal(shouldShowForceDelete({ ...clean, dirty_files: 2 }, null), true);
   assert.equal(shouldShowForceDelete({ ...clean, notice: 'Changed files were not counted: oops' }, null), true);
+  assert.equal(shouldShowForceDelete(clean, 'some other refusal'), false);
 });
 
-test('revealHiddenChars makes control, zero-width, and bidi characters visible', () => {
+test('revealHiddenChars makes control, C1, soft hyphen, zero-width, tag, and bidi characters visible', () => {
   assert.equal(revealHiddenChars('safe text'), 'safe text');
   assert.equal(revealHiddenChars('a\u202Eb'), 'a⟨U+202E⟩b');
   assert.equal(revealHiddenChars('a\u200Bb'), 'a⟨U+200B⟩b');
   assert.equal(revealHiddenChars('a\u0007b'), 'a⟨U+0007⟩b');
   assert.equal(revealHiddenChars('a\u2066b\u2069c'), 'a⟨U+2066⟩b⟨U+2069⟩c');
+  assert.equal(revealHiddenChars('a\u00ADb'), 'a⟨U+00AD⟩b');
+  assert.equal(revealHiddenChars('a\u{E0001}b'), 'a⟨U+E0001⟩b');
+  assert.equal(revealHiddenChars('a\u{E007F}b'), 'a⟨U+E007F⟩b');
+  assert.equal(revealHiddenChars('a\u2028b\u2029c'), 'a⟨U+2028⟩b⟨U+2029⟩c');
+  assert.equal(revealHiddenChars('a\u2061b\u2064c'), 'a⟨U+2061⟩b⟨U+2064⟩c');
+  assert.equal(revealHiddenChars('a\u0080b\u009Fc'), 'a⟨U+0080⟩b⟨U+009F⟩c');
 });
 
 test('formatPlainLabel turns internal enum names into plain words', () => {
