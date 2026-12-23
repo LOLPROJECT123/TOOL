@@ -76,6 +76,20 @@ export interface BtwItem {
   saved?: boolean;
   save_note?: string | null;
   ephemeral?: boolean;
+  cut_off?: boolean;
+}
+
+export interface SideQuestionItem extends BtwItem {
+  /** The excerpt actually sent with this question, if any. */
+  quote?: QuoteItem | null;
+  /** True when the excerpt had to be shortened to fit the length limit. */
+  quoteShortened?: boolean;
+}
+
+export interface BtwQuestionResult {
+  question: string;
+  quoteShortened: boolean;
+  quoteOmitted: boolean;
 }
 
 export interface BtwModel {

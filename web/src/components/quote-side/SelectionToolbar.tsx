@@ -37,6 +37,20 @@ function parseAuthor(raw: string | undefined): QuoteAuthor {
   return 'assistant';
 }
 
+function isCoarsePointer(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(pointer: coarse)').matches;
+}
+
+function isRectVisibleIn(rect: DOMRect, bounds: { top: number; bottom: number; left: number; right: number }): boolean {
+  return (
+    rect.bottom > bounds.top &&
+    rect.top < bounds.bottom &&
+    rect.right > bounds.left &&
+    rect.left < bounds.right
+  );
+}
+
 function readSelectionSnapshot(container: HTMLElement): SelectionSnapshot | null {
   if (isEditableElement(document.activeElement)) return null;
 
@@ -57,6 +71,17 @@ function readSelectionSnapshot(container: HTMLElement): SelectionSnapshot | null
 
   const rect = range.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) return null;
+
+  const viewportBounds = {
+    top: 0,
+    left: 0,
+    right: window.innerWidth,
+    bottom: window.innerHeight,
+  };
+  const containerRect = container.getBoundingClientRect();
+  if (!isRectVisibleIn(rect, viewportBounds) || !isRectVisibleIn(rect, containerRect)) {
+    return null;
+  }
 
   const messageId = startMsg.dataset.messageId?.trim() ?? '';
   if (!messageId) return null;
@@ -95,11 +120,22 @@ export function useMessageSelection(
   { onQuote, onSideQuestion, disabled = false }: UseMessageSelectionOptions,
 ) {
   const [selection, setSelection] = useState<SelectionSnapshot | null>(null);
+  const [prevDisabled, setPrevDisabled] = useState(disabled);
   const selectionRef = useRef<SelectionSnapshot | null>(null);
   const dismissedSigRef = useRef<string | null>(null);
 
+  if (prevDisabled !== disabled) {
+    setPrevDisabled(disabled);
+    if (disabled) {
+      setSelection(null);
+    }
+  }
+
   useEffect(() => {
     selectionRef.current = disabled ? null : selection;
+    if (disabled) {
+      dismissedSigRef.current = null;
+    }
   }, [disabled, selection]);
 
   const clearSelection = useCallback(() => {
@@ -214,6 +250,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
   });
 
   const mac = isMacPlatform();
+  const coarsePointer = isCoarsePointer();
   const quoteShortcut = mac ? '⌘L' : 'Ctrl+L';
   const sideShortcut = mac ? '⌘E' : 'Ctrl+E';
 
@@ -225,12 +262,19 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         ? { width: measured.width, height: measured.height }
         : DEFAULT_TOOLBAR_SIZE;
     setPosition(
-      clampToolbarPosition(selection.rect, size, {
-        width: window.innerWidth,
-        height: window.innerHeight,
-      }),
+      clampToolbarPosition(
+        selection.rect,
+        size,
+        {
+          width: window.innerWidth,
+          height: window.innerHeight,
+        },
+        undefined,
+        undefined,
+        coarsePointer,
+      ),
     );
-  }, [selection]);
+  }, [selection, coarsePointer]);
 
   if (!selection) return null;
 
@@ -265,7 +309,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         ref={quoteBtnRef}
         type="button"
         className="qs-toolbar-btn"
-        aria-label={`Quote selection (${quoteShortcut})`}
+        aria-label={coarsePointer ? 'Quote selection' : `Quote selection (${quoteShortcut})`}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
           onQuote(selection);
@@ -273,13 +317,17 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         }}
       >
         <span>Quote</span>
-        <kbd className="qs-kbd">{quoteShortcut}</kbd>
+        {!coarsePointer && <kbd className="qs-kbd">{quoteShortcut}</kbd>}
       </button>
       <button
         ref={sideBtnRef}
         type="button"
         className="qs-toolbar-btn"
-        aria-label={`Side Question about selection (${sideShortcut})`}
+        aria-label={
+          coarsePointer
+            ? 'Side Question about selection'
+            : `Side Question about selection (${sideShortcut})`
+        }
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
           onSideQuestion(selection);
@@ -287,7 +335,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         }}
       >
         <span>Side Question</span>
-        <kbd className="qs-kbd">{sideShortcut}</kbd>
+        {!coarsePointer && <kbd className="qs-kbd">{sideShortcut}</kbd>}
       </button>
     </div>
   );
@@ -301,6 +349,10 @@ export interface UseMessageLongPressOptions {
 /**
  * Reuses `useLongPress` so mobile press-and-hold (or context menu) opens the
  * accessible Quote / Side Question sheet for a message.
+ *
+ * Important: Do NOT attach this directly to selectable message text nodes, or
+ * press-and-hold will interfere with native OS text selection. Attach it to a
+ * message header/meta bar instead.
  */
 // oxlint-disable-next-line react/only-export-components
 export function useMessageLongPress(
