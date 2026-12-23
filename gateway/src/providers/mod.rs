@@ -305,7 +305,9 @@ impl SecretVault {
         }
     }
 
-    pub fn get_key(&self, provider: &str) -> Option<String> {
+    /// The key the owner stored (in memory or the keychain), never one from
+    /// the environment.
+    pub fn stored_key(&self, provider: &str) -> Option<String> {
         if let Some(k) = self.keys.read().unwrap().get(provider).cloned() {
             return Some(k);
         }
@@ -314,6 +316,13 @@ impl SecretVault {
                 self.keys.write().unwrap().insert(provider.to_string(), k.clone());
                 return Some(k);
             }
+        }
+        None
+    }
+
+    pub fn get_key(&self, provider: &str) -> Option<String> {
+        if let Some(k) = self.stored_key(provider) {
+            return Some(k);
         }
         match provider {
             "claude" => std::env::var("ANTHROPIC_API_KEY").ok(),
@@ -2254,6 +2263,33 @@ mod security_tests {
         let v = SecretVault::with_backend(Arc::new(keychain::MemoryFallbackKeychain::default()));
         v.set_key(provider, key.into());
         v
+    }
+
+    /// Runs itself again with and without the variable, so no other test sees it.
+    #[test]
+    fn stored_key_never_reads_the_environment_and_get_key_still_does() {
+        const NAME: &str = "providers::security_tests::stored_key_never_reads_the_environment_and_get_key_still_does";
+        const VAR: &str = "DEEPSEEK_API_KEY";
+        if let Ok(mode) = std::env::var("HARNESS_TEST_STORED_KEY") {
+            let v = SecretVault::with_backend(Arc::new(keychain::MemoryFallbackKeychain::default()));
+            let from_env = (mode == "set").then(|| "sk-test-from-env".to_string());
+            assert_eq!(v.stored_key("deepseek"), None);
+            assert_eq!(v.get_key("deepseek"), from_env);
+            v.set_key("deepseek", "sk-test-stored".into());
+            assert_eq!(v.stored_key("deepseek").as_deref(), Some("sk-test-stored"));
+            assert_eq!(v.get_key("deepseek").as_deref(), Some("sk-test-stored"));
+            return;
+        }
+        for mode in ["set", "unset"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", NAME]).env("HARNESS_TEST_STORED_KEY", mode).env_remove(VAR);
+            if mode == "set" {
+                child.env(VAR, "sk-test-from-env");
+            }
+            let out = child.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success() && text.contains("1 passed"), "{mode}: {text}");
+        }
     }
 
     async fn gen_compat(endpoint: String, vault: &SecretVault) -> Result<GenerationResponse> {
