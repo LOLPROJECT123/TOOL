@@ -324,6 +324,51 @@ pub fn is_run_name(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: Psid,
+    attributes: u32,
+}
+
+/// The launch's security capabilities: the container's own SID and at most
+/// one capability.
+fn security_capabilities(container: Psid, capability: Option<&mut SidAndAttributes>) -> SecurityCapabilities {
+    let count = u32::from(capability.is_some());
+    SecurityCapabilities {
+        app_container_sid: container,
+        capabilities: capability.map_or(ptr::null_mut(), |c| c as *mut SidAndAttributes as *mut c_void),
+        capability_count: count,
+        reserved: 0,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: give this thread's launches this capability.
+    pub(super) static TEST_CAPABILITY: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: set for a whole test process to run it with our capability.
+#[cfg(test)]
+pub(super) const TEST_CAPABILITY_ENV: &str = "HARNESS_TEST_DEVICE_CAPABILITY";
+
+/// The capability SID (binary) a launch gets: none. Only test builds can
+/// choose one.
+fn launch_capability() -> Option<Vec<u32>> {
+    #[cfg(test)]
+    {
+        if std::env::var_os(TEST_CAPABILITY_ENV).is_some() {
+            eprintln!("DEVICE_PROOF g launch with the capability");
+            return super::device_setup::sid_words(super::device_setup::CAPABILITY_SID);
+        }
+        TEST_CAPABILITY.with(|c| c.borrow().clone())
+    }
+    #[cfg(not(test))]
+    None
+}
+
 /// An AppContainer SID (and the profile name it is derived from).
 /// Dropping it frees the SID only; profile deletion is explicit.
 pub struct AppContainer {
@@ -769,7 +814,7 @@ impl AppContainer {
         SetHandleInformation(err_r.0, HANDLE_FLAG_INHERIT, 0);
 
         // Attribute list: AppContainer security capabilities (no
-        // capabilities at all) + an explicit inherit list so the child gets
+        // capabilities outside tests) + an explicit inherit list so the child gets
         // only its three std handles, not every inheritable gateway handle.
         let mut size: usize = 0;
         InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size);
@@ -789,12 +834,9 @@ impl AppContainer {
         }
         let _attr_guard = AttrListGuard(attr_list);
 
-        let caps = SecurityCapabilities {
-            app_container_sid: self.sid,
-            capabilities: ptr::null_mut(),
-            capability_count: 0,
-            reserved: 0,
-        };
+        let mut capability = launch_capability();
+        let mut entry = capability.as_mut().map(|s| SidAndAttributes { sid: s.as_mut_ptr() as Psid, attributes: SE_GROUP_ENABLED });
+        let caps = security_capabilities(self.sid, entry.as_mut());
         if UpdateProcThreadAttribute(
             attr_list,
             0,
@@ -2378,6 +2420,15 @@ mod tests {
         assert!(err.contains("null DACL"), "{}", err);
         assert!(!f.ws.join("x").exists());
         assert!(!profile_exists(&p));
+    }
+
+    #[test]
+    fn ordinary_launches_have_zero_capabilities() {
+        assert!(launch_capability().is_none());
+        let none = security_capabilities(ptr::null_mut(), None);
+        assert!(none.capability_count == 0 && none.capabilities.is_null());
+        let mut one = SidAndAttributes { sid: ptr::null_mut(), attributes: SE_GROUP_ENABLED };
+        assert_eq!(security_capabilities(ptr::null_mut(), Some(&mut one)).capability_count, 1);
     }
 
     #[test]

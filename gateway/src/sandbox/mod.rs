@@ -1,4 +1,5 @@
 pub mod device_probe;
+mod device_setup;
 pub mod lifecycle;
 
 use crate::db::{ApprovalOutcome, Database};
