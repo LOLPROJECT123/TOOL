@@ -59,8 +59,6 @@ Such a model is never chosen automatically and never loaded while you type. You
 can choose, pin and load it yourself. Privacy, sandbox, approval and network
 rules are the same as for any model. This is not a file check result, and a
 model that says nothing about it in its name or header is not recognised.
-Letters that only look like these, or words broken up by invisible characters,
-are not matched.
 
 A new chat does not start with such a model. It starts with the first model on
 this computer, in the hardware scan's order, that is not one of them. If there

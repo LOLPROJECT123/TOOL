@@ -5,7 +5,8 @@
 //!   closes, which the system does when TOOL's process goes away.
 //! * Unix: the server runs under a small `sh` watcher in its own process
 //!   group. The watcher reads a pipe only TOOL holds; when the pipe closes it
-//!   kills the group.
+//!   kills the group. TOOL also closes it once it has waited for the watcher,
+//!   so what a server left behind does not stay.
 
 use std::io::Read;
 use std::path::Path;
@@ -161,13 +162,29 @@ impl Process {
         if self.ended {
             return false;
         }
-        let running = matches!(self.child.try_wait(), Ok(None));
-        // Nothing left to signal, ever: the id may be used again.
+        let status = self.child.try_wait();
+        let running = matches!(status, Ok(None));
         #[cfg(unix)]
-        if !running && !self.group_exists() {
-            self.ended = true;
+        if !running {
+            let left = self.group_exists();
+            if matches!(status, Ok(Some(_))) {
+                self.release_helper();
+            }
+            // Nothing left to signal, ever: the id may be used again.
+            if !left {
+                self.ended = true;
+            }
         }
         running
+    }
+
+    /// The watcher leaves a helper in the group that waits for TOOL's pipe to
+    /// close and then ends the group. Closing it makes the helper end what is
+    /// left, without TOOL signalling an id. Only for a watcher that `try_wait`
+    /// has reported as ended.
+    #[cfg(unix)]
+    fn release_helper(&mut self) {
+        drop(self.child.stdin.take());
     }
 
     /// Is anything left in the server's process group? Its id is the watcher's
@@ -187,8 +204,14 @@ impl Process {
             return true;
         }
         let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+        // Look first, then close the pipe: what closing it ends is seen at a
+        // later call, however fast the helper is.
         #[cfg(unix)]
-        let reaped = reaped && !self.group_exists();
+        let reaped = reaped && {
+            let left = self.group_exists();
+            self.release_helper();
+            !left
+        };
         #[cfg(test)]
         let reaped = reaped && !self.members_left;
         self.ended = reaped;
@@ -211,28 +234,52 @@ impl Process {
         if self.ended || self.all_gone() {
             return true;
         }
-        #[cfg(test)]
-        {
-            self.signals += 1;
-        }
+        let deadline = Instant::now() + limit;
         #[cfg(windows)]
-        self.job.terminate();
+        self.signal();
+        // Until the watcher is waited for, the id is still ours. After that,
+        // closing the pipe (`all_gone` did) is what ends the group.
         #[cfg(unix)]
-        if self.group_exists() {
-            // SAFETY: killpg only sends a signal. The group has not been seen
-            // empty (`ended` is false) and was there a moment ago. After the
-            // watcher was waited for, that does not prove the id is still ours.
-            unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
+        let mut unsignalled = matches!(self.child.try_wait(), Ok(Some(_)));
+        #[cfg(unix)]
+        if !unsignalled {
+            self.signal();
         }
         let _ = self.child.kill();
-        let deadline = Instant::now() + limit;
         while !self.all_gone() {
+            // Every look until close to the limit still saw the group.
+            #[cfg(unix)]
+            if unsignalled && Instant::now() + limit / 5 >= deadline {
+                unsignalled = false;
+                self.signal();
+            }
             if Instant::now() >= deadline {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    fn signal(&mut self) {
+        #[cfg(windows)]
+        self.job.terminate();
+        #[cfg(unix)]
+        {
+            if !self.group_exists() {
+                return;
+            }
+            // SAFETY: killpg only sends a signal. The group has not been seen
+            // empty (`ended` is false) and was there a moment ago. While the
+            // watcher has not been waited for, the id is ours. Afterwards this
+            // is only the last resort of `end`, for a group that stayed although
+            // its pipe was closed.
+            unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        #[cfg(test)]
+        {
+            self.signals += 1;
+        }
     }
 }
 

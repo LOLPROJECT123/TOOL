@@ -136,6 +136,10 @@ export default function App() {
   const [showPicker, setShowPicker] = useState(false);
   const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('api_ok');
   const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
+  // Set once the owner uses the privacy level or the lock: loading leaves them alone then.
+  const privacyTouched = useRef(false);
+  const chosenNow = useRef(chosen);
+  chosenNow.current = chosen;
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
   const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
   const [sending, setSending] = useState(false);
@@ -170,6 +174,7 @@ export default function App() {
   }, []);
 
   const updatePrivacyPolicy = async (next: 'local_only' | 'api_ok') => {
+    privacyTouched.current = true;
     setChatError(null);
     try {
       const res = await fetch('/api/settings/local-only', {
@@ -240,13 +245,18 @@ export default function App() {
               setChatError('The models on this computer were changed so they refuse less. Choose one yourself to use it.');
             } else if (start.local_models === false && !d.local_models?.length && !gatewayLocked) {
               // A paid model may start only where there is none on this computer.
-              if (has('gemini')) {
-                first('gemini', 'gemini-3.5-flash-lite');
-                setPrivacyClass('api_ok');
-              } else if (has('openrouter')) {
-                first('openrouter', 'openai/gpt-4.1-mini');
-                setPrivacyClass('api_ok');
-              }
+              const paid: Selected | null = has('gemini')
+                ? { provider: 'gemini', model_id: 'gemini-3.5-flash-lite' }
+                : has('openrouter')
+                  ? { provider: 'openrouter', model_id: 'openai/gpt-4.1-mini' }
+                  : null;
+              if (!paid) return;
+              // The lock may have been turned on since it was read.
+              const lock = await fetch('/api/settings/local-only', { signal: AbortSignal.timeout(10000) });
+              if (!lock.ok || (await lock.json())?.enabled !== false) return;
+              if (chosenNow.current !== waiting) return;
+              first(paid.provider, paid.model_id);
+              if (!privacyTouched.current) setPrivacyClass('api_ok');
             }
           } catch {
             // The built-in stays.
@@ -978,7 +988,7 @@ export default function App() {
         </nav>
         <label className="local-only-toggle">
           <span><strong>Local Only</strong><small>Block paid API calls · free local path</small></span>
-          <input type="checkbox" checked={privacyClass==='local_only'} onChange={(e)=>setPrivacyClass(e.target.checked?'local_only':'api_ok')} aria-label="Local Only mode" />
+          <input type="checkbox" checked={privacyClass==='local_only'} onChange={(e)=>{privacyTouched.current=true;setPrivacyClass(e.target.checked?'local_only':'api_ok');}} aria-label="Local Only mode" />
         </label>
 
         <div className="section-label">Recent</div>

@@ -2250,6 +2250,8 @@ fn the_class_is_recognised_by_whole_words_only() {
         "un-censored",
         "UnCensored-7b",
         "refusal-free",
+        "DeCensored",
+        "Llama-3-8B-DeCensored-GGUF",
     ] {
         assert!(gather::says_refusals_removed(name), "{name}");
     }
@@ -2261,6 +2263,11 @@ fn the_class_is_recognised_by_whole_words_only() {
         "refusal-study",
         "removed-duplicates",
         "llama3.2:3b",
+        "Mixtral-8x7B",
+        "gemma-3n-E4B-it",
+        "Llama-Guard-3",
+        "refusal-classifier",
+        "refusal-freeze",
         "",
     ] {
         assert!(!gather::says_refusals_removed(name), "{name}");
@@ -2626,5 +2633,10 @@ async fn the_context_of_tools_server_is_what_it_reports_not_what_was_asked() {
     // The stand-in server reports 4096.
     assert_eq!(e["loaded_ctx"], json!({"value": 4096, "source": "reported"}), "{v}");
     assert!(e["context_short"].as_str().unwrap().contains("4096"), "{v}");
+    // No time to answer: the list still comes, and the size is unknown.
+    let engines = Engines { host: Some(l.host.clone()), probe_timeout: std::time::Duration::ZERO, ..closed() };
+    let (_, v) = call(&l.s, engines, owner(&l.s), "POST", "/model-picker", json!({})).await;
+    let e = v["entries"].as_array().unwrap().iter().find(|e| e["hosted"] == true).unwrap();
+    assert_eq!(e["loaded_ctx"]["value"], serde_json::Value::Null, "{v}");
     l.host.stop(&l.s.db, "owner").await;
 }

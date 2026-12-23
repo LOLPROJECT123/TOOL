@@ -48,7 +48,8 @@ const MAX_TAGS: u64 = 64;
 /// Does this name say the model was changed to refuse less? Whole words only.
 pub fn says_refusals_removed(text: &str) -> bool {
     // Joined words are split where a capital follows a small letter or a
-    // digit: "QwenAbliterated", "Llama3Uncensored", "abliteratedQ4".
+    // digit: "QwenAbliterated", "Llama3Uncensored", "abliteratedQ4". The text
+    // is also read unsplit, for a word written "DeCensored".
     let mut split = String::with_capacity(text.len() + 8);
     let mut before = ' ';
     for c in text.chars() {
@@ -58,7 +59,10 @@ pub fn says_refusals_removed(text: &str) -> bool {
         split.push(c);
         before = c;
     }
-    let lower = split.to_ascii_lowercase();
+    said_in(&split.to_ascii_lowercase()) || said_in(&text.to_ascii_lowercase())
+}
+
+fn said_in(lower: &str) -> bool {
     // A version number may be written against the word: "abliterated-v2", "uncensored2".
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1175,7 +1179,10 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
     if let Some((run, file)) = run.as_ref().zip(hosted_file) {
         let seen = facts.get(file).cloned().unwrap_or_default();
         // What the server says it loaded, not what TOOL asked for.
-        let context = crate::engine_host::handle(engines.host.as_ref()).status().await.metrics.context_per_slot;
+        // The status asks the server: it gets the same limit as the other probes.
+        let host = crate::engine_host::handle(engines.host.as_ref());
+        let status = tokio::time::timeout(engines.probe_timeout, host.status()).await;
+        let context = status.ok().and_then(|s| s.metrics.context_per_slot);
         add_hosted(&mut entries, &seen, file, &hw, run, context, context_needed);
     }
 
