@@ -166,15 +166,14 @@ export default function App() {
     const timer = window.setTimeout(() => setSendHeld(0), 1000);
     return () => window.clearTimeout(timer);
   }, [sendHeld]);
-  // Stop takes its focus with it when a reply ends: the message box gets it.
+  // Stop takes its focus with it when a reply ends. The frame round the message
+  // box gets it, so an Enter meant for Stop does not send the draft.
   const stopFocused = useRef(false);
   useLayoutEffect(() => {
     if (sending || !stopFocused.current) return;
     stopFocused.current = false;
     if (document.activeElement && document.activeElement !== document.body) return;
-    // On a touch screen the frame round the box, so no keyboard opens.
-    const touch = window.matchMedia('(pointer: coarse)').matches;
-    document.querySelector<HTMLElement>(touch ? '.composer-box' : '#chat-composer')?.focus();
+    document.querySelector<HTMLElement>('.composer-box')?.focus();
   }, [sending]);
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [streamMetrics, setStreamMetrics] = useState<{
@@ -192,6 +191,8 @@ export default function App() {
   const [chatError, setChatError] = useState<string | null>(null);
   // An error that stays until the owner types, sends or closes it.
   const keptError = useRef<string | null>(null);
+  // The chat a kept error is about, while its words do not name it.
+  const keptChat = useRef<string | null>(null);
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
   // Side question panel (#110): the chat it was opened for and its first question.
   const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
@@ -880,7 +881,10 @@ export default function App() {
             const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
             // Not queued (a full queue, say): the words go back in the box.
             if (problem && typed !== undefined) putBack(typed);
-            if (problem) setChatError((keptError.current = about(sid, problem)));
+            if (problem) {
+              keptChat.current = activeSessionRef.current === sid ? sid : null;
+              setChatError((keptError.current = about(sid, problem)));
+            }
           }
           setStreamingText(null);
           return;
@@ -973,6 +977,7 @@ export default function App() {
       const elsewhere = activeSessionRef.current !== sid;
       const title = sessions.find((s) => s.id === sid)?.title;
       const where = elsewhere ? ` in the chat “${title ?? 'you were in'}”` : '';
+      keptChat.current = elsewhere ? null : sid;
       setChatError((keptError.current = elsewhere ? `Not queued${where}: ${why}` : why));
       return `This could not be queued${where}. ${stays}`;
     };
@@ -999,6 +1004,15 @@ export default function App() {
     activeSessionRef.current = activeSessionId;
     if (!activeSessionId) return;
     const sid = activeSessionId;
+    // A kept error that is now about another chat says which one.
+    const of = keptChat.current;
+    const was = keptError.current;
+    if (of && was && of !== sid) {
+      const named = about(of, was);
+      keptChat.current = null;
+      keptError.current = named;
+      setChatError((e) => (e === was ? named : e));
+    }
     fetch(`/api/sessions/${sid}/events?after_seq=0`)
       .then((r) => r.json())
       .then((data) => {
