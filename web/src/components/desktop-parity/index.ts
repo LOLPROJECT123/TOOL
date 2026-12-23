@@ -1,10 +1,11 @@
 export { DesktopParityHub, type DesktopParityHubProps } from './DesktopParityHub.tsx';
+export { getDesktopParityRegistry } from './discover.ts';
 export {
   CANONICAL_SLOTS,
+  EXCLUDED_MOBILE_IDS,
   buildParitySlots,
   filterParitySlots,
   getAvailableSlots,
-  getDesktopParityRegistry,
   getUnavailableSlots,
   nextNavIndex,
   readEntries,

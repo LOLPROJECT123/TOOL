@@ -8,9 +8,9 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { getDesktopParityRegistry } from './discover.ts';
 import {
   filterParitySlots,
-  getDesktopParityRegistry,
   nextNavIndex,
   readRecents,
   resolveInitialSlotId,
@@ -26,6 +26,8 @@ export interface DesktopParityHubProps {
   initialScreenId?: string;
   /** Optional callback to return to the main desktop chat view. */
   onClose?: () => void;
+  /** Optional callback to switch to a native desktop tab (e.g. 'agent', 'code', 'settings'). */
+  onOpenDesktopTab?: (tab: string) => void;
   /** Optional override for tests or custom embedding. */
   slots?: ParitySlot[];
   /** Optional registry discovery problems to display quietly. */
@@ -52,7 +54,6 @@ function ParityIcon({ path }: { path: string }) {
 
 interface ErrorBoundaryProps {
   title: string;
-  onRetry: () => void;
   onBackToFirstAvailable?: () => void;
   children: ReactNode;
 }
@@ -81,11 +82,10 @@ class ScreenErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySta
               type="button"
               className="dph-action-btn"
               onClick={() => {
-                this.setState({ hasError: false });
-                this.props.onRetry();
+                window.location.reload();
               }}
             >
-              Try again
+              Reload
             </button>
             {this.props.onBackToFirstAvailable && (
               <button
@@ -204,7 +204,7 @@ function RecentsPanel({ entry, onPick, onRetry, onClose }: RecentsPanelProps) {
 }
 
 /**
- * Self-contained desktop/web parity workspace that auto-discovers and mounts
+ * Self-contained desktop/web parity view that auto-discovers and mounts
  * mobile `entry.tsx` screen modules without duplicating screen logic.
  */
 export function DesktopParityHub({
@@ -233,7 +233,6 @@ export function DesktopParityHub({
   const [selectedItems, setSelectedItems] = useState<Record<string, string | null>>({});
   const [recentsOpenFor, setRecentsOpenFor] = useState<string | null>(null);
   const [recentsAttempt, setRecentsAttempt] = useState(0);
-  const [retryCount, setRetryCount] = useState(0);
 
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const drawerToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -299,10 +298,7 @@ export function DesktopParityHub({
     const nextIndex = nextNavIndex(index, event.key, visibleSlots.length);
     if (nextIndex === null) return;
     event.preventDefault();
-    const target = visibleSlots[nextIndex];
-    if (!target) return;
-    setSelection({ initialScreenId, id: target.id });
-    setRecentsOpenFor(null);
+    // Move DOM focus only; Enter or Space activates/mounts the screen.
     navRefs.current[nextIndex]?.focus();
   };
 
@@ -327,7 +323,7 @@ export function DesktopParityHub({
   const ActiveComponent = activeEntry?.Component ?? null;
 
   return (
-    <section className="dph-shell" aria-label="Workspace parity hub">
+    <section className="dph-shell" aria-label="More screens">
       <div className="dph-mobile-bar">
         <button
           ref={drawerToggleRef}
@@ -345,8 +341,8 @@ export function DesktopParityHub({
             type="button"
             className="dph-icon-btn"
             onClick={onClose}
-            aria-label="Close workspace"
-            title="Close workspace"
+            aria-label="Close more screens"
+            title="Close more screens"
           >
             <ParityIcon path="M6 6l12 12M18 6 6 18" />
           </button>
@@ -356,12 +352,12 @@ export function DesktopParityHub({
       <nav
         id="dph-rail-panel"
         className={`dph-rail${drawerOpen ? ' is-open' : ''}`}
-        aria-label="Workspace screens"
+        aria-label="More screens"
         onKeyDown={handleRailKeyDown}
       >
         <div className="dph-rail-header">
           <div className="dph-rail-heading">
-            <h2 className="dph-rail-title">Workspace</h2>
+            <h2 className="dph-rail-title">More screens</h2>
             <p className="dph-summary" aria-live="polite">
               {availability.label}
             </p>
@@ -371,8 +367,8 @@ export function DesktopParityHub({
               type="button"
               className="dph-icon-btn dph-desktop-close"
               onClick={onClose}
-              aria-label="Close workspace"
-              title="Close workspace"
+              aria-label="Close more screens"
+              title="Close more screens"
             >
               <ParityIcon path="M6 6l12 12M18 6 6 18" />
             </button>
@@ -411,7 +407,7 @@ export function DesktopParityHub({
           <ul className="dph-nav-list">
             {visibleSlots.map((slot, index) => {
               const isActive = slot.id === activeSlot?.id;
-              const statusLabel = slot.available ? 'Available' : 'Not included yet';
+              const statusLabel = slot.available ? 'Available' : 'Not in build';
               return (
                 <li key={slot.id}>
                   <button
@@ -427,10 +423,10 @@ export function DesktopParityHub({
                     <ParityIcon path={slot.icon} />
                     <span className="dph-nav-label">{slot.title}</span>
                     <span
-                      className={`dph-dot${slot.available ? ' is-available' : ' is-unavailable'}`}
-                      title={statusLabel}
-                      aria-label={statusLabel}
-                    />
+                      className={`dph-status-text${slot.available ? ' is-available' : ' is-unavailable'}`}
+                    >
+                      {statusLabel}
+                    </span>
                   </button>
                 </li>
               );
@@ -452,7 +448,7 @@ export function DesktopParityHub({
         )}
       </nav>
 
-      <main className="dph-pane">
+      <section className="dph-pane" aria-label="More screens">
         {activeSlot ? (
           <div className="dph-pane-inner">
             <header className="dph-pane-header">
@@ -462,7 +458,7 @@ export function DesktopParityHub({
                   {activeSlot.title}
                 </h1>
                 {!activeSlot.available && (
-                  <span className="dph-status-pill">Unavailable</span>
+                  <span className="dph-status-pill">Not in build</span>
                 )}
               </div>
 
@@ -508,9 +504,8 @@ export function DesktopParityHub({
                 </div>
               ) : (
                 <ScreenErrorBoundary
-                  key={`${activeSlot.id}:${retryCount}`}
+                  key={activeSlot.id}
                   title={activeSlot.title}
-                  onRetry={() => setRetryCount((count) => count + 1)}
                   onBackToFirstAvailable={handleBackToFirstAvailable}
                 >
                   <Suspense
@@ -533,7 +528,7 @@ export function DesktopParityHub({
             </div>
           </div>
         )}
-      </main>
+      </section>
     </section>
   );
 }

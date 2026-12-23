@@ -23,27 +23,34 @@ export interface ParitySlot extends CanonicalSlotDef {
   isExtra: boolean;
 }
 
-/** Canonical 8 desktop/web parity slots in order. */
+/**
+ * Screens already provided as native desktop tabs (`agent`, `code`, `settings`).
+ * Phone `settings` is excluded from mounting inside desktop because it refers
+ * to mobile-only UI ("Change it on Home, under the privacy button").
+ */
+export const EXCLUDED_MOBILE_IDS: ReadonlySet<string> = new Set(['settings']);
+
+/** Canonical 8 desktop parity slots (mobile-extra screens, not desktop-native tabs). */
 export const CANONICAL_SLOTS: readonly CanonicalSlotDef[] = [
-  {
-    id: 'agent',
-    title: 'Agent',
-    icon: 'M12 3v3M7 8h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM9 13h.01M15 13h.01',
-  },
-  {
-    id: 'code',
-    title: 'Code',
-    icon: 'm8 8-4 4 4 4m8-8 4 4-4 4m-3-11-2 14',
-  },
   {
     id: 'images',
     title: 'Images',
     icon: 'M5 5h14v14H5zM5 16l4.5-4.5 4 4 2.5-2.5 3 3M15 9h.01',
   },
   {
+    id: 'library',
+    title: 'Library',
+    icon: 'M4 5h6v14H4zM10 5h6v14h-6zM16 7l4-1v13l-4 1z',
+  },
+  {
     id: 'projects',
     title: 'Projects',
     icon: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z',
+  },
+  {
+    id: 'artifacts',
+    title: 'Artifacts',
+    icon: 'M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12v9M12 12 4 7.5',
   },
   {
     id: 'scheduled',
@@ -61,9 +68,9 @@ export const CANONICAL_SLOTS: readonly CanonicalSlotDef[] = [
     icon: 'M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3ZM5 11a7 7 0 0 0 14 0M12 18v3',
   },
   {
-    id: 'settings',
-    title: 'Settings',
-    icon: 'M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4',
+    id: 'temp-chat',
+    title: 'Temporary chat',
+    icon: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4V6Z',
   },
 ] as const;
 
@@ -73,15 +80,39 @@ export interface ParityRegistry {
 }
 
 /**
- * Merge discovered mobile `entry.tsx` modules with the canonical 8 parity slots.
- * Slots without a matching valid module remain honestly marked `available: false`.
- * Any extra valid discovered entries (e.g. `library`, `artifacts`, `temp-chat`)
- * are appended in deterministic id order.
+ * Merge discovered mobile `entry.tsx` modules with the canonical mobile-extra
+ * parity slots. Slots without a matching valid module remain honestly marked
+ * `available: false`. Phone `settings` is excluded from mounting in desktop.
+ * Any extra valid discovered entries are appended in deterministic id order.
+ * Each discovered entry is validated individually so one bad entry never breaks the rest.
  */
 export function buildParitySlots(found: Found[]): ParityRegistry {
-  const { entries, problems } = readEntries(found);
+  const safeFound: Found[] = [];
+  const isolationProblems: string[] = [];
+
+  for (const item of found) {
+    try {
+      // Probe module properties safely so throwing getters are isolated.
+      const mod = item.module;
+      if (mod !== null && typeof mod === 'object') {
+        const record = mod as Record<string, unknown>;
+        void record.id;
+        void record.title;
+        void record.icon;
+        void record.place;
+        void record.Component;
+      }
+      safeFound.push(item);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'failed to read entry';
+      isolationProblems.push(`${item.path}: ${message}`);
+    }
+  }
+
+  const { entries, problems } = readEntries(safeFound);
   const byId = new Map<string, MobileEntry>();
   for (const entry of entries) {
+    if (EXCLUDED_MOBILE_IDS.has(entry.id)) continue;
     byId.set(entry.id, entry);
   }
 
@@ -99,7 +130,7 @@ export function buildParitySlots(found: Found[]): ParityRegistry {
   });
 
   const extras = entries
-    .filter((entry) => !canonicalIds.has(entry.id))
+    .filter((entry) => !EXCLUDED_MOBILE_IDS.has(entry.id) && !canonicalIds.has(entry.id))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   for (const entry of extras) {
@@ -113,7 +144,7 @@ export function buildParitySlots(found: Found[]): ParityRegistry {
     });
   }
 
-  return { slots, problems };
+  return { slots, problems: [...isolationProblems, ...problems] };
 }
 
 export interface AvailabilitySummary {
@@ -151,7 +182,7 @@ export function summarizeAvailability(
   return {
     available,
     total,
-    label: `${available} of ${total} screens in this build`,
+    label: `${available} of ${total} screens available`,
   };
 }
 
@@ -168,8 +199,9 @@ export function resolveInitialSlotId(
 }
 
 /**
- * Arrow-key navigation helper for the desktop parity rail.
- * Returns the next index, or null if the key is not a navigation key or count <= 0.
+ * Arrow-key focus movement helper for the desktop parity rail.
+ * Returns the next index to focus (does NOT activate/mount the screen),
+ * or null if the key is not a navigation key or count <= 0.
  */
 export function nextNavIndex(
   currentIndex: number,
@@ -192,26 +224,4 @@ export function nextNavIndex(
     default:
       return null;
   }
-}
-
-/**
- * Every `mobile/<name>/entry.tsx` in the build. No list to edit.
- * Guarded so Node `--test` can import this module for pure unit tests.
- */
-const DISCOVERED_MODULES: Record<string, unknown> =
-  typeof import.meta.glob === 'function'
-    ? import.meta.glob('../../mobile/*/entry.tsx', { eager: true })
-    : {};
-
-let cachedRegistry: ParityRegistry | null = null;
-
-export function getDesktopParityRegistry(): ParityRegistry {
-  if (!cachedRegistry) {
-    const found: Found[] = Object.entries(DISCOVERED_MODULES).map(([path, module]) => ({
-      path,
-      module,
-    }));
-    cachedRegistry = buildParitySlots(found);
-  }
-  return cachedRegistry;
 }
