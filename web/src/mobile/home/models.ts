@@ -25,6 +25,8 @@ export const detectedModels = (discovery: SystemDiscoveryReport | null): ChatOpt
 /** What `GET /api/model-picker/starting-model` answers (PR #136). */
 export interface GatewayStart {
   model: { source_runtime: string; model_id: string } | null;
+  local_models?: boolean;
+  changed_only?: boolean;
 }
 
 const BUILT_IN: Selected = { provider: 'local_builtin', model_id: 'qwen3-4b-local' };
@@ -46,6 +48,16 @@ export function startingChoice(discovery: SystemDiscoveryReport, gateway: Gatewa
   return local ? fromRuntime(local.source_runtime, local.path_or_ref || local.name) : BUILT_IN;
 }
 
+/**
+ * Why the built-in model starts although models were found, or null. Says
+ * nothing unless the gateway's answer holds what is needed to know it.
+ */
+export function builtInReason(gateway: GatewayStart | 'absent' | 'failed'): string | null {
+  if (typeof gateway === 'string' || gateway.model || gateway.local_models !== true) return null;
+  if (typeof gateway.changed_only !== 'boolean') return null;
+  return "Using the built-in model: the models found can't be used here as the starting model.";
+}
+
 /** Stricter first; the same order as the gateway's. */
 const CLASSES = ['local_only', 'fleet', 'self_hosted', 'api_ok'];
 const NAMES: Record<string, string> = { local_only: 'Local Only', fleet: 'Fleet only', self_hosted: 'Self-hosted only', api_ok: 'API allowed' };
@@ -64,7 +76,7 @@ export async function askStartingModel(): Promise<GatewayStart | 'absent' | 'fai
     if (!res.ok) return 'failed';
     const data = await res.json();
     const m = data?.model;
-    if (m === null) return { model: null };
+    if (m === null) return { model: null, local_models: data.local_models, changed_only: data.changed_only };
     return typeof m?.source_runtime === 'string' && typeof m?.model_id === 'string' ? { model: m } : 'failed';
   } catch {
     return 'failed';

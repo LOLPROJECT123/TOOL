@@ -109,6 +109,23 @@ jobs:
           > web/src-tauri/gen/android/tauri.settings.gradle
         cat web/src-tauri/gen/android/tauri.settings.gradle
 
+    # The files Gradle downloads are kept between runs, so that Maven Central and
+    # the plugin portal are asked for less (they answer 429 when asked often).
+    # Only download folders are kept, never build outputs. A pull request's run
+    # saves into that pull request's own scope, which main's runs cannot read.
+    - name: Restore the Gradle downloads
+      if: matrix.language == 'java-kotlin'
+      id: gradle-downloads
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.gradle/caches/modules-2
+          ~/.gradle/wrapper
+        key: gradle-downloads-${{ runner.os }}-${{ steps.gradle-version.outputs.version }}-${{ hashFiles('web/src-tauri/gen/android/**/*.gradle.kts', 'web/src-tauri/gen/android/*.gradle', 'web/src-tauri/gen/android/gradle.properties') }}
+        restore-keys: |
+          gradle-downloads-${{ runner.os }}-${{ steps.gradle-version.outputs.version }}-
+          gradle-downloads-${{ runner.os }}-
+
     # Downloads the build's dependencies before CodeQL starts tracing. Gradle
     # only fetches all of them by building, so this builds once and then removes
     # every build output; the traced step below compiles again from the sources.
@@ -120,6 +137,8 @@ jobs:
       working-directory: web/src-tauri/gen/android
       timeout-minutes: 20
       run: |
+        count() { { find ~/.gradle/caches/modules-2/files-2.1 -type f 2>/dev/null || true; } | wc -l; }
+        restored=$(count)
         bash "$GITHUB_WORKSPACE/.github/scripts/retry-download.sh" \
           gradle :app:compileUniversalDebugKotlin \
           --no-daemon --no-build-cache --no-configuration-cache \
@@ -127,6 +146,17 @@ jobs:
         library=$(sed -n "s/^project(':tauri-android').projectDir = new File(\"\(.*\)\")$/\1/p" tauri.settings.gradle)
         test -f "$library/build.gradle.kts"
         rm -rf .gradle build app/build buildSrc/.gradle buildSrc/build "$library/build"
+        rm -f ~/.gradle/caches/modules-2/modules-2.lock ~/.gradle/caches/modules-2/gc.properties
+        echo "Dependency files: $restored from the cache, $(($(count) - restored)) downloaded"
+
+    - name: Save the Gradle downloads
+      if: matrix.language == 'java-kotlin' && steps.gradle-downloads.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.gradle/caches/modules-2
+          ~/.gradle/wrapper
+        key: ${{ steps.gradle-downloads.outputs.cache-primary-key }}
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL

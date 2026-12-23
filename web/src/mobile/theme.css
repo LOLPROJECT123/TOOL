@@ -298,7 +298,7 @@
   min-height: 0;
   padding: 0.25rem 0.75rem 0.5rem;
 }
-.m-error,
+.m-dock > .m-problem,
 .m-extra,
 .m-choices { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
 .m-error { max-height: 20dvh; }
@@ -307,10 +307,21 @@
 /* Hardly any height (a phone on its side): the chat and the box come first.
    While typing or while a reply runs, the header makes room too. */
 .m-root[data-tiny='busy'] .m-head,
-.m-root[data-tiny] .m-chips,
-.m-root[data-tiny] .m-extra,
+.m-root[data-tiny] .m-main > .m-chips,
 .m-root[data-tiny] .m-choices { display: none; }
 .m-root[data-tiny] .m-dock { padding-top: 0; padding-bottom: 0.25rem; }
+/* The chips become one button beside the box. */
+.m-root .m-composer > .m-settings { display: none; }
+.m-root[data-tiny] .m-composer > .m-settings { display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.m-root[data-tiny] .m-main > .m-scroll { min-height: 1.5rem; }
+/* The "can't tell yet" question is shown whole: it replaces the line about the
+   lost connection and may take the chat's last rows. */
+.m-root[data-tiny] .m-dock:has(> .m-ask) > .m-error { display: none; }
+.m-root[data-tiny] .m-main:has(.m-ask) > .m-head { display: none; }
+.m-root[data-tiny] .m-main:has(.m-ask) > .m-scroll { min-height: 0; }
+.m-root[data-tiny] .m-ask { margin: 0 0 0.25rem; }
+/* The command menu and "Unknown command" always get at least one row. */
+.m-root[data-tiny] .m-extra:has(#slash-menu, [role='status'] > div) { min-height: 44px; }
 .m-composer {
   flex: none;
   display: flex;

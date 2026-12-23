@@ -20,15 +20,24 @@ export class GatewayProblem extends Error {
   }
 }
 
-/** JSON from the gateway, or a `GatewayProblem` with a plain message. */
-export async function getJson<T>(url: string, otherwise: string, init?: RequestInit): Promise<T> {
+/** A read that takes longer than this is given up. */
+export const READ_MS = 8000;
+
+/**
+ * JSON from the gateway, or a `GatewayProblem` with a plain message. Reads
+ * have a time limit of `readMs`. Changes don't: giving one up would not undo
+ * it.
+ */
+export async function getJson<T>(url: string, otherwise: string, init?: RequestInit, readMs = READ_MS): Promise<T> {
+  const limit = init?.method ? undefined : AbortSignal.timeout(readMs);
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, limit ? { ...init, signal: limit } : init);
   } catch {
     throw new GatewayProblem(0, UNREACHABLE);
   }
   const data = await res.json().catch(() => null);
+  if (limit?.aborted) throw new GatewayProblem(0, UNREACHABLE);
   if (!res.ok || data === null) throw new GatewayProblem(res.status, problemText(res.status, data, otherwise));
   return data as T;
 }
