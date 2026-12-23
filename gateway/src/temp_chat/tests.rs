@@ -551,3 +551,33 @@ async fn a_closed_connection_leaves_one_counted_reservation() {
     assert_eq!(crate::spend::provider_spent(&e.db, "openai").unwrap(), rows[0].1);
     assert_eq!(remote.hits(), 1, "nothing was sent again");
 }
+
+#[tokio::test]
+async fn a_body_not_sent_as_json_is_refused_in_fixed_words() {
+    let e = env();
+    let m = model().await;
+    let before = rows(&e);
+    for content_type in [Some("text/plain"), Some("application/x-www-form-urlencoded"), None] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(URI)
+            .header("host", "127.0.0.1:7700")
+            .header("authorization", format!("Bearer {ROOT}"));
+        if let Some(t) = content_type {
+            req = req.header("content-type", t);
+        }
+        let res = e.app.clone().oneshot(req.body(Body::from(local(&m).to_string())).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{content_type:?}");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let out: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            out,
+            json!({ "error": "The request could not be read. Nothing was sent.", "type": "bad_request", "sent": false })
+        );
+    }
+    assert_eq!(m.hits(), 0);
+    assert_eq!(rows(&e), before);
+    let mut seen = 0;
+    assert_eq!(files_holding_the_marker(&e.state.config.data_dir, &mut seen), Vec::<String>::new());
+    assert!(seen > 0);
+}
