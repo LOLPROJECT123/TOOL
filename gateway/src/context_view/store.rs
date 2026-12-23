@@ -48,7 +48,15 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     // Tables made before these columns: their rows are format 1, and the
     // client's window was not noted.
-    for (col, ddl) in [("limit_stated", "INTEGER NOT NULL DEFAULT 0"), ("format", "INTEGER NOT NULL DEFAULT 1")] {
+    for (col, ddl) in [
+        ("limit_stated", "INTEGER NOT NULL DEFAULT 0"),
+        ("format", "INTEGER NOT NULL DEFAULT 1"),
+        // Rows without it hold a model name only when it differed.
+        ("served_tracked", "INTEGER NOT NULL DEFAULT 0"),
+        ("declined", "INTEGER NOT NULL DEFAULT 0"),
+        ("decline_category", "TEXT"),
+        ("cut_off", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
         let exists: bool =
             conn.prepare("SELECT 1 FROM pragma_table_info('context_requests') WHERE name = ?1")?.exists(params![col])?;
         if !exists {
@@ -89,7 +97,11 @@ pub struct NewRequest {
     pub composition: Composition,
     /// `None`: no reply came back.
     pub usage: Option<Usage>,
+    /// The model the provider named. `None`: not reported.
     pub model_served: Option<String>,
+    pub declined: bool,
+    pub decline_category: Option<String>,
+    pub cut_off: bool,
     pub prefix: Option<PrefixReport>,
 }
 
@@ -100,9 +112,7 @@ pub fn clean_name(s: &str) -> String {
 
 pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
     let asked = clean_name(&r.model_asked);
-    // A provider that names no model is recorded with the name that was
-    // asked, so only a different name is known to be the provider's own.
-    let served = r.model_served.as_deref().map(clean_name).filter(|s| *s != asked);
+    let served = r.model_served.as_deref().map(clean_name);
     let usage = r.usage.clone().unwrap_or_default();
     let parts = serde_json::to_string(&r.composition.parts)?;
     let summaries = serde_json::to_string(&r.composition.summary_seqs)?;
@@ -113,8 +123,9 @@ pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
         c.execute(
             "INSERT INTO context_requests (session_id, user_seq, created_at, provider, model_asked, model_served,
                 context_limit, parts_json, total_bytes, adds_up, summary_seqs, replied, input_tokens,
-                cached_tokens, cache_write_tokens, prefix_status, prefix_index, prefix_reason, limit_stated, format)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                cached_tokens, cache_write_tokens, prefix_status, prefix_index, prefix_reason, limit_stated, format,
+                served_tracked, declined, decline_category, cut_off)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1, ?21, ?22, ?23)",
             params![
                 r.session_id,
                 r.user_seq,
@@ -127,7 +138,7 @@ pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
                 r.composition.total_bytes as i64,
                 r.composition.adds_up,
                 summaries,
-                r.usage.is_some(),
+                r.usage.is_some() && !r.declined,
                 usage.input_tokens,
                 usage.cached_tokens,
                 usage.cache_write_tokens,
@@ -136,6 +147,9 @@ pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
                 r.prefix.as_ref().and_then(|p| p.reason.clone()),
                 r.limit_stated,
                 FORMAT,
+                r.declined,
+                r.decline_category,
+                r.cut_off,
             ],
         )?;
         Ok(())
@@ -152,8 +166,14 @@ pub struct RequestRow {
     pub created_at: String,
     pub provider: String,
     pub model_asked: String,
-    /// Set only when the reply named a different model.
+    /// The model the provider named.
     pub model_served: Option<String>,
+    /// False for rows from before this was kept: an empty `model_served`
+    /// then says nothing.
+    pub served_tracked: bool,
+    pub declined: bool,
+    pub decline_category: Option<String>,
+    pub cut_off: bool,
     pub context_limit: i64,
     pub limit_stated: bool,
     /// The stored parts cannot be read by this version.
@@ -177,7 +197,7 @@ const COLS: &str = "user_seq, created_at, provider, model_asked, model_served, c
     total_bytes, adds_up, replied, input_tokens, cached_tokens, cache_write_tokens, prefix_status,
     prefix_index, prefix_reason,
     EXISTS(SELECT 1 FROM context_requests e WHERE e.session_id = r.session_id AND e.id < r.id
-        AND e.prefix_status IS NOT NULL), limit_stated, format";
+        AND e.prefix_status IS NOT NULL), limit_stated, format, served_tracked, declined, decline_category, cut_off";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
     let status: Option<String> = r.get(13)?;
@@ -192,6 +212,10 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
         provider: r.get(2)?,
         model_asked: r.get(3)?,
         model_served: r.get(4)?,
+        served_tracked: r.get(19)?,
+        declined: r.get(20)?,
+        decline_category: r.get(21)?,
+        cut_off: r.get(22)?,
         context_limit: r.get(5)?,
         parts: parts.unwrap_or_default(),
         limit_stated: r.get(17)?,

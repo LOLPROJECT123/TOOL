@@ -24,6 +24,7 @@ interface ArmSummary {
   graded: number;
   not_graded: number;
   errors: number;
+  declined?: number;
   stopped: number;
   malformed: number;
   solve_rate: number | null;
@@ -121,6 +122,7 @@ const OUTCOME: Record<string, string> = {
   failed: 'Failed',
   not_graded: 'Not graded',
   error: 'Error',
+  declined: 'Declined by the provider',
   stopped: 'Stopped',
 };
 
@@ -597,6 +599,7 @@ export function EvalArenaPanel() {
                       {metric('Solved / graded', (a) => `${a.solved} / ${a.graded} (${a.solve_rate == null ? 'none graded' : percent(a.solve_rate)})`)}
                       {metric('Not graded', (a) => String(a.not_graded))}
                       {metric('Errors', (a) => String(a.errors))}
+                      {metric('Declined by the provider', (a) => String(a.declined ?? 0))}
                       {metric('Malformed tool calls', (a) => String(a.malformed))}
                       {metric('Tokens per task (one trial)', (a) => (a.tokens_per_task == null ? 'none' : bounded(a, Math.round(a.tokens_per_task).toString())))}
                       {metric('Total tokens', (a) => bounded(a, String(a.total_tokens)))}
