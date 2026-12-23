@@ -324,6 +324,11 @@
 .m-root[data-tiny] .m-main:has(.m-home-dock > .m-problem) > .m-head { display: none; }
 .m-root[data-tiny] .m-main:has(.m-home-dock > .m-problem) > .m-scroll { min-height: 0; }
 .m-root[data-tiny] .m-home-dock > .m-error { max-height: 40dvh; }
+/* Little height, as with large text on a small phone: while a message shows,
+   the model and privacy buttons make room for it, so it can be read whole. */
+.m-root .m-main:has(.m-home-dock[data-short] > .m-problem) > .m-chips { display: none; }
+.m-root .m-main:has(.m-home-dock[data-short] > .m-problem) > .m-scroll { min-height: 0; }
+.m-root .m-home-dock[data-short] > .m-error { max-height: 45dvh; }
 /* A message's button stands beside its words, at their first line, so that a
    long message cannot push it out of sight. */
 .m-root .m-home-dock > .m-error { display: flex; align-items: flex-start; column-gap: 0.5rem; }
@@ -331,6 +336,10 @@
 /* Two buttons leave the words no room beside them: they go first. */
 .m-root .m-home-dock > .m-error:has(> button + button) { flex-wrap: wrap; align-content: flex-start; }
 .m-root .m-home-dock > .m-error:has(> button + button) > button { order: -1; }
+/* With little height the words get the full width too, under the buttons,
+   which are narrow enough for two to share a row. */
+.m-root .m-home-dock[data-short] > .m-error { flex-wrap: wrap; align-content: flex-start; column-gap: 0.25rem; }
+.m-root .m-home-dock[data-short] > .m-error > button { order: -1; padding-inline: 0.25rem; }
 /* While a message shows, the box is one line high. The question's buttons come
    first, so they are never below the fold. */
 .m-root[data-tiny] .m-ask { display: flex; flex-wrap: wrap; align-content: flex-start; column-gap: 0.5rem; }

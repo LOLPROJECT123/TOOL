@@ -4,9 +4,15 @@
 export const giveBack = (draft: string, words: string): string =>
   draft && draft !== words ? `${words}\n\n${draft}` : words;
 
-/** Removes words that were given back, once they turn out to be in the chat. */
-export const takeBack = (draft: string, words: string): string =>
-  draft.startsWith(words) ? draft.slice(words.length).trimStart() : draft;
+/**
+ * Removes words that were given back, once they turn out to be in the chat.
+ * Only whole words go: "ok" is not cut out of "okay".
+ */
+export const takeBack = (draft: string, words: string): string => {
+  if (!draft.startsWith(words)) return draft;
+  const rest = draft.slice(words.length);
+  return !rest || /^\s/.test(rest) || /\s$/.test(words) ? rest.trimStart() : draft;
+};
 
 /** True when a message from the owner newer than `after` holds these words. */
 export const wasStored = (

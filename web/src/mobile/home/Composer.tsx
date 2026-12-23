@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { BtwPanel } from '../../components/BtwPanel';
+import { useHeight } from '../shell/device';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import type { Chat } from './useChat';
@@ -17,6 +18,7 @@ interface Props {
 
 export function Composer({ chat, chatId, onSettings }: Props) {
   const { prompt, slash, sending, btw } = chat;
+  const short = useHeight() === 'short';
   const since = useRef(0);
   const was = useRef(sending);
   // Before the new button can be tapped.
@@ -45,7 +47,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
   };
   return (
     // Its own class: other screens use the dock too, and keep their header.
-    <div className="m-dock m-home-dock">
+    <div className="m-dock m-home-dock" data-short={short || undefined}>
       {chat.error && (
         <div className="m-problem m-error" role="alert">
           {chat.error}
