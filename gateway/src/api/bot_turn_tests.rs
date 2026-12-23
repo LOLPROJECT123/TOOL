@@ -220,3 +220,41 @@ async fn a_turn_that_crashes_is_not_left_working() {
     assert!(crashed.await.unwrap_err().is_panic());
     assert_eq!(shown(&e, &id).await, ("idle".into(), TURN_UNFINISHED.into(), "idle".into()));
 }
+
+/// The same data as a gateway that has just started sees it.
+fn restarted(e: &Env) -> AppState {
+    let mut state = e.state.clone();
+    state.durable = crate::durable::DurableStore::open(&state.config.db_path).unwrap();
+    state
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_a_restart_is_idle_at_the_next_start() {
+    let e = env();
+    let (id, mut heard) = bot(&e, "bot-turn-restart", None).await;
+    let uri = format!("/api/bots/{id}/messages");
+    let turn = tokio::spawn(e.app.clone().oneshot(request("POST", &uri, Some(json!({ "content": "hello" })))));
+    tokio::time::timeout(Duration::from_secs(20), heard.recv()).await.expect("the turn reaches the model");
+
+    let state = restarted(&e);
+    settle_turns_cut_off_by_restart(&state);
+    let after = Env { _dir: tempfile::tempdir().unwrap(), app: build_router(state.clone()), state };
+    assert_eq!(shown(&after, &id).await, ("idle".into(), TURN_RESTARTED.into(), "idle".into()));
+    turn.abort();
+}
+
+#[tokio::test]
+async fn a_working_set_from_outside_survives_a_restart() {
+    let e = env();
+    let (id, _heard) = bot(&e, "bot-turn-outside", None).await;
+    // After a turn of this gateway's own has ended, too.
+    let uri = format!("/api/bots/{id}/messages");
+    call(&e.app, "POST", &uri, Some(json!({ "content": "hello", "simulate_only": true }))).await;
+    let (status, _) = call(&e.app, "POST", &format!("/api/bots/{id}/config"), Some(json!({ "status": "working" }))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let state = restarted(&e);
+    settle_turns_cut_off_by_restart(&state);
+    assert_eq!(state.superbot.get_bot(&id).unwrap().unwrap().status, "working");
+    assert!(state.durable.lifecycles.read().unwrap().is_empty());
+}

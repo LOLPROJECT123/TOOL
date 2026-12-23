@@ -4076,6 +4076,29 @@ async fn execute_bot_turn(
 const WAITING_FOR_OWNER: &str = "Waiting for you: type the password, code or payment detail yourself. The bot does not.";
 const TURN_FAILED: &str = "The last reply failed. Nothing is running.";
 const TURN_UNFINISHED: &str = "The last reply did not finish. Nothing is running.";
+const TURN_RESTARTED: &str = "TOOL was restarted while this was running. Nothing is running now.";
+
+/// The setting that says this gateway is running a turn for a bot.
+fn turn_key(bot_id: &str) -> String {
+    format!("bot_turn:{bot_id}")
+}
+
+/// At start: a turn this gateway was running ended with it. A "working" that
+/// something outside set may still be true, and is left alone.
+pub(crate) fn settle_turns_cut_off_by_restart(state: &AppState) {
+    for bot in state.superbot.list_bots().unwrap_or_default() {
+        let key = turn_key(&bot.id);
+        if !matches!(state.db.get_setting(&key), Ok(Some((serde_json::Value::Bool(true), _)))) {
+            continue;
+        }
+        if bot.status == "working" {
+            let mut turn = BotTurn { state: state.clone(), id: bot.id, name: bot.name, settled: false };
+            turn.end("idle", crate::durable::AgentLifecycleState::Idle, TURN_RESTARTED);
+        } else {
+            let _ = state.db.set_setting(&key, &serde_json::Value::Bool(false), false);
+        }
+    }
+}
 
 /// Held while a bot's turn runs. If it is dropped without an outcome (the
 /// request was given up, or the turn crashed), the bot is not left "working".
@@ -4089,6 +4112,7 @@ struct BotTurn {
 impl BotTurn {
     fn end(&mut self, status: &str, lifecycle: crate::durable::AgentLifecycleState, detail: &str) {
         self.settled = true;
+        let _ = self.state.db.set_setting(&turn_key(&self.id), &serde_json::Value::Bool(false), false);
         let _ = self.state.superbot.update_bot_config(&self.id, None, None, None, None, Some(status));
         self.state.durable.update_lifecycle(&self.id, Some(&self.name), lifecycle, detail, None);
     }
@@ -4119,6 +4143,7 @@ async fn send_bot_message_handler(
     };
 
     let _ = state.superbot.append_message(&id, "user", "You", &req.content, None, None, None);
+    let _ = state.db.set_setting(&turn_key(&id), &serde_json::Value::Bool(true), false);
     let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("working"));
     state.durable.update_lifecycle(
         &id,
