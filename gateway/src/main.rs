@@ -44,6 +44,7 @@ mod spend;
 mod superbot;
 mod tools;
 mod trace_log;
+mod usage_meter;
 mod voice;
 mod workspace_collab;
 mod worktrees;
