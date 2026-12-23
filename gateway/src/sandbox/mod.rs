@@ -1470,8 +1470,8 @@ async fn run_isolated_inner(
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
         // git is not started when Windows denies it a device it needs.
-        if let Some(why) = device_probe::refuse_run(parts[0]).await {
-            return Err(why);
+        if let Some(early) = device_probe::before_run(parts[0], &opts.cancel).await {
+            return early;
         }
         let name = win_appcontainer::new_run_name();
         let journal = appcontainer_journal_dir();
@@ -3128,7 +3128,7 @@ mod tests {
         .unwrap();
         assert_eq!(ok.status, "executed");
         assert!(ok.stdout.contains("sandbox-ok"));
-        assert_eq!(ok.sandbox_tier, active_sandbox_tier());
+        assert_eq!(ok.sandbox_tier.tier, active_sandbox_tier().tier);
 
         let audits = db.list_audit_log().unwrap();
         assert_eq!(audits.len(), 3);

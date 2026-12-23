@@ -21,6 +21,15 @@ tries the two devices and exits. The copy and the folder are removed afterwards.
 | Denied | git is not started, and you are told which device is missing. Other commands still run; those that open NUL may fail. |
 | Could not check | git is tried in the sandbox. This is not shown as working. |
 
+If you stop a command while the check is running, the command ends as stopped
+and never starts. The check finishes and its result is kept.
+
+If the gateway is killed during a check, the check's temporary folder can stay
+behind. At its next start the gateway removes such folders from your temp
+folder. It only removes a folder that has the check's exact name, is more than
+an hour old, is a real folder (not a link) and holds nothing but the checker.
+Anything else is left alone.
+
 The check changes nothing on your computer: no device, file or profile
 permissions, and no administrator prompt. Nothing is ever run outside the
 sandbox because a check failed.
