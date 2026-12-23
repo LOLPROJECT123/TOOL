@@ -20,8 +20,7 @@ mod tests;
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use crate::providers::{ChatMessage, GenerationRequest, GenerationResponse};
-use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -97,10 +96,16 @@ impl IntoResponse for Refusal {
     }
 }
 
-/// The body, read here so that no error ever quotes it.
-fn parse(body: &[u8]) -> Result<ReplyReq, Refusal> {
-    let req: ReplyReq = serde_json::from_slice(body)
-        .map_err(|_| bad("bad_request", "The request could not be read. Nothing was sent."))?;
+/// The extractor's own words can quote the body, so they are never passed on.
+fn read(body: Result<Json<ReplyReq>, JsonRejection>) -> Result<ReplyReq, Refusal> {
+    match body {
+        Ok(Json(req)) => check(req),
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(too_large()),
+        Err(_) => Err(bad("bad_request", "The request could not be read. Nothing was sent.")),
+    }
+}
+
+fn check(req: ReplyReq) -> Result<ReplyReq, Refusal> {
     if req.messages.len() > MAX_MESSAGES {
         return Err(refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -163,13 +168,9 @@ fn build(state: &AppState, req: ReplyReq) -> Result<(GenerationRequest, bool, bo
 async fn reply_handler(
     OwnerOnly(owner): OwnerOnly,
     State(state): State<AppState>,
-    body: Result<Bytes, BytesRejection>,
+    body: Result<Json<ReplyReq>, JsonRejection>,
 ) -> Response {
-    let asked = match body {
-        Ok(body) => parse(&body),
-        Err(_) => Err(too_large()),
-    };
-    let result = match asked {
+    let result = match read(body) {
         Ok(req) => reply(&state, &owner.label(), req).await,
         Err(r) => Err(r),
     };
