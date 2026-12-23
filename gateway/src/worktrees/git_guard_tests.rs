@@ -388,6 +388,12 @@ fn the_copy_the_refusal_describes_is_complete_and_leaves_the_original() {
         git(&borrowing, &commit);
         let side = stdout(plain_git(&borrowing), &["rev-parse", "HEAD"]);
         git(&borrowing, &["checkout", "-q", "-"]);
+        // What the message says is and is not copied.
+        git(&borrowing, &["tag", "v1", "side"]);
+        std::fs::write(borrowing.join("a.txt"), "stashed\n").unwrap();
+        git(&borrowing, &["-c", "user.name=T", "-c", "user.email=t@local", "stash", "-q"]);
+        std::fs::write(borrowing.join("untracked.txt"), "x").unwrap();
+        git(&borrowing, &["config", "core.probe", "yes"]);
         assert_refused_with(&borrowing, root.path(), BORROWED);
         let before = snapshot(&borrowing);
 
@@ -412,6 +418,12 @@ fn the_copy_the_refusal_describes_is_complete_and_leaves_the_original() {
         assert_eq!(stdout(run(), &["rev-parse", "origin/side"]), side);
         assert_eq!(stdout(run(), &["show", "origin/side:side.txt"]), "side");
         assert_eq!(stdout(run(), &["show", "HEAD:a.txt"]), "a");
+        assert_eq!(stdout(run(), &["rev-parse", "v1"]), side);
+        assert_eq!(stdout(run(), &["for-each-ref", "refs/stash"]), "");
+        assert!(!complete.join("untracked.txt").exists());
+        assert!(!run().args(["config", "--get", "core.probe"]).output().unwrap().status.success());
+        let origin = stdout(run(), &["remote", "get-url", "origin"]);
+        assert_eq!(Path::new(&origin).file_name(), borrowing.file_name(), "{origin}");
     }
 }
 
@@ -591,24 +603,81 @@ fn a_path_that_is_not_unicode_is_refused() {
 
 // ---- a worktree in use ----------------------------------------------------
 
+/// A repository with a worktree `t` of several files.
+#[cfg(windows)]
+fn repo_with_worktree(root: &Path) -> (PathBuf, PathBuf) {
+    let r = repo(root, "repo");
+    for i in 0..3 {
+        std::fs::create_dir_all(r.join(format!("d{i}"))).unwrap();
+        std::fs::write(r.join(format!("d{i}/f")), "x").unwrap();
+    }
+    git(&r, &["add", "."]);
+    git(&r, &["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-q", "-m", "more"]);
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    (r, wt)
+}
+
 #[cfg(windows)]
 #[test]
 fn removing_a_worktree_in_use_says_so_and_removes_nothing() {
     use std::os::windows::fs::OpenOptionsExt;
+    for held in [".git", "d1/f", "", "d1"] {
+        let root = tempfile::tempdir().unwrap();
+        let (r, wt) = repo_with_worktree(root.path());
+        // Left by an earlier check that did not finish.
+        let left = wt.with_file_name("t.in-use-check-0");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("kept"), "x").unwrap();
+        let before = snapshot(&wt);
+
+        // A file held open (shared for reading only), or a running program
+        // whose current folder is the worktree or a folder in it.
+        let mut file = None;
+        let mut child = None;
+        if held.ends_with('f') || held == ".git" {
+            file = Some(std::fs::OpenOptions::new().read(true).share_mode(1).open(wt.join(held)).unwrap());
+        } else {
+            let mut ping = Command::new("ping");
+            ping.args(["-n", "600", "127.0.0.1"]).current_dir(wt.join(held)).stdout(std::process::Stdio::piped());
+            let mut running = ping.spawn().unwrap();
+            // It holds its current folder once it has started to write.
+            std::io::Read::read_exact(running.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+            child = Some(running);
+        }
+        let results = [false, true].map(|force| remove_worktree(&r, "t", force).map_err(|e| e.to_string()));
+        let after = snapshot(&wt);
+        let listed = list_worktrees(&r).unwrap().len();
+        drop(file);
+        if let Some(mut c) = child {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+
+        // The outermost message is what the API returns.
+        for result in results {
+            assert_eq!(result.unwrap_err(), IN_USE, "{held:?}");
+        }
+        assert!(after == before, "{held:?}: files changed");
+        assert_eq!(listed, 2, "{held:?}");
+        remove_worktree(&r, "t", false).unwrap();
+        assert!(!wt.exists(), "{held:?}");
+        assert_eq!(std::fs::read(left.join("kept")).unwrap(), b"x");
+    }
+}
+
+#[test]
+fn a_worktree_git_has_no_data_for_is_named_and_left_alone() {
     let root = tempfile::tempdir().unwrap();
     let r = repo(root.path(), "repo");
     let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
-    // Shared for reading only.
-    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(wt.join(".git")).unwrap();
-    // The outermost message is what the API returns.
-    assert_eq!(remove_worktree(&r, "t", true).unwrap_err().to_string(), IN_USE);
-    for kept in [wt.join(".git"), wt.join("a.txt"), r.join(".git/worktrees/t")] {
-        assert!(kept.exists(), "{kept:?}");
+    std::fs::rename(r.join(".git/worktrees/t"), root.path().join("record")).unwrap();
+    let before = snapshot(&wt);
+    let errors = [remove_worktree(&r, "t", true).unwrap_err(), create_worktree(&r, "t", None).map(|_| ()).unwrap_err()];
+    for e in errors.map(|e| e.to_string()) {
+        assert!(e.contains(".harness-worktrees/t. Save anything you need"), "{e}");
+        assert!(!e.contains(&*root.path().file_name().unwrap().to_string_lossy()), "{e}");
     }
-    assert_eq!(list_worktrees(&r).unwrap().len(), 2);
-    drop(held);
-    remove_worktree(&r, "t", true).unwrap();
-    assert!(!wt.exists());
+    assert!(snapshot(&wt) == before);
 }
 
 // ---- unusual but normal repositories --------------------------------------

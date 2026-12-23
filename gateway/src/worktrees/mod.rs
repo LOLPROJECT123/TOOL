@@ -182,6 +182,43 @@ fn restore_dotgit(repo_path: &Path, wt_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A worktree folder that git no longer has data for. Only its owner knows
+/// what is still worth keeping, so nothing in it is touched.
+fn no_git_data(id: &str) -> anyhow::Error {
+    anyhow!("git has no data for the worktree folder .harness-worktrees/{id}. Save anything you need from it, then delete it by hand. Nothing was removed.")
+}
+
+/// Windows: `git worktree remove` drops its own record before it has removed
+/// the folder, so a program using the folder would leave it half removed. A
+/// folder that can be renamed away and straight back is not in use.
+fn check_not_in_use(wt_path: &Path, id: &str) -> Result<()> {
+    // A name no task can have (ids hold no `.`) and that nothing has yet.
+    let (name, aside) = (0..1000)
+        .map(|n| format!("{id}.in-use-check-{n}"))
+        .map(|name| (name.clone(), wt_path.with_file_name(name)))
+        .find(|(_, p)| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        .ok_or_else(|| anyhow!("could not check that the worktree is free to remove; nothing was removed"))?;
+    if let Err(e) = std::fs::rename(wt_path, &aside) {
+        // Windows: 5 is "access denied", 32 "used by another process".
+        let context = match e.raw_os_error() {
+            Some(5 | 32) => IN_USE,
+            _ => "could not check that the worktree is free to remove; nothing was removed",
+        };
+        return Err(anyhow::Error::new(e).context(context));
+    }
+    let mut back = std::fs::rename(&aside, wt_path);
+    for _ in 0..20 {
+        if back.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        back = std::fs::rename(&aside, wt_path);
+    }
+    back.map_err(|e| {
+        anyhow::Error::new(e).context(format!("the worktree folder could not be given its name back; it is now at .harness-worktrees/{name}. Nothing was removed."))
+    })
+}
+
 /// The null device, as git on this platform accepts it.
 const GIT_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
@@ -288,9 +325,9 @@ const UNREADABLE: &str = "a file in the repository's git folder could not be rea
 const NO_GITDIR: &str = "a .git file points at a folder that is missing";
 const NOT_UNICODE: &str = "a repository path is not valid Unicode";
 const LINKED_OUT: &str = "the repository's git data is linked to a folder outside it";
-const IN_USE: &str = "could not remove the worktree: a program is still using it, for example a running command. Try again when it has ended.";
+const IN_USE: &str = "could not remove the worktree: a program is still using it, or TOOL may not change the folder. If a command is running there, try again when it has ended.";
 const OUTSIDE: &str = "the repository's git data points outside the repository";
-const BORROWED: &str = "the repository borrows git objects from outside itself (objects/info/alternates). In a terminal, make a complete copy with `git clone --no-local <this folder> <new folder>` and open that in TOOL. The copy has what is committed on your branches (those not checked out appear as origin/<name>); this folder stays as it is";
+const BORROWED: &str = "the repository borrows git objects from outside itself (objects/info/alternates). In a terminal, make a separate copy with `git clone --no-local <this folder> <new folder>` and open that in TOOL. It has what is committed on your branches and tags (branches not checked out appear as origin/<name>). Not copied: stashes, uncommitted and ignored files, and local git settings, so keep this folder. In the copy, `origin` is this folder";
 
 /// `p` made absolute, with every link on the way checked *before* it is
 /// followed, so that a network or device path is refused without being
@@ -860,6 +897,9 @@ pub fn create_worktree(
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
     let wt_path = root.join(&safe_id);
     if wt_path.exists() {
+        if !repo_path.join(".git").join("worktrees").join(&safe_id).is_dir() && repo_path.join(".git").is_dir() {
+            return Err(no_git_data(&safe_id));
+        }
         return Err(anyhow!(
             "Worktree '{}' already exists at {}",
             safe_id,
@@ -1173,17 +1213,18 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
         }
         remove_link(&wt_path).context("could not remove the link")?;
     } else if present {
+        if !admin.is_dir() {
+            return Err(no_git_data(&safe_id));
+        }
+        if cfg!(windows) {
+            check_not_in_use(&wt_path, &safe_id)?;
+        }
         // If its .git was replaced, put the trusted one back first: git
         // refuses to remove a worktree whose .git does not match, and the
         // worktree's own .git must never be read.
         // Always rewritten, even when it passes the check: git's own parser
         // is stricter (e.g. it rejects `gitdir:<path>` without a space).
-        restore_dotgit(repo_path, &wt_path).map_err(|e| {
-            // Windows error 32: another program holds the file open.
-            let in_use = cfg!(windows)
-                && e.chain().any(|c| c.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(32));
-            e.context(if in_use { IN_USE } else { "could not restore the worktree's .git file" })
-        })?;
+        restore_dotgit(repo_path, &wt_path).context("could not restore the worktree's .git file")?;
         let wt_at = worktree_git_at(repo_path, &wt_path)?;
         // `worktree remove` checks the target worktree for changes (running
         // its clean filters), so its config is read in its context too.
