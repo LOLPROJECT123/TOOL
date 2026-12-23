@@ -1072,3 +1072,32 @@ async fn only_the_next_message_counts_as_the_reply() {
     let v = view_of(&e, &sid).await;
     assert_eq!(v["items"][0]["state"], UNSURE, "{v}");
 }
+
+/// Every message that leaves the queue is traced as its own turn (#48), and
+/// one that was stopped stays "cancelled" although its partial reply is saved.
+#[tokio::test]
+async fn each_queued_message_gets_its_own_turn() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    add(&e, &m, &sid, "a", MODE_QUEUE).await;
+    add(&e, &m, &sid, "b", MODE_QUEUE).await;
+    m.release(2);
+    until("the last queued message", || m.hits() == 3).await;
+    until("its first words", || e.state.agents.runs.snapshot(&sid).is_some_and(|r| r.partial_text.contains("part-"))).await;
+    stop_button(&e, &sid).await;
+    let turns = || {
+        crate::trace_log::store::Recorder::global().flush();
+        crate::trace_log::store::turns(&e.db, &sid, 10).unwrap()
+    };
+    until("three closed turns", || {
+        let t = turns();
+        t.len() == 3 && t.iter().flatten().all(|r| r.status != "running")
+    })
+    .await;
+    let spans = turns();
+    let status: Vec<&str> =
+        spans.iter().map(|t| t.iter().find(|r| r.kind == "turn").unwrap().status.as_str()).collect();
+    assert_eq!(status, ["cancelled", "ok", "ok"], "newest first: {spans:?}");
+    assert!(spans.iter().all(|t| t.iter().any(|r| r.kind == "model_call")), "{spans:?}");
+}

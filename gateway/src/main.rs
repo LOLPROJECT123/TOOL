@@ -43,6 +43,7 @@ mod skill_packs;
 mod spend;
 mod superbot;
 mod tools;
+mod trace_log;
 mod voice;
 mod workspace_collab;
 mod worktrees;
