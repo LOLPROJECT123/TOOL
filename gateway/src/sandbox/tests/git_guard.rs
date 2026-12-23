@@ -443,3 +443,32 @@ fn openspec_replaces_a_linked_file_instead_of_changing_it() {
     assert_eq!(std::fs::read(e.ws.join(".git/config")).unwrap(), config);
     assert_ne!(std::fs::read(&status).unwrap(), config);
 }
+
+/// A folder is judged as it will be once the file is written, including the
+/// folders made on the way.
+#[tokio::test]
+async fn a_write_that_would_complete_a_git_folder_is_refused() {
+    let e = env();
+    // `HEAD` and `objects` are there; the write would make `refs`.
+    put(&e.ws, "one/HEAD", "a\n");
+    std::fs::create_dir_all(e.ws.join("one/objects")).unwrap();
+    e.all_refuse("one/refs/heads/main").await;
+    // `objects` and `refs` are there; the write would make `HEAD`.
+    std::fs::create_dir_all(e.ws.join("two/objects")).unwrap();
+    std::fs::create_dir_all(e.ws.join("two/refs")).unwrap();
+    for p in ["two/HEAD", "two/head", "two/HEAD::$DATA"] {
+        e.all_refuse(p).await;
+    }
+    e.all_write("two/file.txt").await;
+}
+
+#[tokio::test]
+async fn a_write_that_would_complete_head_with_commondir_is_refused() {
+    let e = env();
+    put(&e.ws, "one/HEAD", "a\n");
+    e.all_refuse("one/commondir").await;
+    put(&e.ws, "two/commondir", "..\n");
+    e.all_refuse("two/HEAD").await;
+    e.all_write("three/HEAD").await;
+    e.all_write("four/commondir").await;
+}

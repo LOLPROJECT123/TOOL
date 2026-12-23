@@ -5,9 +5,10 @@
 //! when the caller resolved the folder itself) and writes the path that was
 //! checked. A path is refused when:
 //! - a name in it, as written or as resolved, is one git reads as `.git`;
-//! - it lies in a git folder that has another name (`HEAD` with `objects`
-//!   and `refs`, or `HEAD` with `commondir`), or in the folder that a `.git`
-//!   file above it points to, or that folder's `commondir`;
+//! - it lies in a folder that is, or would be once written, a git folder
+//!   under another name (`HEAD` with `objects` and `refs`, or `HEAD` with
+//!   `commondir`), or in the folder that a `.git` file above it points to, or
+//!   that folder's `commondir`;
 //! - this cannot be decided.
 //!
 //! `write_file` also leaves an existing file with more than one name (hard
@@ -15,6 +16,7 @@
 //!
 //! Reading is not affected.
 
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -141,11 +143,17 @@ fn hfs_ignored(c: char) -> bool {
     matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
 }
 
-/// True when a folder above `target` is a git folder, or a `.git` file in one
-/// of those folders points to a place that holds `target`.
+/// True when a folder above `target` would be a git folder once `target` is
+/// written, or a `.git` file in one of those folders points to a place that
+/// holds `target`.
 fn in_git_folder(target: &Path) -> io::Result<bool> {
+    // The entry of `dir` that leads to `target`; writing makes it exist.
+    let mut next = target;
     for dir in target.ancestors().skip(1) {
-        if is_git_folder(dir)? {
+        let adds_folder = next != target;
+        let adds = next.file_name();
+        next = dir;
+        if is_git_folder(dir, adds, adds_folder)? {
             return Ok(true);
         }
         let dot_git = dir.join(".git");
@@ -171,14 +179,24 @@ fn in_git_folder(target: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-fn is_git_folder(dir: &Path) -> io::Result<bool> {
-    if found(std::fs::symlink_metadata(dir.join("HEAD")))?.is_none() {
+/// Whether `dir` is a git folder once it also holds `adds`, the entry the
+/// write goes through (a folder when more of the path follows it).
+fn is_git_folder(dir: &Path, adds: Option<&OsStr>, adds_folder: bool) -> io::Result<bool> {
+    // As the filesystem will name it: without a stream suffix or trailing
+    // dots and spaces, in any case.
+    let adds = adds.map(|n| n.to_string_lossy());
+    let adds = adds.as_deref().map(|n| n.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']));
+    let added = |name: &str| adds.is_some_and(|a| a.eq_ignore_ascii_case(name));
+    let has = |name: &str| Ok::<_, io::Error>(added(name) || found(std::fs::symlink_metadata(dir.join(name)))?.is_some());
+    if !has("HEAD")? {
         return Ok(false);
     }
-    if found(std::fs::symlink_metadata(dir.join("commondir")))?.is_some() {
+    if has("commondir")? {
         return Ok(true);
     }
-    let folder = |name: &str| Ok::<_, io::Error>(found(std::fs::metadata(dir.join(name)))?.is_some_and(|m| m.is_dir()));
+    let folder = |name: &str| {
+        Ok::<_, io::Error>((adds_folder && added(name)) || found(std::fs::metadata(dir.join(name)))?.is_some_and(|m| m.is_dir()))
+    };
     Ok(folder("objects")? && folder("refs")?)
 }
 
