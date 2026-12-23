@@ -15,8 +15,8 @@ What does not work:
 
 - Anything that writes into a git folder: `add`, `commit`, `switch`, `merge`,
   `stash`, `tag`, `rebase`, `gc`, `config`, `remote add`. Git reports that it
-  cannot write, and TOOL adds one line saying that it was not saved. Commits
-  are not possible in sandboxed commands: run these in a normal terminal.
+  cannot write, and TOOL adds one line about it. Commits are not possible in
+  sandboxed commands: run these in a normal terminal.
 - Every git folder of the project (`.git`, nested repositories) and every hooks
   folder is read-only for the command as a whole.
 - With `core.hooksPath` naming a folder in the project, a command cannot change
@@ -34,7 +34,24 @@ folders as they are; the message says why. Cases you can fix yourself:
   before its install, for example): create it (empty), or run the hook tool's
   own install in a normal terminal.
 
-`HUSKY=0` is set for sandboxed commands.
+Commands also stay refused in these cases until you repair them:
+
+- **Too many files** (more than a million files and folders in the project):
+  open a smaller folder, or move generated files out of it.
+- **A folder that cannot be read**, because of its permissions or because its
+  path is too long: give yourself read access, or remove or shorten it.
+- **Broken settings** of any repository in the project: the message names the
+  file. Correct it, or remove that repository.
+- **A missing include:** a settings file names a file of the project that is not
+  there (`include.path`). Create it, or remove the line.
+- **A settings or pointer file that is not a plain file or is larger than
+  1 MiB:** replace it by a plain file.
+- **A link directly in a git folder, or a settings file or `index` with a second
+  name** (a hard link): replace it by a real copy.
+
+So that hook tools do not try to install hooks, sandboxed commands get
+`HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
+`CARGO_HUSKY_DONT_INSTALL_HOOKS=true`, unless the run sets them itself.
 
 ## Linux (bubblewrap)
 

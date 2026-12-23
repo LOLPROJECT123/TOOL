@@ -37,10 +37,16 @@ const FROZEN_FILES: [&str; 7] =
     ["config", "config.worktree", "commondir", "gitdir", "info/exclude", "info/attributes", "objects/info/alternates"];
 
 /// Added to the output of a command whose change to them was turned down.
-pub(crate) const NOT_SAVED_NOTE: &str = "TOOL keeps a repository's git folder and settings read-only for sandboxed commands, so this was not saved. Commits are not possible in sandboxed commands yet: commit from a normal terminal.";
+pub(crate) const NOT_SAVED_NOTE: &str = "Sandboxed commands cannot change a repository's git folder or settings. Commit from a normal terminal.";
 
-/// Set for every sandboxed command: hook installers that honor it do nothing.
-pub(crate) const HOOK_INSTALLER_ENV: (&str, &str) = ("HUSKY", "0");
+/// Set for every sandboxed command: hook installers that honor these do
+/// nothing.
+pub(crate) const HOOK_INSTALLER_ENV: [(&str, &str); 4] = [
+    ("HUSKY", "0"),
+    ("HUSKY_SKIP_INSTALL", "1"),
+    ("SKIP_INSTALL_SIMPLE_GIT_HOOKS", "1"),
+    ("CARGO_HUSKY_DONT_INSTALL_HOOKS", "true"),
+];
 
 /// The message for a command that is not started.
 pub(crate) fn refused(reason: &str) -> String {
@@ -346,8 +352,21 @@ impl Scan {
                 _ => {}
             }
         }
+        for (name, kind) in self.list_if_present(g)? {
+            if kind.is_symlink() {
+                return Err(format!("{} is a link", g.join(name).display()));
+            }
+        }
         for rel in FROZEN_FILES {
             self.freeze_file(&join(g, rel))?;
+        }
+        // git replaces the index, so its other name would not follow; it is
+        // checked, not kept.
+        let index = g.join("index");
+        match std::fs::symlink_metadata(&index) {
+            Ok(m) => check_plain_file(&index, m.file_type())?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} could not be read: {}", index.display(), e)),
         }
         self.hooks.insert(g.join("hooks"));
         self.modules(&g.join("modules"))?;
@@ -879,15 +898,23 @@ pub(super) fn file_id(f: &std::fs::File) -> std::io::Result<FileId> {
     })
 }
 
-/// A small file's bytes; `None` when there is no such file.
+/// A small file's bytes; `None` when there is no such file. Only a regular
+/// file is read, and opening never waits.
 fn read_small(path: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
     let unreadable = |e: std::io::Error| format!("{} could not be read: {}", path.display(), e);
-    let f = match std::fs::File::open(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let f = match options.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(unreadable(e)),
     };
+    if !f.metadata().map_err(unreadable)?.is_file() {
+        return Err(format!("{} is not a plain file", path.display()));
+    }
     let mut out = Vec::new();
     f.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut out).map_err(unreadable)?;
     if out.len() as u64 > MAX_SETTINGS_BYTES {
@@ -1363,6 +1390,48 @@ pub(super) mod tests {
             let said = scan(&ws).unwrap_err();
             assert!(said.contains(LINK_FIX) && said.contains(MORE), "{at}: {said}");
         }
+    }
+
+    #[test]
+    fn a_link_or_a_twice_named_index_in_a_git_folder_is_refused() {
+        let (t, ws) = repo();
+        write(&ws.join(".git/index"), "");
+        assert!(scan(&ws).is_ok(), "{:?}", scan(&ws));
+        std::fs::hard_link(ws.join(".git/index"), ws.join("second")).unwrap();
+        let said = scan(&ws).unwrap_err();
+        assert!(said.contains("index") && said.contains("more than one name"), "{said}");
+        std::fs::remove_file(ws.join("second")).unwrap();
+        std::fs::create_dir_all(t.path().join("elsewhere")).unwrap();
+        folder_link(&ws.join(".git/logs"), &t.path().join("elsewhere"));
+        let said = scan(&ws).unwrap_err();
+        assert!(said.contains("logs is a link"), "{said}");
+    }
+
+    #[test]
+    fn only_a_small_regular_file_is_read() {
+        let (t, ws) = repo();
+        let big = t.path().join("big");
+        std::fs::write(&big, vec![b'#'; MAX_SETTINGS_BYTES as usize + 1]).unwrap();
+        assert!(read_small(&big).unwrap_err().contains("too large"));
+        let said = read_small(t.path()).unwrap_err();
+        assert!(said.contains(&t.path().display().to_string()), "{said}");
+        std::fs::write(&big, "#\n").unwrap();
+        assert_eq!(read_small(&big), Ok(Some(b"#\n".to_vec())));
+        #[cfg(unix)]
+        {
+            let pipe = t.path().join("pipe");
+            assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+            write(&ws.join(".git/config"), &format!("[include]\n\tpath = {}\n", pipe.display()));
+            // On another thread: a read that waits for a writer fails the
+            // test instead of hanging it.
+            let (done, answer) = std::sync::mpsc::channel();
+            let ws2 = ws.clone();
+            std::thread::spawn(move || done.send(scan(&ws2).map(|_| ())));
+            let said = answer.recv_timeout(std::time::Duration::from_secs(20)).expect("the scan waits").unwrap_err();
+            assert!(said.contains("pipe is not a plain file"), "{said}");
+        }
+        #[cfg(windows)]
+        let _ = ws;
     }
 
     #[test]

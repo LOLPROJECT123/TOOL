@@ -1502,9 +1502,10 @@ async fn run_isolated_inner(
     let mut env = opts.env.clone();
     let mut git = GitKept::default();
     if matches!(tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt) {
-        let (name, value) = git_map::HOOK_INSTALLER_ENV;
-        if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
-            env.push((name.into(), value.into()));
+        for (name, value) in git_map::HOOK_INSTALLER_ENV {
+            if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                env.push((name.into(), value.into()));
+            }
         }
         if *sandbox_mode != SandboxMode::ReadOnly {
             let (tier, ws, home) = (tier.clone(), workspace_dir.to_path_buf(), home.clone());

@@ -162,6 +162,21 @@ jobs:
             smoke
             echo "bwrap works with the AppArmor profile"
           fi
+          # One test makes namespaces inside the sandbox with unshare, which
+          # needs the same permission there.
+          if unshare -Urm true; then
+            echo "unshare can make a user namespace on the stock runner"
+          else
+            printf '%s\n' \
+              'abi <abi/4.0>,' \
+              'include <tunables/global>' \
+              'profile tool-ci-unshare /usr/bin/unshare flags=(unconfined) {' \
+              '  userns,' \
+              '}' | sudo tee /etc/apparmor.d/tool-ci-unshare
+            sudo apparmor_parser -r /etc/apparmor.d/tool-ci-unshare
+            unshare -Urm true
+            echo "unshare works with the AppArmor profile"
+          fi
 
       # Context for the AppContainer tests: account, privileges, session.
       - name: Runner account and privileges (Windows)

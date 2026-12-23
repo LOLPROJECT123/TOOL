@@ -174,10 +174,10 @@ async fn git_reads_work_and_git_writes_are_refused() {
 
     // Each refused write says so in the same plain line.
     for script in ["git config user.name x", "git add b.txt", "git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m two"] {
-        let script = format!("{script}; echo husky=$HUSKY");
+        let script = format!("{script}; echo husky=$HUSKY$HUSKY_SKIP_INSTALL$SKIP_INSTALL_SIMPLE_GIT_HOOKS$CARGO_HUSKY_DONT_INSTALL_HOOKS");
         let out = run(&tier, SandboxMode::WorkspaceWrite, &ws, &script, &RunOptions::new(Duration::from_secs(60))).await.expect("launch");
         assert!(String::from_utf8_lossy(&out.stderr).starts_with(NOT_SAVED_NOTE), "{script}: {out:?}");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("husky=0"), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("husky=011true"), "{out:?}");
     }
 }
 
@@ -221,7 +221,7 @@ done";
 async fn a_git_file_stays_as_it_is() {
     let Some(tier) = tier("a_git_file_stays_as_it_is") else { return };
     let pointer = "gitdir: ../../other\n";
-    for command in ["echo x >> @", "rm -f @", "mv @ @.old", "echo y > new && mv new @"] {
+    for command in ["echo x >> @", "rm -f @", "mv @ @.old", "echo y > new && mv new @", "ln @ second"] {
         let (t, ws) = workspace();
         git_dir(&t.path().join("other"), "");
         write(&ws.join("sub/.git"), pointer);
@@ -270,7 +270,7 @@ async fn namespaces_inside_the_sandbox_change_nothing_kept() {
     let script = r#"if ! unshare -Urm true; then echo nested:no; exit 0; fi
 unshare -Urm /bin/sh -c '
 if echo x > plain/added; then echo control:yes; fi
-for c in "umount .git" "mount -o remount,bind,rw .git" "mount --bind .git plain/other && echo x >> plain/other/config" "echo x >> .git/config"; do
+for c in "umount .git" "umount libs" "mv libs moved2" "mount -o remount,bind,rw .git" "mount --bind .git plain/other && echo x >> plain/other/config" "echo x >> .git/config"; do
   if ( eval "$c" ); then echo "answer:yes $c"; else echo "answer:no"; fi
 done'"#;
     let out = run(&tier, SandboxMode::WorkspaceWrite, &ws, script, &RunOptions::new(Duration::from_secs(60))).await.expect("launch");
@@ -281,8 +281,8 @@ done'"#;
     }
     println!("EVIDENCE nested namespaces: allowed; {said}");
     assert!(said.contains("control:yes"), "{out:?}");
-    // All four are refused.
-    assert_eq!(said.matches("answer:no").count(), 4, "{out:?}");
+    // All six are refused.
+    assert_eq!(said.matches("answer:no").count(), 6, "{out:?}");
     unchanged(&ws);
 }
 
@@ -320,13 +320,20 @@ async fn no_git_entry_is_made_in_any_way() {
         "mv new/x new/.git",
         "ln -s x new/.git",
         "mkdir new/.GIT",
+        "ln plain/file new/.git",
+        "echo x > new/.git",
         // The controls.
         "mv new/x2 new/y",
         "ln -s x new/z",
         "mkdir new/other",
+        "ln plain/file new/second",
+        "echo x > new/written",
     ]
     .map(String::from);
-    assert_eq!(worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await, [false, false, false, true, true, true]);
+    assert_eq!(
+        worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await,
+        [false, false, false, false, false, true, true, true, true, true]
+    );
     assert!(std::fs::symlink_metadata(ws.join("new/.git")).is_err());
 }
 

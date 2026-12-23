@@ -101,7 +101,7 @@ fn kept(map: &GitMap) -> Kept<'_> {
     Kept { folders, files, names }
 }
 
-const NEW_REPOSITORY_NOTE: &str = "new repositories cannot be made in the project on macOS; make them in a normal terminal";
+const NEW_REPOSITORY_NOTE: &str = "Sandboxed commands cannot make a new repository in the project on macOS. Make it from a normal terminal.";
 const CROSS_DEVICE_NOTE: &str = "For a sandboxed command, each folder above a git or hooks folder is its own mount: a direct rename or hard link across it fails with \"cross-device\", while `mv` works.";
 
 /// A line to add to a command's output when it shows one of the two refusals
@@ -170,7 +170,7 @@ fn quoted(path: &Path) -> Result<String, String> {
 pub(crate) fn seatbelt_rules(map: &GitMap) -> Result<String, String> {
     // New repositories are not made here.
     let mut out = format!(
-        "(deny file-write-create (require-all (subpath {}) (regex #\"/\\.[gG][iI][tT]$\")))",
+        "(deny file-write-create file-link (require-all (subpath {}) (regex #\"/\\.[gG][iI][tT]$\")))",
         quoted(&map.workspace)?
     );
     // Kept folders and files are not changed, renamed, removed or given a
