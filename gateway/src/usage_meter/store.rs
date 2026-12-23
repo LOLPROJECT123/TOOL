@@ -332,11 +332,13 @@ pub fn set_balance(conn: &Connection, b: &Balance) -> Result<()> {
     Ok(())
 }
 
-pub const BEFORE_SQL: &str = "SELECT 1 FROM spend_ledger NOT INDEXED WHERE rowid > ?1 AND created_at < ?2 LIMIT 1";
+pub const STAMPS_SQL: &str = "SELECT MIN(created_at), MAX(created_at) FROM spend_ledger NOT INDEXED WHERE rowid > ?1";
 
-/// Whether a ledger row after `rowid` is stamped before `at`.
-pub fn stamped_before(conn: &Connection, rowid: i64, at: &str) -> Result<bool> {
-    Ok(conn.prepare_cached(BEFORE_SQL)?.exists(params![rowid, at])?)
+/// The earliest and latest stamp of the ledger rows after `rowid`.
+pub fn stamps_after(conn: &Connection, rowid: i64) -> Result<Option<(String, String)>> {
+    let (low, high): (Option<String>, Option<String>) =
+        conn.prepare_cached(STAMPS_SQL)?.query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(low.zip(high))
 }
 
 pub fn delete_balance(conn: &Connection, provider: &str) -> Result<()> {

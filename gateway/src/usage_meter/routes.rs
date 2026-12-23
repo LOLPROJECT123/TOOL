@@ -25,6 +25,7 @@ use serde_json::{json, Value as Body};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 
 pub const HISTORY_MAX_DAYS: i64 = 400;
 const MAX_AMOUNT: f64 = 1e12;
@@ -38,14 +39,25 @@ pub fn routes() -> Router<AppState> {
 /// The kept ledger sums, one for this router's database.
 type Shared = Arc<Mutex<Cache>>;
 
+/// Meter reads that may run or wait on a blocking thread at once. The rest
+/// wait without holding one.
+const READS_AT_ONCE: usize = 4;
+type Turns = Arc<Semaphore>;
+
 /// `routes` asking these engines for their windows.
 pub fn routes_with(engines: Engines) -> Router<AppState> {
+    routes_sharing(engines, Shared::default(), Arc::new(Semaphore::new(READS_AT_ONCE)))
+}
+
+/// `routes_with` on sums and turns the caller can also see.
+pub fn routes_sharing(engines: Engines, shared: Shared, turns: Turns) -> Router<AppState> {
     Router::new()
         .route("/usage-meter", get(meter_handler))
         .route("/usage-meter/history", get(history_handler))
         .route("/usage-meter/balance/{provider}", put(put_balance).delete(delete_balance))
         .layer(Extension(engines))
-        .layer(Extension(Shared::default()))
+        .layer(Extension(shared))
+        .layer(Extension(turns))
 }
 
 fn fail(status: StatusCode, message: &str) -> Response {
@@ -269,6 +281,9 @@ fn may_overprice(conn: &Connection, provider: &str, model: &str, now: DateTime<U
     })
 }
 
+const EITHER_WAY: &str =
+    "Some calls are estimates and at least one isn't included, so the real amount can be lower or higher.";
+
 /// This chat, from its saved replies. A call that saved no reply (failed or
 /// stopped) is not tied to a chat, so a figure is "at least" unless a price
 /// behind it may be too high.
@@ -301,6 +316,10 @@ fn chat_period(conn: &Connection, sid: &str, now: DateTime<Utc>) -> anyhow::Resu
             sum.latest = t.latest;
         }
     }
+    let sums = || by_provider.values().flatten();
+    // A total that "may be less" must not be read as a limit while a call is
+    // left out of it.
+    let either_way = sums().any(|s| s.over) && sums().any(|s| s.missing > 0);
     let lines = by_provider
         .into_iter()
         .map(|(provider, sum)| {
@@ -325,7 +344,11 @@ fn chat_period(conn: &Connection, sid: &str, now: DateTime<Utc>) -> anyhow::Resu
             Line { provider: name(&provider), spent, reserved: Value::unknown(USD), unconfirmed: Value::unknown(USD) }
         })
         .collect();
-    Ok(period(lines, Value::unknown(USD)))
+    let mut body = period(lines, Value::unknown(USD));
+    if either_way {
+        body["note"] = json!(EITHER_WAY);
+    }
+    Ok(body)
 }
 
 // ---- balances and plans ---------------------------------------------------
@@ -369,11 +392,11 @@ fn balance_rows<Z: TimeZone>(
             let mut remaining = Value::unknown(&b.currency);
             let note = if b.currency != USD {
                 Some(format!("Spending is recorded in US dollars, so it is not taken from a balance in {}.", b.currency))
-            } else if match b.ledger_rowid {
-                Some(rowid) => cache.clock_moved_back(conn, rowid, &b.entered_at)?,
-                None => false,
+            } else if let Some(doubt) = match b.ledger_rowid {
+                Some(rowid) => cache.clock_doubt(conn, rowid, &b.entered_at, &until)?,
+                None => None,
             } {
-                Some("This computer's clock was put back after you entered this. Enter the current balance.".to_string())
+                Some(format!("A call was recorded with {doubt}, so the remaining amount isn't certain. Enter the balance again."))
             } else {
                 let from = spent_since(zone, b)?;
                 if !reads.contains_key(&from) {
@@ -418,13 +441,16 @@ pub struct Clock<Z> {
 }
 
 /// Everything in one answer is read in one transaction of `conn`, the meter's
-/// own read-only connection, so the figures fit together. `windows` is asked
-/// for what is known about the last reply's model.
+/// own read-only connection, so the figures fit together. `after_sums` runs
+/// between the money sums and the chat's records (tests write there).
+/// `windows` is asked for what is known about the last reply's model, after
+/// the transaction has ended: asking an engine takes a while.
 pub fn meter<Z: TimeZone>(
     conn: &Connection,
     shared: &Mutex<Cache>,
     chat: &Chat,
     clock: &Clock<Z>,
+    after_sums: impl FnOnce(),
     windows: impl FnOnce(&Finished) -> Windows,
 ) -> anyhow::Result<Body> {
     let Clock { zone, now, started } = clock;
@@ -445,14 +471,17 @@ pub fn meter<Z: TimeZone>(
     all_json["since"] = json!(store::ledger_began(&tx)?);
     let balances = balance_rows(&tx, &mut cache, zone, now)?;
     drop(cache);
+    after_sums();
     let last = last_finished(&tx, sid)?;
+    let chat_money = chat_period(&tx, sid, now)?;
+    drop(tx);
     let windows = last.as_ref().map(windows).unwrap_or_default();
     Ok(json!({
         "session_id": sid,
         "generated_at": at,
         "context": context_part(chat, last.as_ref(), windows),
         "speed": { "last_reply": speed(last.as_ref()) },
-        "money": { "currency": USD, "chat": chat_period(&tx, sid, now)?, "today": today_json, "all_time": all_json },
+        "money": { "currency": USD, "chat": chat_money, "today": today_json, "all_time": all_json },
         "balances": balances,
         "plans": plan_slots(),
     }))
@@ -494,6 +523,7 @@ pub fn history<Z: TimeZone>(
 }
 
 /// Compare the kept sums with a full read now and then, away from the answer.
+/// Takes the sums' lock, so only call it from a blocking thread.
 fn check_later(shared: &Shared, path: PathBuf) {
     if !sums::lock(shared).check_due(sums::CHECK_EVERY) {
         return;
@@ -515,9 +545,17 @@ fn this_computer() -> Clock<Local> {
     Clock { zone: Local, now: Utc::now(), started: store::started() }
 }
 
-/// Reading and summing run away from the async workers.
-async fn blocking(f: impl FnOnce() -> anyhow::Result<Option<Body>> + Send + 'static) -> Response {
-    match tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(e.into())) {
+/// Reading and summing run away from the async workers, a few at a time.
+async fn blocking(turns: Turns, f: impl FnOnce() -> anyhow::Result<Option<Body>> + Send + 'static) -> Response {
+    let Ok(turn) = turns.acquire_owned().await else {
+        return unreadable(anyhow::anyhow!("the meter is shutting down"));
+    };
+    // The turn goes with the thread, also if the request is given up.
+    let read = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        f()
+    });
+    match read.await.unwrap_or_else(|e| Err(e.into())) {
         Ok(Some(v)) => Json(v).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "Session not found"),
         Err(e) => unreadable(e),
@@ -529,16 +567,17 @@ async fn meter_handler(
     State(state): State<AppState>,
     Extension(engines): Extension<Engines>,
     Extension(shared): Extension<Shared>,
+    Extension(turns): Extension<Turns>,
     Query(q): Query<MeterQuery>,
 ) -> Response {
     let path: PathBuf = state.config.db_path.clone();
     let pricing = state.pricing.clone();
     let runtime = tokio::runtime::Handle::current();
-    check_later(&shared, path.clone());
-    blocking(move || {
+    blocking(turns, move || {
+        check_later(&shared, path.clone());
         let conn = store::open_read(&path)?;
         let Some(chat) = store::chat(&conn, &q.session)? else { return Ok(None) };
-        let answer = meter(&conn, &shared, &chat, &this_computer(), |last| {
+        let answer = meter(&conn, &shared, &chat, &this_computer(), || {}, |last| {
             let (row, local) = (&last.row, last.record.residency == "Local");
             let engine = local
                 .then(|| runtime.block_on(engine_window(&engines, &row.provider, &row.model_asked)))
@@ -561,11 +600,15 @@ async fn history_handler(
     _owner: OwnerOnly,
     State(state): State<AppState>,
     Extension(shared): Extension<Shared>,
+    Extension(turns): Extension<Turns>,
     Query(q): Query<HistoryQuery>,
 ) -> Response {
     let path = state.config.db_path.clone();
-    check_later(&shared, path.clone());
-    blocking(move || history(&store::open_read(&path)?, &shared, &this_computer(), q.days.unwrap_or(30)).map(Some)).await
+    blocking(turns, move || {
+        check_later(&shared, path.clone());
+        history(&store::open_read(&path)?, &shared, &this_computer(), q.days.unwrap_or(30)).map(Some)
+    })
+    .await
 }
 
 #[derive(Deserialize)]

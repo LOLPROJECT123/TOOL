@@ -77,8 +77,10 @@ Amounts are in US dollars.
 The spend ledger does not record which chat a call belonged to. **This chat**
 is therefore added up from the replies saved in the chat, and is always an
 estimate, marked "at least" unless a price behind it may be too high. A call that failed or was stopped saved no reply,
-so it counts in today's and the all-time figures but not in this chat's. This
-chat's reserved and unconfirmed amounts are unknown.
+so it counts in today's and the all-time figures but not in this chat's. When
+some of a chat's amounts may be too high and another call is left out, a note
+says the real amount can be lower or higher. This chat's reserved and
+unconfirmed amounts are unknown.
 
 ## How the totals are kept
 
@@ -86,8 +88,9 @@ Settled and unconfirmed calls do not change again, so their sums are kept in
 memory and a request reads only newer and still running calls. Everything is
 read again after a restart, when a price row changes, or when the ledger does
 not hold what was read before. About every 15 minutes of use a full read is
-compared with the kept sums, and the fresh one is used if they differ. Each
-answer is read from one moment of the database.
+compared with the kept sums, and the fresh one is used if they differ. A ledger
+row changed by hand is noticed at that comparison. Each answer is read from one
+moment of the database.
 
 ## Balances and plans
 
@@ -95,8 +98,9 @@ No provider is asked for a balance yet, so `reported` is unknown, and so are
 the subscription plan slots. A balance you typed, minus the spend recorded
 from then on, is an estimate. For a balance dated the day you typed it, spend
 is counted from the moment you typed it; for an earlier date, from the start of
-that day. Dates are from the year 2000 on. If this computer's clock was put
-back after you typed a balance, what is left is unknown until you enter it
-again. Spend outside TOOL is not counted. If more
+that day. Dates are from the year 2000 on. If a call written after you typed a
+balance carries an earlier time than it, or a later time than today, what is
+left is unknown until you enter it again. Balances typed before this version
+get no such check. Spend outside TOOL is not counted. If more
 was used than you entered, the answer says so instead of showing a negative
 number. A balance in another currency is kept as typed and never converted.

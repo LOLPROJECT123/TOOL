@@ -44,9 +44,9 @@ pub struct Cache {
     open: BTreeSet<i64>,
     held: Quarters,
     checked: Option<Instant>,
-    /// For each balance: how far the ledger was searched for a row stamped
-    /// before it, and whether one was found.
-    clock: BTreeMap<(i64, String), (i64, bool)>,
+    /// For each balance: how far the ledger was looked at, and the earliest
+    /// and latest stamp of the rows written after it.
+    clock: BTreeMap<(i64, String), (i64, Option<(String, String)>)>,
     /// Ledger rows read so far, to show what a request costs.
     pub rows_read: u64,
 }
@@ -250,13 +250,32 @@ impl Cache {
         due
     }
 
-    /// Whether a row written after `rowid` is stamped before `at`: the clock
-    /// was put back. Only rows not searched before are looked at.
-    pub fn clock_moved_back(&mut self, conn: &Connection, rowid: i64, at: &str) -> Result<bool> {
-        let (from, found) = self.clock.get(&(rowid, at.to_string())).copied().unwrap_or((rowid, false));
-        let found = found || (self.last_rowid > from && store::stamped_before(conn, from, at)?);
-        self.clock.insert((rowid, at.to_string()), (self.last_rowid.max(rowid), found));
-        Ok(found)
+    /// Why a balance typed at `at`, when `rowid` was the newest row, cannot be
+    /// counted down: a row written since is stamped before it, or at `until`
+    /// or later, as after a clock that was moved. Only rows not looked at
+    /// before are read.
+    pub fn clock_doubt(&mut self, conn: &Connection, rowid: i64, at: &str, until: &str) -> Result<Option<&'static str>> {
+        let key = (rowid, at.to_string());
+        let (from, mut span) = self.clock.get(&key).cloned().unwrap_or((rowid, None));
+        if self.last_rowid > from {
+            if let Some((low, high)) = store::stamps_after(conn, from)? {
+                span = Some(match span {
+                    Some((a, b)) => (a.min(low), b.max(high)),
+                    None => (low, high),
+                });
+            }
+        }
+        let doubt = span.as_ref().and_then(|(low, high)| {
+            if low.as_str() < at {
+                Some("an earlier time than this balance")
+            } else if high.as_str() >= until {
+                Some("a later time than today")
+            } else {
+                None
+            }
+        });
+        self.clock.insert(key, (self.last_rowid.max(rowid), span));
+        Ok(doubt)
     }
 
     /// Everything, carried-over spend included.

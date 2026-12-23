@@ -180,7 +180,7 @@ fn clock(now: &str) -> Clock<Zone> {
 fn answer_by(e: &Env, sid: &str, clock: &Clock<Zone>) -> Json {
     let conn = store::open_read(&e.state.config.db_path).unwrap();
     let chat = store::chat(&conn, sid).unwrap().unwrap();
-    meter(&conn, &e.cache, &chat, clock, |_| Windows::default()).unwrap()
+    meter(&conn, &e.cache, &chat, clock, || {}, |_| Windows::default()).unwrap()
 }
 
 fn answer(e: &Env, sid: &str, now: &str) -> Json {
@@ -623,7 +623,7 @@ fn reading_writes_nothing_and_the_dated_reads_use_the_indexes() {
         })
         .unwrap()
     };
-    for sql in [store::ROWS_AFTER_SQL, store::ROW_SQL, store::BEFORE_SQL] {
+    for sql in [store::ROWS_AFTER_SQL, store::ROW_SQL, store::STAMPS_SQL] {
         assert!(plan(sql).contains("INTEGER PRIMARY KEY"), "{}", plan(sql));
     }
     for sql in [store::ROWS_BETWEEN_SQL, store::BEGAN_SQL] {
@@ -1045,11 +1045,15 @@ fn one_answer_is_read_from_one_moment() {
     reply(&e, &sid, "claude", "Third-party API", 0.5, "price_row", (10, 2), 3.0);
     let conn = store::open_read(&e.state.config.db_path).unwrap();
     let chat = store::chat(&conn, &sid).unwrap().unwrap();
-    let v = meter(&conn, &e.cache, &chat, &clock("2026-06-01T12:00:00Z"), |_| {
-        reply(&e, &sid, "claude", "Third-party API", 9.0, "price_row", (10, 2), 3.0);
+    let write = || reply(&e, &sid, "claude", "Third-party API", 9.0, "price_row", (10, 2), 3.0);
+    let mut asked = false;
+    let v = meter(&conn, &e.cache, &chat, &clock("2026-06-01T12:00:00Z"), write, |_| {
+        // An engine is asked with no transaction held open.
+        asked = conn.is_autocommit();
         Windows::default()
     })
     .unwrap();
+    assert!(asked);
     is(&v["money"]["chat"]["spent"], "estimated", 0.5, "price table");
 }
 
@@ -1117,8 +1121,88 @@ async fn a_clock_put_back_after_a_balance_was_typed_makes_the_rest_unknown() {
     settled(&e.db, "openai", 1.0, "2026-04-01T12:00:00+00:00");
     let b = claude();
     unknown(&b["remaining"]);
-    assert!(b["note"].as_str().unwrap().contains("clock"), "{b}");
+    assert!(b["note"].as_str().unwrap().contains("an earlier time"), "{b}");
     // A balance stored before the ledger position was kept is as before.
     e.db.with_conn(|c| Ok(c.execute("UPDATE usage_meter_balances SET ledger_rowid = NULL", [])?)).unwrap();
     is(&claude()["remaining"], "estimated", 9.0, "TOOL's estimate");
+}
+
+#[tokio::test]
+async fn a_row_stamped_after_today_makes_the_rest_unknown() {
+    let e = env();
+    let sid = chat(&e);
+    let body = json!({ "amount": 10.0, "currency": "USD", "date": "2026-05-01" });
+    let (st, _) = call(&e.app, "PUT", "/api/usage-meter/balance/claude", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let claude = || {
+        let v = answer(&e, &sid, "2999-01-01T00:00:00Z");
+        v["balances"].as_array().unwrap().iter().find(|b| b["provider"] == "claude").unwrap().clone()
+    };
+    is(&claude()["remaining"], "estimated", 10.0, "TOOL's estimate");
+    // Written with the clock far ahead, which was then set right.
+    settled(&e.db, "claude", 1.0, "3000-01-01T12:00:00+00:00");
+    let b = claude();
+    unknown(&b["remaining"]);
+    assert!(b["note"].as_str().unwrap().contains("a later time"), "{b}");
+}
+
+/// While one request holds the sums, others wait on blocking threads or for
+/// their turn, never on the async worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn waiting_for_the_sums_does_not_stop_the_async_worker() {
+    let e = env();
+    let sid = chat(&e);
+    let shared = Arc::new(std::sync::Mutex::new(Cache::default()));
+    let turns = Arc::new(tokio::sync::Semaphore::new(2));
+    let app = super::routes::routes_sharing(Engines::default(), shared.clone(), turns.clone())
+        .layer(axum::Extension(Principal::Owner(crate::principal::OwnerPrincipal { session_id: None })))
+        .with_state(e.state.clone());
+
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (ran, has_run) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _sums = super::sums::lock(&shared);
+        held.send(()).unwrap();
+        // Only a stopped worker lets this run out.
+        has_run.recv_timeout(std::time::Duration::from_secs(60)).is_ok()
+    });
+    is_held.recv().unwrap();
+    let requests: Vec<_> = [format!("/usage-meter?session={sid}"), "/usage-meter/history".into()]
+        .iter()
+        .cycle()
+        .take(6)
+        .map(|uri| {
+            let (app, uri) = (app.clone(), uri.clone());
+            tokio::spawn(async move { call(&app, "GET", &uri, ROOT, None).await.0 })
+        })
+        .collect();
+    // Runs on the one worker, after the turns are all taken.
+    let probe = tokio::spawn(async move {
+        while turns.available_permits() > 0 && !holder.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let _ = ran.send(());
+        holder
+    });
+    let holder = probe.await.unwrap();
+    assert!(holder.join().unwrap(), "the async worker stopped, or the reads took no turns");
+    for request in requests {
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn a_chat_with_a_high_estimate_and_a_missing_call_says_both_ways() {
+    let e = env();
+    let sid = chat(&e);
+    let note = || answer(&e, &sid, "2999-01-01T00:00:00Z")["money"]["chat"]["note"].clone();
+    // An amount that may be above the real one.
+    reply(&e, &sid, "claude", "Third-party API", 1.0, "upper_bound", (10, 2), 3.0);
+    assert!(note().is_null(), "{}", note());
+    // A call with no cost to add, from another provider.
+    reply(&e, &sid, "openai", "Third-party API", 9.0, "reserved_upper_bound_usage_not_reported", (10, 2), 3.0);
+    let said = note();
+    assert!(said.as_str().unwrap().contains("lower or higher"), "{said}");
+    let v = answer(&e, &sid, "2999-01-01T00:00:00Z");
+    is(&v["money"]["chat"]["spent"], "estimated", 1.0, "TOOL's estimate");
 }
