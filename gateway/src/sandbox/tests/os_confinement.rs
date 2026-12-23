@@ -37,6 +37,32 @@ fn sandbox_evidence_report() {
     }
 }
 
+/// The command's environment holds no cargo variable of the gateway's own.
+/// The hook installer settings are added for the command: each is there once,
+/// with exactly its value.
+#[cfg_attr(windows, allow(dead_code))]
+fn assert_no_gateway_env(env: &str) {
+    let mut lines: Vec<&str> = env.lines().collect();
+    for (name, value) in crate::sandbox::git_map::HOOK_INSTALLER_ENV {
+        let ours = format!("{name}={value}");
+        assert_eq!(lines.iter().filter(|l| **l == ours).count(), 1, "{ours} is not there once: {env}");
+        lines.retain(|l| *l != ours);
+    }
+    assert!(!lines.iter().any(|l| l.contains("CARGO_")), "gateway environment leaked into the sandbox: {env}");
+}
+
+#[test]
+fn only_the_hook_installer_settings_are_let_through() {
+    let ours: String = crate::sandbox::git_map::HOOK_INSTALLER_ENV.map(|(n, v)| format!("{n}={v}\n")).concat();
+    let passes = |env: &str| std::panic::catch_unwind(|| assert_no_gateway_env(env)).is_ok();
+    assert!(passes(&format!("DO_NOT_TRACK=1\n{ours}")));
+    assert!(!passes(&format!("{ours}CARGO_MANIFEST_DIR=/x\n")), "a gateway variable");
+    let other = ours.replace("DONT_INSTALL_HOOKS=true", "DONT_INSTALL_HOOKS=false");
+    assert!(!passes(&other), "another value");
+    assert!(!passes(&format!("{ours}{ours}")), "twice");
+    assert!(!passes("DO_NOT_TRACK=1\n"), "missing");
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -173,7 +199,7 @@ mod unix {
         let env = text(&out.stdout);
         assert_eq!(out.exit_code, Some(0), "stderr: {}", text(&out.stderr));
         assert!(env.contains("DO_NOT_TRACK=1"), "{}", env);
-        assert!(!env.contains("CARGO_"), "gateway environment leaked into the sandbox: {}", env);
+        assert_no_gateway_env(&env);
     }
 
     /// The timeout ends the command; it does not run to completion.
