@@ -1,0 +1,44 @@
+/* The temporary chat covers the whole screen, so every way out of it goes
+   through its own close button, which asks first. */
+.m-root .m-sheet:has(.m-temp) {
+  height: var(--m-height, 100dvh);
+  max-height: var(--m-height, 100dvh);
+  margin: var(--m-top, 0px) 0 auto;
+  border-radius: 0;
+}
+.m-sheet-body:has(.m-temp) {
+  height: 100%;
+  max-height: 100%;
+  padding-top: max(0.25rem, env(safe-area-inset-top, 0px));
+}
+.m-temp {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* On a short screen the banner gives way and scrolls; the choices stay. */
+.m-temp-top {
+  flex: 0 1 auto;
+  min-height: 2.75rem;
+  overflow-y: auto;
+}
+.m-temp-banner {
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  overflow-wrap: anywhere;
+}
+.m-temp-banner p { margin: 0; }
+.m-temp-chips {
+  flex: none;
+  display: flex;
+  gap: 0.375rem;
+  padding: 0.375rem 0;
+}
+.m-temp-chips .m-model { flex: 0 1 auto; min-width: 0; }
+.m-temp-chips .m-pill:last-child { flex: none; }
+.m-temp > .m-scroll { min-height: 3rem; padding-left: 0; padding-right: 0; }
+.m-temp > .m-dock { padding: 0.25rem 0 0; }
+.m-temp-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }

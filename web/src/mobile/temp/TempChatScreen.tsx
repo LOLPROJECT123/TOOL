@@ -1,0 +1,332 @@
+import { useEffect, useRef, useState } from 'react';
+import { MarkdownRenderer } from '../../components/MarkdownRenderer';
+import { hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
+import { ModelPicker, resolveSelection } from '../../components/ModelPicker';
+import type { PickedModel, Selected } from '../../components/ModelPicker';
+import type { SystemDiscoveryReport } from '../../types';
+import { DEFAULT_MODELS, askStartingModel, detectedModels, startingChoice, type Privacy } from '../home/models';
+import { Icon } from '../shell/icons';
+import { ICONS } from '../shell/iconPaths';
+import { getJson, messageOf } from '../shell/reach';
+import { Sheet } from '../shell/Sheet';
+import { askTemporary, leavesHome, type Reply, type Turn } from './api';
+import './temp.css';
+
+// The chat lives in this component's memory and nowhere else: nothing goes to
+// storage, the address or the page title.
+
+interface Shown extends Turn {
+  reply?: Reply;
+}
+
+interface Setup {
+  discovery: SystemDiscoveryReport;
+  start: Selected;
+  /** The Local Only lock of the computer running Harness. */
+  locked: boolean;
+}
+
+const PRIVACY_NAMES: Record<Privacy, string> = { local_only: 'Local Only', api_ok: 'API allowed' };
+
+function Message({ turn }: { turn: Shown }) {
+  const [copied, setCopied] = useState<'' | 'Copied' | 'Could not copy'>('');
+  const mine = turn.role === 'user';
+  const r = turn.reply;
+  return (
+    <li className={mine ? 'm-msg m-mine' : 'm-msg'}>
+      <span className="m-hidden">{mine ? 'You:' : 'Model:'}</span>
+      <div className="m-bubble">{mine ? turn.content : <MarkdownRenderer content={turn.content || 'The model returned no text.'} />}</div>
+      {r && (
+        <div className="m-meta">
+          {r.cut && <span>Reply cut at 100,000 characters</span>}
+          <span>
+            {r.model} · {r.residency} · {r.input_tokens} in / {r.output_tokens} out ({r.tokens_reported ? 'reported' : 'estimated'}) ·{' '}
+            {Math.round(r.response_ms)} ms · ${r.cost_usd.toFixed(5)}
+          </span>
+          {!r.usage_recorded && <span>Usage figures for this reply could not be recorded</span>}
+          <button
+            type="button"
+            className="m-text-button"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(turn.content);
+                setCopied('Copied');
+              } catch {
+                setCopied('Could not copy');
+              }
+            }}
+          >
+            {copied || 'Copy'}
+          </button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function Chat({ onLeft }: { onLeft: () => void }) {
+  const [setup, setSetup] = useState<Setup | null>(null);
+  const [setupProblem, setSetupProblem] = useState('');
+  const [setupTry, setSetupTry] = useState(0);
+  const [picked, setPicked] = useState<PickedModel | null>(null);
+  const [privacy, setPrivacy] = useState<Privacy>('local_only');
+  const [turns, setTurns] = useState<Shown[]>([]);
+  const [waiting, setWaiting] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+  const [problem, setProblem] = useState('');
+  const [sheet, setSheet] = useState<'model' | 'privacy' | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const [said, setSaid] = useState('');
+  const controller = useRef<AbortController | null>(null);
+  const end = useRef<HTMLDivElement>(null);
+  const stay = useRef<HTMLButtonElement>(null);
+  const hosted = useHostedModel();
+
+  useEffect(() => {
+    let stale = false;
+    (async () => {
+      try {
+        const [lock, discovery] = await Promise.all([
+          getJson<{ enabled?: boolean }>('/api/settings/local-only', 'Could not read the privacy level.'),
+          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.'),
+        ]);
+        const start = startingChoice(discovery, await askStartingModel());
+        if (stale) return;
+        setSetupProblem('');
+        setSetup({ discovery, start, locked: lock.enabled !== false });
+      } catch (e) {
+        if (!stale) setSetupProblem(messageOf(e, 'Could not get ready to chat.'));
+      }
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [setupTry]);
+
+  // Leaving the screen ends the wait.
+  useEffect(() => () => controller.current?.abort(), []);
+
+  const unsaved = turns.length > 0 || waiting !== null || draft.trim() !== '';
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsaved]);
+
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' });
+  }, [turns.length, waiting]);
+  useEffect(() => {
+    if (leaving) stay.current?.focus();
+  }, [leaving]);
+
+  const wanted: Selected | null = picked
+    ? { provider: picked.provider, model_id: picked.model_id, hosted: picked.hosted, endpoint: picked.endpoint ?? undefined, name: picked.name, fromPicker: true }
+    : (setup?.start ?? null);
+  const options = wanted && setup ? [...detectedModels(setup.discovery), ...hostedModelEntries(hosted, modelKey(wanted)), ...DEFAULT_MODELS] : [];
+  const selection = wanted ? resolveSelection(options, wanted, null) : null;
+  const model = selection?.model;
+  const cloud = !!model && leavesHome(model.provider, model.endpoint);
+  const level: Privacy = setup?.locked ? 'local_only' : privacy;
+
+  const send = async () => {
+    const text = draft.trim();
+    if (!text || !model || selection?.problem || waiting !== null) return;
+    const stop = new AbortController();
+    controller.current = stop;
+    setProblem('');
+    setSaid('');
+    setDraft('');
+    setWaiting(text);
+    const answer = await askTemporary(
+      {
+        provider: model.provider,
+        model_id: model.model_id,
+        endpoint: model.endpoint,
+        privacy_class: level,
+        messages: [...turns.map(({ role, content }) => ({ role, content })), { role: 'user', content: text }],
+        // Only a model the owner picked for this chat may cost money.
+        allow_paid: !!picked,
+      },
+      stop.signal,
+    );
+    // Stopped or left: the words are already back in the box.
+    if (stop.signal.aborted) return;
+    controller.current = null;
+    setWaiting(null);
+    if ('reply' in answer) {
+      setTurns((all) => [...all, { role: 'user', content: text }, { role: 'assistant', content: answer.reply.text, reply: answer.reply }]);
+      setSaid('Reply received.');
+    } else {
+      setDraft((now) => (now ? `${text}\n\n${now}` : text));
+      setProblem(answer.sent && cloud ? `${answer.problem} A paid provider may still count it.` : answer.problem);
+    }
+  };
+
+  const stopWaiting = () => {
+    const text = waiting;
+    controller.current?.abort();
+    controller.current = null;
+    setWaiting(null);
+    if (text !== null) setDraft((now) => (now ? `${text}\n\n${now}` : text));
+    setProblem('Stopped waiting. Your message is back in the box. A paid provider may still count it.');
+  };
+
+  const requestLeave = () => {
+    if (sheet) setSheet(null);
+    else if (unsaved) setLeaving(true);
+    else onLeft();
+  };
+
+  return (
+    <>
+      <Sheet title="Temporary chat" onClose={requestLeave}>
+        <div className="m-temp">
+          <div className="m-temp-top">
+            <div className="m-temp-banner" role="note">
+              <p>Temporary chat. TOOL doesn't save it. It's gone when you close or leave it.</p>
+              {cloud && <p>{model.provider} receives your messages and may keep them under its own terms.</p>}
+            </div>
+            {setupProblem && (
+              <p className="m-problem" role="alert">
+                {setupProblem}
+                <button type="button" className="m-text-button" onClick={() => setSetupTry((n) => n + 1)}>
+                  Try again
+                </button>
+              </p>
+            )}
+            {selection?.problem && <p className="m-problem">This model is not available. Choose another one.</p>}
+          </div>
+          <div className="m-temp-chips">
+            <button type="button" className="m-pill m-model" onClick={() => setSheet('model')} disabled={!setup}>
+              <span>Model: {model ? model.label : 'unknown'}</span>
+            </button>
+            <button type="button" className="m-pill" onClick={() => setSheet('privacy')} disabled={!setup}>
+              {setup ? PRIVACY_NAMES[level] : 'Privacy unknown'}
+            </button>
+          </div>
+
+          {leaving && (
+            <div role="alertdialog" aria-label="Leave the temporary chat?">
+              <p>Leave? This chat is not saved and will be gone.</p>
+              <div className="m-temp-actions">
+                <button type="button" className="m-pill m-strong" onClick={onLeft}>
+                  Leave
+                </button>
+                <button ref={stay} type="button" className="m-pill" onClick={() => setLeaving(false)}>
+                  Stay
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="m-scroll">
+            {turns.length === 0 && waiting === null && <p>No messages yet. The model has no tools, files or memory here.</p>}
+            <ol className="m-messages">
+              {turns.map((turn, i) => (
+                <Message key={i} turn={turn} />
+              ))}
+              {waiting !== null && <Message turn={{ role: 'user', content: waiting }} />}
+            </ol>
+            <p className="m-meta" role="status">
+              {waiting !== null ? 'Writing the reply…' : said}
+            </p>
+            <div ref={end} />
+          </div>
+
+          <div className="m-dock">
+            {problem && (
+              <div className="m-problem m-error" role="alert">
+                {problem}
+              </div>
+            )}
+            <div className="m-composer">
+              <textarea
+                aria-label="Message"
+                placeholder="Message"
+                autoComplete="off"
+                rows={1}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+              {waiting !== null ? (
+                <button type="button" className="m-round" onClick={stopWaiting} aria-label="Stop waiting">
+                  <Icon path={ICONS.stop} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="m-round"
+                  onClick={() => void send()}
+                  disabled={!draft.trim() || !model || !!selection?.problem}
+                  aria-label="Send"
+                >
+                  <Icon path={ICONS.send} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </Sheet>
+
+      {/* Beside the chat, not inside it: closing one of these is not leaving. */}
+      {sheet === 'model' && model && (
+        <Sheet title="Model" onClose={() => setSheet(null)}>
+          <div className="m-scroll">
+            <ModelPicker
+              sessionId={null}
+              privacyClass={level}
+              current={{ provider: model.provider, model_id: model.model_id, hosted: model.hosted }}
+              onChoose={(m) => {
+                setPicked(m);
+                setProblem('');
+                setSheet(null);
+              }}
+            />
+          </div>
+        </Sheet>
+      )}
+      {sheet === 'privacy' && setup && (
+        <Sheet title="Privacy" onClose={() => setSheet(null)}>
+          <p>This is for this temporary chat only.</p>
+          {setup.locked && <p>The computer running Harness is locked to Local Only, so this chat is too.</p>}
+          {(['local_only', 'api_ok'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              className="m-row"
+              aria-pressed={level === value}
+              disabled={setup.locked}
+              onClick={() => {
+                setPrivacy(value);
+                setSheet(null);
+              }}
+            >
+              <span>{value === 'local_only' ? 'Local Only' : 'API allowed (your own key)'}</span>
+            </button>
+          ))}
+        </Sheet>
+      )}
+    </>
+  );
+}
+
+export default function TempChatScreen() {
+  const [open, setOpen] = useState(true);
+  if (open) return <Chat onLeft={() => setOpen(false)} />;
+  return (
+    <>
+      <p>The temporary chat is closed. Nothing of it was saved.</p>
+      <button type="button" className="m-pill m-strong" onClick={() => setOpen(true)}>
+        Start a temporary chat
+      </button>
+    </>
+  );
+}
