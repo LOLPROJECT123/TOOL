@@ -19,9 +19,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The one argument that makes the gateway act as the check's child.
 pub const CHILD_ARG: &str = "__sandbox-device-probe";
@@ -36,6 +37,12 @@ const DEADLINE: Duration = Duration::from_secs(180);
 /// Output kept from the child; more than this is not a valid answer.
 const MAX_CHILD_OUTPUT: usize = 4096;
 const ERROR_ACCESS_DENIED: u32 = 5;
+/// The check's private folder is this and 32 hex digits.
+const FOLDER_PREFIX: &str = "harness-device-check-";
+/// The only file the check puts in its folder.
+const CHECKER: &str = "harness-device-check.exe";
+/// A younger folder may belong to a check that is still running.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -74,7 +81,7 @@ impl DeviceCheck {
             return None;
         }
         Some(format!(
-            "Not run: this Windows computer does not let sandboxed programs open {}. git needs that, so git is not started in the sandbox. Nothing on this computer was changed. Commands that do not need it still work.",
+            "Not run: this Windows computer does not let sandboxed programs open {}. git needs that, so git is not started in the sandbox. Nothing on this computer was changed. Commands that do not need it still work. The owner can check again: Terminal & Sandbox > Sandbox health > Check again.",
             denied.join(" or ")
         ))
     }
@@ -160,7 +167,12 @@ where
 {
     let cancel = Arc::new(AtomicBool::new(false));
     let _kill = Kill(cancel.clone());
-    match tokio::time::timeout(deadline, launch(cancel)).await {
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let launched = tokio::time::timeout(deadline, launch(cancel)).await;
+    #[cfg(test)]
+    TEST_LAUNCH.with(|t| *t.borrow_mut() = describe_launch(&launched, started.elapsed()));
+    match launched {
         Ok(Ok(out)) => parse_child(&out),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "Sandbox device check could not be run");
@@ -219,6 +231,47 @@ impl Gate {
         }
         self.check(false, deadline, launch).await.git_refusal()
     }
+
+    /// What to return instead of starting `program`, or `None` to start it.
+    /// A Stop (`cancel`) ends the wait, not the check: the check runs in its
+    /// own task, so its real answer is kept for everyone else.
+    pub async fn before_run<F, Fut>(
+        &'static self,
+        program: &str,
+        cancel: &AtomicBool,
+        deadline: Duration,
+        launch: F,
+    ) -> Option<Result<LaunchOutput, String>>
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<LaunchOutput, String>> + Send + 'static,
+    {
+        let mut why = None;
+        if needs_devices(program) && !cancel.load(Ordering::SeqCst) {
+            let program = program.to_string();
+            let check = tokio::spawn(async move { self.refusal(&program, deadline, launch).await });
+            tokio::select! {
+                answer = check => why = answer.unwrap_or_else(|_| Some("Not run: the sandbox device check failed.".into())),
+                _ = stopped(cancel) => {}
+            }
+        }
+        stopped_or_refused(cancel, why)
+    }
+}
+
+async fn stopped(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The last look before a start: a Stop wins over a refusal.
+fn stopped_or_refused(cancel: &AtomicBool, why: Option<String>) -> Option<Result<LaunchOutput, String>> {
+    if cancel.load(Ordering::SeqCst) {
+        let nothing = LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: false, cancelled: true };
+        return Some(Ok(nothing));
+    }
+    why.map(Err)
 }
 
 static GATE: Gate = Gate::new();
@@ -227,6 +280,38 @@ static GATE: Gate = Gate::new();
 thread_local! {
     /// Tests only: the answer this thread's runs see instead of a real one.
     pub(crate) static TEST_CHECK: std::cell::RefCell<Option<DeviceCheck>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: the gate this thread's runs wait on.
+    static TEST_GATE: std::cell::Cell<Option<&'static Gate>> = const { std::cell::Cell::new(None) };
+    /// Tests only: how this thread's last check launch ended.
+    pub(crate) static TEST_LAUNCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// For a failing test: how the child ended, without its output or any path.
+#[cfg(test)]
+fn describe_launch(
+    launched: &Result<Result<LaunchOutput, String>, tokio::time::error::Elapsed>,
+    took: Duration,
+) -> String {
+    let how = match launched {
+        Ok(Ok(o)) => format!(
+            "exit code {:?}, timed out {}, cancelled {}, {} bytes of output, {} of errors",
+            o.exit_code, o.timed_out, o.cancelled, o.stdout.len(), o.stderr.len()
+        ),
+        Ok(Err(e)) => {
+            // The paths these errors name hold the user name.
+            let mut e = e.clone();
+            for name in ["TEMP", "LOCALAPPDATA", "USERPROFILE", "USERNAME"] {
+                if let Ok(v) = std::env::var(name) {
+                    if !v.is_empty() {
+                        e = e.replace(&v, name);
+                    }
+                }
+            }
+            format!("not launched: {}", e)
+        }
+        Err(_) => "no result before the whole check's time limit".into(),
+    };
+    format!("{} after {} ms", how, took.as_millis())
 }
 
 /// The last answer, without running anything.
@@ -236,12 +321,122 @@ pub fn last_check() -> Option<DeviceCheck> {
 
 /// Called before a command is started in the AppContainer.
 #[cfg(target_os = "windows")]
-pub(crate) async fn refuse_run(program: &str) -> Option<String> {
+pub(crate) async fn before_run(program: &str, cancel: &AtomicBool) -> Option<Result<LaunchOutput, String>> {
     #[cfg(test)]
-    if let Some(c) = TEST_CHECK.with(|t| *t.borrow()) {
-        return if needs_devices(program) { c.git_refusal() } else { None };
+    {
+        if let Some(c) = TEST_CHECK.with(|t| *t.borrow()) {
+            return stopped_or_refused(cancel, needs_devices(program).then(|| c.git_refusal()).flatten());
+        }
+        if let Some(gate) = TEST_GATE.get() {
+            let launch = |_| async { Err("the test gate has no launcher".to_string()) };
+            return gate.before_run(program, cancel, DEADLINE, launch).await;
+        }
     }
-    GATE.refusal(program, DEADLINE, real::probe).await
+    GATE.before_run(program, cancel, DEADLINE, real::probe).await
+}
+
+fn new_folder_name() -> String {
+    format!("{}{}", FOLDER_PREFIX, uuid::Uuid::new_v4().simple())
+}
+
+pub(crate) fn is_check_folder_name(name: &str) -> bool {
+    name.strip_prefix(FOLDER_PREFIX).is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Open `dir` itself, never what a link or junction points to. While the
+/// handle is open the folder cannot be renamed or replaced.
+#[cfg(target_os = "windows")]
+fn open_folder(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+}
+
+#[cfg(unix)]
+fn open_folder(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir)
+}
+
+fn is_real_folder(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
+/// Remove one leftover folder if it is old and holds only the checker.
+/// `Ok(false)`: left as it was.
+fn remove_leftover(dir: &Path, now: SystemTime) -> std::io::Result<bool> {
+    let held = open_folder(dir)?;
+    let meta = held.metadata()?;
+    if !is_real_folder(&meta) {
+        return Ok(false);
+    }
+    if !now.duration_since(meta.modified()?).is_ok_and(|age| age > LEFTOVER_AGE) {
+        return Ok(false);
+    }
+    let mut has_checker = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() != CHECKER || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+        has_checker = true;
+    }
+    if has_checker {
+        std::fs::remove_file(dir.join(CHECKER))?;
+    }
+    drop(held);
+    // Removes an empty folder only, and never follows a link.
+    std::fs::remove_dir(dir)?;
+    Ok(true)
+}
+
+/// Remove check folders a stopped gateway left directly in `temp`. Returns
+/// how many were removed.
+pub(crate) fn remove_leftovers(temp: &Path, now: SystemTime) -> usize {
+    let entries = match std::fs::read_dir(temp) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(error = %e, "Could not look for old sandbox check folders");
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| is_check_folder_name(n)) else { continue };
+        // Only the folder's name is logged: its path holds the user name.
+        match remove_leftover(&entry.path(), now) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(folder = name, error = %e, "Left an old sandbox check folder in place"),
+        }
+    }
+    removed
+}
+
+/// At start-up. Only Windows makes these folders.
+pub fn remove_leftovers_in_background() {
+    #[cfg(target_os = "windows")]
+    std::thread::spawn(|| {
+        let removed = remove_leftovers(&std::env::temp_dir(), SystemTime::now());
+        if removed > 0 {
+            tracing::info!(removed, "Removed old sandbox check folders");
+        }
+    });
 }
 
 /// True for exactly `<gateway> __sandbox-device-probe`.
@@ -343,7 +538,7 @@ mod real {
 
     impl Private {
         fn new() -> Result<Self, String> {
-            let dir = std::env::temp_dir().join(format!("harness-device-check-{}", uuid::Uuid::new_v4().simple()));
+            let dir = std::env::temp_dir().join(new_folder_name());
             std::fs::create_dir(&dir).map_err(|e| format!("could not create the check folder: {}", e))?;
             Ok(Self(dir))
         }
@@ -382,7 +577,7 @@ mod real {
     pub(super) async fn probe(cancel: Arc<AtomicBool>) -> Result<LaunchOutput, String> {
         tokio::task::spawn_blocking(move || {
             let dir = Private::new()?;
-            let exe = dir.0.join("harness-device-check.exe");
+            let exe = dir.0.join(CHECKER);
             std::env::current_exe()
                 .and_then(|me| std::fs::copy(me, &exe))
                 .map_err(|e| format!("could not copy the checker: {}", e))?;
