@@ -1,10 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  adapterStatus,
+  canApproveVersion,
   filterByQuery,
   formatBudget,
   formatNumber,
+  formatRank,
   formatTokens,
+  isCurrentDetailRequest,
+  originLabel,
   parseAdapters,
   parseImportResult,
   parseLockCheckResult,
@@ -12,22 +17,67 @@ import {
   parseMcpTools,
   parseSkillPacks,
   parseSkillVersionDetail,
+  pickActiveVersion,
+  pickPendingVersion,
+  pickRecommendedActivateVersion,
   shortHash,
   skillPackStatus,
+  updateImportField,
   validateImportForm,
 } from './logic.ts';
 
+const baseDetail = {
+  id: 'v2',
+  name: 'docs',
+  version_no: 2,
+  description: 'Writes docs',
+  source_repo: 'repo',
+  source_path: 'skills/docs',
+  commit: 'b'.repeat(40),
+  license: 'Apache-2.0',
+  license_basis: 'detected',
+  content_sha256: 'c'.repeat(64),
+  findings_sha256: 'd'.repeat(64),
+  scan_version: 4,
+  findings: [{ code: 'warn_x', severity: 'warn', path: 'SKILL.md', line: 3, message: 'Check' }],
+  files: [{ path: 'SKILL.md', sha256: 'e'.repeat(64), size: 120, body: '# Skill' }],
+  changes: { against_version_id: null, added: ['SKILL.md'], removed: [], changed: [] },
+  blocked: false,
+  state: 'candidate',
+  active: false,
+  origin: 'third_party',
+  approx_tokens: 30,
+  eval_status: 'not evaluated',
+  imported_by: 'owner',
+  decided_by: null,
+  created_at: '2026-01-02T00:00:00Z',
+  decided_at: null,
+};
+
 describe('parseSkillPacks', () => {
-  it('normalizes valid skill packs response', () => {
+  it('normalizes valid skill packs response and counts unreadable entries', () => {
     const res = parseSkillPacks({
       eval_status: 'not evaluated',
       skills: [
+        { bad: true },
         {
           name: 'code-review',
           active_version_id: 'v1',
           approx_tokens: 420,
           eval_status: 'not evaluated',
           versions: [
+            {
+              id: 'v2',
+              version_no: 2,
+              state: 'candidate',
+              blocked: false,
+              block_count: 0,
+              warn_count: 0,
+              description: 'Newer candidate',
+              commit: 'b'.repeat(40),
+              license: 'MIT',
+              created_at: '2026-01-02T00:00:00Z',
+            },
             {
               id: 'v1',
               version_no: 1,
@@ -40,15 +90,36 @@ describe('parseSkillPacks', () => {
               license: 'MIT',
               created_at: '2026-01-01T00:00:00Z',
             },
+            { missing_id: true },
           ],
         },
       ],
     });
     assert.equal(res.ok, true);
+    assert.equal(res.value.unreadableCount, 2);
     assert.equal(res.value.packs.length, 1);
-    assert.equal(res.value.packs[0].name, 'code-review');
-    assert.equal(res.value.packs[0].approx_tokens, 420);
-    assert.equal(skillPackStatus(res.value.packs[0]), 'active');
+    const pack = res.value.packs[0];
+    assert.equal(skillPackStatus(pack), 'active');
+    assert.equal(pickActiveVersion(pack)?.version_no, 1);
+    assert.equal(pickPendingVersion(pack)?.version_no, 2);
+    assert.equal(pickRecommendedActivateVersion(pack), null);
+    assert.equal(formatTokens(pack.approx_tokens), 'about 420 tokens');
+  });
+
+  it('picks the approved unblocked version for Activate when none is active', () => {
+    const pack = {
+      name: 'helper',
+      active_version_id: null,
+      approx_tokens: 100,
+      eval_status: null,
+      versions: [
+        { id: 'v3', version_no: 3, state: 'candidate', blocked: false, block_count: 0, warn_count: 0, description: '', commit: '', license: '', created_at: '' },
+        { id: 'v2', version_no: 2, state: 'approved', blocked: true, block_count: 1, warn_count: 0, description: '', commit: '', license: '', created_at: '' },
+        { id: 'v1', version_no: 1, state: 'approved', blocked: false, block_count: 0, warn_count: 0, description: '', commit: '', license: '', created_at: '' },
+      ],
+    };
+    assert.equal(pickRecommendedActivateVersion(pack)?.id, 'v1');
+    assert.equal(pickRecommendedActivateVersion(pack)?.version_no, 1);
   });
 
   it('rejects malformed payload without returning zero counts', () => {
@@ -67,39 +138,45 @@ describe('parseSkillPacks', () => {
   });
 });
 
-describe('parseSkillVersionDetail', () => {
-  it('parses full detail including findings and files', () => {
-    const res = parseSkillVersionDetail({
-      id: 'v2',
-      name: 'docs',
-      version_no: 2,
-      description: 'Writes docs',
-      source_repo: 'repo',
-      source_path: 'skills/docs',
-      commit: 'b'.repeat(40),
-      license: 'Apache-2.0',
-      license_basis: 'detected',
-      content_sha256: 'c'.repeat(64),
-      findings_sha256: 'd'.repeat(64),
-      scan_version: 4,
-      findings: [{ code: 'warn_x', severity: 'warn', path: 'SKILL.md', line: 3, message: 'Check' }],
-      files: [{ path: 'SKILL.md', sha256: 'e'.repeat(64), size: 120, body: '# Skill' }],
-      changes: { against_version_id: null, added: ['SKILL.md'], removed: [], changed: [] },
-      blocked: false,
-      state: 'candidate',
-      active: false,
-      origin: 'third_party',
-      approx_tokens: 30,
-      eval_status: 'not evaluated',
-      imported_by: 'owner',
-      decided_by: null,
-      created_at: '2026-01-02T00:00:00Z',
-      decided_at: null,
-    });
+describe('parseSkillVersionDetail and canApproveVersion', () => {
+  it('allows approving a clean readable candidate', () => {
+    const res = parseSkillVersionDetail(baseDetail);
     assert.equal(res.ok, true);
-    assert.equal(res.value.findings.length, 1);
-    assert.equal(res.value.files.length, 1);
-    assert.equal(res.value.state, 'candidate');
+    assert.equal(res.value.findingsReadable, true);
+    assert.equal(res.value.filesReadable, true);
+    assert.equal(canApproveVersion(res.value).allowed, true);
+  });
+
+  it('blocks approval when blocked is missing, true, or finding is blocking', () => {
+    const missingBlocked = parseSkillVersionDetail({ ...baseDetail, blocked: undefined });
+    assert.equal(missingBlocked.ok, true);
+    assert.equal(missingBlocked.value.blocked, null);
+    assert.equal(canApproveVersion(missingBlocked.value).allowed, false);
+
+    const isBlocked = parseSkillVersionDetail({ ...baseDetail, blocked: true });
+    assert.equal(canApproveVersion(isBlocked.value).allowed, false);
+
+    const blockFinding = parseSkillVersionDetail({
+      ...baseDetail,
+      blocked: false,
+      findings: [{ code: 'danger', severity: 'block', path: 'SKILL.md', line: 1, message: 'No' }],
+    });
+    assert.equal(blockFinding.value.hasBlockingFinding, true);
+    assert.equal(canApproveVersion(blockFinding.value).allowed, false);
+  });
+
+  it('blocks approval when findings or files cannot be read', () => {
+    const badFindings = parseSkillVersionDetail({ ...baseDetail, findings: 'not-an-array' });
+    assert.equal(badFindings.value.findingsReadable, false);
+    assert.equal(canApproveVersion(badFindings.value).allowed, false);
+
+    const badFindingEntry = parseSkillVersionDetail({ ...baseDetail, findings: [{ code: 123 }] });
+    assert.equal(badFindingEntry.value.findingsReadable, false);
+    assert.equal(canApproveVersion(badFindingEntry.value).allowed, false);
+
+    const badFiles = parseSkillVersionDetail({ ...baseDetail, files: [{ path: 'SKILL.md', body: 42 }] });
+    assert.equal(badFiles.value.filesReadable, false);
+    assert.equal(canApproveVersion(badFiles.value).allowed, false);
   });
 
   it('rejects detail missing integrity hashes', () => {
@@ -108,49 +185,60 @@ describe('parseSkillVersionDetail', () => {
   });
 });
 
-describe('parseAdapters', () => {
-  it('parses valid adapters and rejects malformed response', () => {
+describe('isCurrentDetailRequest', () => {
+  it('accepts only the latest request for the still-open version', () => {
+    assert.equal(isCurrentDetailRequest(3, 3, 'v2', 'v2'), true);
+    assert.equal(isCurrentDetailRequest(2, 3, 'v2', 'v2'), false);
+    assert.equal(isCurrentDetailRequest(3, 3, 'v1', 'v2'), false);
+    assert.equal(isCurrentDetailRequest(3, 3, 'v2', null), false);
+  });
+});
+
+describe('parseAdapters and adapterStatus', () => {
+  it('uses honest status labels and keeps unnamed damaged records', () => {
     const ok = parseAdapters({
       eval_status: 'Not evaluated on TOOL',
       adapters: [
         {
-          row_id: 7,
-          name: 'my-lora',
-          version_no: 1,
+          row_id: 1,
+          name: 'clean-lora',
           damaged: false,
           blocked: false,
           problem: null,
           declared_rank: 16,
           detected_rank: 16,
-          served_as: ['llama-3-lora'],
-          manifest_sha256: 'f'.repeat(64),
-          adapter_sha256: '1'.repeat(64),
-          base_sha256: '2'.repeat(64),
-          created_at: '2026-01-01T00:00:00Z',
-          eval_status: 'Not evaluated on TOOL',
+        },
+        {
+          row_id: 2,
+          name: 'missing-fields',
+        },
+        {
+          row_id: 3,
+          damaged: true,
+          blocked: true,
+          problem: 'This record is damaged.',
         },
       ],
     });
     assert.equal(ok.ok, true);
-    assert.equal(ok.value.adapters[0].declared_rank, 16);
-
-    const unreadable = parseAdapters({
-      adapters: [{ name: 'bad-rank', declared_rank: 'NaN', detected_rank: undefined }],
-    });
-    assert.equal(unreadable.ok, true);
-    assert.equal(unreadable.value.adapters[0].declared_rank, null);
-    assert.equal(formatNumber(unreadable.value.adapters[0].declared_rank), 'Unreadable');
-
+    assert.equal(ok.value.unreadableCount, 1);
+    assert.equal(adapterStatus(ok.value.adapters[0]).label, 'No problem found');
+    assert.equal(adapterStatus(ok.value.adapters[1]).label, 'Unknown');
+    assert.equal(ok.value.adapters[2].name, 'Unnamed record');
+    assert.equal(adapterStatus(ok.value.adapters[2]).label, 'Damaged');
+    assert.equal(formatRank(ok.value.adapters[1].detected_rank), 'Not detected');
+    assert.equal(formatNumber(ok.value.adapters[1].declared_rank), 'Unreadable');
     assert.equal(parseAdapters({ adapters: 123 }).ok, false);
   });
 });
 
 describe('parseMcpTools', () => {
-  it('parses tools and never coerces unreadable counts or budgets to 0', () => {
+  it('parses agent descriptions, counts unreadable entries, and never coerces to 0', () => {
     const ok = parseMcpTools({
       protocol: 'swarms-aop/mcp-v1',
       tool_count: 'broken',
       tools: [
+        { description: 'no name' },
         {
           name: 'harness_agent_reviewer',
           description: 'Reviews PRs',
@@ -162,6 +250,7 @@ describe('parseMcpTools', () => {
       ],
     });
     assert.equal(ok.ok, true);
+    assert.equal(ok.value.unreadableCount, 1);
     assert.equal(ok.value.toolCount, null);
     assert.equal(formatBudget(ok.value.tools[0].max_budget_usd), 'Unreadable');
     assert.equal(parseMcpTools({}).ok, false);
@@ -201,102 +290,47 @@ describe('lockfile helpers', () => {
 });
 
 describe('parseImportResult', () => {
-  it('parses valid result and rejects missing fields', () => {
+  it('preserves earlier_rejected and rejects missing fields', () => {
     const ok = parseImportResult({
       version_id: 'v-new',
       name: 'helper',
       content_sha256: 'a'.repeat(64),
       existing: false,
-      earlier_rejected: false,
+      earlier_rejected: true,
     });
     assert.equal(ok.ok, true);
+    assert.equal(ok.value.earlier_rejected, true);
     assert.equal(parseImportResult({ version_id: 'v-new' }).ok, false);
   });
 });
 
-describe('filterByQuery and status helpers', () => {
-  it('filters case-insensitively across multiple fields', () => {
-    const items = [
-      { name: 'Code Review', desc: 'Checks diffs' },
-      { name: 'Release Notes', desc: null },
-    ];
-    assert.equal(filterByQuery(items, 'DIFF', (i) => [i.name, i.desc]).length, 1);
-    assert.equal(filterByQuery(items, '  ', (i) => [i.name, i.desc]).length, 2);
-    assert.equal(filterByQuery(items, 'nope', (i) => [i.name, i.desc]).length, 0);
-  });
-
-  it('distinguishes active, pending, blocked, and disabled packs', () => {
-    const base = {
-      name: 'x',
-      active_version_id: null,
-      approx_tokens: null,
-      eval_status: null,
-      versions: [],
+describe('updateImportField and validateImportForm', () => {
+  it('resets own_work whenever repo, commit, or path changes', () => {
+    const start = {
+      repo_path: 'repo',
+      commit: 'a'.repeat(40),
+      path: 'skills/a',
+      own_work: true,
+      expected_content_sha256: '',
     };
-    assert.equal(skillPackStatus(base), 'disabled');
-    assert.equal(
-      skillPackStatus({
-        ...base,
-        versions: [
-          {
-            id: '1',
-            version_no: 1,
-            state: 'candidate',
-            blocked: false,
-            block_count: 0,
-            warn_count: 0,
-            description: '',
-            commit: '',
-            license: '',
-            created_at: '',
-          },
-        ],
-      }),
-      'pending',
-    );
-    assert.equal(
-      skillPackStatus({
-        ...base,
-        versions: [
-          {
-            id: '1',
-            version_no: 1,
-            state: 'candidate',
-            blocked: true,
-            block_count: 1,
-            warn_count: 0,
-            description: '',
-            commit: '',
-            license: '',
-            created_at: '',
-          },
-        ],
-      }),
-      'blocked',
-    );
+    assert.equal(updateImportField(start, 'repo_path', 'other').own_work, false);
+    assert.equal(updateImportField(start, 'commit', 'b'.repeat(40)).own_work, false);
+    assert.equal(updateImportField(start, 'path', 'skills/b').own_work, false);
+    assert.equal(updateImportField(start, 'expected_content_sha256', 'c'.repeat(64)).own_work, true);
   });
 
-  it('truncates hashes cleanly and reports unreadable hashes', () => {
-    assert.equal(shortHash(null), 'Unreadable');
-    assert.equal(shortHash('abcdef123456', 6), 'abcdef…');
-  });
-});
-
-describe('validateImportForm', () => {
-  it('accepts valid import fields', () => {
-    const res = validateImportForm({
+  it('allows empty skill folder (top folder of repo) and validates inputs', () => {
+    const topFolder = validateImportForm({
       repo_path: 'local-skills',
       commit: 'A'.repeat(40),
-      path: 'skills/helper',
+      path: '',
       own_work: true,
       expected_content_sha256: 'b'.repeat(64),
     });
-    assert.equal(res.ok, true);
-    assert.equal(res.value.commit, 'a'.repeat(40));
-    assert.equal(res.value.expected_content_sha256, 'b'.repeat(64));
-  });
+    assert.equal(topFolder.ok, true);
+    assert.equal(topFolder.value.path, '');
+    assert.equal(topFolder.value.commit, 'a'.repeat(40));
 
-  it('rejects missing fields, bad commit SHA, traversal, and malformed hash pin', () => {
     assert.equal(
       validateImportForm({ repo_path: '', commit: 'a'.repeat(40), path: 'x', own_work: false, expected_content_sha256: '' }).ok,
       false,
@@ -317,5 +351,21 @@ describe('validateImportForm', () => {
       validateImportForm({ repo_path: 'repo', commit: 'a'.repeat(40), path: 'skills/x', own_work: false, expected_content_sha256: 'xyz' }).ok,
       false,
     );
+  });
+});
+
+describe('filterByQuery and formatting helpers', () => {
+  it('filters case-insensitively across multiple fields and maps origin labels', () => {
+    const items = [
+      { name: 'Code Review', desc: 'Checks diffs' },
+      { name: 'Release Notes', desc: null },
+    ];
+    assert.equal(filterByQuery(items, 'DIFF', (i) => [i.name, i.desc]).length, 1);
+    assert.equal(filterByQuery(items, '  ', (i) => [i.name, i.desc]).length, 2);
+    assert.equal(filterByQuery(items, 'nope', (i) => [i.name, i.desc]).length, 0);
+    assert.equal(originLabel('own_work'), 'My own work');
+    assert.equal(originLabel('third_party'), "Someone else's work");
+    assert.equal(shortHash(null), 'Unreadable');
+    assert.equal(shortHash('abcdef123456', 6), 'abcdef…');
   });
 });

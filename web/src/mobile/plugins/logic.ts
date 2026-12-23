@@ -6,7 +6,7 @@ export interface SkillVersionSummary {
   id: string;
   version_no: number | null;
   state: 'candidate' | 'approved' | 'rejected' | 'unknown';
-  blocked: boolean;
+  blocked: boolean | null;
   block_count: number | null;
   warn_count: number | null;
   description: string;
@@ -59,9 +59,12 @@ export interface SkillVersionDetail {
   findings_sha256: string;
   scan_version: number | null;
   findings: SkillFinding[];
+  findingsReadable: boolean;
+  hasBlockingFinding: boolean;
   files: SkillFile[];
+  filesReadable: boolean;
   changes: SkillVersionChanges;
-  blocked: boolean;
+  blocked: boolean | null;
   state: 'candidate' | 'approved' | 'rejected' | 'unknown';
   active: boolean;
   origin: string;
@@ -104,9 +107,10 @@ export interface AdapterItem {
   row_id: number | null;
   name: string;
   version_no: number | null;
-  damaged: boolean;
-  blocked: boolean;
+  damaged: boolean | null;
+  blocked: boolean | null;
   problem: string | null;
+  problemKnown: boolean;
   declared_rank: number | null;
   detected_rank: number | null;
   served_as: string[];
@@ -157,6 +161,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 
 const asString = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 
+const asBoolean = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
+
 const asFiniteNumber = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
 
@@ -168,26 +174,39 @@ const asSkillState = (v: unknown): SkillVersionSummary['state'] =>
 
 export function parseSkillPacks(
   raw: unknown,
-): ParseResult<{ packs: SkillPack[]; evalStatus: string | null }> {
+): ParseResult<{ packs: SkillPack[]; evalStatus: string | null; unreadableCount: number }> {
   if (!isRecord(raw) || !Array.isArray(raw.skills)) {
     return { ok: false, error: 'Could not read the skill packs list.' };
   }
   const packs: SkillPack[] = [];
+  let unreadableCount = 0;
   for (const entry of raw.skills) {
-    if (!isRecord(entry)) continue;
+    if (!isRecord(entry)) {
+      unreadableCount += 1;
+      continue;
+    }
     const name = asString(entry.name);
-    if (!name) continue;
+    if (!name) {
+      unreadableCount += 1;
+      continue;
+    }
     const rawVersions = Array.isArray(entry.versions) ? entry.versions : [];
     const versions: SkillVersionSummary[] = [];
     for (const v of rawVersions) {
-      if (!isRecord(v)) continue;
+      if (!isRecord(v)) {
+        unreadableCount += 1;
+        continue;
+      }
       const id = asString(v.id);
-      if (!id) continue;
+      if (!id) {
+        unreadableCount += 1;
+        continue;
+      }
       versions.push({
         id,
         version_no: asFiniteNumber(v.version_no),
         state: asSkillState(v.state),
-        blocked: v.blocked === true,
+        blocked: asBoolean(v.blocked),
         block_count: asFiniteNumber(v.block_count),
         warn_count: asFiniteNumber(v.warn_count),
         description: asString(v.description) ?? '',
@@ -209,6 +228,7 @@ export function parseSkillPacks(
     value: {
       packs,
       evalStatus: asString(raw.eval_status),
+      unreadableCount,
     },
   };
 }
@@ -224,33 +244,53 @@ export function parseSkillVersionDetail(raw: unknown): ParseResult<SkillVersionD
   if (!id || !name || !contentSha || !findingsSha) {
     return { ok: false, error: 'This skill pack version is missing required integrity fields.' };
   }
-  const findings: SkillFinding[] = Array.isArray(raw.findings)
-    ? raw.findings.flatMap((f) => {
-        if (!isRecord(f)) return [];
-        const code = asString(f.code) ?? 'unknown';
-        const severity: 'block' | 'warn' = f.severity === 'block' ? 'block' : 'warn';
-        const path = asString(f.path) ?? '';
-        const message = asString(f.message) ?? '';
-        return [{ code, severity, path, line: asFiniteNumber(f.line), message }];
-      })
-    : [];
-  const files: SkillFile[] = Array.isArray(raw.files)
-    ? raw.files.flatMap((f) => {
-        if (!isRecord(f)) return [];
-        const path = asString(f.path);
-        const body = asString(f.body);
-        if (!path || body === null) return [];
-        return [
-          {
-            path,
-            sha256: asString(f.sha256) ?? '',
-            size: asFiniteNumber(f.size),
-            body,
-          },
-        ];
-      })
-    : [];
+
+  let findingsReadable = Array.isArray(raw.findings);
+  const findings: SkillFinding[] = [];
+  if (Array.isArray(raw.findings)) {
+    for (const f of raw.findings) {
+      if (!isRecord(f)) {
+        findingsReadable = false;
+        continue;
+      }
+      const code = asString(f.code);
+      const sev = f.severity;
+      const path = asString(f.path);
+      const message = asString(f.message);
+      if (!code || (sev !== 'block' && sev !== 'warn') || path === null || message === null) {
+        findingsReadable = false;
+        continue;
+      }
+      findings.push({ code, severity: sev, path, line: asFiniteNumber(f.line), message });
+    }
+  }
+
+  let filesReadable = Array.isArray(raw.files);
+  const files: SkillFile[] = [];
+  if (Array.isArray(raw.files)) {
+    for (const f of raw.files) {
+      if (!isRecord(f)) {
+        filesReadable = false;
+        continue;
+      }
+      const path = asString(f.path);
+      const body = asString(f.body);
+      if (!path || body === null) {
+        filesReadable = false;
+        continue;
+      }
+      files.push({
+        path,
+        sha256: asString(f.sha256) ?? '',
+        size: asFiniteNumber(f.size),
+        body,
+      });
+    }
+  }
+
   const rawChanges = isRecord(raw.changes) ? raw.changes : {};
+  const hasBlockingFinding = findings.some((f) => f.severity === 'block');
+
   return {
     ok: true,
     value: {
@@ -267,14 +307,17 @@ export function parseSkillVersionDetail(raw: unknown): ParseResult<SkillVersionD
       findings_sha256: findingsSha,
       scan_version: asFiniteNumber(raw.scan_version),
       findings,
+      findingsReadable,
+      hasBlockingFinding,
       files,
+      filesReadable,
       changes: {
         against_version_id: asString(rawChanges.against_version_id),
         added: asStringArray(rawChanges.added),
         removed: asStringArray(rawChanges.removed),
         changed: asStringArray(rawChanges.changed),
       },
-      blocked: raw.blocked === true,
+      blocked: asBoolean(raw.blocked),
       state: asSkillState(raw.state),
       active: raw.active === true,
       origin: asString(raw.origin) ?? 'unknown',
@@ -286,6 +329,46 @@ export function parseSkillVersionDetail(raw: unknown): ParseResult<SkillVersionD
       decided_at: asString(raw.decided_at),
     },
   };
+}
+
+export function canApproveVersion(detail: SkillVersionDetail): { allowed: boolean; reason: string | null } {
+  if (detail.state !== 'candidate') {
+    return { allowed: false, reason: null };
+  }
+  if (detail.blocked === null) {
+    return {
+      allowed: false,
+      reason: 'Could not read whether this version is blocked. Approval is disabled.',
+    };
+  }
+  if (detail.blocked || detail.hasBlockingFinding) {
+    return {
+      allowed: false,
+      reason: 'This version is blocked and can only be rejected.',
+    };
+  }
+  if (!detail.findingsReadable) {
+    return {
+      allowed: false,
+      reason: 'Could not read the scan findings. Approval is disabled.',
+    };
+  }
+  if (!detail.filesReadable) {
+    return {
+      allowed: false,
+      reason: 'Could not read the skill files. Approval is disabled.',
+    };
+  }
+  return { allowed: true, reason: null };
+}
+
+export function isCurrentDetailRequest(
+  requestSeq: number,
+  activeSeq: number,
+  requestVersionId: string,
+  openVersionId: string | null,
+): boolean {
+  return requestSeq === activeSeq && openVersionId !== null && requestVersionId === openVersionId;
 }
 
 export function parseLockfile(raw: unknown): ParseResult<Lockfile> {
@@ -343,22 +426,33 @@ export function parseLockCheckResult(raw: unknown): ParseResult<LockCheckResult>
 
 export function parseAdapters(
   raw: unknown,
-): ParseResult<{ adapters: AdapterItem[]; evalStatus: string | null }> {
+): ParseResult<{ adapters: AdapterItem[]; evalStatus: string | null; unreadableCount: number }> {
   if (!isRecord(raw) || !Array.isArray(raw.adapters)) {
     return { ok: false, error: 'Could not read the LoRA adapters list.' };
   }
   const adapters: AdapterItem[] = [];
+  let unreadableCount = 0;
   for (const a of raw.adapters) {
-    if (!isRecord(a)) continue;
-    const name = asString(a.name);
-    if (!name) continue;
+    if (!isRecord(a)) {
+      unreadableCount += 1;
+      continue;
+    }
+    const rawName = asString(a.name);
+    const hasProblemField = Object.prototype.hasOwnProperty.call(a, 'problem');
+    const problemKnown = hasProblemField && (a.problem === null || typeof a.problem === 'string');
+    const problem = asString(a.problem);
+    const name = rawName && rawName.trim() ? rawName : 'Unnamed record';
+    if (!rawName || !rawName.trim()) {
+      unreadableCount += 1;
+    }
     adapters.push({
       row_id: asFiniteNumber(a.row_id),
       name,
       version_no: asFiniteNumber(a.version_no),
-      damaged: a.damaged === true,
-      blocked: a.blocked === true,
-      problem: asString(a.problem),
+      damaged: asBoolean(a.damaged),
+      blocked: asBoolean(a.blocked),
+      problem,
+      problemKnown,
       declared_rank: asFiniteNumber(a.declared_rank),
       detected_rank: asFiniteNumber(a.detected_rank),
       served_as: asStringArray(a.served_as),
@@ -374,21 +468,41 @@ export function parseAdapters(
     value: {
       adapters,
       evalStatus: asString(raw.eval_status),
+      unreadableCount,
     },
   };
 }
 
+export type AdapterStatusKind = 'damaged' | 'blocked' | 'problem' | 'ok' | 'unknown';
+
+export function adapterStatus(adapter: AdapterItem): { kind: AdapterStatusKind; label: string } {
+  if (adapter.damaged === true) return { kind: 'damaged', label: 'Damaged' };
+  if (adapter.blocked === true) return { kind: 'blocked', label: 'Blocked' };
+  if (adapter.problem) return { kind: 'problem', label: 'Needs attention' };
+  if (adapter.damaged === false && adapter.blocked === false && adapter.problemKnown) {
+    return { kind: 'ok', label: 'No problem found' };
+  }
+  return { kind: 'unknown', label: 'Unknown' };
+}
+
 export function parseMcpTools(
   raw: unknown,
-): ParseResult<{ tools: McpTool[]; protocol: string | null; toolCount: number | null }> {
+): ParseResult<{ tools: McpTool[]; protocol: string | null; toolCount: number | null; unreadableCount: number }> {
   if (!isRecord(raw) || !Array.isArray(raw.tools)) {
-    return { ok: false, error: 'Could not read the MCP tools list.' };
+    return { ok: false, error: 'Could not read the agent descriptions list.' };
   }
   const tools: McpTool[] = [];
+  let unreadableCount = 0;
   for (const t of raw.tools) {
-    if (!isRecord(t)) continue;
+    if (!isRecord(t)) {
+      unreadableCount += 1;
+      continue;
+    }
     const name = asString(t.name);
-    if (!name) continue;
+    if (!name) {
+      unreadableCount += 1;
+      continue;
+    }
     tools.push({
       name,
       description: asString(t.description) ?? '',
@@ -404,6 +518,7 @@ export function parseMcpTools(
       tools,
       protocol: asString(raw.protocol),
       toolCount: asFiniteNumber(raw.tool_count),
+      unreadableCount,
     },
   };
 }
@@ -432,26 +547,61 @@ export function parseImportResult(raw: unknown): ParseResult<ImportResult> {
 
 export type SkillPackStatus = 'active' | 'pending' | 'blocked' | 'disabled';
 
+export function pickActiveVersion(pack: SkillPack): SkillVersionSummary | null {
+  if (!pack.active_version_id) return null;
+  return pack.versions.find((v) => v.id === pack.active_version_id) ?? null;
+}
+
+export function pickPendingVersion(pack: SkillPack): SkillVersionSummary | null {
+  return pack.versions.find((v) => v.state === 'candidate') ?? null;
+}
+
+export function pickRecommendedActivateVersion(pack: SkillPack): SkillVersionSummary | null {
+  if (pack.active_version_id) return null;
+  return pack.versions.find((v) => v.state === 'approved' && v.blocked === false) ?? null;
+}
+
 export function skillPackStatus(pack: SkillPack): SkillPackStatus {
   if (pack.active_version_id) return 'active';
   const latest = pack.versions[0];
   if (!latest) return 'disabled';
-  if (latest.state === 'candidate') return latest.blocked ? 'blocked' : 'pending';
-  if (latest.blocked) return 'blocked';
+  if (latest.state === 'candidate') return latest.blocked === true ? 'blocked' : 'pending';
+  if (latest.blocked === true) return 'blocked';
   return 'disabled';
 }
 
 export function statusLabel(status: SkillPackStatus): string {
   switch (status) {
     case 'active':
-      return 'Active';
+      return 'In use';
     case 'pending':
-      return 'Pending approval';
+      return 'Waiting for review';
     case 'blocked':
       return 'Blocked';
     case 'disabled':
-      return 'Disabled';
+      return 'Not in use';
   }
+}
+
+export function versionStateLabel(state: SkillVersionSummary['state'], blocked: boolean | null, active: boolean): string {
+  if (active) return 'In use';
+  if (blocked === true) return 'Blocked';
+  switch (state) {
+    case 'candidate':
+      return 'Waiting for review';
+    case 'approved':
+      return 'Approved';
+    case 'rejected':
+      return 'Rejected';
+    default:
+      return 'Unknown';
+  }
+}
+
+export function originLabel(origin: string): string {
+  if (origin === 'own_work') return 'My own work';
+  if (origin === 'third_party') return "Someone else's work";
+  return origin || 'Unknown';
 }
 
 export function filterByQuery<T>(
@@ -464,6 +614,19 @@ export function filterByQuery<T>(
   return items.filter((item) =>
     fields(item).some((field) => typeof field === 'string' && field.toLowerCase().includes(needle)),
   );
+}
+
+export function updateImportField<K extends keyof ImportFormInput>(
+  form: ImportFormInput,
+  field: K,
+  value: ImportFormInput[K],
+): ImportFormInput {
+  const next: ImportFormInput = { ...form, [field]: value };
+  // Reset own-work confirmation whenever the source coordinates change.
+  if (field === 'repo_path' || field === 'commit' || field === 'path') {
+    next.own_work = false;
+  }
+  return next;
 }
 
 const COMMIT_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
@@ -484,10 +647,7 @@ export function validateImportForm(input: ImportFormInput): ParseResult<ImportPa
   if (!COMMIT_RE.test(commit)) {
     return { ok: false, error: 'Enter a full commit id (40 or 64 hex characters).' };
   }
-  if (!path) {
-    return { ok: false, error: 'Enter the skill folder path inside the repository.' };
-  }
-  if (path.startsWith('/') || path.includes('..')) {
+  if (path && (path.startsWith('/') || path.includes('..'))) {
     return { ok: false, error: 'Skill folder path must be relative and cannot contain "..".' };
   }
   if (expected && !SHA256_RE.test(expected)) {
@@ -513,11 +673,16 @@ export function shortHash(hash: string | null | undefined, len = 10): string {
 
 export function formatTokens(tokens: number | null): string {
   if (tokens === null) return 'Unreadable';
-  return `${tokens.toLocaleString()} tok`;
+  return `about ${tokens.toLocaleString()} tokens`;
 }
 
 export function formatNumber(value: number | null): string {
   if (value === null) return 'Unreadable';
+  return String(value);
+}
+
+export function formatRank(value: number | null): string {
+  if (value === null) return 'Not detected';
   return String(value);
 }
 

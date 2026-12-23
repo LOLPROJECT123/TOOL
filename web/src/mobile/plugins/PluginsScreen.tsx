@@ -1,13 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import {
+  adapterStatus,
+  canApproveVersion,
   filterByQuery,
   formatBudget,
   formatNumber,
+  formatRank,
   formatTokens,
+  isCurrentDetailRequest,
+  originLabel,
   parseAdapters,
   parseImportResult,
   parseLockCheckResult,
@@ -15,13 +20,19 @@ import {
   parseMcpTools,
   parseSkillPacks,
   parseSkillVersionDetail,
+  pickActiveVersion,
+  pickPendingVersion,
+  pickRecommendedActivateVersion,
   shortHash,
   skillPackStatus,
   statusLabel,
+  updateImportField,
   validateImportForm,
+  versionStateLabel,
 } from './logic';
 import type {
   AdapterItem,
+  ImportFormInput,
   LockCheckResult,
   Lockfile,
   McpTool,
@@ -31,23 +42,34 @@ import type {
 } from './logic';
 import './plugins.css';
 
+const EMPTY_IMPORT_FORM: ImportFormInput = {
+  repo_path: '',
+  commit: '',
+  path: '',
+  own_work: false,
+  expected_content_sha256: '',
+};
+
 export default function PluginsScreen() {
   const [tab, setTab] = useState<PluginTab>('skills');
   const [query, setQuery] = useState('');
 
   const [skills, setSkills] = useState<SkillPack[] | null>(null);
   const [skillsEval, setSkillsEval] = useState<string | null>(null);
+  const [skillsUnreadable, setSkillsUnreadable] = useState(0);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [skillsLoading, setSkillsLoading] = useState(true);
 
   const [adapters, setAdapters] = useState<AdapterItem[] | null>(null);
   const [adaptersEval, setAdaptersEval] = useState<string | null>(null);
+  const [adaptersUnreadable, setAdaptersUnreadable] = useState(0);
   const [adaptersError, setAdaptersError] = useState<string | null>(null);
   const [adaptersLoading, setAdaptersLoading] = useState(true);
 
   const [tools, setTools] = useState<McpTool[] | null>(null);
   const [toolsProtocol, setToolsProtocol] = useState<string | null>(null);
   const [toolsCount, setToolsCount] = useState<number | null>(null);
+  const [toolsUnreadable, setToolsUnreadable] = useState(0);
   const [toolsError, setToolsError] = useState<string | null>(null);
   const [toolsLoading, setToolsLoading] = useState(true);
 
@@ -55,10 +77,17 @@ export default function PluginsScreen() {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  const [earlierRejectedIds, setEarlierRejectedIds] = useState<Record<string, boolean>>({});
+
   const [detailVersionId, setDetailVersionId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SkillVersionDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailNotice, setDetailNotice] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+
+  // Track the open version and latest request sequence so late answers never swap or reopen sheets.
+  const openVersionRef = useRef<string | null>(null);
+  const detailSeqRef = useRef(0);
 
   const [lockOpen, setLockOpen] = useState(false);
   const [lockText, setLockText] = useState('');
@@ -67,11 +96,7 @@ export default function PluginsScreen() {
   const [lockResult, setLockResult] = useState<LockCheckResult | null>(null);
 
   const [importOpen, setImportOpen] = useState(false);
-  const [repoPath, setRepoPath] = useState('');
-  const [commit, setCommit] = useState('');
-  const [folderPath, setFolderPath] = useState('');
-  const [expectedHash, setExpectedHash] = useState('');
-  const [ownWork, setOwnWork] = useState(false);
+  const [importForm, setImportForm] = useState<ImportFormInput>(EMPTY_IMPORT_FORM);
   const [importError, setImportError] = useState<string | null>(null);
   const [importBusy, setImportBusy] = useState(false);
 
@@ -83,13 +108,16 @@ export default function PluginsScreen() {
       const parsed = parseSkillPacks(raw);
       if (!parsed.ok) {
         setSkills(null);
+        setSkillsUnreadable(0);
         setSkillsError(parsed.error);
       } else {
         setSkills(parsed.value.packs);
         setSkillsEval(parsed.value.evalStatus);
+        setSkillsUnreadable(parsed.value.unreadableCount);
       }
     } catch (e) {
       setSkills(null);
+      setSkillsUnreadable(0);
       setSkillsError(messageOf(e, 'Could not load skill packs.'));
     } finally {
       setSkillsLoading(false);
@@ -104,13 +132,16 @@ export default function PluginsScreen() {
       const parsed = parseAdapters(raw);
       if (!parsed.ok) {
         setAdapters(null);
+        setAdaptersUnreadable(0);
         setAdaptersError(parsed.error);
       } else {
         setAdapters(parsed.value.adapters);
         setAdaptersEval(parsed.value.evalStatus);
+        setAdaptersUnreadable(parsed.value.unreadableCount);
       }
     } catch (e) {
       setAdapters(null);
+      setAdaptersUnreadable(0);
       setAdaptersError(messageOf(e, 'Could not load LoRA adapters.'));
     } finally {
       setAdaptersLoading(false);
@@ -121,19 +152,22 @@ export default function PluginsScreen() {
     setToolsLoading(true);
     setToolsError(null);
     try {
-      const raw = await getJson<unknown>('/api/aop/tools', 'Could not load MCP tools.');
+      const raw = await getJson<unknown>('/api/aop/tools', 'Could not load agent descriptions.');
       const parsed = parseMcpTools(raw);
       if (!parsed.ok) {
         setTools(null);
+        setToolsUnreadable(0);
         setToolsError(parsed.error);
       } else {
         setTools(parsed.value.tools);
         setToolsProtocol(parsed.value.protocol);
         setToolsCount(parsed.value.toolCount);
+        setToolsUnreadable(parsed.value.unreadableCount);
       }
     } catch (e) {
       setTools(null);
-      setToolsError(messageOf(e, 'Could not load MCP tools.'));
+      setToolsUnreadable(0);
+      setToolsError(messageOf(e, 'Could not load agent descriptions.'));
     } finally {
       setToolsLoading(false);
     }
@@ -145,7 +179,7 @@ export default function PluginsScreen() {
       const [skillsRes, adaptersRes, toolsRes] = await Promise.allSettled([
         getJson<unknown>('/api/skill-packs', 'Could not load skill packs.'),
         getJson<unknown>('/api/lora-adapters', 'Could not load LoRA adapters.'),
-        getJson<unknown>('/api/aop/tools', 'Could not load MCP tools.'),
+        getJson<unknown>('/api/aop/tools', 'Could not load agent descriptions.'),
       ]);
       if (!active) return;
 
@@ -154,13 +188,16 @@ export default function PluginsScreen() {
         if (parsed.ok) {
           setSkills(parsed.value.packs);
           setSkillsEval(parsed.value.evalStatus);
+          setSkillsUnreadable(parsed.value.unreadableCount);
           setSkillsError(null);
         } else {
           setSkills(null);
+          setSkillsUnreadable(0);
           setSkillsError(parsed.error);
         }
       } else {
         setSkills(null);
+        setSkillsUnreadable(0);
         setSkillsError(messageOf(skillsRes.reason, 'Could not load skill packs.'));
       }
       setSkillsLoading(false);
@@ -170,13 +207,16 @@ export default function PluginsScreen() {
         if (parsed.ok) {
           setAdapters(parsed.value.adapters);
           setAdaptersEval(parsed.value.evalStatus);
+          setAdaptersUnreadable(parsed.value.unreadableCount);
           setAdaptersError(null);
         } else {
           setAdapters(null);
+          setAdaptersUnreadable(0);
           setAdaptersError(parsed.error);
         }
       } else {
         setAdapters(null);
+        setAdaptersUnreadable(0);
         setAdaptersError(messageOf(adaptersRes.reason, 'Could not load LoRA adapters.'));
       }
       setAdaptersLoading(false);
@@ -187,14 +227,17 @@ export default function PluginsScreen() {
           setTools(parsed.value.tools);
           setToolsProtocol(parsed.value.protocol);
           setToolsCount(parsed.value.toolCount);
+          setToolsUnreadable(parsed.value.unreadableCount);
           setToolsError(null);
         } else {
           setTools(null);
+          setToolsUnreadable(0);
           setToolsError(parsed.error);
         }
       } else {
         setTools(null);
-        setToolsError(messageOf(toolsRes.reason, 'Could not load MCP tools.'));
+        setToolsUnreadable(0);
+        setToolsError(messageOf(toolsRes.reason, 'Could not load agent descriptions.'));
       }
       setToolsLoading(false);
     };
@@ -205,15 +248,21 @@ export default function PluginsScreen() {
   }, []);
 
   const openVersionDetail = useCallback(async (versionId: string) => {
+    const seq = ++detailSeqRef.current;
+    openVersionRef.current = versionId;
     setDetailVersionId(versionId);
     setDetail(null);
     setDetailError(null);
+    setDetailNotice(null);
     setDetailLoading(true);
     try {
       const raw = await getJson<unknown>(
         `/api/skill-packs/versions/${encodeURIComponent(versionId)}`,
         'Could not load skill pack details.',
       );
+      if (!isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
+        return;
+      }
       const parsed = parseSkillVersionDetail(raw);
       if (!parsed.ok) {
         setDetailError(parsed.error);
@@ -221,16 +270,25 @@ export default function PluginsScreen() {
         setDetail(parsed.value);
       }
     } catch (e) {
+      if (!isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
+        return;
+      }
       setDetailError(messageOf(e, 'Could not load skill pack details.'));
     } finally {
-      setDetailLoading(false);
+      if (isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
+        setDetailLoading(false);
+      }
     }
   }, []);
 
   const closeDetail = () => {
+    detailSeqRef.current += 1;
+    openVersionRef.current = null;
     setDetailVersionId(null);
     setDetail(null);
     setDetailError(null);
+    setDetailNotice(null);
+    setDetailLoading(false);
   };
 
   const refreshActiveTab = () => {
@@ -241,52 +299,86 @@ export default function PluginsScreen() {
     else void loadTools();
   };
 
-  const runActivate = async (name: string, versionId: string) => {
-    setBusyKey(`activate:${name}`);
-    setActionError(null);
-    setActionNotice(null);
+  const reportError = (msg: string, inDetail: boolean) => {
+    if (inDetail && openVersionRef.current !== null) {
+      setDetailError(msg);
+    } else {
+      setActionError(msg);
+    }
+  };
+
+  const runActivate = async (name: string, versionId: string, versionNo: number | null, fromDetail: boolean) => {
+    setBusyKey(`activate:${name}:${versionId}`);
+    if (fromDetail) {
+      setDetailError(null);
+      setDetailNotice(null);
+    } else {
+      setActionError(null);
+      setActionNotice(null);
+    }
     try {
       await getJson<unknown>(
         `/api/skill-packs/by-name/${encodeURIComponent(name)}/activate`,
-        'Could not activate skill pack.',
+        'Could not use this skill pack version.',
         postJson({ version_id: versionId }),
       );
-      setActionNotice(`Activated "${name}".`);
+      const label = versionNo !== null ? `version ${versionNo}` : 'the selected version';
+      const msg = `Now using ${label} of "${name}". You still need to switch it on in each chat where you want it.`;
+      if (fromDetail && openVersionRef.current === versionId) {
+        setDetailNotice(msg);
+      } else {
+        setActionNotice(msg);
+      }
       await loadSkills();
-      if (detailVersionId === versionId) await openVersionDetail(versionId);
+      if (openVersionRef.current === versionId) {
+        await openVersionDetail(versionId);
+      }
     } catch (e) {
-      setActionError(messageOf(e, 'Could not activate skill pack.'));
+      reportError(messageOf(e, 'Could not use this skill pack version.'), fromDetail);
     } finally {
       setBusyKey(null);
     }
   };
 
-  const runDisable = async (name: string) => {
+  const runDisable = async (name: string, fromDetail: boolean) => {
+    const requestedVersionId = openVersionRef.current;
     setBusyKey(`disable:${name}`);
-    setActionError(null);
-    setActionNotice(null);
+    if (fromDetail) {
+      setDetailError(null);
+      setDetailNotice(null);
+    } else {
+      setActionError(null);
+      setActionNotice(null);
+    }
     try {
       await getJson<unknown>(
         `/api/skill-packs/by-name/${encodeURIComponent(name)}/disable`,
         'Could not disable skill pack.',
         postJson({}),
       );
-      setActionNotice(`Disabled "${name}".`);
+      const msg = `Disabled "${name}" in every chat.`;
+      if (fromDetail && requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
+        setDetailNotice(msg);
+      } else {
+        setActionNotice(msg);
+      }
       await loadSkills();
-      if (detail && detail.name === name && detailVersionId) {
-        await openVersionDetail(detailVersionId);
+      if (requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
+        await openVersionDetail(requestedVersionId);
       }
     } catch (e) {
-      setActionError(messageOf(e, 'Could not disable skill pack.'));
+      reportError(messageOf(e, 'Could not disable skill pack.'), fromDetail);
     } finally {
       setBusyKey(null);
     }
   };
 
   const runDecide = async (version: SkillVersionDetail, decision: 'approve' | 'reject') => {
+    // Guard against stale sheet state.
+    if (openVersionRef.current !== version.id) return;
     setBusyKey(`decide:${version.id}`);
-    setActionError(null);
-    setActionNotice(null);
+    setDetailError(null);
+    setDetailNotice(null);
     try {
       await getJson<unknown>(
         `/api/skill-packs/versions/${encodeURIComponent(version.id)}/decide`,
@@ -297,22 +389,38 @@ export default function PluginsScreen() {
           findings_sha256: version.findings_sha256,
         }),
       );
-      setActionNotice(
+      const msg =
         decision === 'approve'
-          ? `Approved "${version.name}". You can activate it now.`
-          : `Rejected "${version.name}".`,
-      );
+          ? `Approved "${version.name}". You can choose to use this version now.`
+          : `Rejected "${version.name}".`;
+      if (openVersionRef.current === version.id) {
+        setDetailNotice(msg);
+      } else {
+        setActionNotice(msg);
+      }
       await loadSkills();
-      await openVersionDetail(version.id);
+      if (openVersionRef.current === version.id) {
+        await openVersionDetail(version.id);
+      }
     } catch (e) {
-      setDetailError(messageOf(e, `Could not ${decision} skill pack.`));
+      if (openVersionRef.current === version.id) {
+        setDetailError(messageOf(e, `Could not ${decision} skill pack.`));
+      } else {
+        setActionError(messageOf(e, `Could not ${decision} skill pack.`));
+      }
     } finally {
       setBusyKey(null);
     }
   };
 
-  const openLockCheck = async () => {
+  const openLockCheck = () => {
     setLockOpen(true);
+    setLockError(null);
+    setLockResult(null);
+    setLockText('');
+  };
+
+  const loadCurrentLockfile = async () => {
     setLockError(null);
     setLockResult(null);
     setLockLoading(true);
@@ -351,7 +459,7 @@ export default function PluginsScreen() {
     try {
       const raw = await getJson<unknown>(
         '/api/skill-packs/lock/check',
-        'Could not check lockfile integrity.',
+        'Could not check lockfile.',
         postJson({ lock }),
       );
       const parsedResult = parseLockCheckResult(raw);
@@ -361,7 +469,7 @@ export default function PluginsScreen() {
         setLockResult(parsedResult.value);
       }
     } catch (e) {
-      setLockError(messageOf(e, 'Could not check lockfile integrity.'));
+      setLockError(messageOf(e, 'Could not check lockfile.'));
     } finally {
       setLockLoading(false);
     }
@@ -370,13 +478,7 @@ export default function PluginsScreen() {
   const submitImport = async (e: React.FormEvent) => {
     e.preventDefault();
     setImportError(null);
-    const validated = validateImportForm({
-      repo_path: repoPath,
-      commit,
-      path: folderPath,
-      own_work: ownWork,
-      expected_content_sha256: expectedHash,
-    });
+    const validated = validateImportForm(importForm);
     if (!validated.ok) {
       setImportError(validated.error);
       return;
@@ -393,22 +495,23 @@ export default function PluginsScreen() {
         setImportError(parsed.error);
         return;
       }
+      if (parsed.value.earlier_rejected) {
+        setEarlierRejectedIds((prev) => ({ ...prev, [parsed.value.version_id]: true }));
+      }
       setImportOpen(false);
-      setRepoPath('');
-      setCommit('');
-      setFolderPath('');
-      setExpectedHash('');
-      setOwnWork(false);
+      setImportForm(EMPTY_IMPORT_FORM);
       setActionNotice(
         parsed.value.existing
           ? `"${parsed.value.name}" was already imported at this commit.`
-          : `Imported "${parsed.value.name}" as pending approval. Review it before activating.`,
+          : `Imported "${parsed.value.name}" waiting for review. Read it before approving.`,
       );
       await loadSkills();
       await openVersionDetail(parsed.value.version_id);
     } catch (err) {
       setImportError(messageOf(err, 'Could not import skill pack.'));
     } finally {
+      // Clear own-work confirmation after every import attempt.
+      setImportForm((prev) => ({ ...prev, own_work: false }));
       setImportBusy(false);
     }
   };
@@ -433,6 +536,8 @@ export default function PluginsScreen() {
     return filterByQuery(tools, query, (t) => [t.name, t.description, t.protocol, t.model]);
   }, [tools, query]);
 
+  const approvalGate = detail ? canApproveVersion(detail) : { allowed: false, reason: null };
+
   return (
     <div className="pl-root">
       <div className="pl-toolbar">
@@ -441,7 +546,7 @@ export default function PluginsScreen() {
           className="pl-search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search packs, adapters, or tools"
+          placeholder="Search packs, adapters, or agent descriptions"
           aria-label="Search plugins directory"
         />
         <div className="m-switch pl-tabs" role="group" aria-label="Directory section">
@@ -464,7 +569,7 @@ export default function PluginsScreen() {
             aria-pressed={tab === 'tools'}
             onClick={() => setTab('tools')}
           >
-            MCP Tools
+            Agent descriptions
           </button>
         </div>
         <div className="pl-actions-row">
@@ -481,7 +586,7 @@ export default function PluginsScreen() {
                 <Icon path={ICONS.new} size={18} />
                 <span>Import pack</span>
               </button>
-              <button type="button" className="m-pill" onClick={() => void openLockCheck()}>
+              <button type="button" className="m-pill" onClick={openLockCheck}>
                 Lock check
               </button>
             </>
@@ -492,12 +597,12 @@ export default function PluginsScreen() {
         </div>
       </div>
 
-      {actionError && (
+      {actionError && !detailVersionId && !lockOpen && !importOpen && (
         <p className="m-problem" role="alert">
           {actionError}
         </p>
       )}
-      {actionNotice && (
+      {actionNotice && !detailVersionId && (
         <p className="pl-notice" role="status">
           {actionNotice}
         </p>
@@ -506,9 +611,17 @@ export default function PluginsScreen() {
       {tab === 'skills' && (
         <>
           <p className="pl-note">
-            Local git skill packs only. Imports require owner review and never auto-activate.
+            Local git skill packs only. Imports wait for your review and never turn on automatically.
+            Turning a version on here still requires switching it on per chat. Disable switches it
+            off in every chat. In a chat with an online provider, the skill&apos;s text is sent to
+            that provider.
             {skillsEval ? ` Evaluation: ${skillsEval}.` : ''}
           </p>
+          {skillsUnreadable > 0 && (
+            <p className="m-problem" role="alert">
+              {skillsUnreadable} unreadable skill pack or version entry could not be shown.
+            </p>
+          )}
           {skillsLoading ? (
             <p className="pl-note">Loading skill packs…</p>
           ) : skillsError ? (
@@ -517,14 +630,20 @@ export default function PluginsScreen() {
             </p>
           ) : filteredSkills.length === 0 ? (
             <div className="pl-empty">
-              {query.trim() ? 'No skill packs match your search.' : 'No skill packs imported yet.'}
+              {query.trim()
+                ? 'No skill packs match your search.'
+                : skillsUnreadable > 0
+                  ? 'No readable skill packs could be shown.'
+                  : 'No skill packs imported yet.'}
             </div>
           ) : (
             <ul className="pl-list">
               {filteredSkills.map((pack) => {
                 const status = skillPackStatus(pack);
+                const activeVersion = pickActiveVersion(pack);
+                const pendingVersion = pickPendingVersion(pack);
+                const recommendedActivate = pickRecommendedActivateVersion(pack);
                 const latest = pack.versions[0];
-                const approved = pack.versions.find((v) => v.state === 'approved' && !v.blocked);
                 const badgeClass =
                   status === 'active'
                     ? 'pl-badge pl-badge-ok'
@@ -533,49 +652,115 @@ export default function PluginsScreen() {
                       : status === 'blocked'
                         ? 'pl-badge pl-badge-bad'
                         : 'pl-badge';
+                const activeDesc = activeVersion?.description ?? latest?.description ?? '';
+                const useLabel =
+                  recommendedActivate && recommendedActivate.version_no !== null
+                    ? `Use version ${recommendedActivate.version_no}`
+                    : 'Use version';
                 return (
                   <li key={pack.name} className="pl-card">
                     <div className="pl-card-head">
                       <h2 className="pl-card-title">{pack.name}</h2>
                       <span className={badgeClass}>{statusLabel(status)}</span>
                     </div>
-                    {latest?.description && <p className="pl-card-desc">{latest.description}</p>}
+                    {activeVersion && (
+                      <p className="pl-note">
+                        In use: version {formatNumber(activeVersion.version_no)}
+                      </p>
+                    )}
+                    {pendingVersion && (
+                      <p className="pl-pending-note">
+                        {pendingVersion.version_no !== null
+                          ? `Version ${pendingVersion.version_no} is waiting for you.`
+                          : 'A new version is waiting for you.'}
+                      </p>
+                    )}
+                    {activeDesc && <p className="pl-card-desc">{activeDesc}</p>}
                     <div className="pl-meta">
-                      <span>{pack.versions.length} version(s)</span>
                       <span>{formatTokens(pack.approx_tokens)}</span>
                       {latest?.license && <span>License: {latest.license}</span>}
                       {pack.eval_status && <span>{pack.eval_status}</span>}
                     </div>
                     <div className="pl-card-actions">
-                      {latest && (
-                        <button
-                          type="button"
-                          className="m-pill"
-                          onClick={() => void openVersionDetail(latest.id)}
-                        >
-                          {latest.state === 'candidate' ? 'Review' : 'Details'}
-                        </button>
-                      )}
                       {pack.active_version_id ? (
                         <button
                           type="button"
                           className="m-pill"
+                          aria-label={`Disable ${pack.name} in every chat`}
                           disabled={busyKey === `disable:${pack.name}`}
-                          onClick={() => void runDisable(pack.name)}
+                          onClick={() => void runDisable(pack.name, false)}
                         >
                           Disable
                         </button>
-                      ) : approved ? (
+                      ) : recommendedActivate ? (
                         <button
                           type="button"
                           className="m-pill m-strong"
-                          disabled={busyKey === `activate:${pack.name}`}
-                          onClick={() => void runActivate(pack.name, approved.id)}
+                          aria-label={`${useLabel} of ${pack.name}`}
+                          disabled={busyKey === `activate:${pack.name}:${recommendedActivate.id}`}
+                          onClick={() =>
+                            void runActivate(
+                              pack.name,
+                              recommendedActivate.id,
+                              recommendedActivate.version_no,
+                              false,
+                            )
+                          }
                         >
-                          Activate
+                          {useLabel}
                         </button>
                       ) : null}
                     </div>
+
+                    {pack.versions.length > 0 && (
+                      <ul className="pl-versions" aria-label={`Versions of ${pack.name}`}>
+                        {pack.versions.map((ver) => {
+                          const isCurrent = pack.active_version_id === ver.id;
+                          const verLabel =
+                            ver.version_no !== null ? `Version ${ver.version_no}` : 'Version (unreadable)';
+                          const verState = versionStateLabel(ver.state, ver.blocked, isCurrent);
+                          return (
+                            <li key={ver.id} className="pl-version-row">
+                              <div className="pl-version-head">
+                                <span>
+                                  <strong>{verLabel}</strong> · {verState}
+                                </span>
+                                {ver.license && <span className="pl-note">{ver.license}</span>}
+                              </div>
+                              <div className="pl-card-actions">
+                                <button
+                                  type="button"
+                                  className="m-pill"
+                                  aria-label={
+                                    ver.state === 'candidate'
+                                      ? `Review ${verLabel} of ${pack.name}`
+                                      : `Details for ${verLabel} of ${pack.name}`
+                                  }
+                                  onClick={() => void openVersionDetail(ver.id)}
+                                >
+                                  {ver.state === 'candidate' ? 'Review' : 'Details'}
+                                </button>
+                                {!isCurrent && ver.state === 'approved' && ver.blocked === false && (
+                                  <button
+                                    type="button"
+                                    className="m-pill"
+                                    aria-label={`Use ${verLabel} of ${pack.name}`}
+                                    disabled={busyKey === `activate:${pack.name}:${ver.id}`}
+                                    onClick={() =>
+                                      void runActivate(pack.name, ver.id, ver.version_no, false)
+                                    }
+                                  >
+                                    {ver.version_no !== null
+                                      ? `Use version ${ver.version_no}`
+                                      : 'Use version'}
+                                  </button>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
                   </li>
                 );
               })}
@@ -590,6 +775,11 @@ export default function PluginsScreen() {
             Registered LoRA adapters on this gateway.
             {adaptersEval ? ` ${adaptersEval}.` : ''}
           </p>
+          {adaptersUnreadable > 0 && (
+            <p className="m-problem" role="alert">
+              {adaptersUnreadable} adapter record had missing or unreadable fields.
+            </p>
+          )}
           {adaptersLoading ? (
             <p className="pl-note">Loading LoRA adapters…</p>
           ) : adaptersError ? (
@@ -602,31 +792,25 @@ export default function PluginsScreen() {
             </div>
           ) : (
             <ul className="pl-list">
-              {filteredAdapters.map((adapter) => {
-                const statusText = adapter.damaged
-                  ? 'Damaged'
-                  : adapter.blocked
-                    ? 'Blocked'
-                    : adapter.problem
-                      ? 'Needs attention'
-                      : 'Verified';
+              {filteredAdapters.map((adapter, idx) => {
+                const st = adapterStatus(adapter);
                 const badgeClass =
-                  adapter.damaged || adapter.blocked
+                  st.kind === 'damaged' || st.kind === 'blocked'
                     ? 'pl-badge pl-badge-bad'
-                    : adapter.problem
+                    : st.kind === 'problem' || st.kind === 'unknown'
                       ? 'pl-badge pl-badge-warn'
                       : 'pl-badge pl-badge-ok';
                 return (
-                  <li key={`${adapter.name}-${adapter.row_id ?? 'x'}`} className="pl-card">
+                  <li key={`${adapter.name}-${adapter.row_id ?? idx}`} className="pl-card">
                     <div className="pl-card-head">
                       <h2 className="pl-card-title">{adapter.name}</h2>
-                      <span className={badgeClass}>{statusText}</span>
+                      <span className={badgeClass}>{st.label}</span>
                     </div>
                     {adapter.problem && <p className="m-problem">{adapter.problem}</p>}
                     <div className="pl-meta">
                       <span>Rank: {formatNumber(adapter.declared_rank)}</span>
-                      <span>Detected: {formatNumber(adapter.detected_rank)}</span>
-                      <span>SHA: {shortHash(adapter.adapter_sha256)}</span>
+                      <span>Detected rank: {formatRank(adapter.detected_rank)}</span>
+                      <span>Hash: {shortHash(adapter.adapter_sha256)}</span>
                       {adapter.eval_status && <span>{adapter.eval_status}</span>}
                     </div>
                     {adapter.served_as.length > 0 && (
@@ -645,23 +829,33 @@ export default function PluginsScreen() {
       {tab === 'tools' && (
         <>
           <p className="pl-note">
-            Registered AOP/MCP tools
+            Agent descriptions registered on this gateway
             {toolsProtocol ? ` (${toolsProtocol})` : ''}
             {toolsCount !== null
               ? ` · ${toolsCount} total.`
               : tools !== null
                 ? ' · Count unreadable.'
-                : '.'}
+                : '.'}{' '}
+            These can&apos;t be run from here.
           </p>
+          {toolsUnreadable > 0 && (
+            <p className="m-problem" role="alert">
+              {toolsUnreadable} unreadable agent description entry could not be shown.
+            </p>
+          )}
           {toolsLoading ? (
-            <p className="pl-note">Loading MCP tools…</p>
+            <p className="pl-note">Loading agent descriptions…</p>
           ) : toolsError ? (
             <p className="m-problem" role="alert">
               {toolsError}
             </p>
           ) : filteredTools.length === 0 ? (
             <div className="pl-empty">
-              {query.trim() ? 'No MCP tools match your search.' : 'No MCP tools registered.'}
+              {query.trim()
+                ? 'No agent descriptions match your search.'
+                : toolsUnreadable > 0
+                  ? 'No readable agent descriptions could be shown.'
+                  : 'No agent descriptions registered.'}
             </div>
           ) : (
             <ul className="pl-list">
@@ -693,30 +887,50 @@ export default function PluginsScreen() {
                 {detailError}
               </p>
             )}
+            {detailNotice && (
+              <p className="pl-notice" role="status">
+                {detailNotice}
+              </p>
+            )}
             {detail && (
               <>
+                {earlierRejectedIds[detail.id] && (
+                  <p className="m-problem" role="alert">
+                    A copy with this exact content was rejected earlier. Review carefully.
+                  </p>
+                )}
+
                 <div className="pl-sheet-section">
                   <div className="pl-card-head">
                     <span className="pl-note">
-                      Version {formatNumber(detail.version_no)} · {detail.state}
+                      Version {formatNumber(detail.version_no)} ·{' '}
+                      {versionStateLabel(detail.state, detail.blocked, detail.active)}
                     </span>
                     <span
                       className={
                         detail.active
                           ? 'pl-badge pl-badge-ok'
-                          : detail.blocked
+                          : detail.blocked === true || detail.blocked === null
                             ? 'pl-badge pl-badge-bad'
                             : 'pl-badge'
                       }
                     >
-                      {detail.active ? 'Active' : detail.blocked ? 'Blocked' : detail.state}
+                      {detail.blocked === null
+                        ? 'Block status unknown'
+                        : versionStateLabel(detail.state, detail.blocked, detail.active)}
                     </span>
                   </div>
                   {detail.description && <p className="pl-card-desc">{detail.description}</p>}
+                  <p className="pl-note">
+                    Using a version here still requires switching it on per chat. Disable switches
+                    it off in every chat. In a chat with an online provider, the skill&apos;s text
+                    is sent to that provider.
+                  </p>
                   <div className="pl-kv">
                     <span className="pl-kv-label">Source</span>
                     <span className="pl-mono">
-                      {detail.source_repo} :: {detail.source_path}
+                      {detail.source_repo}
+                      {detail.source_path ? ` :: ${detail.source_path}` : ' (top folder)'}
                     </span>
                   </div>
                   <div className="pl-kv">
@@ -724,13 +938,15 @@ export default function PluginsScreen() {
                     <span className="pl-mono">{detail.commit || 'Unreadable'}</span>
                   </div>
                   <div className="pl-kv">
-                    <span className="pl-kv-label">Content SHA-256</span>
+                    <span className="pl-kv-label">Content hash</span>
                     <span className="pl-mono">{detail.content_sha256}</span>
                   </div>
                   <div className="pl-kv">
-                    <span className="pl-kv-label">License / Origin</span>
+                    <span className="pl-kv-label">License / Source basis / Origin</span>
                     <span>
-                      {detail.license || 'Unreadable'} ({detail.origin})
+                      {detail.license || 'Unreadable'}
+                      {detail.license_basis ? ` · ${detail.license_basis}` : ''}
+                      {` · ${originLabel(detail.origin)}`}
                     </span>
                   </div>
                   <div className="pl-kv">
@@ -741,67 +957,39 @@ export default function PluginsScreen() {
                   </div>
                 </div>
 
-                <div className="pl-sheet-section">
-                  <div className="pl-card-actions">
-                    {detail.state === 'candidate' && (
-                      <>
-                        <button
-                          type="button"
-                          className="m-pill m-strong"
-                          disabled={detail.blocked || busyKey === `decide:${detail.id}`}
-                          onClick={() => void runDecide(detail, 'approve')}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          className="m-pill"
-                          disabled={busyKey === `decide:${detail.id}`}
-                          onClick={() => void runDecide(detail, 'reject')}
-                        >
-                          Reject
-                        </button>
-                      </>
+                {(detail.changes.added.length > 0 ||
+                  detail.changes.removed.length > 0 ||
+                  detail.changes.changed.length > 0) && (
+                  <div className="pl-sheet-section">
+                    <h3>Changes against the version in use</h3>
+                    {detail.changes.added.length > 0 && (
+                      <p className="pl-note">
+                        <strong>Added:</strong> {detail.changes.added.join(', ')}
+                      </p>
                     )}
-                    {detail.state === 'approved' && !detail.active && !detail.blocked && (
-                      <button
-                        type="button"
-                        className="m-pill m-strong"
-                        disabled={busyKey === `activate:${detail.name}`}
-                        onClick={() => void runActivate(detail.name, detail.id)}
-                      >
-                        Activate
-                      </button>
+                    {detail.changes.removed.length > 0 && (
+                      <p className="pl-note">
+                        <strong>Removed:</strong> {detail.changes.removed.join(', ')}
+                      </p>
                     )}
-                    {detail.active && (
-                      <button
-                        type="button"
-                        className="m-pill"
-                        disabled={busyKey === `disable:${detail.name}`}
-                        onClick={() => void runDisable(detail.name)}
-                      >
-                        Disable
-                      </button>
+                    {detail.changes.changed.length > 0 && (
+                      <p className="pl-note">
+                        <strong>Changed:</strong> {detail.changes.changed.join(', ')}
+                      </p>
                     )}
-                    <button
-                      type="button"
-                      className="m-pill"
-                      onClick={() => {
-                        closeDetail();
-                        void openLockCheck();
-                      }}
-                    >
-                      Check lockfile
-                    </button>
                   </div>
-                </div>
+                )}
 
                 <div className="pl-sheet-section">
-                  <h3>Static scan findings ({detail.findings.length})</h3>
+                  <h3>Static scan findings ({detail.findingsReadable ? detail.findings.length : 'unreadable'})</h3>
                   <p className="pl-note">
                     The scan is a filter, not proof of safety. Read the files below before approving.
                   </p>
-                  {detail.findings.length === 0 ? (
+                  {!detail.findingsReadable ? (
+                    <p className="m-problem" role="alert">
+                      Could not read the scan findings for this version. Approval is disabled.
+                    </p>
+                  ) : detail.findings.length === 0 ? (
                     <p className="pl-note">No automated findings reported.</p>
                   ) : (
                     detail.findings.map((f, idx) => (
@@ -818,16 +1006,94 @@ export default function PluginsScreen() {
                 </div>
 
                 <div className="pl-sheet-section">
-                  <h3>Files ({detail.files.length})</h3>
-                  {detail.files.map((file) => (
-                    <details key={file.path}>
-                      <summary className="pl-file-summary">
-                        <span>{file.path}</span>
-                        <span>{shortHash(file.sha256, 8)}</span>
-                      </summary>
-                      <pre className="pl-pre">{file.body}</pre>
-                    </details>
-                  ))}
+                  <h3>Files ({detail.filesReadable ? detail.files.length : 'unreadable'})</h3>
+                  {!detail.filesReadable ? (
+                    <p className="m-problem" role="alert">
+                      Could not read the files for this version. Approval is disabled.
+                    </p>
+                  ) : detail.files.length === 0 ? (
+                    <p className="pl-note">No files were listed for this version.</p>
+                  ) : (
+                    detail.files.map((file) => (
+                      <details key={file.path}>
+                        <summary className="pl-file-summary">
+                          <span>{file.path}</span>
+                          <span>{shortHash(file.sha256, 8)}</span>
+                        </summary>
+                        <pre className="pl-pre">{file.body}</pre>
+                      </details>
+                    ))
+                  )}
+                </div>
+
+                <div className="pl-sheet-section">
+                  {detail.state === 'candidate' && approvalGate.reason && (
+                    <p className="m-problem" role="alert">
+                      {approvalGate.reason}
+                    </p>
+                  )}
+                  <div className="pl-card-actions">
+                    {detail.state === 'candidate' && (
+                      <>
+                        {approvalGate.allowed && (
+                          <button
+                            type="button"
+                            className="m-pill m-strong"
+                            aria-label={`Approve version ${formatNumber(detail.version_no)} of ${detail.name}`}
+                            disabled={busyKey === `decide:${detail.id}`}
+                            onClick={() => void runDecide(detail, 'approve')}
+                          >
+                            Approve
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="m-pill"
+                          aria-label={`Reject version ${formatNumber(detail.version_no)} of ${detail.name}`}
+                          disabled={busyKey === `decide:${detail.id}`}
+                          onClick={() => void runDecide(detail, 'reject')}
+                        >
+                          Reject
+                        </button>
+                      </>
+                    )}
+                    {detail.state === 'approved' && !detail.active && detail.blocked === false && (
+                      <button
+                        type="button"
+                        className="m-pill m-strong"
+                        aria-label={`Use version ${formatNumber(detail.version_no)} of ${detail.name}`}
+                        disabled={busyKey === `activate:${detail.name}:${detail.id}`}
+                        onClick={() =>
+                          void runActivate(detail.name, detail.id, detail.version_no, true)
+                        }
+                      >
+                        {detail.version_no !== null
+                          ? `Use version ${detail.version_no}`
+                          : 'Use version'}
+                      </button>
+                    )}
+                    {detail.active && (
+                      <button
+                        type="button"
+                        className="m-pill"
+                        aria-label={`Disable ${detail.name} in every chat`}
+                        disabled={busyKey === `disable:${detail.name}`}
+                        onClick={() => void runDisable(detail.name, true)}
+                      >
+                        Disable
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="m-pill"
+                      onClick={() => {
+                        closeDetail();
+                        openLockCheck();
+                      }}
+                    >
+                      Check lockfile
+                    </button>
+                  </div>
                 </div>
               </>
             )}
@@ -836,12 +1102,12 @@ export default function PluginsScreen() {
       )}
 
       {lockOpen && (
-        <Sheet title="Lockfile integrity check" onClose={() => setLockOpen(false)}>
+        <Sheet title="Lockfile check" onClose={() => setLockOpen(false)}>
           <div className="m-scroll">
             <div className="pl-form">
               <p className="pl-notice">
-                Checks active skill packs against the lockfile hashes below. Changes nothing on the
-                gateway.
+                Paste a lockfile you saved earlier to check whether the packs in use match it.
+                Changes nothing on the gateway.
               </p>
               <div className="pl-field">
                 <label htmlFor="pl-lock-json">Lockfile JSON</label>
@@ -849,6 +1115,7 @@ export default function PluginsScreen() {
                   id="pl-lock-json"
                   value={lockText}
                   onChange={(e) => setLockText(e.target.value)}
+                  placeholder="Paste a lockfile you saved earlier"
                   spellCheck={false}
                 />
               </div>
@@ -861,8 +1128,8 @@ export default function PluginsScreen() {
                 <div className="pl-notice" role="status">
                   <strong>
                     {lockResult.matches
-                      ? 'Integrity verified: active packs match the lockfile.'
-                      : 'Mismatch detected.'}
+                      ? 'The packs in use match this lockfile.'
+                      : 'The packs in use do not match this lockfile.'}
                   </strong>
                   {lockResult.missing.length > 0 && (
                     <div>Missing: {lockResult.missing.join(', ')}</div>
@@ -873,14 +1140,24 @@ export default function PluginsScreen() {
                   )}
                 </div>
               )}
-              <button
-                type="button"
-                className="m-pill m-strong"
-                disabled={lockLoading || !lockText.trim()}
-                onClick={() => void runLockCheck()}
-              >
-                {lockLoading ? 'Checking…' : 'Verify lockfile'}
-              </button>
+              <div className="pl-card-actions">
+                <button
+                  type="button"
+                  className="m-pill m-strong"
+                  disabled={lockLoading || !lockText.trim()}
+                  onClick={() => void runLockCheck()}
+                >
+                  {lockLoading ? 'Checking…' : 'Check lockfile'}
+                </button>
+                <button
+                  type="button"
+                  className="m-pill"
+                  disabled={lockLoading}
+                  onClick={() => void loadCurrentLockfile()}
+                >
+                  Load current lockfile
+                </button>
+              </div>
             </div>
           </div>
         </Sheet>
@@ -892,49 +1169,59 @@ export default function PluginsScreen() {
             <form className="pl-form" onSubmit={(e) => void submitImport(e)}>
               <p className="pl-notice">
                 Owner-gated import from a local git repository at an exact commit. The gateway never
-                fetches from the network, never executes skill code, and never auto-activates
-                untrusted imports.
+                fetches from the network, never executes skill code, and never turns on untrusted
+                imports automatically.
               </p>
               <div className="pl-field">
                 <label htmlFor="pl-repo-path">Local repository path</label>
                 <input
                   id="pl-repo-path"
                   type="text"
-                  value={repoPath}
-                  onChange={(e) => setRepoPath(e.target.value)}
+                  value={importForm.repo_path}
+                  onChange={(e) =>
+                    setImportForm((prev) => updateImportField(prev, 'repo_path', e.target.value))
+                  }
                   placeholder="my-skills-repo"
                   autoComplete="off"
                 />
               </div>
               <div className="pl-field">
-                <label htmlFor="pl-commit">Commit SHA (40 or 64 hex chars)</label>
+                <label htmlFor="pl-commit">Commit id (40 or 64 hex chars)</label>
                 <input
                   id="pl-commit"
                   type="text"
-                  value={commit}
-                  onChange={(e) => setCommit(e.target.value)}
+                  value={importForm.commit}
+                  onChange={(e) =>
+                    setImportForm((prev) => updateImportField(prev, 'commit', e.target.value))
+                  }
                   placeholder="0123456789abcdef..."
                   autoComplete="off"
                 />
               </div>
               <div className="pl-field">
-                <label htmlFor="pl-folder-path">Skill folder path</label>
+                <label htmlFor="pl-folder-path">Skill folder path (leave empty for top folder)</label>
                 <input
                   id="pl-folder-path"
                   type="text"
-                  value={folderPath}
-                  onChange={(e) => setFolderPath(e.target.value)}
-                  placeholder="skills/my-skill"
+                  value={importForm.path}
+                  onChange={(e) =>
+                    setImportForm((prev) => updateImportField(prev, 'path', e.target.value))
+                  }
+                  placeholder="skills/my-skill (optional)"
                   autoComplete="off"
                 />
               </div>
               <div className="pl-field">
-                <label htmlFor="pl-expected-sha">Expected content SHA-256 (optional)</label>
+                <label htmlFor="pl-expected-sha">Expected content hash (optional)</label>
                 <input
                   id="pl-expected-sha"
                   type="text"
-                  value={expectedHash}
-                  onChange={(e) => setExpectedHash(e.target.value)}
+                  value={importForm.expected_content_sha256}
+                  onChange={(e) =>
+                    setImportForm((prev) =>
+                      updateImportField(prev, 'expected_content_sha256', e.target.value),
+                    )
+                  }
                   placeholder="Optional 64-char hash pin"
                   autoComplete="off"
                 />
@@ -942,8 +1229,10 @@ export default function PluginsScreen() {
               <label>
                 <input
                   type="checkbox"
-                  checked={ownWork}
-                  onChange={(e) => setOwnWork(e.target.checked)}
+                  checked={importForm.own_work}
+                  onChange={(e) =>
+                    setImportForm((prev) => updateImportField(prev, 'own_work', e.target.checked))
+                  }
                 />
                 <span>This skill is my own work</span>
               </label>
