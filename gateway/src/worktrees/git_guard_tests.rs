@@ -299,7 +299,9 @@ fn alternates_outside_the_repository_are_refused() {
     let (other, oid) = outside_object(root.path());
     let alternates = r.join(".git/objects/info/alternates");
     let outside = fwd(&other.join(".git").join("objects"));
-    for entry in [outside.clone(), "../../../other/.git/objects".to_string(), format!("\"{outside}\"")] {
+    // The last one steps back after a named folder.
+    let back = "info/../../../../other/.git/objects".to_string();
+    for entry in [outside.clone(), "../../../other/.git/objects".to_string(), format!("\"{outside}\""), back] {
         std::fs::write(&alternates, format!("# note\n{entry}\n")).unwrap();
         assert_refused_with(&r, root.path(), BORROWED);
     }
@@ -311,6 +313,10 @@ fn alternates_outside_the_repository_are_refused() {
     assert_refused_with(&r, root.path(), BORROWED);
 
     std::fs::remove_file(inner.join("info").join("alternates")).unwrap();
+    // Inside, but by way of a step back.
+    std::fs::write(&alternates, "info/../../more\n").unwrap();
+    assert_refused_with(&r, root.path(), BORROWED);
+    std::fs::write(&alternates, "../more\n").unwrap();
     let out = hardened_git(&GitAt::repo(&r)).unwrap().args(["cat-file", "-e", &oid]).output().unwrap();
     assert!(!out.status.success(), "an alternate inside the repository is allowed, and holds nothing from outside");
 }
@@ -341,24 +347,268 @@ fn a_linked_worktree_and_a_submodule_work() {
     }
 }
 
-/// The two steps the refusal names, followed on real borrowing clones.
+/// Every file under `dir` with its bytes.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(folder) = todo.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+/// A clone in `copy` that borrows its objects from `src`.
+fn borrowing_clone(root: &Path, how: &[&str]) -> (PathBuf, PathBuf) {
+    let src = repo(root, "src");
+    let mut args = vec!["clone", "-q"];
+    args.extend(how);
+    args.extend(["src", "copy"]);
+    git(root, &args);
+    (src, root.join("copy"))
+}
+
+/// The command the refusal names, run in plain git on real borrowing clones.
 #[test]
-fn a_borrowing_clone_works_after_the_steps_in_the_refusal() {
+fn the_copy_the_refusal_describes_is_complete_and_leaves_the_original() {
     for how in [&["--shared"][..], &["--reference", "src"][..]] {
         let root = tempfile::tempdir().unwrap();
-        let src = repo(root.path(), "src");
-        let mut args = vec!["clone", "-q"];
-        args.extend(how);
-        args.extend(["src", "copy"]);
+        let (src, borrowing) = borrowing_clone(root.path(), how);
+        let commit = ["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-q", "-m", "more"];
+        git(&borrowing, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(borrowing.join("side.txt"), "side\n").unwrap();
+        git(&borrowing, &["add", "."]);
+        git(&borrowing, &commit);
+        let side = stdout(plain_git(&borrowing), &["rev-parse", "HEAD"]);
+        git(&borrowing, &["checkout", "-q", "-"]);
+        assert_refused_with(&borrowing, root.path(), BORROWED);
+        let before = snapshot(&borrowing);
+
+        let command = BORROWED.split('`').nth(1).unwrap();
+        let args: Vec<&str> = command
+            .strip_prefix("git ")
+            .unwrap()
+            .replace("<this folder>", "copy")
+            .replace("<new folder>", "complete")
+            .leak()
+            .split(' ')
+            .collect();
         git(root.path(), &args);
-        let copy = root.path().join("copy");
-        assert_refused_with(&copy, root.path(), BORROWED);
-        git(&copy, &["repack", "-a", "-d", "-q"]);
-        std::fs::remove_file(copy.join(".git/objects/info/alternates")).unwrap();
-        std::fs::rename(&src, root.path().join("gone")).unwrap();
-        stdout(hardened_git(&GitAt::repo(&copy)).unwrap(), &["fsck", "--full"]);
-        assert_eq!(stdout(hardened_git(&GitAt::repo(&copy)).unwrap(), &["show", "HEAD:a.txt"]), "a");
+        assert!(snapshot(&borrowing) == before, "the original changed");
+
+        let complete = root.path().join("complete");
+        assert!(!complete.join(".git/objects/info/alternates").exists());
+        std::fs::rename(&src, root.path().join("src-gone")).unwrap();
+        std::fs::rename(&borrowing, root.path().join("copy-gone")).unwrap();
+        git(&complete, &["fsck", "--full"]);
+        let run = || hardened_git(&GitAt::repo(&complete)).unwrap();
+        assert_eq!(stdout(run(), &["rev-parse", "origin/side"]), side);
+        assert_eq!(stdout(run(), &["show", "origin/side:side.txt"]), "side");
+        assert_eq!(stdout(run(), &["show", "HEAD:a.txt"]), "a");
     }
+}
+
+#[test]
+fn a_refused_repository_gets_no_worktree_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, copy) = borrowing_clone(root.path(), &["--shared"]);
+    let e = create_worktree(&copy, "t", None).unwrap_err().to_string();
+    assert!(e.contains(BORROWED), "{e}");
+    assert!(!worktrees_root(&copy).exists());
+}
+
+// ---- links in the git folder ----------------------------------------------
+
+/// A folder link: a junction on Windows (no privilege needed), a symlink
+/// elsewhere.
+fn link_folder(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        // mklink reads a forward slash as the start of a switch.
+        let (link, target): (PathBuf, PathBuf) = (link.components().collect(), target.components().collect());
+        let o = Command::new("cmd.exe").args(["/D", "/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Move `from` to `to` and leave a link to it behind.
+fn move_and_link(from: &Path, to: &Path) {
+    std::fs::create_dir_all(from).unwrap();
+    std::fs::rename(from, to).unwrap();
+    link_folder(from, to);
+}
+
+#[test]
+fn a_git_folder_linked_to_the_outside_is_refused() {
+    for name in ["objects", "objects/pack", "objects/info", "info", "refs"] {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo(root.path(), "repo");
+        move_and_link(&r.join(".git").join(name), &root.path().join("moved"));
+        assert_refused_with(&r, root.path(), LINKED_OUT);
+    }
+}
+
+#[test]
+fn a_link_that_stays_in_the_git_folder_works() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    for (name, to) in [("objects/pack", "packs-moved"), ("info", "info-moved")] {
+        move_and_link(&r.join(".git").join(name), &r.join(".git").join(to));
+    }
+    std::fs::write(r.join("a.txt"), "changed\n").unwrap();
+    assert_eq!(stdout(hardened_git(&GitAt::repo(&r)).unwrap(), &["status", "--porcelain"]), " M a.txt");
+}
+
+#[test]
+fn hooks_linked_into_the_work_tree_are_accepted_and_do_not_run() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    move_and_link(&r.join(".git").join("hooks"), &r.join("hooks"));
+    let marker = root.path().join("ran");
+    let hook = r.join("hooks").join("reference-transaction");
+    std::fs::write(&hook, format!("#!/bin/sh\necho x > '{}'\n", fwd(&marker))).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    git(&r, &["branch", "control"]);
+    assert!(marker.exists(), "control: plain git runs the linked hook");
+    std::fs::remove_file(&marker).unwrap();
+    stdout(hardened_git(&GitAt::repo(&r)).unwrap(), &["branch", "quiet"]);
+    assert!(!marker.exists(), "the hook ran");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_file_linked_to_the_outside_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let outside = root.path().join("config");
+    std::fs::rename(r.join(".git/config"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, r.join(".git/config")).unwrap();
+    assert_refused_with(&r, root.path(), LINKED_OUT);
+}
+
+#[test]
+fn a_plain_file_among_the_registered_worktrees_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    std::fs::create_dir_all(r.join(".git/worktrees")).unwrap();
+    std::fs::write(r.join(".git/worktrees/.DS_Store"), "x").unwrap();
+    stdout(hardened_git(&GitAt::repo(&r)).unwrap(), &["status", "--porcelain"]);
+}
+
+// ---- the repository git uses is the one checked ---------------------------
+
+/// A repository borrowing from another, so that it is refused once checked.
+fn borrowing_repo(root: &Path) -> PathBuf {
+    let (other, _) = outside_object(root);
+    let r = repo(root, "repo");
+    std::fs::write(r.join(".git/objects/info/alternates"), format!("{}\n", fwd(&other.join(".git/objects")))).unwrap();
+    r
+}
+
+#[test]
+fn a_git_folder_with_an_unusual_head_is_checked() {
+    let id = "1".repeat(40);
+    for head in [format!("{id} x\n").into_bytes(), b"ref: refs/heads/\xff\n".to_vec(), b"junk".to_vec()] {
+        let root = tempfile::tempdir().unwrap();
+        let r = borrowing_repo(root.path());
+        std::fs::write(r.join(".git/HEAD"), head).unwrap();
+        assert_refused_with(&r, root.path(), BORROWED);
+    }
+}
+
+#[test]
+fn a_git_file_is_read_as_git_reads_it() {
+    let root = tempfile::tempdir().unwrap();
+    let r = borrowing_repo(root.path());
+    std::fs::rename(r.join(".git"), r.join("data\u{a0}")).unwrap();
+    std::fs::write(r.join(".git"), "gitdir: data\u{a0}\r\n").unwrap();
+    assert_refused_with(&r, root.path(), BORROWED);
+    assert_eq!(gitfile_target("gitdir:  a \r\n"), Some(" a "));
+    for text in ["gitdir:a", " gitdir: a", "gitdir: \n", "gitdir: a\0b"] {
+        assert_eq!(gitfile_target(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn a_git_file_pointing_nowhere_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let outer = repo(root.path(), "outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::write(inner.join(".git"), "gitdir: missing\n").unwrap();
+    assert_refused_with(&inner, root.path(), NO_GITDIR);
+}
+
+#[test]
+fn git_never_searches_above_a_git_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let outer = repo(root.path(), "outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(inner.join(".git")).unwrap();
+    std::fs::write(inner.join(".git/HEAD"), "ref: refs/heads/x\n").unwrap();
+    std::fs::write(inner.join(".git/commondir"), ".\n").unwrap();
+    let out = hardened_git(&GitAt::repo(&inner)).unwrap().args(["rev-parse", "--show-toplevel"]).output().unwrap();
+    assert!(!out.status.success(), "git used {}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn a_path_git_cannot_be_held_to_is_refused_only_inside_another_repository() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join(format!("a{LIST_SEPARATOR}b"));
+    std::fs::create_dir(&folder).unwrap();
+    let r = repo(&folder, "repo");
+    stdout(hardened_git(&GitAt::repo(&r)).unwrap(), &["status", "--porcelain"]);
+    git(root.path(), &["init", "-q"]);
+    assert_refused_with(&r, root.path(), "cannot be kept out of the repository above it");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_path_that_is_not_unicode_is_refused() {
+    #[cfg(windows)]
+    let odd = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x61, 0xD800]);
+    #[cfg(target_os = "linux")]
+    let odd = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0x61, 0xff]);
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path().join(odd);
+    std::fs::rename(repo(root.path(), "repo"), &r).unwrap();
+    let sub = r.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for dir in [&r, &sub] {
+        assert_refused_with(dir, root.path(), NOT_UNICODE);
+    }
+}
+
+// ---- a worktree in use ----------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn removing_a_worktree_in_use_says_so_and_removes_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    // Shared for reading only.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(wt.join(".git")).unwrap();
+    // The outermost message is what the API returns.
+    assert_eq!(remove_worktree(&r, "t", true).unwrap_err().to_string(), IN_USE);
+    for kept in [wt.join(".git"), wt.join("a.txt"), r.join(".git/worktrees/t")] {
+        assert!(kept.exists(), "{kept:?}");
+    }
+    assert_eq!(list_worktrees(&r).unwrap().len(), 2);
+    drop(held);
+    remove_worktree(&r, "t", true).unwrap();
+    assert!(!wt.exists());
 }
 
 // ---- unusual but normal repositories --------------------------------------

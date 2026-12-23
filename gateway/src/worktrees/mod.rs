@@ -285,14 +285,23 @@ fn is_network_path(p: &str) -> bool {
 
 const NETWORK_PATH: &str = "a repository path is a network or device path";
 const UNREADABLE: &str = "a file in the repository's git folder could not be read";
+const NO_GITDIR: &str = "a .git file points at a folder that is missing";
+const NOT_UNICODE: &str = "a repository path is not valid Unicode";
+const LINKED_OUT: &str = "the repository's git data is linked to a folder outside it";
+const IN_USE: &str = "could not remove the worktree: a program is still using it, for example a running command. Try again when it has ended.";
 const OUTSIDE: &str = "the repository's git data points outside the repository";
-const BORROWED: &str = "the repository borrows git objects from outside itself; in a terminal, run `git repack -a -d` in it, then delete .git/objects/info/alternates";
+const BORROWED: &str = "the repository borrows git objects from outside itself. In a terminal, make a complete copy with `git clone --no-local <this folder> <new folder>` and open that in TOOL. The copy has what is committed on your branches (those not checked out appear as origin/<name>); this folder stays as it is";
 
 /// `p` made absolute, with every link on the way checked *before* it is
 /// followed, so that a network or device path is refused without being
-/// accessed. Parts that do not exist are kept as written.
+/// accessed. Parts that do not exist are kept as written. A path that is not
+/// valid Unicode is refused: it could not be handled as written.
 fn local_path(p: &Path) -> std::result::Result<PathBuf, String> {
-    let checked = |p: &Path| if is_network_path(&p.to_string_lossy()) { Err(NETWORK_PATH.to_string()) } else { Ok(()) };
+    let checked = |p: &Path| match p.to_str() {
+        None => Err(NOT_UNICODE.to_string()),
+        Some(text) if is_network_path(text) => Err(NETWORK_PATH.to_string()),
+        Some(_) => Ok(()),
+    };
     checked(p)?;
     let mut todo = std::path::absolute(p).map_err(|_| UNREADABLE.to_string())?;
     checked(&todo)?;
@@ -346,14 +355,15 @@ fn plain_form(canonical: &str) -> Option<PathBuf> {
 fn local_canonical(p: &Path) -> std::result::Result<PathBuf, String> {
     let local = local_path(p)?;
     let c = std::fs::canonicalize(&local).map_err(|_| "a repository path is missing".to_string())?;
-    Ok(plain_form(&c.to_string_lossy()).unwrap_or(local))
+    Ok(plain_form(c.to_str().ok_or(NOT_UNICODE)?).unwrap_or(local))
 }
 
 /// A small git control file, or `None` when it does not exist.
 fn read_git_file(p: &Path) -> std::result::Result<Option<String>, String> {
     let p = local_path(p)?;
     match std::fs::metadata(&p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // `NotADirectory`: a plain file where a folder was looked for.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
         Ok(m) if m.is_file() && m.len() <= 64 * 1024 => {
             std::fs::read_to_string(&p).map(Some).map_err(|_| UNREADABLE.to_string())
         }
@@ -361,21 +371,28 @@ fn read_git_file(p: &Path) -> std::result::Result<Option<String>, String> {
     }
 }
 
+/// The path in a `.git` file, read as git reads it: after `gitdir: `, with only
+/// line ends removed from the end.
 fn gitfile_target(text: &str) -> Option<&str> {
-    text.strip_prefix("gitdir:").map(str::trim).filter(|t| !t.is_empty())
+    text.strip_prefix("gitdir: ").map(|t| t.trim_end_matches(['\r', '\n'])).filter(|t| !t.is_empty() && !t.contains('\0'))
 }
 
-/// Whether git would take this `.git` folder as a repository, or pass over
-/// it and keep searching the parent folders.
-fn is_git_dir(dir: &Path) -> std::result::Result<bool, String> {
-    let head = local_path(&dir.join("HEAD"))?;
-    let head_ok = is_link(&dir.join("HEAD"))
-        || std::fs::read_to_string(&head).is_ok_and(|t| {
-            let t = t.trim_end();
-            t.starts_with("ref:") || (matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-    let has = |name: &str| local_path(&dir.join(name)).map(|p| p.exists());
-    Ok(head_ok && (has("commondir")? || (has("objects")? && has("refs")?)))
+/// Whether this `.git` folder is where the search for the repository ends: any
+/// folder with a `HEAD` entry, whatever it holds. git is kept from searching
+/// further up (see `ceiling`).
+fn has_head(dir: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(dir.join("HEAD")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What separates the folders in `GIT_CEILING_DIRECTORIES`, which has no way
+/// to quote it.
+const LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
+/// The folder git may not search: the one holding `top`, so that the
+/// repository git uses is the one checked here. `None` at a drive or file
+/// system root, and when the path cannot be written in the list.
+fn ceiling(top: &Path) -> Option<&Path> {
+    top.parent().filter(|p| !p.to_string_lossy().contains(LIST_SEPARATOR))
 }
 
 /// The work tree and git dir git will use for `at`; `None` when there is no
@@ -395,13 +412,17 @@ fn discover(at: &GitAt) -> std::result::Result<Option<(PathBuf, PathBuf)>, Strin
         match std::fs::metadata(&found) {
             Ok(m) if m.is_file() => {
                 let text = read_git_file(&found)?.unwrap_or_default();
-                let target = gitfile_target(text.trim()).ok_or_else(|| "a .git file has an unknown format".to_string())?;
+                let target = gitfile_target(&text).ok_or_else(|| "a .git file has an unknown format".to_string())?;
                 if is_network_path(target) {
                     return Err(NETWORK_PATH.into());
                 }
-                return Ok(Some((top.to_path_buf(), local_path(&top.join(target))?)));
+                let git_dir = local_path(&top.join(target))?;
+                if !git_dir.is_dir() {
+                    return Err(NO_GITDIR.into());
+                }
+                return Ok(Some((top.to_path_buf(), git_dir)));
             }
-            Ok(m) if m.is_dir() && is_git_dir(&found)? => return Ok(Some((top.to_path_buf(), found))),
+            Ok(m) if m.is_dir() && has_head(&found) => return Ok(Some((top.to_path_buf(), found))),
             _ => {}
         }
     }
@@ -434,9 +455,15 @@ fn check_alternates(objects: &Path, own: &[&Path], depth: usize) -> std::result:
     let Some(text) = read_git_file(&objects.join("info").join("alternates"))? else {
         return Ok(());
     };
-    for line in text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        // git also accepts C-style quoting, which is not decoded here.
-        if depth >= 5 || line.starts_with('"') {
+    // One entry per line feed, as git splits them.
+    for line in text.split('\n').filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        // git also accepts C-style quoting, which is not decoded here. A `..`
+        // after a named part could mean another folder to git than here.
+        let steps_back = Path::new(line)
+            .components()
+            .skip_while(|c| !matches!(c, std::path::Component::Normal(_)))
+            .any(|c| c == std::path::Component::ParentDir);
+        if depth >= 5 || line.starts_with('"') || steps_back {
             return Err(BORROWED.into());
         }
         if is_network_path(line) {
@@ -451,23 +478,50 @@ fn check_alternates(objects: &Path, own: &[&Path], depth: usize) -> std::result:
     Ok(())
 }
 
+/// A link directly in `dir` must lead into one of the repository's own git
+/// folders `own`. `hooks` is left alone: no hook is run.
+fn check_links(dir: &Path, own: &[&Path]) -> std::result::Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(UNREADABLE.into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| UNREADABLE.to_string())?;
+        // Junctions count as links.
+        if entry.file_name() == "hooks" || !entry.file_type().map_err(|_| UNREADABLE.to_string())?.is_symlink() {
+            continue;
+        }
+        let target = local_path(&entry.path())?;
+        // A target that does not exist is judged by its path.
+        let target = local_canonical(&target).unwrap_or(target);
+        if !own.iter().any(|o| target.starts_with(o)) {
+            return Err(LINKED_OUT.into());
+        }
+    }
+    Ok(())
+}
+
 /// Checks made before git is started in a repository, and the work tree that
 /// is then fixed for the command.
 fn check_repository(at: &GitAt) -> std::result::Result<Option<PathBuf>, String> {
     let Some((top, git_dir)) = discover(at)? else {
         return Ok(None);
     };
+    // git cannot be kept out of the folders above: refuse if there is a
+    // repository it could find there.
+    if at.git_dir.is_none() && ceiling(&top).is_none() && top.ancestors().skip(1).any(|a| std::fs::symlink_metadata(a.join(".git")).is_ok()) {
+        return Err(format!("a folder name on the repository's path contains `{}`, so git cannot be kept out of the repository above it", LIST_SEPARATOR));
+    }
     // A git dir that is missing or broken is for git to report.
     if !local_path(&git_dir)?.is_dir() {
         return Ok(Some(top));
     }
     let common = common_dir(&git_dir)?;
-    // Links inside the git folder that git would follow.
-    for name in ["config", "info", "objects", "refs", "packed-refs"] {
-        local_path(&common.join(name))?;
-    }
-    for name in ["config.worktree", "HEAD", "index"] {
-        local_path(&git_dir.join(name))?;
+    // Links inside the git folders that git would follow.
+    let own_git = local_canonical(&git_dir)?;
+    for dir in [own_git.clone(), common.clone(), common.join("objects")] {
+        check_links(&dir, &[&own_git, &common])?;
     }
     // git looks at every registered worktree (`worktree list`, `prune`).
     let registered = local_path(&common.join("worktrees"))?;
@@ -549,6 +603,9 @@ fn place_git(cmd: &mut Command, at: &GitAt, top: Option<&Path>, safe: &[String])
     if at.git_dir.is_none() {
         // Wins over `core.worktree` in the repository's config.
         cmd.env("GIT_WORK_TREE", top);
+        if let Some(parent) = ceiling(top) {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
     }
     if let Some(value) = safe_directory_for(safe, top) {
         cmd.arg("-c").arg(format!("safe.directory={}", value));
@@ -669,7 +726,7 @@ fn read_filter_drivers(at: &GitAt, top: Option<&Path>, safe: &[String], env: &[(
         }
     }
     if !read && !has_no_settings(at)? {
-        return Err("git did not read this repository's config (if another user owns the folder, add it to safe.directory in your git settings)".into());
+        return Err("git did not read this repository's config. If another user owns the folder, add it to safe.directory in your git settings, then restart TOOL".into());
     }
     for key in keys {
         if key.starts_with("hook.") {
@@ -735,11 +792,18 @@ fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
     let mut read_env = hardened_git_env();
     read_env.extend_from_slice(extra_env);
     let mut filters = Vec::new();
+    let mut run_top = None;
     for d in ctx {
         let top = check_repository(d).map_err(not_run)?;
         filters.extend(read_filter_drivers(d, top.as_deref(), safe, &read_env).map_err(not_run)?);
+        if std::ptr::eq(*d, run) {
+            run_top = Some(top);
+        }
     }
-    let top = check_repository(run).map_err(not_run)?;
+    let top = match run_top {
+        Some(top) => top,
+        None => check_repository(run).map_err(not_run)?,
+    };
     filters.sort();
     filters.dedup();
     let mut cmd = crate::sandbox::scrubbed_host_command("git");
@@ -790,6 +854,9 @@ pub fn create_worktree(
     let safe_id = sanitize_task_id(task_id)?;
     let root = worktrees_root(repo_path);
     refuse_network(&root)?;
+    // Checked before anything is created, so a refusal leaves no folder.
+    let repo_at = GitAt::repo(repo_path);
+    let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
     let wt_path = root.join(&safe_id);
     if wt_path.exists() {
@@ -806,8 +873,6 @@ pub fn create_worktree(
     // Two steps, so the checkout's filters are found with the new
     // worktree's own config (includeIf onbranch/gitdir, config.worktree):
     // 1) add without checkout, 2) check out inside the new worktree.
-    let repo_at = GitAt::repo(repo_path);
-    let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
     let out = add
         .args(["worktree", "add", "--no-checkout", "-b", &branch])
         .arg(&wt_path)
@@ -1113,7 +1178,12 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
         // worktree's own .git must never be read.
         // Always rewritten, even when it passes the check: git's own parser
         // is stricter (e.g. it rejects `gitdir:<path>` without a space).
-        restore_dotgit(repo_path, &wt_path).context("could not restore the worktree's .git file")?;
+        restore_dotgit(repo_path, &wt_path).map_err(|e| {
+            // Windows error 32: another program holds the file open.
+            let in_use = cfg!(windows)
+                && e.chain().any(|c| c.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(32));
+            e.context(if in_use { IN_USE } else { "could not restore the worktree's .git file" })
+        })?;
         let wt_at = worktree_git_at(repo_path, &wt_path)?;
         // `worktree remove` checks the target worktree for changes (running
         // its clean filters), so its config is read in its context too.
