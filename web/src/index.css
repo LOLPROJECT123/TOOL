@@ -1,6 +1,6 @@
 :root {
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Roboto, 'Noto Sans', 'Liberation Sans', Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, 'Cascadia Mono', Consolas, 'Roboto Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', 'Liberation Mono', monospace;
 
   /* Gemini Website + Codex App light palette (WCAG 2.2 AA contrast) */
   --bg-app: #ffffff;
@@ -726,7 +726,7 @@ textarea:focus-visible {
 .md-ul, .md-ol { margin: 6px 0 10px; padding-left: 20px; }
 .md-ul li, .md-ol li { margin-bottom: 4px; }
 .md-inline-code {
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 12.5px;
   padding: 2px 5px;
   border-radius: 5px;
@@ -750,7 +750,7 @@ textarea:focus-visible {
   font-size: 12px;
 }
 .md-code-lang {
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: var(--font-mono);
   color: #9ba3af;
   text-transform: lowercase;
 }
@@ -768,7 +768,7 @@ textarea:focus-visible {
   margin: 0;
   padding: 12px 14px;
   overflow-x: auto;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
 }
@@ -852,7 +852,7 @@ textarea:focus-visible {
   flex: 1;
   overflow-y: auto;
   padding: 10px 14px;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   display: flex;
   flex-direction: column;
@@ -895,7 +895,7 @@ textarea:focus-visible {
   border: 1px solid rgba(255, 255, 255, 0.2);
   background: #1f2428;
   color: #f8fafc;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: var(--font-mono);
 }
 .codex-terminal-input-row {
   display: flex;
@@ -910,7 +910,7 @@ textarea:focus-visible {
   background: transparent;
   border: none;
   color: #f8fafc;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 12.5px;
   outline: none;
 }
@@ -1014,7 +1014,7 @@ textarea:focus-visible {
 }
 .muse-agent-meta { flex: 1; min-width: 0; }
 .muse-agent-name { font-weight: 600; font-size: 14px; }
-.muse-agent-model { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: var(--text-muted); }
+.muse-agent-model { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
 .agent-state {
   font-size: 11.5px;
   padding: 2px 8px;
@@ -1235,7 +1235,7 @@ textarea:focus-visible {
 .msg-actions .btn.sm{border-color:transparent;background:transparent;color:var(--text-muted)}
 .msg-actions .btn.sm:hover{background:var(--bg-surface-subtle);color:var(--text-primary)}
 @media (max-width:840px){
-  .app-shell{grid-template-columns:1fr}
+  .app-shell,.app-shell.sidebar-collapsed{grid-template-columns:1fr}
   .sidebar{display:flex;position:fixed;inset:0 auto 0 0;width:min(84vw,320px);z-index:60;transform:translateX(-105%);transition:transform .2s ease;box-shadow:var(--shadow-md)}
   .app-shell.sidebar-open .sidebar{transform:none;opacity:1;pointer-events:auto;padding:16px 12px}
   .app-shell.sidebar-collapsed .sidebar{transform:translateX(-105%)}
@@ -1244,5 +1244,7 @@ textarea:focus-visible {
   .mobile-nav button.active{background:var(--accent-soft)}
   .topbar{padding:10px 14px}.content-scroll{padding:16px}
   .composer-dock{padding:8px 12px 12px}
+  .composer-controls .control-group{min-width:0;max-width:100%}
+  .composer-controls select{min-width:0;max-width:100%}
   .msg.user .msg-bubble{max-width:92%}
 }

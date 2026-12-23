@@ -7,7 +7,7 @@
 //!
 //! Every route is owner only.
 
-use super::choose::{Badge, Entry, Group, Key, NOT_SENT};
+use super::choose::{Badge, Entry, Fit, Group, Key, NOT_SENT};
 use super::gather::{self, Engines};
 use super::{fail, DEFAULT_CONTEXT};
 use crate::api::AppState;
@@ -38,6 +38,9 @@ const ONE_AT_A_TIME: &str = "Another load or unload is in progress for this engi
 const ONLY_HERE: &str = "TOOL only loads models in Ollama on this computer.";
 const IN_USE: &str = "That model is answering in TOOL right now. Wait for the reply or stop it first.";
 const MAY_BE_IN_USE: &str = "That model may still be answering: a request for it was never marked finished.";
+const STARTING: &str = "starting";
+const TYPING_OFF: &str = "Loading while you type is off.";
+const CONTEXT_RANGE: std::ops::RangeInclusive<u32> = 256..=1_048_576;
 const CANCELLED: &str = "TOOL stopped waiting and closed its request. Ollama may still finish loading it; the list shows what Ollama reports.";
 
 #[derive(Debug, Clone)]
@@ -238,6 +241,8 @@ pub struct LoadReq {
     pub confirm_in_use: bool,
     /// The llama-server to use, when there is more than one.
     pub program: Option<String>,
+    /// llama.cpp only: the context size the owner chose.
+    pub context: Option<u32>,
 }
 
 /// How an Ollama request ended.
@@ -399,9 +404,9 @@ impl Loads {
         crate::providers::model_origin::check(OLLAMA, &base, model).await.map_err(|why| refuse(StatusCode::CONFLICT, why.to_string()))
     }
 
-    fn too_large(e: &Entry, req: &LoadReq) -> Result<(), Response> {
-        if e.fit.badge == Badge::TooLarge && e.loaded.value != Some(true) && !req.confirm_too_large {
-            let why = format!("{} Loading it may fail or slow this computer down.", e.fit.reason);
+    fn too_large(e: &Entry, fit: &Fit, req: &LoadReq) -> Result<(), Response> {
+        if fit.badge == Badge::TooLarge && e.loaded.value != Some(true) && !req.confirm_too_large {
+            let why = format!("{} Loading it may fail or slow this computer down.", fit.reason);
             return Err(needs("confirm_too_large", why, json!({})));
         }
         Ok(())
@@ -421,7 +426,7 @@ impl Loads {
         self.ollama_root()?;
         let slot = self.slot(OLLAMA, &req.model_id, "load")?;
         let e = self.loadable(state, &req).await?;
-        Self::too_large(&e, &req)?;
+        Self::too_large(&e, &e.fit, &req)?;
         self.runs_here(&e.model_id).await?;
         self.send_load(state, actor, slot, e.model_id, req.keep)
     }
@@ -524,6 +529,9 @@ impl Loads {
         if req.hosted {
             return Err(refuse(StatusCode::CONFLICT, "That server is already running or starting."));
         }
+        if req.context.is_some_and(|c| !CONTEXT_RANGE.contains(&c)) {
+            return Err(refuse(StatusCode::BAD_REQUEST, "The context size must be from 256 to 1048576 tokens."));
+        }
         let slot = self.slot(LLAMACPP, &req.model_id, "start")?;
         let e = self.loadable(state, &req).await?;
         if e.hosted {
@@ -532,7 +540,15 @@ impl Loads {
         if !std::path::Path::new(&e.model_id).is_absolute() {
             return Err(refuse(StatusCode::CONFLICT, "TOOL can only start a model file."));
         }
-        Self::too_large(&e, &req)?;
+        // The owner's size, else the suggested one, else the size the memory
+        // estimate was worked out for.
+        let context = req
+            .context
+            .or_else(|| e.suggested_ctx.as_ref().and_then(|s| s.tokens).and_then(|t| u32::try_from(t).ok()))
+            .or_else(|| e.fit.sum.as_ref().and_then(|s| u32::try_from(s.context_tokens).ok()))
+            .filter(|c| CONTEXT_RANGE.contains(c));
+        let at_that_size = context.and_then(|c| gather::fit_at(&e, c.into()));
+        Self::too_large(&e, at_that_size.as_ref().unwrap_or(&e.fit), &req)?;
         let host = self.host();
         let model_file = crate::engine_host::model_id_of(&e.model_id);
         let now = host.status().await;
@@ -577,8 +593,6 @@ impl Loads {
         };
         let old = now.run.filter(|_| running).map(|r| r.model_name);
         let confirmed = req.confirm_in_use;
-        // The context the memory estimate was worked out for.
-        let context = e.fit.sum.as_ref().and_then(|s| u32::try_from(s.context_tokens).ok()).filter(|c| *c >= 256);
         let start = StartRequest { program, model_id: model_file, context, ..Default::default() };
         let (loads, db, data, model) = (self.clone(), state.db.clone(), state.config.data_dir.clone(), e.model_id);
         tokio::spawn(async move {
@@ -608,7 +622,7 @@ impl Loads {
                             host.stop(&db, &actor).await;
                             ("cancelled", format!("The new server was stopped.{stopped}"))
                         }
-                        Ok(()) => ("starting", "The server is starting.".to_string()),
+                        Ok(()) => (STARTING, "The server is starting.".to_string()),
                         Err((_, why)) => ("not_loaded", format!("{}{stopped}", short(&why))),
                     }
                 }
@@ -685,9 +699,9 @@ impl Loads {
     /// Load the model the owner is typing to, if they turned that on. Only an
     /// Ollama model that is installed here, fits and passed its checks.
     /// Returns why nothing was started.
-    pub async fn predict(&self, state: &AppState, actor: String, provider: &str, model_id: &str) -> Result<(), &'static str> {
+    pub(super) async fn predict(&self, state: &AppState, actor: String, provider: &str, model_id: &str) -> Result<(), &'static str> {
         if !predictive_on(state) {
-            return Err("Loading while you type is off.");
+            return Err(TYPING_OFF);
         }
         if provider != OLLAMA {
             return Err("Only Ollama models are loaded while you type.");
@@ -719,6 +733,9 @@ impl Loads {
         }
         let req = LoadReq { provider: provider.into(), model_id: model_id.into(), ..Default::default() };
         let e = self.loadable(state, &req).await.map_err(|_| "That model cannot be loaded.")?;
+        if e.refusals_removed.is_some() {
+            return Err("It was changed so it refuses less, so it is only loaded when you ask.");
+        }
         if e.fit.badge != Badge::Fits {
             return Err("It may not fit in the memory free now.");
         }
@@ -728,6 +745,10 @@ impl Loads {
             return Err("You loaded or unloaded something meanwhile.");
         }
         let slot = self.slot(OLLAMA, &e.model_id, "load").map_err(|_| "Another load or unload is in progress.")?;
+        // The owner may have turned it off while TOOL was looking.
+        if !predictive_on(state) {
+            return Err(TYPING_OFF);
+        }
         self.send_load(state, actor, slot, e.model_id, Keep::Default).map_err(|_| "The request could not be prepared.")
     }
 
@@ -754,10 +775,20 @@ impl Loads {
         for r in resident.iter_mut().flatten() {
             r.in_use = self.in_use(&state.db, &r.model);
         }
+        // Read first: a start that ends during the status request keeps its message.
+        let was_idle = !lock(&self.inner).busy.contains_key(LLAMACPP);
         let server = self.host().status().await;
         let hosted = server.run.as_ref().map(|r| r.model_name.clone());
         let hosted_in_use = hosted.as_deref().map(|m| self.in_use(&state.db, m)).unwrap_or_default();
-        let inner = lock(&self.inner);
+        let mut inner = lock(&self.inner);
+        // "The server is starting." is not left standing once it is over.
+        if was_idle
+            && server.state != Phase::Starting
+            && !inner.busy.contains_key(LLAMACPP)
+            && inner.last.get(LLAMACPP).is_some_and(|l| l.result == STARTING)
+        {
+            inner.last.remove(LLAMACPP);
+        }
         let engine = |name: &str| {
             json!({
                 "busy": inner.busy.get(name).map(|b| json!({ "model": b.model, "action": b.action })),

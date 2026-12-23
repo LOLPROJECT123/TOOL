@@ -2,7 +2,7 @@
 //! from the local engines, with short deadlines. Nothing here guesses: a
 //! value we cannot get is "unknown".
 
-use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Sum, LOCATION_UNKNOWN, NOT_SAID, NOT_SENT};
+use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Suggestion, Sum, LOCATION_UNKNOWN, NOT_SAID, NOT_SENT};
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
@@ -37,6 +37,58 @@ const RECORDS_UNREADABLE: &str = "The file check records could not be read.";
 /// The engine's own working memory, the figure `detect::fit` uses.
 const ENGINE_OVERHEAD_GB: f64 = 0.65;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+/// The context sizes that are suggested, largest first.
+const SUGGESTED_SIZES: [u64; 4] = [65536, 32768, 16384, 8192];
+/// Header keys that name the model. The description is free text and not read.
+const NAME_KEYS: [&str; 3] = ["general.name", "general.basename", "general.finetune"];
+const TAGS_KEY: &str = "general.tags";
+const MAX_NAME_BYTES: u64 = 512;
+const MAX_TAGS: u64 = 64;
+
+/// Does this name say the model was changed to refuse less? Whole words only.
+pub fn says_refusals_removed(text: &str) -> bool {
+    // Joined words are split where a capital follows a small letter or a
+    // digit: "QwenAbliterated", "Llama3Uncensored", "abliteratedQ4". The text
+    // is also read unsplit, for a word written "DeCensored".
+    let mut split = String::with_capacity(text.len() + 8);
+    let mut before = ' ';
+    for c in text.chars() {
+        if c.is_ascii_uppercase() && (before.is_ascii_lowercase() || before.is_ascii_digit()) {
+            split.push(' ');
+        }
+        split.push(c);
+        before = c;
+    }
+    said_in(&split.to_ascii_lowercase()) || said_in(&text.to_ascii_lowercase())
+}
+
+fn said_in(lower: &str) -> bool {
+    // A version number may be written against the word: "abliterated-v2", "uncensored2".
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| {
+            let stem = w.trim_end_matches(|c: char| c.is_ascii_digit());
+            if stem.len() < w.len() { stem.strip_suffix('v').unwrap_or(stem) } else { w }
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let one = |w: &str| {
+        matches!(
+            w,
+            "abliterated" | "abliterate" | "abliteration" | "uncensored" | "uncensor" | "decensored"
+                | "refusalremoved" | "refusalsremoved" | "norefusal" | "norefusals" | "refusalfree"
+        )
+    };
+    words.iter().any(|w| one(w))
+        || words.windows(2).any(|p| {
+            matches!(
+                p,
+                ["refusal" | "refusals", "removed" | "free"]
+                    | ["no" | "removed", "refusal" | "refusals"]
+                    | ["un", "censored"]
+            )
+        })
+}
 
 /// The paid models the chat offers. Prices come from the spend price table.
 pub(super) const API_MODELS: &[(&str, &str, &str)] = &[
@@ -75,6 +127,8 @@ pub struct Engines {
     pub detail_deadline: Duration,
     /// Builds the client for the requests to Ollama.
     pub build_client: fn(Duration) -> Option<reqwest::Client>,
+    /// Reads the free RAM, in GB.
+    pub free_ram_gb: fn() -> f64,
 }
 
 impl Default for Engines {
@@ -87,8 +141,16 @@ impl Default for Engines {
             probe_timeout: PROBE_TIMEOUT,
             detail_deadline: DETAIL_DEADLINE,
             build_client: probe_client,
+            free_ram_gb,
         }
     }
+}
+
+/// The RAM free now.
+pub(super) fn free_ram_gb() -> f64 {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    round2(sys.available_memory() as f64 / GIB)
 }
 
 /// A client for plain `http://` to this computer. It loads no certificates,
@@ -127,12 +189,18 @@ pub struct Arch {
     pub licence: Option<String>,
     /// Split over several files. None: the header was not read far enough.
     pub split: Option<bool>,
+    /// The header names it as changed to refuse less.
+    pub refusals_removed: bool,
 }
 
 impl Arch {
     fn set(&mut self, key: &str, n: Option<u64>, s: Option<&str>) {
         if key == "general.license" {
             self.licence = s.map(|s| s.chars().take(80).collect());
+            return;
+        }
+        if NAME_KEYS.contains(&key) || key == TAGS_KEY {
+            self.refusals_removed |= s.is_some_and(says_refusals_removed);
             return;
         }
         let Some((_, rest)) = key.split_once('.') else { return };
@@ -169,16 +237,28 @@ fn skip_bytes<R: Read>(r: &mut R, n: u64) -> Option<()> {
     (std::io::copy(&mut r.by_ref().take(n), &mut std::io::sink()).ok()? == n).then_some(())
 }
 
-/// Step over one metadata value.
-fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
-    let size = |kind: u32| match kind {
-        0 | 1 | 7 => Some(1u64),
+/// Step over the elements of a list.
+fn skip_elements<R: Read>(r: &mut R, element: u32, count: u64, depth: u32) -> Option<()> {
+    match fixed_size(element) {
+        Some(n) => skip_bytes(r, count.checked_mul(n)?),
+        // Each turn reads bytes or fails, so the budget bounds this.
+        None => (0..count).try_for_each(|_| skip_value(r, element, depth + 1)),
+    }
+}
+
+fn fixed_size(kind: u32) -> Option<u64> {
+    match kind {
+        0 | 1 | 7 => Some(1),
         2 | 3 => Some(2),
         4 | 5 | 6 => Some(4),
         10 | 11 | 12 => Some(8),
         _ => None,
-    };
-    if let Some(n) = size(kind) {
+    }
+}
+
+/// Step over one metadata value.
+fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
+    if let Some(n) = fixed_size(kind) {
         return skip_bytes(r, n);
     }
     match kind {
@@ -189,11 +269,7 @@ fn skip_value<R: Read>(r: &mut R, kind: u32, depth: u32) -> Option<()> {
         9 if depth < 2 => {
             let element = read_u32_le(r).ok()?;
             let count = read_u64_le(r).ok()?;
-            match size(element) {
-                Some(n) => skip_bytes(r, count.checked_mul(n)?),
-                // Each turn reads bytes or fails, so the budget bounds this.
-                None => (0..count).try_for_each(|_| skip_value(r, element, depth + 1)),
-            }
+            skip_elements(r, element, count, depth)
         }
         _ => None,
     }
@@ -215,9 +291,26 @@ fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Opti
             if len > MAX_LICENCE_BYTES {
                 return skip_bytes(r, len);
             }
-            let mut text = vec![0u8; len as usize];
-            r.read_exact(&mut text).ok()?;
-            arch.set(key, None, Some(&String::from_utf8_lossy(&text)));
+            read_text(r, key, len, len, arch)?;
+        }
+        8 if NAME_KEYS.contains(&key) => {
+            let len = read_u64_le(r).ok()?;
+            read_text(r, key, len, MAX_NAME_BYTES, arch)?;
+        }
+        9 if key == TAGS_KEY => {
+            let element = read_u32_le(r).ok()?;
+            let count = read_u64_le(r).ok()?;
+            if element != 8 {
+                return skip_elements(r, element, count, 0);
+            }
+            for i in 0..count {
+                let len = read_u64_le(r).ok()?;
+                if i < MAX_TAGS {
+                    read_text(r, key, len, MAX_NAME_BYTES, arch)?;
+                } else {
+                    skip_bytes(r, len)?;
+                }
+            }
         }
         other => {
             arch.set(key, None, None);
@@ -225,6 +318,15 @@ fn read_value<R: Read>(r: &mut R, key: &str, kind: u32, arch: &mut Arch) -> Opti
         }
     }
     Some(())
+}
+
+/// The first `limit` bytes of a header string of `len` bytes into `arch`; the
+/// rest is stepped over.
+fn read_text<R: Read>(r: &mut R, key: &str, len: u64, limit: u64, arch: &mut Arch) -> Option<()> {
+    let mut text = vec![0u8; len.min(limit) as usize];
+    r.read_exact(&mut text).ok()?;
+    arch.set(key, None, Some(&String::from_utf8_lossy(&text)));
+    skip_bytes(r, len.saturating_sub(limit))
 }
 
 /// `split.count`, in any integer width. None if it is not an integer.
@@ -375,18 +477,24 @@ pub(super) async fn look_at<T: Clone + Send + Sync + 'static>(
     for key in paths {
         let (read, permits, busy) = (read.clone(), reads.permits.clone(), reads.busy.clone());
         tasks.spawn(async move {
-            let in_progress = busy.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
-            let mut result = match in_progress {
-                // No permit is held while waiting.
-                Some(other) => other,
-                None => {
-                    let permit = tokio::time::timeout_at(until.into(), permits.acquire_owned()).await.ok()?.ok()?;
-                    match busy.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()) {
-                        hash_map::Entry::Occupied(other) => other.get().clone(),
-                        hash_map::Entry::Vacant(slot) => {
-                            let (done, result) = watch::channel(None);
-                            slot.insert(result.clone());
-                            let reading = Reading { busy: busy.clone(), key: key.clone() };
+            while Instant::now() < until {
+                let in_progress = busy.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+                let mut result = match in_progress {
+                    // No permit is held while waiting.
+                    Some(other) => other,
+                    None => {
+                        let permit = tokio::time::timeout_at(until.into(), permits.clone().acquire_owned()).await.ok()?.ok()?;
+                        // The lock is let go before the read is started.
+                        let (done, result) = match busy.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()) {
+                            hash_map::Entry::Occupied(other) => (None, other.get().clone()),
+                            hash_map::Entry::Vacant(slot) => {
+                                let (done, result) = watch::channel(None);
+                                slot.insert(result.clone());
+                                (Some(done), result)
+                            }
+                        };
+                        if let Some(done) = done {
+                            let (read, reading) = (read.clone(), Reading { busy: busy.clone(), key: key.clone() });
                             tokio::task::spawn_blocking(move || {
                                 // Held by the thread that reads, however long it takes.
                                 let _permit = permit;
@@ -395,13 +503,19 @@ pub(super) async fn look_at<T: Clone + Send + Sync + 'static>(
                                 }
                                 drop(reading);
                             });
-                            result
                         }
+                        result
                     }
+                };
+                // The answer is copied out: the channel's guard cannot be held over an await.
+                let answer = tokio::time::timeout_at(until.into(), result.wait_for(Option::is_some)).await.ok()?.map(|found| found.clone());
+                if let Ok(found) = answer {
+                    return found.map(|facts| (key.0.clone(), facts));
                 }
-            };
-            let found = tokio::time::timeout_at(until.into(), result.wait_for(Option::is_some)).await.ok()?.ok()?.clone();
-            found.map(|facts| (key.0, facts))
+                // The caller that was reading ran out of time first.
+                tokio::task::yield_now().await;
+            }
+            None
         });
     }
     let mut found = HashMap::new();
@@ -425,19 +539,29 @@ pub struct Hardware {
     pub gpu_reading_reliable: bool,
     /// Separate graphics cards. Their memory is not added up.
     pub cards: usize,
+    /// One memory for the system and the graphics processor.
+    pub unified: bool,
+    /// What the scan keeps free for the system.
+    pub kept_free_gb: Option<f64>,
 }
 
-pub(super) fn hardware(report: &SystemDiscoveryReport) -> Hardware {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let cards: Vec<_> = report.gpus.value.iter().filter(|g| !g.unified).collect();
+pub(super) fn hardware(report: &SystemDiscoveryReport, free_ram_gb: f64) -> Hardware {
+    let memory = &report.memory.value;
+    let gpus = &report.gpus.value;
+    // What the scan says about the memory, never the vendor or the model name.
+    let unified = memory.unified_memory || (!gpus.is_empty() && gpus.iter().all(|g| g.unified));
+    // One shared pool is RAM: it is not counted again as graphics memory.
+    let cards: Vec<_> = gpus.iter().filter(|g| !unified && !g.unified).collect();
     // A card with no total could not be read; that is not the same as 0 GB.
     let free_gpu_gb = cards.iter().filter(|g| g.vram_total_gb > 0.0).map(|g| g.vram_free_gb).max_by(f64::total_cmp);
     Hardware {
-        free_ram_gb: round2(sys.available_memory() as f64 / GIB),
+        free_ram_gb,
         free_gpu_gb,
-        gpu_reading_reliable: !report.gpus.source.contains("windows-cim") && cards.iter().all(|g| g.vram_total_gb > 0.0),
+        gpu_reading_reliable: unified
+            || (!report.gpus.source.contains("windows-cim") && cards.iter().all(|g| g.vram_total_gb > 0.0)),
         cards: cards.len(),
+        unified,
+        kept_free_gb: (memory.total_gb > 0.0).then(|| round2((memory.available_gb - memory.usable_for_models_gb).max(0.0))),
     }
 }
 
@@ -449,6 +573,13 @@ fn round2(v: f64) -> f64 {
 pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, projector_gb: f64, context_tokens: u64, loaded: bool) -> Fit {
     let extra_gb = round2(projector_gb + ENGINE_OVERHEAD_GB);
     let total_gb = weights_gb.zip(context_gb).map(|(w, c)| round2(w + c + extra_gb));
+    let free_gb = round2(hw.free_ram_gb + hw.free_gpu_gb.unwrap_or(0.0));
+    // A loaded model is already missing from the free memory, and a doubtful
+    // graphics reading says nothing about what is left.
+    let left_gb = total_gb
+        .zip(hw.kept_free_gb)
+        .filter(|_| !loaded && hw.gpu_reading_reliable)
+        .map(|(total, kept)| round2(free_gb - total - kept));
     let sum = Some(Sum {
         weights_gb,
         context_gb,
@@ -457,6 +588,12 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
         total_gb,
         free_gpu_gb: hw.free_gpu_gb,
         free_ram_gb: hw.free_ram_gb,
+        weights_source: if weights_gb.is_some() { Source::Measured } else { Source::Unknown },
+        shared_pool: hw.unified,
+        free_gb,
+        kept_free_gb: hw.kept_free_gb,
+        left_gb,
+        gpu_reading_reliable: hw.gpu_reading_reliable,
     });
     let done = |badge, mut reason: String| {
         if hw.cards > 1 && !loaded {
@@ -495,6 +632,54 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
             format!("About {} GB needed, {}; the rest uses RAM and is slower (estimate).", total, gpu_free(gpu)),
         ),
         _ => done(Badge::TooLarge, format!("About {} GB needed, about {} GB free (estimate).", total, round2(all_free))),
+    }
+}
+
+/// What a fit sum for any context size is worked out from.
+#[derive(Debug, Clone)]
+pub struct Basis {
+    hw: Hardware,
+    arch: Arch,
+    weights_gb: Option<f64>,
+    projector_gb: f64,
+}
+
+/// The estimate for starting this entry with `tokens` of context.
+pub fn fit_at(e: &Entry, tokens: u64) -> Option<Fit> {
+    let b = e.basis.as_ref()?;
+    Some(fit(&b.hw, b.weights_gb, b.arch.context_gb(tokens, "f16"), b.projector_gb, tokens, false))
+}
+
+/// The largest of 8K, 16K, 32K and 64K that is within the model's limit and
+/// fits by the estimate. A missing number gives no size.
+pub fn suggest_context(
+    hw: &Hardware,
+    weights_gb: Option<f64>,
+    arch: &Arch,
+    projector_gb: f64,
+    limit: Option<u64>,
+    loaded: bool,
+) -> Suggestion {
+    let none = |why: &str| Suggestion { tokens: None, reason: format!("Not known: {why}") };
+    if loaded {
+        return none("it is loaded now, so free memory does not show what a new start would have.");
+    }
+    let Some(limit) = limit else { return none("the model's own limit is not known.") };
+    if weights_gb.is_none() || arch.context_gb(1, "f16").is_none() {
+        return none("its size or its context memory is not known.");
+    }
+    // Not one that would also be shown as short of memory.
+    let fits = |tokens: &u64| {
+        let f = fit(hw, weights_gb, arch.context_gb(*tokens, "f16"), projector_gb, *tokens, false);
+        f.badge == Badge::Fits && f.sum.and_then(|s| s.left_gb).is_none_or(|left| left >= 0.0)
+    };
+    match SUGGESTED_SIZES.into_iter().filter(|s| *s <= limit).find(fits) {
+        Some(tokens) => Suggestion {
+            tokens: Some(tokens),
+            reason: format!("{}K is the largest of 8K, 16K, 32K and 64K within the model's limit that fits by the estimate.", tokens / 1024),
+        },
+        None if limit < 8192 => none("the model's limit is below 8K."),
+        None => none("no size from 8K up is estimated to fit."),
     }
 }
 
@@ -611,16 +796,99 @@ async fn ollama_models(engines: &Engines, client: Option<reqwest::Client>, asked
         } else if models[i].runs == Runs::NotSaid {
             models[i].runs = Runs::Here;
         }
-        if let Some(info) = show["model_info"].as_object() {
-            for (k, v) in info {
-                models[i].arch.set(k, v.as_u64(), v.as_str());
-            }
-        }
+        set_model_info(&mut models[i].arch, &show);
         models[i].capabilities = show["capabilities"]
             .as_array()
             .map(|a| a.iter().filter_map(|c| c.as_str()).take(16).map(|c| c.chars().take(40).collect()).collect());
     }
     Some(models)
+}
+
+/// The model a new chat starts with: the first one on this computer, in the
+/// scan's order, that was not changed to refuse less.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Starting {
+    /// The scan found models on this computer.
+    pub local_models: bool,
+    pub model: Option<StartingModel>,
+    /// No model was given because of the ones changed to refuse less.
+    pub changed_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StartingModel {
+    pub source_runtime: String,
+    pub model_id: String,
+}
+
+/// Reads only; nothing is loaded. A model whose header should be read and
+/// could not be is an error, never a pick.
+pub async fn starting_model(report: &SystemDiscoveryReport, engines: &Engines) -> Result<Starting, &'static str> {
+    const UNREAD: &str = "TOOL could not check the models on this computer in time.";
+    let client = is_local_http(&engines.ollama).then(|| (engines.build_client)(engines.probe_timeout)).flatten();
+    let mut changed = false;
+    let local_models = !report.local_models.is_empty();
+    let found = |model: StartingModel| Ok(Starting { local_models, model: Some(model), changed_only: false });
+    for m in &report.local_models {
+        let model_id = if m.path_or_ref.is_empty() { &m.name } else { &m.path_or_ref };
+        let is_path = Path::new(model_id).is_absolute();
+        let file_name = Path::new(model_id).file_name().filter(|_| is_path).map(|n| n.to_string_lossy().into_owned());
+        if says_refusals_removed(file_name.as_deref().unwrap_or(model_id)) || says_refusals_removed(&m.name) {
+            changed = true;
+            continue;
+        }
+        if m.source_runtime == "ollama" {
+            // It runs on another computer: not asked about, and not given.
+            if is_forwarded_name(model_id) {
+                continue;
+            }
+            let ask = async {
+                let url = format!("{}/api/show", engines.ollama);
+                let request = client.as_ref()?.post(url).json(&serde_json::json!({ "model": model_id }));
+                bounded_json(request.send().await.ok()?.error_for_status().ok()?).await
+            };
+            let show = tokio::time::timeout(engines.detail_deadline, ask).await.ok().flatten().ok_or(UNREAD)?;
+            if names_a_remote(&show) {
+                continue;
+            }
+            if !show["model_info"].is_object() {
+                return Err(UNREAD);
+            }
+            let mut arch = Arch::default();
+            set_model_info(&mut arch, &show);
+            if arch.refusals_removed {
+                changed = true;
+                continue;
+            }
+        } else if m.endpoint.is_none() {
+            let wanted = BTreeMap::from([(model_id.clone(), true)]);
+            let facts = look_at(Reads::shared(), wanted, engines.file_deadline, look).await;
+            let seen = facts.get(model_id).ok_or(UNREAD)?;
+            if !seen.is_file {
+                continue; // removed since the scan
+            }
+            if seen.arch.refusals_removed {
+                changed = true;
+                continue;
+            }
+            // A header that was not read through says nothing about the model.
+            if seen.arch.split.is_none() {
+                return Err(UNREAD);
+            }
+        }
+        return found(StartingModel { source_runtime: m.source_runtime.clone(), model_id: model_id.clone() });
+    }
+    Ok(Starting { local_models, model: None, changed_only: changed })
+}
+
+/// The `model_info` of an `/api/show` answer.
+fn set_model_info(arch: &mut Arch, show: &serde_json::Value) {
+    for (k, v) in show["model_info"].as_object().into_iter().flatten() {
+        arch.set(k, v.as_u64(), v.as_str());
+        for tag in v.as_array().filter(|_| k == TAGS_KEY).into_iter().flatten().take(MAX_TAGS as usize) {
+            arch.set(k, None, tag.as_str());
+        }
+    }
 }
 
 /// The largest vision projector beside a model file, in GB.
@@ -671,12 +939,28 @@ fn blank(provider: &str, model_id: &str, endpoint: Option<String>, name: &str) -
         paid: dest.is_paid(),
         price: None,
         not_for_chat: None,
+        refusals_removed: None,
+        suggested_ctx: None,
+        basis: None,
     }
 }
 
 fn apply_arch(e: &mut Entry, arch: &Arch, source: Source) {
     e.declared_ctx = Field::of(source, arch.ctx);
     e.licence = Field::of(source, arch.licence.clone());
+    if arch.refusals_removed {
+        e.refusals_removed = Some("header");
+    }
+}
+
+/// A name outranks the header: it is what the owner can see. Of a path only
+/// the file name counts, not the folders it is in.
+fn mark_refusals_removed(e: &mut Entry) {
+    let id = if Path::new(&e.model_id).is_absolute() { Path::new(&e.model_id).file_name() } else { None };
+    let id = id.map_or_else(|| e.model_id.clone(), |n| n.to_string_lossy().into_owned());
+    if says_refusals_removed(&id) || says_refusals_removed(&e.name) {
+        e.refusals_removed = Some("name");
+    }
 }
 
 /// The context size the sum is worked out for: what is loaded, else what is
@@ -689,8 +973,14 @@ fn apply_fit(e: &mut Entry, hw: &Hardware, arch: &Arch, weights: Option<f64>, pr
     let tokens = sum_tokens(e, needed);
     // Engines use 16-bit context memory unless told otherwise.
     let context_gb = arch.context_gb(tokens, "f16");
-    e.fit = fit(hw, weights, context_gb, projector, tokens, e.loaded.value == Some(true));
+    let loaded = e.loaded.value == Some(true);
+    e.fit = fit(hw, weights, context_gb, projector, tokens, loaded);
+    if let Some(sum) = e.fit.sum.as_mut().filter(|s| s.weights_gb.is_some()) {
+        sum.weights_source = e.disk_gb.source;
+    }
     e.memory_gb = Field::of(Source::Estimated, e.fit.sum.as_ref().and_then(|s| s.total_gb));
+    e.suggested_ctx = Some(suggest_context(hw, weights, arch, projector, e.declared_ctx.value, loaded));
+    e.basis = Some(Box::new(Basis { hw: hw.clone(), arch: arch.clone(), weights_gb: weights, projector_gb: projector }));
 }
 
 fn mark_embedding(e: &mut Entry) {
@@ -803,7 +1093,7 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
     let wanted: Vec<String> = paths.keys().cloned().collect();
     let facts = look_at(Reads::shared(), paths, engines.file_deadline, look).await;
     let missed = |path: &str| wanted.iter().any(|w| w == path) && !facts.contains_key(path);
-    let hw = hardware(&report);
+    let hw = hardware(&report, (engines.free_ram_gb)());
     let mut entries: Vec<Entry> = Vec::new();
     let llama_endpoint = format!("{}/v1", engines.llamacpp);
 
@@ -888,7 +1178,12 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
 
     if let Some((run, file)) = run.as_ref().zip(hosted_file) {
         let seen = facts.get(file).cloned().unwrap_or_default();
-        add_hosted(&mut entries, &seen, file, &hw, run, context_needed);
+        // What the server says it loaded, not what TOOL asked for.
+        // The status asks the server: it gets the same limit as the other probes.
+        let host = crate::engine_host::handle(engines.host.as_ref());
+        let status = tokio::time::timeout(engines.probe_timeout, host.status()).await;
+        let context = status.ok().and_then(|s| s.metrics.context_per_slot);
+        add_hosted(&mut entries, &seen, file, &hw, run, context, context_needed);
     }
 
     for e in entries.iter_mut() {
@@ -919,6 +1214,7 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
         // The server TOOL started refuses split files itself.
         e.split_unknown = !e.hosted && split == Some(None);
         mark_embedding(e);
+        mark_refusals_removed(e);
         if split == Some(Some(true)) {
             e.not_for_chat = Some("Models split over several files are not supported yet.");
         }
@@ -976,7 +1272,7 @@ fn not_on_this_computer(e: &mut Entry, runs: Runs) {
 
 /// The server TOOL started and the file it serves are one entry, named as the
 /// chat names the server.
-fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardware, run: &Running, needed: u64) {
+fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardware, run: &Running, context: Option<u64>, needed: u64) {
     let serves = |file: &str| crate::engine_host::model_id_of(file) == run.model_file;
     let mut aka = vec![Key { provider: "llamacpp".into(), model_id: file.into(), hosted: false }];
     entries.retain(|e| {
@@ -993,7 +1289,7 @@ fn add_hosted(entries: &mut Vec<Entry>, seen: &FileFacts, file: &str, hw: &Hardw
     e.hosted = true;
     e.running = run.ready;
     e.loaded = Field::of(Source::Reported, Some(run.ready));
-    e.loaded_ctx = Field::of(Source::Reported, run.context);
+    e.loaded_ctx = Field::of(Source::Reported, context);
     apply_fit(&mut e, hw, &arch, weights, projector, needed);
     entries.push(e);
 }

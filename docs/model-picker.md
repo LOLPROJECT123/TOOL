@@ -26,9 +26,49 @@ too long to tell, the picker says so and does not suggest that model.
 
 No linked device reports models yet, so the Fleet group is empty.
 
+## How the memory is split
+
+Each model on this computer shows: the model file (measured, or reported by
+Ollama), context memory (estimated), extra files and engine working memory
+(estimated), what the system keeps free (the hardware scan's figure,
+estimated) and what is left or short (estimated), against the memory free now.
+Where the scan says the system and the graphics processor share one memory, it
+is one pool and counted once. What is left is not shown for a model that is
+already loaded, or when the graphics reading may be wrong.
+
+## Context size
+
+TOOL suggests the largest of 8K, 16K, 32K and 64K that is not above the
+model's own limit and is estimated to fit. If a number is missing, the model is
+loaded already, or none of these fits, it says "not known". When TOOL starts
+llama.cpp from the picker it uses your size, else the suggested one, else the
+size the memory estimate was worked out for. A size that is too large needs a
+second confirmation.
+
+If an engine loaded a model with a smaller context than the chat needs, the
+picker says so, with the size the engine reports and the estimated need, and
+what you can do. TOOL does not change Ollama's settings.
+
+## Models changed to refuse less
+
+A model is marked "Changed so it refuses less. TOOL has not tested it." when
+its name, or the name, base name, fine-tune or tags in its file header, say so
+as whole words ("abliterated", "uncensored", "decensored", "refusal removed"
+and close spellings). The picker says whether the name or the header told it.
+Such a model is never chosen automatically and never loaded while you type. You
+can choose, pin and load it yourself. Privacy, sandbox, approval and network
+rules are the same as for any model. This is not a file check result, and a
+model that says nothing about it in its name or header is not recognised.
+
+A new chat does not start with such a model. It starts with the first model on
+this computer, in the hardware scan's order, that is not one of them. If there
+are only such models, or they cannot be checked in time, it starts with the
+built-in diagnostic in Local Only and never with a paid model.
+
 ## Automatic choice
 
-The privacy level is applied first. Blocked files, models that are not
+The privacy level is applied first. Blocked files, models changed to refuse
+less, models that are not
 running, too large, or with a context smaller than your prompt, the chat so far
 and room for a reply are skipped. A paid model is
 used only if you allow it and its price is known. Then: models on your own
@@ -70,8 +110,9 @@ later request can change how long a model stays.
 
 **llama.cpp.** Start and Stop use the same path and checks as the panel on
 Hardware & Models (see engine-host.md). The server starts with the context size
-the memory estimate was worked out for. It runs one model: before another is
-started, TOOL names the one that will stop and asks.
+described above. It runs one model: before another is started, TOOL names the
+one that will stop and asks. A replacement can still fail after the old server
+has stopped; then no server is running and the reason is shown.
 
 **LM Studio.** Load it in LM Studio.
 
@@ -101,7 +142,8 @@ written to the audit log with the model (a file path as its file name).
 
 - Requests that other programs send to an engine are not seen, so TOOL cannot
   tell that a model is answering them.
-- A message sent at the same instant as an unload is not held back.
+- A message sent at the same instant as an unload or a stop is not held back,
+  and its reply is cut off.
 - Ollama decides by itself what to remove from memory when it loads a model and
   has no room, or has reached its own limit of loaded models.
 - Loading while you type does not start llama.cpp.
