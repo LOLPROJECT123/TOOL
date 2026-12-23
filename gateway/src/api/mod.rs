@@ -176,6 +176,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        // Automatic compaction (#145): owner only.
+        .merge(crate::autocompact::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -1066,17 +1068,18 @@ async fn send_message(
     // guess and must not truncate ordinary cloud chats.
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
-    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    // Automatic compaction (#145), only against a window that is known.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let auto = crate::autocompact::plan(&state, &session_id, &target, session.status == "running").await;
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
-        match crate::runtime::compile_context_for_replay(
-            &state.db,
-            &session_id,
-            context_limit,
-            compaction_ratio,
-            false,
-        ) {
+        match crate::runtime::compile_context_with(&state.db, &session_id, &auto.options(context_limit)) {
             Ok(v) => v,
             Err(e) => {
                 trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
@@ -1085,6 +1088,7 @@ async fn send_message(
             }
         };
     trace.prepared(compaction.is_some());
+    let auto_notice = auto.notice(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
@@ -1215,7 +1219,8 @@ async fn send_message(
             "user_event": user_event,
             "assistant_event": assistant_event,
             "metrics": metrics,
-            "compaction": compaction
+            "compaction": compaction,
+            "auto_compaction_notice": auto_notice
         }))
         .into_response(),
         Ok(Err(e)) => match e.downcast_ref::<Declined>() {
@@ -1226,7 +1231,10 @@ async fn send_message(
                 .into_response(),
             None => (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string(), "user_event": user_event })),
+                Json(serde_json::json!({
+                    "error": crate::autocompact::explain_too_long(e.to_string()),
+                    "user_event": user_event
+                })),
             )
                 .into_response(),
         },
@@ -1626,17 +1634,18 @@ pub(crate) async fn stream_message(
     // guess and must not truncate ordinary cloud chats.
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
-    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    // Automatic compaction (#145), only against a window that is known.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let auto = crate::autocompact::plan(&state, &session_id, &target, session.status == "running").await;
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
-        match crate::runtime::compile_context_for_replay(
-            &state.db,
-            &session_id,
-            context_limit,
-            compaction_ratio,
-            false,
-        ) {
+        match crate::runtime::compile_context_with(&state.db, &session_id, &auto.options(context_limit)) {
             Ok(v) => v,
             Err(e) => {
                 hub.abandon(&session_id, &epoch);
@@ -1650,6 +1659,7 @@ pub(crate) async fn stream_message(
             }
         };
     trace.prepared(compaction.is_some());
+    let auto_notice = auto.notice(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
@@ -1742,6 +1752,7 @@ pub(crate) async fn stream_message(
                 "session_id": sid_bg,
                 "user_event": user_event,
                 "compaction": compaction,
+                "auto_compaction_notice": auto_notice,
                 "provider": gen_req.provider,
                 "model": gen_req.model_id,
                 "privacy_class": gen_req.privacy_class,
@@ -2075,11 +2086,12 @@ pub(crate) async fn stream_message(
                         "assistant_event": assistant_ev.ok(),
                         "metrics": gen_resp.metrics,
                         "compaction": compaction,
+                        "auto_compaction_notice": auto_notice,
                     }),
                 );
             }
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
-            RunOutcome::Failed(msg) => fail_run("error", msg),
+            RunOutcome::Failed(msg) => fail_run("error", crate::autocompact::explain_too_long(msg)),
             // No reply is stored; the text already shown is not kept (#48).
             RunOutcome::Declined(d) => {
                 let _ = db_bg.record_usage(&d.usage_record(&sid_bg));

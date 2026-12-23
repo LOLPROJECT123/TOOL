@@ -74,7 +74,15 @@ async fn manual_compact(
         )
             .into_response();
     }
+    // Nothing is moved under a reply that is being written.
+    let writing = state.agents.runs.is_working(&session_id);
     match state.db.get_session(&session_id) {
+        Ok(Some(s)) if writing || s.status == "running" => {
+            return context_error(&ContextError::Conflict {
+                code: "working",
+                message: "This chat is still working on a reply. Wait for it, or press Stop first.".into(),
+            })
+        }
         Ok(Some(_)) => {}
         Ok(None) => return context_error(&ContextError::NotFound("Session not found".into())),
         Err(e) => return context_error(&ContextError::Storage(e)),
@@ -135,12 +143,21 @@ async fn undo_compact(
         }
     }
     match offload::restore(&state.db, &snapshot_id, &principal) {
-        Ok(out) => Json(serde_json::json!({
-            "ok": true,
-            "session_id": out.session_id,
-            "restored": out,
-        }))
-        .into_response(),
+        Ok(out) => {
+            // What the owner put back stays until automatic compaction is
+            // turned on again (#145).
+            if !out.already_restored {
+                if let Err(e) = state.db.with_conn(|c| Ok(crate::autocompact::store::pause(c, &out.session_id)?)) {
+                    tracing::warn!(error = %e, "auto-compaction could not be paused after Undo");
+                }
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "session_id": out.session_id,
+                "restored": out,
+            }))
+            .into_response()
+        }
         Err(e) => context_error(&e),
     }
 }

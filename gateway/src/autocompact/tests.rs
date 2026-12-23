@@ -1,0 +1,458 @@
+//! Loopback only: the "model" is the built-in stand-in or a counting server on
+//! this computer. No real provider is called.
+
+use super::{explain_too_long, outlook, threshold, Outlook, State, Target, CANNOT_HELP, COMPACTED};
+use crate::api::AppState;
+use crate::context_view::compose::{finish, Part};
+use crate::context_view::store as context;
+use crate::db::{Database, EventRecord};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use serde_json::{json, Value as Json};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, RwLock};
+use tower::ServiceExt;
+
+const ROOT: &str = "test-token-0123456789abcdef0123456789";
+
+struct Env {
+    _dir: tempfile::TempDir,
+    db: Database,
+    state: AppState,
+    app: Router,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.db_path = dir.path().join("harness.db");
+    cfg.auth_token = ROOT.into();
+    let state = AppState {
+        db: Database::open(&cfg.db_path).unwrap(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, ROOT).unwrap(),
+        config: cfg,
+        vault: crate::providers::SecretVault::default(),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+    };
+    Env { _dir: dir, db: state.db.clone(), app: crate::api::build_router(state.clone()), state }
+}
+
+async fn call_as(e: &Env, token: &str, method: &str, uri: &str, body: Option<Json>) -> (StatusCode, String) {
+    let b = Request::builder()
+        .method(method)
+        .uri(format!("/api{uri}"))
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {token}"));
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let res = e.app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn call(e: &Env, method: &str, uri: &str, body: Option<Json>) -> (StatusCode, Json) {
+    let (status, text) = call_as(e, ROOT, method, uri, body).await;
+    (status, serde_json::from_str(&text).unwrap_or(Json::String(text)))
+}
+
+/// A text the estimate counts as exactly `tokens`.
+fn text(tokens: usize) -> String {
+    "x".repeat((tokens as f64 * 3.8) as usize)
+}
+
+fn chat_with(e: &Env, provider: &str, model: &str, privacy: &str) -> String {
+    e.db.create_session("t", privacy, model, provider, "Auto", "Simple", "native").unwrap().id
+}
+
+fn chat(e: &Env) -> String {
+    chat_with(e, "local_builtin", "m", "local_only")
+}
+
+fn add(e: &Env, sid: &str, kind: &str, tokens: usize, pinned: bool) -> EventRecord {
+    let (actor, event) = match kind {
+        "tool" => ("tool", "tool_output"),
+        other => (other, "message"),
+    };
+    e.db.append_event(sid, actor, "x", event, json!({ "text": text(tokens), "tool": "t" }), pinned).unwrap()
+}
+
+/// `n` messages of `tokens` each, user and assistant in turn.
+fn seed(e: &Env, sid: &str, n: usize, tokens: usize) {
+    for i in 0..n {
+        add(e, sid, if i % 2 == 0 { "user" } else { "assistant" }, tokens, false);
+    }
+}
+
+fn events(e: &Env, sid: &str) -> Vec<EventRecord> {
+    e.db.list_events_since(sid, 0).unwrap()
+}
+
+fn summaries(e: &Env, sid: &str) -> Vec<EventRecord> {
+    events(e, sid).into_iter().filter(|ev| ev.event_type == "compaction_summary").collect()
+}
+
+async fn send(e: &Env, sid: &str, window: Option<i64>) -> Json {
+    let (status, v) = call(e, "POST", &format!("/sessions/{sid}/messages"), Some(json!({ "text": "hi", "context_limit": window }))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v
+}
+
+async fn look(e: &Env, sid: &str, window: Option<i64>) -> Outlook {
+    let target = Target { provider: "local_builtin", model: "m", stated: window, endpoint: None };
+    outlook(&e.state, sid, &target).await.unwrap()
+}
+
+#[test]
+fn the_threshold_is_the_lowest_of_share_room_and_limit() {
+    // A large window: 85%. A small one: a quarter is kept for the reply.
+    assert_eq!(threshold(200_000, None), 170_000);
+    assert_eq!(threshold(20_000, None), 15_904);
+    assert_eq!(threshold(8_000, None), 6_000);
+    assert_eq!(threshold(200_000, Some(50_000)), 50_000);
+    assert_eq!(threshold(8_000, Some(50_000)), 6_000);
+}
+
+#[tokio::test]
+async fn the_states_change_at_the_threshold_itself() {
+    let e = env();
+    // Window, the last token count that is still only "soon".
+    for (window, at) in [(8_000_i64, 6_000_usize), (200_000, 170_000)] {
+        let sid = chat(&e);
+        seed(&e, &sid, 6, 100);
+        let soon = at * 9 / 10;
+        add(&e, &sid, "user", soon - 600 - 1, false);
+        assert_eq!(look(&e, &sid, Some(window)).await.state, State::Ok);
+        add(&e, &sid, "assistant", 1, false);
+        assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
+        add(&e, &sid, "user", at - soon - 1, false);
+        assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
+        add(&e, &sid, "assistant", 1, false);
+        let now = look(&e, &sid, Some(window)).await;
+        assert_eq!((now.threshold, now.next_message_tokens), (Some(at as i64), at as i64));
+        assert_eq!(now.state, State::NextMessage, "{}", now.message);
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_window_never_compacts_and_says_so() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 10, 3_000);
+    let v = send(&e, &sid, None).await;
+    assert!(v["compaction"].is_null() && v["auto_compaction_notice"].is_null(), "{v}");
+    assert!(summaries(&e, &sid).is_empty());
+    let (st, v) = call(&e, "GET", &format!("/sessions/{sid}/autocompact"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["outlook"]["state"], "unknown_window", "{v}");
+    assert!(v["outlook"]["message"].as_str().unwrap().contains("unknown"), "{v}");
+    assert!(v["outlook"]["window"]["value"].is_null() && v["outlook"]["threshold"].is_null(), "{v}");
+    assert!(v["outlook"]["next_message_tokens"].as_i64().unwrap() > 30_000, "{v}");
+    // A large window that is known is not cut at the old guess either.
+    let v = send(&e, &sid, Some(200_000)).await;
+    assert!(v["compaction"].is_null(), "{v}");
+    // Compacting by hand still works.
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    assert_eq!((st, v["ok"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+}
+
+#[tokio::test]
+async fn a_send_over_the_threshold_compacts_and_says_so_streamed_too() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"]["snapshot_id"].is_string(), "{v}");
+    assert_eq!(v["auto_compaction_notice"], COMPACTED);
+
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let body = json!({ "text": "hi", "context_limit": 8_000 });
+    let (st, frames) = call_as(&e, ROOT, "POST", &format!("/sessions/{sid}/messages/stream"), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{frames}");
+    assert_eq!(summaries(&e, &sid).len(), 1, "{frames}");
+    assert!(frames.contains(COMPACTED), "{frames}");
+}
+
+#[tokio::test]
+async fn off_and_limits_are_the_owners() {
+    let e = env();
+    let sid = chat(&e);
+    let own = format!("/sessions/{sid}/autocompact");
+    seed(&e, &sid, 12, 600);
+    let (st, _) = call(&e, "PUT", "/autocompact", Some(json!({ "enabled": false }))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    assert_eq!(look(&e, &sid, Some(8_000)).await.state, State::Off);
+    // The chat's own choice wins.
+    call(&e, "PUT", &own, Some(json!({ "enabled": true }))).await;
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_object());
+
+    // The lower of the two limits, and never above what the window allows.
+    for (global, chat_limit, at) in [(3_000, 5_000, 3_000), (3_000, 2_000, 2_000), (50_000, 40_000, 6_000)] {
+        call(&e, "PUT", "/autocompact", Some(json!({ "limit_tokens": global }))).await;
+        call(&e, "PUT", &own, Some(json!({ "limit_tokens": chat_limit }))).await;
+        assert_eq!(look(&e, &sid, Some(8_000)).await.threshold, Some(at));
+    }
+    let (st, _) = call(&e, "PUT", &own, Some(json!({ "limit_tokens": 0 }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let agent = crate::principal::issue_agent(
+        &e.db,
+        &crate::principal::IssueAgent {
+            agent_id: "helper".into(),
+            session_id: sid.clone(),
+            caps: vec![crate::principal::Cap::ToolsCall],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: None,
+        },
+    )
+    .unwrap()
+    .1;
+    for (method, uri) in [("GET", "/autocompact"), ("PUT", "/autocompact"), ("GET", own.as_str()), ("PUT", own.as_str())] {
+        let (st, _) = call_as(&e, &agent, method, uri, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn put_back_messages_stay_until_it_is_turned_on_again() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    let snapshot = v["compaction"]["snapshot_id"].as_str().unwrap().to_string();
+    let (st, v) = call(&e, "POST", &format!("/compaction/{snapshot}/undo"), Some(json!({ "session_id": sid }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    assert!(events(&e, &sid).iter().all(|ev| ev.event_type != "message" || !ev.compacted));
+    let now = look(&e, &sid, Some(8_000)).await;
+    assert_eq!(now.state, State::Off);
+    assert!(now.message.contains("paused"), "{}", now.message);
+    // A new limit alone does not end the pause.
+    let own = format!("/sessions/{sid}/autocompact");
+    call(&e, "PUT", &own, Some(json!({ "limit_tokens": 4_000 }))).await;
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    call(&e, "PUT", &own, Some(json!({ "enabled": true }))).await;
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_object());
+}
+
+#[tokio::test]
+async fn an_earlier_summary_is_not_folded_into_the_next() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    send(&e, &sid, Some(8_000)).await;
+    let first = summaries(&e, &sid).remove(0);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"].is_object(), "{v}");
+    let all = summaries(&e, &sid);
+    assert_eq!(all.len(), 2);
+    assert!(!all[0].compacted, "the first summary is still sent");
+    assert_eq!(all[0].payload, first.payload);
+    // By hand as well.
+    seed(&e, &sid, 6, 600);
+    call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    assert!(summaries(&e, &sid).iter().all(|s| !s.compacted));
+}
+
+#[tokio::test]
+async fn pinned_and_recent_messages_over_the_threshold_are_left_alone() {
+    let e = env();
+    let sid = chat(&e);
+    add(&e, &sid, "user", 6_500, true);
+    seed(&e, &sid, 8, 100);
+    for _ in 0..2 {
+        let v = send(&e, &sid, Some(8_000)).await;
+        assert!(v["compaction"].is_null(), "{v}");
+        assert_eq!(v["auto_compaction_notice"], CANNOT_HELP);
+    }
+    assert!(summaries(&e, &sid).is_empty());
+    // Where folding frees a good part of the window it is done, although
+    // the chat stays over.
+    let sid = chat(&e);
+    add(&e, &sid, "user", 6_500, true);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"].is_object(), "{v}");
+}
+
+#[test]
+fn a_tool_result_stays_with_the_message_before_it() {
+    let e = env();
+    let folded = |sid: &str| events(&e, sid).iter().filter(|ev| ev.event_type != "compaction_summary").map(|ev| ev.compacted).collect::<Vec<_>>();
+    let compact = |sid: &str| {
+        let opts = crate::runtime::CompactOptions::new(8_000, 0.0, true);
+        crate::runtime::maybe_compact(&e.db, sid, &opts).unwrap().unwrap();
+    };
+    // The last four begin with a result: its call stays too.
+    let sid = chat(&e);
+    for kind in ["user", "assistant", "user", "assistant", "tool", "user", "assistant", "user"] {
+        add(&e, &sid, kind, 10, false);
+    }
+    compact(&sid);
+    assert_eq!(folded(&sid), [true, true, true, false, false, false, false, false]);
+    // A pinned result keeps its call.
+    let sid = chat(&e);
+    add(&e, &sid, "user", 10, false);
+    add(&e, &sid, "assistant", 10, false);
+    add(&e, &sid, "tool", 10, true);
+    seed(&e, &sid, 4, 10);
+    compact(&sid);
+    assert_eq!(folded(&sid), [true, false, false, false, false, false, false]);
+}
+
+#[tokio::test]
+async fn nothing_is_moved_under_a_reply_being_written() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let epoch = e.state.agents.runs.begin(&sid).unwrap();
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("working")), "{v}");
+    e.state.agents.runs.abandon(&sid, &epoch);
+    e.db.update_session_status(&sid, "running").unwrap();
+    let (st, _) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    assert!(summaries(&e, &sid).is_empty());
+}
+
+/// What the context view would have recorded for a reply.
+fn report(e: &Env, sid: &str, seq: i64, input: i64) {
+    context::insert(
+        &e.db,
+        &context::NewRequest {
+            session_id: sid.into(),
+            user_seq: seq,
+            provider: "local_builtin".into(),
+            model_asked: "m".into(),
+            context_limit: 8_000,
+            limit_stated: true,
+            composition: finish(&[(Part::CurrentMessage, 380)], 380, vec![]),
+            usage: Some(context::Usage { input_tokens: Some(input), ..context::Usage::default() }),
+            model_served: None,
+            prefix: None,
+            declined: false,
+            decline_category: None,
+            cut_off: false,
+        },
+        context::MAX_ROWS_PER_SESSION,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_last_report_counts_until_a_compaction() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 6, 100);
+    let asked = add(&e, &sid, "user", 100, false);
+    report(&e, &sid, asked.seq, 5_000);
+    add(&e, &sid, "assistant", 200, false);
+    add(&e, &sid, "user", 300, false);
+    // The report and everything stored since.
+    assert_eq!(look(&e, &sid, Some(200_000)).await.next_message_tokens, 5_500);
+    call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    let after = look(&e, &sid, Some(200_000)).await.next_message_tokens;
+    assert!(after < 1_200, "the report is from before the compaction: {after}");
+}
+
+/// A server on this computer that says it has `window` tokens loaded and
+/// refuses every message with `refusal`; it counts the messages.
+async fn engine(window: i64, refusal: &'static str) -> (String, Arc<AtomicUsize>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let app = Router::new()
+        .route(
+            "/api/ps",
+            axum::routing::get(move || async move {
+                axum::Json(json!({ "models": [{ "name": "m", "context_length": window }] }))
+            }),
+        )
+        .fallback(move |uri: axum::http::Uri| {
+            // Only messages for a model, not questions about it.
+            let asked = uri.path().ends_with("/chat/completions") || uri.path() == "/api/chat";
+            if asked {
+                count.fetch_add(1, SeqCst);
+            }
+            async move {
+                let status = if asked { StatusCode::BAD_REQUEST } else { StatusCode::OK };
+                let body = if asked { json!({ "error": { "message": refusal } }) } else { json!({}) };
+                (status, axum::Json(body))
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, sent)
+}
+
+#[tokio::test]
+async fn a_queued_message_obeys_the_loaded_window_and_sends_one_request() {
+    let e = env();
+    let (address, sent) = engine(8_000, "no").await;
+    let sid = chat_with(&e, "ollama", "m", "local_only");
+    seed(&e, &sid, 12, 600);
+    let item = json!({ "text": "hi", "client_key": "k", "provider": "ollama", "model_id": "m", "endpoint": address });
+    let (st, v) = call(&e, "POST", &format!("/chat-queue/{sid}/items"), Some(item)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for _ in 0..3_000 {
+        if sent.load(SeqCst) > 0 && !e.state.agents.runs.is_working(&sid) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(summaries(&e, &sid).len(), 1);
+    // Compacting sent nothing: the one request is the message itself.
+    assert_eq!(sent.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn too_long_is_explained_and_nothing_is_sent_again() {
+    let e = env();
+    let (address, sent) = engine(0, "This model's maximum context length is 4096 tokens.").await;
+    // A server whose answer text reaches the owner; a stand-in key.
+    e.state.vault.set_key("openai_compat", "sk-test-not-real".into());
+    let sid = chat_with(&e, "openai_compat", "m", "api_ok");
+    seed(&e, &sid, 12, 600);
+    let body = json!({ "text": "hi", "endpoint": format!("{address}/v1") });
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/messages"), Some(body)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("/compact"), "{v}");
+    assert_eq!(sent.load(SeqCst), 1);
+    assert!(summaries(&e, &sid).is_empty());
+    assert_eq!(explain_too_long("Rate limit reached: too many tokens per minute.".into()), "Rate limit reached: too many tokens per minute.");
+}
+
+#[tokio::test]
+async fn an_address_elsewhere_is_not_asked_for_its_window() {
+    let e = env();
+    let target = Target { provider: "ollama", model: "m", stated: None, endpoint: Some("http://192.0.2.1:11434") };
+    assert!(super::window(&e.state, &target).await.value.is_none());
+    let (address, _) = engine(8_000, "no").await;
+    let address = format!("{address}/v1");
+    let target = Target { provider: "ollama", model: "m", stated: Some(32_000), endpoint: Some(&address) };
+    // What the engine has loaded wins over what the request names.
+    assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
+}

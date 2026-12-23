@@ -109,36 +109,125 @@ fn render_event(ev: &EventRecord, pointers: &HashMap<String, String>) -> (&'stat
     (role, text.to_string())
 }
 
+fn active_events(events: &[EventRecord]) -> Vec<&EventRecord> {
+    events.iter().filter(|e| !e.compacted && is_context_event(e)).collect()
+}
+
+/// What a compaction may fold away, oldest first, and how many of the latest
+/// events stay. The last `KEEP_RECENT` messages stay; an earlier summary is
+/// never folded into a new one; a message and the tool results that follow it
+/// stay or go together, and stay if one of them is pinned.
+fn foldable<'a>(active: &[&'a EventRecord]) -> (Vec<&'a EventRecord>, usize) {
+    let mut split = active.len();
+    let mut recent = 0;
+    while split > 0 && recent < offload::KEEP_RECENT {
+        split -= 1;
+        recent += usize::from(active[split].event_type != "compaction_summary");
+    }
+    while split > 0 && split < active.len() && active[split].event_type == "tool_output" {
+        split -= 1;
+    }
+    let older = &active[..split];
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < older.len() {
+        let mut end = start + 1;
+        while end < older.len() && older[end].event_type == "tool_output" {
+            end += 1;
+        }
+        let group = &older[start..end];
+        let held = group.iter().any(|e| e.pinned);
+        out.extend(group.iter().filter(|e| e.event_type != "compaction_summary" && (!held || e.pinned)));
+        start = end;
+    }
+    (out, active.len() - split)
+}
+
+/// The history as compaction sees it, by estimate.
+pub struct History {
+    pub total: i64,
+    /// Tokens a compaction would fold away.
+    pub foldable: i64,
+    pub last_summary_seq: Option<i64>,
+    events: Vec<(i64, i64)>,
+}
+
+impl History {
+    /// Tokens of the events stored after `seq`.
+    pub fn tokens_after(&self, seq: i64) -> i64 {
+        self.events.iter().filter(|(s, _)| *s > seq).map(|(_, t)| *t).sum()
+    }
+
+    /// Whether folding is worth doing: it brings `used` below `threshold`, or
+    /// it frees at least a quarter of it (one very large message can keep the
+    /// chat over). Without this a chat whose pinned and latest messages fill
+    /// the window would be compacted again on every turn.
+    pub fn compaction_helps(&self, used: i64, threshold: i64) -> bool {
+        self.foldable > 0 && (used - self.foldable < threshold || self.foldable >= threshold / 4)
+    }
+}
+
+/// Read only. A large tool output counts as no more than the pointer that
+/// replaces it in the prompt.
+pub fn history(db: &Database, session_id: &str) -> Result<History> {
+    let all = db.list_events_since(session_id, 0)?;
+    let active = active_events(&all);
+    let none = HashMap::new();
+    let size = |e: &EventRecord| {
+        let tokens = approx_tokens(&render_event(e, &none).1);
+        let large = e.payload["text"].as_str().is_some_and(|t| t.len() > offload::OFFLOAD_THRESHOLD_BYTES);
+        if e.event_type == "tool_output" && large {
+            tokens.min((offload::POINTER_MAX_BYTES as f64 / 3.8) as i64)
+        } else {
+            tokens
+        }
+    };
+    let events: Vec<(i64, i64)> = active.iter().map(|e| (e.seq, size(e))).collect();
+    let (candidates, _) = foldable(&active);
+    Ok(History {
+        total: events.iter().map(|(_, t)| *t).sum(),
+        foldable: candidates.iter().filter(|e| !e.pinned).map(|e| size(e)).sum(),
+        last_summary_seq: all.iter().filter(|e| e.event_type == "compaction_summary").map(|e| e.seq).max(),
+        events,
+    })
+}
+
 /// Offload oversized tool outputs, then compact if over the threshold (or
 /// forced). Returns `Ok(None)` when there is nothing to compact.
 pub fn maybe_compact(db: &Database, session_id: &str, opts: &CompactOptions) -> std::result::Result<Option<CompactionResult>, ContextError> {
     let all_events = db.list_events_since(session_id, 0)?;
     // Offload runs first, so the ratio below already counts pointers.
     let pointers = offload::offload_oversized(db, session_id, &all_events, opts.blob_cap_bytes);
-    let active: Vec<&EventRecord> = all_events.iter().filter(|e| !e.compacted && is_context_event(e)).collect();
+    let active = active_events(&all_events);
     let tokens: Vec<i64> = active.iter().map(|e| approx_tokens(&render_event(e, &pointers).1)).collect();
     let total_tokens: i64 = tokens.iter().sum();
     let ratio = (total_tokens as f64) / (opts.context_limit.max(512) as f64);
     if !((opts.force || ratio >= opts.threshold_ratio) && active.len() > offload::KEEP_RECENT) {
         return Ok(None);
     }
-    let split_idx = active.len() - offload::KEEP_RECENT;
-    // Pinned turns stay verbatim where they are, so they count as kept.
-    let tokens_kept: i64 = tokens[split_idx..].iter().sum::<i64>()
-        + active[..split_idx].iter().zip(&tokens).filter(|(e, _)| e.pinned).map(|(_, t)| *t).sum::<i64>();
+    let (candidates, recent) = foldable(&active);
+    // Everything not folded away stays verbatim, so it counts as kept.
+    let folded: i64 = active
+        .iter()
+        .zip(&tokens)
+        .filter(|(e, _)| !e.pinned && candidates.iter().any(|c| c.id == e.id))
+        .map(|(_, t)| *t)
+        .sum();
+    let tokens_kept = total_tokens - folded;
     offload::compact_range(
         db,
         session_id,
         &offload::CompactPlan {
-            candidates: &active[..split_idx],
+            candidates: &candidates,
             tokens_before: total_tokens,
             tokens_kept,
-            recent_kept: offload::KEEP_RECENT,
+            recent_kept: recent,
             blob_cap_bytes: opts.blob_cap_bytes,
         },
     )
 }
 
+#[cfg(test)]
 /// Compile active context messages from the event log, preserving pinned facts + recent turns verbatim,
 /// and triggering auto-compaction when context utilization >= threshold (default 75%).
 pub fn compile_context_and_maybe_compact(
@@ -152,6 +241,7 @@ pub fn compile_context_and_maybe_compact(
         .map(|(m, c, t, _)| (m, c, t))
 }
 
+#[cfg(test)]
 /// Same as `compile_context_and_maybe_compact`, plus the stored reasoning
 /// aligned with the returned messages (#64). Any compaction in the history
 /// (active summary, compacted events, or one just made) marks the history as
