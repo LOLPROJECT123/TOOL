@@ -7,6 +7,7 @@
 //! UI shows "not reported", never a made-up 0 %.
 
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
+use super::net::MAX_TOKENS;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -32,15 +33,49 @@ impl CacheUsage {
     }
 }
 
+/// A token count as a provider reported it. A negative number, a fraction or
+/// more than any request can have is not a count: it is treated as not reported.
+pub fn token_count(v: &Value) -> Option<i64> {
+    v.as_i64().filter(|n| (0..=MAX_TOKENS).contains(n))
+}
+
+/// Two counts added without wrapping, held to what a request can have.
+pub fn sum(a: i64, b: i64) -> i64 {
+    a.saturating_add(b).min(MAX_TOKENS)
+}
+
+/// Whether the named counts were reported and every count sent is one. If not,
+/// the usage is unknown, so that it never lowers a cost.
+fn reported(usage: &Value, needed: [&str; 2], others: &[&Value]) -> bool {
+    needed.iter().all(|k| token_count(&usage[*k]).is_some())
+        && others.iter().all(|v| v.is_null() || token_count(v).is_some())
+}
+
+pub fn claude_reported(usage: &Value) -> bool {
+    let cache = [&usage["cache_read_input_tokens"], &usage["cache_creation_input_tokens"]];
+    reported(usage, ["input_tokens", "output_tokens"], &cache)
+}
+
+pub fn openai_reported(usage: &Value) -> bool {
+    let details = &usage["prompt_tokens_details"];
+    let cache = [&details["cached_tokens"], &details["cache_write_tokens"], &usage["prompt_cache_hit_tokens"]];
+    reported(usage, ["prompt_tokens", "completion_tokens"], &cache)
+}
+
+pub fn gemini_reported(meta: &Value) -> bool {
+    let others = [&meta["cachedContentTokenCount"], &meta["thoughtsTokenCount"]];
+    reported(meta, ["promptTokenCount", "candidatesTokenCount"], &others)
+}
+
 /// Claude Messages `usage`: `input_tokens` excludes cache reads and writes,
 /// so the total is the sum of all three (Anthropic prompt-caching docs).
 pub fn claude_usage(usage: &Value) -> CacheUsage {
-    let input = usage["input_tokens"].as_i64().unwrap_or(0).max(0);
-    let read = usage["cache_read_input_tokens"].as_i64();
-    let write = usage["cache_creation_input_tokens"].as_i64();
-    let (r, w) = (read.unwrap_or(0).max(0), write.unwrap_or(0).max(0));
+    let input = token_count(&usage["input_tokens"]).unwrap_or(0);
+    let read = token_count(&usage["cache_read_input_tokens"]);
+    let write = token_count(&usage["cache_creation_input_tokens"]);
+    let (r, w) = (read.unwrap_or(0), write.unwrap_or(0));
     CacheUsage {
-        input_total: input + r + w,
+        input_total: sum(sum(input, r), w),
         cache_read: r,
         cache_write: w,
         reported: read.is_some() || write.is_some(),
@@ -55,17 +90,14 @@ pub fn claude_usage(usage: &Value) -> CacheUsage {
 /// - DeepSeek: `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`.
 pub fn openai_compat_usage(usage: &Value, fallback_input: i64) -> CacheUsage {
     let details = &usage["prompt_tokens_details"];
-    let hit = details["cached_tokens"]
-        .as_i64()
-        .or_else(|| usage["prompt_cache_hit_tokens"].as_i64());
-    let write = details["cache_write_tokens"].as_i64();
-    let miss = usage["prompt_cache_miss_tokens"].as_i64();
-    let (r, w) = (hit.unwrap_or(0).max(0), write.unwrap_or(0).max(0));
-    let input_total = usage["prompt_tokens"]
-        .as_i64()
-        .or_else(|| miss.map(|m| m.max(0) + r))
+    let hit = token_count(&details["cached_tokens"]).or_else(|| token_count(&usage["prompt_cache_hit_tokens"]));
+    let write = token_count(&details["cache_write_tokens"]);
+    let miss = token_count(&usage["prompt_cache_miss_tokens"]);
+    let (r, w) = (hit.unwrap_or(0), write.unwrap_or(0));
+    let input_total = token_count(&usage["prompt_tokens"])
+        .or_else(|| miss.map(|m| sum(m, r)))
         .unwrap_or(fallback_input)
-        .max(r + w);
+        .max(sum(r, w));
     CacheUsage { input_total, cache_read: r, cache_write: w, reported: hit.is_some() || write.is_some() }
 }
 
@@ -73,8 +105,8 @@ pub fn openai_compat_usage(usage: &Value, fallback_input: i64) -> CacheUsage {
 /// JSON omits `cachedContentTokenCount` when it is zero, so a present
 /// `promptTokenCount` means the cache was reported.
 pub fn gemini_usage(meta: &Value) -> CacheUsage {
-    let prompt = meta["promptTokenCount"].as_i64();
-    let read = meta["cachedContentTokenCount"].as_i64().unwrap_or(0).max(0);
+    let prompt = token_count(&meta["promptTokenCount"]);
+    let read = token_count(&meta["cachedContentTokenCount"]).unwrap_or(0);
     CacheUsage {
         input_total: prompt.unwrap_or(0).max(read),
         cache_read: read,
