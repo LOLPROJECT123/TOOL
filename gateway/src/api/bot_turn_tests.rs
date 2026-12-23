@@ -10,13 +10,13 @@ use tower::ServiceExt;
 
 const ROOT: &str = "test-token-0123456789abcdef0123456789";
 
-struct Env {
+pub(super) struct Env {
     _dir: tempfile::TempDir,
-    state: AppState,
-    app: Router,
+    pub(super) state: AppState,
+    pub(super) app: Router,
 }
 
-fn env() -> Env {
+pub(super) fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = GatewayConfig::default();
     cfg.data_dir = dir.path().to_path_buf();
@@ -58,7 +58,7 @@ fn request(method: &str, uri: &str, body: Option<Value>) -> Request<Body> {
         .unwrap()
 }
 
-async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+pub(super) async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
     let res = app.clone().oneshot(request(method, uri, body)).await.unwrap();
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
@@ -68,7 +68,7 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
 /// A bot whose model is a loopback mock that answers `status` to every chat
 /// request (200: with a reply the length limit cut off), or never answers
 /// (`None`). The receiver hears each request.
-async fn bot(e: &Env, model: &str, status: Option<u16>) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+pub(super) async fn bot(e: &Env, model: &str, status: Option<u16>) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -117,7 +117,7 @@ async fn bot(e: &Env, model: &str, status: Option<u16>) -> (String, tokio::sync:
     (made.id, hear)
 }
 
-async fn shown(e: &Env, id: &str) -> (String, String, String) {
+pub(super) async fn shown(e: &Env, id: &str) -> (String, String, String) {
     let (_, list) = call(&e.app, "GET", "/api/agents/lifecycle", None).await;
     let agent = list["agents"]
         .as_array()
