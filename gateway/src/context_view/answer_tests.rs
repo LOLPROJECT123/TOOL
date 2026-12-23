@@ -137,9 +137,11 @@ async fn serve(replies: Vec<(u16, &'static str, String)>) -> StandIn {
                     all.len() - 1
                 };
                 let (status, kind, out) = replies[n.min(replies.len() - 1)].clone();
+                // A kind ending "; dropped" closes before the promised length.
+                let missing = if kind.ends_with("; dropped") { 100 } else { 0 };
                 let resp = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                    out.len()
+                    out.len() + missing
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             });
@@ -289,6 +291,10 @@ fn stop_reasons_are_read_from_the_stop_field_only() {
     assert_eq!(replay::gemini_stop(&json!({ "candidates": [{ "finishReason": "STOP" }] })), Stop::Complete);
     assert_eq!(replay::gemini_stop(&json!({ "candidates": [{ "finishReason": "OTHER" }] })), Stop::Complete);
     assert_eq!(replay::gemini_stop(&json!({ "candidates": [{ "finishReason": "MAX_TOKENS" }] })), Stop::CutOff);
+    assert_eq!(
+        replay::gemini_stop(&json!({ "candidates": [{ "finishReason": "PUP_LIMITED_DISABLED" }] })),
+        Stop::Declined { category: Some("PUP_LIMITED_DISABLED".into()), explanation: None }
+    );
     assert_eq!(replay::openai_stop(&json!({ "message": { "content": "" }, "finish_reason": "stop" })), Stop::Complete);
     assert_eq!(replay::openai_stop(&json!({ "message": { "refusal": null }, "finish_reason": "length" })), Stop::CutOff);
 }
@@ -325,6 +331,16 @@ async fn a_refusal_in_any_shape_is_an_error_without_the_text() {
         assert!(d.to_string().contains("declined this request. Nothing was sent to another model."), "{d}");
         assert_eq!(hits, 1, "{model}: a second request left");
     }
+}
+
+#[tokio::test]
+async fn a_providers_words_are_shown_without_hidden_characters() {
+    let detail = json!({ "type": "refusal", "category": "cy\nber\u{200b}", "explanation": "one\ntwo\tthree\u{202e}four\u{200b}five\u{e0041}" });
+    let reply = claude(None, json!([]), "refusal", detail, usage());
+    let (out, _) = run("claude", "claude-sonnet-5-5-hidden", reply).await;
+    let d = declined(out);
+    assert_eq!(d.explanation.as_deref(), Some("one two threefourfive"));
+    assert_eq!(d.category.as_deref(), Some("cyber"));
 }
 
 #[tokio::test]
@@ -432,6 +448,68 @@ async fn a_retry_without_thinking_that_is_then_declined_is_settled_once() {
     let rows = ledger(&e.db);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "settled");
+}
+
+fn owner_price(db: &Database, pattern: &str, input: f64, output: f64) {
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO model_prices (provider, model_pattern, match_kind, input_per_m, output_per_m, source, effective_from, expires_on)
+             VALUES ('claude', ?1, 'exact', ?2, ?3, 'owner row', '2026-01-01', '2099-01-01')",
+            rusqlite::params![pattern, input, output],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// One paid call: what it settled at, and the ledger's status, counted amount
+/// and price source.
+async fn priced(e: &Env, asked: &str, answered: &str) -> (f64, String, String, f64, f64, String) {
+    let s = serve(vec![json_reply(claude(Some(answered), said("ok"), "end_turn", Value::Null, usage()))]).await;
+    let req = request("claude", asked, &s);
+    let permit = reserve(&e.db, &req);
+    let mut out = generate_completion(&req, &permit, &vault(), true, 0.0).await.unwrap();
+    let cost = permit.settle(&mut out.metrics);
+    set_test_base_url(asked, None);
+    let row = e
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT status, reserved_usd, actual_usd, price_source FROM spend_ledger ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    let (status, reserved, actual, source): (String, f64, f64, String) = row;
+    (cost, out.metrics.cost_source, status, reserved, actual, source)
+}
+
+#[tokio::test]
+async fn a_dated_name_keeps_the_owners_price_and_a_sibling_model_does_not() {
+    let e = env();
+    // The owner's own price for a model the built-in table only knows by the
+    // shorter "claude-opus-5" row.
+    owner_price(&e.db, "claude-opus-5-9", 20.0, 100.0);
+    let got = priced(&e, "claude-opus-5-9", "claude-opus-5-9-20261101").await;
+    assert_eq!((got.0, got.1.as_str(), got.2.as_str()), ((400.0 * 20.0 + 7.0 * 100.0) / 1e6, "price_row", "settled"));
+    assert_eq!(got.5, "owner row");
+
+    // Another model with its own, longer row: that row.
+    let got = priced(&e, "claude-opus-5", "claude-opus-5-5").await;
+    let opus55 = (400.0 * 4.0 + 7.0 * 20.0) / 1e6;
+    assert_eq!((got.0, got.1.as_str(), got.2.as_str()), (opus55, "price_row_answering_model", "settled"));
+
+    // An answering model with no row at all: the reserved row, as before.
+    let got = priced(&e, "claude-opus-5", "a-model-with-no-price").await;
+    assert_eq!((got.0, got.1.as_str(), got.2.as_str()), ((400.0 * 5.0 + 7.0 * 25.0) / 1e6, "price_row", "settled"));
+
+    // Another model that only the shorter row matches: not a confirmed cost,
+    // and the reservation stays counted.
+    e.db.with_conn(|c| Ok(c.execute("DELETE FROM model_prices WHERE model_pattern = 'claude-opus-5-5'", [])?)).unwrap();
+    let got = priced(&e, "claude-opus-5", "claude-opus-5-5").await;
+    assert_eq!((got.1.as_str(), got.2.as_str()), ("price_row_other_model_unconfirmed", "unconfirmed"));
+    assert!(got.3 >= got.4 && got.4 == got.0, "{got:?}");
 }
 
 // ---- the chat ----
@@ -577,6 +655,24 @@ async fn a_chat_reply_keeps_the_answering_model_and_the_cut_off_mark() {
         let row = &ctx["turns"][0]["request"];
         assert_eq!((&row["cut_off"], &row["served_tracked"], &row["model_served"]), (&json!(true), &json!(true), &Value::Null));
     }
+}
+
+/// The connection drops after the refusal arrived: it is still a refusal, and
+/// the call is settled, not left as one of unknown outcome.
+#[tokio::test]
+async fn a_streamed_refusal_followed_by_a_dropped_connection_is_settled() {
+    let e = env();
+    let chunk = format!("data: {}\n\n", json!({ "choices": [{ "delta": { "refusal": WHY } }] }));
+    let s = serve(vec![(200, "text/event-stream; dropped", chunk)]).await;
+    let sid = e.db.create_session("c", "local_only", "m", "llamacpp", "Auto", "Standard", "native").unwrap().id;
+    let body = json!({ "text": "hi", "provider": "llamacpp", "model_id": "m", "endpoint": s.url, "privacy_class": "local_only" });
+    let (_, v) = call(&e, "POST", &format!("/api/sessions/{sid}/messages/stream"), Some(body)).await;
+    assert!(v.to_string().contains("The model engine declined this request"), "{v}");
+    assert_eq!(s.hits(), 1);
+    assert!(replies(&e, &sid).is_empty(), "{v}");
+    let rows = ledger(&e.db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "settled", "{rows:?}");
 }
 
 /// A local engine's stream: refusal or length limit in a later chunk.

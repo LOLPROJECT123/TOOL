@@ -253,7 +253,8 @@ function Export({ sessionId }: { sessionId: string | null }) {
       <h4>Save a copy</h4>
       <p>
         A file in the OpenTelemetry (OTLP) JSON format. It is saved on this computer; TOOL sends it nowhere. It holds
-        times, counts, model names and chat ID numbers, and no messages.
+        times, counts, model names, chat ID numbers and, where a provider declined a request, its category. It holds no
+        messages.
       </p>
       <fieldset style={{ border: 0, padding: 0, display: 'flex', flexWrap: 'wrap', gap: 12 }} onChange={() => setPreview(null)}>
         <legend>What to include</legend>

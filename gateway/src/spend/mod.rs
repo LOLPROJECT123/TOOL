@@ -569,15 +569,27 @@ impl Permit {
         self.record(metrics, true)
     }
 
-    /// The price row of the model that answered, when it is another row than
-    /// the reserved one and is on file and current.
-    fn answering_price(&self, metrics: &GenerationMetrics) -> Option<prices::PriceRow> {
+    /// The row to price the answering model with when the reserved row is not
+    /// the right one, and whether that row is that model's own. `None`: keep
+    /// the reserved row (same model, nothing reported, or no row on file).
+    fn answering_price(&self, metrics: &GenerationMetrics) -> Option<(prices::PriceRow, bool)> {
         let (db, answered) = (self.db.as_ref()?, metrics.model_answered.as_deref()?);
+        let name = prices::normalize(answered);
+        if name == prices::normalize(&self.model) {
+            return None;
+        }
         let row = db
             .with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now()))
             .ok()?
             .ok()?;
-        (self.price.as_ref().map(|p| &p.model_pattern) != Some(&row.model_pattern)).then_some(row)
+        // A dated name of the reserved model stays on the reserved row (an
+        // owner's exact price), unless a longer row is on file for it.
+        let reserved = self.price.as_ref().map(|p| p.model_pattern.as_str());
+        if reserved.is_some_and(|p| row.model_pattern.len() <= p.len() && names_model(&name, p)) {
+            return None;
+        }
+        let own = names_model(&name, &row.model_pattern);
+        Some((row, own))
     }
 
     fn record(&self, metrics: &mut GenerationMetrics, declined: bool) -> f64 {
@@ -585,6 +597,9 @@ impl Permit {
         if self.done.load(SeqCst) && self.db.is_some() {
             return metrics.est_cost_usd;
         }
+        // The row really used, when it is not the reserved one.
+        let mut source = None;
+        let mut unsure = false;
         let actual = if !self.paid {
             0.0
         } else if !metrics.usage_reported {
@@ -605,10 +620,17 @@ impl Permit {
             // Only OpenRouter bills a `usage.cost`; any other provider's
             // self-reported cost is ignored in favour of the price row.
             metrics.est_cost_usd
-        } else if let Some(p) = self.answering_price(metrics) {
+        } else if let Some((p, own)) = self.answering_price(metrics) {
             let c = prices::cost_of(&p, metrics);
             metrics.est_cost_usd = c;
-            metrics.cost_source = "price_row_answering_model".into();
+            unsure = !own;
+            metrics.cost_source = if own {
+                "price_row_answering_model".into()
+            } else {
+                // Another model answered and has no row of its own.
+                "price_row_other_model_unconfirmed".into()
+            };
+            source = Some(p.source);
             c
         } else if let Some(p) = &self.price {
             let c = prices::cost_of(p, metrics);
@@ -637,8 +659,13 @@ impl Permit {
         if let Some(db) = &self.db {
             let ok = db.with_conn(|c| {
                 Ok(c.execute(
-                    "UPDATE spend_ledger SET status = 'settled', actual_usd = ?2, settled_at = ?3 WHERE id = ?1",
-                    params![self.id, actual, Utc::now().to_rfc3339()],
+                    // An unconfirmed row counts its reserved amount, so that
+                    // is raised to the cost when the cost is higher.
+                    "UPDATE spend_ledger SET status = ?5, actual_usd = ?2, settled_at = ?3,
+                         reserved_usd = CASE WHEN ?5 = 'unconfirmed' THEN MAX(reserved_usd, ?2) ELSE reserved_usd END,
+                         price_source = COALESCE(?4, price_source)
+                     WHERE id = ?1",
+                    params![self.id, actual, Utc::now().to_rfc3339(), source, if unsure { "unconfirmed" } else { "settled" }],
                 )?)
             });
             if ok.is_err() {
@@ -684,6 +711,37 @@ impl Drop for Permit {
         };
         let _ = db.with_conn(|c| Ok(c.execute(sql, params![self.id])?));
     }
+}
+
+/// Whether `name` is the model a price row's `pattern` names: the pattern
+/// itself, or it with only a date or version suffix. `claude-opus-5-5` is not
+/// `claude-opus-5`. Both are normalised.
+fn names_model(name: &str, pattern: &str) -> bool {
+    let Some(rest) = name.strip_prefix(pattern) else { return false };
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.starts_with(['-', '@']) {
+        return false;
+    }
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = rest[1..].split(['-', '@']).collect();
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i];
+        if digits(part, 4) && parts.get(i + 1).is_some_and(|m| digits(m, 2)) && parts.get(i + 2).is_some_and(|d| digits(d, 2)) {
+            i += 3;
+            continue;
+        }
+        let version = part.strip_prefix('v').is_some_and(|v| {
+            v.split(':').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !(part == "latest" || version || digits(part, 3) || digits(part, 4) || digits(part, 8)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Paid providers listed on the budgets page.

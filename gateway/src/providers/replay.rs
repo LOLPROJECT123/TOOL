@@ -161,7 +161,7 @@ pub fn anthropic_stop(json: &Value) -> Stop {
 }
 
 /// Gemini generateContent: a blocked prompt (`promptFeedback.blockReason`) or
-/// a `finishReason` that names a content block (ai.google.dev/api/generate-content).
+/// a `finishReason` that names a content block (aistudio.google.com/api-reference/generate-content).
 pub fn gemini_stop(json: &Value) -> Stop {
     let feedback = &json["promptFeedback"];
     if let Some(reason) = feedback["blockReason"].as_str().filter(|r| !r.ends_with("_UNSPECIFIED")) {
@@ -174,7 +174,8 @@ pub fn gemini_stop(json: &Value) -> Stop {
     match candidate["finishReason"].as_str() {
         Some(
             reason @ ("SAFETY" | "RECITATION" | "LANGUAGE" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
-            | "MODEL_ARMOR" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "ESCALATION"),
+            | "MODEL_ARMOR" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "ESCALATION"
+            | "PUP_LIMITED_DISABLED"),
         ) => Stop::Declined {
             category: Some(reason.to_string()),
             explanation: text_of(&candidate["finishMessage"]),
