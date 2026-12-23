@@ -59,3 +59,43 @@ one while a reply is being written.
   one in use.
 - The list of changed files covers the whole shared workspace, not only this
   chat, also when you pick a paid model.
+
+## Your own commands
+
+In Settings, under "Your slash commands", save a text with a name. Then type
+`/name` and some words in the message box: the text appears there with your
+words filled in. You read it and send it. Nothing is sent or run by itself,
+and Undo (or Ctrl+Z / Cmd+Z) brings back what you typed.
+
+- `$ARGUMENTS` stands for all the words; `$1` to `$9` for one word each.
+  Words are split at spaces and line breaks. Quotes do not keep words together.
+- A placeholder with no word is left empty and the box says which.
+- Without `$ARGUMENTS`, words that no placeholder uses are added at the end.
+- Filling in happens once: a `$1` you type stays `$1`. There is no shell, no
+  file include, no environment variable and no command inside a command.
+- A result starting with `/` is written with one more `/` in the box, so it is
+  sent as text.
+- Names are 2 to 32 lower-case letters, digits or hyphens, starting with a
+  letter. Built-in commands and aliases always win; a saved command with such a
+  name shows "Name taken" until you rename it.
+- At most 100 commands, 16 KB of text each, 200 characters of description, and
+  256 KB after filling in. Hidden and direction-changing characters are
+  refused. Ordinary emoji are fine. Flags spelled with tag characters, and
+  text that needs a joiner between letters (as some Persian and Hindi does),
+  can't be saved yet.
+- Import reads one Markdown file you pick and shows it; it is saved only when
+  you press Save. A top block between `---` lines is read as settings only if
+  it has a name or description; otherwise it is part of the text. Export
+  downloads a Markdown file. Files in the workspace are never loaded by
+  themselves.
+
+```
+---
+name: review
+description: Review one file
+---
+Review $1 and list problems.
+```
+
+The text stays in the local database. It is not written to logs or the audit
+log. Only the owner can see or change it.

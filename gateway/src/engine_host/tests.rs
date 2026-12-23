@@ -795,14 +795,14 @@ async fn chats_carry_the_key_only_to_our_llama_server() {
 async fn the_key_does_not_follow_a_redirect() {
     let t = setup("ok");
     let (_, _) = t.ready().await;
-    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    elsewhere.set_nonblocking(true).unwrap();
-    let to = format!("http://{}/v1/chat/completions", elsewhere.local_addr().unwrap());
+    let elsewhere = crate::providers::limits_tests::Untouched::new();
+    let to = format!("{}/v1/chat/completions", elsewhere.url);
     std::fs::write(t.bin.join("redirect-to"), to).unwrap();
     let endpoint = t.host.status().await.endpoint.unwrap();
     let [plain, stream] = send_both(&t, &chat("llamacpp", endpoint)).await;
     assert!(plain.starts_with("Bearer ") && stream.starts_with("Bearer "));
-    assert!(elsewhere.accept().is_err(), "a request followed the redirect");
+    let arrived = elsewhere.requests().await;
+    assert!(arrived.is_empty(), "requests followed the redirect: {arrived:?}");
     t.host.stop(&t.db, "owner").await;
 }
 

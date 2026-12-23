@@ -1,11 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { BtwPanel } from '../../components/BtwPanel';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import type { Chat } from './useChat';
 
-/** A tap meant for Send must not land on the Stop that took its place. */
+/** Send and Stop share a place: a tap meant for one must not land on the other. */
 const STOP_AFTER_MS = 500;
 
 interface Props {
@@ -18,9 +18,14 @@ interface Props {
 export function Composer({ chat, chatId, onSettings }: Props) {
   const { prompt, slash, sending, btw } = chat;
   const since = useRef(0);
-  useEffect(() => {
-    if (sending) since.current = performance.now();
+  const was = useRef(sending);
+  // Before the new button can be tapped.
+  useLayoutEffect(() => {
+    if (was.current === sending) return;
+    was.current = sending;
+    since.current = performance.now();
   }, [sending]);
+  const justSwapped = () => performance.now() - since.current < STOP_AFTER_MS;
   return (
     <div className="m-dock">
       {chat.error && (
@@ -31,6 +36,14 @@ export function Composer({ chat, chatId, onSettings }: Props) {
               Look again
             </button>
           )}
+        </div>
+      )}
+      {chat.kept && !chat.asking && (
+        <div className="m-problem m-error" role="alert">
+          {chat.kept}
+          <button type="button" className="m-text-button" onClick={chat.closeKept}>
+            Close
+          </button>
         </div>
       )}
       {btw && btw.sid === chatId && (
@@ -98,12 +111,15 @@ export function Composer({ chat, chatId, onSettings }: Props) {
         />
         {sending ? (
           <button type="button" className="m-round" onClick={() => {
-              if (performance.now() - since.current >= STOP_AFTER_MS) void chat.stop();
+              if (!justSwapped()) void chat.stop();
             }} aria-label="Stop the reply">
             <Icon path={ICONS.stop} />
           </button>
         ) : (
-          <button type="button" className="m-round" onClick={() => void slash.submit()} disabled={!prompt.trim()} aria-label="Send">
+          <button type="button" className="m-round" onClick={(e) => {
+              // `detail` is 0 for a press from the keyboard, which cannot miss.
+              if (e.detail === 0 || !justSwapped()) void slash.submit();
+            }} disabled={!prompt.trim()} aria-label="Send">
             <Icon path={ICONS.send} />
           </button>
         )}

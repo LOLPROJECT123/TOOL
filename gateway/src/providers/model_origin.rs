@@ -18,7 +18,7 @@
 //! Nothing is cached: a model can be replaced under the same name.
 
 use super::{
-    default_local_endpoint, destination, endpoint_http_client, is_local_engine, parse_endpoint, Destination,
+    default_local_endpoint, destination, is_local_engine, net, net::Route, parse_endpoint, Destination,
     GenerationRequest,
 };
 use anyhow::{anyhow, Result};
@@ -70,15 +70,15 @@ pub(crate) fn names_a_remote(answer: &Value) -> bool {
 }
 
 /// `check` for a generation request, with the engine's default address when
-/// the request names none.
-pub async fn check_request(req: &GenerationRequest) -> Result<()> {
+/// the request names none, over the route the request itself will take.
+pub async fn check_request_via(req: &GenerationRequest, route: &Route) -> Result<()> {
     let base = req
         .endpoint
         .clone()
         .filter(|e| !e.trim().is_empty())
         .or_else(|| default_local_endpoint(&req.provider));
     match base {
-        Some(base) => check(&req.provider, &base, &req.model_id).await,
+        Some(base) => check_over(&req.provider, &base, &req.model_id, Some(route)).await,
         // No address: nothing can be sent.
         None => Ok(()),
     }
@@ -137,6 +137,10 @@ fn is_plain_path(path: &str) -> bool {
 /// not Ollama, which does not know `/api/show`; that server is used as is.
 /// Only the model id is sent, never any prompt text.
 pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()> {
+    check_over(provider, base_url, model_id, None).await
+}
+
+async fn check_over(provider: &str, base_url: &str, model_id: &str, routed: Option<&Route>) -> Result<()> {
     if !is_local_engine(provider) && provider != "openai_compat" {
         return Ok(());
     }
@@ -160,7 +164,10 @@ pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()>
         url.set_path(&format!("{root}{name}"));
         url
     };
-    let client = endpoint_http_client(TIMEOUT)?;
+    let client = match routed {
+        Some(routed) => routed.client(TIMEOUT)?,
+        None => net::route(base_url).await?.client(TIMEOUT)?,
+    };
     let ollama = provider == "ollama";
     // Is the server Ollama? `Ok` only when it clearly is not. A name Ollama
     // would forward needs a plainer "no": a refusal to answer (401, 403)

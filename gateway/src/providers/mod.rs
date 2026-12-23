@@ -1,8 +1,11 @@
 pub mod cache_usage;
 pub mod keychain;
 pub mod model_origin;
+pub mod net;
 pub mod prefix;
 pub mod replay;
+#[cfg(test)]
+pub(crate) mod limits_tests;
 #[cfg(test)]
 mod prefix_tests;
 
@@ -130,6 +133,27 @@ fn shown_plain(raw: &str) -> String {
         .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
         .filter(|c| !matches!(c, '\u{2028}' | '\u{2029}') && !crate::pr_feedback::classify::is_hidden(*c))
         .collect()
+}
+
+/// The refusal categories a log line may name: the values in the vendors'
+/// documents (read 2026-12-23), and the two TOOL sets itself.
+const LOGGED_CATEGORIES: &[&str] = &[
+    // Claude `stop_details.category`.
+    "cyber", "cryptanalysis", "bio", "frontier_llm", "reasoning_extraction", "general_harms",
+    // Gemini `blockReason` and `finishReason`.
+    "safety", "other", "blocklist", "prohibited_content", "image_safety", "recitation", "language", "spii",
+    "image_prohibited_content", "image_recitation", "escalation", "pup_limited_disabled",
+    // Not confirmed: absent from the generateContent page read.
+    "model_armor",
+    // TOOL's own, for OpenAI-compatible replies.
+    "refusal", "content_filter",
+];
+
+fn log_category(category: Option<&str>) -> &'static str {
+    let Some(category) = category else {
+        return "none";
+    };
+    LOGGED_CATEGORIES.iter().find(|known| **known == category).copied().unwrap_or("other")
 }
 
 /// A refusal category as it may be stored: unknown values are fine, but only
@@ -397,6 +421,8 @@ fn shared_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(90))
+            // Requests to model providers don't follow redirects.
+            .redirect(reqwest::redirect::Policy::none())
             .tcp_keepalive(Some(Duration::from_secs(60)))
             .pool_idle_timeout(Some(Duration::from_secs(90)))
             .pool_max_idle_per_host(16)
@@ -412,12 +438,19 @@ fn shared_http_client() -> &'static reqwest::Client {
 /// body and key to a host `validate_endpoint` never checked). Build failure
 /// is an error; there is no fallback client.
 pub fn endpoint_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    build_endpoint_client(endpoint_client_builder(timeout))
+}
+
+/// The rules every client for such an endpoint keeps, `net::Route` included.
+fn endpoint_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .build()
-        .map_err(|e| anyhow!("Could not set up the HTTP client: {}", e.without_url()))
+}
+
+fn build_endpoint_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
+    builder.build().map_err(|e| anyhow!("Could not set up the HTTP client: {}", e.without_url()))
 }
 
 pub const OPENAI_BASE: &str = "https://api.openai.com/v1";
@@ -431,8 +464,8 @@ pub const AZURE_FOUNDRY_BASE: &str = "https://models.inference.ai.azure.com";
 pub const DATABRICKS_BASE: &str = "https://adb-gateway.azuredatabricks.net/serving-endpoints";
 
 /// Only these fixed vendor URLs use `shared_http_client` (which keeps the
-/// system proxy and reqwest's default redirect policy). Any other base URL
-/// came from the user and gets `endpoint_http_client`.
+/// system proxy and follows no redirect either). Any other base URL came from
+/// the user and gets `net::Route::client`.
 pub fn is_fixed_vendor_base(base_url: &str) -> bool {
     matches!(
         base_url,
@@ -1001,6 +1034,15 @@ fn remote_base<'a>(_req: &GenerationRequest, default: &'a str) -> std::borrow::C
     std::borrow::Cow::Borrowed(default)
 }
 
+/// The address a request names, or the engine's default one. `None`: the
+/// vendor's own fixed address.
+fn user_base(req: &GenerationRequest) -> Option<String> {
+    req.endpoint
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| default_local_endpoint(&req.provider))
+}
+
 /// The single dispatch point, with its trace span (#48) around it.
 async fn dispatch(
     req: &GenerationRequest,
@@ -1068,8 +1110,18 @@ async fn dispatch_untraced(
             req.provider
         ));
     }
+    // Where a request to an address the user or an engine gives will go: looked
+    // up once, so the check below and the call use the same addresses.
+    // In-process labels send nothing, whatever address they carry.
+    let sends = is_local_engine(&req.provider) || is_third_party_api(&req.provider);
+    let route = match user_base(req).filter(|_| sends) {
+        Some(base) => Some(net::route(&base).await?),
+        None => None,
+    };
     // A model the engine would run on another computer is refused here.
-    model_origin::check_request(req).await?;
+    if let Some(route) = &route {
+        model_origin::check_request_via(req, route).await?;
+    }
     // The reservation must cover the body actually sent (#101 review).
     permit.check_input_bound(body_token_bound(req, history))?;
     permit.mark_sent();
@@ -1080,6 +1132,7 @@ async fn dispatch_untraced(
         "openai" => {
             call_remote_openai_compat(
                 req,
+                route.as_ref(),
                 vault,
                 "openai",
                 OPENAI_BASE,
@@ -1091,6 +1144,7 @@ async fn dispatch_untraced(
         "openrouter" => {
             call_remote_openai_compat(
                 req,
+                route.as_ref(),
                 vault,
                 "openrouter",
                 OPENROUTER_BASE,
@@ -1105,7 +1159,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(OPENCODE_BASE);
-            call_remote_openai_compat(req, vault, "opencode", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "opencode", base, warm_start, cold_load_ms).await
         }
         "deepseek" => {
             let base = req
@@ -1113,7 +1167,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(DEEPSEEK_BASE);
-            call_remote_openai_compat(req, vault, "deepseek", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "deepseek", base, warm_start, cold_load_ms).await
         }
         "minimax" => {
             let base = req
@@ -1121,7 +1175,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(MINIMAX_BASE);
-            call_remote_openai_compat(req, vault, "minimax", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "minimax", base, warm_start, cold_load_ms).await
         }
         "qwen" => {
             let base = req
@@ -1129,7 +1183,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(QWEN_BASE);
-            call_remote_openai_compat(req, vault, "qwen", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "qwen", base, warm_start, cold_load_ms).await
         }
         "bedrock" | "azure_foundry" | "databricks" => {
             let default_base = match req.provider.as_str() {
@@ -1142,7 +1196,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(default_base);
-            call_remote_openai_compat(req, vault, &req.provider, base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, &req.provider, base, warm_start, cold_load_ms).await
         }
         "openai_compat" => {
             let base = req
@@ -1150,11 +1204,14 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| anyhow!("Custom OpenAI-compatible provider requires an endpoint URL."))?;
-            call_remote_openai_compat(req, vault, "openai_compat", base, warm_start, cold_load_ms)
+            call_remote_openai_compat(req, route.as_ref(), vault, "openai_compat", base, warm_start, cold_load_ms)
                 .await
         }
         "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
-            call_local_openai_compat(req, warm_start, cold_load_ms).await
+            match &route {
+                Some(route) => call_local_openai_compat(req, route, warm_start, cold_load_ms).await,
+                None => Err(anyhow!("'{}' has no local engine address.", req.provider)),
+            }
         }
         _ => call_local_builtin(req, warm_start, cold_load_ms)
             .await
@@ -1334,15 +1391,20 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     if let Err(e) = permit.check_input_bound(input_token_bound(req, &replay::ReplayHistory::default())) {
         return LocalStreamStart::Blocked(e.to_string());
     }
-    // Before `start`, so the check is not counted in the measured times.
-    if let Err(e) = model_origin::check_request(req).await {
+    // Before `start`, so neither the look-up nor the check is counted in the
+    // measured times. Both use the same addresses as the call.
+    let checked = async {
+        let route = net::route(&ep).await?;
+        model_origin::check_request_via(req, &route).await?;
+        Ok::<_, anyhow::Error>(route)
+    };
+    let route = match checked.await {
+        Ok(route) => route,
         // An engine that is not running is a failed call, not a refusal.
-        if e.is::<model_origin::Unreachable>() {
-            return LocalStreamStart::Failed(e);
-        }
-        return LocalStreamStart::Blocked(e.to_string());
-    }
-    let client = match endpoint_http_client(Duration::from_secs(90)) {
+        Err(e) if e.is::<model_origin::Unreachable>() => return LocalStreamStart::Failed(e),
+        Err(e) => return LocalStreamStart::Blocked(e.to_string()),
+    };
+    let client = match route.client(Duration::from_secs(90)) {
         Ok(c) => c,
         Err(e) => return LocalStreamStart::Blocked(e.to_string()),
     };
@@ -1365,13 +1427,14 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
         .send()
         .await;
     match resp {
-        Ok(r) if r.status().is_success() => LocalStreamStart::Sent { resp: r, plan, start },
+        Ok(r) if r.status().is_success() => {
+            let resp = net::limit_stream(r, net::MAX_STREAM_LINE_BYTES, net::MAX_STREAM_BYTES);
+            LocalStreamStart::Sent { resp, plan, start }
+        }
         // Failed BEFORE any delta was sent: an error (no silent double-generation).
-        Ok(r) => LocalStreamStart::Failed(anyhow!(
-            "Local streaming endpoint {} returned HTTP {}",
-            endpoint_for_display(&ep),
-            r.status()
-        )),
+        Ok(r) => LocalStreamStart::Failed(net::refuse_redirect(&req.provider, &r, "").err().unwrap_or_else(|| {
+            anyhow!("Local streaming endpoint {} returned HTTP {}", endpoint_for_display(&ep), r.status())
+        })),
         Err(e) => LocalStreamStart::Failed(anyhow!(
             "Local streaming endpoint {} unreachable: {}",
             endpoint_for_display(&ep),
@@ -1385,8 +1448,9 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
 pub fn settle_declined(req: &GenerationRequest, permit: &crate::spend::Permit, d: &mut Declined) {
     label_destination(req, &mut d.metrics);
     permit.settle_declined(&mut d.metrics);
-    // The category only: the explanation is never logged.
-    tracing::info!(provider = %d.provider, category = d.category.as_deref().unwrap_or("none"), "provider declined the request");
+    // A known category only: any other label, like the explanation, is text the
+    // server chose and is never logged.
+    tracing::info!(provider = %d.provider, category = log_category(d.category.as_deref()), "provider declined the request");
 }
 
 /// Record a streamed session turn's prefix in its metrics.
@@ -1438,8 +1502,9 @@ async fn call_anthropic_claude(
             .json(&body)
             .send()
             .await.map_err(reqwest::Error::without_url)?;
+        net::refuse_redirect("claude", &resp, &api_key)?;
         let status = resp.status();
-        let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
+        let json = net::read_json("claude", resp).await?;
         if status.is_success() {
             break json;
         }
@@ -1465,8 +1530,7 @@ async fn call_anthropic_claude(
     // `input_tokens` excludes cache reads and writes; normalise first so
     // cost, context and hit rate all count every prompt token.
     let usage = cache_usage::claude_usage(&json["usage"]);
-    let out_tok = json["usage"]["output_tokens"]
-        .as_i64()
+    let out_tok = cache_usage::token_count(&json["usage"]["output_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
     let (est_cost, cost_source) = cache_usage::claude_cost(&req.model_id, &usage, out_tok);
     let tok_per_sec = if elapsed_ms > 0.0 {
@@ -1494,13 +1558,13 @@ async fn call_anthropic_claude(
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
             cache_hit_rate: usage.hit_rate(),
-            context_used: usage.input_total + out_tok,
+            context_used: cache_usage::sum(usage.input_total, out_tok),
             context_limit: req.context_limit,
             est_cost_usd: est_cost,
             cost_source: cost_source.into(),
             residency: "Third-party API".into(),
             warm_start,
-            usage_reported: json["usage"]["input_tokens"].is_i64() && json["usage"]["output_tokens"].is_i64(),
+            usage_reported: cache_usage::claude_reported(&json["usage"]),
         },
     }};
     let stop = replay::anthropic_stop(&json);
@@ -1556,8 +1620,9 @@ async fn call_google_gemini(
         .send()
         .await.map_err(reqwest::Error::without_url)?;
 
+    net::refuse_redirect("gemini", &resp, &api_key)?;
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
+    let json = net::read_json("gemini", resp).await?;
     if !status.is_success() {
         let msg = json["error"]["message"]
             .as_str()
@@ -1582,13 +1647,10 @@ async fn call_google_gemini(
     );
     let usage = cache_usage::gemini_usage(&json["usageMetadata"]);
     let in_tok = usage.input_total;
-    let cand_tok = json["usageMetadata"]["candidatesTokenCount"]
-        .as_i64()
+    let cand_tok = cache_usage::token_count(&json["usageMetadata"]["candidatesTokenCount"])
         .unwrap_or_else(|| approx_tokens(&text));
-    let thoughts_tok = json["usageMetadata"]["thoughtsTokenCount"]
-        .as_i64()
-        .unwrap_or(0);
-    let out_tok = cand_tok + thoughts_tok;
+    let thoughts_tok = cache_usage::token_count(&json["usageMetadata"]["thoughtsTokenCount"]).unwrap_or(0);
+    let out_tok = cache_usage::sum(cand_tok, thoughts_tok);
     let cached_tok = usage.cache_read;
 
     // Official Gemini API rates (USD per 1M tokens)
@@ -1634,14 +1696,13 @@ async fn call_google_gemini(
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
             cache_hit_rate: usage.hit_rate(),
-            context_used: in_tok + out_tok,
+            context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
             est_cost_usd: (est_cost * 1_000_000.0).round() / 1_000_000.0,
             cost_source: "reported_tokens_official_rate".into(),
             residency: "Third-party API".into(),
             warm_start,
-            usage_reported: json["usageMetadata"]["promptTokenCount"].is_i64()
-                && json["usageMetadata"]["candidatesTokenCount"].is_i64(),
+            usage_reported: cache_usage::gemini_reported(&json["usageMetadata"]),
         },
     }};
     let stop = replay::gemini_stop(&json);
@@ -1650,6 +1711,7 @@ async fn call_google_gemini(
 
 async fn call_remote_openai_compat(
     req: &GenerationRequest,
+    route: Option<&net::Route>,
     vault: &SecretVault,
     provider_id: &str,
     base_url: &str,
@@ -1673,7 +1735,11 @@ async fn call_remote_openai_compat(
     let client = if is_fixed_vendor_base(&base_url) {
         shared_http_client()
     } else {
-        owned = endpoint_http_client(Duration::from_secs(90))?;
+        owned = match route {
+            Some(route) => route.client(Duration::from_secs(90))?,
+            // A test stand-in in place of a vendor's address.
+            None => net::route(&base_url).await?.client(Duration::from_secs(90))?,
+        };
         &owned
     };
 
@@ -1706,8 +1772,9 @@ async fn call_remote_openai_compat(
         .send()
         .await.map_err(reqwest::Error::without_url)?;
 
+    net::refuse_redirect(provider_id, &resp, &api_key)?;
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
+    let json = net::read_json(provider_id, resp).await?;
     if !status.is_success() {
         let msg = json["error"]["message"]
             .as_str()
@@ -1732,8 +1799,7 @@ async fn call_remote_openai_compat(
         req.messages.iter().map(|m| approx_tokens(&m.content)).sum(),
     );
     let in_tok = usage.input_total;
-    let out_tok = json["usage"]["completion_tokens"]
-        .as_i64()
+    let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
     let cached_tok = usage.cache_read;
     let deepseek = if provider_id == "deepseek" {
@@ -1744,7 +1810,11 @@ async fn call_remote_openai_compat(
 
     // `usage.cost` is OpenRouter's billed figure; from any other endpoint it
     // is just a number the server chose, so it is not trusted.
-    let billed = if provider_id == "openrouter" { json["usage"]["cost"].as_f64() } else { None };
+    let billed = if provider_id == "openrouter" {
+        json["usage"]["cost"].as_f64().filter(|c| (0.0..=net::MAX_BILLED_USD).contains(c))
+    } else {
+        None
+    };
     let (est_cost, cost_source) = if let Some(exact_cost) = billed {
         (exact_cost, "openrouter_billed".to_string())
     } else if let Some(rates) = deepseek {
@@ -1798,13 +1868,13 @@ async fn call_remote_openai_compat(
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
             cache_hit_rate: usage.hit_rate(),
-            context_used: in_tok + out_tok,
+            context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
             est_cost_usd: (est_cost * 1_000_000.0).round() / 1_000_000.0,
             cost_source,
             residency: "Third-party API".into(),
             warm_start,
-            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
+            usage_reported: cache_usage::openai_reported(&json["usage"]),
         },
     }};
     let stop = replay::openai_stop(&json["choices"][0]);
@@ -1826,14 +1896,11 @@ fn hosted_auth(request: reqwest::RequestBuilder, provider: &str, url: &str) -> r
 
 async fn call_local_openai_compat(
     req: &GenerationRequest,
+    route: &net::Route,
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<Sent> {
-    let base = req
-        .endpoint
-        .clone()
-        .or_else(|| default_local_endpoint(&req.provider))
-        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into());
+    let base = user_base(req).ok_or_else(|| anyhow!("'{}' has no local engine address.", req.provider))?;
     validate_endpoint(&req.provider, &base, req.privacy_class == "local_only")?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
@@ -1841,7 +1908,7 @@ async fn call_local_openai_compat(
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
-    let client = endpoint_http_client(Duration::from_secs(120))?;
+    let client = route.client(Duration::from_secs(120))?;
 
     let resp = hosted_auth(client.post(&url), &req.provider, &url)
         .json(&serde_json::json!({
@@ -1854,8 +1921,9 @@ async fn call_local_openai_compat(
         .send()
         .await.map_err(reqwest::Error::without_url)?;
 
+    net::refuse_redirect(&req.provider, &resp, "")?;
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
+    let json = net::read_json(&req.provider, resp).await?;
     if !status.is_success() {
         return Err(anyhow!("Local engine {} returned {}", endpoint_for_display(&base), status));
     }
@@ -1877,8 +1945,7 @@ async fn call_local_openai_compat(
         req.messages.iter().map(|m| approx_tokens(&m.content)).sum(),
     );
     let in_tok = usage.input_total;
-    let out_tok = json["usage"]["completion_tokens"]
-        .as_i64()
+    let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
     let tok_per_sec = if elapsed_ms > 0.0 {
         (out_tok as f64) / (elapsed_ms / 1000.0)
@@ -1905,13 +1972,13 @@ async fn call_local_openai_compat(
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
             cache_hit_rate: usage.hit_rate(),
-            context_used: in_tok + out_tok,
+            context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
             est_cost_usd: 0.0,
             cost_source: "estimated".into(),
             residency: "Local".into(),
             warm_start,
-            usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
+            usage_reported: cache_usage::openai_reported(&json["usage"]),
         },
     }};
     let stop = replay::openai_stop(&json["choices"][0]);
@@ -1978,7 +2045,7 @@ async fn call_local_builtin(
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
             cache_hit_rate: 0.0,
-            context_used: in_tok + out_tok,
+            context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
             est_cost_usd: 0.0,
             cost_source: "estimated".into(),
@@ -2102,7 +2169,8 @@ mod security_tests {
             max_tokens: 16,
             context_limit: 8192,
         };
-        assert!(call_local_openai_compat(&req, true, 0.0).await.is_err());
+        let route = net::route(req.endpoint.as_deref().unwrap()).await.unwrap();
+        assert!(call_local_openai_compat(&req, &route, true, 0.0).await.is_err());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "redirect was followed");
     }
@@ -2384,7 +2452,8 @@ mod security_tests {
         let mut local = compat_req(format!("http://{}/v1", engine));
         local.provider = "ollama".into();
         local.privacy_class = "local_only".into();
-        call_local_openai_compat(&local, true, 0.0).await.expect("local call");
+        let route = net::route(local.endpoint.as_deref().unwrap()).await.unwrap();
+        call_local_openai_compat(&local, &route, true, 0.0).await.expect("local call");
         let vault = mock_vault("openai_compat", "sk-test-proxy-key-0002");
         gen_compat(format!("http://{}/v1", engine), &vault)
             .await
