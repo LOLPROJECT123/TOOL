@@ -83,6 +83,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const lockUnknownRef = useRef(false);
   /** Counts the owner's own changes: a read begun before one is out of date. */
   const lockChanges = useRef(0);
+  const reads = useRef({ begun: 0, taken: 0 });
   const choose = useCallback((next: Privacy) => {
     privacyRef.current = next;
     setPrivacy(next);
@@ -106,6 +107,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const controllerRef = useRef<AbortController | null>(null);
   /** Held by the call that is sending or queueing the draft, until it is taken. */
   const takingDraft = useRef<object | null>(null);
+  /** New chat presses: a new chat has no id to tell one from the next. */
+  const [visit, setVisit] = useState(0);
+  const visits = useRef(0);
+  /** The send that has not reached the gateway yet. */
+  const unsent = useRef<object | null>(null);
   const runSessionRef = useRef<string | null>(null);
   const activeRef = useRef<string | null>(chatId);
   const preloadTimer = useRef<number | null>(null);
@@ -136,10 +142,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** Reads the lock again. It can only make this page stricter. */
   const readLock = useCallback(async () => {
     const asked = lockChanges.current;
+    const read = ++reads.current.begun;
+    const outdated = () => asked !== lockChanges.current || read < reads.current.taken;
     try {
       const lock = await getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.');
       if (typeof lock.enabled !== 'boolean') throw new Error('lock');
-      if (asked !== lockChanges.current) return;
+      if (outdated()) return;
+      reads.current.taken = read;
       known(true);
       setLockSource(lock.source ?? null);
       if (!lock.enabled) setLockNote(null);
@@ -148,7 +157,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setLockNote(LOCKED_ELSEWHERE);
       }
     } catch {
-      if (asked === lockChanges.current) known(false);
+      if (outdated()) return;
+      reads.current.taken = read;
+      known(false);
     }
   }, [choose, known]);
 
@@ -193,10 +204,20 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const changePrivacy = async (next: Privacy) => {
     setError(null);
     setLockNote(null);
-    lockChanges.current += 1;
+    const mine = ++lockChanges.current;
+    const was = privacyRef.current;
+    // Stricter counts at once, also for a send made while the gateway answers.
+    if (next === 'local_only') choose(next);
+    /** Says why, and shows what the gateway has. */
+    const failed = async (why: string) => {
+      setError(why);
+      choose(was);
+      await readLock();
+    };
     try {
       const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
       const data = await res.json().catch(() => ({}));
+      if (mine !== lockChanges.current) return;
       if (res.status === 409) {
         choose('local_only');
         known(true);
@@ -205,15 +226,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         return;
       }
       if (!res.ok) {
-        setError(problemText(res.status, data, 'Could not change the privacy level.'));
+        await failed(problemText(res.status, data, 'Could not change the privacy level.'));
         return;
       }
+      // Reads begun meanwhile may hold the level from before.
       lockChanges.current += 1;
       choose(data.enabled ? 'local_only' : 'api_ok');
       known(true);
       setLockSource(data.source ?? null);
     } catch {
-      setError('Could not reach Harness to change the privacy level.');
+      if (mine === lockChanges.current) await failed('Could not reach Harness to change the privacy level.');
     }
   };
 
@@ -299,7 +321,25 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     return created;
   };
 
+  /** Ends a send or the watching of a reply for the chat that was left. */
+  const letGo = () => {
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    runSessionRef.current = null;
+    // A send that is dropped no longer holds the draft.
+    if (unsent.current && takingDraft.current === unsent.current) takingDraft.current = null;
+    unsent.current = null;
+    setSending(false);
+  };
+
   const newChat = () => {
+    // A first message still on its way: there is no chat to leave yet.
+    if (!chatId && controllerRef.current && !runSessionRef.current) {
+      letGo();
+      clearLive();
+    }
+    visits.current += 1;
+    setVisit(visits.current);
     setChatId(null);
     setError(null);
   };
@@ -566,16 +606,17 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setKept(null);
     const mine = {};
     if (typed !== undefined) takingDraft.current = mine;
-    if (await lockedMeanwhile()) {
-      if (takingDraft.current === mine) takingDraft.current = null;
-      if (override !== undefined && typed !== undefined) putBack(typed);
-      return;
-    }
     const held = await heldBack(text, typed ?? '');
     if (held) {
       if (takingDraft.current === mine) takingDraft.current = null;
       // Slash input emptied the box before handing the words over.
       if (override !== undefined && held.keep) putBack(held.keep);
+      return;
+    }
+    // The chat was left while the words were being checked: nothing is sent.
+    if (activeRef.current !== chatId || visits.current !== visit) {
+      if (takingDraft.current === mine) takingDraft.current = null;
+      if (override !== undefined && typed !== undefined) putBack(typed);
       return;
     }
     setAsking(null);
@@ -586,6 +627,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setSending(true);
     const controller = new AbortController();
     controllerRef.current = controller;
+    // A new chat has no id yet: nothing else may pass for it meanwhile.
+    runSessionRef.current = chatId;
+    unsent.current = mine;
     const started = performance.now();
     // Slash input clears the box before it hands the words over.
     let cleared = override !== undefined && typed !== undefined;
@@ -608,35 +652,45 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       }
       return seen === false ? 'absent' : 'unknown';
     };
+    /** Stopped, or the chat left, before anything was sent: none of it happens. */
+    const dropped = () => {
+      if (!controller.signal.aborted) return false;
+      if (controllerRef.current === controller) setStreamingText(null);
+      return true;
+    };
     try {
       let sid = chatId;
-      if (!sid) {
-        sid = (await createChat(text.slice(0, 42))).id;
-        activeRef.current = sid;
-        runSessionRef.current = sid;
-        setChatId(sid);
-      }
-      runSessionRef.current = sid;
-      if (!chatId) before = 0;
+      if (!sid) before = 0;
       else {
         const known = loadedEvents?.sid === sid ? loadedEvents.list : await loadEvents(sid);
         before = known ? (known.at(-1)?.seq ?? 0) : null;
       }
-      const target = await modelForSend(sid);
-      if (controller.signal.aborted) {
-        // Stopped before anything was sent: no reply is on its way.
+      if (await lockedMeanwhile()) {
+        // Cleared words go back below.
         if (controllerRef.current === controller) setStreamingText(null);
         return;
       }
+      if (dropped()) return;
+      if (!sid) {
+        sid = (await createChat(text.slice(0, 42))).id;
+        if (dropped()) return;
+        activeRef.current = sid;
+        runSessionRef.current = sid;
+        setChatId(sid);
+      }
+      const target = await modelForSend(sid);
+      if (dropped()) return;
       if ('error' in target) {
         setError(target.error);
         setStreamingText(null);
         return;
       }
-      if (override === undefined) {
-        setPrompt('');
+      if (override === undefined && typed !== undefined) {
+        // Only what was sent: more may have been typed meanwhile.
+        setPrompt((draft) => (draft.startsWith(typed) ? draft.slice(typed.length).trimStart() : draft));
         cleared = true;
       }
+      unsent.current = null;
       if (takingDraft.current === mine) takingDraft.current = null;
       posted = true;
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
@@ -687,7 +741,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       }
       await finishRun(sid, await consume(res, started, false), controller);
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
+      // A send that was dropped says nothing in the chat that is open now.
+      if ((err as Error)?.name !== 'AbortError' && (posted || !controller.signal.aborted)) {
         setError(posted ? LOST_SEND : messageOf(err, UNREACHABLE));
         lost.current = answered;
         if (!answered) setStreamingText(null);
@@ -767,17 +822,20 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   // Opening a chat loads its history and picks up a reply still being written.
   useEffect(() => {
     activeRef.current = chatId;
-    if (!chatId) return;
+    if (!chatId) {
+      return () => {
+        // Left before the first message was sent. Creating its chat sets the id first.
+        if (controllerRef.current && !runSessionRef.current) {
+          letGo();
+          clearLive();
+        }
+      };
+    }
     const sid = chatId;
     void loadEvents(sid).then(() => attach(sid));
     return () => {
-      if (runSessionRef.current === sid) {
-        // Leaving this chat only stops watching; its reply keeps going on the gateway.
-        controllerRef.current?.abort();
-        controllerRef.current = null;
-        runSessionRef.current = null;
-        setSending(false);
-      }
+      // Leaving this chat only stops watching; its reply keeps going on the gateway.
+      if (runSessionRef.current === sid) letGo();
       clearLive();
       setError(null);
     };

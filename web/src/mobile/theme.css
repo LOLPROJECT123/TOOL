@@ -320,11 +320,17 @@
 .m-root[data-tiny] .m-main:has(.m-ask) > .m-head { display: none; }
 .m-root[data-tiny] .m-main:has(.m-ask) > .m-scroll { min-height: 0; }
 .m-root[data-tiny] .m-ask { margin: 0 0 0.25rem; }
-/* While it shows, the box is one line high and the buttons come first, so
-   they are never below the fold. */
+/* Any message by the box takes the header's room too, its buttons first. */
+.m-root[data-tiny] .m-main:has(.m-dock > .m-problem) > .m-head { display: none; }
+.m-root[data-tiny] .m-main:has(.m-dock > .m-problem) > .m-scroll { min-height: 0; }
+/* The button stands beside the words, at their first line. */
+.m-root[data-tiny] .m-dock > .m-error { display: flex; align-items: flex-start; column-gap: 0.5rem; max-height: 40dvh; }
+.m-root[data-tiny] .m-dock > .m-error > button { flex: none; }
+/* While a message shows, the box is one line high. The question's buttons come
+   first, so they are never below the fold. */
 .m-root[data-tiny] .m-ask { display: flex; flex-wrap: wrap; align-content: flex-start; column-gap: 0.5rem; }
 .m-root[data-tiny] .m-ask > button { order: -1; }
-.m-root[data-tiny] .m-main:has(.m-ask) .m-composer textarea {
+.m-root[data-tiny] .m-main:has(.m-dock > .m-problem) .m-composer textarea {
   max-height: max(44px, 1.4em + 0.25rem);
   padding: max(0.125rem, (44px - 1.4em) / 2) 0;
 }

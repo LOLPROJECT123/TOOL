@@ -102,7 +102,9 @@ and unmounted when the owner leaves it.
   and "Unknown command" still show. While typing or while a reply runs, the
   header makes room too, as it does for the question about a lost message. With
   very large text on a very small screen, its buttons come first and the words
-  scroll; the message box is one line high meanwhile.
+  scroll; the message box is one line high meanwhile. The header makes room for
+  any other message beside the box too, with its button next to the words
+  and the box one line high.
 - Send and Stop share a place. For half a second after one turns into the
   other, a press on that button does nothing, by finger, mouse or keyboard: the
   button dims and a screen reader is told. Enter in the message box works at
@@ -112,8 +114,8 @@ and unmounted when the owner leaves it.
   read, the screen says whether the message arrived, also after it was closed,
   and says why if the words leave the box.
 - The Local Only lock is read again when Home is shown, when the page comes back
-  to the front and before each send. If it was turned on elsewhere, the screen
-  says so and the words stay in the box. While it cannot be read, privacy shows
+  to the front, before each send and before queueing. If it was turned on
+  elsewhere, the screen says so and the words stay in the box. While it cannot be read, privacy shows
   as unknown and messages are sent as Local Only.
 
 ## What is kept on the device
