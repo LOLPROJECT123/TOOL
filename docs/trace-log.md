@@ -12,7 +12,9 @@ length, status, provider, model asked, model served (only if different), input,
 output and cache-read token counts as the provider reported them, time to the
 first visible text and how it was obtained (empty when there was no text, and
 for the built-in engine), a reason from a fixed list, retry count, TOOL
-version, privacy class, and whether the request left this computer.
+version, privacy class, and whether the request left this computer. That is
+"yes" only when a reply came back from another computer, "no" when nothing was
+sent or the model is on this computer, and "not known" otherwise.
 
 It never holds prompts, replies, reasoning, titles, notes, tool arguments or
 output, file paths, addresses, account names, keys or error text, other than
@@ -51,7 +53,9 @@ so it includes reading the history.
 - The newest 20,000 spans are kept. Trimming can cut an old trace in half.
 - Spans are written by a background queue on its own database connection. If
   the queue is full, or the database stays busy, spans are dropped and counted
-  on screen; a chat never waits.
+  on screen; a chat does not wait for a span to be queued or written. It does
+  read the on/off switch when a turn starts, and because SQLite takes one writer
+  at a time, a write of the gateway's can wait for a span that is being written.
 - Switching recording off stops new rows. Rows already kept stay.
 
 ## The export file

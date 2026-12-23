@@ -552,7 +552,7 @@ struct OllamaModel {
 }
 
 /// A JSON answer, read only up to the byte limit.
-async fn bounded_json(mut reply: reqwest::Response) -> Option<serde_json::Value> {
+pub(super) async fn bounded_json(mut reply: reqwest::Response) -> Option<serde_json::Value> {
     let mut body = Vec::new();
     while let Some(chunk) = reply.chunk().await.ok()? {
         if body.len() + chunk.len() > MAX_REPLY_BYTES {

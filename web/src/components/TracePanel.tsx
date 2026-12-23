@@ -173,7 +173,7 @@ function TurnView({ spans, open }: { spans: Span[]; open: boolean }) {
         <p>
           Tokens in: {reported(call.input_tokens)}. Tokens out: {reported(call.output_tokens)}.{' '}
           {call.left_computer == null
-            ? ''
+            ? 'Whether this request left this computer is not known.'
             : call.left_computer
               ? 'This request left this computer.'
               : 'This request did not leave this computer.'}

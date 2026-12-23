@@ -371,7 +371,8 @@ fn fill(open: &mut Open, reply: Option<&GenerationResponse>, sent: bool) {
     let a = &mut open.span.attrs;
     if !sent {
         a.left_computer = Some(false);
-    } else if open.remote {
+    } else if open.remote && reply.is_some() {
+        // Without a reply, no connection may ever have been made.
         a.left_computer = Some(true);
     }
     let Some(r) = reply else { return };

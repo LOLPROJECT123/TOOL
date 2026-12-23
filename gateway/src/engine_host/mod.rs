@@ -172,6 +172,11 @@ pub(crate) fn key_for(url: &reqwest::Url) -> Option<String> {
     None
 }
 
+/// The given host, or this gateway's own.
+pub(crate) fn handle(host: Option<&Host>) -> Host {
+    host.unwrap_or_else(|| global()).clone()
+}
+
 /// Called when the gateway shuts down.
 pub async fn shutdown() {
     global().halt().await;
