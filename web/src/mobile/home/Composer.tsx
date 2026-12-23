@@ -44,7 +44,8 @@ export function Composer({ chat, chatId, onSettings }: Props) {
     if (e.repeat && e.key === 'Enter') e.preventDefault();
   };
   return (
-    <div className="m-dock">
+    // Its own class: other screens use the dock too, and keep their header.
+    <div className="m-dock m-home-dock">
       {chat.error && (
         <div className="m-problem m-error" role="alert">
           {chat.error}
@@ -53,6 +54,9 @@ export function Composer({ chat, chatId, onSettings }: Props) {
               Look again
             </button>
           )}
+          <button type="button" className="m-text-button" onClick={chat.closeError}>
+            Close
+          </button>
         </div>
       )}
       {chat.kept && !chat.asking && (
@@ -70,6 +74,11 @@ export function Composer({ chat, chatId, onSettings }: Props) {
             Close
           </button>
         </div>
+      )}
+      {chat.holding && (
+        <p className="m-note" role="status">
+          Still sending. Your new text is kept in the box.
+        </p>
       )}
       <p className="m-hidden" role="status">
         {early ? 'That button had just changed, so the press did nothing.' : ''}

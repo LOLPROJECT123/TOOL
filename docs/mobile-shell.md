@@ -104,7 +104,8 @@ and unmounted when the owner leaves it.
   very large text on a very small screen, its buttons come first and the words
   scroll; the message box is one line high meanwhile. The header makes room for
   any other message beside the box too, with its button next to the words
-  and the box one line high.
+  and the box one line high. Each message there
+  can be closed.
 - Send and Stop share a place. For half a second after one turns into the
   other, a press on that button does nothing, by finger, mouse or keyboard: the
   button dims and a screen reader is told. Enter in the message box works at

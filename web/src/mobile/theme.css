@@ -321,16 +321,21 @@
 .m-root[data-tiny] .m-main:has(.m-ask) > .m-scroll { min-height: 0; }
 .m-root[data-tiny] .m-ask { margin: 0 0 0.25rem; }
 /* Any message by the box takes the header's room too, its buttons first. */
-.m-root[data-tiny] .m-main:has(.m-dock > .m-problem) > .m-head { display: none; }
-.m-root[data-tiny] .m-main:has(.m-dock > .m-problem) > .m-scroll { min-height: 0; }
-/* The button stands beside the words, at their first line. */
-.m-root[data-tiny] .m-dock > .m-error { display: flex; align-items: flex-start; column-gap: 0.5rem; max-height: 40dvh; }
-.m-root[data-tiny] .m-dock > .m-error > button { flex: none; }
+.m-root[data-tiny] .m-main:has(.m-home-dock > .m-problem) > .m-head { display: none; }
+.m-root[data-tiny] .m-main:has(.m-home-dock > .m-problem) > .m-scroll { min-height: 0; }
+.m-root[data-tiny] .m-home-dock > .m-error { max-height: 40dvh; }
+/* A message's button stands beside its words, at their first line, so that a
+   long message cannot push it out of sight. */
+.m-root .m-home-dock > .m-error { display: flex; align-items: flex-start; column-gap: 0.5rem; }
+.m-root .m-home-dock > .m-error > button { flex: none; }
+/* Two buttons leave the words no room beside them: they go first. */
+.m-root .m-home-dock > .m-error:has(> button + button) { flex-wrap: wrap; align-content: flex-start; }
+.m-root .m-home-dock > .m-error:has(> button + button) > button { order: -1; }
 /* While a message shows, the box is one line high. The question's buttons come
    first, so they are never below the fold. */
 .m-root[data-tiny] .m-ask { display: flex; flex-wrap: wrap; align-content: flex-start; column-gap: 0.5rem; }
 .m-root[data-tiny] .m-ask > button { order: -1; }
-.m-root[data-tiny] .m-main:has(.m-dock > .m-problem) .m-composer textarea {
+.m-root[data-tiny] .m-main:has(.m-home-dock > .m-problem) .m-composer textarea {
   max-height: max(44px, 1.4em + 0.25rem);
   padding: max(0.125rem, (44px - 1.4em) / 2) 0;
 }

@@ -33,6 +33,7 @@ interface Doubt {
   queued?: boolean;
 }
 const LOCKED_ELSEWHERE = 'Local Only was turned on elsewhere, so nothing from here goes to an online model.';
+const LOCK_STOPPED_OWN = 'Local Only is on. Nothing was sent; your words are still in the box.';
 const LOCK_STOPPED = 'Local Only was turned on elsewhere. Nothing was sent; your words are still in the box.';
 const LOST = 'Lost the connection to the reply. It may still be running.';
 const LOST_SEND = 'Lost the connection. The reply may still be running.';
@@ -84,6 +85,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** Counts the owner's own changes: a read begun before one is out of date. */
   const lockChanges = useRef(0);
   const reads = useRef({ begun: 0, taken: 0 });
+  /** The owner asked for Local Only here and no read has answered for it yet. */
+  const askedLocal = useRef(false);
+  const putting = useRef(false);
+  /** The last tightening was not the owner's doing here. */
+  const elsewhere = useRef(true);
   const choose = useCallback((next: Privacy) => {
     privacyRef.current = next;
     setPrivacy(next);
@@ -107,6 +113,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const controllerRef = useRef<AbortController | null>(null);
   /** Held by the call that is sending or queueing the draft, until it is taken. */
   const takingDraft = useRef<object | null>(null);
+  /** What the holder of the draft took from the box. */
+  const taken = useRef('');
+  /** More words were entered while those are on their way. */
+  const [holding, setHolding] = useState(false);
+  const release = (mine: object | null) => {
+    if (takingDraft.current !== mine) return;
+    takingDraft.current = null;
+    setHolding(false);
+  };
   /** New chat presses: a new chat has no id to tell one from the next. */
   const [visit, setVisit] = useState(0);
   const visits = useRef(0);
@@ -151,12 +166,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if (typeof lock.enabled !== 'boolean') throw new Error('lock');
       if (outdated()) return;
       reads.current.taken = read;
+      const own = askedLocal.current;
+      if (!putting.current) askedLocal.current = false;
       known(true);
       setLockSource(lock.source ?? null);
       if (!lock.enabled) setLockNote(null);
       else if (privacyRef.current === 'api_ok') {
         choose('local_only');
-        setLockNote(LOCKED_ELSEWHERE);
+        elsewhere.current = !own;
+        if (!own) setLockNote(LOCKED_ELSEWHERE);
       }
     } catch {
       if (outdated()) return;
@@ -168,9 +186,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** Before words leave. True when the lock has been turned on meanwhile. */
   const lockedMeanwhile = async () => {
     const was = privacyRef.current;
+    elsewhere.current = true;
     await readLock();
     const locked = was === 'api_ok' && privacyRef.current === 'local_only';
-    setLockNote(locked ? LOCK_STOPPED : null);
+    setLockNote(!locked ? null : elsewhere.current ? LOCK_STOPPED : LOCK_STOPPED_OWN);
     return locked;
   };
 
@@ -210,8 +229,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const was = privacyRef.current;
     // Stricter counts at once, also for a send made while the gateway answers.
     if (next === 'local_only') choose(next);
+    askedLocal.current = next === 'local_only';
+    putting.current = true;
     /** Says why, and shows what the gateway has. */
     const failed = async (why: string) => {
+      putting.current = false;
       setError(why);
       choose(was);
       await readLock();
@@ -221,6 +243,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       const data = await res.json().catch(() => ({}));
       if (mine !== lockChanges.current) return;
       if (res.status === 409) {
+        putting.current = askedLocal.current = false;
         choose('local_only');
         known(true);
         setLockSource(data.source ?? 'env');
@@ -231,6 +254,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         await failed(problemText(res.status, data, 'Could not change the privacy level.'));
         return;
       }
+      putting.current = askedLocal.current = false;
       // Reads begun meanwhile may hold the level from before.
       lockChanges.current += 1;
       choose(data.enabled ? 'local_only' : 'api_ok');
@@ -329,7 +353,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     controllerRef.current = null;
     runSessionRef.current = null;
     // A send that is dropped no longer holds the draft.
-    if (unsent.current && takingDraft.current === unsent.current) takingDraft.current = null;
+    if (unsent.current) release(unsent.current);
     unsent.current = null;
     setSending(false);
   };
@@ -566,22 +590,30 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       // Still unreadable: keep asking, also on the next Send.
       if (!list) setDoubt(open);
     }
+    // What is said about that chat is said only while it is open.
+    const here = activeRef.current === open.sid;
     if (list) {
       const seen = wasStored(list, open.text, open.after ?? 0);
       if (!seen) {
-        setError(null);
-        setKept(open.queued ? { sid: open.sid, message: 'The earlier try did not arrive.' } : null);
+        if (here) {
+          setError(null);
+          setKept(open.queued ? { sid: open.sid, message: 'The earlier try did not arrive.' } : null);
+        }
         return null;
       }
       if (open.after !== null) {
-        // The line below says it.
-        setKept(null);
-        setError('That message is already in the chat, so it was not sent again.');
+        if (here) {
+          // The line below says it.
+          setKept(null);
+          setError('That message is already in the chat, so it was not sent again.');
+        }
         return { keep: text === open.text ? '' : takeBack(typed, open.typed) };
       }
     }
-    setError(said);
-    setAsking(text);
+    if (here) {
+      setError(said);
+      setAsking(text);
+    }
     return { keep: typed };
   };
 
@@ -592,6 +624,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const putBack = (words: string) => setPrompt((draft) => giveBack(draft, words));
     // A second Enter must not take the same draft again.
     if (typed !== undefined && takingDraft.current) {
+      // The same words again (Enter twice) need no line.
+      if (typed !== taken.current) setHolding(true);
       if (override !== undefined) putBack(typed);
       return;
     }
@@ -614,17 +648,20 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     }
     setKept(null);
     const mine = {};
-    if (typed !== undefined) takingDraft.current = mine;
+    if (typed !== undefined) {
+      takingDraft.current = mine;
+      taken.current = typed;
+    }
     const held = await heldBack(text, typed ?? '');
     if (held) {
-      if (takingDraft.current === mine) takingDraft.current = null;
+      release(mine);
       // Slash input emptied the box before handing the words over.
       if (override !== undefined && held.keep) putBack(held.keep);
       return;
     }
     // The chat was left while the words were being checked: nothing is sent.
     if (activeRef.current !== chatId || visits.current !== visit) {
-      if (takingDraft.current === mine) takingDraft.current = null;
+      release(mine);
       if (override !== undefined && typed !== undefined) putBack(typed);
       return;
     }
@@ -697,11 +734,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       }
       if (override === undefined && typed !== undefined) {
         // Only what was sent: more may have been typed meanwhile.
-        setPrompt((draft) => (draft.startsWith(typed) ? draft.slice(typed.length).trimStart() : draft));
+        setPrompt((draft) => takeBack(draft, typed));
         cleared = true;
       }
       unsent.current = null;
-      if (takingDraft.current === mine) takingDraft.current = null;
+      release(mine);
       notLeft.current = null;
       posted = true;
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
@@ -766,7 +803,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     } finally {
       // Never taken by the gateway: cleared words go back.
       if (!posted && cleared && typed !== undefined) putBack(typed);
-      if (takingDraft.current === mine) takingDraft.current = null;
+      release(mine);
       if (controllerRef.current === controller) {
         controllerRef.current = null;
         runSessionRef.current = null;
@@ -797,6 +834,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     // The chat that was open at Enter, even if another one is open by now.
     const sid = chatId ?? runSessionRef.current;
     const stays = 'Your words are still in the box.';
+    if (takingDraft.current && typed !== taken.current) setHolding(true);
     if (!text || !sid || takingDraft.current) return `This could not be queued. ${stays}`;
     // A command is run, never sent to a model.
     if (parsed === undefined && text.startsWith('/')) {
@@ -813,6 +851,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setKept(null);
     const mine = {};
     takingDraft.current = mine;
+    taken.current = typed;
     try {
       // In both cases the screen already says why nothing was queued.
       if (await lockedMeanwhile()) return null;
@@ -821,12 +860,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if ('error' in target) return notQueued(target.error);
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
       if (problem) return notQueued(problem);
-      setPrompt((draft) => (draft.startsWith(typed) ? draft.slice(typed.length).trimStart() : draft));
+      setPrompt((draft) => takeBack(draft, typed));
       return null;
     } catch {
       return notQueued(UNREACHABLE);
     } finally {
-      if (takingDraft.current === mine) takingDraft.current = null;
+      release(mine);
     }
   };
 
@@ -992,6 +1031,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     streamingText,
     metrics,
     error,
+    closeError: () => setError(null),
+    holding,
     stop,
     queueDraft,
     queuePanel: chatQueue.panel,
