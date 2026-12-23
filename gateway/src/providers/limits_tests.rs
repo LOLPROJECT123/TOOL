@@ -146,6 +146,38 @@ fn every_path(tag: &str, base: &str) -> Vec<GenerationRequest> {
     ]
 }
 
+/// Without a stand-in, a test's request for a real service goes to a closed
+/// address on this computer. The addresses are checked before anything is
+/// sent.
+#[tokio::test]
+async fn a_model_without_a_stand_in_goes_to_a_closed_local_address() {
+    const MODEL: &str = "a-model-without-a-stand-in";
+    let req = request("claude", MODEL, None);
+    for real in [
+        "https://api.anthropic.com",
+        "https://generativelanguage.googleapis.com",
+        OPENAI_BASE,
+        OPENROUTER_BASE,
+        OPENCODE_BASE,
+        DEEPSEEK_BASE,
+        MINIMAX_BASE,
+        QWEN_BASE,
+        BEDROCK_BASE,
+        AZURE_FOUNDRY_BASE,
+        DATABRICKS_BASE,
+        "https://api.example.com/v1",
+    ] {
+        assert_eq!(remote_base(&req, real), NO_STAND_IN, "{real}");
+    }
+    for own in ["http://127.0.0.1:4321/v1", "http://[::1]:4321/v1", "http://localhost:4321/v1"] {
+        assert_eq!(remote_base(&req, own), own);
+    }
+    // A stand-in set elsewhere for the same name is not this test's.
+    std::thread::spawn(|| set_test_base_url(MODEL, Some("http://127.0.0.1:1".into()))).join().unwrap();
+    assert_eq!(remote_base(&req, OPENAI_BASE), NO_STAND_IN);
+    assert!(send(&req).await.is_err());
+}
+
 #[tokio::test]
 async fn a_redirect_is_not_followed_and_says_where_it_pointed() {
     for (i, status) in ["301 Moved Permanently", "302 Found", "303 See Other", "307 Temporary Redirect", "308 Permanent Redirect"]
