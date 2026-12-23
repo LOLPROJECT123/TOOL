@@ -649,6 +649,10 @@ export default function App() {
     }
   };
 
+  /** Take the sent words out of the box, keeping anything typed since. */
+  const removeSent = (sent: string) =>
+    setPrompt((draft) => (draft.startsWith(sent) ? draft.slice(sent.length).trimStart() : draft));
+
   // `typed` is what the composer held, when the words came from it.
   const sendMessage = async (
     overrideText?: string,
@@ -706,7 +710,7 @@ export default function App() {
         giveBack();
         return;
       }
-      if (!overrideText) setPrompt('');
+      if (!overrideText && typed !== undefined) removeSent(typed);
       // The draft is taken (slash input cleared the box already).
       if (takingDraft.current === mine) takingDraft.current = null;
       const lastSeq = events.reduce((n, e) => (e.session_id === sid ? Math.max(n, e.seq) : n), 0);
@@ -751,9 +755,9 @@ export default function App() {
           setStreamingText(null);
           return;
         }
-        // A 4xx is refused before the message is stored, except a spend
-        // refusal (402). Anything else may have been stored first.
-        const refused = res.status >= 400 && res.status < 500 && res.status !== 402;
+        // These are refused before the message is stored. After any other
+        // answer it may have been stored, so the chat is read first.
+        const refused = [400, 401, 403, 404, 409, 413].includes(res.status);
         await failed(errData.error || `Failed to stream message (${res.status})`, refused);
         return;
       }
@@ -803,15 +807,19 @@ export default function App() {
     },
   });
 
-  /** Send the draft while a reply is being written. */
-  const queueDraft = async (mode: SendMode) => {
-    const text = prompt.trim();
+  /**
+   * Send the draft while a reply is being written. `parsed` is what the
+   * command parser read the draft as. False: not queued, the words stay.
+   */
+  const queueDraft = async (mode: SendMode, parsed?: string): Promise<boolean> => {
+    const typed = prompt;
+    const text = parsed ?? typed.trim();
     const sid = runSessionRef.current ?? activeSessionId;
-    if (!text || !sid || takingDraft.current) return;
+    if (!text || !sid || takingDraft.current) return false;
     // A command is run, never sent to a model.
-    if (text.startsWith('/')) {
-      void slash.submit();
-      return;
+    if (parsed === undefined && text.startsWith('/')) {
+      void slash.submit(mode);
+      return false;
     }
     setChatError(null);
     const mine = {};
@@ -820,11 +828,12 @@ export default function App() {
       const target = await modelForSend(sid);
       if ('error' in target) {
         setChatError(target.error);
-        return;
+        return false;
       }
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
       if (problem) setChatError(problem);
-      else setPrompt((draft) => (draft.trim() === text ? '' : draft));
+      else removeSent(typed);
+      return !problem;
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
     }
@@ -912,6 +921,7 @@ export default function App() {
     running: sending,
     // Slash input hands over composer words (`//x`, a path), so they can be put back.
     send: (text?: string) => sendMessage(text, undefined, prompt),
+    queue: (text, mode) => queueDraft(mode, text),
     actions: {
       new: handleNewChat,
       sessions: () => {

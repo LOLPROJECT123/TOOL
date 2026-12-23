@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { SendMode } from './ChatQueue';
 
 // Slash commands (#110). The gateway owns the list and decides whether text
 // is a message, a command or unknown; only a message is ever sent to a model.
@@ -50,6 +51,8 @@ interface Options {
   running: boolean;
   /** The composer's normal send: no argument sends the draft. */
   send: (text?: string) => void;
+  /** Queue the parser's text while a reply is being written. False or absent: not queued. */
+  queue?: (text: string, mode: SendMode) => Promise<boolean>;
   actions: SlashActions;
 }
 
@@ -64,6 +67,14 @@ const ownCommand = (o: { name: string; help: string }): Command => ({
   reason: null,
   yours: true,
 });
+
+/** Short enough to repeat in a one-line notice; longer is only counted. */
+const addedNote = (added: string) => {
+  if (!added) return '';
+  if (added.length <= 80) return ` Added at the end: ${added}`;
+  const words = added.split(/\s+/).filter(Boolean).length;
+  return ` Added ${words.toLocaleString()} ${words === 1 ? 'word' : 'words'} at the end.`;
+};
 
 /** The command word being typed, or null when the text isn't one. */
 const typedWord = (text: string) => /^\/([^\s/\\]*)$/.exec(text)?.[1]?.toLowerCase() ?? null;
@@ -101,7 +112,7 @@ function matchEntries(word: string, commands: Command[], skills: Skill[]): { ent
   return { entries: [...starts, ...others], preselect: starts.length > 0 ? 0 : -1 };
 }
 
-export function useSlashCommands({ text, setText, sessionId, running, send, actions }: Options) {
+export function useSlashCommands({ text, setText, sessionId, running, send, queue, actions }: Options) {
   const [commands, setCommands] = useState<Command[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [picked, setPicked] = useState<{ word: string; label: string } | null>(null);
@@ -193,10 +204,11 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
   const undoFill = (typed: string) => {
     setNotice(null);
     setText(typed);
-    document.getElementById('chat-composer')?.focus();
+    // Desktop and phone composers both carry this attribute.
+    document.querySelector<HTMLTextAreaElement>('textarea[aria-autocomplete="list"]')?.focus();
   };
 
-  const submit = async () => {
+  const submit = async (mode: SendMode = 'queue') => {
     if (!text.trim().startsWith('/')) {
       send();
       return;
@@ -215,8 +227,12 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
       if (!res.ok) throw new Error(data.error);
       if (textRef.current !== asked) return;
       if (data.kind === 'text') {
-        // While a reply is being written the draft stays, as for any message.
-        if (running) return;
+        if (running) {
+          if (!(await queue?.(data.text, mode))) {
+            fail('A reply is being written and this could not be queued. Your words are still in the box.');
+          }
+          return;
+        }
         setText('');
         send(data.text);
       } else if (data.kind === 'own') {
@@ -226,7 +242,7 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
         }
         // Only into the box: the owner reads it and sends it.
         const missing = data.missing?.length ? ` No words for ${data.missing.join(', ')}, so left empty.` : '';
-        const added = data.added ? ` Added at the end: ${data.added}` : '';
+        const added = addedNote(data.added ?? '');
         setNotice({
           for: data.text,
           message: `Filled in your command /${data.name}. Nothing is sent yet.${missing}${added}`,
@@ -250,7 +266,12 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
   /** True when the key belongs to the menu (or to text being composed). */
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return true;
-    if (notice?.undo !== undefined && notice.for === text && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'z') {
+    // A held Enter does nothing more, so a text just filled in is not sent unread.
+    if (e.key === 'Enter' && !e.shiftKey && e.repeat) {
+      e.preventDefault();
+      return true;
+    }
+    if (notice?.undo !== undefined && notice.for === text && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       undoFill(notice.undo);
       return true;

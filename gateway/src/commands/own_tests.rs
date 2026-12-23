@@ -199,6 +199,45 @@ async fn hidden_and_direction_changing_characters_are_refused_with_their_place()
 }
 
 #[tokio::test]
+async fn ordinary_emoji_are_saved_and_other_invisible_characters_are_not() {
+    let e = env();
+    let ok = [
+        "I \u{2764}\u{fe0f} it", "\u{26a0}\u{fe0f}", "👨\u{200d}👩\u{200d}👧", "👩🏽\u{200d}💻",
+        "\u{2764}\u{fe0f}\u{200d}🔥", "🏳\u{fe0f}\u{200d}🌈", "🤷\u{200d}\u{2642}\u{fe0f}", "🇩🇪 👍🏽",
+        "1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} *\u{fe0f}\u{20e3}",
+    ];
+    for (n, text) in ok.iter().enumerate() {
+        let (st, body) = save(&e, &format!("ok{n}"), text).await;
+        assert_eq!(st, StatusCode::OK, "{text}: {body}");
+    }
+    let bad = [
+        "a\u{fe0f}", "1\u{fe0f}", "\u{2764}\u{fe0f}\u{fe0f}", "😀\u{200d}\u{200d}😀", "😀\u{200d}a", "a\u{200d}😀",
+        "😀\u{fe0e}", "😀\u{fe00}", "😀\u{e0100}", "😀\u{202e}", "\u{fe0f}", "\u{200d}", "😀\u{200b}",
+        "🏴\u{e0067}\u{e0062}\u{e007f}", "a\u{200d}b",
+    ];
+    for text in bad {
+        let (st, body) = save(&e, "bad", text).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{text:?}: {body}");
+    }
+    for text in ["می\u{200c}خواهم", "क्\u{200d}ष"] {
+        let (st, body) = save(&e, "bad", text).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("can't be saved yet") && !error.contains("Remove"), "{error}");
+    }
+}
+
+#[test]
+fn a_file_starting_with_a_rule_keeps_all_its_text() {
+    for file in ["---\nintro\n---\nrest", "---\n---\nrest", "---\nNote: read this\n---\nrest", "---\nname: x\nand prose\n---\ny"] {
+        let got = from_markdown(file);
+        assert_eq!((got.body.as_str(), got.name.as_str()), (file, ""), "{file:?}");
+    }
+    let got = from_markdown("---\ndescription: d\nallowed-tools:\n  - Bash\n---\ny");
+    assert_eq!((got.description.as_str(), got.body.as_str()), ("d", "y"));
+}
+
+#[tokio::test]
 async fn only_the_owner_reaches_any_route() {
     let e = env();
     insert(&e, "one", "mine", "secret words");

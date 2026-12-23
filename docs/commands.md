@@ -80,10 +80,14 @@ and Undo (or Ctrl+Z / Cmd+Z) brings back what you typed.
   name shows "Name taken" until you rename it.
 - At most 100 commands, 16 KB of text each, 200 characters of description, and
   256 KB after filling in. Hidden and direction-changing characters are
-  refused (this includes some emoji joiners and variation marks).
+  refused. Ordinary emoji are fine. Flags spelled with tag characters, and
+  text that needs a joiner between letters (as some Persian and Hindi does),
+  can't be saved yet.
 - Import reads one Markdown file you pick and shows it; it is saved only when
-  you press Save. Export downloads a Markdown file. Files in the workspace are
-  never loaded by themselves.
+  you press Save. A top block between `---` lines is read as settings only if
+  it has a name or description; otherwise it is part of the text. Export
+  downloads a Markdown file. Files in the workspace are never loaded by
+  themselves.
 
 ```
 ---

@@ -98,15 +98,48 @@ fn check_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Symbols and pictures that emoji are made of, skin tones included.
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2300..=0x23FF | 0x2B00..=0x2BFF | 0x2190..=0x21FF
+        | 0x25A0..=0x25FF | 0x2934 | 0x2935 | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0xA9 | 0xAE | 0x203C | 0x2049 | 0x2122 | 0x2139)
+}
+
+/// The two invisible characters ordinary emoji are written with: U+FE0F after
+/// an emoji or inside a keycap, and U+200D between two emoji.
+fn part_of_emoji(all: &[char], i: usize) -> bool {
+    let back = |n: usize| i.checked_sub(n).map(|k| all[k]);
+    let next = all.get(i + 1).copied();
+    match all[i] {
+        '\u{FE0F}' => {
+            back(1).is_some_and(is_emoji)
+                || (back(1).is_some_and(|c| c.is_ascii_digit() || c == '#' || c == '*') && next == Some('\u{20E3}'))
+        }
+        '\u{200D}' => {
+            let before = if back(1) == Some('\u{FE0F}') { back(2) } else { back(1) };
+            before.is_some_and(is_emoji) && next.is_some_and(is_emoji)
+        }
+        _ => false,
+    }
+}
+
 /// Says where the first hidden or direction-changing character is.
 fn check_hidden(what: &str, text: &str, lines: bool) -> std::result::Result<(), String> {
+    let all: Vec<char> = text.chars().collect();
     let (mut line, mut column) = (1, 0);
-    for c in text.chars() {
+    for (i, &c) in all.iter().enumerate() {
         column += 1;
-        if is_hidden_char(c) || (!lines && matches!(c, '\n' | '\t')) {
+        if (is_hidden_char(c) && !part_of_emoji(&all, i)) || (!lines && matches!(c, '\n' | '\t')) {
+            let code = c as u32;
+            // A joiner inside a word of another script is ordinary writing.
+            let in_writing = |n: Option<&char>| n.is_some_and(|c| !c.is_ascii() && !is_emoji(*c) && !is_hidden_char(*c));
+            let before = i.checked_sub(1).and_then(|k| all.get(k));
+            if matches!(c, '\u{200C}' | '\u{200D}') && (in_writing(before) || in_writing(all.get(i + 1))) {
+                return Err(format!(
+                    "The {what} has a joiner (U+{code:04X}) at line {line}, character {column}. Some writing, such as Persian or Hindi, needs it, and text that uses it can't be saved yet."
+                ));
+            }
             return Err(format!(
-                "The {what} has a hidden, control or direction-changing character (U+{:04X}) at line {line}, character {column}. Remove it to save.",
-                c as u32
+                "The {what} has a hidden, control or direction-changing character (U+{code:04X}) at line {line}, character {column}. Remove it to save."
             ));
         }
         if c == '\n' {
@@ -391,6 +424,27 @@ pub struct Imported {
     pub ignored: Vec<String>,
 }
 
+/// Every line reads as a setting (or continues one), and one of them is the
+/// name or the description.
+fn is_header(head: &str) -> bool {
+    let key = |line: &str| {
+        line.split_once(':').map(|(k, _)| k).filter(|k| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }).map(str::to_string)
+    };
+    let mut named = false;
+    for line in head.lines() {
+        if line.trim().is_empty() || line.starts_with([' ', '\t', '-', '#']) {
+            continue;
+        }
+        match key(line) {
+            Some(k) => named |= k == "name" || k == "description",
+            None => return false,
+        }
+    }
+    named
+}
+
 pub fn from_markdown(file: &str) -> Imported {
     let text = file.strip_prefix('\u{feff}').unwrap_or(file).replace("\r\n", "\n");
     let mut out = Imported { name: String::new(), description: String::new(), body: String::new(), ignored: Vec::new() };
@@ -404,6 +458,8 @@ pub fn from_markdown(file: &str) -> Imported {
         }
         None
     });
+    // A file may also just start with a `---` rule: then all of it is text.
+    let header = header.filter(|(head, _)| is_header(head));
     let Some((head, body)) = header else {
         out.body = text;
         return out;

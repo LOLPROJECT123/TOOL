@@ -47,6 +47,9 @@ export const OwnCommandsCard: React.FC = () => {
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
+  const newRef = useRef<HTMLButtonElement>(null);
+  /** Set after a save, so focus stays in the card when the form goes away. */
+  const refocus = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const editing = draft !== null;
 
@@ -62,6 +65,12 @@ export const OwnCommandsCard: React.FC = () => {
   useEffect(() => {
     if (editing) nameRef.current?.focus();
   }, [editing]);
+  useEffect(() => {
+    if (!editing && !busy && refocus.current) {
+      refocus.current = false;
+      newRef.current?.focus();
+    }
+  }, [editing, busy]);
 
   const run = async (work: () => Promise<void>) => {
     setError('');
@@ -80,6 +89,7 @@ export const OwnCommandsCard: React.FC = () => {
     run(async () => {
       const url = d.id ? `/api/commands/own/${encodeURIComponent(d.id)}` : '/api/commands/own';
       await api(url, json(d.id ? 'PUT' : 'POST', d));
+      refocus.current = true;
       setDraft(null);
       setStatus(`Saved /${d.name.trim()}.`);
       await reload();
@@ -211,6 +221,7 @@ export const OwnCommandsCard: React.FC = () => {
       ) : (
         <div className="control-group">
           <button
+            ref={newRef}
             className="btn sm"
             disabled={busy}
             onClick={() => {
