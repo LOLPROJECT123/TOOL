@@ -18,6 +18,13 @@ export const beginsWith = (text: string, words: string): boolean => {
 export const takeBack = (draft: string, words: string): string =>
   beginsWith(draft, words) ? draft.slice(words.length).trimStart() : draft;
 
+/**
+ * Removes the words a send or a queue has just taken from the box. The page
+ * knows exactly what it took, so it goes even with more typed straight behind.
+ */
+export const cutTaken = (draft: string, words: string): string =>
+  draft.startsWith(words) ? draft.slice(words.length).trimStart() : draft;
+
 /** True when a message from the owner newer than `after` holds these words. */
 export const wasStored = (
   events: { seq: number; actor_kind: string; payload?: { text?: string } }[],

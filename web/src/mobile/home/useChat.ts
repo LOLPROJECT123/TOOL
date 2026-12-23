@@ -7,7 +7,7 @@ import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
-import { beginsWith, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
+import { beginsWith, cutTaken, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
 // The chat on the phone. The rules for sending, queueing, stopping, picking a
 // reply up again and giving words back are those of App.tsx.
@@ -739,7 +739,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       }
       if (override === undefined && typed !== undefined) {
         // Only what was sent: more may have been typed meanwhile.
-        setPrompt((draft) => takeBack(draft, typed));
+        setPrompt((draft) => cutTaken(draft, typed));
         cleared = true;
       }
       unsent.current = null;
@@ -865,7 +865,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if ('error' in target) return notQueued(target.error);
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
       if (problem) return notQueued(problem);
-      setPrompt((draft) => takeBack(draft, typed));
+      setPrompt((draft) => cutTaken(draft, typed));
       return null;
     } catch {
       return notQueued(UNREACHABLE);
