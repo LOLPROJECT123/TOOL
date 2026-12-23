@@ -335,7 +335,7 @@ async fn a_refusal_in_any_shape_is_an_error_without_the_text() {
 
 #[tokio::test]
 async fn a_providers_words_are_shown_without_hidden_characters() {
-    let detail = json!({ "type": "refusal", "category": "cy\nber\u{200b}", "explanation": "one\ntwo\tthree\u{202e}four\u{200b}five\u{e0041}" });
+    let detail = json!({ "type": "refusal", "category": "cy\nber\u{200b}", "explanation": "one\ntwo\tthree\u{202e}four\u{200b}five\u{e0041}\u{2028}\u{2029}" });
     let reply = claude(None, json!([]), "refusal", detail, usage());
     let (out, _) = run("claude", "claude-sonnet-5-5-hidden", reply).await;
     let d = declined(out);
@@ -517,6 +517,77 @@ async fn a_dated_name_keeps_the_owners_price_and_a_sibling_model_does_not() {
     let got = priced(&e, "claude-opus-5", "claude-opus-5-5").await;
     assert_eq!((got.1.as_str(), got.2.as_str()), ("price_row_other_model_unconfirmed", "unconfirmed"));
     assert!(got.3 >= got.4 && got.4 == got.0, "{got:?}");
+}
+
+/// Reserves for `asked` on the price table as it is, settles as answered by
+/// `answered`, and gives the cost source, ledger status, cost and reservation.
+fn settled_as(db: &Database, asked: &str, answered: &str) -> (String, String, f64, f64) {
+    set_test_base_url(asked, None);
+    let req = GenerationRequest {
+        provider: "claude".into(),
+        model_id: asked.into(),
+        endpoint: None,
+        privacy_class: "api_ok".into(),
+        explanation_level: "Standard".into(),
+        messages: vec![ChatMessage { role: "user".into(), content: "hello".into() }],
+        temperature: 0.0,
+        max_tokens: 64,
+        context_limit: 8192,
+    };
+    let permit = reserve(db, &req);
+    let mut metrics: crate::providers::GenerationMetrics = serde_json::from_value(json!({
+        "input_tokens": 400, "output_tokens": 7, "cached_tokens": 0, "ttft_ms": 0.0, "cold_load_ms": 0.0, "tok_per_sec": 0.0,
+        "cache_hit_rate": 0.0, "context_used": 407, "context_limit": 8192, "est_cost_usd": 0.0, "cost_source": "estimated",
+        "residency": "Third-party API", "warm_start": true, "usage_reported": true, "model_answered": answered
+    }))
+    .unwrap();
+    let cost = permit.settle(&mut metrics);
+    let (status, reserved) = db
+        .with_conn(|c| {
+            Ok(c.query_row("SELECT status, reserved_usd FROM spend_ledger ORDER BY rowid DESC LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .unwrap();
+    (metrics.cost_source, status, cost, reserved)
+}
+
+#[test]
+fn a_dated_answer_settles_on_the_built_in_rows() {
+    let e = env();
+    let settles = |asked: &str, answered: &str| {
+        let got = settled_as(&e.db, asked, answered);
+        assert_eq!((got.0.as_str(), got.1.as_str()), ("price_row", "settled"), "{asked} answered as {answered}: {got:?}");
+        assert!(got.2 > 0.0 && got.2 < got.3, "{asked}: {got:?}");
+    };
+    // Built-in rows shorter than the model's name.
+    settles("claude-sonnet-4-5", "claude-sonnet-4-5-20250929");
+    settles("claude-opus-4-1", "claude-opus-4-1-20250805");
+    settles("claude-sonnet-4-5-20250929", "claude-sonnet-4-5");
+    settles("claude-sonnet-4-5", "claude-sonnet-4-5-2025-09-29");
+    settles("claude-sonnet-4-5", "claude-sonnet-4-5-latest");
+    // Every Claude name TOOL offers: the built-in rows and the chat's model.
+    let mut names: Vec<String> = crate::spend::prices::seed_rows()
+        .into_iter()
+        .filter(|r| r.provider == "claude")
+        .map(|r| r.model_pattern)
+        .collect();
+    assert!(names.len() > 10, "{names:?}");
+    names.push("claude-sonnet-4-20250514".into());
+    for name in &names {
+        let short = name.strip_suffix("-20250514").unwrap_or(name);
+        settles(short, &format!("{short}-20250514"));
+    }
+    // Other models, not dates.
+    e.db.with_conn(|c| Ok(c.execute("DELETE FROM model_prices WHERE model_pattern = 'claude-opus-5-5'", [])?)).unwrap();
+    for (asked, answered) in [("claude-opus-5", "claude-opus-5-5"), ("claude-sonnet-4-5", "claude-sonnet-4-5-mini")] {
+        let got = settled_as(&e.db, asked, answered);
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str()),
+            ("price_row_other_model_unconfirmed", "unconfirmed"),
+            "{asked} answered as {answered}: {got:?}"
+        );
+    }
 }
 
 // ---- the chat ----

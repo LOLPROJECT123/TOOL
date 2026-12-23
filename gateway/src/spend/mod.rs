@@ -582,10 +582,16 @@ impl Permit {
             .with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now()))
             .ok()?
             .ok()?;
-        // A dated name of the reserved model stays on the reserved row (an
-        // owner's exact price), unless a longer row is on file for it.
+        // A dated name of the asked model, or of the reserved row (an owner's
+        // exact price), stays on the reserved row unless a longer row is that
+        // model's own. The built-in rows are often shorter than a model name,
+        // and a date can begin like a longer row (`claude-fable-5-2025…`
+        // starts with `claude-fable-5-2`).
+        let asked = prices::normalize(&self.model);
+        let same = |p: &str| dated_form(&name, &asked) || dated_form(&asked, &name) || names_model(&name, p);
         let reserved = self.price.as_ref().map(|p| p.model_pattern.as_str());
-        if reserved.is_some_and(|p| row.model_pattern.len() <= p.len() && names_model(&name, p)) {
+        let longer_own = |p: &str| row.model_pattern.len() > p.len() && names_model(&name, &row.model_pattern);
+        if reserved.is_some_and(|p| !longer_own(p) && same(p)) {
             return None;
         }
         let own = names_model(&name, &row.model_pattern);
@@ -713,6 +719,14 @@ impl Drop for Permit {
         };
         let _ = db.with_conn(|c| Ok(c.execute(sql, params![self.id])?));
     }
+}
+
+/// Whether `long` is `short` with only a date (`-YYYYMMDD`, `-YYYY-MM-DD`) or
+/// `-latest` added. `-5` or `-mini` name another model. Both are normalised.
+fn dated_form(long: &str, short: &str) -> bool {
+    let Some(rest) = long.strip_prefix(short).and_then(|r| r.strip_prefix('-')) else { return false };
+    let shape: String = rest.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+    matches!(shape.as_str(), "latest" | "00000000" | "0000-00-00")
 }
 
 /// Whether `name` is the model a price row's `pattern` names: the pattern

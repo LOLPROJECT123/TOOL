@@ -123,17 +123,17 @@ fn provider_title(provider: &str) -> &str {
     }
 }
 
-/// A refusal category as it may be stored: unknown values are fine, but only
-/// short plain labels.
 /// A provider's words as shown: line breaks and tabs become spaces, and
 /// characters that do not show but change what is read are dropped.
 fn shown_plain(raw: &str) -> String {
     raw.chars()
         .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
-        .filter(|c| !crate::pr_feedback::classify::is_hidden(*c))
+        .filter(|c| !matches!(c, '\u{2028}' | '\u{2029}') && !crate::pr_feedback::classify::is_hidden(*c))
         .collect()
 }
 
+/// A refusal category as it may be stored: unknown values are fine, but only
+/// short plain labels.
 fn clean_category(raw: &str) -> Option<String> {
     let (s, _) = crate::egress::redact_secrets_and_pii(raw);
     let s: String = s
