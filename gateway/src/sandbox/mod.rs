@@ -1,6 +1,8 @@
 pub mod device_probe;
 pub mod git_guard;
 pub mod lifecycle;
+#[cfg(target_os = "windows")]
+mod git_hooks_hold;
 
 use crate::db::{ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
@@ -919,6 +921,7 @@ mod win_job {
     type Handle = *mut c_void;
     type Bool = i32;
 
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: u32 = 1;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
@@ -973,6 +976,13 @@ mod win_job {
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: Bool, dw_process_id: u32) -> Handle;
         fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
         fn TerminateJobObject(h_job: Handle, exit_code: u32) -> Bool;
+        fn QueryInformationJobObject(
+            h_job: Handle,
+            job_object_info_class: u32,
+            lp_job_object_info: *mut c_void,
+            cb_job_object_info_length: u32,
+            lp_return_length: *mut u32,
+        ) -> Bool;
         fn CloseHandle(h_object: Handle) -> Bool;
     }
 
@@ -1024,6 +1034,24 @@ mod win_job {
         /// started). True if Windows accepted the request.
         pub fn terminate(&self) -> bool {
             unsafe { TerminateJobObject(self.handle, 1) != 0 }
+        }
+
+        /// How many processes the job has, by its own accounting. None when
+        /// Windows does not say.
+        pub fn active_processes(&self) -> Option<u32> {
+            // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: four 64-bit times, then
+            // page faults, total, active and terminated process counts.
+            let mut info = [0u64; 6];
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                    info.as_mut_ptr() as *mut c_void,
+                    std::mem::size_of_val(&info) as u32,
+                    ptr::null_mut(),
+                )
+            };
+            (ok != 0).then(|| info[5] as u32)
         }
     }
 
@@ -1851,6 +1879,12 @@ pub(crate) fn launch_in_appcontainer_opts(
     if let Ok(v) = std::env::var("LOCALAPPDATA") {
         env.push(("LOCALAPPDATA".into(), v));
     }
+    // Hook installers that honor this do nothing, unless the caller sets it.
+    for (name, value) in git_map::HOOK_INSTALLER_ENV {
+        if !opts.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            env.push((name.into(), value.into()));
+        }
+    }
     // Caller variables (validated above: no reserved or secret names).
     env.extend(opts.env.iter().cloned());
     let in_user_profile = user_profile_dir().map(|u| program.starts_with(&u)).unwrap_or(false);
@@ -1865,10 +1899,15 @@ pub(crate) fn launch_in_appcontainer_opts(
     // timeouts and panics, drops `scope`, which removes the workspace ACE and
     // deletes the profile.
     let extra: Vec<PathBuf> = home.iter().cloned().collect();
+    // The repository's git folders stay read-only while the command runs.
+    git_hooks_hold::clean_up_left_overs(journal_dir);
+    let git_settings = git_map::scan(&ws).map_err(|e| git_map::refused(&e))?;
     let mut scope = match RunScope::begin_with(journal_dir, profile, &ws, &extra) {
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
+    let private: Vec<PathBuf> = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
+    git_hooks_hold::hold(&mut scope, &git_settings, write, &private)?;
     if let Err(e) = scope.grant(write) {
         return refuse(e);
     }
@@ -1891,6 +1930,14 @@ pub(crate) fn launch_in_appcontainer_opts(
     if in_user_profile && out.exit_code != Some(0) {
         out.stderr.extend_from_slice(format!("\n{}", user_folder_note()).as_bytes());
     }
+    // In front of the command's own output, so no later cut drops them, but
+    // after the note about processes that have not ended.
+    let notes: String = git_settings.note_for_output(&out.stdout, &out.stderr).map(|n| format!("{}\n", n)).unwrap_or_default();
+    let at = match out.not_ended {
+        true => out.stderr.iter().position(|&b| b == b'\n').map_or(out.stderr.len(), |i| i + 1),
+        false => 0,
+    };
+    out.stderr.splice(at..at, notes.into_bytes());
     Ok(LaunchOutput {
         exit_code: out.exit_code,
         stdout: out.stdout,

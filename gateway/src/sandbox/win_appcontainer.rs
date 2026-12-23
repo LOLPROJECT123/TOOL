@@ -27,6 +27,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::OutputTail;
@@ -291,7 +292,7 @@ impl Drop for AclLock {
     }
 }
 
-fn acl_lock() -> Result<AclLock, String> {
+pub(super) fn acl_lock() -> Result<AclLock, String> {
     let name = wide_str(ACL_MUTEX_NAME);
     let h = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
     if h.is_null() {
@@ -329,9 +330,118 @@ pub fn is_run_name(name: &str) -> bool {
 pub struct AppContainer {
     name: String,
     sid: Psid,
+    /// Jobs of this container that were told to end and still report a
+    /// process. Its permissions stay while this is not empty.
+    unfinished: Mutex<Vec<Arc<RunJob>>>,
+    #[cfg(test)]
+    pub(crate) end_test: EndTest,
 }
 
 unsafe impl Send for AppContainer {}
+
+/// How long `run` waits for a job to have no process left before it returns
+/// an error and leaves the run's permissions in place.
+const END_LIMIT: Duration = Duration::from_secs(30);
+
+/// Added to a command's error output when `ConfinedOutput::not_ended`.
+pub(super) const NOT_ENDED_NOTE: &str = "TOOL could not confirm that every process of this command has ended. Its permissions stay as they are until they have.\n";
+
+/// Runs started in this workspace report a process left while the flag is
+/// set, for tests that go through the launcher.
+#[cfg(test)]
+pub(crate) static BUSY_WORKSPACE: Mutex<Option<(PathBuf, Arc<AtomicBool>)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_controls(mut container: AppContainer, ws: &Path) -> AppContainer {
+    if let Some((busy_ws, busy)) = &*BUSY_WORKSPACE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if busy_ws == ws {
+            container.end_test.busy = busy.clone();
+            container.end_test.limit_ms.store(300, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    container
+}
+
+/// Test controls for the wait at the end of a run.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct EndTest {
+    /// While set, every job reports one process.
+    pub busy: Arc<AtomicBool>,
+    /// Replaces `END_LIMIT` when not zero.
+    pub limit_ms: std::sync::atomic::AtomicU64,
+    /// The job of the last run, kept open so a test can read its count.
+    pub last: Mutex<Option<Arc<RunJob>>>,
+}
+
+/// The job object of one run.
+pub(crate) struct RunJob {
+    job: super::win_job::JobGuard,
+    #[cfg(test)]
+    busy: Arc<AtomicBool>,
+}
+
+impl RunJob {
+    /// The job's own count of its processes.
+    pub(crate) fn processes(&self) -> Option<u32> {
+        #[cfg(test)]
+        if self.busy.load(Ordering::SeqCst) {
+            return Some(1);
+        }
+        self.job.active_processes()
+    }
+
+    /// End everything in the job and wait up to `limit`. True only when the
+    /// job reports no process.
+    fn end(&self, limit: Duration) -> bool {
+        self.job.terminate();
+        let started = std::time::Instant::now();
+        loop {
+            if self.processes() == Some(0) {
+                return true;
+            }
+            if started.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Ends the job on every way out of `run_inner`, early returns included.
+struct EndOnExit<'a> {
+    container: &'a AppContainer,
+    job: Option<Arc<RunJob>>,
+}
+
+impl EndOnExit<'_> {
+    /// True when no process of the job is left. Otherwise the job is kept in
+    /// the container's unfinished list.
+    fn end(&mut self) -> bool {
+        let Some(job) = self.job.take() else { return true };
+        #[allow(unused_mut)]
+        let mut limit = END_LIMIT;
+        #[cfg(test)]
+        {
+            let ms = self.container.end_test.limit_ms.load(Ordering::SeqCst);
+            if ms != 0 {
+                limit = Duration::from_millis(ms);
+            }
+            *self.container.end_test.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
+        }
+        if job.end(limit) {
+            return true;
+        }
+        self.container.unfinished.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+        false
+    }
+}
+
+impl Drop for EndOnExit<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
 
 /// The security descriptor and DACL of a file or folder.
 struct Dacl {
@@ -435,6 +545,24 @@ unsafe fn from_wide_ptr(p: *const u16) -> String {
 }
 
 impl AppContainer {
+    fn new(name: String, sid: Psid) -> Self {
+        Self {
+            name,
+            sid,
+            unfinished: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            end_test: EndTest::default(),
+        }
+    }
+
+    /// True when no job of this container has a process left. Ends again any
+    /// that still do.
+    pub fn all_ended(&self) -> bool {
+        let mut jobs = self.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.retain(|j| !j.end(Duration::ZERO));
+        jobs.is_empty()
+    }
+
     /// Create a new profile. An existing profile with the same name is
     /// refused rather than reused: run names are random, so an existing one
     /// was not created by this run and must not be borrowed.
@@ -456,7 +584,7 @@ impl AppContainer {
         if hr != 0 || sid.is_null() {
             return Err(format!("Could not create AppContainer profile '{}' (HRESULT 0x{:08X}).", name, hr as u32));
         }
-        Ok(Self { name: name.to_string(), sid })
+        Ok(Self::new(name.to_string(), sid))
     }
 
     /// The SID Windows derives from a profile name. Works whether or not
@@ -468,7 +596,7 @@ impl AppContainer {
         if hr != 0 || sid.is_null() {
             return Err(format!("Could not derive the SID of AppContainer '{}' (HRESULT 0x{:08X}).", name, hr as u32));
         }
-        Ok(Self { name: name.to_string(), sid })
+        Ok(Self::new(name.to_string(), sid))
     }
 
     pub fn name(&self) -> &str {
@@ -583,12 +711,21 @@ impl AppContainer {
     /// Ok(n): n items were changed and nothing for this SID remains.
     /// Err: something could not be read or changed, or an entry remains.
     pub fn remove_from_tree(&self, root: &Path) -> Result<usize, String> {
+        self.remove_from_tree_except(root, &|_| false)
+    }
+
+    /// `remove_from_tree`, leaving the folders `skip` names as they are, with
+    /// what is in them: they are restored from their own record.
+    pub(super) fn remove_from_tree_except(&self, root: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<usize, String> {
         let _lock = acl_lock()?;
         let mut changed = 0usize;
         let mut errors: Vec<String> = Vec::new();
         let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
         while let Some(p) = queue.pop_front() {
             let Some(is_dir) = plain_item(&p) else { continue };
+            if skip(&p) {
+                continue;
+            }
             match read_dacl(&p) {
                 Ok(d) => {
                     if unsafe { dacl_has_sid(d.dacl, self.sid) } {
@@ -608,7 +745,7 @@ impl AppContainer {
                 }
             }
         }
-        let left = self.items_with_sid(root);
+        let left = self.items_with_sid_except(root, skip);
         if !left.is_empty() {
             errors.push(format!(
                 "{} item(s) still carry an entry for this sandbox run, first: {}",
@@ -626,10 +763,17 @@ impl AppContainer {
     /// Every item under `root` (root included, reparse points skipped) whose
     /// DACL has an ACE for this SID, or that could not be checked.
     pub fn items_with_sid(&self, root: &Path) -> Vec<PathBuf> {
+        self.items_with_sid_except(root, &|_| false)
+    }
+
+    fn items_with_sid_except(&self, root: &Path, skip: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(p) = stack.pop() {
             let Some(is_dir) = plain_item(&p) else { continue };
+            if skip(&p) {
+                continue;
+            }
             match read_dacl(&p) {
                 Ok(d) if unsafe { dacl_has_sid(d.dacl, self.sid) } => out.push(p.clone()),
                 Ok(_) | Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_PATH_NOT_FOUND) => {}
@@ -874,8 +1018,17 @@ impl AppContainer {
             Some(j) if j.assign_pid(pi.dw_process_id) => j,
             _ => {
                 TerminateProcess(process.0, 1);
+                WaitForSingleObject(process.0, END_LIMIT.as_millis() as u32);
                 return Err("Could not place the sandboxed process in its job object; it was killed before running.".into());
             }
+        };
+        let mut running = EndOnExit {
+            container: self,
+            job: Some(Arc::new(RunJob {
+                job,
+                #[cfg(test)]
+                busy: self.end_test.busy.clone(),
+            })),
         };
 
         let out_file = std::fs::File::from_raw_handle(out_r.take());
@@ -912,7 +1065,9 @@ impl AppContainer {
                 continue;
             }
             // End the whole job: the command and everything it started.
-            job.terminate();
+            if let Some(j) = &running.job {
+                j.job.terminate();
+            }
             TerminateProcess(process.0, 1);
             WaitForSingleObject(process.0, 5_000);
             break;
@@ -924,13 +1079,27 @@ impl AppContainer {
             None
         };
         drop(process);
-        // Grandchildren could still hold the pipes open. Closing the job
-        // (kill-on-close) ends every process left in it, so the readers see
-        // EOF. Nothing started by a sandboxed command outlives it.
-        drop(job);
-        let _ = out_t.join();
-        let _ = err_t.join();
-        Ok(ConfinedOutput { exit_code, stdout: tail.stdout_bytes(), stderr: tail.stderr_bytes(), timed_out, cancelled })
+        // Grandchildren could still be running and holding the pipes open.
+        // End the job and wait until it has no process: nothing started by a
+        // sandboxed command outlives this call, and no permission of the run
+        // is removed while one does.
+        let not_ended = !running.end();
+        if not_ended {
+            // The readers are not joined: a remaining process could hold a
+            // pipe open.
+        } else {
+            let _ = out_t.join();
+            let _ = err_t.join();
+        }
+        // The command did run, so this is not an error: an error from here
+        // means nothing was started.
+        // The note goes in front of the capped output, so neither the size
+        // limit nor a later cut to the first part of the text drops it.
+        let mut stderr = tail.stderr_bytes();
+        if not_ended {
+            stderr.splice(0..0, NOT_ENDED_NOTE.bytes());
+        }
+        Ok(ConfinedOutput { exit_code, stdout: tail.stdout_bytes(), stderr, timed_out, cancelled, not_ended })
     }
 }
 
@@ -952,6 +1121,10 @@ pub fn delete_profile(name: &str) -> bool {
 }
 
 const JOURNAL_HEADER: &str = "harnessd-sandbox-run v1";
+/// An entry of a run that holds hooks folders (see `git_hooks_hold`). The
+/// same length as `JOURNAL_HEADER`, which it replaces in place. An earlier
+/// TOOL does not know it and leaves the entry alone.
+const JOURNAL_HEADER_HELD: &str = "harnessd-sandbox-run v2";
 
 /// Share mode for journal entries: other processes may delete the file but
 /// not open it for reading or writing. So an open handle on an entry is a
@@ -979,6 +1152,8 @@ pub struct RunScope {
     extra: Vec<PathBuf>,
     journal_entry: PathBuf,
     journal_lock: Option<std::fs::File>,
+    /// Kept until the run's processes are gone (see `keep_until_ended`).
+    holds: Vec<Box<dyn std::any::Any + Send>>,
     granted: bool,
     done: bool,
 }
@@ -1022,13 +1197,17 @@ impl RunScope {
             let _ = std::fs::remove_file(&entry);
             return Err(format!("Could not record the sandbox run in {}: {}", entry.display(), e));
         }
-        match AppContainer::create_new(name) {
+        let made = AppContainer::create_new(name);
+        #[cfg(test)]
+        let made = made.map(|c| test_controls(c, ws));
+        match made {
             Ok(container) => Ok(Self {
                 container,
                 ws: ws.to_path_buf(),
                 extra: extra.to_vec(),
                 journal_entry: entry,
                 journal_lock: Some(f),
+                holds: Vec::new(),
                 granted: false,
                 done: false,
             }),
@@ -1044,6 +1223,27 @@ impl RunScope {
         &self.container
     }
 
+    /// The folder this run is journaled in.
+    pub(super) fn journal_dir(&self) -> Result<PathBuf, String> {
+        self.journal_entry.parent().map(Path::to_path_buf).ok_or_else(|| "the sandbox run journal has no folder".to_string())
+    }
+
+    /// Mark the entry, on disk, as a run that holds hooks folders.
+    pub(super) fn mark_holding(&mut self) -> Result<(), String> {
+        use std::io::{Seek, Write};
+        let f = self.journal_lock.as_mut().ok_or("the sandbox run is already over")?;
+        f.seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| f.write_all(JOURNAL_HEADER_HELD.as_bytes()))
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("the sandbox run journal could not be updated: {}", e))
+    }
+
+    /// Test hook: let go of the holds now, as the end of the run would.
+    #[cfg(test)]
+    pub(super) fn drop_holds(&mut self) {
+        self.holds.clear();
+    }
+
     /// Grant the workspace (and the extra folders) to this run's SID, with
     /// write access only when `write` is true.
     pub fn grant(&mut self, write: bool) -> Result<(), String> {
@@ -1057,12 +1257,25 @@ impl RunScope {
         Ok(())
     }
 
+    /// Keep `hold` until no process of this run is left. It is then dropped
+    /// before the run's permissions are removed.
+    pub fn keep_until_ended<T: Send + 'static>(&mut self, hold: T) {
+        self.holds.push(Box::new(hold));
+    }
+
     /// Remove the ACEs, delete the profile, then drop the journal entry.
     /// Idempotent. On error the journal entry is kept (and unlocked when
     /// the scope is dropped) for the next start's recovery.
     pub fn finish(&mut self) -> Result<(), String> {
         if self.done {
             return Ok(());
+        }
+        // Not a failure: the cleanup is done later (see `Drop`).
+        if !self.container.all_ended() {
+            return Ok(());
+        }
+        while let Some(hold) = self.holds.pop() {
+            drop(hold);
         }
         let mut errors = Vec::new();
         if self.granted {
@@ -1073,10 +1286,14 @@ impl RunScope {
             // always verified by reading the tree, and anything left is
             // removed item by item.
             let dirs: Vec<PathBuf> = std::iter::once(self.ws.clone()).chain(self.extra.iter().cloned()).collect();
+            // A folder that could not be given back keeps its entries, or it
+            // could not be given back at the next start either.
+            let recorded = self.journal_dir().ok().map(|j| super::git_hooks_hold::recorded(&j));
+            let skip = |p: &Path| recorded.as_ref().is_some_and(|r| r(p));
             for dir in &dirs {
                 let fast = self.container.revoke_dir(dir);
-                if fast.is_err() || !self.container.items_with_sid(dir).is_empty() {
-                    if let Err(e) = self.container.remove_from_tree(dir) {
+                if fast.is_err() || !self.container.items_with_sid_except(dir, &skip).is_empty() {
+                    if let Err(e) = self.container.remove_from_tree_except(dir, &skip) {
                         errors.push(match fast {
                             Err(f) => format!("{} Tree cleanup: {}", f, e),
                             Ok(_) => e,
@@ -1109,11 +1326,59 @@ impl RunScope {
     }
 }
 
+impl RunScope {
+    /// Move everything to a thread that cleans up once the run's processes
+    /// are gone. Until then the holds, the permissions and the journal lock
+    /// all stay.
+    fn finish_when_ended(&mut self) {
+        let later = RunScope {
+            container: std::mem::replace(&mut self.container, AppContainer::new(String::new(), ptr::null_mut())),
+            ws: std::mem::take(&mut self.ws),
+            extra: std::mem::take(&mut self.extra),
+            journal_entry: std::mem::take(&mut self.journal_entry),
+            journal_lock: self.journal_lock.take(),
+            holds: std::mem::take(&mut self.holds),
+            granted: self.granted,
+            done: false,
+        };
+        self.done = true;
+        // If the thread cannot start, the run is left as it is (never
+        // cleaned up early); the next gateway start finishes it.
+        let later = std::mem::ManuallyDrop::new(later);
+        let spawned = std::thread::Builder::new().name("sandbox-run-end".into()).spawn(move || {
+            let later = std::mem::ManuallyDrop::into_inner(later);
+            while !later.container.all_ended() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            drop(later);
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "Sandbox cleanup postponed to the next gateway start");
+        }
+    }
+}
+
 impl Drop for RunScope {
     fn drop(&mut self) {
+        if !self.done && !self.container.all_ended() {
+            tracing::warn!("A sandboxed process has not ended yet; its cleanup waits for it");
+            self.finish_when_ended();
+            return;
+        }
         if let Err(e) = self.finish() {
             tracing::warn!(error = %e, "Sandbox cleanup incomplete; it will be retried at the next gateway start");
         }
+    }
+}
+
+/// True while the gateway that owns run `name` holds its journal entry.
+pub(super) fn run_is_live(journal_dir: &Path, name: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let entry = journal_dir.join(format!("{}.run", name));
+    match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(entry) {
+        Ok(_) => false,
+        // Held, or not known: only a missing entry means it is over.
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -1132,7 +1397,9 @@ impl Drop for RunScope {
 pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
-    let mut log = Vec::new();
+    // Hooks folders first, while the runs that held them are still listed.
+    let mut log = super::git_hooks_hold::recover(journal_dir);
+    let recorded = super::git_hooks_hold::recorded(journal_dir);
     let Ok(rd) = std::fs::read_dir(journal_dir) else { return log };
     for entry in rd.flatten() {
         let path = entry.path();
@@ -1160,7 +1427,7 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
             continue;
         }
         let mut lines = body.lines();
-        let (Some(JOURNAL_HEADER), Some(ws)) = (lines.next(), lines.next()) else {
+        let (Some(JOURNAL_HEADER | JOURNAL_HEADER_HELD), Some(ws)) = (lines.next(), lines.next()) else {
             log.push(format!("{}: journal entry not in the expected format, left in place", name));
             continue;
         };
@@ -1179,7 +1446,7 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
         };
         let mut removed: Result<usize, String> = Ok(0);
         for d in &dirs {
-            match (container.remove_from_tree(d), &mut removed) {
+            match (container.remove_from_tree_except(d, &recorded), &mut removed) {
                 (Ok(n), Ok(total)) => *total += n,
                 (Err(e), Ok(_)) => removed = Err(e),
                 (Err(e), Err(prev)) => prev.push_str(&format!(" {}", e)),
@@ -1255,6 +1522,9 @@ pub struct ConfinedOutput {
     pub stderr: Vec<u8>,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// A process of the run had not ended when the call returned. The run's
+    /// permissions stay until none is left.
+    pub not_ended: bool,
 }
 
 /// Quote one argument per the MSVC C runtime rules used by most Windows
@@ -2391,5 +2661,173 @@ mod tests {
         assert!(cmd_builtin_safe("hello"));
         assert!(!cmd_builtin_safe("a&b"));
         assert!(!cmd_builtin_safe("%PATH%"));
+    }
+
+    // ---- A run ends only when its job is empty ------------------------
+
+    /// What the launcher passes; Windows needs LOCALAPPDATA.
+    fn job_env() -> Vec<(String, String)> {
+        ["SystemRoot", "LOCALAPPDATA"].iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect()
+    }
+
+    fn run_in_scope(scope: &RunScope, ws: &Path, line: &str, cancel: &AtomicBool) -> Result<ConfinedOutput, String> {
+        let tail = OutputTail::new(64 * 1024);
+        scope.container().run_opts(Path::new(&cmd_exe()), &format!("cmd.exe /D /C {}", line), ws, &job_env(), *T, cancel, &tail)
+    }
+
+    fn count_after_run(scope: &RunScope) -> Option<u32> {
+        scope.container().end_test.last.lock().unwrap().as_ref().expect("no job was recorded").processes()
+    }
+
+    /// `child.cmd` marks that it started and then never ends by itself.
+    fn endless_child(ws: &Path) {
+        std::fs::write(ws.join("child.cmd"), "@echo off\r\necho x> started\r\nfor /l %%i in (1,0,2) do rem\r\n").unwrap();
+    }
+
+    #[test]
+    fn a_child_left_running_is_gone_when_the_run_returns() {
+        let _serial = serial_guard();
+        let f = fixture();
+        endless_child(&f.ws);
+        std::fs::write(
+            f.ws.join("parent.cmd"),
+            "@echo off\r\nstart \"\" /b cmd.exe /D /C child.cmd >nul 2>&1 <nul\r\n:wait\r\nif not exist started goto wait\r\n",
+        )
+        .unwrap();
+        let mut scope = RunScope::begin(&journal_of(&f.ws), &new_run_name(), &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let out = run_in_scope(&scope, &f.ws, "parent.cmd", &AtomicBool::new(false)).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{} {}", text(&out.stdout), text(&out.stderr));
+        assert!(f.ws.join("started").exists(), "the child did not start");
+        assert_eq!(count_after_run(&scope), Some(0));
+        scope.finish().unwrap();
+    }
+
+    #[test]
+    fn a_stopped_run_has_no_process_when_it_returns() {
+        let _serial = serial_guard();
+        let f = fixture();
+        endless_child(&f.ws);
+        let mut scope = RunScope::begin(&journal_of(&f.ws), &new_run_name(), &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let (cancel, started) = (cancel.clone(), f.ws.join("started"));
+            std::thread::spawn(move || {
+                let from = Instant::now();
+                while !started.exists() && from.elapsed() < *T {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            })
+        };
+        let out = run_in_scope(&scope, &f.ws, "child.cmd", &cancel).unwrap();
+        stopper.join().unwrap();
+        assert!(out.cancelled);
+        assert!(f.ws.join("started").exists(), "the command did not start");
+        assert_eq!(count_after_run(&scope), Some(0));
+        scope.finish().unwrap();
+    }
+
+    /// Records whether the run's permission was still there when it was
+    /// dropped.
+    struct SeesGrant(String, PathBuf, std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
+
+    impl Drop for SeesGrant {
+        fn drop(&mut self) {
+            let granted = AppContainer::derive(&self.0).unwrap().is_granted_on(&self.1);
+            self.2.lock().unwrap().push(granted);
+        }
+    }
+
+    /// The job's count is injected, so this does not depend on how fast
+    /// Windows ends a process.
+    #[test]
+    fn a_run_that_cannot_be_confirmed_ended_keeps_its_permissions() {
+        let _serial = serial_guard();
+        let f = fixture();
+        let journal = journal_of(&f.ws);
+        let name = new_run_name();
+        let entry = journal.join(format!("{}.run", name));
+        let dropped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut scope = RunScope::begin(&journal, &name, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        scope.keep_until_ended(SeesGrant(name.clone(), f.ws.clone(), dropped.clone()));
+        let busy = scope.container().end_test.busy.clone();
+        busy.store(true, Ordering::SeqCst);
+        scope.container().end_test.limit_ms.store(100, Ordering::SeqCst);
+
+        let out = run_in_scope(&scope, &f.ws, "exit 7", &AtomicBool::new(false)).expect("the command ran");
+        assert!(out.not_ended, "must not report an end");
+        assert_eq!(out.exit_code, Some(7));
+        assert!(text(&out.stderr).contains("could not confirm"), "{}", text(&out.stderr));
+        scope.finish().unwrap();
+        drop(scope);
+        // Handed to the waiter: everything is still in place.
+        let container = AppContainer::derive(&name).unwrap();
+        assert!(container.is_granted_on(&f.ws), "permission removed while a process was reported");
+        assert!(dropped.lock().unwrap().is_empty(), "hold dropped while a process was reported");
+        assert!(entry.exists() && profile_exists(&name));
+        assert!(recover_stale_runs(&journal).iter().any(|l| l.contains("in use")));
+
+        // The waiting run holds up no other: same folder and another one.
+        let other = fixture();
+        for ws in [&f.ws, &other.ws] {
+            let p = new_run_name();
+            let out = run(&p, SandboxMode::WorkspaceWrite, ws, &["cmd.exe", "/D", "/C", "exit", "0"]);
+            assert_eq!(out.exit_code, Some(0));
+        }
+        assert!(container.is_granted_on(&f.ws) && entry.exists(), "another run cleaned up the waiting one");
+
+        busy.store(false, Ordering::SeqCst);
+        let from = Instant::now();
+        while entry.exists() && from.elapsed() < *T {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_cleaned(&name, &f.ws);
+        assert_eq!(*dropped.lock().unwrap(), vec![true], "the hold is dropped once, before the permission goes");
+    }
+
+    #[test]
+    fn an_unconfirmed_end_keeps_the_note_and_how_the_command_ended() {
+        let _serial = serial_guard();
+        const CAP: usize = 64;
+        let noisy = "for /l %i in (1,1,200) do @echo abcdefghij 1>&2";
+        let endless = "for /l %i in (1,0,2) do rem";
+        for (case, line, stop, timeout) in
+            [("cut output", noisy, false, *T), ("stopped", endless, true, *T), ("timed out", endless, false, Duration::from_secs(1))]
+        {
+            let f = fixture();
+            let name = new_run_name();
+            let entry = journal_of(&f.ws).join(format!("{}.run", name));
+            let mut scope = RunScope::begin(&journal_of(&f.ws), &name, &f.ws).unwrap();
+            scope.grant(true).unwrap();
+            let busy = scope.container().end_test.busy.clone();
+            busy.store(true, Ordering::SeqCst);
+            scope.container().end_test.limit_ms.store(100, Ordering::SeqCst);
+            let tail = OutputTail::new(CAP);
+            let out = scope
+                .container()
+                .run_opts(Path::new(&cmd_exe()), &format!("cmd.exe /D /C {}", line), &f.ws, &job_env(), timeout, &AtomicBool::new(stop), &tail)
+                .expect("the command ran");
+            drop(scope);
+            assert!(out.not_ended, "{}", case);
+            assert_eq!(out.cancelled, case == "stopped", "{}", case);
+            assert_eq!(out.timed_out, case == "timed out", "{}", case);
+            assert_eq!(out.exit_code, (case == "cut output").then_some(0), "{}", case);
+            assert!(out.stderr.starts_with(NOT_ENDED_NOTE.as_bytes()), "{}: {}", case, text(&out.stderr));
+            // The output limit (plus its own "not kept" line) does not count the note.
+            assert!(out.stderr.len() < NOT_ENDED_NOTE.len() + CAP + 64, "{}: {}", case, out.stderr.len());
+            if case == "cut output" {
+                assert!(text(&out.stderr).contains("earlier bytes not kept"), "{}", text(&out.stderr));
+            }
+
+            busy.store(false, Ordering::SeqCst);
+            let from = Instant::now();
+            while entry.exists() && from.elapsed() < *T {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_cleaned(&name, &f.ws);
+        }
     }
 }
