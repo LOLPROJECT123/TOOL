@@ -774,3 +774,206 @@ fn local_label_on_an_unrecognised_host_is_explained() {
     assert_eq!(e.code(), "no_price");
     assert!(!e.to_string().contains("not recognised"), "{}", e);
 }
+
+/// A paid call through `reserve`, settled on `metrics`.
+fn settled(db: &Database, provider: &str, model: &str, endpoint: Option<&str>, mut metrics: GenerationMetrics) {
+    let run = Run::start("owner", limits(5.0, 8));
+    let ask = Ask { endpoint, ..ask(provider, model, 1000) };
+    let permit = reserve_ask(db, &run, &ask, cap(5.0)).unwrap();
+    permit.mark_sent();
+    permit.settle(&mut metrics);
+}
+
+fn listed(db: &Database) -> Vec<String> {
+    let rows = budget_rows(db);
+    rows["budgets"].as_array().unwrap().iter().map(|r| r["provider"].as_str().unwrap().to_string()).collect()
+}
+
+fn pattern_of(db: &Database, provider: &str, model: &str) -> Option<String> {
+    let day = Utc.with_ymd_and_hms(2026, 12, 23, 0, 0, 0).unwrap();
+    db.with_conn(|c| prices::lookup(c, provider, model, day)).unwrap().ok().map(|r| r.model_pattern)
+}
+
+#[test]
+fn a_local_engine_name_that_was_billed_is_on_the_budgets_page() {
+    let (_d, db) = db();
+    assert_eq!(listed(&db), PAID_PROVIDERS);
+    let far = Some("http://engine.example.com/v1");
+    prices::upsert(&db, price("vllm", "m-far", 1.0, 1.0)).unwrap();
+    prices::upsert(&db, price("ollama", "m-far", 1.0, 1.0)).unwrap();
+    for provider in ["vllm", "ollama"] {
+        settled(&db, provider, "m-far", far, GenerationMetrics { input_tokens: 10, output_tokens: 10, usage_reported: true, ..Default::default() });
+    }
+    // The fixed twelve first, in their order.
+    let now = listed(&db);
+    assert_eq!(now[..PAID_PROVIDERS.len()], *PAID_PROVIDERS);
+    assert_eq!(now[PAID_PROVIDERS.len()..], ["ollama", "vllm"]);
+    let row = budget_rows(&db)["budgets"][PAID_PROVIDERS.len()].clone();
+    assert_eq!((row["spent_usd"].as_f64(), row["cap_usd"].as_f64()), (Some(0.00002), Some(5.0)), "{row}");
+}
+
+#[test]
+fn a_local_engine_name_whose_cap_the_owner_set_is_on_the_budgets_page() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-listed", 1.0, 1.0)).unwrap();
+    settled(&db, "openai", "m-listed", None, GenerationMetrics { input_tokens: 1, usage_reported: true, ..Default::default() });
+    let set = ["HARNESS_BUDGET_CAP_VLLM", "HARNESS_BUDGET_CAP_OPENAI", "HARNESS_BUDGET_CAP_TYPO", "PATH"];
+    let now = listed_providers(&db, set.into_iter().map(Into::into));
+    // Once each: the fixed twelve, then the engine.
+    assert_eq!(now[..PAID_PROVIDERS.len()], *PAID_PROVIDERS);
+    assert_eq!(now[PAID_PROVIDERS.len()..], ["vllm"]);
+}
+
+#[test]
+fn an_engine_on_this_computer_is_not_on_the_budgets_page() {
+    let (_d, db) = db();
+    let run = Run::start("owner", limits(5.0, 8));
+    let _free = reserve_ask(&db, &run, &ask("ollama", "m", 10), cap(5.0)).unwrap();
+    assert_eq!(listed(&db), PAID_PROVIDERS);
+}
+
+#[test]
+fn a_dated_name_is_not_priced_by_a_longer_row() {
+    let (_d, db) = db();
+    for (model, row) in [
+        ("claude-fable-5-20260101", "claude-fable-5"),
+        ("claude-fable-5-2026-01-01", "claude-fable-5"),
+        ("claude-mythos-5-20260101", "claude-mythos-5"),
+        ("claude-fable-5-2-20260101", "claude-fable-5-2"),
+        ("claude-fable-5-2@20260101", "claude-fable-5-2"),
+        ("claude-fable-5-1:0", "claude-fable-5-1"),
+    ] {
+        assert_eq!(pattern_of(&db, "claude", model).as_deref(), Some(row), "{model}");
+    }
+    // Reserved and settled on the same row.
+    let run = Run::start("owner", limits(5.0, 8));
+    let p = reserve_ask(&db, &run, &ask("claude", "claude-fable-5-20260101", 1_000), cap(5.0)).unwrap();
+    assert!((p.reserved_usd() - 0.05).abs() < 1e-12, "{}", p.reserved_usd());
+    p.mark_sent();
+    let mut m = GenerationMetrics { output_tokens: 1_000, usage_reported: true, model_answered: Some("claude-fable-5-20260101".into()), ..Default::default() };
+    assert!((p.settle(&mut m) - 0.05).abs() < 1e-12);
+}
+
+#[test]
+fn a_prefix_row_covers_its_name_and_what_follows_a_separator() {
+    let (_d, db) = db();
+    for pattern in ["acme-4", "openai/", "team-"] {
+        let row = prices::PriceRow { match_kind: "prefix".into(), ..price("openai_compat", pattern, 1.0, 1.0) };
+        prices::upsert(&db, row).unwrap();
+    }
+    for model in ["acme-4", "acme-4-mini", "acme-4@1", "acme-4:free", "openai/acme", "team-large"] {
+        assert!(pattern_of(&db, "openai_compat", model).is_some(), "{model}");
+    }
+    for model in ["acme-40", "acme-4o", "acme-4/x", "acme-4.1", "acme-4.20260101", "openai", "teams"] {
+        let run = Run::start("owner", limits(5.0, 8));
+        let refused = reserve_ask(&db, &run, &ask("openai_compat", model, 10), cap(5.0)).unwrap_err();
+        assert_eq!(refused.code(), "no_price", "{model}");
+    }
+}
+
+#[test]
+fn every_built_in_row_and_offered_model_finds_the_row_it_did() {
+    let (_d, db) = db();
+    for row in prices::seed_rows() {
+        let name = &row.model_pattern;
+        assert_eq!(pattern_of(&db, &row.provider, name).as_ref(), Some(name), "{name}");
+        if row.match_kind == "prefix" {
+            for dated in [format!("{name}-20260101"), format!("{name}-2026-01-01"), format!("{name}-latest")] {
+                assert_eq!(pattern_of(&db, &row.provider, &dated).as_ref(), Some(name), "{dated}");
+            }
+        }
+    }
+    // The model names the screens and the gateway offer.
+    for (provider, model, row) in [
+        ("claude", "claude-sonnet-5-5", Some("claude-sonnet-5-5")),
+        ("claude", "claude-sonnet-4-20250514", Some("claude-sonnet-4")),
+        ("claude", "claude-3-5-haiku-latest", None),
+        ("gemini", "gemini-3.5-flash-lite", Some("gemini-3-5-flash-lite")),
+        ("gemini", "gemini-3.6-flash", Some("gemini-3-6-flash")),
+        ("gemini", "gemini-2.5-pro", None),
+        ("openai", "gpt-4.1", Some("gpt-4-1")),
+        ("openai", "gpt-4.1-mini", Some("gpt-4-1-mini")),
+        ("openrouter", "openai/gpt-4.1", Some("openai/gpt-4-1")),
+        ("openrouter", "openai/gpt-4.1-mini", Some("openai/gpt-4-1-mini")),
+        ("openrouter", "anthropic/claude-sonnet-5", Some("anthropic/claude-sonnet-5")),
+        ("openrouter", "deepseek/deepseek-v4.1-flash-1214", Some("deepseek/deepseek-v4-1-flash-1214")),
+        ("openrouter", "qwen/qwen3.8-max-prime", Some("qwen/qwen3-8-max-prime")),
+        ("openrouter", "minimax/minimax-m3", Some("minimax/minimax-m3")),
+        ("openrouter", "xiaomi/mimo-7b-rl", Some("xiaomi/mimo-7b-rl")),
+        ("bedrock", "anthropic.claude-sonnet-5-v1:0", Some("anthropic-claude-sonnet-5-v1:0")),
+        ("minimax", "minimax-m3", Some("minimax-m3")),
+        ("databricks", "databricks-llama-3-3-70b-instruct", Some("databricks-llama-3-3-70b-instruct")),
+        ("opencode", "deepseek-v4.1-flash-free", Some("deepseek-v4-1-flash-free")),
+    ] {
+        assert_eq!(pattern_of(&db, provider, model).as_deref(), row, "{provider} {model}");
+    }
+}
+
+fn billed_column(db: &Database) -> Vec<Option<i64>> {
+    db.with_conn(|c| {
+        let mut s = c.prepare("SELECT billed_by_provider FROM spend_ledger ORDER BY rowid")?;
+        let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    })
+    .unwrap()
+}
+
+#[test]
+fn the_ledger_says_whether_the_amount_is_the_providers_own_bill() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openrouter", "m-bill", 1.0, 1.0)).unwrap();
+    let base = || GenerationMetrics { input_tokens: 10, output_tokens: 10, usage_reported: true, ..Default::default() };
+    let bill = || GenerationMetrics { est_cost_usd: 0.01, cost_source: "openrouter_billed".into(), ..base() };
+    settled(&db, "openrouter", "m-bill", None, bill());
+    settled(&db, "openrouter", "m-bill", None, base());
+    // No usage: the reservation stays and nothing is known about a bill.
+    settled(&db, "openrouter", "m-bill", None, GenerationMetrics { usage_reported: false, ..bill() });
+    // A call that costs nothing has no bill and no price row.
+    settled(&db, "ollama", "q", None, base());
+    assert_eq!(billed_column(&db), [Some(1), Some(0), None, None]);
+}
+
+#[test]
+fn rows_from_before_the_column_stay_unknown() {
+    let (_d, db) = db();
+    db.with_conn(|c| {
+        c.execute_batch(
+            "ALTER TABLE spend_ledger DROP COLUMN billed_by_provider;
+             INSERT INTO spend_ledger (id, run_id, principal, provider, model_id, paid, reserved_usd, actual_usd, status, created_at)
+             VALUES ('old', 'r', 'owner', 'openai', 'm', 1, 0.5, 0.5, 'settled', '2026-12-01T00:00:00Z')",
+        )?;
+        migrate(c)?;
+        migrate(c)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(billed_column(&db), [None]);
+    assert_eq!(provider_spent(&db, "openai").unwrap(), 0.5);
+}
+
+#[test]
+fn a_name_is_a_rows_model_only_with_a_date_or_version_after_it() {
+    let pattern = "acme-4";
+    for name in ["acme-4", "acme-4-latest", "acme-4-20260101", "acme-4-2026-01-01", "acme-4@20260101", "acme-4-001", "acme-4-v1:0", "acme-4-v2"] {
+        assert!(names_model(name, pattern), "{name}");
+    }
+    for name in ["acme-40", "acme-4-5", "acme-4-mini", "acme-4:latest", "acme-4/x", "acme", "acme-4-"] {
+        assert!(!names_model(name, pattern), "{name}");
+    }
+    // Another version written with a dot.
+    for name in ["acme-4.20260101", "acme-4.001"] {
+        assert!(!names_model(name, pattern), "{name}");
+    }
+}
+
+#[test]
+fn a_call_settles_on_the_price_it_was_reserved_at() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-held", 0.0, 100.0)).unwrap();
+    let run = Run::start("owner", limits(5.0, 8));
+    let p = reserve_ask(&db, &run, &ask("openai", "m-held", 1_000), cap(5.0)).unwrap();
+    p.mark_sent();
+    prices::upsert(&db, price("openai", "m-held", 0.0, 1.0)).unwrap();
+    let mut m = GenerationMetrics { output_tokens: 1_000, usage_reported: true, model_answered: Some("m-held".into()), ..Default::default() };
+    assert!((p.settle(&mut m) - 0.1).abs() < 1e-12);
+}

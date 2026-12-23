@@ -176,8 +176,22 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<PriceRow> {
 
 const COLS: &str = "provider, model_pattern, match_kind, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m, source, effective_from, expires_on";
 
+/// Whether a prefix row's `pattern` covers `model`: the whole name, or the
+/// pattern followed by `-`, `@` or `:`. A pattern that itself ends in a
+/// separator covers whatever follows it. A dot belongs to a version number
+/// (`x-5.1` is not `x-5`), so it is read from the name as written.
+pub(crate) fn covers(pattern: &str, model: &str) -> bool {
+    let written = model.trim().to_ascii_lowercase();
+    // `normalize` swaps one byte for one, so positions match.
+    normalize(&written).starts_with(pattern)
+        && (written.len() == pattern.len()
+            || pattern.ends_with(['-', '@', ':', '/'])
+            || written[pattern.len()..].starts_with(['-', '@', ':']))
+}
+
 /// Pick the row for `model`: an exact row first, else the longest prefix
-/// row. Missing, not yet effective, expired or not a valid price: refused.
+/// row that covers it. Missing, not yet effective, expired or not a valid
+/// price: refused.
 pub fn lookup(
     conn: &Connection,
     provider: &str,
@@ -201,7 +215,7 @@ pub fn lookup(
             ))?;
             let rows = stmt.query_map(params![provider], row_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
-                .filter(|r| norm.starts_with(&r.model_pattern))
+                .filter(|r| covers(&r.model_pattern, model))
                 .max_by_key(|r| r.model_pattern.len())
         }
     };

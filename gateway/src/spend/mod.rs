@@ -588,13 +588,13 @@ impl Permit {
         // and a date can begin like a longer row (`claude-fable-5-2025…`
         // starts with `claude-fable-5-2`).
         let asked = prices::normalize(&self.model);
-        let same = |p: &str| dated_form(&name, &asked) || dated_form(&asked, &name) || names_model(&name, p);
+        let same = |p: &str| dated_form(&name, &asked) || dated_form(&asked, &name) || names_model(answered, p);
         let reserved = self.price.as_ref().map(|p| p.model_pattern.as_str());
-        let longer_own = |p: &str| row.model_pattern.len() > p.len() && names_model(&name, &row.model_pattern);
+        let longer_own = |p: &str| row.model_pattern.len() > p.len() && names_model(answered, &row.model_pattern);
         if reserved.is_some_and(|p| !longer_own(p) && same(p)) {
             return None;
         }
-        let own = names_model(&name, &row.model_pattern);
+        let own = names_model(answered, &row.model_pattern);
         Some((row, own))
     }
 
@@ -606,6 +606,7 @@ impl Permit {
         // The row really used, when it is not the reserved one.
         let mut source = None;
         let mut unsure = false;
+        let mut billed = None;
         let actual = if !self.paid {
             0.0
         } else if !metrics.usage_reported {
@@ -625,11 +626,13 @@ impl Permit {
         {
             // Only OpenRouter bills a `usage.cost`; any other provider's
             // self-reported cost is ignored in favour of the price row.
+            billed = Some(true);
             metrics.est_cost_usd
         } else if let Some((p, own)) = self.answering_price(metrics) {
             let c = prices::cost_of(&p, metrics);
             metrics.est_cost_usd = c;
             unsure = !own;
+            billed = Some(false);
             metrics.cost_source = if own {
                 "price_row_answering_model".into()
             } else {
@@ -642,6 +645,7 @@ impl Permit {
             let c = prices::cost_of(p, metrics);
             metrics.est_cost_usd = c;
             metrics.cost_source = "price_row".into();
+            billed = Some(false);
             c
         } else {
             f64::NAN
@@ -667,13 +671,13 @@ impl Permit {
                 Ok(c.execute(
                     // An unconfirmed row counts its reserved amount, so that
                     // is raised to the cost when the cost is higher.
-                    "UPDATE spend_ledger SET status = ?5, actual_usd = ?2, settled_at = ?3,
+                    "UPDATE spend_ledger SET status = ?5, actual_usd = ?2, settled_at = ?3, billed_by_provider = ?7,
                          reserved_usd = CASE WHEN ?5 = 'unconfirmed' THEN MAX(reserved_usd, ?2) ELSE reserved_usd END,
                          price_source = CASE WHEN ?6 THEN
                              COALESCE(?4 || '; ', price_source || '; ', '') || 'may not be billed'
                              ELSE COALESCE(?4, price_source) END
                      WHERE id = ?1",
-                    params![self.id, actual, Utc::now().to_rfc3339(), source, if unsure { "unconfirmed" } else { "settled" }, declined && self.paid],
+                    params![self.id, actual, Utc::now().to_rfc3339(), source, if unsure { "unconfirmed" } else { "settled" }, declined && self.paid, billed],
                 )?)
             });
             if ok.is_err() {
@@ -729,11 +733,15 @@ fn dated_form(long: &str, short: &str) -> bool {
     matches!(shape.as_str(), "latest" | "00000000" | "0000-00-00")
 }
 
-/// Whether `name` is the model a price row's `pattern` names: the pattern
-/// itself, or it with only a date or version suffix. `claude-opus-5-5` is not
-/// `claude-opus-5`. Both are normalised.
-fn names_model(name: &str, pattern: &str) -> bool {
-    let Some(rest) = name.strip_prefix(pattern) else { return false };
+/// Whether `model` is the model a price row's `pattern` names: the pattern
+/// covers it, and what follows is only a date or version suffix.
+/// `claude-opus-5-5` is not `claude-opus-5`.
+fn names_model(model: &str, pattern: &str) -> bool {
+    if !prices::covers(pattern, model) {
+        return false;
+    }
+    let name = prices::normalize(model);
+    let rest = &name[pattern.len()..];
     if rest.is_empty() {
         return true;
     }
@@ -760,7 +768,7 @@ fn names_model(name: &str, pattern: &str) -> bool {
     true
 }
 
-/// Paid providers listed on the budgets page.
+/// Paid providers the budgets page always lists.
 pub const PAID_PROVIDERS: &[&str] = &[
     "claude",
     "gemini",
@@ -776,11 +784,31 @@ pub const PAID_PROVIDERS: &[&str] = &[
     "openai_compat",
 ];
 
+/// The providers the budgets page lists: the fixed paid ones, then by name any
+/// other with a paid ledger row, or a local engine whose cap setting is set (an
+/// engine name with an address on the internet is paid).
+fn listed_providers(db: &Database, set_variables: impl Iterator<Item = std::ffi::OsString>) -> Vec<String> {
+    let mut others: std::collections::BTreeSet<String> = db
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT DISTINCT provider FROM spend_ledger WHERE paid = 1")?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        // Unreadable: the fixed rows say so.
+        .unwrap_or_default();
+    others.extend(set_variables.filter_map(|name| {
+        let provider = name.to_str()?.strip_prefix("HARNESS_BUDGET_CAP_")?.to_ascii_lowercase();
+        crate::providers::is_local_engine(&provider).then_some(provider)
+    }));
+    others.retain(|p| !PAID_PROVIDERS.contains(&p.as_str()));
+    PAID_PROVIDERS.iter().map(|p| p.to_string()).chain(others).collect()
+}
+
 /// Budgets page rows. A provider whose cap setting is invalid or whose
 /// ledger cannot be read is shown as refusing, never as uncapped.
 pub fn budget_rows(db: &Database) -> serde_json::Value {
     let round = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
-    let rows: Vec<serde_json::Value> = PAID_PROVIDERS
+    let rows: Vec<serde_json::Value> = listed_providers(db, std::env::vars_os().map(|(name, _)| name))
         .iter()
         .map(|p| {
             let spent = provider_spent(db, p);
@@ -836,6 +864,11 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS spend_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         "#,
     )?;
+    // 1: the amount is the provider's own bill; 0: priced from a price row;
+    // NULL: not known.
+    if !conn.prepare("SELECT 1 FROM pragma_table_info('spend_ledger') WHERE name = 'billed_by_provider'")?.exists([])? {
+        conn.execute_batch("ALTER TABLE spend_ledger ADD COLUMN billed_by_provider INTEGER;")?;
+    }
     // Once: carry spend recorded before this ledger existed (usage_ledger)
     // into it, so upgrading does not reset anyone's caps.
     let done: bool = conn
