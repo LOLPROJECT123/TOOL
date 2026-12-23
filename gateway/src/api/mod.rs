@@ -183,6 +183,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        // Provider balances (#145): owner only, off until turned on.
+        .merge(crate::balances::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -599,6 +601,7 @@ async fn set_provider_key(
     Json(req): Json<ProviderKeyReq>,
 ) -> impl IntoResponse {
     state.vault.set_key(&req.provider, req.api_key);
+    crate::balances::key_stored(&state.db, &req.provider);
     // Invalidate discovery cache so api_providers reflects configured status immediately
     *state.discovery.write().unwrap() = None;
     Json(serde_json::json!({
@@ -2425,7 +2428,12 @@ async fn submit_inbox_secret(
         .inbox
         .submit_secret(&card_id, &req.payload_hash, &req.secret, &state.vault, &state.db)
     {
-        Ok(card) => Json(serde_json::json!({ "ok": true, "card": card })).into_response(),
+        Ok(card) => {
+            if let Some(provider) = &card.provider {
+                crate::balances::key_stored(&state.db, provider);
+            }
+            Json(serde_json::json!({ "ok": true, "card": card })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3467,26 +3475,31 @@ fn resolve_repo_path(opt: Option<String>) -> std::path::PathBuf {
 
 async fn list_worktrees_handler(Query(q): Query<WorktreeQuery>) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::list_worktrees(&repo) {
+    // git and the per-repository lock block: never on an async worker.
+    tokio::task::spawn_blocking(move || match crate::worktrees::list_worktrees(&repo) {
         Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "worktrees": list }))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn create_worktree_handler(Json(req): Json<CreateWorktreeReq>) -> impl IntoResponse {
     let repo = resolve_repo_path(req.repo_path);
-    match crate::worktrees::create_worktree(&repo, &req.task_id, req.base_ref.as_deref()) {
+    tokio::task::spawn_blocking(move || match crate::worktrees::create_worktree(&repo, &req.task_id, req.base_ref.as_deref()) {
         Ok(wt) => (StatusCode::CREATED, Json(wt)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn diff_worktree_handler(
@@ -3494,14 +3507,16 @@ async fn diff_worktree_handler(
     Query(q): Query<WorktreeQuery>,
 ) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::diff_worktree(&repo, &id) {
+    tokio::task::spawn_blocking(move || match crate::worktrees::diff_worktree(&repo, &id) {
         Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn delete_worktree_handler(
@@ -3509,18 +3524,22 @@ async fn delete_worktree_handler(
     Query(q): Query<WorktreeQuery>,
 ) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::remove_worktree(&repo, &id, q.force.unwrap_or(false)) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "removed": id })),
-        )
-            .into_response(),
+    tokio::task::spawn_blocking(move || match crate::worktrees::remove_worktree(&repo, &id, q.force.unwrap_or(false)) {
+        Ok(kept) => {
+            let mut body = serde_json::json!({ "removed": id });
+            if let Some(kept) = kept {
+                body["notice"] = kept.note().into();
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn list_external_agents_handler() -> impl IntoResponse {

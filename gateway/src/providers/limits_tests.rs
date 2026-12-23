@@ -146,6 +146,38 @@ fn every_path(tag: &str, base: &str) -> Vec<GenerationRequest> {
     ]
 }
 
+/// Without a stand-in, a test's request for a real service goes to a closed
+/// address on this computer. The addresses are checked before anything is
+/// sent.
+#[tokio::test]
+async fn a_model_without_a_stand_in_goes_to_a_closed_local_address() {
+    const MODEL: &str = "a-model-without-a-stand-in";
+    let req = request("claude", MODEL, None);
+    for real in [
+        "https://api.anthropic.com",
+        "https://generativelanguage.googleapis.com",
+        OPENAI_BASE,
+        OPENROUTER_BASE,
+        OPENCODE_BASE,
+        DEEPSEEK_BASE,
+        MINIMAX_BASE,
+        QWEN_BASE,
+        BEDROCK_BASE,
+        AZURE_FOUNDRY_BASE,
+        DATABRICKS_BASE,
+        "https://api.example.com/v1",
+    ] {
+        assert_eq!(remote_base(&req, real), NO_STAND_IN, "{real}");
+    }
+    for own in ["http://127.0.0.1:4321/v1", "http://[::1]:4321/v1", "http://localhost:4321/v1"] {
+        assert_eq!(remote_base(&req, own), own);
+    }
+    // A stand-in set elsewhere for the same name is not this test's.
+    std::thread::spawn(|| set_test_base_url(MODEL, Some("http://127.0.0.1:1".into()))).join().unwrap();
+    assert_eq!(remote_base(&req, OPENAI_BASE), NO_STAND_IN);
+    assert!(send(&req).await.is_err());
+}
+
 #[tokio::test]
 async fn a_redirect_is_not_followed_and_says_where_it_pointed() {
     for (i, status) in ["301 Moved Permanently", "302 Found", "303 See Other", "307 Temporary Redirect", "308 Permanent Redirect"]
@@ -425,10 +457,30 @@ async fn the_address_looked_up_is_the_address_connected_to() {
     assert_eq!(net::test_names::look_ups(host), 1);
 }
 
+/// A listener on `bind`'s family, with the same port on the other family held
+/// by a socket that does not listen: a connection there is refused and nothing
+/// else can take it. `None`: this family is not there.
+async fn on_one_family(bind: &str, other: &str) -> Option<(tokio::net::TcpListener, Option<tokio::net::TcpSocket>)> {
+    for _ in 0..20 {
+        let listener = tokio::net::TcpListener::bind(bind).await.ok()?;
+        let mut address: std::net::SocketAddr = other.parse().unwrap();
+        address.set_port(listener.local_addr().unwrap().port());
+        let socket = if address.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() };
+        let Ok(socket) = socket else { return Some((listener, None)) };
+        match socket.bind(address) {
+            Ok(()) => return Some((listener, Some(socket))),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return Some((listener, None)),
+            // Taken on the other family: try another port.
+            Err(_) => {}
+        }
+    }
+    panic!("no port is free on both loopback families");
+}
+
 #[tokio::test]
 async fn an_engine_at_localhost_answers_on_either_address_family() {
-    for bind in ["127.0.0.1:0", "[::1]:0"] {
-        let Ok(listener) = tokio::net::TcpListener::bind(bind).await else {
+    for (bind, other) in [("127.0.0.1:0", "[::1]:0"), ("[::1]:0", "127.0.0.1:0")] {
+        let Some((listener, _held)) = on_one_family(bind, other).await else {
             assert!(bind.starts_with("[::1]"), "no IPv4 loopback");
             continue;
         };
@@ -442,7 +494,10 @@ async fn an_engine_at_localhost_answers_on_either_address_family() {
         });
         let mut req = own_address("ollama", &format!("http://localhost:{port}"));
         req.privacy_class = "local_only".into();
-        assert_eq!(send(&req).await.expect(bind).text, "hi");
+        // The time tells a foreign answer (at once) from the model check's limit.
+        let started = std::time::Instant::now();
+        let answer = send(&req).await.unwrap_or_else(|e| panic!("{bind}, after {} ms: {e}", started.elapsed().as_millis()));
+        assert_eq!(answer.text, "hi");
     }
 }
 

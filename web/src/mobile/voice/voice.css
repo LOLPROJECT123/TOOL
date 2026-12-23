@@ -1,0 +1,214 @@
+/* Clean, calm mobile Voice screen styles using theme.css variables. */
+
+.m-voice {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding-bottom: 1.5rem;
+  min-width: 0;
+}
+
+.m-voice-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.m-voice-badges {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-wrap: wrap;
+}
+
+.m-voice-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.25rem 0.625rem;
+  border-radius: 999px;
+  background: var(--bg-surface-subtle);
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.m-voice-badge[data-tone='ok'] {
+  color: var(--accent-text);
+}
+
+.m-voice-badge[data-tone='warn'] {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.m-voice-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.5rem;
+  padding: 1.5rem 1rem;
+  border-radius: 1.5rem;
+  background: var(--bg-surface-subtle);
+}
+
+.m-voice-notice-title {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 0;
+}
+
+.m-voice-sub {
+  font-size: 0.875rem;
+  color: var(--text-muted);
+  margin: 0;
+  max-width: 24rem;
+  overflow-wrap: anywhere;
+}
+
+.m-voice-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 1.25rem;
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.m-voice-card h2 {
+  font-size: 1rem;
+  margin: 0;
+}
+
+.m-voice-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.m-voice-field label {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.m-voice-input,
+.m-voice-textarea,
+.m-voice-select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 0.875rem;
+  background: var(--bg-surface-subtle);
+  color: var(--text-primary);
+  padding: 0.625rem 0.875rem;
+  font-family: inherit;
+}
+
+.m-voice-textarea {
+  resize: vertical;
+  min-height: 4.5rem;
+  line-height: 1.4;
+}
+
+.m-voice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.m-voice-result {
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.875rem;
+  background: var(--bg-surface-subtle);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.m-voice-result p {
+  margin: 0.25rem 0;
+}
+
+.m-voice-meta {
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.m-voice-missing {
+  font-size: 0.875rem;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.875rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.m-voice-provider-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.m-voice-provider {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  background: var(--bg-surface-subtle);
+}
+
+.m-voice-provider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.m-voice-provider-name {
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+
+.m-voice-provider-notes {
+  margin: 0.25rem 0 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.m-voice-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.m-voice-toggle span {
+  font-size: 0.9375rem;
+}
+
+.m-voice-toggle input:disabled {
+  opacity: 0.6;
+}
+
+.m-voice-sheet-section {
+  margin-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
