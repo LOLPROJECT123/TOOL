@@ -13,9 +13,9 @@ import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words'
 // reply up again and giving words back are those of App.tsx.
 
 const LEVEL = 'Simple';
-/** Pauses between tries to read a chat after a lost connection. */
 /** The first look for models on a slow computer takes a while. */
 const DISCOVERY_MS = 30000;
+/** Pauses between tries to read a chat after a lost connection. */
 const RETRY_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 
 /** Words given back while it was not known whether the chat holds them. */
@@ -96,6 +96,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     doubtRef.current = next;
     setDoubtState(next);
   }, []);
+  /**
+   * Why words came back instead of being queued. Unlike `error`, picking the
+   * running reply up does not clear it: only the owner does.
+   */
+  const [kept, setKept] = useState<{ sid: string; message: string } | null>(null);
   /** Words the owner is asked about before they are sent a second time. */
   const [asking, setAsking] = useState<string | null>(null);
   const effective = effectivePrivacy(privacy, chatPrivacy);
@@ -252,6 +257,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
               setError((said) => (said === LOST_SEND ? NOT_ARRIVED : said));
             }
             if (!seen || open.after !== null) {
+              const outcome = seen ? 'That message arrived, so it was taken out of the box.' : NOT_ARRIVED;
+              setKept((k) => (k && k.sid === sid ? { sid, message: outcome } : k));
               setAsking(null);
               setDoubt(null);
             } else if (!open.read) {
@@ -447,7 +454,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     }
     if (list) {
       const seen = wasStored(list, open.text, open.after ?? 0);
-      if (!seen) return null;
+      if (!seen) {
+        setError(null);
+        return null;
+      }
       if (open.after !== null) {
         setError('That message is already in the chat, so it was not sent again.');
         return { keep: text === open.text ? '' : takeBack(typed, open.typed) };
@@ -485,6 +495,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if (override !== undefined && typed !== undefined) putBack(typed);
       return;
     }
+    setKept(null);
     const mine = {};
     if (typed !== undefined) takingDraft.current = mine;
     const held = await heldBack(text, typed ?? '');
@@ -587,7 +598,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
               putBack(typed);
               setDoubt({ sid, text, typed, after: before });
             }
-            setError("Harness can't tell yet whether this message arrived, so it was not queued.");
+            setKept({ sid, message: "Harness can't tell yet whether this message arrived, so it was not queued." });
             return;
           }
           const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model));
@@ -647,6 +658,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       return;
     }
     setError(null);
+    setKept(null);
     const mine = {};
     takingDraft.current = mine;
     try {
@@ -726,6 +738,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const typingLoads = useTypingLoads();
   const changePrompt = (value: string) => {
     setPrompt(value);
+    setKept(null);
     if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
     if (typingLoads && value.trim().length > 8) {
       preloadTimer.current = window.setTimeout(() => {
@@ -813,6 +826,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     btw,
     setBtw,
     reconnect: () => comeBack.current(),
+    kept: kept && kept.sid === chatId ? kept.message : null,
+    closeKept: () => setKept(null),
     /** It is not known whether words given back arrived. */
     unsure: !!doubt && doubt.sid === chatId,
     asking: asking !== null,
