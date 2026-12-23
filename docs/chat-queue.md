@@ -16,11 +16,12 @@ Waiting messages can be edited, removed and reordered until they start. Up to
 
 After Stop, after a reply that ends with an error, when a message is refused
 (for example by privacy or budget rules), and after TOOL restarts. The reason
-is shown with a **Continue** button. A refused message stays in the list.
+is shown with a **Continue** button. A refused message stays in the list. It
+also pauses if the sign-in that last asked for sending is revoked or expires.
 
 If TOOL stopped while a message was going out and can't tell whether it was
 sent, the message is marked "Not sure if this was sent". Choose **Send again**
-or **Remove**.
+or **Remove**. Send again sends that one message; the rest waits for Continue.
 
 While a chat waits for your approval or answer, its queue waits too. A queued
 message never approves anything.

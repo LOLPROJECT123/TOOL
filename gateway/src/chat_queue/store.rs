@@ -154,6 +154,26 @@ pub fn mark_sent(db: &Database, id: &str) -> Result<()> {
     })
 }
 
+/// Undo a claim when nothing was written: the item keeps how it was asked for.
+pub fn unclaim(db: &Database, id: &str, event_id: Option<&str>) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE chat_queue SET state = 'queued', event_id = ?2 WHERE id = ?1 AND state = 'sending'",
+            params![id, event_id],
+        )?;
+        Ok(())
+    })
+}
+
+/// The line already in the chat is being answered again, so it now belongs to
+/// this attempt.
+pub fn reusing(db: &Database, id: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute("UPDATE chat_queue SET event_id = NULL WHERE id = ?1", params![id])?;
+        Ok(())
+    })
+}
+
 /// Back in the queue (or unsure), in line where it was, as an ordinary item.
 pub fn put_back(db: &Database, id: &str, state: &str, note: Option<&str>, event_id: Option<&str>) -> Result<()> {
     db.with_conn(|c| {
@@ -210,7 +230,7 @@ pub fn move_first(db: &Database, session_id: &str, id: &str, mode: &str) -> Resu
     })
 }
 
-/// Stop: nothing waiting may jump a pause.
+/// Nothing waiting may jump a new pause.
 pub fn calm(db: &Database, session_id: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute("UPDATE chat_queue SET mode = 'queue' WHERE session_id = ?1 AND state = 'queued'", params![session_id])?;

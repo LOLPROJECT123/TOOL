@@ -146,6 +146,8 @@ export default function App() {
     ttftSource: 'measured' | 'reported' | 'estimated';
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  /** True while a draft is being sent or queued, until it has been taken. */
+  const takingDraft = useRef(false);
   // Session whose reply this tab is currently watching, and the open chat.
   const runSessionRef = useRef<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
@@ -563,6 +565,11 @@ export default function App() {
         setChatError(payload.error || 'Streaming error');
       } else if (currentEvent === 'cancelled') {
         outcome = 'cancelled';
+        if (payload.saved === false) {
+          // Keep the text on screen: it is the only copy.
+          outcome = 'error';
+          setChatError('The reply was stopped, but what was written could not be saved. Copy it now if you need it.');
+        }
       } else if (currentEvent === 'done') {
         outcome = 'done';
         if (payload.compaction?.snapshot_id) setLastCompactionId(payload.compaction.snapshot_id);
@@ -627,6 +634,8 @@ export default function App() {
   const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
     const text = (overrideText ?? prompt).trim();
     if (!text) return;
+    // A second Enter must not take the same draft again.
+    if (overrideText === undefined && takingDraft.current) return;
     if (sending) {
       // A typed message waits its turn; the other buttons do nothing meanwhile.
       if (overrideText === undefined) void queueDraft('queue');
@@ -641,6 +650,7 @@ export default function App() {
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
+    if (overrideText === undefined) takingDraft.current = true;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqStart = performance.now();
@@ -654,7 +664,10 @@ export default function App() {
         setStreamingText(null);
         return;
       }
-      if (!overrideText) setPrompt('');
+      if (!overrideText) {
+        setPrompt('');
+        takingDraft.current = false;
+      }
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -673,10 +686,11 @@ export default function App() {
         // Another reply got there first: keep the words by queueing them.
         if (res.status === 409 && errData.status === 'working') {
           const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
-          if (!problem) {
-            setStreamingText(null);
-            return;
-          }
+          // Not queued (a full queue, say): the words go back in the box.
+          if (problem && overrideText === undefined) setPrompt((draft) => draft || text);
+          if (problem) setChatError(problem);
+          setStreamingText(null);
+          return;
         }
         setChatError(errData.error || `Failed to stream message (${res.status})`);
         setStreamingText(null);
@@ -695,6 +709,7 @@ export default function App() {
         setChatError((err as Error)?.message || 'Failed to send message');
       }
     } finally {
+      if (overrideText === undefined) takingDraft.current = false;
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
         runSessionRef.current = null;
@@ -730,21 +745,26 @@ export default function App() {
   const queueDraft = async (mode: SendMode) => {
     const text = prompt.trim();
     const sid = runSessionRef.current ?? activeSessionId;
-    if (!text || !sid) return;
+    if (!text || !sid || takingDraft.current) return;
     // A command is run, never sent to a model.
     if (text.startsWith('/')) {
       void slash.submit();
       return;
     }
     setChatError(null);
-    const target = await modelForSend(sid);
-    if ('error' in target) {
-      setChatError(target.error);
-      return;
+    takingDraft.current = true;
+    try {
+      const target = await modelForSend(sid);
+      if ('error' in target) {
+        setChatError(target.error);
+        return;
+      }
+      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
+      if (problem) setChatError(problem);
+      else setPrompt((draft) => (draft.trim() === text ? '' : draft));
+    } finally {
+      takingDraft.current = false;
     }
-    const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
-    if (problem) setChatError(problem);
-    else setPrompt((draft) => (draft.trim() === text ? '' : draft));
   };
 
   // Opening a chat loads its history and picks up a reply still being written.

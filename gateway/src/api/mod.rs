@@ -1471,10 +1471,11 @@ async fn attach_session_run(
 /// task (dropping the upstream request, so nothing keeps running or billing).
 async fn cancel_session_run(State(state): State<AppState>, Path(session_id): Path<String>) -> impl IntoResponse {
     // Also keeps the part already written and pauses the message queue (#110).
-    match crate::chat_queue::stop(&state, &session_id).await {
+    let (outcome, saved) = crate::chat_queue::stop(&state, &session_id).await;
+    match outcome {
         CancelOutcome::Cancelled => {
             let _ = state.db.update_session_status(&session_id, "cancelled");
-            Json(serde_json::json!({ "cancelled": true, "status": "cancelled" })).into_response()
+            Json(serde_json::json!({ "cancelled": true, "status": "cancelled", "saved": saved })).into_response()
         }
         CancelOutcome::TooLate => Json(serde_json::json!({
             "cancelled": false,

@@ -646,3 +646,404 @@ async fn at_most_twenty_messages_wait_and_the_text_stays_out_of_the_audit_log() 
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["items"], json!([]));
 }
+
+/// Wait until the sender is gone: nothing more will be sent without a request.
+async fn sender_gone(e: &Env, sid: &str) {
+    until("the sender to leave", || !has_sender(&e.state, sid)).await;
+}
+
+async fn paused_and_gone(e: &Env, sid: &str, reason: &str) {
+    until("the pause", || store::paused(&e.db, sid).unwrap().as_deref() == Some(reason)).await;
+    sender_gone(e, sid).await;
+}
+
+fn root() -> Principal {
+    Principal::Owner(OwnerPrincipal { session_id: None })
+}
+
+fn sql(e: &Env, statement: &str, value: &str) {
+    e.db.with_conn(|c| {
+        c.execute(statement, [value])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn dead_item(m: &Model, text: &str, mode: &str) -> Value {
+    let mut v = item(m, text, mode);
+    v["endpoint"] = json!(dead_endpoint());
+    v
+}
+
+#[tokio::test]
+async fn a_revoked_sign_in_sends_nothing_more() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    let (id, token, _) = crate::principal::issue_owner_session(&e.db).unwrap();
+    let uri = format!("/api/chat-queue/{sid}/items");
+    for t in ["a", "b"] {
+        let (st, v) = call(&e.app, "POST", &uri, &token, Some(item(&m, t, MODE_QUEUE))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    assert!(crate::principal::revoke(&e.db, &id).unwrap());
+    m.release(100);
+    until("the pause or the queue to empty", || !has_sender(&e.state, &sid)).await;
+    assert_eq!(m.asked(), ["first"]);
+    assert_eq!(view_of(&e, &sid).await["paused"], SIGNED_OUT);
+    // A sign-in that is still good takes over.
+    let (st, v) = owner(&e, "POST", &sid, "/continue", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    finished(&e, &sid).await;
+    assert_eq!(m.asked(), ["first", "a", "b"]);
+}
+
+#[tokio::test]
+async fn a_pause_holds_a_second_message_that_asked_to_go_at_once() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (_, code) = e.db.create_pending_approval(&sid, "run", "high", &expires).unwrap();
+    add(&e, &m, &sid, "b", MODE_INTERRUPT).await;
+    let (st, v) = owner(&e, "POST", &sid, "/items", Some(dead_item(&m, "c", MODE_INTERRUPT))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    e.db.decide_approval(&code, "denied", "owner", None).unwrap();
+    // "c" moved to the front, gets no reply, and "b" must then wait.
+    sender_gone(&e, &sid).await;
+    assert_eq!(store::paused(&e.db, &sid).unwrap().as_deref(), Some(NOT_SENT));
+    assert_eq!(m.hits(), 0);
+}
+
+/// A message refused once, then a later turn, then claimed again when the
+/// gateway stops, before or after it was written again.
+#[tokio::test]
+async fn a_crash_after_an_earlier_refusal_loses_no_message() {
+    for wrote_again in [false, true] {
+        let (e, m) = (env(), model().await);
+        let sid = chat(&e, "local_only");
+        let (st, _) = owner(&e, "POST", &sid, "/items", Some(dead_item(&m, "a", MODE_QUEUE))).await;
+        assert_eq!(st, StatusCode::OK);
+        paused_and_gone(&e, &sid, NOT_SENT).await;
+        m.release(100);
+        typed(&e, &m, &sid, "other").await;
+        until("the reply", || !e.state.agents.runs.is_working(&sid)).await;
+        let id = store::pending(&e.db, &sid).unwrap().remove(0).id;
+        assert!(store::claim(&e.db, &id).unwrap());
+        if wrote_again {
+            let q = Queued { item_id: id.clone(), stored: None };
+            user_event(&e.db, &sid, "a", false, Some(&q)).unwrap();
+        }
+        let v = view_of(&e, &sid).await;
+        let want = if wrote_again { UNSURE } else { QUEUED };
+        assert_eq!(v["items"][0]["state"], want, "wrote_again={wrote_again}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn a_line_answered_again_belongs_to_that_attempt() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    let (st, _) = owner(&e, "POST", &sid, "/items", Some(dead_item(&m, "a", MODE_QUEUE))).await;
+    assert_eq!(st, StatusCode::OK);
+    paused_and_gone(&e, &sid, NOT_SENT).await;
+    sql(&e, "UPDATE chat_queue SET endpoint = ?1", &m.endpoint);
+    let (st, _) = owner(&e, "POST", &sid, "/continue", None).await;
+    assert_eq!(st, StatusCode::OK);
+    until("the model", || m.hits() == 1).await;
+    assert_eq!(store::pending(&e.db, &sid).unwrap()[0].event_id, None);
+    // The gateway stops after the reply was saved: the message counts as sent.
+    m.release(100);
+    finished(&e, &sid).await;
+    sql(&e, "UPDATE chat_queue SET state = ?1", "sending");
+    let v = view_of(&e, &sid).await;
+    assert_eq!(v["items"], json!([]), "{v}");
+    assert_eq!(user_texts(&e, &sid), ["a"]);
+}
+
+#[tokio::test]
+async fn a_message_queued_as_stop_landed_does_not_start() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    stop_button(&e, &sid).await;
+    let v = add(&e, &m, &sid, "a", MODE_QUEUE).await;
+    assert_eq!(v["paused"], STOPPED, "{v}");
+    assert!(!has_sender(&e.state, &sid));
+    assert_eq!(m.hits(), 1);
+}
+
+/// A database that refuses to store any reply.
+fn refuse_replies(e: &Env) {
+    e.db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER no_reply BEFORE INSERT ON events WHEN NEW.actor_kind = 'assistant'
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn last_frame(e: &Env, sid: &str) -> (String, Value) {
+    let f = e.state.agents.runs.attach(sid, None).unwrap().replay.pop().unwrap();
+    (f.event, serde_json::from_str(&f.data).unwrap())
+}
+
+#[tokio::test]
+async fn a_partial_reply_that_cannot_be_saved_is_reported() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    refuse_replies(&e);
+    let (st, v) = call(&e.app, "POST", &format!("/api/sessions/{sid}/cancel"), ROOT, None).await;
+    assert_eq!((st, v["saved"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
+    let (event, data) = last_frame(&e, &sid);
+    assert_eq!((event.as_str(), data["saved"].as_bool()), ("cancelled", Some(false)));
+}
+
+#[tokio::test]
+async fn an_interrupt_that_cannot_save_starts_no_reply_over_the_text() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    refuse_replies(&e);
+    let v = add(&e, &m, &sid, "b", MODE_INTERRUPT).await;
+    assert_eq!((v["saved"].as_bool(), v["paused"].as_str()), (Some(false), Some(NOT_SAVED)), "{v}");
+    assert!(!has_sender(&e.state, &sid));
+}
+
+/// While the partial text is being saved, other chats go on, and this run can
+/// neither be written to, finished nor replaced.
+#[test]
+fn saving_a_partial_reply_holds_up_only_its_own_run() {
+    let hub = crate::agents::sessions::RunHub::default();
+    let mine = hub.begin("mine").unwrap();
+    let other = hub.begin("other").unwrap();
+    let (done, heard) = std::sync::mpsc::channel();
+    let mut worker = None;
+    let (outcome, saved) = hub.cancel_keeping("mine", |_, _, _| {
+        let (h, mine, other) = (hub.clone(), mine.clone(), other.clone());
+        worker = Some(std::thread::spawn(move || {
+            let went_on = h.publish("other", &other, "delta", json!({ "delta": "x" }));
+            let wrote = h.publish("mine", &mine, "delta", json!({ "delta": "late" }));
+            let took = h.begin_finish("mine", &mine);
+            let began = h.begin("mine").is_ok();
+            done.send((went_on, wrote, took, began)).unwrap();
+        }));
+        // Only a registry that stays locked keeps this waiting.
+        let got = heard.recv_timeout(Duration::from_secs(20));
+        assert_eq!(got.ok(), Some((true, false, false, false)));
+        true
+    });
+    worker.unwrap().join().unwrap();
+    assert_eq!((outcome, saved), (CancelOutcome::Cancelled, true));
+    assert_eq!(hub.snapshot("mine").unwrap().state, RunState::Cancelled);
+}
+
+/// The reply claims its own finish before the interrupt arrives.
+#[tokio::test]
+async fn a_reply_that_finishes_first_is_kept_in_full() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    let hub = e.state.agents.runs.clone();
+    let epoch = hub.snapshot(&sid).unwrap().epoch;
+    assert!(hub.begin_finish(&sid, &epoch));
+    add(&e, &m, &sid, "b", MODE_INTERRUPT).await;
+    e.db.append_event(&sid, "assistant", "qwen3", "message", json!({ "text": "all of it" }), false).unwrap();
+    hub.finish(&sid, &epoch, RunState::Done, "done", json!({}));
+    m.release(100);
+    finished(&e, &sid).await;
+    let saved = texts(&e, &sid);
+    assert_eq!(saved[1], ("assistant".into(), "all of it".into()), "{saved:?}");
+    assert_eq!(saved.len(), 4, "{saved:?}");
+    assert_eq!(m.asked(), ["first", "b"]);
+}
+
+/// The interrupt arrives while the model is held back.
+#[tokio::test]
+async fn an_interrupt_that_comes_first_saves_the_partial_once() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    add(&e, &m, &sid, "b", MODE_INTERRUPT).await;
+    until("b to be sent", || m.hits() == 2).await;
+    m.release(100);
+    finished(&e, &sid).await;
+    let saved = texts(&e, &sid);
+    assert_eq!(saved.len(), 4, "{saved:?}");
+    assert_eq!(saved[1].1, format!("part-1 \n\n{CUT_OFF}"));
+}
+
+#[tokio::test]
+async fn the_message_being_answered_is_taken_and_cannot_be_changed() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    let v = add(&e, &m, &sid, "a", MODE_QUEUE).await;
+    let a = id_of(&v, "a");
+    until("the model", || m.hits() == 1).await;
+    assert_eq!(view_of(&e, &sid).await["items"][0]["state"], "sending");
+    let (st, _) = owner(&e, "PUT", &sid, &format!("/items/{a}"), Some(json!({ "text": "late" }))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = owner(&e, "DELETE", &sid, &format!("/items/{a}"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    m.release(100);
+    finished(&e, &sid).await;
+    assert_eq!(m.hits(), 1);
+}
+
+#[test]
+fn parallel_claims_over_two_handles_have_one_winner() {
+    let e = env();
+    let sid = chat(&e, "local_only");
+    let other = Database::open(&e.state.config.db_path).unwrap();
+    for n in 0..40 {
+        let id = put(&e, &sid, &format!("k{n}"), "a");
+        let go = std::sync::Barrier::new(8);
+        let wins: usize = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|i| {
+                    let (db, id, go) = (if i % 2 == 0 { &e.db } else { &other }, &id, &go);
+                    s.spawn(move || {
+                        go.wait();
+                        usize::from(store::claim(db, id).unwrap_or(false))
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(wins, 1, "round {n}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_file_changed_after_queueing_is_refused() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    let file = tempfile::Builder::new().suffix(".gguf").tempfile().unwrap();
+    std::fs::write(file.path(), b"GGUF1234").unwrap();
+    let name = file.path().file_name().unwrap().to_string_lossy().to_string();
+    let meta = std::fs::metadata(file.path()).unwrap();
+    let changed = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    e.db.upsert_model_file(&crate::db::model_files::ModelFileRecord {
+        path: file.path().to_string_lossy().to_string(),
+        file_name: name.clone(),
+        size: meta.len() as i64,
+        mtime_unix: changed,
+        sha256: "x".into(),
+        gguf_version: Some(3),
+        status: "unverified".into(),
+        expected_sha256: None,
+        first_seen: "2026-01-01T00:00:00Z".into(),
+        last_checked: "2026-01-01T00:00:00Z".into(),
+        detail: String::new(),
+    })
+    .unwrap();
+    let mut body = item(&m, "a", MODE_QUEUE);
+    body["model_id"] = json!(name);
+    let (st, v) = owner(&e, "POST", &sid, "/items", Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    std::fs::write(file.path(), b"GGUF1234 and more").unwrap();
+    m.release(100);
+    paused_and_gone(&e, &sid, NOT_SENT).await;
+    let v = view_of(&e, &sid).await;
+    assert!(v["items"][0]["note"].as_str().unwrap().contains("integrity"), "{v}");
+    assert_eq!(m.hits(), 1);
+    assert_eq!(user_texts(&e, &sid), ["first"]);
+}
+
+#[tokio::test]
+async fn a_model_that_starts_to_run_elsewhere_is_refused() {
+    use crate::providers::model_origin::tests::{engine, Reply};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "api_ok");
+    typed(&e, &m, &sid, "first").await;
+    let away = Arc::new(AtomicBool::new(false));
+    let moved = away.clone();
+    let local = engine(move |route, _| match route {
+        "POST /api/show" if moved.load(Ordering::SeqCst) => {
+            Reply::json(200, r#"{"remote_model":"m","remote_host":"https://cloud.invalid"}"#)
+        }
+        _ => Reply::json(200, "{}"),
+    })
+    .await;
+    let mut body = item(&m, "a", MODE_QUEUE);
+    body["endpoint"] = json!(local.v1());
+    let (st, v) = owner(&e, "POST", &sid, "/items", Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    away.store(true, Ordering::SeqCst);
+    m.release(100);
+    paused_and_gone(&e, &sid, NOT_SENT).await;
+    assert_eq!(local.chats(), 0);
+    assert_eq!(view_of(&e, &sid).await["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_interrupted_paid_call_leaves_no_open_reservation() {
+    let (e, m, paid) = (env(), model().await, model().await);
+    let sid = chat(&e, "api_ok");
+    let body = paid_item(&e, &paid);
+    let (st, v) = owner(&e, "POST", &sid, "/items", Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    until("the paid call", || paid.hits() == 1).await;
+    add(&e, &m, &sid, "next", MODE_INTERRUPT).await;
+    let paid_row = || -> String {
+        e.db.with_conn(|c| Ok(c.query_row("SELECT status FROM spend_ledger WHERE paid = 1", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    until("the reservation to be settled", || paid_row() != "reserved").await;
+    assert_eq!(paid_row(), "unconfirmed");
+    m.release(100);
+    finished(&e, &sid).await;
+}
+
+#[tokio::test]
+async fn a_sender_that_panics_frees_the_chat_and_pauses() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    let v = add(&e, &m, &sid, PANIC_TEXT, MODE_QUEUE).await;
+    let id = id_of(&v, PANIC_TEXT);
+    paused_and_gone(&e, &sid, BROKE).await;
+    let v = view_of(&e, &sid).await;
+    assert_eq!(v["items"][0]["state"], QUEUED, "{v}");
+    let (st, _) = owner(&e, "PUT", &sid, &format!("/items/{id}"), Some(json!({ "text": "a" }))).await;
+    assert_eq!(st, StatusCode::OK);
+    m.release(100);
+    let (st, _) = owner(&e, "POST", &sid, "/continue", None).await;
+    assert_eq!(st, StatusCode::OK);
+    finished(&e, &sid).await;
+    assert_eq!(m.asked(), ["a"]);
+}
+
+#[tokio::test]
+async fn an_interrupt_that_finds_the_chat_busy_stays_an_interrupt() {
+    let e = env();
+    let sid = chat(&e, "local_only");
+    let id = put(&e, &sid, "k", "a");
+    assert!(store::move_first(&e.db, &sid, &id, MODE_INTERRUPT).unwrap());
+    assert!(store::claim(&e.db, &id).unwrap());
+    e.state.agents.runs.begin(&sid).ok().unwrap();
+    let claimed = store::pending(&e.db, &sid).unwrap().remove(0);
+    assert_eq!(send(&e.state, &root(), &sid, &claimed).await, None);
+    let back = store::pending(&e.db, &sid).unwrap().remove(0);
+    assert_eq!((back.state.as_str(), back.mode.as_str()), (QUEUED, MODE_INTERRUPT));
+}
+
+#[tokio::test]
+async fn send_again_sends_that_message_only() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    let id = crashed(&e, &sid, true);
+    put(&e, &sid, "k2", "b");
+    sql(&e, "UPDATE chat_queue SET endpoint = ?1", &m.endpoint);
+    m.release(100);
+    view_of(&e, &sid).await;
+    let (st, v) = owner(&e, "POST", &sid, &format!("/items/{id}/resend"), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    sender_gone(&e, &sid).await;
+    assert_eq!(m.asked(), ["a"]);
+    let v = view_of(&e, &sid).await;
+    assert_eq!((v["items"][0]["text"].as_str(), v["paused"].as_str()), (Some("b"), Some(RESTARTED)), "{v}");
+}

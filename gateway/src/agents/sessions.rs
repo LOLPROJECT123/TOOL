@@ -250,7 +250,7 @@ impl RunHub {
     pub fn publish(&self, session_id: &str, epoch: &str, event: &str, data: serde_json::Value) -> bool {
         let mut runs = self.runs.lock().unwrap();
         let Some(r) = runs.get_mut(session_id) else { return false };
-        if r.epoch != epoch || r.state != RunState::Working {
+        if r.epoch != epoch || r.state != RunState::Working || r.finishing {
             return false;
         }
         if event == "meta" {
@@ -301,29 +301,44 @@ impl RunHub {
     /// request) and end the run as `cancelled`.
     #[cfg(test)]
     pub fn cancel(&self, session_id: &str) -> CancelOutcome {
-        self.cancel_keeping(session_id, |_, _, _| {})
+        self.cancel_keeping(session_id, |_, _, _| true).0
     }
 
     /// `cancel` that first hands the text written so far, with its provider
-    /// and model, to `keep`. No new run can begin until `keep` returns, so
-    /// what it saves lands before the next message (#110).
-    pub fn cancel_keeping(&self, session_id: &str, keep: impl FnOnce(&str, &str, &str)) -> CancelOutcome {
+    /// and model, to `keep`, and says whether `keep` saved it (#110). `keep`
+    /// runs without the registry lock. Until it returns the run stays
+    /// `Working` and `finishing`: the aborted task can't publish or save, and
+    /// no new run can begin, so what is kept lands before the next message.
+    pub fn cancel_keeping(
+        &self,
+        session_id: &str,
+        keep: impl FnOnce(&str, &str, &str) -> bool,
+    ) -> (CancelOutcome, bool) {
+        let (epoch, partial, model) = {
+            let mut runs = self.runs.lock().unwrap();
+            let Some(r) = runs.get_mut(session_id) else { return (CancelOutcome::NotRunning, true) };
+            if r.state != RunState::Working {
+                return (CancelOutcome::NotRunning, true);
+            }
+            if r.finishing {
+                return (CancelOutcome::TooLate, true);
+            }
+            if let Some(h) = r.abort.take() {
+                h.abort();
+            }
+            r.finishing = true;
+            (r.epoch.clone(), r.partial_text.clone(), r.model.clone())
+        };
+        let saved = keep(&partial, &model.0, &model.1);
         let mut runs = self.runs.lock().unwrap();
-        let Some(r) = runs.get_mut(session_id) else { return CancelOutcome::NotRunning };
-        if r.state != RunState::Working {
-            return CancelOutcome::NotRunning;
+        if let Some(r) = runs.get_mut(session_id).filter(|r| r.epoch == epoch) {
+            let data = serde_json::json!({ "reason": "Stopped by you.", "saved": saved });
+            r.push("cancelled", data.to_string());
+            r.state = RunState::Cancelled;
+            r.finishing = false;
+            r.finished_at = Some(Instant::now());
         }
-        if r.finishing {
-            return CancelOutcome::TooLate;
-        }
-        if let Some(h) = r.abort.take() {
-            h.abort();
-        }
-        keep(&r.partial_text, &r.model.0, &r.model.1);
-        r.push("cancelled", serde_json::json!({ "reason": "Stopped by you." }).to_string());
-        r.state = RunState::Cancelled;
-        r.finished_at = Some(Instant::now());
-        CancelOutcome::Cancelled
+        (CancelOutcome::Cancelled, saved)
     }
 
     pub fn snapshot(&self, session_id: &str) -> Option<RunSnapshot> {

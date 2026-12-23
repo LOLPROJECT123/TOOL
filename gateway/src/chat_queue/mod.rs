@@ -16,7 +16,7 @@ mod tests;
 use crate::agents::sessions::{CancelOutcome, RunState};
 use crate::api::{stream_message, AppState, SendMessageReq};
 use crate::db::{Database, EventRecord};
-use crate::principal::{OwnerOnly, Principal};
+use crate::principal::{ChainState, OwnerOnly, OwnerPrincipal, Principal};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -41,6 +41,12 @@ pub const RESTARTED: &str = "TOOL restarted, so nothing waiting was sent by itse
 pub const REPLY_FAILED: &str = "The last reply ended with an error.";
 pub const NOT_SENT: &str = "A waiting message was not answered.";
 pub const NOT_SURE: &str = "Not sure if this was sent.";
+pub const SIGNED_OUT: &str = "The sign-in that asked for this is no longer valid.";
+pub const BROKE: &str = "Something went wrong while sending, so the queue stopped.";
+pub const NOT_SAVED: &str = "The stopped reply could not be saved.";
+/// A queued message with this text makes the sender panic.
+#[cfg(test)]
+const PANIC_TEXT: &str = "panic-in-the-sender";
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -60,6 +66,8 @@ struct Slot {
     gate: Arc<tokio::sync::Mutex<()>>,
     /// Token of the sender task, while one is wanted.
     sender: Option<u64>,
+    /// Who last asked for something to be sent.
+    principal: Option<Principal>,
 }
 
 type Key = (PathBuf, String);
@@ -83,7 +91,7 @@ fn has_sender(state: &AppState, session_id: &str) -> bool {
 }
 
 /// Start the sender if this chat has none. Call with the chat's lock held.
-fn arm(state: &AppState, principal: &Principal, session_id: &str) {
+fn arm(state: &AppState, session_id: &str) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let token = {
         let mut all = slots();
@@ -102,7 +110,7 @@ fn arm(state: &AppState, principal: &Principal, session_id: &str) {
         .snapshot(session_id)
         .filter(|r| r.state != RunState::Working)
         .map(|r| r.epoch);
-    tokio::spawn(sender(state.clone(), principal.clone(), session_id.to_string(), token, seen));
+    tokio::spawn(sender(state.clone(), session_id.to_string(), token, seen));
 }
 
 /// What a restart left behind, settled before anything else is done with the
@@ -114,20 +122,39 @@ fn settle(state: &AppState, session_id: &str) -> anyhow::Result<()> {
     let db = &state.db;
     for item in store::pending(db, session_id)?.iter().filter(|i| i.state == SENDING) {
         // The user event carries the item's id. No event means it never left.
-        let events = db.list_events_since(session_id, 0)?;
-        match events.iter().position(|e| e.payload["queue_item"] == item.id.as_str()) {
-            None => store::put_back(db, &item.id, QUEUED, None, None)?,
-            Some(at) if events[at + 1..].iter().any(|e| e.actor_kind == "assistant") => store::mark_sent(db, &item.id)?,
-            Some(at) => {
-                store::put_back(db, &item.id, UNSURE, Some(NOT_SURE), Some(&events[at].id))?;
-                store::set_paused(db, session_id, Some(NOT_SURE))?;
-            }
+        let events: Vec<EventRecord> =
+            db.list_events_since(session_id, 0)?.into_iter().filter(|e| e.event_type == "message").collect();
+        let Some(at) = events.iter().rposition(|e| e.payload["queue_item"] == item.id.as_str()) else {
+            store::put_back(db, &item.id, QUEUED, None, None)?;
+            continue;
+        };
+        let after = &events[at + 1..];
+        // `event_id` still naming that line means this attempt neither wrote it
+        // nor took it over: a later reply answers something else.
+        let earlier = item.event_id.as_deref() == Some(events[at].id.as_str());
+        if earlier && after.iter().any(|e| e.actor_kind == "assistant") {
+            store::put_back(db, &item.id, QUEUED, None, Some(&events[at].id))?;
+        } else if !earlier && after.first().is_some_and(|e| e.actor_kind == "assistant") {
+            store::mark_sent(db, &item.id)?;
+        } else {
+            store::put_back(db, &item.id, UNSURE, Some(NOT_SURE), Some(&events[at].id))?;
+            store::set_paused(db, session_id, Some(NOT_SURE))?;
         }
     }
-    if store::paused(db, session_id)?.is_none() && !store::pending(db, session_id)?.is_empty() {
-        store::set_paused(db, session_id, Some(RESTARTED))?;
+    if !store::pending(db, session_id)?.is_empty() {
+        // Nothing asked for before the restart goes by itself.
+        store::calm(db, session_id)?;
+        if store::paused(db, session_id)?.is_none() {
+            store::set_paused(db, session_id, Some(RESTARTED))?;
+        }
     }
     Ok(())
+}
+
+/// Pause, so that nothing waiting goes by itself, however it was asked for.
+fn pause(db: &Database, session_id: &str, reason: &str) -> anyhow::Result<()> {
+    store::calm(db, session_id)?;
+    store::set_paused(db, session_id, Some(reason))
 }
 
 /// An empty queue has nothing to be paused.
@@ -142,7 +169,7 @@ fn tidy(db: &Database, session_id: &str) -> anyhow::Result<()> {
 
 enum Step {
     Wait,
-    Send(Box<Item>),
+    Send(Box<(Item, Principal)>),
     Exit,
 }
 
@@ -170,6 +197,17 @@ fn waiting_for_owner(state: &AppState, session_id: &str) -> bool {
     state.inbox.snapshot(&state.db).needs_you.iter().any(|c| c.session_id == session_id)
 }
 
+/// Is the owner sign-in still good? The root token has no session to revoke.
+fn signed_in(db: &Database, principal: &Principal) -> bool {
+    match principal {
+        Principal::Owner(OwnerPrincipal { session_id: None }) => true,
+        Principal::Owner(OwnerPrincipal { session_id: Some(id) }) => {
+            matches!(crate::principal::chain_state(db, std::slice::from_ref(id)), Ok(ChainState::Live))
+        }
+        _ => false,
+    }
+}
+
 fn step(state: &AppState, session_id: &str, seen: &mut Option<String>) -> anyhow::Result<Step> {
     let db = &state.db;
     if next(db, session_id)?.is_none() {
@@ -182,18 +220,51 @@ fn step(state: &AppState, session_id: &str, seen: &mut Option<String>) -> anyhow
         if seen.as_deref() != Some(run.epoch.as_str()) {
             *seen = Some(run.epoch);
             if run.state == RunState::Failed {
-                store::set_paused(db, session_id, Some(REPLY_FAILED))?;
+                pause(db, session_id, REPLY_FAILED)?;
             }
         }
     }
     let Some(item) = next(db, session_id)? else { return Ok(Step::Exit) };
-    if waiting_for_owner(state, session_id) || !store::claim(db, &item.id)? {
+    if waiting_for_owner(state, session_id) {
         return Ok(Step::Wait);
     }
-    Ok(Step::Send(Box::new(item)))
+    let principal = slots().get(&key(state, session_id)).and_then(|s| s.principal.clone());
+    let Some(principal) = principal.filter(|p| signed_in(db, p)) else {
+        pause(db, session_id, SIGNED_OUT)?;
+        return Ok(Step::Exit);
+    };
+    if !store::claim(db, &item.id)? {
+        return Ok(Step::Wait);
+    }
+    Ok(Step::Send(Box::new((item, principal))))
 }
 
-async fn sender(state: AppState, principal: Principal, session_id: String, token: u64, mut seen: Option<String>) {
+/// A sender that panics leaves its chat free for another, and paused.
+struct Guard {
+    state: AppState,
+    session_id: String,
+    token: u64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        if let Some(s) = slots().get_mut(&key(&self.state, &self.session_id)) {
+            if s.sender == Some(self.token) {
+                s.sender = None;
+            }
+        }
+        // Storage may be what broke: a second panic here would abort.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pause(&self.state.db, &self.session_id, BROKE);
+        }));
+    }
+}
+
+async fn sender(state: AppState, session_id: String, token: u64, mut seen: Option<String>) {
+    let _guard = Guard { state: state.clone(), session_id: session_id.clone(), token };
     loop {
         let gate = lock(&state, &session_id).await;
         if slots().get(&key(&state, &session_id)).and_then(|s| s.sender) != Some(token) {
@@ -204,7 +275,8 @@ async fn sender(state: AppState, principal: Principal, session_id: String, token
                 drop(gate);
                 tokio::time::sleep(POLL).await;
             }
-            Ok(Step::Send(item)) => {
+            Ok(Step::Send(claimed)) => {
+                let (item, principal) = *claimed;
                 // The lock is held until the run exists, so Stop and interrupt
                 // can't slip in between the claim and the run.
                 let sent = send(&state, &principal, &session_id, &item).await;
@@ -240,6 +312,8 @@ fn event_of(db: &Database, session_id: &str, item_id: &str) -> Option<EventRecor
 /// through. Returns the run's epoch when a run started.
 async fn send(state: &AppState, principal: &Principal, session_id: &str, item: &Item) -> Option<String> {
     let db = &state.db;
+    #[cfg(test)]
+    assert!(item.text != PANIC_TEXT, "test panic");
     let Ok(Some(session)) = db.get_session(session_id) else {
         refuse(db, session_id, item, "This chat no longer exists.");
         return None;
@@ -250,6 +324,10 @@ async fn send(state: &AppState, principal: &Principal, session_id: &str, item: &
         let last = db.list_events_since(session_id, 0).ok()?.pop()?;
         (last.id == id && last.payload["text"] == item.text.as_str()).then_some(last)
     });
+    if stored.is_some() && store::reusing(db, &item.id).is_err() {
+        refuse(db, session_id, item, "Could not update the message queue.");
+        return None;
+    }
     let req = SendMessageReq {
         text: item.text.clone(),
         provider: Some(item.provider.clone()),
@@ -274,7 +352,7 @@ async fn send(state: &AppState, principal: &Principal, session_id: &str, item: &
         .unwrap_or_default();
     if status == StatusCode::CONFLICT && body["status"] == "working" {
         // Someone else's reply got there first: wait for it.
-        let _ = store::put_back(db, &item.id, QUEUED, None, item.event_id.as_deref());
+        let _ = store::unclaim(db, &item.id, item.event_id.as_deref());
         return None;
     }
     let why = body["error"].as_str().unwrap_or("The gateway refused it.");
@@ -287,7 +365,7 @@ fn refuse(db: &Database, session_id: &str, item: &Item, why: &str) {
     let why: String = why.chars().take(MAX_NOTE).collect();
     let event = event_of(db, session_id, &item.id).map(|e| e.id).or_else(|| item.event_id.clone());
     let _ = store::put_back(db, &item.id, QUEUED, Some(&why), event.as_deref());
-    let _ = store::set_paused(db, session_id, Some(NOT_SENT));
+    let _ = pause(db, session_id, NOT_SENT);
     audit(db, session_id, "not sent");
 }
 
@@ -341,12 +419,13 @@ pub fn user_event(
 // ---- stopping ----
 
 /// Stop the reply and keep what was written, saved once. A reply that already
-/// finished is left to be saved in full.
-fn cancel_keeping_partial(state: &AppState, session_id: &str) -> CancelOutcome {
+/// finished is left to be saved in full. The flag is false when what was
+/// written could not be saved.
+fn cancel_keeping_partial(state: &AppState, session_id: &str) -> (CancelOutcome, bool) {
     let db = &state.db;
-    let outcome = state.agents.runs.cancel_keeping(session_id, |partial, provider, model| {
+    let (outcome, saved) = state.agents.runs.cancel_keeping(session_id, |partial, provider, model| {
         if partial.trim().is_empty() {
-            return;
+            return true;
         }
         let payload = json!({
             "text": format!("{partial}\n\n{CUT_OFF}"),
@@ -354,25 +433,26 @@ fn cancel_keeping_partial(state: &AppState, session_id: &str) -> CancelOutcome {
             "model": model,
             "stopped_early": true,
         });
-        if db.append_event(session_id, "assistant", model, "message", payload, false).is_err() {
+        let saved = db.append_event(session_id, "assistant", model, "message", payload, false).is_ok();
+        if !saved {
             tracing::warn!(session_id, "could not save a stopped reply");
         }
+        saved
     });
     if outcome == CancelOutcome::Cancelled {
         let _ = db.update_session_status(session_id, "cancelled");
     }
-    outcome
+    (outcome, saved)
 }
 
 /// The Stop button: pause the queue, then stop the reply.
-pub async fn stop(state: &AppState, session_id: &str) -> CancelOutcome {
+pub async fn stop(state: &AppState, session_id: &str) -> (CancelOutcome, bool) {
     let _gate = lock(state, session_id).await;
     let paused = settle(state, session_id).and_then(|()| {
         if store::pending(&state.db, session_id)?.is_empty() {
             return Ok(());
         }
-        store::calm(&state.db, session_id)?;
-        store::set_paused(&state.db, session_id, Some(STOPPED))
+        pause(&state.db, session_id, STOPPED)
     });
     if paused.is_err() {
         tracing::warn!(session_id, "could not pause the message queue");
@@ -414,6 +494,11 @@ async fn open(state: &AppState, session_id: &str) -> Result<tokio::sync::OwnedMu
 }
 
 fn view(state: &AppState, session_id: &str) -> Reply {
+    view_after(state, session_id, true)
+}
+
+/// The queue. `saved` is false when a stopped reply could not be saved.
+fn view_after(state: &AppState, session_id: &str, saved: bool) -> Reply {
     let db = &state.db;
     let chat = db.get_session(session_id).map_err(internal)?.map(|s| s.privacy_class).unwrap_or_default();
     let items: Vec<Value> = store::pending(db, session_id)
@@ -436,6 +521,7 @@ fn view(state: &AppState, session_id: &str) -> Reply {
         "running": run.is_some_and(|r| r.state == RunState::Working),
         "waiting_for_you": waiting_for_owner(state, session_id),
         "limit": MAX_ITEMS,
+        "saved": saved,
     }))
     .into_response())
 }
@@ -486,7 +572,8 @@ async fn add_handler(
     if store::known_key(db, &sid, &req.client_key).map_err(internal)? {
         return view(&state, &sid);
     }
-    if store::pending(db, &sid).map_err(internal)?.len() >= MAX_ITEMS {
+    let waiting = store::pending(db, &sid).map_err(internal)?.len();
+    if waiting >= MAX_ITEMS {
         return Err(fail(StatusCode::CONFLICT, "20 messages are already waiting in this chat."));
     }
     let session = db.get_session(&sid).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "Session not found"))?;
@@ -510,29 +597,46 @@ async fn add_handler(
     )
     .map_err(internal)?;
     audit(db, &sid, "added");
+    let mut saved = true;
     if mode != MODE_QUEUE {
         let id = store::id_for_key(db, &sid, &req.client_key).map_err(internal)?.unwrap_or_default();
-        send_at_once(&state, &sid, &id, mode)?;
+        saved = send_at_once(&state, &sid, &id, mode)?;
+    } else if waiting == 0 {
+        // Stop on an empty queue leaves no mark, and this message may have been
+        // on its way when it was pressed.
+        let ended = match state.agents.runs.snapshot(&sid).map(|r| r.state) {
+            Some(RunState::Cancelled) => Some(STOPPED),
+            Some(RunState::Failed) => Some(REPLY_FAILED),
+            _ => None,
+        };
+        if let Some(why) = ended {
+            pause(db, &sid, why).map_err(internal)?;
+        }
     }
     start(&state, &principal, &sid)?;
-    view(&state, &sid)
+    view_after(&state, &sid, saved)
 }
 
 /// Put a waiting message first and stop the reply, keeping what was written.
 /// If the reply just finished, it is saved in full and the message follows.
-fn send_at_once(state: &AppState, sid: &str, id: &str, mode: &str) -> Result<(), Response> {
+fn send_at_once(state: &AppState, sid: &str, id: &str, mode: &str) -> Result<bool, Response> {
     if !store::move_first(&state.db, sid, id, mode).map_err(internal)? {
         return Err(fail(StatusCode::CONFLICT, "That message can't be sent now."));
     }
-    cancel_keeping_partial(state, sid);
+    let (_, saved) = cancel_keeping_partial(state, sid);
+    if !saved {
+        // The unsaved text is still on screen: don't start a reply over it.
+        pause(&state.db, sid, NOT_SAVED).map_err(internal)?;
+    }
     audit(&state.db, sid, mode);
-    Ok(())
+    Ok(saved)
 }
 
-/// Start the sender if there is something it may send.
+/// Remember who asked, and start the sender if there is something to send.
 fn start(state: &AppState, principal: &Principal, sid: &str) -> Result<(), Response> {
+    slots().entry(key(state, sid)).or_default().principal = Some(principal.clone());
     if next(&state.db, sid).map_err(internal)?.is_some() {
-        arm(state, principal, sid);
+        arm(state, sid);
     }
     Ok(())
 }
@@ -621,12 +725,13 @@ async fn now_handler(
         return Err(fail(StatusCode::BAD_REQUEST, "Unknown way of sending."));
     }
     let _gate = open(&state, &sid).await?;
-    send_at_once(&state, &sid, &id, mode)?;
+    let saved = send_at_once(&state, &sid, &id, mode)?;
     start(&state, &principal, &sid)?;
-    view(&state, &sid)
+    view_after(&state, &sid, saved)
 }
 
-/// The owner's answer to "Not sure if this was sent": send it again.
+/// The owner's answer to "Not sure if this was sent": send it again. Only that
+/// message goes; the rest waits for Continue.
 async fn resend_handler(
     OwnerOnly(principal): OwnerOnly,
     State(state): State<AppState>,
@@ -640,7 +745,8 @@ async fn resend_handler(
         .find(|i| i.id == id && i.state == UNSURE)
         .ok_or_else(|| fail(StatusCode::CONFLICT, STARTED))?;
     store::put_back(db, &id, QUEUED, None, item.event_id.as_deref()).map_err(internal)?;
-    store::set_paused(db, &sid, None).map_err(internal)?;
+    pause(db, &sid, RESTARTED).map_err(internal)?;
+    store::move_first(db, &sid, &id, MODE_SEND_NOW).map_err(internal)?;
     audit(db, &sid, "send again");
     start(&state, &principal, &sid)?;
     view(&state, &sid)
