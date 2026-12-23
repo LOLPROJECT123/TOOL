@@ -1,6 +1,8 @@
 pub mod device_probe;
 pub mod git_guard;
 pub mod lifecycle;
+/// Private git folders for sandboxed runs. Nothing calls it yet.
+mod git_private;
 
 use crate::db::{ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
