@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { BtwPanel } from '../../components/BtwPanel';
+import { UsageMeterStrip } from '../../components/usage-meter/UsageMeterStrip';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import type { Chat } from './useChat';
@@ -82,6 +83,13 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           <SendChoices disabled={!prompt.trim()} onSend={(mode) => void chat.queueDraft(mode)} />
         </div>
       )}
+      <UsageMeterStrip
+        chatId={chatId}
+        selectedModel={chat.selected.model_id}
+        selectedProvider={chat.selected.provider}
+        sending={sending}
+        refreshKey={chat.events.length}
+      />
       <div className="m-composer">
         <button
           type="button"
