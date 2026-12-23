@@ -3,13 +3,16 @@
 //! An Ollama engine can forward a model to another company's computer, and
 //! has routes that reach outside. `check` looks at each loopback request
 //! before the key is read:
-//! - under Local Only, an Ollama gets only the routes that stay here;
-//! - a model the request names is asked about (`model_origin::check`), for
-//!   an Ollama on any path and for any server on an engine's route.
+//! - an Ollama gets only the routes listed here, and with Local Only on only
+//!   those that stay on this computer;
+//! - a model named in the body or in the path is asked about
+//!   (`model_origin::check`), for an Ollama on any route and for any server on
+//!   an engine's route.
 //!
 //! Paths are judged in normal form (lower case, repeated and trailing
-//! slashes ignored). What is sent stays as written. The questions carry no
-//! key and no text of the request except a model's name.
+//! slashes ignored); a model's name keeps its case. What is sent stays as
+//! written. The questions carry no key and no text of the request except a
+//! model's name.
 
 use crate::providers::{endpoint_http_client, model_origin};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -17,7 +20,8 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub const LOCAL_ONLY_REFUSAL: &str = "Local Only is on for this chat, and this request could leave your computer.";
-/// More different names than this in one body are not asked about.
+pub const UNKNOWN_ROUTE_REFUSAL: &str = "TOOL doesn't know this Ollama route, so nothing was sent.";
+/// More different names than this in one request are not asked about.
 const MAX_NAMES: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_BYTES: usize = 64 * 1024;
@@ -44,21 +48,44 @@ enum Server {
     Ollama,
     Other,
     CannotTell,
+    /// No answer at all.
+    Silent,
 }
 
-/// The path split where the API starts (the last `api` or `v1`): what is
-/// mounted before it, and the segments from there on, in lower case. Without
-/// either, both are empty and the engine is asked at the root. Ollama's Codex
-/// route forwards everything under it, so it is taken from its own start.
-fn split(path: &str) -> (String, Vec<String>) {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let codex = parts.windows(2).position(|p| p[0].eq_ignore_ascii_case("api") && p[1].eq_ignore_ascii_case("codex"));
-    let last = parts.iter().rposition(|s| s.eq_ignore_ascii_case("api") || s.eq_ignore_ascii_case("v1"));
-    let Some(start) = codex.or(last) else {
-        return (String::new(), Vec::new());
-    };
-    let prefix = parts[..start].iter().map(|s| format!("/{s}")).collect();
-    (prefix, parts[start..].iter().map(|s| s.to_ascii_lowercase()).collect())
+/// Routes of an Ollama that stay on this computer.
+fn stays_here(route: &[&str]) -> bool {
+    matches!(
+        route,
+        ["api", "chat" | "generate" | "embed" | "embeddings" | "tags" | "ps" | "show" | "version"]
+            | ["v1", "chat", "completions"]
+            | ["v1", "completions" | "embeddings" | "models"]
+            | ["v1", "models", _, ..]
+    )
+}
+
+/// Routes an Ollama gets. Without Local Only, also those that involve only
+/// Ollama's own service or this computer. Everything else is refused,
+/// including `/api/codex/...`, which Ollama forwards elsewhere. (A percent
+/// spelling never gets here: the URL check refuses '%' in a path.)
+fn listed(route: &[&str], local_only: bool) -> bool {
+    stays_here(route)
+        || (!local_only
+            && matches!(
+                route,
+                ["api", "pull" | "push" | "create" | "copy" | "delete"]
+                    | ["api", "blobs", _]
+                    | ["v1", "responses" | "messages"]
+            ))
+}
+
+/// Routes whose body has to be a readable JSON object.
+fn takes_a_model(route: &[&str]) -> bool {
+    matches!(
+        route,
+        ["api", "chat" | "generate" | "embed" | "embeddings"]
+            | ["v1", "chat", "completions"]
+            | ["v1", "completions" | "embeddings" | "responses" | "messages"]
+    )
 }
 
 /// A model route, or another route Ollama is known to have.
@@ -71,26 +98,6 @@ fn engine_route(route: &[&str]) -> bool {
         }
         _ => false,
     }
-}
-
-fn stays_here(route: &[&str]) -> bool {
-    matches!(
-        route,
-        ["api", "chat" | "generate" | "embed" | "embeddings" | "tags" | "ps" | "show" | "version"]
-            | ["v1", "chat", "completions"]
-            | ["v1", "completions" | "embeddings" | "models"]
-            | ["v1", "models", _]
-    )
-}
-
-/// Routes whose body has to be a readable JSON object.
-fn takes_a_model(route: &[&str]) -> bool {
-    matches!(
-        route,
-        ["api", "chat" | "generate" | "embed" | "embeddings"]
-            | ["v1", "chat", "completions"]
-            | ["v1", "completions" | "embeddings" | "responses" | "messages"]
-    )
 }
 
 /// The values of every top-level `model` and `name` key, duplicates
@@ -120,13 +127,13 @@ fn named_values(body: &str) -> Result<Vec<Value>, serde_json::Error> {
     Ok(names)
 }
 
-/// Ask the server whether it is Ollama.
+/// Ask the server at `base` whether it is Ollama.
 async fn probe(base: &str) -> Server {
     let Ok(client) = endpoint_http_client(PROBE_TIMEOUT) else {
         return Server::CannotTell;
     };
     let Ok(mut resp) = client.get(format!("{base}/api/version")).send().await else {
-        return Server::CannotTell;
+        return Server::Silent;
     };
     match resp.status().as_u16() {
         200 => {}
@@ -150,72 +157,91 @@ async fn probe(base: &str) -> Server {
 /// `Err` holds the refusal, a fixed text that quotes nothing of the request.
 pub async fn check(req: &Request<'_>) -> Result<(), String> {
     let unchecked = || model_origin::UNCHECKED.to_string();
-    let (prefix, route) = split(req.path);
-    let route: Vec<&str> = route.iter().map(String::as_str).collect();
-    let base = format!("{}{}", req.origin, prefix);
-    let engine = engine_route(&route);
-    // Routes that only an engine route can be refused for when the server
-    // can't be told: the model routes and the ones that can go out.
-    let can_go_out = match route.as_slice() {
-        ["v1", ..] => true,
-        ["api", name, ..] => takes_a_model(&route) || (engine && GOES_OUT.contains(name)),
-        _ => false,
-    };
-
-    // The server's answer to "are you Ollama?", asked once when needed.
-    let mut server = None;
-    // A GET or HEAD without a body, away from `/api`, gives an engine
-    // nothing to send on, so no question is needed.
-    let reads_only = matches!(req.method, "GET" | "HEAD") && req.body.is_none() && route.first() != Some(&"api");
-    if req.local_only && !reads_only {
-        let answer = probe(&base).await;
-        match answer {
-            Server::Ollama if !stays_here(&route) => return Err(LOCAL_ONLY_REFUSAL.into()),
-            Server::CannotTell if can_go_out => return Err(unchecked()),
-            _ => {}
-        }
-        server = Some(answer);
-    }
+    let parts: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    let lower: Vec<String> = parts.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let lower: Vec<&str> = lower.iter().map(String::as_str).collect();
+    // `/v1/models/<name>` carries a model's name in the path.
+    let in_path = lower.windows(3).position(|w| w[0] == "v1" && w[1] == "models");
+    let path_model = in_path.map(|at| parts[at + 2..].join("/"));
+    // Where the API starts, for a server mounted under a prefix.
+    let start = in_path
+        .or_else(|| lower.iter().rposition(|s| matches!(*s, "api" | "v1")))
+        .unwrap_or(lower.len());
+    let prefix: String = parts[..start].iter().map(|s| format!("/{s}")).collect();
+    let route = &lower[start..];
+    let codex = lower.windows(2).any(|w| w == ["api", "codex"]);
+    let engine = engine_route(route) || path_model.is_some();
 
     let body = req.body.unwrap_or("");
     let text = body.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
-    if text.is_empty() {
-        return Ok(());
-    }
-    let names = match named_values(body) {
-        Ok(names) => names,
-        Err(_) => {
-            let meant_as_json = text.starts_with(['{', '[']) || req.content_type == Some("application/json");
-            if takes_a_model(&route) || (engine && meant_as_json) {
-                return Err(unchecked());
-            }
-            return Ok(());
+    let json_like = text.starts_with(['{', '[']) || req.content_type == Some("application/json");
+    let names = if text.is_empty() {
+        Vec::new()
+    } else {
+        match named_values(body) {
+            Ok(names) => names,
+            Err(_) if takes_a_model(route) || (engine && json_like) => return Err(unchecked()),
+            Err(_) => Vec::new(),
         }
     };
-    if names.is_empty() {
+    let has_names = !names.is_empty() || path_model.is_some();
+
+    // Asked before every request, and the answer isn't kept: a server can
+    // change behind a port. At the root of the address first, then where a
+    // mounted server would be, if the path shows where that is (the rest of
+    // the path stays out of the question).
+    let mut base = req.origin.to_string();
+    let mut server = probe(&base).await;
+    let mut known_route: &[&str] = &lower;
+    if server != Server::Ollama && !prefix.is_empty() && !route.is_empty() {
+        base.push_str(&prefix);
+        if server != Server::Silent {
+            let mounted = probe(&base).await;
+            if mounted == Server::Ollama {
+                known_route = route;
+            }
+            if mounted != Server::Other || server == Server::Other {
+                server = mounted;
+            }
+        }
+    }
+    match server {
+        Server::Ollama => {
+            if !listed(known_route, req.local_only) {
+                return Err(if req.local_only { LOCAL_ONLY_REFUSAL } else { UNKNOWN_ROUTE_REFUSAL }.into());
+            }
+        }
+        Server::Other => {}
+        Server::CannotTell | Server::Silent => {
+            let can_go_out = match route {
+                ["v1", ..] => true,
+                ["api", name, ..] => takes_a_model(route) || (engine && GOES_OUT.contains(name)),
+                _ => false,
+            };
+            // A read without a body or a model name, away from `/api`,
+            // hands over nothing.
+            let plain_read =
+                matches!(req.method, "GET" | "HEAD") && text.is_empty() && !has_names && !lower.contains(&"api");
+            if !plain_read && (codex || (req.local_only && can_go_out) || (has_names && engine)) {
+                return Err(unchecked());
+            }
+        }
+    }
+    // Other services use `name` for their own things.
+    if !(server == Server::Ollama || (server == Server::Other && engine)) {
         return Ok(());
     }
-    // The model is checked for an Ollama on any path, and for any server on
-    // an engine's route. Other services use `name` for their own things.
-    let server = match server {
-        Some(answer) => answer,
-        None => probe(&base).await,
-    };
-    match server {
-        Server::Ollama => {}
-        Server::CannotTell if engine => return Err(unchecked()),
-        Server::Other if engine => {}
-        _ => return Ok(()),
-    }
+
     let mut models: Vec<&str> = Vec::new();
     for value in &names {
         let Some(model) = value.as_str() else {
             return Err(unchecked());
         };
-        if !models.contains(&model) {
-            models.push(model);
-        }
+        models.push(model);
     }
+    models.extend(path_model.as_deref());
+    models.sort_unstable();
+    models.dedup();
     if models.len() > MAX_NAMES {
         return Err(unchecked());
     }

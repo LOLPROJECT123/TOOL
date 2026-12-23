@@ -115,17 +115,33 @@ fn header_ok(name: &str) -> bool {
         || lower.starts_with("proxy-"))
 }
 
-/// Does the entry let a request reach a model provider's API?
-fn reaches_a_provider(e: &EgressManifestEntry) -> bool {
-    e.allowed_path_prefixes.iter().any(|p| model_hosts::reaches_model_api(&e.host, p))
+/// Does the entry let a request reach a model provider's API: a known
+/// provider's, or an internet address saved for a small-job model under
+/// `openai_compat`? Addresses chosen for one chat aren't stored, so they
+/// aren't covered.
+fn reaches_a_provider(db: &Database, e: &EgressManifestEntry) -> anyhow::Result<bool> {
+    let own: Vec<reqwest::Url> = crate::spend::slots::list(db)?
+        .into_iter()
+        .filter(|s| s.provider == "openai_compat")
+        .filter_map(|s| s.endpoint)
+        .filter(|ep| crate::providers::destination("openai_compat", Some(ep)) == crate::providers::Destination::Internet)
+        .filter_map(|ep| crate::providers::parse_endpoint(&ep).ok())
+        .collect();
+    Ok(e.allowed_path_prefixes.iter().any(|p| {
+        model_hosts::reaches_model_api(&e.host, p) || own.iter().any(|url| model_hosts::reaches_address(&e.host, p, url))
+    }))
+}
+
+fn not_a_provider(db: &Database, e: &EgressManifestEntry) -> R<()> {
+    match reaches_a_provider(db, e).map_err(internal)? {
+        true => Err(bad(model_hosts::REFUSAL)),
+        false => Ok(()),
+    }
 }
 
 /// Check an entry. `gateway_port` is refused for loopback hosts.
 pub fn validate_entry(e: &EgressManifestEntry, gateway_port: u16) -> R<()> {
-    if reaches_a_provider(e) {
-        return Err(bad(model_hosts::REFUSAL));
-    }
-    if!name_ok(&e.id, 64, &[]) {
+    if !name_ok(&e.id, 64, &[]) {
         return Err(bad("id must be 1-64 characters: lowercase letters, digits, '-', '_', '.'."));
     }
     // host[:port] exactly, lowercase, nothing else.
@@ -260,6 +276,7 @@ fn update(db: &Database, f: impl FnOnce(&mut Vec<EgressManifestEntry>) -> bool) 
 
 /// Open an approval for `e`. Returns the public record (never the code).
 pub fn request_approval(db: &Database, e: &EgressManifestEntry, gateway_port: u16, requested_by: &str) -> R<(Value, String)> {
+    not_a_provider(db, e)?;
     validate_entry(e, gateway_port)?;
     let hash = manifest_hash(e);
     let expires = (chrono::Utc::now() + chrono::Duration::minutes(APPROVAL_TTL_MINUTES)).to_rfc3339();
@@ -272,6 +289,7 @@ pub fn request_approval(db: &Database, e: &EgressManifestEntry, gateway_port: u1
 
 /// Register `e` by using up an owner-approved approval for exactly `e`.
 pub fn register(db: &Database, e: &EgressManifestEntry, approval_id: &str, gateway_port: u16) -> R<String> {
+    not_a_provider(db, e)?;
     validate_entry(e, gateway_port)?;
     let hash = manifest_hash(e);
     match db.consume_granted_approval(approval_id, APPROVAL_SESSION, &hash).map_err(internal)? {
@@ -374,8 +392,10 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
         }
     }
     // Entries registered earlier are judged on every use.
-    if reaches_a_provider(&entry) {
-        return Err(deny(StatusCode::FORBIDDEN, model_hosts::REFUSAL.into()));
+    match reaches_a_provider(env.db, &entry) {
+        Ok(false) => {}
+        Ok(true) => return Err(deny(StatusCode::FORBIDDEN, model_hosts::REFUSAL.into())),
+        Err(_) => return Err(deny(StatusCode::INTERNAL_SERVER_ERROR, "Your saved model addresses could not be read, so nothing was sent.".into())),
     }
     if validate_entry(&entry, env.gateway_port).is_err() {
         return Err(deny(StatusCode::FORBIDDEN, "The stored manifest entry is not valid; register it again.".into()));
@@ -576,7 +596,7 @@ async fn list_handler(_o: OwnerOnly, State(state): State<crate::api::AppState>) 
                 .iter()
                 .map(|e| {
                     let mut row = json!({ "entry": e, "manifest_sha256": manifest_hash(e), "key_stored": state.vault.get_key(&e.vault_secret_ref).is_some() });
-                    if reaches_a_provider(e) {
+                    if matches!(reaches_a_provider(&state.db, e), Ok(true)) {
                         row["note"] = json!("This address belongs to an AI model provider, so this entry isn't used any more. Add it under providers instead.");
                     }
                     row

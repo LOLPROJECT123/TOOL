@@ -7,6 +7,7 @@ const PROVIDER_TEXT: &str = "This address belongs to an AI model provider. Add i
 const LOCAL_TEXT: &str = "Local Only is on for this chat, and this request could leave your computer.";
 const FORWARDED_TEXT: &str = "This Ollama model runs on another company's computer";
 const UNCHECKED_TEXT: &str = "TOOL could not check where this model runs, so nothing was sent.";
+const UNKNOWN_TEXT: &str = "TOOL doesn't know this Ollama route, so nothing was sent.";
 
 /// An entry put straight into the database, as one registered earlier is.
 fn store(db: &Database, x: &EgressManifestEntry) {
@@ -112,7 +113,7 @@ enum Kind {
 }
 
 async fn engine(kind: Kind) -> (SocketAddr, Seen) {
-    server(move |req| {
+    stand_in(true, move |req| {
         let line = req.lines().next().unwrap_or("");
         if line.starts_with("GET /api/version ") {
             return match kind {
@@ -276,7 +277,7 @@ async fn paths_and_bodies_are_judged_in_normal_form() {
 
 /// Answers `status` to everything but the lamp.
 async fn login_service(status: u16) -> (SocketAddr, Seen) {
-    server(move |req| {
+    stand_in(true, move |req| {
         if req.starts_with("POST /api/services/light ") {
             return http_ok("on", "");
         }
@@ -303,8 +304,197 @@ async fn a_name_in_another_services_body_is_its_own() {
 }
 
 #[tokio::test]
-async fn an_ollama_is_asked_about_a_model_on_any_path() {
+async fn an_ollama_gets_only_routes_it_is_known_to_have() {
     let l = Loop::new(Kind::Ollama, "api_ok").await;
-    l.refused("/api/services/light", r#"{"Model":"llama3:cloud"}"#, FORWARDED_TEXT).await;
-    l.refused("/items", r#"{"Model":"copy-of-remote"}"#, FORWARDED_TEXT).await;
+    for path in [
+        "/api/codex/v1/responses",
+        "/api/codex/responses",
+        "/api/codex/v1/api/chat",
+        "/api/me",
+        "/api/usage",
+        "/api/web_search",
+        "/api/experimental/web_fetch",
+        "/api/services/light",
+        "/api/pull/v1",
+        "/v1/api/pull",
+        "/v1/things",
+        "/items",
+    ] {
+        l.refused(path, r#"{"q":"PROMPTTEXT"}"#, UNKNOWN_TEXT).await;
+    }
+    for path in ["/api/pull", "/api/push", "/api/create", "/api/copy", "/api/delete", "/api/blobs/sha256:1", "/v1/responses", "/v1/messages"] {
+        l.sent(path, r#"{"q":"x"}"#).await;
+    }
+    l.refused("/v1/messages", r#"{"model":"copy-of-remote"}"#, FORWARDED_TEXT).await;
+
+    let unsure = Loop::new(Kind::Unsure, "api_ok").await;
+    for path in ["/api/codex/responses", "/api/codex/v1/api/chat"] {
+        unsure.refused(path, r#"{"q":"x"}"#, UNCHECKED_TEXT).await;
+    }
+    let other = Loop::new(Kind::Plain, "api_ok").await;
+    other.sent("/api/codex/responses", r#"{"q":"x"}"#).await;
+}
+
+#[tokio::test]
+async fn a_model_named_in_the_path_is_checked() {
+    for class in ["api_ok", "local_only"] {
+        let l = Loop::new(Kind::Ollama, class).await;
+        let get = |path: &str| format!("http://{}{}", l.addr, path);
+        for path in ["/v1/models/any:cloud?q=1", "/v1/models/Any:120b-cloud", "/v1/models/copy-of-remote", "/V1//Models/copy-of-remote/"] {
+            let (st, b) = proxy_call(&l.env.app, &l.token, &l.session, "GET", &get(path), None).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{class} {path}: {b}");
+            assert!(b.contains(FORWARDED_TEXT), "{class} {path}: {b}");
+            for r in l.take() {
+                assert!(r.starts_with("GET /api/version ") || r.starts_with("POST /api/show "), "{class} {path} sent: {r}");
+                assert!(!r.contains(SECRET), "{r}");
+            }
+        }
+        for path in ["/v1/models", "/v1/models/llama3", "/v1/models/api"] {
+            let (st, b) = proxy_call(&l.env.app, &l.token, &l.session, "GET", &get(path), None).await;
+            assert_eq!(st, StatusCode::OK, "{class} {path}: {b}");
+            assert!(l.take().last().unwrap().starts_with(&format!("GET {path} ")));
+        }
+        let unsure = Loop::new(Kind::Unsure, class).await;
+        let url = format!("http://{}/v1/models/any:cloud", unsure.addr);
+        let (st, b) = proxy_call(&unsure.env.app, &unsure.token, &unsure.session, "GET", &url, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+        assert!(b.contains(UNCHECKED_TEXT), "{b}");
+        assert!(unsure.take().iter().all(|r| !r.contains(SECRET)));
+    }
+}
+
+#[tokio::test]
+async fn an_ollama_mounted_under_a_prefix_is_found() {
+    // The mount point may itself have "api" or "v1" in it.
+    for prefix in ["/ollama", "/api/ollama", "/v1/engines/api"] {
+        let mut l = Loop::new(Kind::Plain, "local_only").await;
+        (l.addr, l.seen) = stand_in(true, move |req| {
+            if req.starts_with(&format!("GET {prefix}/api/version ")) {
+                return http_ok(r#"{"version":"0.40.0"}"#, "");
+            }
+            if req.starts_with(&format!("POST {prefix}/api/show ")) {
+                return http_ok("{}", "");
+            }
+            if req.starts_with(&format!("POST {prefix}/api/chat ")) {
+                return http_ok("done", "");
+            }
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        })
+        .await;
+        let mut x = entry(&l.addr.to_string());
+        x.allowed_path_prefixes = vec!["/".into()];
+        store(&l.env.db, &x);
+        l.sent(&format!("{prefix}/api/chat"), r#"{"model":"llama3"}"#).await;
+        l.refused(&format!("{prefix}/api/web_search"), r#"{"q":"PROMPTTEXT"}"#, LOCAL_TEXT).await;
+    }
+}
+
+/// The key is read only after the loopback rules have passed.
+#[tokio::test]
+async fn a_loopback_refusal_reads_no_key() {
+    let l = Loop::new(Kind::Ollama, "local_only").await;
+    let reads = AtomicUsize::new(0);
+    let secret = |_: &str| {
+        reads.fetch_add(1, Ordering::SeqCst);
+        Some(SECRET.to_string())
+    };
+    let env = ProxyEnv { db: &l.env.db, gateway_port: GATEWAY_PORT, resolver: &net::SystemResolver, secret: &secret };
+    for (path, body) in [("/api/pull", "{}"), ("/api/chat", r#"{"model":"llama3:cloud"}"#)] {
+        let req = EgressProxyRequest {
+            session_id: l.session.clone(),
+            manifest_id: "api".into(),
+            method: "POST".into(),
+            url: format!("http://{}{}", l.addr, path),
+            body: Some(body.into()),
+            content_type: Some("application/json".into()),
+        };
+        let (st, _) = proxy(&env, &owner(), &req).await.unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_saved_for_a_small_job_model_counts_as_a_providers() {
+    let e = env();
+    let allowed = at("llm.example.test:8443", "/v1");
+    let (st, b) = call(&e.app, "POST", "/api/egress/manifest/request", Some(ROOT), Some(json!({ "entry": allowed }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{b}");
+    crate::spend::slots::set(&e.db, "draft", "openai_compat", "m", Some("https://LLM.example.test.:8443/v1"), "owner").unwrap();
+    for x in [allowed.clone(), at("llm.example.test:8443", "/"), at("llm.example.test:8443", "/v1/chat")] {
+        let (st, b) = call(&e.app, "POST", "/api/egress/manifest/request", Some(ROOT), Some(json!({ "entry": x }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{:?}: {b}", x.allowed_path_prefixes);
+        assert!(b.contains(PROVIDER_TEXT), "{b}");
+    }
+    for x in [at("llm.example.test:8443", "/files"), at("llm.example.test", "/v1"), at("other.example.test:8443", "/v1")] {
+        let (st, b) = call(&e.app, "POST", "/api/egress/manifest/request", Some(ROOT), Some(json!({ "entry": x }))).await;
+        assert_eq!(st, StatusCode::CREATED, "{} {:?}: {b}", x.host, x.allowed_path_prefixes);
+    }
+
+    let sid = session(&e.db, "api_ok");
+    store(&e.db, &allowed);
+    let resolver = FakeResolver { answers: vec!["10.0.0.1".parse().unwrap()], calls: AtomicUsize::new(0) };
+    let secret = |_: &str| Some(SECRET.to_string());
+    let env = ProxyEnv { db: &e.db, gateway_port: GATEWAY_PORT, resolver: &resolver, secret: &secret };
+    let req = EgressProxyRequest {
+        session_id: sid,
+        manifest_id: "api".into(),
+        method: "GET".into(),
+        url: "https://llm.example.test:8443/v1/models".into(),
+        body: None,
+        content_type: None,
+    };
+    let (_, msg) = proxy(&env, &owner(), &req).await.unwrap_err();
+    assert_eq!(msg, PROVIDER_TEXT);
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_ollama_gets_no_unlisted_route_whatever_the_request_looks_like() {
+    for class in ["api_ok", "local_only"] {
+        let l = Loop::new(Kind::Ollama, class).await;
+        let text = if class == "local_only" { LOCAL_TEXT } else { UNKNOWN_TEXT };
+        let reads = AtomicUsize::new(0);
+        let secret = |_: &str| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Some(SECRET.to_string())
+        };
+        let env = ProxyEnv { db: &l.env.db, gateway_port: GATEWAY_PORT, resolver: &net::SystemResolver, secret: &secret };
+        for (method, path, body) in [
+            ("POST", "/items", None),
+            ("POST", "/items", Some("plain words")),
+            ("GET", "/items", None),
+            ("GET", "/v1/things", None),
+            ("POST", "/v1/things", None),
+        ] {
+            let req = EgressProxyRequest {
+                session_id: l.session.clone(),
+                manifest_id: "api".into(),
+                method: method.into(),
+                url: format!("http://{}{}", l.addr, path),
+                body: body.map(str::to_string),
+                content_type: body.map(|_| "text/plain".to_string()),
+            };
+            let (st, msg) = proxy(&env, &owner(), &req).await.unwrap_err();
+            assert_eq!(st, StatusCode::FORBIDDEN, "{class} {method} {path}");
+            assert_eq!(msg, text, "{class} {method} {path} {body:?}");
+            assert!(l.take().iter().all(|r| r.starts_with("GET /api/version ")), "{path}");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A read with nothing in it may go on when the server can't be told. The
+/// version question carries none of its path.
+#[tokio::test]
+async fn a_plain_read_goes_on_when_the_server_cannot_be_told() {
+    let l = Loop::new(Kind::Unsure, "local_only").await;
+    for path in ["/items", "/v1/models"] {
+        let url = format!("http://{}{}", l.addr, path);
+        let (st, b) = proxy_call(&l.env.app, &l.token, &l.session, "GET", &url, None).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {b}");
+        let seen = l.take();
+        assert!(seen.iter().any(|r| r.starts_with("GET /api/version ")), "{seen:?}");
+        assert!(!seen.iter().any(|r| r.contains("items/api/version")), "{seen:?}");
+    }
 }

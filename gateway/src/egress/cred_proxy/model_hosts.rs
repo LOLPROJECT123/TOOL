@@ -55,19 +55,33 @@ const WHOLE: &[&str] = &[
     "api.novita.ai",
     "api.replicate.com",
     "gateway.ai.cloudflare.com",
+    "claude.googleapis.com",
+    "generativelanguage.mtls.googleapis.com",
+    "firebasevertexai.googleapis.com",
+    "api.ai21.com",
+    "ark.ap-southeast.bytepluses.com",
+    "inference.baseten.co",
+    "api.baseten.co",
+    "api.voyageai.com",
+    "ai-gateway.vercel.sh",
+    "api.studio.nebius.ai",
+    "api.studio.nebius.com",
+    "api.tokenfactory.nebius.com",
 ];
 
 // learn.microsoft.com/azure/foundry/foundry-models/concepts/endpoints
-const AZURE_PATHS: &[&str] = &["openai", "models", "anthropic"];
+const AZURE_PATHS: &[&str] = &["openai", "models", "anthropic", "providers"];
 // learn.microsoft.com/azure/databricks (serving endpoints) and
 // docs.databricks.com/aws/en/ai-gateway/query-endpoints-beta
 const DATABRICKS_PATHS: &[&str] = &["serving-endpoints", "ai-gateway", "api/2.0/serving-endpoints"];
+// (`providers` not checked against the vendor's page)
+const FOUNDRY_PATHS: &[&str] = &["openai", "models", "anthropic", "providers", "api/projects"];
 
 /// Hosts that also serve other things, with the paths that reach a model.
 const BY_PATH: &[(&str, &[&str])] = &[
     ("openrouter.ai", &["api"]),   // openrouter.ai/docs (not checked against the vendor's page)
     ("opencode.ai", &["zen"]),     // opencode.ai/docs/zen
-    ("services.ai.azure.com", &["openai", "models", "anthropic", "api/projects"]),
+    ("services.ai.azure.com", FOUNDRY_PATHS),
     ("cognitiveservices.azure.com", AZURE_PATHS),
     ("azuredatabricks.net", DATABRICKS_PATHS),
     ("cloud.databricks.com", DATABRICKS_PATHS),
@@ -77,10 +91,22 @@ const BY_PATH: &[(&str, &[&str])] = &[
     ("cognitiveservices.azure.cn", AZURE_PATHS),
     ("ollama.com", &["api", "v1"]),
     ("api.cloudflare.com", &["client/v4/accounts/*/ai"]),
+    ("services.ai.azure.us", FOUNDRY_PATHS),
+    ("api.cognitive.microsoft.com", AZURE_PATHS),
+    ("api.cognitive.microsoft.us", AZURE_PATHS),
+    ("api.cognitive.azure.cn", AZURE_PATHS),
+    ("databricks.azure.cn", DATABRICKS_PATHS),
+    ("chatgpt.com", &["backend-api/codex"]),
 ];
 
 // docs.cloud.google.com/vertex-ai/generative-ai/docs/reference/rest
-const VERTEX_PATHS: &[&str] = &["*/publishers", "*/projects/*/locations/*/publishers", "*/projects/*/locations/*/endpoints"];
+const VERTEX_PATHS: &[&str] = &[
+    "*/publishers",
+    "*/projects/*/locations/*/publishers",
+    "*/projects/*/locations/*/endpoints",
+    // Not checked against the vendor's page:
+    "*/projects/*/locations/*/batchpredictionjobs",
+];
 
 const EVERYTHING: &[&str] = &[""];
 
@@ -98,11 +124,13 @@ fn model_paths(host: &str) -> &'static [&'static str] {
     // docs.aws.amazon.com/general/latest/gr/bedrock.html and
     // docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html
     // (.com.cn not checked against the vendor's page).
-    if under("amazonaws.com") || under("amazonaws.com.cn") || under("api.aws") {
+    // (`.eu` and the Anthropic host not checked either).
+    if under("amazonaws.com") || under("amazonaws.com.cn") || under("amazonaws.eu") || under("api.aws") {
         let serves_models = |l: &str| {
             matches!(
                 l,
                 "bedrock-runtime" | "bedrock-runtime-fips" | "bedrock-agent-runtime" | "bedrock-agent-runtime-fips" | "bedrock-mantle"
+                    | "aws-external-anthropic"
             )
         };
         if label(&serves_models) {
@@ -116,6 +144,10 @@ fn model_paths(host: &str) -> &'static [&'static str] {
     // vendor's page.
     if under("googleapis.com") && label(&|l| l == "aiplatform" || l.ends_with("-aiplatform")) {
         return VERTEX_PATHS;
+    }
+    // Volcengine (not checked against the vendor's page).
+    if under("volces.com") && label(&|l| l == "ark") {
+        return EVERYTHING;
     }
     // alibabacloud.com/help/model-studio/base-url
     if under("aliyuncs.com") && label(&|l| l == "dashscope" || l.starts_with("dashscope-")) {
@@ -133,6 +165,18 @@ fn normalised(host_port: &str) -> Option<String> {
 
 fn segments(path: &str) -> Vec<String> {
     path.split('/').filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect()
+}
+
+/// Can a request to `host_port` under `prefix` reach the address `url`? Same
+/// host and port, and the prefix inside its path or its path inside the prefix.
+pub fn reaches_address(host_port: &str, prefix: &str, url: &reqwest::Url) -> bool {
+    let port = |u: &reqwest::Url| u.port_or_known_default();
+    let Ok(entry) = reqwest::Url::parse(&format!("https://{}/", host_port)) else {
+        return false;
+    };
+    normalised(host_port) == url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        && port(&entry) == port(url)
+        && segments(url.path()).iter().zip(&segments(prefix)).all(|(a, b)| a == b)
 }
 
 /// Can a request to `host_port` under `prefix` reach a model API? True when
@@ -169,6 +213,11 @@ mod tests {
             "ws1.cn-beijing.maas.aliyuncs.com",
             "res.openai.azure.us",
             "api.githubcopilot.com",
+            "aws-external-anthropic.us-west-2.api.aws",
+            "claude.googleapis.com",
+            "generativelanguage.mtls.googleapis.com",
+            "bedrock-runtime.eusc-de-east-1.amazonaws.eu",
+            "ark.cn-beijing.volces.com",
         ] {
             assert!(reaches_model_api(host, "/anything"), "{host}");
         }
@@ -202,6 +251,10 @@ mod tests {
             ("europe-west4-aiplatform.googleapis.com", "/v1beta1/projects/p/locations/l/endpoints/openapi"),
             ("w.cloud.databricks.com", "/api"),
             ("ollama.com", "/v1/chat"),
+            ("eastus.api.cognitive.microsoft.com", "/openai"),
+            ("r.cognitiveservices.azure.com", "/providers/x"),
+            ("chatgpt.com", "/backend-api/codex"),
+            ("aiplatform.googleapis.com", "/v1/projects/p/locations/l/batchPredictionJobs"),
             ("api.cloudflare.com", "/client/v4/accounts/abc"),
         ] {
             assert!(reaches_model_api(host, prefix), "{host}{prefix}");
@@ -214,6 +267,8 @@ mod tests {
             ("aiplatform.googleapis.com", "/v1/projects/p/locations/l/datasets"),
             ("w.cloud.databricks.com", "/api/2.0/clusters"),
             ("ollama.com", "/library"),
+            ("eastus.api.cognitive.microsoft.com", "/vision"),
+            ("chatgpt.com", "/backend-api/conversations"),
             ("api.cloudflare.com", "/client/v4/zones"),
         ] {
             assert!(!reaches_model_api(host, prefix), "{host}{prefix}");

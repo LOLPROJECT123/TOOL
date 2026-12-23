@@ -141,8 +141,33 @@ async fn register_via_router(app: &Router, e: &EgressManifestEntry) {
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
-/// Loopback HTTP server: records each request, answers with `respond`.
+thread_local! {
+    /// The "are you a model engine" questions the quiet stand-ins got. Tests
+    /// run on one thread each.
+    static QUESTIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The questions were asked, and carried no key and no body.
+fn assert_questions_bare() {
+    QUESTIONS.with(|q| {
+        let q = q.borrow();
+        assert!(!q.is_empty(), "no question was asked");
+        for r in q.iter() {
+            assert!(!r.to_ascii_lowercase().contains("authorization") && !r.contains(SECRET), "{r}");
+            assert!(r.ends_with("\r\n\r\n"), "a body was sent: {r}");
+        }
+    });
+}
+
+/// Loopback service that is not a model engine: the question every loopback
+/// server is asked gets a 404 and is kept in its own list. Records every other
+/// request,
+/// answers with `respond`.
 async fn server(respond: impl Fn(&str) -> String + Send + Sync + 'static) -> (SocketAddr, Seen) {
+    stand_in(false, respond).await
+}
+
+async fn stand_in(counts_questions: bool, respond: impl Fn(&str) -> String + Send + Sync + 'static) -> (SocketAddr, Seen) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -171,6 +196,13 @@ async fn server(respond: impl Fn(&str) -> String + Send + Sync + 'static) -> (So
                 }
             }
             let text = String::from_utf8_lossy(&buf).to_string();
+            if !counts_questions && text.starts_with("GET /api/version ") {
+                QUESTIONS.with(|q| q.borrow_mut().push(text.clone()));
+                let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(not_found.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                continue;
+            }
             s2.lock().unwrap().push(text.clone());
             let resp = respond(&text);
             let _ = sock.write_all(resp.as_bytes()).await;
@@ -257,6 +289,7 @@ async fn agents_cannot_reach_owner_routes_or_proxy_without_cap_or_listing() {
     let (st, b) = proxy_call(&e.app, &tok, &sid, "GET", &url, None).await;
     assert_eq!(st, StatusCode::OK, "{b}");
     assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_questions_bare();
 }
 
 /// Guard: `OwnerOnly` on the handlers (without the middleware).
@@ -424,6 +457,7 @@ async fn proxy_injects_scrubs_and_persists_without_the_key() {
     // Survives reopening the database.
     let reopened = Database::open(&e.data_dir.join("harness.db")).unwrap();
     assert_eq!(load(&reopened).unwrap(), vec![entry(&addr.to_string())]);
+    assert_questions_bare();
 }
 
 /// Guard: scrub-then-trim at the 1 MiB cap. One key ends just before the
@@ -647,6 +681,7 @@ async fn local_only_refuses_before_lookup_for_both_kinds() {
     let (st, b) = proxy_call(&e.app, &tok2, &open, "GET", &format!("http://{}/v1/x", addr), None).await;
     assert_eq!(st, StatusCode::OK, "{b}");
     assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_questions_bare();
 }
 
 /// Outbound secrets, e-mail addresses and the canary are refused.
