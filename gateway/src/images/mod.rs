@@ -4,12 +4,11 @@
 //! - 100% offline-friendly: local SVG canvas previews with zero external URLs.
 //! - Local Only enforced strictly: BYOK requests are refused when Local Only is on.
 //! - Never fakes remote generation for `fleet` or `byok`.
-//! - Redacts prompts via `egress::redact_secrets_and_pii` before persistence.
-//! - Rejects path traversal on image IDs and file paths.
+//! - Redacts prompts via `sandbox::redact_persisted` + delimiter-aware token scrubbing.
+//! - Rejects path traversal and symlinks on image IDs, directory, and file paths.
 
 use crate::api::AppState;
 use crate::db::Database;
-use crate::egress::redact_secrets_and_pii;
 use crate::principal::OwnerOnly;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -20,8 +19,6 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Component, Path as FsPath, PathBuf};
 use uuid::Uuid;
 
@@ -76,6 +73,7 @@ pub struct CreateImageReq {
     pub prompt: String,
     pub aspect: Option<String>,
     pub backend: Option<String>,
+    #[allow(dead_code)]
     pub model_id: Option<String>,
     pub style: Option<String>,
 }
@@ -182,6 +180,74 @@ pub fn cost_label_for(backend: &str) -> &'static str {
     }
 }
 
+/// Enforce Local Only and avoid faking remote generation for `fleet` or `byok`.
+pub fn check_create_backend(
+    backend: &str,
+    local_only: bool,
+) -> Result<(), (StatusCode, &'static str, &'static str)> {
+    if backend == "byok" && local_only {
+        return Err((
+            StatusCode::CONFLICT,
+            "local_only",
+            "Local Only is on, so BYOK image generation is blocked.",
+        ));
+    }
+    if backend == "byok" {
+        return Err((
+            StatusCode::CONFLICT,
+            "backend_unavailable",
+            "No remote BYOK image backend is configured on this gateway yet. Switch to Local to generate offline.",
+        ));
+    }
+    if backend == "fleet" {
+        return Err((
+            StatusCode::CONFLICT,
+            "backend_unavailable",
+            "No fleet image server is configured yet. Switch to Local to generate offline.",
+        ));
+    }
+    Ok(())
+}
+
+fn looks_like_secret_token(tok: &str) -> bool {
+    tok.starts_with("sk-ant-")
+        || tok.starts_with("sk-proj-")
+        || tok.starts_with("sk-or-")
+        || (tok.starts_with("sk-") && tok.len() >= 20)
+        || tok.starts_with("AIzaSy")
+        || tok.starts_with("ghp_")
+        || tok.starts_with("gho_")
+        || tok.starts_with("github_pat_")
+        || tok.starts_with("xoxb-")
+        || tok.starts_with("xoxp-")
+        || (tok.starts_with("AKIA") && tok.len() >= 16)
+        || (tok.starts_with("eyJ") && tok.matches('.').count() >= 2 && tok.len() >= 30)
+}
+
+/// Redact known env/registered secrets and secret shapes, including tokens
+/// delimited by `=`, `:`, `"`, `'`, `,`, or brackets (e.g. `API_KEY=sk-...`).
+pub(crate) fn redact_delimited_secrets(input: &str) -> String {
+    let mut out = crate::sandbox::redact_persisted(input);
+    let mut found: Vec<String> = Vec::new();
+    for piece in out.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }) {
+        if looks_like_secret_token(piece) {
+            found.push(piece.to_string());
+        }
+    }
+    found.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    found.dedup();
+    for token in found {
+        out = out.replace(&token, "[REDACTED_SECRET]");
+    }
+    out
+}
+
 fn sanitize_prompt(raw: &str) -> Result<(String, usize), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -190,21 +256,36 @@ fn sanitize_prompt(raw: &str) -> Result<(String, usize), String> {
     if trimmed.chars().count() > MAX_PROMPT_CHARS {
         return Err(format!("Prompt must be {MAX_PROMPT_CHARS} characters or fewer."));
     }
-    Ok(redact_secrets_and_pii(trimmed))
+    let clean = redact_delimited_secrets(trimmed);
+    let changed = usize::from(clean != trimmed);
+    Ok((clean, changed))
 }
 
-fn hash_seed(prompt: &str, aspect: &str, style: &str, salt: u64) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    prompt.hash(&mut hasher);
-    aspect.hash(&mut hasher);
-    style.hash(&mut hasher);
-    salt.hash(&mut hasher);
-    hasher.finish()
+/// Non-cryptographic deterministic FNV-1a 64-bit hash for local SVG artwork layout.
+fn fnv1a_visual_seed(prompt: &str, aspect: &str, style: &str, variant_tag: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0100_0000_01b3;
+    for part in [prompt.as_bytes(), aspect.as_bytes(), style.as_bytes()] {
+        for &b in part {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(prime);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(prime);
+    }
+    for b in variant_tag.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(prime);
+    }
+    h
 }
 
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -220,6 +301,7 @@ fn xml_escape(input: &str) -> String {
 /// Deterministic, 100% offline SVG canvas generator. No external resources or scripts.
 pub fn render_local_svg(prompt: &str, aspect: &str, style: &str, seed: u64) -> (u32, u32, String) {
     let (norm_aspect, w, h) = aspect_dimensions(aspect);
+    let style = normalize_style(Some(style));
     let hue_a = (seed % 360) as u32;
     let hue_b = ((seed >> 9) % 360) as u32;
     let hue_c = ((seed >> 18) % 360) as u32;
@@ -315,7 +397,7 @@ pub fn render_local_svg(prompt: &str, aspect: &str, style: &str, seed: u64) -> (
 <rect width="{w}" height="{h}" fill="url(#g)" />
 {shape_overlay}
 <text x="{tx}" y="{cap_y}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600" fill="{fg}">{caption}</text>
-<text x="{tx}" y="{meta_y}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="{fg}" opacity="0.72">local canvas · {norm_aspect} · {style} · seed {seed_short}</text>
+<text x="{tx}" y="{meta_y}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="{fg}" opacity="0.72">local canvas · {norm_aspect} · {style} · id {seed_short}</text>
 </svg>"##,
         tx = pad + 8,
         seed_short = seed & 0xffff_ffff,
@@ -390,6 +472,16 @@ fn images_dir(state: &AppState) -> PathBuf {
 fn persist_svg_file(dir: &FsPath, id: &str, svg: &str) -> Result<u64, String> {
     let path = safe_image_file_path(dir, id).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create images folder: {e}"))?;
+    let dir_meta =
+        std::fs::symlink_metadata(dir).map_err(|e| format!("Could not inspect images folder: {e}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("Images folder must be a real directory, not a symlink.".into());
+    }
+    if let Ok(file_meta) = std::fs::symlink_metadata(&path) {
+        if file_meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite a symlink inside images folder.".into());
+        }
+    }
     std::fs::write(&path, svg.as_bytes()).map_err(|e| format!("Could not write image file: {e}"))?;
     Ok(svg.len() as u64)
 }
@@ -487,12 +579,13 @@ pub fn create_local_image(
     aspect_opt: Option<&str>,
     style_opt: Option<&str>,
     parent_id: Option<String>,
-    seed_salt: u64,
+    variant_tag: u64,
 ) -> Result<(ImageRecord, usize), (StatusCode, String)> {
-    let (prompt, redacted_count) = sanitize_prompt(prompt_raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (prompt, redacted_count) =
+        sanitize_prompt(prompt_raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let (aspect, _, _) = aspect_dimensions(aspect_opt.unwrap_or("1:1"));
     let style = normalize_style(style_opt);
-    let seed = hash_seed(&prompt, aspect, style, seed_salt);
+    let seed = fnv1a_visual_seed(&prompt, aspect, style, variant_tag);
     let (width, height, svg) = render_local_svg(&prompt, aspect, style, seed);
     let id = Uuid::new_v4().to_string();
     let bytes = persist_svg_file(dir, &id, &svg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -557,39 +650,12 @@ async fn create_image_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     };
     let local_only = crate::privacy::local_only_locked(&state.db);
-    if backend == "byok" && local_only {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "Local Only is on, so BYOK image generation is blocked.",
-                "type": "local_only",
-            })),
-        )
-            .into_response();
-    }
-    if backend == "byok" {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "No remote BYOK image backend is configured on this gateway yet. Switch to Local to generate offline.",
-                "type": "backend_unavailable",
-            })),
-        )
-            .into_response();
-    }
-    if backend == "fleet" {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "No fleet image server is configured yet. Switch to Local to generate offline.",
-                "type": "backend_unavailable",
-            })),
-        )
-            .into_response();
+    if let Err((status, kind, error)) = check_create_backend(backend, local_only) {
+        return (status, Json(json!({ "error": error, "type": kind }))).into_response();
     }
 
     let dir = images_dir(&state);
-    let salt = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let variant_tag = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
     match create_local_image(
         &state.db,
         &dir,
@@ -597,7 +663,7 @@ async fn create_image_handler(
         req.aspect.as_deref(),
         req.style.as_deref(),
         None,
-        salt,
+        variant_tag,
     ) {
         Ok((image, redacted)) => (
             StatusCode::CREATED,
@@ -638,7 +704,7 @@ async fn edit_image_handler(
     let (aspect, _, _) = aspect_dimensions(req.aspect.as_deref().unwrap_or(&existing.aspect));
     let style = normalize_style(req.style.as_deref().or(Some(existing.style.as_str())));
     let next_version = existing.version + 1;
-    let seed = hash_seed(&prompt, aspect, style, next_version as u64);
+    let seed = fnv1a_visual_seed(&prompt, aspect, style, next_version as u64);
     let (width, height, svg) = render_local_svg(&prompt, aspect, style, seed);
     let dir = images_dir(&state);
     let bytes = match persist_svg_file(&dir, &id, &svg) {
@@ -716,7 +782,7 @@ async fn variations_handler(
         .unwrap_or(2)
         .clamp(1, MAX_VARIATIONS);
     let dir = images_dir(&state);
-    let base_salt = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_tag = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
     let mut created = Vec::with_capacity(count);
     for idx in 0..count {
         match create_local_image(
@@ -726,7 +792,7 @@ async fn variations_handler(
             Some(&existing.aspect),
             Some(&existing.style),
             Some(existing.id.clone()),
-            base_salt.wrapping_add((idx as u64 + 1) * 7919),
+            base_tag.wrapping_add((idx as u64 + 1) * 7919),
         ) {
             Ok((img, _)) => created.push(img),
             Err((status, error)) => return (status, Json(json!({ "error": error }))).into_response(),
@@ -743,6 +809,13 @@ async fn delete_image_handler(
     if !is_safe_id(&id) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid image id." }))).into_response();
     }
+    if let Err(e) = ensure_schema(&state.db) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Could not initialize images table: {e}") })),
+        )
+            .into_response();
+    }
     let deleted = state.db.with_conn(|c| {
         let n = c.execute("DELETE FROM mobile_images WHERE id = ?1", [&id])?;
         Ok(n)
@@ -751,7 +824,12 @@ async fn delete_image_handler(
         Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Image not found." }))).into_response(),
         Ok(_) => {
             if let Ok(path) = safe_image_file_path(&images_dir(&state), &id) {
-                let _ = std::fs::remove_file(path);
+                if std::fs::symlink_metadata(&path)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(path);
+                }
             }
             Json(json!({ "deleted": true, "id": id })).into_response()
         }
@@ -782,22 +860,46 @@ mod tests {
     }
 
     #[test]
-    fn redacts_secrets_in_prompts() {
-        let (clean, count) = sanitize_prompt("poster for sk-ant-api03-abcdefghijklmnop12345").unwrap();
-        assert!(count >= 1);
+    fn redacts_delimited_secrets_in_prompts() {
+        let (clean, count) =
+            sanitize_prompt("poster API_KEY=sk-ant-api03-abcdefghijklmnop12345").unwrap();
+        assert_eq!(count, 1);
         assert!(!clean.contains("sk-ant-api03-"));
         assert!(clean.contains("[REDACTED_SECRET]"));
     }
 
     #[test]
-    fn local_svg_escapes_markup_and_is_deterministic() {
-        let (w1, h1, s1) = render_local_svg("<script>alert(1)</script> & hills", "16:9", "aurora", 42);
-        let (w2, h2, s2) = render_local_svg("<script>alert(1)</script> & hills", "16:9", "aurora", 42);
+    fn local_svg_escapes_markup_strips_control_chars_and_normalizes_style() {
+        let (w1, h1, s1) =
+            render_local_svg("<script>alert(1)</script>\u{0000}\u{0007} & hills", "16:9", "evil\"onclick=", 42);
+        let (w2, h2, s2) =
+            render_local_svg("<script>alert(1)</script>\u{0000}\u{0007} & hills", "16:9", "minimal", 42);
         assert_eq!((w1, h1), (768, 432));
         assert_eq!((w2, h2), (768, 432));
         assert_eq!(s1, s2);
         assert!(!s1.contains("<script>"));
+        assert!(!s1.contains('\u{0000}'));
+        assert!(!s1.contains('\u{0007}'));
+        assert!(!s1.contains("onclick"));
         assert!(s1.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn backend_gate_enforces_local_only_and_unavailable() {
+        assert!(check_create_backend("local", true).is_ok());
+        assert!(check_create_backend("local", false).is_ok());
+
+        let (status, kind, _) = check_create_backend("byok", true).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "local_only");
+
+        let (status, kind, _) = check_create_backend("byok", false).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "backend_unavailable");
+
+        let (status, kind, _) = check_create_backend("fleet", false).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "backend_unavailable");
     }
 
     #[test]
@@ -805,7 +907,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = Database::open(&tmp.path().join("img.db")).unwrap();
         let dir = tmp.path().join("images");
-        let (created, _) = create_local_image(&db, &dir, "calm mountain", Some("4:3"), Some("minimal"), None, 7).unwrap();
+        let (created, _) =
+            create_local_image(&db, &dir, "calm mountain", Some("4:3"), Some("minimal"), None, 7)
+                .unwrap();
         assert_eq!(created.backend, "local");
         assert_eq!(created.cost_label, "$0.00 (local)");
         assert!(dir.join(format!("{}.svg", created.id)).is_file());
@@ -813,6 +917,17 @@ mod tests {
         let listed = list_images(&db).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, created.id);
+    }
+
+    #[test]
+    fn ensure_schema_allows_delete_on_fresh_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("fresh.db")).unwrap();
+        ensure_schema(&db).unwrap();
+        let n = db
+            .with_conn(|c| Ok(c.execute("DELETE FROM mobile_images WHERE id = ?1", ["missing"])?))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]
