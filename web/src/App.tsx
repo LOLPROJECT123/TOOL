@@ -641,7 +641,7 @@ export default function App() {
     const text = (overrideText ?? prompt).trim();
     if (!text) return;
     // A second Enter must not take the same draft again.
-    if (typed !== undefined && takingDraft.current) return;
+    if (overrideText === undefined && takingDraft.current) return;
     if (sending) {
       // A typed message waits its turn; the other buttons do nothing meanwhile.
       if (overrideText === undefined) void queueDraft('queue');
@@ -657,7 +657,7 @@ export default function App() {
     setStreamMetrics(null);
     setSending(true);
     const mine = {};
-    if (typed !== undefined) takingDraft.current = mine;
+    if (overrideText === undefined) takingDraft.current = mine;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqStart = performance.now();
