@@ -599,7 +599,14 @@ impl Host {
 
     pub async fn status(&self) -> Status {
         let (mut status, ask) = {
-            let inner = self.shared.inner.lock().unwrap();
+            let mut inner = self.shared.inner.lock().unwrap();
+            // A kept process whose group is empty is let go now, so its id is
+            // not looked at again once it can belong to something else.
+            if inner.stuck.as_mut().is_some_and(|p| p.all_gone()) {
+                inner.stuck = None;
+                inner.phase = Phase::Stopped;
+                inner.reason = None;
+            }
             let ready = inner.live.as_ref().filter(|_| inner.phase == Phase::Ready);
             let status = Status {
                 state: inner.phase,
@@ -634,8 +641,6 @@ pub(crate) struct Running {
     /// The recorded file, as `model_id_of` names it.
     pub model_file: String,
     pub base_url: String,
-    /// Context per slot, when TOOL set one.
-    pub context: Option<u64>,
     pub ready: bool,
 }
 
@@ -652,12 +657,10 @@ pub(crate) fn running(host: Option<&Host>) -> Option<Running> {
     }
     let base_url = format!("http://{HOST}:{}/v1", live.port);
     let info = inner.info.as_ref()?;
-    let slots = info.settings.parallel.unwrap_or(1).max(1);
     Some(Running {
         model_id: info.model_name.clone(),
         model_file: info.settings.model_id.clone(),
         base_url,
-        context: info.settings.context.map(|c| u64::from(c / slots)),
         ready: true,
     })
 }

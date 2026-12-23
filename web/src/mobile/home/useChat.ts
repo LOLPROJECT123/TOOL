@@ -1,0 +1,769 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from '../../components/ModelPicker';
+import type { ChatOption, Key, PickedModel, Selected } from '../../components/ModelPicker';
+import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
+import { useChatQueue, type SendMode } from '../../components/ChatQueue';
+import { useSlashCommands } from '../../components/CommandMenu';
+import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
+import { getJson, messageOf, postJson, problemText, UNREACHABLE } from '../shell/reach';
+import { DEFAULT_MODELS, askStartingModel, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
+import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
+
+// The chat on the phone. The rules for sending, queueing, stopping, picking a
+// reply up again and giving words back are those of App.tsx.
+
+const LEVEL = 'Simple';
+/** Pauses between tries to read a chat after a lost connection. */
+const RETRY_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+
+/** Words given back while it was not known whether the chat holds them. */
+interface Doubt {
+  sid: string;
+  text: string;
+  /** The chat's last message before the send, or null when that was not known. */
+  after: number | null;
+}
+const LOST = 'Lost the connection to the reply. It may still be running.';
+
+export interface LiveMetrics {
+  tokPerSec: number | null;
+  tokSource: 'measured' | 'reported' | 'estimated';
+  ttftMs: number | null;
+  ttftSource: 'measured' | 'reported' | 'estimated';
+}
+
+async function readPin(sessionId: string): Promise<Key | null> {
+  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
+  if (!res.ok) throw new Error('pin');
+  return (await res.json()).pin;
+}
+
+export interface ChatOptions {
+  chatId: string | null;
+  /** The open chat's privacy level, when the list is known. */
+  chatPrivacy: string | null;
+  setChatId: (id: string | null) => void;
+  reachable: boolean;
+  /** The chat list changed. */
+  onListChanged: () => void;
+  showList: () => void;
+  showModels: () => void;
+  /** A command whose screen the phone layout does not have. */
+  notHere: (name: string) => void;
+}
+
+export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChanged, showList, showModels, notHere }: ChatOptions) {
+  const [loadedEvents, setLoadedEvents] = useState<{ sid: string; list: EventRecord[] } | null>(null);
+  const events = loadedEvents && loadedEvents.sid === chatId ? loadedEvents.list : [];
+  const [prompt, setPrompt] = useState('');
+  const [discovery, setDiscovery] = useState<SystemDiscoveryReport | null>(null);
+  const [chosen, setChosen] = useState<Selected>(DEFAULT_MODELS[0]);
+  // Local Only until the gateway has said otherwise.
+  const [privacy, setPrivacy] = useState<Privacy>('local_only');
+  const [lockSource, setLockSource] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+  const [setupProblem, setSetupProblem] = useState<string | null>(null);
+  const [setupTry, setSetupTry] = useState(0);
+  const [pinned, setPinned] = useState<{ sessionId: string; model: Key } | null>(null);
+  const [pinVersion, setPinVersion] = useState(0);
+  const [refused, setRefused] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
+  /** Held by the call that is sending or queueing the draft, until it is taken. */
+  const takingDraft = useRef<object | null>(null);
+  const runSessionRef = useRef<string | null>(null);
+  const activeRef = useRef<string | null>(chatId);
+  const preloadTimer = useRef<number | null>(null);
+  /** The stream broke: the text on screen is only part of the reply. */
+  const lost = useRef(false);
+  const doubtRef = useRef<Doubt | null>(null);
+  const [doubt, setDoubtState] = useState<Doubt | null>(null);
+  const setDoubt = useCallback((next: Doubt | null) => {
+    doubtRef.current = next;
+    setDoubtState(next);
+  }, []);
+  /** Words the owner is asked about before they are sent a second time. */
+  const [asking, setAsking] = useState<string | null>(null);
+  const effective = effectivePrivacy(privacy, chatPrivacy);
+
+  useEffect(() => {
+    if (!reachable || ready) return;
+    let stale = false;
+    (async () => {
+      try {
+        const [lock, found] = await Promise.all([
+          getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.'),
+          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.'),
+        ]);
+        const start = startingChoice(found, await askStartingModel());
+        if (stale) return;
+        setDiscovery(found);
+        setLockSource(lock.source ?? null);
+        setChosen(start);
+        // Local Only stays until the owner chooses otherwise.
+        setSetupProblem(null);
+        setReady(true);
+      } catch (e) {
+        if (!stale) setSetupProblem(messageOf(e, 'Could not get ready to chat.'));
+      }
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [reachable, ready, setupTry]);
+
+  const changePrivacy = async (next: Privacy) => {
+    setError(null);
+    try {
+      const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        setPrivacy('local_only');
+        setLockSource(data.source ?? 'env');
+        setError(data.error || 'Local Only is locked on by the computer running Harness.');
+        return;
+      }
+      if (!res.ok) {
+        setError(problemText(res.status, data, 'Could not change the privacy level.'));
+        return;
+      }
+      setPrivacy(data.enabled ? 'local_only' : 'api_ok');
+      setLockSource(data.source ?? null);
+    } catch {
+      setError('Could not reach Harness to change the privacy level.');
+    }
+  };
+
+  const hosted = useHostedModel();
+  const pinModel = pinned && pinned.sessionId === chatId ? pinned.model : null;
+  const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
+  const wantedKey = modelKey(wanted);
+  const options = useMemo(
+    (): ChatOption[] => [...detectedModels(discovery), ...hostedModelEntries(hosted, wantedKey), ...DEFAULT_MODELS],
+    [discovery, hosted, wantedKey],
+  );
+  const selection = resolveSelection(options, wanted, refused);
+  const selected = selection.model;
+  const base = resolveSelection(options, chosen, refused).model;
+
+  useEffect(() => {
+    if (!chatId) return;
+    let stale = false;
+    readPin(chatId)
+      .then((model) => {
+        if (!stale) setPinned(model ? { sessionId: chatId, model } : null);
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [chatId, pinVersion]);
+
+  /** Returns why the choice was not taken, if it was not. */
+  const chooseModel = (m: PickedModel): string | null => {
+    if (pinModel) return 'This chat has a pinned model. Remove the pin to use another one here.';
+    setRefused(null);
+    setChosen({ provider: m.provider, model_id: m.model_id, hosted: m.hosted, endpoint: m.endpoint ?? undefined, name: m.name, fromPicker: true });
+    return null;
+  };
+
+  /** The model to send to, checked for this chat. Its pin is read now. */
+  const modelForSend = async (sid: string): Promise<{ model: ChatOption } | { error: string }> => {
+    let pin: Key | null;
+    try {
+      pin = await readPin(sid);
+    } catch {
+      return { error: "Could not check this chat's pinned model, so nothing was sent." };
+    }
+    const shown = () => (activeRef.current ?? sid) === sid;
+    if (shown()) setPinned(pin ? { sessionId: sid, model: pin } : null);
+    const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
+    const found = resolveSelection([...options, ...hostedModelEntries(hosted, modelKey(want))], want, null);
+    if (found.problem === 'stopped') return { error: HOSTED_STOPPED_MESSAGE };
+    if (found.problem) return { error: UNAVAILABLE_MESSAGE };
+    if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
+    const res = await fetch(
+      '/api/model-picker/use',
+      postJson({ session_id: sid, privacy_class: effective.level, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (shown()) setRefused(modelKey(want));
+      const why = problemText(res.status, data, UNAVAILABLE_MESSAGE);
+      return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
+    }
+    if (shown()) setRefused(null);
+    const picked = data as PickedModel;
+    return { model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: picked.endpoint ?? undefined } };
+  };
+
+  const createChat = async (title: string): Promise<SessionRecord> => {
+    const created = await getJson<SessionRecord>(
+      '/api/sessions',
+      'Could not start a chat.',
+      postJson({
+        title,
+        privacy_class: privacy,
+        provider: base.provider,
+        model_id: base.model_id,
+        efficiency_mode: 'Auto',
+        explanation_level: LEVEL,
+        runtime_adapter: 'native',
+      }),
+    );
+    onListChanged();
+    return created;
+  };
+
+  const newChat = () => {
+    setChatId(null);
+    setError(null);
+  };
+
+  const loadEvents = useCallback(
+    (sid: string): Promise<EventRecord[] | null> =>
+      getJson<EventRecord[]>(`/api/sessions/${encodeURIComponent(sid)}/events?after_seq=0`, 'Could not load this chat.').then(
+        (list) => {
+          if (sid === activeRef.current) setLoadedEvents({ sid, list });
+          const open = doubtRef.current;
+          if (open && open.sid === sid && open.after !== null) {
+            if (wasStored(list, open.text, open.after)) {
+              setPrompt((draft) => takeBack(draft, open.text));
+              setError(null);
+            }
+            setAsking(null);
+            setDoubt(null);
+          }
+          return list;
+        },
+        (e) => {
+          // After a lost reply or send, that message stays up while we retry.
+          const waiting = lost.current || doubtRef.current?.sid === sid;
+          if (sid === activeRef.current && !waiting) setError(messageOf(e, 'Could not load this chat.'));
+          return null;
+        },
+      ),
+    [setDoubt],
+  );
+
+  const clearLive = () => {
+    lost.current = false;
+    setStreamingText(null);
+    setMetrics(null);
+  };
+
+  /** Read one reply stream (a fresh send or a re-attach) into the view. */
+  const consume = async (res: Response, started: number, reattached: boolean) => {
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    let chunks = 0;
+    let firstAt: number | null = null;
+    let outcome: 'done' | 'cancelled' | 'error' | null = null;
+    const onFrame = ({ event, data }: Frame) => {
+      const payload = data as Record<string, any>;
+      if (event === 'reset') {
+        // Missed frames are gone: show what the gateway has so far instead.
+        text = payload.run?.partial_text ?? '';
+        setStreamingText(text);
+      } else if (event === 'delta') {
+        const delta: string = payload.delta ?? '';
+        if (!delta) return;
+        if (firstAt === null) firstAt = performance.now();
+        chunks += 1;
+        text += delta;
+        setStreamingText(text);
+        const elapsed = Math.max((performance.now() - started) / 1000, 0.05);
+        const ttftSource =
+          payload.ttft_source === 'measured' ? 'measured' : payload.ttft_source === 'upper_bound_full_response' ? 'reported' : 'estimated';
+        const tokSource =
+          payload.tok_per_sec_source === 'measured' ? 'measured' : payload.tok_per_sec_source === 'reported' ? 'reported' : 'estimated';
+        const ttft =
+          typeof payload.ttft_ms === 'number'
+            ? Math.round(payload.ttft_ms)
+            : ttftSource === 'measured' && firstAt !== null && !reattached
+              ? Math.round(firstAt - started)
+              : null;
+        setMetrics({
+          // After re-attaching, missed text arrives in one burst: no honest tok/s.
+          tokPerSec: reattached ? null : Number((chunks / elapsed).toFixed(1)),
+          tokSource,
+          ttftMs: ttft,
+          ttftSource,
+        });
+      } else if (event === 'error') {
+        outcome = 'error';
+        setError(payload.error || 'Streaming error');
+      } else if (event === 'cancelled') {
+        outcome = 'cancelled';
+        if (payload.saved === false) {
+          // Keep the text on screen: it is the only copy.
+          outcome = 'error';
+          setError('The reply was stopped, but what was written could not be saved. Copy it now if you need it.');
+        }
+      } else if (event === 'done') {
+        outcome = 'done';
+      }
+    };
+    const read = frameReader(onFrame);
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      read(decoder.decode(value, { stream: true }));
+    }
+    return outcome as 'done' | 'cancelled' | 'error' | null;
+  };
+
+  const finishRun = async (sid: string, outcome: string | null, controller: AbortController) => {
+    if (controller.signal.aborted) return;
+    // A stopped reply is saved with the chat, so the live copy goes too.
+    if (outcome === 'done' || outcome === 'cancelled') clearLive();
+    if (outcome === null) {
+      lost.current = true;
+      setError(LOST);
+    }
+    await loadEvents(sid);
+    onListChanged();
+  };
+
+  /** Pick up a reply that is still being written. */
+  const attach = async (sid: string) => {
+    if (controllerRef.current && !controllerRef.current.signal.aborted) return;
+    const state = await fetch(`/api/sessions/${sid}/run`).catch(() => null);
+    if (!state?.ok) return;
+    const st = await state.json().catch(() => null);
+    if (sid !== activeRef.current) return;
+    if (st?.status !== 'working') {
+      // It ended while nobody was watching: the chat holds it now.
+      if (lost.current && (await loadEvents(sid))) {
+        clearLive();
+        setError(null);
+      }
+      return;
+    }
+    if (controllerRef.current && !controllerRef.current.signal.aborted) return;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    runSessionRef.current = sid;
+    setError(null);
+    lost.current = false;
+    setStreamingText('');
+    setMetrics(null);
+    setSending(true);
+    try {
+      const res = await fetch(`/api/sessions/${sid}/attach`, { headers: { Accept: 'text/event-stream' }, signal: controller.signal });
+      if (!res.ok || !res.body) {
+        setError(problemText(res.status, await res.json().catch(() => ({})), 'Could not pick the reply up.'));
+        setStreamingText(null);
+        return;
+      }
+      await finishRun(sid, await consume(res, performance.now(), true), controller);
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        lost.current = true;
+        setError(LOST);
+      }
+    } finally {
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+        runSessionRef.current = null;
+        setSending(false);
+      }
+    }
+  };
+
+  const stop = async () => {
+    const controller = controllerRef.current;
+    const sid = runSessionRef.current;
+    if (sid) {
+      try {
+        const res = await fetch(`/api/sessions/${sid}/cancel`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          // Keep watching: detaching here would hide a reply that is still running.
+          setError(`Could not stop the reply. ${problemText(res.status, data, 'It may still be running')}`);
+          return;
+        }
+        if (data.cancelled || data.status === 'working') {
+          if (!data.cancelled && data.reason) setError(data.reason);
+          return;
+        }
+      } catch {
+        setError('Could not reach Harness to stop the reply. It may still be running — try Stop again.');
+        return;
+      }
+    }
+    controller?.abort();
+  };
+
+  const queuedModel = (model: ChatOption) => ({
+    provider: model.provider,
+    model_id: model.model_id,
+    endpoint: model.endpoint,
+    privacy_class: effective.level,
+    explanation_level: LEVEL,
+  });
+
+  /**
+   * Before words are sent that may already be in the chat: look again. True
+   * when they must not be sent now.
+   */
+  const heldBack = async (text: string): Promise<boolean> => {
+    const open = doubtRef.current;
+    if (!open || open.sid !== chatId || !text.includes(open.text)) return false;
+    const list = await loadEvents(open.sid);
+    if (list && open.after !== null) {
+      if (!wasStored(list, open.text, open.after)) return false;
+      setError('That message is already in the chat, so it was not sent again.');
+      return true;
+    }
+    setAsking(text);
+    return true;
+  };
+
+  // `typed` is what the composer held, when the words came from it.
+  const send = async (override?: string, typed: string | undefined = override === undefined ? prompt : undefined) => {
+    const text = (override ?? prompt).trim();
+    if (!text) return;
+    const putBack = (words: string) => setPrompt((draft) => giveBack(draft, words));
+    // A second Enter must not take the same draft again.
+    if (typed !== undefined && takingDraft.current) {
+      if (override !== undefined) putBack(typed);
+      return;
+    }
+    if (sending) {
+      if (override === undefined) void queueDraft('queue');
+      else if (typed !== undefined) putBack(typed);
+      return;
+    }
+    const blocked = !ready
+      ? (setupProblem ?? 'Still getting ready, so nothing was sent.')
+      : !chatId && selection.problem
+        ? selection.problem === 'stopped'
+          ? HOSTED_STOPPED_MESSAGE
+          : UNAVAILABLE_MESSAGE
+        : null;
+    if (blocked) {
+      setError(blocked);
+      if (override !== undefined && typed !== undefined) putBack(typed);
+      return;
+    }
+    const mine = {};
+    if (typed !== undefined) takingDraft.current = mine;
+    if (await heldBack(text)) {
+      if (takingDraft.current === mine) takingDraft.current = null;
+      if (override !== undefined && typed !== undefined) putBack(typed);
+      return;
+    }
+    setAsking(null);
+    setError(null);
+    lost.current = false;
+    setStreamingText('');
+    setMetrics(null);
+    setSending(true);
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const started = performance.now();
+    // Slash input clears the box before it hands the words over.
+    let cleared = override !== undefined && typed !== undefined;
+    let posted = false;
+    let answered = false;
+    // The chat's last message before this one, so an older message with the
+    // same words is never taken for this one.
+    let before: number | null = null;
+    // The gateway may have kept the message with the chat before it failed.
+    // If it did not, or that cannot be read yet, the words go back in the box.
+    const putBackUnlessStored = async (sid: string) => {
+      const list = await loadEvents(sid);
+      if (typed === undefined) return;
+      if (list && before !== null && wasStored(list, text, before)) return;
+      putBack(typed);
+      if (!list || before === null) setDoubt({ sid, text: typed.trim(), after: before });
+    };
+    try {
+      let sid = chatId;
+      if (!sid) {
+        sid = (await createChat(text.slice(0, 42))).id;
+        activeRef.current = sid;
+        runSessionRef.current = sid;
+        setChatId(sid);
+      }
+      runSessionRef.current = sid;
+      if (!chatId) before = 0;
+      else {
+        const known = loadedEvents?.sid === sid ? loadedEvents.list : await loadEvents(sid);
+        before = known ? (known.at(-1)?.seq ?? 0) : null;
+      }
+      const target = await modelForSend(sid);
+      if (controller.signal.aborted) {
+        // Stopped before anything was sent: no reply is on its way.
+        if (controllerRef.current === controller) setStreamingText(null);
+        return;
+      }
+      if ('error' in target) {
+        setError(target.error);
+        setStreamingText(null);
+        return;
+      }
+      if (override === undefined) {
+        setPrompt('');
+        cleared = true;
+      }
+      if (takingDraft.current === mine) takingDraft.current = null;
+      posted = true;
+      const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          text,
+          provider: target.model.provider,
+          model_id: target.model.model_id,
+          endpoint: target.model.endpoint,
+          privacy_class: effective.level,
+          explanation_level: LEVEL,
+        }),
+      });
+      answered = true;
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => ({}));
+        setStreamingText(null);
+        // Another reply got there first: keep the words by queueing them.
+        if (res.status === 409 && data.status === 'working') {
+          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model));
+          if (problem) {
+            if (typed !== undefined) putBack(typed);
+            setError(problem);
+          }
+          return;
+        }
+        setError(problemText(res.status, data, 'Failed to send the message'));
+        await putBackUnlessStored(sid);
+        return;
+      }
+      await finishRun(sid, await consume(res, started, false), controller);
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setError(posted ? 'Lost the connection. The reply may still be running.' : messageOf(err, UNREACHABLE));
+        lost.current = answered;
+        if (!answered) setStreamingText(null);
+        if (posted && !answered && runSessionRef.current) {
+          await putBackUnlessStored(runSessionRef.current);
+          // Reading the chat may have failed too: the reply may still be running.
+          if (doubtRef.current) setError('Lost the connection. The reply may still be running.');
+        }
+      }
+    } finally {
+      // Never taken by the gateway: cleared words go back.
+      if (!posted && cleared && typed !== undefined) putBack(typed);
+      if (takingDraft.current === mine) takingDraft.current = null;
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+        runSessionRef.current = null;
+        setSending(false);
+      }
+    }
+  };
+
+  const chatQueue = useChatQueue({
+    sessionId: chatId,
+    watching: sending,
+    currentModel: selected.model_id,
+    onSent: (sid) => {
+      void loadEvents(sid).then(() => attach(sid));
+    },
+  });
+
+  /** Send the draft while a reply is being written. */
+  const queueDraft = async (mode: SendMode) => {
+    const text = prompt.trim();
+    const sid = runSessionRef.current ?? chatId;
+    if (!text || !sid || takingDraft.current) return;
+    // A command is run, never sent to a model.
+    if (text.startsWith('/')) {
+      void slash.submit();
+      return;
+    }
+    setError(null);
+    const mine = {};
+    takingDraft.current = mine;
+    try {
+      if (await heldBack(text)) return;
+      const target = await modelForSend(sid);
+      if ('error' in target) {
+        setError(target.error);
+        return;
+      }
+      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
+      if (problem) setError(problem);
+      else setPrompt((draft) => (draft.trim() === text ? '' : draft));
+    } catch {
+      setError(UNREACHABLE);
+    } finally {
+      if (takingDraft.current === mine) takingDraft.current = null;
+    }
+  };
+
+  // Opening a chat loads its history and picks up a reply still being written.
+  useEffect(() => {
+    activeRef.current = chatId;
+    if (!chatId) return;
+    const sid = chatId;
+    void loadEvents(sid).then(() => attach(sid));
+    return () => {
+      if (runSessionRef.current === sid) {
+        // Leaving this chat only stops watching; its reply keeps going on the gateway.
+        controllerRef.current?.abort();
+        controllerRef.current = null;
+        runSessionRef.current = null;
+        setSending(false);
+      }
+      clearLive();
+      setError(null);
+    };
+    // attach reads refs only; re-run just when the open chat changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatId]);
+
+  // A phone drops connections in the background: look again on coming back.
+  const comeBack = useRef(() => {});
+  useEffect(() => {
+    comeBack.current = () => {
+      const sid = activeRef.current;
+      if (sid && !controllerRef.current) void loadEvents(sid).then(() => attach(sid));
+    };
+  });
+  useEffect(() => {
+    const look = () => {
+      if (document.visibilityState === 'visible') comeBack.current();
+    };
+    // Also when the gateway answers again.
+    const soon = reachable ? window.setTimeout(look, 0) : undefined;
+    document.addEventListener('visibilitychange', look);
+    return () => {
+      window.clearTimeout(soon);
+      document.removeEventListener('visibilitychange', look);
+    };
+  }, [reachable]);
+
+  // While it is not known whether words arrived, keep trying to read the chat.
+  useEffect(() => {
+    if (!doubt || doubt.after === null) return;
+    let timer: number;
+    let tries = 0;
+    const look = () => {
+      if (activeRef.current === doubt.sid && !controllerRef.current) comeBack.current();
+      else void loadEvents(doubt.sid);
+      timer = window.setTimeout(look, RETRY_MS[Math.min(++tries, RETRY_MS.length - 1)]);
+    };
+    timer = window.setTimeout(look, RETRY_MS[0]);
+    return () => window.clearTimeout(timer);
+  }, [doubt, loadEvents]);
+
+  // Only if the owner turned loading while typing on.
+  const typingLoads = useTypingLoads();
+  const changePrompt = (value: string) => {
+    setPrompt(value);
+    if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
+    if (typingLoads && value.trim().length > 8) {
+      preloadTimer.current = window.setTimeout(() => {
+        fetch('/api/warm-pool/preload', postJson({ provider: selected.provider, model_id: selected.model_id })).catch(() => {});
+      }, 450);
+    }
+  };
+
+  const compact = async () => {
+    if (!chatId) return;
+    try {
+      const res = await fetch(`/api/sessions/${chatId}/compact`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) setError(problemText(res.status, data, 'Could not tuck messages away.'));
+      else await loadEvents(chatId);
+    } catch {
+      setError(UNREACHABLE);
+    }
+  };
+
+  const undoCompact = async (snapshotId: string) => {
+    const res = await fetch(
+      `/api/compaction/${encodeURIComponent(snapshotId)}/undo`,
+      postJson(chatId ? { session_id: chatId } : {}),
+    );
+    if (!res.ok) throw new Error(problemText(res.status, await res.json().catch(() => ({})), 'Could not put them back.'));
+    if (chatId) await loadEvents(chatId);
+  };
+
+  const slash = useSlashCommands({
+    text: prompt,
+    setText: changePrompt,
+    sessionId: chatId,
+    running: sending,
+    send: (text?: string) => void send(text, prompt),
+    actions: {
+      new: newChat,
+      sessions: showList,
+      ...{ queue: () => chatQueue.show() },
+      compact: () => void compact(),
+      stop: () => void stop(),
+      model: showModels,
+      settings: () => notHere('Settings'),
+      usage: () => notHere('Usage'),
+      approvals: () => notHere('Approvals'),
+      skills: () => notHere('Skills'),
+      memory: () => notHere('Memory'),
+      agents: () => notHere('Agents'),
+      eval: () => notHere('Eval'),
+      btw: (question) => {
+        if (chatId) setBtw({ sid: chatId, question, n: Date.now() });
+      },
+    },
+  });
+
+  return {
+    events,
+    prompt,
+    changePrompt,
+    privacy,
+    effective,
+    lockSource,
+    changePrivacy,
+    ready,
+    setupProblem,
+    retrySetup: () => setSetupTry((n) => n + 1),
+    options,
+    selected,
+    pinModel,
+    chooseModel,
+    modelForSend,
+    pinChanged: () => setPinVersion((v) => v + 1),
+    sending,
+    streamingText,
+    metrics,
+    error,
+    stop,
+    queueDraft,
+    queuePanel: chatQueue.panel,
+    slash,
+    newChat,
+    undoCompact,
+    btw,
+    setBtw,
+    reconnect: () => comeBack.current(),
+    /** It is not known whether words given back arrived. */
+    unsure: !!doubt && doubt.sid === chatId,
+    asking: asking !== null,
+    sendAnyway: () => {
+      const words = asking;
+      setAsking(null);
+      setDoubt(null);
+      if (words !== null) void send();
+    },
+    keepWaiting: () => setAsking(null),
+  };
+}
+
+export type Chat = ReturnType<typeof useChat>;

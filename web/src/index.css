@@ -1235,7 +1235,7 @@ textarea:focus-visible {
 .msg-actions .btn.sm{border-color:transparent;background:transparent;color:var(--text-muted)}
 .msg-actions .btn.sm:hover{background:var(--bg-surface-subtle);color:var(--text-primary)}
 @media (max-width:840px){
-  .app-shell{grid-template-columns:1fr}
+  .app-shell,.app-shell.sidebar-collapsed{grid-template-columns:1fr}
   .sidebar{display:flex;position:fixed;inset:0 auto 0 0;width:min(84vw,320px);z-index:60;transform:translateX(-105%);transition:transform .2s ease;box-shadow:var(--shadow-md)}
   .app-shell.sidebar-open .sidebar{transform:none;opacity:1;pointer-events:auto;padding:16px 12px}
   .app-shell.sidebar-collapsed .sidebar{transform:translateX(-105%)}
@@ -1244,5 +1244,7 @@ textarea:focus-visible {
   .mobile-nav button.active{background:var(--accent-soft)}
   .topbar{padding:10px 14px}.content-scroll{padding:16px}
   .composer-dock{padding:8px 12px 12px}
+  .composer-controls .control-group{min-width:0;max-width:100%}
+  .composer-controls select{min-width:0;max-width:100%}
   .msg.user .msg-bubble{max-width:92%}
 }
