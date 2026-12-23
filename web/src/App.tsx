@@ -640,8 +640,15 @@ export default function App() {
   ) => {
     const text = (overrideText ?? prompt).trim();
     if (!text) return;
+    // Words that were not taken go back before anything typed since, once.
+    const putBack = (words: string) =>
+      setPrompt((draft) => (draft && draft !== words ? `${words}\n\n${draft}` : words));
     // A second Enter must not take the same draft again.
-    if (overrideText === undefined && takingDraft.current) return;
+    if (typed !== undefined && takingDraft.current) {
+      // Slash input has already cleared the box.
+      if (overrideText !== undefined) putBack(typed);
+      return;
+    }
     if (sending) {
       // A typed message waits its turn; the other buttons do nothing meanwhile.
       if (overrideText === undefined) void queueDraft('queue');
@@ -657,7 +664,7 @@ export default function App() {
     setStreamMetrics(null);
     setSending(true);
     const mine = {};
-    if (overrideText === undefined) takingDraft.current = mine;
+    if (typed !== undefined) takingDraft.current = mine;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqStart = performance.now();
@@ -693,9 +700,7 @@ export default function App() {
         if (res.status === 409 && errData.status === 'working') {
           const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
           // Not queued (a full queue, say): the words go back in the box.
-          if (problem && typed !== undefined) {
-            setPrompt((draft) => (draft && draft !== typed ? `${typed}\n\n${draft}` : typed));
-          }
+          if (problem && typed !== undefined) putBack(typed);
           if (problem) setChatError(problem);
           setStreamingText(null);
           return;

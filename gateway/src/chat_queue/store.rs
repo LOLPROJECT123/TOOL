@@ -3,7 +3,7 @@
 
 use crate::db::Database;
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -208,13 +208,15 @@ pub fn remove(db: &Database, session_id: &str, id: Option<&str>) -> Result<usize
 /// Put the listed waiting messages in this order.
 pub fn reorder(db: &Database, session_id: &str, ids: &[String]) -> Result<()> {
     db.with_conn(|c| {
+        // All or nothing: a half-done order is neither the old one nor the new one.
+        let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
         for (n, id) in ids.iter().enumerate() {
-            c.execute(
+            tx.execute(
                 "UPDATE chat_queue SET position = ?3 WHERE session_id = ?1 AND id = ?2 AND state <> 'sent'",
                 params![session_id, id, n as i64 + 1],
             )?;
         }
-        Ok(())
+        Ok(tx.commit()?)
     })
 }
 

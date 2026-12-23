@@ -1101,3 +1101,28 @@ async fn each_queued_message_gets_its_own_turn() {
     assert_eq!(status, ["cancelled", "ok", "ok"], "newest first: {spans:?}");
     assert!(spans.iter().all(|t| t.iter().any(|r| r.kind == "model_call")), "{spans:?}");
 }
+
+#[tokio::test]
+async fn a_reorder_that_fails_keeps_the_old_order() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    typed(&e, &m, &sid, "first").await;
+    let mut v = Value::Null;
+    for t in ["a", "b", "c"] {
+        v = add(&e, &m, &sid, t, MODE_QUEUE).await;
+    }
+    let (a, b, c) = (id_of(&v, "a"), id_of(&v, "b"), id_of(&v, "c"));
+    e.db.with_conn(|x| {
+        x.execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF position ON chat_queue WHEN NEW.id = '{b}'
+             BEGIN SELECT RAISE(ABORT, 'no'); END;"
+        ))?;
+        Ok(())
+    })
+    .unwrap();
+    let (st, v) = owner(&e, "POST", &sid, "/order", Some(json!({ "ids": [c, b, a] }))).await;
+    assert_ne!(st, StatusCode::OK, "{v}");
+    let v = view_of(&e, &sid).await;
+    let order: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["text"].as_str().unwrap()).collect();
+    assert_eq!(order, ["a", "b", "c"], "{v}");
+}
