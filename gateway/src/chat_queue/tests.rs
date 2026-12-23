@@ -1047,3 +1047,28 @@ async fn send_again_sends_that_message_only() {
     let v = view_of(&e, &sid).await;
     assert_eq!((v["items"][0]["text"].as_str(), v["paused"].as_str()), (Some("b"), Some(RESTARTED)), "{v}");
 }
+
+#[test]
+fn a_panic_while_saving_still_ends_the_run() {
+    let hub = crate::agents::sessions::RunHub::default();
+    hub.begin("s").unwrap();
+    let outcome = hub.cancel_keeping("s", |_, _, _| panic!("test panic"));
+    assert_eq!(outcome, (CancelOutcome::Cancelled, false));
+    assert!(!hub.is_working("s"), "the run is not left working");
+    hub.begin("s").unwrap();
+    assert_eq!(hub.cancel("s"), CancelOutcome::Cancelled, "Stop works again");
+}
+
+/// The line was written, the gateway stopped, and another turn was answered
+/// since: that reply says nothing about this message.
+#[tokio::test]
+async fn only_the_next_message_counts_as_the_reply() {
+    let e = env();
+    let sid = chat(&e, "local_only");
+    crashed(&e, &sid, true);
+    for who in ["user", "assistant"] {
+        e.db.append_event(&sid, who, "owner", "message", json!({ "text": "other" }), false).unwrap();
+    }
+    let v = view_of(&e, &sid).await;
+    assert_eq!(v["items"][0]["state"], UNSURE, "{v}");
+}

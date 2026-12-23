@@ -329,7 +329,9 @@ impl RunHub {
             r.finishing = true;
             (r.epoch.clone(), r.partial_text.clone(), r.model.clone())
         };
-        let saved = keep(&partial, &model.0, &model.1);
+        // A panic in `keep` counts as not saved, so the run still ends.
+        let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keep(&partial, &model.0, &model.1)))
+            .unwrap_or(false);
         let mut runs = self.runs.lock().unwrap();
         if let Some(r) = runs.get_mut(session_id).filter(|r| r.epoch == epoch) {
             let data = serde_json::json!({ "reason": "Stopped by you.", "saved": saved });
