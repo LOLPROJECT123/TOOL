@@ -10,7 +10,7 @@
 use crate::worktrees::{hardened_git, GitAt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -131,35 +131,41 @@ fn fill(private: &Private, workspace: &Path, git_dir: &Path, seen: &Seen) -> Res
         return Err(format!("{} is not the git folder of a repository of its own", git_dir.display()));
     }
     let tree = git_dir.parent().ok_or("the git folder has no folder above it")?;
-    check_git_dir(tree, git_dir)?;
+    check_plain(git_dir)?;
+    // Before git is asked: it is not started at all for some of these.
     check_alternates(workspace, git_dir)?;
+    check_git_dir(tree, git_dir)?;
     for dir in ["refs/heads", "refs/tags", "info", "objects/info", "objects/pack"] {
         make(&p.join(dir))?;
     }
 
-    // HEAD, the refs and the settings are read before and after the copy is
-    // written, so that all of it is of one moment.
-    let ((head, refs, settings), _) = at_one_moment(
-        |total| {
-            let (head, refs) = head_and_refs(tree, git_dir, total)?;
-            Ok((head, refs, settings_of(tree, git_dir, total)?))
-        },
-        |(_, _, settings), total| {
-            check_in_use(tree, git_dir, settings)?;
-            check_filters(tree, settings)?;
+    // git is asked once; the files behind HEAD, the refs and the settings are
+    // read before that and after the copy is written, so that all of it is of
+    // one moment.
+    let mut found = None;
+    at_one_moment(
+        |total| state_of(git_dir, total),
+        |_, total| {
+            let (head, refs) = (head_of(git_dir, total)?, refs_of(tree)?);
+            let settings = settings_of(tree, git_dir, total)?;
+            check_in_use(tree, git_dir, &settings)?;
             copy_files(git_dir, p, total)?;
-            write_settings(p, git_dir, seen, settings)
+            write_settings(p, git_dir, seen, &settings)?;
+            let index = p.join("index");
+            let index = index.is_file().then(|| read_index(tree, &index)).transpose()?;
+            let tracked = index.as_ref().map(|i| i.paths.as_slice()).unwrap_or_default();
+            check_filters(tree, git_dir, &settings, tracked)?;
+            found = Some((head, refs, settings, index));
+            Ok(())
         },
     )?;
+    let (head, refs, settings, index) = found.ok_or("the repository could not be read")?;
     write(&p.join("HEAD"), format!("{head}\n").as_bytes())?;
     write_refs(p, &refs)?;
     borrow_objects(p, &seen.objects)?;
 
-    let index = p.join("index");
-    let (index_listing_sha256, index_marks) = match index.is_file() {
-        true => (Some(index_listing_sha256(tree, &index)?), index_has_marks(tree, &index)?),
-        false => (None, false),
-    };
+    let index_listing_sha256 = index.as_ref().map(|i| hex(&Sha256::digest(&i.listing)));
+    let index_marks = index.is_some_and(|i| i.marks);
     let mut files = BTreeMap::new();
     for name in ["config", "config.worktree"].iter().chain(COPIED.iter().filter(|n| **n != "index")) {
         if let Some(bytes) = read_plain(&p.join(name), &mut 0)? {
@@ -193,13 +199,36 @@ pub(crate) fn read_record(run_dir: &Path) -> Result<Record, String> {
     serde_json::from_value(value).map_err(|_| unreadable.into())
 }
 
-/// git, run in `tree`, has to mean this git folder.
+#[cfg(test)]
+thread_local! {
+    /// Every git command of this module on this thread.
+    static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The folders and the one file of the git folder that are read through have to
+/// be what they look like.
+fn check_plain(git_dir: &Path) -> Result<(), String> {
+    for (name, folder) in [("info", true), ("objects", true), ("objects/info", true), ("packed-refs", false)] {
+        match std::fs::symlink_metadata(git_dir.join(name)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Ok(m) if (folder && m.is_dir()) || (!folder && m.is_file()) => {}
+            _ => return Err(format!("{name} in the git folder is a link or not plain")),
+        }
+    }
+    Ok(())
+}
+
+/// git, run in `tree`, has to mean this git folder, and to work in `tree`.
 fn check_git_dir(tree: &Path, git_dir: &Path) -> Result<(), String> {
-    let said = git(tree, &["rev-parse", "--absolute-git-dir"])?;
+    let said = git(tree, &["rev-parse", "--absolute-git-dir", "--show-toplevel"])?;
     let said = String::from_utf8(said).map_err(|_| "the git folder's path is not text")?;
+    let mut said = said.lines();
     let real = |p: &Path| std::fs::canonicalize(p).map_err(|e| format!("{} could not be read: {e}", p.display()));
-    if real(Path::new(said.trim_end_matches(['\r', '\n'])))? != real(git_dir)? {
+    if real(Path::new(said.next().unwrap_or_default()))? != real(git_dir)? {
         return Err(format!("{} is not the git folder git uses there", git_dir.display()));
+    }
+    if real(Path::new(said.next().unwrap_or_default()))? != real(tree)? {
+        return Err(format!("git does not use {} as its work tree (core.worktree)", tree.display()));
     }
     Ok(())
 }
@@ -221,10 +250,43 @@ fn at_one_moment<T: PartialEq>(
     Err("the repository kept changing while it was read".into())
 }
 
-fn head_and_refs(tree: &Path, git_dir: &Path, total: &mut u64) -> Result<(String, BTreeMap<String, String>), String> {
+fn head_of(git_dir: &Path, total: &mut u64) -> Result<String, String> {
     let head = read_plain(&git_dir.join("HEAD"), total)?.ok_or("the repository has no HEAD")?;
-    let head = String::from_utf8(head).map_err(|_| "HEAD is not text")?.trim_end().to_string();
-    Ok((head, refs_of(tree)?))
+    Ok(String::from_utf8(head).map_err(|_| "HEAD is not text")?.trim_end().to_string())
+}
+
+/// The files that say what HEAD, the refs and the settings are, as they are:
+/// reading them again shows whether they changed, without another git call.
+fn state_of(git_dir: &Path, total: &mut u64) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>, String> {
+    let mut state = Vec::new();
+    for name in ["HEAD", "packed-refs", "config", "config.worktree"] {
+        state.push((git_dir.join(name), read_plain(&git_dir.join(name), total)?));
+    }
+    let mut folders = vec![git_dir.join("refs")];
+    while let Some(folder) = folders.pop() {
+        let unreadable = |e: std::io::Error| format!("{} could not be read: {e}", folder.display());
+        let entries = match std::fs::read_dir(&folder) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            entries => entries.map_err(unreadable)?,
+        };
+        for entry in entries {
+            let entry = entry.map_err(unreadable)?;
+            let kind = entry.file_type().map_err(unreadable)?;
+            let path = entry.path();
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_symlink() {
+                // Where it points, without following it.
+                let to = std::fs::read_link(&path).ok().map(|t| t.into_os_string().into_encoded_bytes());
+                state.push((path, to));
+            } else {
+                let bytes = read_plain(&path, total)?;
+                state.push((path, bytes));
+            }
+        }
+    }
+    state.sort();
+    Ok(state)
 }
 
 /// Copy the files of `COPIED` and the parts of a split index; one that is
@@ -251,23 +313,49 @@ pub(crate) fn index_listing_sha256(tree: &Path, index: &Path) -> Result<String, 
 /// Whether an entry of the index file `index` is marked assume-unchanged,
 /// skip-worktree or intent-to-add. Only the index is read.
 pub(crate) fn index_has_marks(tree: &Path, index: &Path) -> Result<bool, String> {
+    Ok(read_index(tree, index)?.marks)
+}
+
+/// What one call says about an index file.
+#[derive(Default)]
+struct Index {
+    /// As `ls-files -s -z` prints it.
+    listing: Vec<u8>,
+    paths: Vec<Vec<u8>>,
+    marks: bool,
+}
+
+fn read_index(tree: &Path, index: &Path) -> Result<Index, String> {
     const ASSUME_UNCHANGED: u32 = 0x8000;
     const INTENT_TO_ADD: u32 = 1 << 29;
     const SKIP_WORKTREE: u32 = 1 << 30;
-    let args = ["-c", "sparse.expectFilesOutsideOfPatterns=true", "ls-files", "--debug", "-z"];
+    let unreadable = "git's listing of the index could not be read";
+    let args = ["-c", "sparse.expectFilesOutsideOfPatterns=true", "ls-files", "-s", "--debug", "-z"];
     let out = git_with(tree, &[("GIT_INDEX_FILE", index)], &args)?;
-    // A path, then five lines about it, which end before the next path.
-    for about in out.split(|b| *b == 0).skip(1) {
-        let line = about.split(|b| *b == b'\n').nth(4).and_then(|l| std::str::from_utf8(l).ok());
-        let flags = line
+    let mut found = Index::default();
+    // Mode, id, stage and path; then five lines about it, which end before the
+    // next one.
+    let mut parts = out.split(|b| *b == 0);
+    let mut entry = parts.next().unwrap_or_default();
+    for about in parts {
+        let tab = entry.iter().position(|b| *b == b'\t').ok_or(unreadable)?;
+        found.listing.extend_from_slice(entry);
+        found.listing.push(0);
+        found.paths.push(entry[tab + 1..].to_vec());
+        let mut lines = about.splitn(6, |b| *b == b'\n');
+        let flags = lines
+            .nth(4)
+            .and_then(|l| std::str::from_utf8(l).ok())
             .and_then(|l| l.split_once("flags: "))
             .and_then(|(_, f)| u32::from_str_radix(f.trim(), 16).ok())
-            .ok_or("git's listing of the index could not be read")?;
-        if flags & (ASSUME_UNCHANGED | INTENT_TO_ADD | SKIP_WORKTREE) != 0 {
-            return Ok(true);
-        }
+            .ok_or(unreadable)?;
+        found.marks |= flags & (ASSUME_UNCHANGED | INTENT_TO_ADD | SKIP_WORKTREE) != 0;
+        entry = lines.next().unwrap_or_default();
     }
-    Ok(false)
+    if !entry.is_empty() {
+        return Err(unreadable.into());
+    }
+    Ok(found)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -296,19 +384,56 @@ fn check_in_use(tree: &Path, git_dir: &Path, settings: &Own) -> Result<(), Strin
     Ok(())
 }
 
+/// The filter drivers that an attributes file names `set`, `unset` or
+/// `unspecified`: `check-attr` prints those like the three states. Read are
+/// `info/attributes` and the `.gitattributes` of the folders of tracked files.
+fn named_like_a_state(tree: &Path, git_dir: &Path, tracked: &[Vec<u8>]) -> Result<BTreeSet<&'static str>, String> {
+    let mut folders = BTreeSet::from([PathBuf::new()]);
+    for file in tracked {
+        let mut folder = path_of(file);
+        while folder.pop() && folders.insert(folder.clone()) {}
+    }
+    let files = folders.iter().map(|f| tree.join(f).join(".gitattributes")).chain([git_dir.join("info/attributes")]);
+    let mut found = BTreeSet::new();
+    for file in files {
+        // A folder of a tracked file may be gone, or be a file by now.
+        if !std::fs::symlink_metadata(&file).is_ok_and(|m| !m.is_dir()) {
+            continue;
+        }
+        let text = read_plain(&file, &mut 0)?.unwrap_or_default();
+        for word in String::from_utf8_lossy(&text).split_whitespace() {
+            found.extend(["set", "unset", "unspecified"].iter().find(|n| word.strip_prefix("filter=") == Some(**n)).copied());
+        }
+    }
+    Ok(found)
+}
+
+/// A path as git prints it.
+fn path_of(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    return PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
+    #[cfg(not(unix))]
+    return PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+}
+
 /// A filter changes what is stored when a file is added, so every filter a
 /// tracked file has must be one the repository's own settings define.
-fn check_filters(tree: &Path, settings: &Own) -> Result<(), String> {
-    let tracked = git(tree, &["ls-files", "-z"])?;
+fn check_filters(tree: &Path, git_dir: &Path, settings: &Own, tracked: &[Vec<u8>]) -> Result<(), String> {
     if tracked.is_empty() {
         return Ok(());
     }
-    let said = git_run(tree, &[], &["check-attr", "--stdin", "-z", "filter"], Some(tracked))?.success("check-attr")?;
+    let literal = named_like_a_state(tree, git_dir, tracked)?;
+    let mut paths = Vec::new();
+    for file in tracked {
+        paths.extend_from_slice(file);
+        paths.push(0);
+    }
+    let said = git_run(tree, &[], &["check-attr", "--stdin", "-z", "filter"], Some(paths))?.success("check-attr")?;
     // Path, attribute, value.
     let mut parts = said.split(|b| *b == 0);
     while let (Some(_), Some(_), Some(value)) = (parts.next(), parts.next(), parts.next()) {
         let driver = std::str::from_utf8(value).map_err(|_| "a filter's name is not text")?;
-        if matches!(driver, "unspecified" | "set" | "unset") {
+        if matches!(driver, "unspecified" | "set" | "unset") && !literal.contains(driver) {
             continue;
         }
         let defined = ["clean", "smudge", "process"].iter().any(|k| settings.all.contains_key(&format!("filter.{driver}.{k}")));
@@ -377,7 +502,9 @@ fn write_settings(p: &Path, git_dir: &Path, seen: &Seen, settings: &Own) -> Resu
             // A byte order mark is only taken at the start of a file.
             config.extend(settings.config.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&settings.config));
             match &settings.worktree {
-                Some(own) => write(&p.join("config.worktree"), own)?,
+                // `config.worktree` counts over `config`, so the last lines
+                // go there too.
+                Some(own) => write(&p.join("config.worktree"), &[own.as_slice(), LAST_LINES].concat())?,
                 None => remove(&p.join("config.worktree"))?,
             }
         }
@@ -394,16 +521,16 @@ fn write_settings(p: &Path, git_dir: &Path, seen: &Seen, settings: &Own) -> Resu
             }
         }
     }
-    // Last, so that these count. The command has no signing key.
-    config.extend(
-        b"\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[core]\n\tsplitIndex = false\n\
-          [commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n\tforceSignAnnotated = false\n",
-    );
+    config.extend(LAST_LINES);
     write(&p.join("config"), &config)
 }
 
+/// Last in the private settings, so that these count. The command has no
+/// signing key.
+const LAST_LINES: &[u8] = b"\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[core]\n\tsplitIndex = false\n\
+    [commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n\tforceSignAnnotated = false\n";
+
 /// The repository's own settings.
-#[derive(PartialEq)]
 struct Own {
     /// `core.repositoryformatversion` as the settings file itself has it.
     version: String,
@@ -417,46 +544,67 @@ struct Own {
     worktree: Option<Vec<u8>>,
 }
 
-/// The entries of one `config --show-origin --null --list`: (origin, name,
-/// value).
-fn entries(out: &[u8]) -> Result<Vec<(String, String, String)>, String> {
+/// The entries of one `config --show-scope --show-origin --null --list`:
+/// (scope, origin, name, value).
+fn entries(out: &[u8]) -> Result<Vec<[String; 4]>, String> {
     let text = std::str::from_utf8(out).map_err(|_| "the repository's settings are not text")?;
     let mut parts = text.split_terminator('\0');
     let mut found = Vec::new();
-    while let Some(origin) = parts.next() {
-        let entry = parts.next().ok_or("the repository's settings could not be read")?;
+    while let Some(scope) = parts.next() {
+        let (Some(origin), Some(entry)) = (parts.next(), parts.next()) else {
+            return Err("the repository's settings could not be read".into());
+        };
         let (name, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-        found.push((origin.to_string(), name.to_string(), value.to_string()));
+        found.push([scope, origin, name, value].map(String::from));
     }
     Ok(found)
 }
 
-fn settings_of(tree: &Path, git_dir: &Path, total: &mut u64) -> Result<Own, String> {
-    // The format, from the file itself.
-    let mut version = String::from("0");
-    let file = config_path(&git_dir.join("config"))?;
-    for (_, name, value) in entries(&git(tree, &["config", "--file", &file, "--show-origin", "--null", "--list"])?)? {
-        if name == "core.repositoryformatversion" {
-            version = value;
-        } else if name.starts_with("extensions.") && name != "extensions.worktreeconfig" {
-            // Other formats (SHA-256 among them) are not taken over later.
-            return Err(format!("the repository uses {name}"));
-        }
+/// A yes/no setting as git reads it.
+fn git_flag(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Ok(true),
+        "false" | "no" | "off" | "" => Ok(false),
+        number => number
+            .trim_end_matches(['k', 'm', 'g'])
+            .parse::<i64>()
+            .map(|n| n != 0)
+            .map_err(|_| "a yes/no setting of the repository has another value".to_string()),
     }
-    let worktree_config = git_bool(tree, &["config", "--file", &file, "--type=bool", "--get", "extensions.worktreeconfig"])?;
-    let sparse = git_bool(tree, &["config", "--type=bool", "--get", "core.sparsecheckout"])?;
+}
 
+fn settings_of(tree: &Path, git_dir: &Path, total: &mut u64) -> Result<Own, String> {
+    let file = git_dir.join("config");
+    let own_file = std::fs::canonicalize(&file).ok();
+    // The format, from the settings file itself and not through an include.
+    let mut version = String::from("0");
+    let (mut worktree_config, mut sparse) = (false, false);
     let mut all = BTreeMap::new();
-    let scopes: &[&str] = if worktree_config { &["--local", "--worktree"] } else { &["--local"] };
-    for scope in scopes {
-        for (origin, name, value) in entries(&git(tree, &["config", scope, "--includes", "--show-origin", "--null", "--list"])?)? {
-            if name == "include.path" || (name.starts_with("includeif.") && name.ends_with(".path")) {
-                check_include(tree, git_dir, &origin, &value)?;
-            }
-            all.insert(name, value);
+    let listed = git(tree, &["config", "--list", "--includes", "--show-scope", "--show-origin", "--null"])?;
+    for [scope, origin, name, value] in entries(&listed)? {
+        if scope != "local" && scope != "worktree" {
+            continue;
         }
+        let at = tree.join(origin.strip_prefix("file:").unwrap_or(&origin));
+        if scope == "local" && own_file.is_some() && std::fs::canonicalize(at).ok() == own_file {
+            if name == "core.repositoryformatversion" {
+                version = value.clone();
+            } else if name == "extensions.worktreeconfig" {
+                worktree_config = git_flag(&value)?;
+            } else if name.starts_with("extensions.") {
+                // Other formats (SHA-256 among them) are not taken over later.
+                return Err(format!("the repository uses {name}"));
+            }
+        }
+        if name == "include.path" || (name.starts_with("includeif.") && name.ends_with(".path")) {
+            check_include(tree, git_dir, &origin, &value)?;
+        }
+        if name == "core.sparsecheckout" {
+            sparse = git_flag(&value)?;
+        }
+        all.insert(name, value);
     }
-    let config = read_plain(&git_dir.join("config"), total)?.unwrap_or_default();
+    let config = read_plain(&file, total)?.unwrap_or_default();
     let worktree = match worktree_config {
         true => read_plain(&git_dir.join("config.worktree"), total)?,
         false => None,
@@ -522,16 +670,8 @@ fn git(tree: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 fn git_with(tree: &Path, env: &[(&str, &Path)], args: &[&str]) -> Result<Vec<u8>, String> {
-    git_run(tree, env, args, None)?.success(args.iter().find(|a| !a.starts_with('-')).unwrap_or(&""))
-}
-
-/// A yes/no setting as git reads it; unset is no.
-fn git_bool(tree: &Path, args: &[&str]) -> Result<bool, String> {
-    let done = git_run(tree, &[], args, None)?;
-    if done.status.code() == Some(1) {
-        return Ok(false);
-    }
-    Ok(done.success("config")?.starts_with(b"true"))
+    let skip = if args.first() == Some(&"-c") { 2 } else { 0 };
+    git_run(tree, env, args, None)?.success(args.get(skip).unwrap_or(&""))
 }
 
 struct Done {
@@ -541,16 +681,25 @@ struct Done {
 }
 
 impl Done {
+    /// git's own message can repeat lines of the repository's files, so it
+    /// goes to the gateway's log only.
     fn success(self, what: &str) -> Result<Vec<u8>, String> {
         if !self.status.success() {
-            return Err(format!("git {what} failed: {}", String::from_utf8_lossy(&self.err).trim()));
+            let said = String::from_utf8_lossy(&self.err);
+            tracing::warn!(error = %said.trim(), "git {what} failed for a private git folder");
+            return Err(format!("git {what} failed; the gateway's log has git's message"));
         }
         Ok(self.out)
     }
 }
 
 fn git_run(tree: &Path, env: &[(&str, &Path)], args: &[&str], input: Option<Vec<u8>>) -> Result<Done, String> {
-    let mut command = hardened_git(&GitAt::repo(tree)).map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    CALLS.with(|c| c.borrow_mut().push(args.join(" ")));
+    let mut command = hardened_git(&GitAt::repo(tree)).map_err(|e| {
+        tracing::warn!(error = %e, "git was not started for a private git folder");
+        "git was not started; the gateway's log says why".to_string()
+    })?;
     let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
     command
         .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -1006,6 +1155,127 @@ mod tests {
         assert_eq!(taken(), (false, false, false));
     }
 
+    fn refusal(root: &Path, ws: &Path) -> String {
+        let said = snapshot(root, "run-r", ws, &ws.join(".git"), &seen(ws, Settings::Copy)).unwrap_err();
+        assert!(!root.join("run-r").exists(), "nothing is left");
+        said
+    }
+
+    #[test]
+    fn what_git_says_about_a_file_is_not_part_of_the_reason() {
+        let (_t, ws, root) = repository();
+        std::fs::write(ws.join(".git/packed-refs"), "MARKER-LINE-OF-A-FILE\n").unwrap();
+        // The control: git's own message has the line.
+        let own = host_git(&["for-each-ref"], &ws);
+        assert!(String::from_utf8_lossy(&own.stderr).contains("MARKER-LINE-OF-A-FILE"));
+        let said = refusal(&root, &ws);
+        assert!(said.contains("failed") && !said.contains("MARKER"), "{said}");
+    }
+
+    #[test]
+    fn a_work_tree_set_elsewhere_gets_no_private_folder() {
+        let (_t, ws, root) = repository();
+        // Above the folder: git still finds the repository from inside it.
+        let above = ws.parent().unwrap().to_str().unwrap().replace('\\', "/");
+        done(&["config", "core.worktree", &above], &ws);
+        let said = refusal(&root, &ws);
+        assert!(said.contains("work tree"), "{said}");
+    }
+
+    #[test]
+    fn what_is_read_through_in_the_git_folder_has_to_be_plain() {
+        for (name, folder) in [("info", true), ("objects", true), ("objects/info", true), ("packed-refs", false)] {
+            let (_t, ws, root) = repository();
+            let at = ws.join(".git").join(name);
+            if folder {
+                if at.exists() {
+                    std::fs::rename(&at, ws.join("moved-away")).unwrap();
+                }
+                std::fs::write(&at, "").unwrap();
+            } else {
+                let _ = std::fs::remove_file(&at);
+                std::fs::create_dir(&at).unwrap();
+            }
+            let said = refusal(&root, &ws);
+            assert!(said.contains(&format!("{name} in the git folder")), "{name}: {said}");
+            #[cfg(unix)]
+            if folder && ws.join("moved-away").exists() {
+                std::fs::remove_file(&at).unwrap();
+                std::os::unix::fs::symlink(ws.join("moved-away"), &at).unwrap();
+                let said = refusal(&root, &ws);
+                assert!(said.contains(&format!("{name} in the git folder")), "{name}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_lines_count_over_the_worktree_settings_too() {
+        let (_t, ws, root) = repository();
+        done(&["config", "extensions.worktreeConfig", "true"], &ws);
+        done(&["config", "--worktree", "commit.gpgsign", "true"], &ws);
+        done(&["config", "--worktree", "user.email", "tree@example.invalid"], &ws);
+        let private = snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Copy)).unwrap();
+        assert_eq!(setting(&private, &ws, "commit.gpgsign"), "false");
+        assert_eq!(setting(&private, &ws, "user.email"), "tree@example.invalid");
+    }
+
+    #[test]
+    fn a_filter_named_like_a_state_counts_as_a_filter() {
+        for name in ["set", "unset", "unspecified"] {
+            let (_t, ws, root) = repository();
+            std::fs::create_dir(ws.join("sub")).unwrap();
+            std::fs::write(ws.join("sub/b.txt"), "b\n").unwrap();
+            done(&["add", "."], &ws);
+            std::fs::write(ws.join("sub/.gitattributes"), format!("*.txt filter={name}\n")).unwrap();
+            let said = refusal(&root, &ws);
+            assert!(said.contains(&format!("filter `{name}`")), "{said}");
+            done(&["config", &format!("filter.{name}.clean"), "cat"], &ws);
+            snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Copy)).unwrap();
+        }
+        // The control: the states themselves are no filters.
+        let (_t, ws, root) = repository();
+        std::fs::write(ws.join(".gitattributes"), "*.txt -filter\n*.md filter\n").unwrap();
+        snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Copy)).unwrap();
+    }
+
+    /// The second read of a snapshot sees a change of each of these.
+    #[test]
+    fn a_change_of_head_refs_or_settings_is_seen() {
+        let (_t, ws, _root) = repository();
+        let at = ws.join(".git");
+        let state = || state_of(&at, &mut 0).unwrap();
+        type Change = (&'static str, fn(&Path));
+        let changes: [Change; 4] = [
+            ("HEAD", |ws| drop(done(&["symbolic-ref", "HEAD", "refs/heads/side"], ws))),
+            ("a ref", |ws| drop(done(&["branch", "another"], ws))),
+            ("packed refs", |ws| drop(done(&["pack-refs", "--all"], ws))),
+            ("settings", |ws| drop(done(&["config", "user.name", "other"], ws))),
+        ];
+        for (what, change) in changes {
+            let before = state();
+            assert_eq!(state(), before);
+            change(&ws);
+            assert_ne!(state(), before, "{what}");
+        }
+    }
+
+    /// Each git command is two starts (the gateway's git asks for the settings
+    /// first), so their number is kept small.
+    #[test]
+    fn a_snapshot_asks_git_five_times() {
+        let (_t, ws, root) = repository();
+        CALLS.with(|c| c.borrow_mut().clear());
+        let start = Instant::now();
+        let private = snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Copy)).unwrap();
+        let took = start.elapsed();
+        let calls = CALLS.with(|c| c.borrow().clone());
+        println!("EVIDENCE snapshot: {} git commands, {took:?}: {calls:?}", calls.len());
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        // The listing that one call gives is the one the take-over compares.
+        let listing = index_listing_sha256(&ws, &ws.join(".git/index")).unwrap();
+        assert_eq!(record(&private).index_listing_sha256, Some(listing));
+    }
+
     #[test]
     fn a_repository_that_cannot_be_copied_gets_no_private_folder() {
         let (_t, ws, root) = repository();
@@ -1051,7 +1321,12 @@ mod tests {
     fn kept_folders_go_by_age_and_total_size() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
-        let make_run = |run: &str, bytes: usize| write(&root.join(run).join("repo/data"), &vec![1; bytes]).unwrap();
+        // Written through to the disk: the space a file takes may be known late.
+        let make_run = |run: &str, bytes: usize| {
+            let file = root.join(run).join("repo/data");
+            write(&file, &vec![1; bytes]).unwrap();
+            std::fs::OpenOptions::new().write(true).open(file).unwrap().sync_all().unwrap();
+        };
         make_run("old", 100_000);
         make_run("big", 300_000);
         make_run("new", 100_000);
