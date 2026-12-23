@@ -124,6 +124,8 @@ pub fn build_router(state: AppState) -> Router {
         // Slash commands and /btw side questions (#110): owner only.
         .merge(crate::commands::routes())
         .merge(crate::btw::routes())
+        // Messages queued while a reply is written (#110): owner only.
+        .merge(crate::chat_queue::routes())
         // Start and stop an installed llama.cpp server (#118): owner only.
         .merge(crate::engine_host::routes())
         // Model picker (#117): owner only.
@@ -988,15 +990,18 @@ async fn list_events(
 }
 
 #[derive(Debug, Deserialize)]
-struct SendMessageReq {
-    text: String,
-    provider: Option<String>,
-    model_id: Option<String>,
-    endpoint: Option<String>,
-    privacy_class: Option<String>,
-    explanation_level: Option<String>,
-    pinned: Option<bool>,
-    context_limit: Option<i64>,
+pub(crate) struct SendMessageReq {
+    pub(crate) text: String,
+    pub(crate) provider: Option<String>,
+    pub(crate) model_id: Option<String>,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) privacy_class: Option<String>,
+    pub(crate) explanation_level: Option<String>,
+    pub(crate) pinned: Option<bool>,
+    pub(crate) context_limit: Option<i64>,
+    /// Set only by the message queue, never from a request body.
+    #[serde(skip)]
+    pub(crate) queued: Option<crate::chat_queue::Queued>,
 }
 
 async fn send_message(
@@ -1485,10 +1490,12 @@ async fn attach_session_run(
 /// `POST /api/sessions/{id}/cancel`: the Stop button. Aborts the generation
 /// task (dropping the upstream request, so nothing keeps running or billing).
 async fn cancel_session_run(State(state): State<AppState>, Path(session_id): Path<String>) -> impl IntoResponse {
-    match state.agents.runs.cancel(&session_id) {
+    // Also keeps the part already written and pauses the message queue (#110).
+    let (outcome, saved) = crate::chat_queue::stop(&state, &session_id).await;
+    match outcome {
         CancelOutcome::Cancelled => {
             let _ = state.db.update_session_status(&session_id, "cancelled");
-            Json(serde_json::json!({ "cancelled": true, "status": "cancelled" })).into_response()
+            Json(serde_json::json!({ "cancelled": true, "status": "cancelled", "saved": saved })).into_response()
         }
         CancelOutcome::TooLate => Json(serde_json::json!({
             "cancelled": false,
@@ -1516,6 +1523,17 @@ async fn send_message_stream(
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
+    stream_message(state, principal, session_id, req).await
+}
+
+/// One streamed chat turn. A typed message and a queued one (#110) both go
+/// through here, so they pass the same checks.
+pub(crate) async fn stream_message(
+    state: AppState,
+    principal: crate::principal::Principal,
+    session_id: String,
+    req: SendMessageReq,
+) -> axum::response::Response {
     let session = match state.db.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -1567,13 +1585,12 @@ async fn send_message_stream(
         }
     };
 
-    let user_event = match state.db.append_event(
+    let user_event = match crate::chat_queue::user_event(
+        &state.db,
         &session_id,
-        "user",
-        "owner",
-        "message",
-        serde_json::json!({ "text": req.text }),
+        &req.text,
         req.pinned.unwrap_or(false),
+        req.queued.as_ref(),
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -5950,7 +5967,10 @@ mod security_tests {
         );
         assert_eq!(db.get_session(&sid).unwrap().unwrap().status, "cancelled");
         assert_eq!(run_status(&app, &sid).await["status"], "cancelled");
-        assert!(assistant_texts(&db, &sid).is_empty(), "a stopped reply is not saved as finished");
+        // What was written is kept once, marked as cut off, never as finished (#110).
+        assert_eq!(assistant_texts(&db, &sid), [format!("A\n\n{}", crate::chat_queue::CUT_OFF)]);
+        let last = db.list_events_since(&sid, 0).unwrap().pop().unwrap();
+        assert_eq!(last.payload["stopped_early"], true);
 
         let (_, again) = send(&app, authed_json("POST", &format!("/api/sessions/{}/cancel", sid), serde_json::json!({}))).await;
         assert_eq!(again["cancelled"], false);

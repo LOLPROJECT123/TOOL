@@ -5,6 +5,7 @@ mod benchmark;
 mod blackboard;
 mod btw;
 mod catalog;
+mod chat_queue;
 mod commands;
 mod composer;
 mod config;
