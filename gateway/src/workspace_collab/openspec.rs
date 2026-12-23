@@ -251,6 +251,13 @@ fn confine(ws: &Path, rel: &str) -> SResult<()> {
         .map_err(|e| err(StatusCode::FORBIDDEN, format!("{} Nothing was changed.", e)))
 }
 
+/// Refuse an OpenSpec folder that lies in a repository's git settings.
+fn confine_write(ws: &Path, rel: &str) -> SResult<()> {
+    crate::sandbox::git_guard::resolve_for_write(ws, rel)
+        .map(|_| ())
+        .map_err(|e| err(StatusCode::FORBIDDEN, format!("{} Nothing was changed.", e)))
+}
+
 /// `<ws>/openspec/<sub>`, every level checked (and created if asked).
 fn spec_dir(ws: &Path, sub: &str, create: bool) -> SResult<PathBuf> {
     std::fs::create_dir_all(ws).map_err(internal)?;
@@ -303,6 +310,8 @@ fn read_limited(p: &Path) -> SResult<Vec<u8>> {
 /// rename replaces whatever directory entry was at `name` (file, hard link
 /// or link) instead of writing through it.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> SResult<()> {
+    let dir = std::fs::canonicalize(dir).map_err(internal)?;
+    crate::sandbox::git_guard::check_write(name, &dir.join(name)).map_err(|e| err(StatusCode::FORBIDDEN, e))?;
     let tmp = dir.join(format!(".{}.{}.tmp", name, uuid::Uuid::new_v4().simple()));
     let res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -495,6 +504,8 @@ pub fn create_change(db: &Database, ws: &Path, actor: &str, requested_by: &str, 
     }
 
     let ws_canon = workspace_canon(ws)?;
+    // The whole path first, so a refusal leaves no folder behind.
+    confine_write(ws, &format!("openspec/changes/{}/proposal.md", id))?;
     let changes = spec_dir(ws, "changes", true)?;
     let dir = changes.join(id);
     confine(ws, &format!("openspec/changes/{}", id))?;
@@ -751,6 +762,10 @@ pub fn archive_change(db: &Database, ws: &Path, actor: &str, id: &str) -> SResul
         return Err(err(StatusCode::CONFLICT, "Only a change marked as applied can be archived."));
     }
     let src = change_dir(ws, id)?;
+    // Both ends of the move, before any folder is made.
+    for folder in ["changes", "archive"] {
+        confine_write(ws, &format!("openspec/{}/{}/proposal.md", folder, id))?;
+    }
     let archive = spec_dir(ws, "archive", true)?;
     let dest = archive.join(id);
     match std::fs::symlink_metadata(&dest) {
