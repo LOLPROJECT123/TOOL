@@ -326,6 +326,16 @@ export function mergeRefreshedDraft(
   return freshSettings;
 }
 
+export function shouldApplyLoadedSettings(readSeq: number, latestSettingsSeq: number): boolean {
+  return readSeq > latestSettingsSeq;
+}
+
+export function isUnknownSelectedEngine(selectedId: string, roleProviders: VoiceProviderInfo[]): boolean {
+  const trimmed = selectedId.trim();
+  if (!trimmed) return false;
+  return !roleProviders.some((p) => p.id === trimmed);
+}
+
 export function canSaveSettings(next: VoiceSettings, providers: VoiceProviderInfo[]): string | null {
   const stt = providers.filter((p) => p.role === 'stt');
   const tts = providers.filter((p) => p.role === 'tts');

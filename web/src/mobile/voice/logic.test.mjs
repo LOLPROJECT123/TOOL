@@ -11,6 +11,7 @@ import {
   formatBytes,
   formatLatency,
   isOfflineOnlyLocked,
+  isUnknownSelectedEngine,
   mergeRefreshedDraft,
   offlineOnlyDisplayValue,
   parseLocalOnlyStatus,
@@ -24,6 +25,7 @@ import {
   roleLabel,
   selectedEngineStatus,
   settingsSaveErrorText,
+  shouldApplyLoadedSettings,
 } from './logic.ts';
 
 const whisperMissing = {
@@ -184,6 +186,33 @@ describe('dirty settings draft preservation', () => {
     assert.deepEqual(mergeRefreshedDraft(edited, staleServer, true), edited);
     assert.deepEqual(mergeRefreshedDraft(edited, staleServer, false), staleServer);
     assert.deepEqual(mergeRefreshedDraft(null, staleServer, true), staleServer);
+  });
+
+  it('ignores settings from reads started before a save started or succeeded', () => {
+    // Initial read before any save (latestSettingsSeq = 0)
+    assert.equal(shouldApplyLoadedSettings(1, 0), true);
+    // Read started at seq 1, then save started at seq 2
+    assert.equal(shouldApplyLoadedSettings(1, 2), false);
+    // Save succeeded at seq 3; read started at seq 1 or seq 2 is still stale
+    assert.equal(shouldApplyLoadedSettings(1, 3), false);
+    assert.equal(shouldApplyLoadedSettings(2, 3), false);
+    assert.equal(shouldApplyLoadedSettings(3, 3), false);
+    // Fresh read started at seq 4 after save succeeded at seq 3
+    assert.equal(shouldApplyLoadedSettings(4, 3), true);
+  });
+});
+
+describe('unknown engine select option handling', () => {
+  it('flags non-empty engine IDs missing from the role provider list', () => {
+    const sttProviders = [whisperMissing];
+    const ttsProviders = [sapiInstalled];
+
+    assert.equal(isUnknownSelectedEngine('whisper_cpp', sttProviders), false);
+    assert.equal(isUnknownSelectedEngine('custom_stt', sttProviders), true);
+    assert.equal(isUnknownSelectedEngine('windows_sapi_offline', ttsProviders), false);
+    assert.equal(isUnknownSelectedEngine('phonon_tts', ttsProviders), true);
+    assert.equal(isUnknownSelectedEngine('', ttsProviders), false);
+    assert.equal(isUnknownSelectedEngine('   ', ttsProviders), false);
   });
 });
 

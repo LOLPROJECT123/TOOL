@@ -15,6 +15,7 @@ import {
   formatBytes,
   formatLatency,
   isOfflineOnlyLocked,
+  isUnknownSelectedEngine,
   mergeRefreshedDraft,
   offlineOnlyDisplayValue,
   parseLocalOnlyStatus,
@@ -27,6 +28,7 @@ import {
   roleLabel,
   selectedEngineStatus,
   settingsSaveErrorText,
+  shouldApplyLoadedSettings,
 } from './logic';
 import type { VoiceProviderInfo, VoiceSettings, VoiceSttResult, VoiceTtsResult } from './logic';
 import './voice.css';
@@ -49,6 +51,12 @@ export default function VoiceScreen(_props: ScreenProps) {
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
   const [settingsErr, setSettingsErr] = useState<string | null>(null);
+
+  // Monotonic guards for concurrent loads and settings saves
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const eventSeqRef = useRef(0);
+  const settingsSeqRef = useRef(0);
 
   // Workspace Speech to text form
   const [wavPath, setWavPath] = useState('');
@@ -81,88 +89,89 @@ export default function VoiceScreen(_props: ScreenProps) {
     [updateDraftDirty],
   );
 
-  const loadVoiceStatus = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    setLocalOnlyError(null);
-
-    const [providersRes, localOnlyRes] = await Promise.allSettled([
-      getJson<unknown>('/api/voice/providers', 'Could not read voice engines'),
-      getJson<unknown>('/api/settings/local-only', 'Could not read Local Only setting'),
-    ]);
-
-    if (providersRes.status === 'fulfilled') {
-      const parsed = parseProvidersResponse(providersRes.value);
-      if (!parsed) {
-        setLoadError('The gateway returned an unreadable list of voice engines.');
-      } else {
-        setProviders(parsed.providers);
-        setSettings(parsed.settings);
-        setDraft((prev) => mergeRefreshedDraft(prev, parsed.settings, draftDirtyRef.current));
-      }
-    } else {
-      setLoadError(messageOf(providersRes.reason, 'Could not read voice engines.'));
-    }
-
-    if (localOnlyRes.status === 'fulfilled') {
-      const parsedLocalOnly = parseLocalOnlyStatus(localOnlyRes.value);
+  const refreshLocalOnly = useCallback(async () => {
+    try {
+      const value = await getJson<unknown>('/api/settings/local-only', 'Could not read Local Only setting');
+      if (!mountedRef.current) return;
+      const parsedLocalOnly = parseLocalOnlyStatus(value);
       if (parsedLocalOnly === null) {
         setLocalOnly(null);
         setLocalOnlyError('Could not read the Local Only setting.');
       } else {
         setLocalOnly(parsedLocalOnly);
+        setLocalOnlyError(null);
       }
-    } else {
+    } catch (e) {
+      if (!mountedRef.current) return;
       setLocalOnly(null);
-      setLocalOnlyError(messageOf(localOnlyRes.reason, 'Could not read the Local Only setting.'));
+      setLocalOnlyError(messageOf(e, 'Could not read the Local Only setting.'));
     }
-
-    setLoading(false);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    Promise.allSettled([
-      getJson<unknown>('/api/voice/providers', 'Could not read voice engines'),
-      getJson<unknown>('/api/settings/local-only', 'Could not read Local Only setting'),
-    ])
-      .then(([providersRes, localOnlyRes]) => {
-        if (!active) return;
+  const fetchVoiceStatus = useCallback(async () => {
+    const readSeq = ++loadSeqRef.current;
+    const readEventSeq = ++eventSeqRef.current;
 
-        if (providersRes.status === 'fulfilled') {
-          const parsed = parseProvidersResponse(providersRes.value);
-          if (!parsed) {
-            setLoadError('The gateway returned an unreadable list of voice engines.');
-          } else {
-            setProviders(parsed.providers);
+    try {
+      const [providersRes, localOnlyRes] = await Promise.allSettled([
+        getJson<unknown>('/api/voice/providers', 'Could not read voice engines'),
+        getJson<unknown>('/api/settings/local-only', 'Could not read Local Only setting'),
+      ]);
+
+      if (!mountedRef.current || readSeq !== loadSeqRef.current) return;
+
+      if (providersRes.status === 'fulfilled') {
+        const parsed = parseProvidersResponse(providersRes.value);
+        if (!parsed) {
+          setLoadError('The gateway returned an unreadable list of voice engines.');
+        } else {
+          setLoadError(null);
+          setProviders(parsed.providers);
+          if (shouldApplyLoadedSettings(readEventSeq, settingsSeqRef.current)) {
             setSettings(parsed.settings);
             setDraft((prev) => mergeRefreshedDraft(prev, parsed.settings, draftDirtyRef.current));
           }
-        } else {
-          setLoadError(messageOf(providersRes.reason, 'Could not read voice engines.'));
         }
+      } else {
+        setLoadError(messageOf(providersRes.reason, 'Could not read voice engines.'));
+      }
 
-        if (localOnlyRes.status === 'fulfilled') {
-          const parsedLocalOnly = parseLocalOnlyStatus(localOnlyRes.value);
-          if (parsedLocalOnly === null) {
-            setLocalOnly(null);
-            setLocalOnlyError('Could not read the Local Only setting.');
-          } else {
-            setLocalOnly(parsedLocalOnly);
-          }
-        } else {
+      if (localOnlyRes.status === 'fulfilled') {
+        const parsedLocalOnly = parseLocalOnlyStatus(localOnlyRes.value);
+        if (parsedLocalOnly === null) {
           setLocalOnly(null);
-          setLocalOnlyError(messageOf(localOnlyRes.reason, 'Could not read the Local Only setting.'));
+          setLocalOnlyError('Could not read the Local Only setting.');
+        } else {
+          setLocalOnly(parsedLocalOnly);
+          setLocalOnlyError(null);
         }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
+      } else {
+        setLocalOnly(null);
+        setLocalOnlyError(messageOf(localOnlyRes.reason, 'Could not read the Local Only setting.'));
+      }
+    } finally {
+      if (mountedRef.current && readSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
+    }
   }, []);
+
+  const loadVoiceStatus = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    setLocalOnlyError(null);
+    await fetchVoiceStatus();
+  }, [fetchVoiceStatus]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void Promise.resolve().then(() => {
+      if (mountedRef.current) void fetchVoiceStatus();
+    });
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [fetchVoiceStatus]);
 
   const handleTranscribeFile = useCallback(async () => {
     setSttError(null);
@@ -278,6 +287,7 @@ export default function VoiceScreen(_props: ScreenProps) {
       setSettingsErr(invalid);
       return;
     }
+    settingsSeqRef.current = ++eventSeqRef.current;
     setSavingSettings(true);
     try {
       let res: Response;
@@ -290,6 +300,9 @@ export default function VoiceScreen(_props: ScreenProps) {
       const raw = await res.json().catch(() => null);
       if (!res.ok) {
         setSettingsErr(settingsSaveErrorText(res.status, raw, 'Could not save voice settings'));
+        if (res.status === 403) {
+          void refreshLocalOnly();
+        }
         return;
       }
       const saved = parseVoiceSettings(raw);
@@ -297,6 +310,7 @@ export default function VoiceScreen(_props: ScreenProps) {
         setSettingsErr('The gateway returned unreadable voice settings.');
         return;
       }
+      settingsSeqRef.current = ++eventSeqRef.current;
       setSettings(saved);
       setDraft(saved);
       updateDraftDirty(false);
@@ -304,7 +318,7 @@ export default function VoiceScreen(_props: ScreenProps) {
     } finally {
       setSavingSettings(false);
     }
-  }, [draft, localOnly, providers, updateDraftDirty]);
+  }, [draft, localOnly, providers, refreshLocalOnly, updateDraftDirty]);
 
   const handleResetDraft = useCallback(() => {
     setDraft(settings);
@@ -438,7 +452,7 @@ export default function VoiceScreen(_props: ScreenProps) {
           <div className="m-voice-result" role="status">
             <p>{sttResult.transcript || '(Empty transcript returned.)'}</p>
             <p className="m-voice-meta">
-              Engine: {sttResult.provider_id} · Time: {formatLatency(sttResult.latency_ms)} ({sttResult.metric_source})
+              Engine: {sttResult.provider_id} · Time: {formatLatency(sttResult.latency_ms)}
             </p>
             {sttResult.transcript && (
               <div className="m-voice-actions">
@@ -499,9 +513,12 @@ export default function VoiceScreen(_props: ScreenProps) {
             onClick={() => void handlePipelineCheck()}
             disabled={makingFile}
           >
-            Check local pipeline
+            Try the voice engine
           </button>
         </div>
+        <p className="m-voice-meta">
+          Try the voice engine writes a new .wav audio file into your workspace.
+        </p>
         {ttsError && (
           <p className="m-problem" role="alert">
             {ttsError}
@@ -512,7 +529,7 @@ export default function VoiceScreen(_props: ScreenProps) {
             <p>{ttsResult.ok ? 'Audio file created in your workspace.' : 'Could not create the audio file.'}</p>
             {ttsResult.note && <p>{ttsResult.note}</p>}
             <p className="m-voice-meta">
-              File: <code>{ttsResult.output_path}</code> · Size: {formatBytes(ttsResult.bytes_synthesized)} · Time: {formatLatency(ttsResult.latency_ms)} ({ttsResult.metric_source})
+              File: <code>{ttsResult.output_path}</code> · Size: {formatBytes(ttsResult.bytes_synthesized)} · Time: {formatLatency(ttsResult.latency_ms)}
             </p>
           </div>
         )}
@@ -531,10 +548,11 @@ export default function VoiceScreen(_props: ScreenProps) {
             {draft && (
               <div className="m-voice-sheet-section">
                 <label className="m-voice-toggle">
-                  <span>Enable local voice pipeline</span>
+                  <span>Use voice</span>
                   <input
                     type="checkbox"
                     checked={draft.enabled}
+                    disabled={savingSettings}
                     onChange={(e) => editDraft({ enabled: e.target.checked })}
                   />
                 </label>
@@ -544,13 +562,18 @@ export default function VoiceScreen(_props: ScreenProps) {
                   <input
                     type="checkbox"
                     checked={offlineOnlyDisplayValue(draft.offline_only, localOnly)}
-                    disabled={offlineLocked}
+                    disabled={offlineLocked || savingSettings}
                     onChange={(e) => editDraft({ offline_only: e.target.checked })}
                   />
                 </label>
                 {offlineLocked && (
                   <p className="m-voice-meta">
                     Local Only mode is on, so only offline voices can be used.
+                  </p>
+                )}
+                {localOnly === null && (
+                  <p className="m-problem" role="alert">
+                    {localOnlyError || 'Local Only status unknown — the computer may block online voices.'}
                   </p>
                 )}
 
@@ -560,8 +583,14 @@ export default function VoiceScreen(_props: ScreenProps) {
                     id="m-voice-stt-select"
                     className="m-voice-select"
                     value={draft.stt_provider_id}
+                    disabled={savingSettings}
                     onChange={(e) => editDraft({ stt_provider_id: e.target.value })}
                   >
+                    {isUnknownSelectedEngine(draft.stt_provider_id, sttProviders) && (
+                      <option value={draft.stt_provider_id} disabled>
+                        Unknown engine ({draft.stt_provider_id})
+                      </option>
+                    )}
                     {sttProviders.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.display_name} ({providerStatusText(p)})
@@ -576,8 +605,14 @@ export default function VoiceScreen(_props: ScreenProps) {
                     id="m-voice-tts-select"
                     className="m-voice-select"
                     value={draft.tts_provider_id}
+                    disabled={savingSettings}
                     onChange={(e) => editDraft({ tts_provider_id: e.target.value })}
                   >
+                    {isUnknownSelectedEngine(draft.tts_provider_id, ttsProviders) && (
+                      <option value={draft.tts_provider_id} disabled>
+                        Unknown engine ({draft.tts_provider_id})
+                      </option>
+                    )}
                     {ttsProviders.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.display_name} ({providerStatusText(p)})
@@ -609,7 +644,7 @@ export default function VoiceScreen(_props: ScreenProps) {
                     type="button"
                     className="m-pill"
                     onClick={() => void loadVoiceStatus()}
-                    disabled={loading}
+                    disabled={loading || savingSettings}
                   >
                     Refresh
                   </button>
