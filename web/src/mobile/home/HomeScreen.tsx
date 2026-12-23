@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ModelPicker } from '../../components/ModelPicker';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
@@ -37,14 +37,20 @@ export function HomeScreen(props: Props) {
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelNote, setModelNote] = useState('');
+  // Home is shown again: the lock may have changed meanwhile.
+  const { readLock } = chat;
+  useEffect(() => {
+    if (props.active) void readLock();
+  }, [props.active, readLock]);
   const openModels = () => {
     setModelNote('');
     setModelsOpen(true);
   };
   const [hello] = useState(() => greeting(new Date().getHours()));
   const fresh = !chatId && chat.streamingText === null;
-  const privacyName = !chat.ready ? 'Privacy unknown' : chat.effective.name;
-  const stricter = chat.ready && chat.effective.level !== chat.privacy;
+  const known = chat.ready && !chat.lockUnknown;
+  const privacyName = known ? chat.effective.name : 'Privacy unknown';
+  const stricter = known && chat.effective.level !== chat.privacy;
   const chips = (before: () => void) => (
     <>
       <button
@@ -178,6 +184,7 @@ export function HomeScreen(props: Props) {
       {privacyOpen && (
         <Sheet title="Privacy" onClose={() => setPrivacyOpen(false)}>
           <p>This sets the Local Only lock on the computer running Harness, for every device and bot.</p>
+          {chat.lockUnknown && <p>The lock can't be read right now. Messages go as Local Only.</p>}
           {stricter && <p>This chat is {chat.effective.name}, which is stricter than your choice here, so that is what it is sent with.</p>}
           {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
           {(['local_only', 'api_ok'] as const).map((value) => (
@@ -185,7 +192,7 @@ export function HomeScreen(props: Props) {
               key={value}
               type="button"
               className="m-row"
-              aria-pressed={chat.privacy === value}
+              aria-pressed={!chat.lockUnknown && chat.privacy === value}
               disabled={chat.lockSource === 'env'}
               onClick={() => {
                 void chat.changePrivacy(value);
