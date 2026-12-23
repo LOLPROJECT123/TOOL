@@ -45,6 +45,90 @@ export interface EmptyStatePreset {
   role?: 'status';
 }
 
+export type ErrorStateKey = 'offline' | 'forbidden' | 'unreadable' | 'timeout' | 'not_available' | 'stale';
+
+export interface ErrorStatePreset {
+  key: ErrorStateKey;
+  icon: string;
+  title: string;
+  description: string;
+  note?: string;
+  primaryActionLabel?: string;
+  role: 'alert' | 'status';
+}
+
+export const ERROR_STATE_PRESETS: Record<ErrorStateKey, ErrorStatePreset> = {
+  offline: {
+    key: 'offline',
+    icon: '📡',
+    title: "Can't reach Harness.",
+    description: 'This computer did not answer right now. Check that Harness is running and try again.',
+    primaryActionLabel: 'Retry',
+    role: 'alert',
+  },
+  forbidden: {
+    key: 'forbidden',
+    icon: '🔒',
+    title: FORBIDDEN_TEXT,
+    description: 'This paired device does not have permission for this action.',
+    note: 'Open Harness on the main computer to change what this device is allowed to do.',
+    role: 'alert',
+  },
+  unreadable: {
+    key: 'unreadable',
+    icon: '⚠️',
+    title: 'Could not read this right now.',
+    description: 'The response was incomplete or unexpected, so nothing was guessed or shown as zero.',
+    primaryActionLabel: 'Retry',
+    role: 'alert',
+  },
+  timeout: {
+    key: 'timeout',
+    icon: '⏱️',
+    title: 'That took too long to answer.',
+    description: 'The request timed out before finishing. Try again in a moment.',
+    primaryActionLabel: 'Retry',
+    role: 'alert',
+  },
+  not_available: {
+    key: 'not_available',
+    icon: '🧭',
+    title: 'Not available yet.',
+    description: 'This view is not ready here yet.',
+    primaryActionLabel: 'Open the full layout',
+    role: 'status',
+  },
+  stale: {
+    key: 'stale',
+    icon: '🔄',
+    title: 'Showing an older copy.',
+    description: 'We could not load the latest update yet, so you are seeing the last saved copy.',
+    primaryActionLabel: 'Refresh',
+    role: 'status',
+  },
+};
+
+export function getErrorStatePreset(key: ErrorStateKey): ErrorStatePreset {
+  return ERROR_STATE_PRESETS[key];
+}
+
+export function classifyReadinessError(status: number, message?: string | null): ErrorStateKey {
+  const text = (message ?? '').toLowerCase();
+  if (status === 403) {
+    return 'forbidden';
+  }
+  if (status === 408 || status === 504 || /\b(time ?out|timed out|abort)/i.test(text)) {
+    return 'timeout';
+  }
+  if (status >= 500 || /\b(malformed|invalid json|unexpected token|parse|unreadable|bad json)\b/.test(text)) {
+    return 'unreadable';
+  }
+  if (status === 0) {
+    return 'offline';
+  }
+  return 'unreadable';
+}
+
 export function clampStep(step: number): StepIndex {
   if (!Number.isFinite(step) || step <= 0) return 0;
   if (step >= TOTAL_STEPS - 1) return 2;

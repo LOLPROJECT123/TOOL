@@ -3,11 +3,14 @@ import { describe, it } from 'node:test';
 import {
   DISMISS_KEY,
   EMPTY_STATE_PRESETS,
+  ERROR_STATE_PRESETS,
   FORBIDDEN_TEXT,
   UNKNOWN_MODEL_TEXT,
   clampStep,
+  classifyReadinessError,
   createInitialReadiness,
   getEmptyStatePreset,
+  getErrorStatePreset,
   isOnboardingDismissed,
   nextStep,
   parseHealthResult,
@@ -224,6 +227,7 @@ describe('empty state presets', () => {
   it('contains all 10 required presets with honest plain copy', () => {
     assert.deepEqual(Object.keys(EMPTY_STATE_PRESETS).sort(), [...requiredKeys].sort());
     const forbiddenCopy = /\b(upgrade|paywall|subscribe|subscription|credit card|free trial|premium plan|pro plan)\b/i;
+    const jargonCopy = /\blocalStorage\b|\/api\/|\/v1\//i;
 
     for (const key of requiredKeys) {
       const preset = getEmptyStatePreset(key);
@@ -234,6 +238,67 @@ describe('empty state presets', () => {
       assert.equal(preset.role, 'status');
       const combined = `${preset.title} ${preset.description} ${preset.note ?? ''}`;
       assert.equal(forbiddenCopy.test(combined), false, `${key} should not contain paywall copy`);
+      assert.equal(jargonCopy.test(combined), false, `${key} should not contain jargon or route paths`);
     }
+  });
+});
+
+describe('error state presets', () => {
+  const requiredErrorKeys = ['offline', 'forbidden', 'unreadable', 'timeout', 'not_available', 'stale'];
+
+  it('contains all 6 required presets with honest titles, roles, and no jargon', () => {
+    assert.deepEqual(Object.keys(ERROR_STATE_PRESETS).sort(), [...requiredErrorKeys].sort());
+    const forbiddenCopy = /\b(upgrade|paywall|subscribe|subscription|credit card|free trial|premium plan|pro plan)\b/i;
+    const jargonCopy = /\blocalStorage\b|\/api\/|\/v1\//i;
+
+    assert.equal(ERROR_STATE_PRESETS.offline.title, "Can't reach Harness.");
+    assert.equal(ERROR_STATE_PRESETS.offline.role, 'alert');
+    assert.equal(ERROR_STATE_PRESETS.offline.primaryActionLabel, 'Retry');
+
+    assert.equal(ERROR_STATE_PRESETS.forbidden.title, FORBIDDEN_TEXT);
+    assert.equal(ERROR_STATE_PRESETS.forbidden.role, 'alert');
+
+    assert.equal(ERROR_STATE_PRESETS.unreadable.title, 'Could not read this right now.');
+    assert.equal(ERROR_STATE_PRESETS.unreadable.role, 'alert');
+    assert.equal(ERROR_STATE_PRESETS.unreadable.primaryActionLabel, 'Retry');
+
+    assert.equal(ERROR_STATE_PRESETS.timeout.title, 'That took too long to answer.');
+    assert.equal(ERROR_STATE_PRESETS.timeout.role, 'alert');
+    assert.equal(ERROR_STATE_PRESETS.timeout.primaryActionLabel, 'Retry');
+
+    assert.equal(ERROR_STATE_PRESETS.not_available.title, 'Not available yet.');
+    assert.equal(ERROR_STATE_PRESETS.not_available.role, 'status');
+    assert.equal(ERROR_STATE_PRESETS.not_available.primaryActionLabel, 'Open the full layout');
+
+    assert.equal(ERROR_STATE_PRESETS.stale.title, 'Showing an older copy.');
+    assert.equal(ERROR_STATE_PRESETS.stale.role, 'status');
+    assert.equal(ERROR_STATE_PRESETS.stale.primaryActionLabel, 'Refresh');
+
+    for (const key of requiredErrorKeys) {
+      const preset = getErrorStatePreset(key);
+      assert.equal(preset.key, key);
+      assert.ok(preset.icon.trim().length > 0, `${key} icon missing`);
+      assert.ok(preset.title.trim().length > 0, `${key} title missing`);
+      assert.ok(preset.description.trim().length > 0, `${key} description missing`);
+      const combined = `${preset.title} ${preset.description} ${preset.note ?? ''}`;
+      assert.equal(forbiddenCopy.test(combined), false, `${key} should not contain paywall copy`);
+      assert.equal(jargonCopy.test(combined), false, `${key} should not contain jargon or route paths`);
+    }
+  });
+});
+
+describe('classifyReadinessError', () => {
+  it('maps 403, timeout, offline, 5xx, and malformed responses honestly', () => {
+    assert.equal(classifyReadinessError(403), 'forbidden');
+    assert.equal(classifyReadinessError(403, 'Request timed out'), 'forbidden');
+    assert.equal(classifyReadinessError(408), 'timeout');
+    assert.equal(classifyReadinessError(504), 'timeout');
+    assert.equal(classifyReadinessError(0, 'Request timed out'), 'timeout');
+    assert.equal(classifyReadinessError(0, 'AbortError'), 'timeout');
+    assert.equal(classifyReadinessError(0), 'offline');
+    assert.equal(classifyReadinessError(0, 'Failed to fetch'), 'offline');
+    assert.equal(classifyReadinessError(500), 'unreadable');
+    assert.equal(classifyReadinessError(502, 'Bad gateway'), 'unreadable');
+    assert.equal(classifyReadinessError(200, 'Malformed JSON response'), 'unreadable');
   });
 });

@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { READ_MS } from '../../mobile/shell/reach';
+import { ErrorStateCard } from './ErrorStateCard';
 import {
+  ERROR_STATE_PRESETS,
   TOTAL_STEPS,
+  classifyReadinessError,
   createInitialReadiness,
   isOnboardingDismissed,
   nextStep,
@@ -10,6 +13,7 @@ import {
   parseStartingModelResult,
   prevStep,
   setOnboardingDismissed,
+  type ErrorStateKey,
   type GatewayStatus,
   type LocalOnlyStatus,
   type ReadinessCheck,
@@ -39,15 +43,33 @@ interface RawResponse {
   status: number;
   ok: boolean;
   body: unknown;
+  errorMessage?: string;
 }
 
 async function readEndpoint(url: string, signal: AbortSignal): Promise<RawResponse> {
   try {
     const res = await fetch(url, { signal });
-    const body = await res.json().catch(() => null);
-    return { status: res.status, ok: res.ok, body };
-  } catch {
-    return { status: 0, ok: false, body: null };
+    let body: unknown = null;
+    let parseFailed = false;
+    try {
+      body = await res.json();
+    } catch {
+      parseFailed = res.ok;
+    }
+    return {
+      status: res.status,
+      ok: res.ok,
+      body,
+      errorMessage: parseFailed ? 'Malformed JSON response' : undefined,
+    };
+  } catch (err) {
+    const message =
+      signal.aborted || (err instanceof DOMException && err.name === 'AbortError')
+        ? 'Request timed out'
+        : err instanceof Error
+          ? err.message
+          : 'Network error';
+    return { status: 0, ok: false, body: null, errorMessage: message };
   }
 }
 
@@ -97,8 +119,17 @@ export function FirstLaunchFlow({
   const [hidden, setHidden] = useState<boolean>(() => !forceOpen && isOnboardingDismissed());
   const [step, setStep] = useState<StepIndex>(0);
   const [readiness, setReadiness] = useState<ReadinessCheck>(() => createInitialReadiness());
+  const [readinessError, setReadinessError] = useState<ErrorStateKey | null>(null);
   const [checking, setChecking] = useState<boolean>(() => forceOpen || !isOnboardingDismissed());
   const [refreshKey, setRefreshKey] = useState(0);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const shouldFocusHeadingRef = useRef(false);
+
+  useEffect(() => {
+    if (hidden || !shouldFocusHeadingRef.current) return;
+    shouldFocusHeadingRef.current = false;
+    headingRef.current?.focus();
+  }, [step, hidden]);
 
   useEffect(() => {
     if (hidden) return;
@@ -120,6 +151,26 @@ export function FirstLaunchFlow({
         const localOnly = parseLocalOnlyResult(localOnlyRes.status, localOnlyRes.body);
         const startingModel = parseStartingModelResult(modelRes.status, modelRes.body);
 
+        let errorKind: ErrorStateKey | null = null;
+        if (health.status === 'forbidden' || localOnly.status === 'forbidden' || startingModel.status === 'forbidden') {
+          errorKind = classifyReadinessError(403);
+        } else if (healthRes.errorMessage && /timed out|abort/i.test(healthRes.errorMessage)) {
+          errorKind = classifyReadinessError(0, healthRes.errorMessage);
+        } else if (health.status === 'unreachable') {
+          errorKind = classifyReadinessError(healthRes.status, healthRes.errorMessage);
+        } else if (
+          localOnlyRes.errorMessage ||
+          modelRes.errorMessage ||
+          localOnlyRes.status >= 500 ||
+          modelRes.status >= 500
+        ) {
+          errorKind = classifyReadinessError(
+            localOnlyRes.status >= 500 ? localOnlyRes.status : modelRes.status >= 500 ? modelRes.status : 500,
+            localOnlyRes.errorMessage ?? modelRes.errorMessage,
+          );
+        }
+
+        setReadinessError(errorKind);
         setReadiness({
           gateway: health.status,
           gatewayDetail: health.detail,
@@ -146,8 +197,14 @@ export function FirstLaunchFlow({
 
   const handleRefresh = () => {
     setChecking(true);
+    setReadinessError(null);
     setReadiness(createInitialReadiness());
     setRefreshKey((k) => k + 1);
+  };
+
+  const goToStep = (updater: (current: StepIndex) => StepIndex) => {
+    shouldFocusHeadingRef.current = true;
+    setStep(updater);
   };
 
   if (hidden) return null;
@@ -193,10 +250,27 @@ export function FirstLaunchFlow({
         <div className="onb-body">
           {step === 0 && (
             <div className="onb-step">
-              <h1 className="onb-title">Check this computer</h1>
+              <h1 ref={headingRef} tabIndex={-1} className="onb-title">
+                Check this computer
+              </h1>
               <p className="onb-subtitle">
                 TOOL checks your local gateway, privacy lock, and starting model. No account is required to get started.
               </p>
+
+              {readinessError && !checking && (
+                <ErrorStateCard
+                  preset={readinessError}
+                  className="onb-error-inline"
+                  primaryAction={
+                    ERROR_STATE_PRESETS[readinessError].primaryActionLabel
+                      ? {
+                          label: ERROR_STATE_PRESETS[readinessError].primaryActionLabel,
+                          onClick: handleRefresh,
+                        }
+                      : undefined
+                  }
+                />
+              )}
 
               <ul className="onb-status-list" aria-live="polite">
                 <li className="onb-status-row">
@@ -263,7 +337,9 @@ export function FirstLaunchFlow({
 
           {step === 1 && (
             <div className="onb-step">
-              <h1 className="onb-title">Privacy in plain words</h1>
+              <h1 ref={headingRef} tabIndex={-1} className="onb-title">
+                Privacy in plain words
+              </h1>
               <p className="onb-subtitle">
                 You decide whether messages stay on this computer or go to a provider you choose.
               </p>
@@ -295,7 +371,9 @@ export function FirstLaunchFlow({
 
           {step === 2 && (
             <div className="onb-step">
-              <h1 className="onb-title">Start using TOOL</h1>
+              <h1 ref={headingRef} tabIndex={-1} className="onb-title">
+                Start using TOOL
+              </h1>
               <p className="onb-subtitle">
                 Pick a place to begin, or jump straight into the workspace. You can revisit these options anytime.
               </p>
@@ -345,7 +423,7 @@ export function FirstLaunchFlow({
           <button
             type="button"
             className="onb-btn onb-btn-secondary"
-            onClick={() => setStep((s) => prevStep(s))}
+            onClick={() => goToStep((s) => prevStep(s))}
             disabled={step === 0}
           >
             Back
@@ -355,7 +433,7 @@ export function FirstLaunchFlow({
             <button
               type="button"
               className="onb-btn onb-btn-primary"
-              onClick={() => setStep((s) => nextStep(s))}
+              onClick={() => goToStep((s) => nextStep(s))}
             >
               Continue
             </button>

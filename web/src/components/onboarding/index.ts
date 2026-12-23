@@ -1,14 +1,18 @@
 export { FirstLaunchFlow, type FirstLaunchFlowProps } from './FirstLaunchFlow';
 export { EmptyStateCard, type EmptyStateCardProps, type EmptyStateActionProps } from './EmptyStateCard';
+export { ErrorStateCard, type ErrorStateCardProps, type ErrorStateActionProps } from './ErrorStateCard';
 export {
   DISMISS_KEY,
   EMPTY_STATE_PRESETS,
+  ERROR_STATE_PRESETS,
   FORBIDDEN_TEXT,
   TOTAL_STEPS,
   UNKNOWN_MODEL_TEXT,
   clampStep,
+  classifyReadinessError,
   createInitialReadiness,
   getEmptyStatePreset,
+  getErrorStatePreset,
   isOnboardingDismissed,
   nextStep,
   parseHealthResult,
@@ -18,6 +22,8 @@ export {
   setOnboardingDismissed,
   type EmptyStateKey,
   type EmptyStatePreset,
+  type ErrorStateKey,
+  type ErrorStatePreset,
   type GatewayStatus,
   type LocalOnlyStatus,
   type ReadinessCheck,
