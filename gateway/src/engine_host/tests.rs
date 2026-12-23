@@ -891,3 +891,54 @@ async fn only_the_owner_can_use_the_routes() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_process_group_seen_empty_is_not_signalled_again_and_blocks_nothing() {
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    leave_stuck(&t).await;
+    // The process we hold ends by itself.
+    std::fs::write(t.bin.join("quit"), "").unwrap();
+    assert!(closes(port));
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut inner = t.host.shared.inner.lock().unwrap();
+        let process = inner.stuck.as_mut().expect("kept");
+        if process.all_gone() {
+            // As if the system gave the id to something else.
+            process.members_left = true;
+            assert!(process.all_gone());
+            assert!(process.end(Duration::from_secs(1)));
+            assert_eq!(process.signals, 0);
+            break;
+        }
+        drop(inner);
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(t.bin.join("quit")).unwrap();
+    t.ready().await;
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn status_lets_go_of_a_kept_process_that_has_ended() {
+    let t = setup("ok");
+    let (port, _) = t.ready().await;
+    leave_stuck(&t).await;
+    assert!(t.host.status().await.can_stop);
+    std::fs::write(t.bin.join("quit"), "").unwrap();
+    assert!(closes(port));
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let s = t.host.status().await;
+        if !s.can_stop {
+            assert!(s.state == Phase::Stopped && s.reason.is_none(), "{s:?}");
+            break;
+        }
+        assert!(Instant::now() < until, "{s:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(t.host.shared.inner.lock().unwrap().stuck.is_none());
+    std::fs::remove_file(t.bin.join("quit")).unwrap();
+}

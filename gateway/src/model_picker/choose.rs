@@ -60,6 +60,23 @@ pub struct Sum {
     pub total_gb: Option<f64>,
     pub free_gpu_gb: Option<f64>,
     pub free_ram_gb: f64,
+    /// Where the size of the model file came from.
+    pub weights_source: Source,
+    /// The graphics processor and the system use one memory, counted once.
+    pub shared_pool: bool,
+    /// The memory free for the split below: the one pool, or RAM and one card.
+    pub free_gb: f64,
+    /// What the hardware scan keeps free for the system (estimate).
+    pub kept_free_gb: Option<f64>,
+    /// Free memory after the model and what the system keeps. Negative: short.
+    pub left_gb: Option<f64>,
+}
+
+/// The context size TOOL suggests, and why. No size means "not known".
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Suggestion {
+    pub tokens: Option<u64>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -125,6 +142,13 @@ pub struct Entry {
     pub price: Option<Price>,
     /// Why this entry is never picked automatically (embedding model, stub).
     pub not_for_chat: Option<&'static str>,
+    /// How it was recognised as changed to refuse less: "name" or "header".
+    /// Such a model is used only when the owner chooses it.
+    pub refusals_removed: Option<&'static str>,
+    pub suggested_ctx: Option<Suggestion>,
+    /// What a fit sum for another context size is worked out from.
+    #[serde(skip)]
+    pub basis: Option<Box<super::gather::Basis>>,
 }
 
 impl Entry {
@@ -138,6 +162,22 @@ pub const LOCATION_UNKNOWN: &str = "Location unknown";
 pub const NOT_SAID: &str = "Ollama did not say where it runs.";
 pub const SPLIT_UNKNOWN: &str = "TOOL could not tell whether this model is split over several files.";
 pub const NOT_SENT: &str = "TOOL does not send to models that run on another computer.";
+pub const NOT_ON_ITS_OWN: &str = "It was changed so it refuses less, so TOOL does not choose it on its own.";
+
+/// Said when an engine loaded a smaller context than the chat needs. The
+/// engine's settings are not changed by TOOL.
+pub fn context_short(e: &Entry, needed: u64) -> Option<String> {
+    let loaded = e.loaded_ctx.value.filter(|loaded| *loaded < needed)?;
+    let (engine, what) = match e.provider.as_str() {
+        "ollama" => ("Ollama", "set a larger context length in Ollama and load the model again. TOOL does not change Ollama's settings"),
+        "lmstudio" => ("LM Studio", "load the model again in LM Studio with a larger context"),
+        _ if e.hosted => ("llama.cpp", "stop the server and start it again with a larger context size"),
+        _ => ("llama.cpp", "restart that server with a larger context size"),
+    };
+    Some(format!(
+        "{engine} loaded it with a context of {loaded} tokens (reported), and this chat needs about {needed} (estimate). Shorten the chat, or {what}."
+    ))
+}
 
 /// May anything be sent to this entry at this privacy class?
 /// Unknown classes count as Local Only.
@@ -219,6 +259,9 @@ fn excluded(input: &Input, e: &Entry) -> Option<String> {
     }
     if crate::providers::is_local_engine(&e.provider) && crate::providers::model_origin::is_forwarded_name(&e.model_id) {
         return Some("Its name asks Ollama to run it on another computer.".into());
+    }
+    if e.refusals_removed.is_some() {
+        return Some(NOT_ON_ITS_OWN.into());
     }
     if e.group == Group::Fleet {
         return Some("Using another device needs that device's consent, which is not available yet.".into());

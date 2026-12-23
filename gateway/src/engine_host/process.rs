@@ -83,10 +83,15 @@ pub(super) struct Process {
     child: Child,
     #[cfg(windows)]
     job: job::Job,
+    /// Set once nothing was seen left. Its ids are not used after that: the
+    /// system may give them to another process.
     ended: bool,
     /// Makes the group look occupied.
     #[cfg(test)]
     pub(super) members_left: bool,
+    /// How often a signal to end it was sent.
+    #[cfg(test)]
+    pub(super) signals: u32,
 }
 
 impl Process {
@@ -146,6 +151,8 @@ impl Process {
             ended: false,
             #[cfg(test)]
             members_left: false,
+            #[cfg(test)]
+            signals: 0,
         })
     }
 
@@ -176,11 +183,15 @@ impl Process {
 
     /// The watcher has been waited for and, on Unix, its group is empty.
     pub(super) fn all_gone(&mut self) -> bool {
+        if self.ended {
+            return true;
+        }
         let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
         #[cfg(unix)]
         let reaped = reaped && !self.group_exists();
         #[cfg(test)]
         let reaped = reaped && !self.members_left;
+        self.ended = reaped;
         reaped
     }
 
@@ -198,8 +209,11 @@ impl Process {
     /// `false` if it was still running after `limit`.
     pub(super) fn end(&mut self, limit: Duration) -> bool {
         if self.ended || self.all_gone() {
-            self.ended = true;
             return true;
+        }
+        #[cfg(test)]
+        {
+            self.signals += 1;
         }
         #[cfg(windows)]
         self.job.terminate();
@@ -216,7 +230,6 @@ impl Process {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.ended = true;
         true
     }
 }

@@ -20,6 +20,11 @@ interface Sum {
   total_gb: number | null;
   free_gpu_gb: number | null;
   free_ram_gb: number;
+  weights_source: Source;
+  shared_pool: boolean;
+  free_gb: number;
+  kept_free_gb: number | null;
+  left_gb: number | null;
 }
 
 interface Entry {
@@ -50,6 +55,9 @@ interface Entry {
   split_unknown: boolean;
   price: { input_per_m: number; output_per_m: number } | null;
   allowed_by_privacy: boolean;
+  refusals_removed: 'name' | 'header' | null;
+  suggested_ctx: { tokens: number | null; reason: string } | null;
+  context_short: string | null;
 }
 
 export interface Key {
@@ -171,10 +179,43 @@ function show<T>(label: string, f: Field<T>, format: (v: T) => string = String) 
   return f.value === null ? `${label}: unknown` : `${label}: ${format(f.value)} (${f.source})`;
 }
 
-function sumText(s: Sum) {
-  const gb = (n: number | null) => (n === null ? 'unknown' : `${n} GB`);
-  const free = s.free_gpu_gb === null ? `${s.free_ram_gb} GB of memory free` : `${s.free_gpu_gb} GB free on the graphics card at the last scan, ${s.free_ram_gb} GB of RAM free`;
-  return `Estimate: model ${gb(s.weights_gb)} + context memory for ${s.context_tokens} tokens ${gb(s.context_gb)} + extra ${s.extra_gb} GB = ${gb(s.total_gb)}, against ${free}.`;
+/** How the memory is split, each part with where its value comes from. */
+function Split({ sum: s }: { sum: Sum }) {
+  const part = (label: string, value: number | null, source: Source) => (
+    <li>
+      {label}: {value === null ? 'unknown' : `${value} GB (${source})`}
+    </li>
+  );
+  const pool = s.shared_pool
+    ? `one memory shared by the system and the graphics processor, ${s.free_gb} GB free (measured)`
+    : s.free_gpu_gb === null
+      ? `${s.free_ram_gb} GB of memory free (measured)`
+      : `${s.free_gpu_gb} GB free on the graphics card at the last scan and ${s.free_ram_gb} GB of RAM free (measured)`;
+  return (
+    <details className="muted-sm">
+      <summary>
+        Memory: {s.total_gb === null ? 'need unknown' : `about ${s.total_gb} GB needed (estimated)`}, {pool}
+      </summary>
+      <ul>
+        {part('Model file', s.weights_gb, s.weights_source)}
+        {part(`Context memory for ${s.context_tokens} tokens`, s.context_gb, 'estimated')}
+        {part('Extra files and engine working memory', s.extra_gb, 'estimated')}
+        {part('The system keeps free', s.kept_free_gb, 'estimated')}
+        {s.left_gb !== null && s.left_gb < 0 ? part('Short by', -s.left_gb, 'estimated') : part('Left', s.left_gb, 'estimated')}
+      </ul>
+    </details>
+  );
+}
+
+/** An error, brought into view: the button that caused it may be far away. */
+function Problem({ text }: { text: string }) {
+  const line = useRef<HTMLParagraphElement>(null);
+  useEffect(() => line.current?.scrollIntoView({ block: 'nearest' }), [text]);
+  return (
+    <p ref={line} role="alert">
+      {text}
+    </p>
+  );
 }
 
 // ---- Load and unload. Only what the engine reports counts as loaded. ----
@@ -374,7 +415,7 @@ function Memory({ loading }: { loading: Loading }) {
   );
   return (
     <div style={{ overflowWrap: 'anywhere' }}>
-      {error && <p role="alert">{error}</p>}
+      {error && <Problem text={error} />}
       <Asking loading={loading} />
       <div role="status">
         {ollama.busy && (
@@ -457,6 +498,7 @@ const KEEP = [
 /** Load controls for one entry of the list. */
 function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
   const [keep, setKeep] = useState<string>('default');
+  const [context, setContext] = useState('');
   const view = loading.view;
   if (entry.provider === 'lmstudio') return <p className="muted-sm">Load it in LM Studio.</p>;
   if (entry.group !== 'device' || entry.not_for_chat || entry.file_check?.blocked || entry.file_check?.status === 'unreadable') return null;
@@ -496,15 +538,36 @@ function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
   }
   // A model file TOOL can start. The running server is listed with its own controls above.
   if (entry.provider !== 'llamacpp' || entry.hosted || entry.endpoint) return null;
+  const suggested = entry.suggested_ctx?.tokens;
   return (
-    <button
-      type="button"
-      className="btn sm"
-      disabled={!!view?.llamacpp.busy}
-      onClick={() => void loading.send('/api/model-picker/load', { provider: 'llamacpp', model_id: entry.model_id })}
-    >
-      Start with llama.cpp
-    </button>
+    <p className="muted-sm">
+      <label>
+        Context size{' '}
+        <input
+          className="select-pill"
+          type="number"
+          min="256"
+          max="1048576"
+          placeholder={suggested ? `${suggested} (suggested)` : 'automatic'}
+          value={context}
+          onChange={(e) => setContext(e.target.value)}
+        />
+      </label>{' '}
+      <button
+        type="button"
+        className="btn sm"
+        disabled={!!view?.llamacpp.busy}
+        onClick={() =>
+          void loading.send('/api/model-picker/load', {
+            provider: 'llamacpp',
+            model_id: entry.model_id,
+            context: context.trim() === '' ? null : Number(context),
+          })
+        }
+      >
+        Start with llama.cpp
+      </button>
+    </p>
   );
 }
 
@@ -643,7 +706,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
           {busy ? 'Looking…' : 'Refresh'}
         </button>
       </div>
-      {error && <p role="alert">{error}</p>}
+      {error && <Problem text={error} />}
       {data && (
         <>
           <section aria-label="Automatic choice">
@@ -729,10 +792,23 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                         {show('loaded', e.loaded, (v) => (v ? 'yes' : 'no'))} · {show('licence', e.licence)} · {show('speed', e.tok_per_sec, (v) => `${v} tokens/s`)} ·{' '}
                         {show('can', e.capabilities, (v) => v.join(', '))}
                       </p>
-                      <p className="muted-sm">
-                        {e.fit.reason}
-                        {e.fit.sum && ` ${sumText(e.fit.sum)}`}
-                      </p>
+                      {e.refusals_removed && (
+                        <p>
+                          <span className="badge">Changed so it refuses less. TOOL has not tested it.</span>{' '}
+                          <span className="muted-sm">
+                            Recognised by its {e.refusals_removed === 'name' ? 'name' : 'file header'}. It is only used when you choose it.
+                          </span>
+                        </p>
+                      )}
+                      <p className="muted-sm">{e.fit.reason}</p>
+                      {e.fit.sum && <Split sum={e.fit.sum} />}
+                      {e.suggested_ctx && (
+                        <p className="muted-sm">
+                          Suggested context size: {e.suggested_ctx.tokens === null ? '' : `${e.suggested_ctx.tokens} tokens (estimated). `}
+                          {e.suggested_ctx.reason}
+                        </p>
+                      )}
+                      {e.context_short && <p role="note">{e.context_short}</p>}
                       {e.paid && (
                         <p className="muted-sm">
                           {e.price ? `Price: $${e.price.input_per_m} in / $${e.price.output_per_m} out per million tokens.` : 'Price: unknown.'}

@@ -928,7 +928,7 @@ async fn preload_model(
     Json(req): Json<PreloadReq>,
 ) -> impl IntoResponse {
     // Loads only if the owner turned it on; the engine says what is loaded.
-    let outcome = crate::model_picker::load::global().predict(&state, p.label(), &req.provider, &req.model_id).await;
+    let outcome = crate::model_picker::load::global().predict_for(&state, Some(p), &req.provider, &req.model_id).await;
     Json(serde_json::json!({ "ok": true, "started": outcome.is_ok(), "reason": outcome.err() }))
 }
 

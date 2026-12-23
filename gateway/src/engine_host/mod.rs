@@ -599,7 +599,14 @@ impl Host {
 
     pub async fn status(&self) -> Status {
         let (mut status, ask) = {
-            let inner = self.shared.inner.lock().unwrap();
+            let mut inner = self.shared.inner.lock().unwrap();
+            // A kept process whose group is empty is let go now, so its id is
+            // not looked at again once it can belong to something else.
+            if inner.stuck.as_mut().is_some_and(|p| p.all_gone()) {
+                inner.stuck = None;
+                inner.phase = Phase::Stopped;
+                inner.reason = None;
+            }
             let ready = inner.live.as_ref().filter(|_| inner.phase == Phase::Ready);
             let status = Status {
                 state: inner.phase,
