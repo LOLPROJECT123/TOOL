@@ -13,6 +13,7 @@ use super::*;
 use crate::sandbox::device_probe::{parse_child, DeviceCheck, DeviceState};
 use crate::sandbox::win_appcontainer::{new_run_name, AppContainer, TEST_CAPABILITY, TEST_CAPABILITY_ENV};
 use crate::sandbox::{launch_in_appcontainer, strip_verbatim_prefix, LaunchOutput, SandboxMode};
+use crate::worktrees::{hardened_git, GitAt};
 use std::ffi::c_void;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -166,7 +167,7 @@ struct Ws {
 }
 
 fn git_outside(ws: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new("git").args(args).current_dir(ws).output().expect("git")
+    hardened_git(&GitAt::repo(ws)).expect("hardened git").args(args).output().expect("git")
 }
 
 fn workspace() -> Ws {
