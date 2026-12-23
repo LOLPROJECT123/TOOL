@@ -1,0 +1,123 @@
+# Sandboxed commands on Linux and macOS
+
+Sandboxed commands work on a project's files and read its git history; its git
+folders, settings and hooks are changed from a normal terminal.
+
+Your own git, editor and terminal work as usual while a command runs: TOOL
+locks nothing of yours.
+
+## What works and what does not
+
+In a sandboxed command you can edit files and read git (status, diff, log,
+show, blame, grep).
+
+What does not work:
+
+- Anything that writes into a git folder: `add`, `commit`, `switch`, `merge`,
+  `stash`, `tag`, `rebase`, `gc`, `config`, `remote add`. Git reports that it
+  cannot write, and TOOL adds one line about it. Commits are not possible in
+  sandboxed commands: run these in a normal terminal.
+- Every git folder of the project (`.git`, nested repositories) and every hooks
+  folder is read-only for the command as a whole.
+- With `core.hooksPath` naming a folder in the project, a command cannot change
+  anything in it.
+
+A command is not started when TOOL cannot be certain that it can keep these
+folders as they are; the message says why. Cases you can fix yourself:
+
+- A hook is a link that leads into a git folder, into the command's own home
+  folder or to nothing, or a hooks folder is itself a link: replace the link by
+  a copy (see below).
+- The folder you opened is itself a git folder (a bare repository): open a
+  folder with a working tree instead.
+- `core.hooksPath` names a folder in the project that does not exist (husky
+  before its install, for example): create it (empty), or run the hook tool's
+  own install in a normal terminal.
+
+Commands also stay refused in these cases until you repair them:
+
+- **Too many files** (more than a million files and folders in the project):
+  open a smaller folder, or move generated files out of it.
+- **A folder that cannot be read**, because of its permissions or because its
+  path is too long: give yourself read access, or remove or shorten it.
+- **Broken settings** of any repository in the project: the message names the
+  file. Correct it, or remove that repository.
+- **A missing include:** a settings file names a file of the project that is not
+  there (`include.path`). Create it, or remove the line.
+- **A settings or pointer file that is not a plain file or is larger than
+  1 MiB:** replace it by a plain file.
+- **A link directly in a git folder, or a settings file or `index` with a second
+  name** (a hard link): replace it by a real copy.
+
+So that hook tools do not try to install hooks, sandboxed commands get
+`HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
+`CARGO_HUSKY_DONT_INSTALL_HOOKS=true`, unless the run sets them itself.
+
+## Linux (bubblewrap)
+
+- A settings file in the project that `.git/config` includes (`include.path`)
+  stops commands: move it into `.git` or out of the project.
+- A new repository that a command makes in the project is part of the command's
+  work: look at it before you run git in it.
+- Each folder above a git or hooks folder is its own mount for the command: a
+  direct rename or hard link across it fails with "cross-device", while `mv`
+  works.
+
+Without bubblewrap there is no sandbox: commands run as your user, the tier
+shown in TOOL says so, and git folders are not kept read-only. With bubblewrap
+installed but user namespaces turned off, commands are not run.
+
+## macOS (Seatbelt)
+
+- A new repository cannot be made in the project: `git init`, `git clone` and
+  `git worktree add` into it fail. Run them in a normal terminal. TOOL's own
+  worktrees are not affected.
+- `core.hooksPath` has to spell a folder in the project with the letter case
+  the disk uses.
+- On a macOS version that does not accept a rule TOOL needs for this, commands
+  are not run.
+
+## If TOOL says the hooks folder is a link
+
+This applies to both systems. TOOL does not run commands while the hooks folder
+is itself a link, or while a hook file has a second name (a hard link) outside
+the hooks folders. There is no setting to allow it. Copy the hooks in instead,
+from a normal terminal, in the project's top folder.
+
+**The hooks folder is a link.** Either keep a copy in the project and point git
+to it:
+
+```sh
+mkdir githooks
+cp -RL .git/hooks/. githooks/
+rm .git/hooks
+git config core.hooksPath githooks
+```
+
+The link at `.git/hooks` has to go too: TOOL looks at that folder even when
+`core.hooksPath` names another. Write `.git/hooks` without a slash at the end,
+so that only the link is removed. If instead `core.hooksPath` names the linked
+folder, copy from that folder and leave `.git/hooks` as it is. Or replace the
+link by a real folder with the same files:
+
+```sh
+cp -RL .git/hooks .git/hooks.copy
+rm .git/hooks
+mv .git/hooks.copy .git/hooks
+```
+
+The folder the link led to is not changed. Changes made there later no longer
+arrive by themselves: copy them again.
+
+**A hook file is a link or has a second name.** Replace it by a real copy (here
+for `pre-commit`):
+
+```sh
+cp -p .git/hooks/pre-commit .git/hooks/pre-commit.new
+mv -f .git/hooks/pre-commit.new .git/hooks/pre-commit
+```
+
+**Hooks that come from a tool** (husky, pre-commit, lefthook) may be set up
+again by that tool, for example when packages are installed. If TOOL shows the
+message again, set the tool to copy its hooks instead of linking them if it can,
+or repeat the steps after the tool has run.
