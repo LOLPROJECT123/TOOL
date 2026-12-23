@@ -833,7 +833,24 @@ fn remote_base<'a>(_req: &GenerationRequest, default: &'a str) -> std::borrow::C
     std::borrow::Cow::Borrowed(default)
 }
 
+/// The single dispatch point, with its trace span (#48) around it.
 async fn dispatch(
+    req: &GenerationRequest,
+    permit: &crate::spend::Permit,
+    history: &replay::ReplayHistory,
+    session_cache: bool,
+    vault: &SecretVault,
+    warm_start: bool,
+    cold_load_ms: f64,
+) -> Result<Sent> {
+    crate::trace_log::call_started(req);
+    let sent = dispatch_untraced(req, permit, history, session_cache, vault, warm_start, cold_load_ms).await;
+    let unreachable = sent.as_ref().is_err_and(|e| e.is::<model_origin::Unreachable>());
+    crate::trace_log::call_finished(sent.as_ref().ok().map(|(o, _)| &o.response), permit.was_sent(), unreachable);
+    sent
+}
+
+async fn dispatch_untraced(
     req: &GenerationRequest,
     permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
@@ -1104,6 +1121,17 @@ pub enum LocalStreamStart {
 /// endpoint and output limit), the endpoint validated, the body redacted
 /// and bounded, and the request sent with `endpoint_http_client`.
 pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::Permit) -> LocalStreamStart {
+    crate::trace_log::call_started(req);
+    let started = start_local_stream_untraced(req, permit).await;
+    // An accepted stream stays open until its reply has been read (#48).
+    if !matches!(started, LocalStreamStart::Sent { .. }) {
+        let unreachable = matches!(&started, LocalStreamStart::Failed(e) if e.is::<model_origin::Unreachable>());
+        crate::trace_log::call_finished(None, permit.was_sent(), unreachable);
+    }
+    started
+}
+
+async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::spend::Permit) -> LocalStreamStart {
     if let Err(e) = permit.claim(req) {
         return LocalStreamStart::Blocked(e.to_string());
     }
