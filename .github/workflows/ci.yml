@@ -90,6 +90,35 @@ jobs:
           if ($got -ne "git version $want") { throw "expected git version $want, got $got" }
           "GIT_FOR_WINDOWS_VERSION=$want" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
 
+      # Model-written Python runs in the AppContainer, which cannot run the
+      # image's tool-cache Python. Unpack python.org's embeddable package for
+      # all users under Program Files, after checking its SHA-256 (the one
+      # python.org publishes for this file), and put it first on PATH. The
+      # evidence script reports whether it started inside the AppContainer.
+      - name: Install pinned Python (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          PY_VERSION: 3.14.11
+          PY_SHA256: 52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $file = "python-$env:PY_VERSION-embed-amd64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $file
+          Invoke-WebRequest -UseBasicParsing -Uri "https://www.python.org/ftp/python/$env:PY_VERSION/$file" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:PY_SHA256) { throw "checksum mismatch for $file`: $hash" }
+          "sha256 ok: $hash"
+          $dir = 'C:\Program Files\HarnessCiPython'
+          if (Test-Path $dir) { throw "$dir already exists" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $got = & "$dir\python.exe" --version
+          "installed: $got"
+          if ($got -ne "Python $env:PY_VERSION") { throw "expected Python $env:PY_VERSION, got $got" }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+          "PINNED_PYTHON_VERSION=$env:PY_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
       - name: Install bubblewrap (Linux)
         if: runner.os == 'Linux'
         run: |
