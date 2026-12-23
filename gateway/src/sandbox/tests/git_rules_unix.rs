@@ -297,8 +297,14 @@ async fn a_hooks_folder_named_in_other_letter_case_stays() {
     // kept under the disk's own.
     let script = "echo x > .husky/_/added; echo x > plain/added";
     match run(&tier, SandboxMode::WorkspaceWrite, &ws, script, &RunOptions::new(Duration::from_secs(60))).await {
-        Err(why) => assert!(why.contains("letter case") && !ws.join("plain/added").exists(), "{why}"),
-        Ok(out) => assert!(ws.join("plain/added").exists(), "{out:?}"),
+        Err(why) => {
+            println!("EVIDENCE hooks folder in other letter case: refused for letter case: {why}");
+            assert!(why.contains("letter case") && !ws.join("plain/added").exists(), "{why}");
+        }
+        Ok(out) => {
+            println!("EVIDENCE hooks folder in other letter case: kept under the disk's spelling");
+            assert!(ws.join("plain/added").exists(), "{out:?}");
+        }
     }
     assert!(!ws.join(".husky/_/added").exists());
 }
@@ -405,7 +411,7 @@ async fn refused_in_home(tier: &SandboxTier, ws: &Path, opts: &RunOptions) {
 }
 
 /// On macOS a new repository cannot be made in the workspace; on Linux it
-/// can, and is looked at later.
+/// can.
 #[tokio::test]
 async fn making_a_repository_folder() {
     let Some(tier) = tier("making_a_repository_folder") else { return };

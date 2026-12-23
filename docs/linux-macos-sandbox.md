@@ -11,12 +11,12 @@ locks nothing of yours.
 In a sandboxed command you can edit files and read git (status, diff, log,
 show, blame, grep).
 
-What does not work yet:
+What does not work:
 
 - Anything that writes into a git folder: `add`, `commit`, `switch`, `merge`,
   `stash`, `tag`, `rebase`, `gc`, `config`, `remote add`. Git reports that it
   cannot write, and TOOL adds one line saying that it was not saved. Commits
-  are not possible in sandboxed commands yet: run these in a normal terminal.
+  are not possible in sandboxed commands: run these in a normal terminal.
 - Every git folder of the project (`.git`, nested repositories) and every hooks
   folder is read-only for the command as a whole.
 - With `core.hooksPath` naming a folder in the project, a command cannot change
@@ -40,7 +40,8 @@ folders as they are; the message says why. Cases you can fix yourself:
 
 - A settings file in the project that `.git/config` includes (`include.path`)
   stops commands: move it into `.git` or out of the project.
-- A new repository that a command makes in the project is not protected.
+- A new repository that a command makes in the project is part of the command's
+  work: look at it before you run git in it.
 - Each folder above a git or hooks folder is its own mount for the command: a
   direct rename or hard link across it fails with "cross-device", while `mv`
   works.
