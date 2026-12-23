@@ -1,6 +1,6 @@
 // One request, one reply. Nothing here writes anything on the device.
 
-import { problemText, UNREACHABLE } from '../shell/reach';
+import { problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 
 export interface Turn {
   role: 'user' | 'assistant';
@@ -52,17 +52,17 @@ export async function askTemporary(ask: Ask, signal: AbortSignal): Promise<Answe
   return { problem: problemText(res.status, data, 'No reply.'), sent: data?.sent === true };
 }
 
-const THIRD_PARTY = ['claude', 'gemini', 'openai', 'openrouter', 'opencode', 'deepseek', 'minimax', 'qwen', 'bedrock', 'azure_foundry', 'databricks', 'openai_compat'];
-const NEARBY = /^(localhost|.+\.localhost|.+\.local|\[::1\]|127\..+|10\..+|192\.168\..+|172\.(1[6-9]|2\d|3[01])\..+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\..+)$/;
-
-/** Whether the words leave your computers. When unsure, yes. */
-export function leavesHome(provider: string, endpoint?: string): boolean {
-  if (THIRD_PARTY.includes(provider)) return true;
-  if (!endpoint) return false;
+/** Whether the words go out to the internet, as the gateway judges it. When unsure, yes. */
+export async function askLeaves(provider: string, endpoint?: string): Promise<boolean> {
   try {
-    const host = new URL(endpoint).hostname;
-    // A name made of digits and dots is an address; a longer name is not.
-    return !NEARBY.test(host) || (/^(10|127|192\.168|172|100)\./.test(host) && !/^[\d.]+$/.test(host));
+    const res = await fetch('/api/temp-chat/destination', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider, endpoint }),
+      signal: AbortSignal.timeout(READ_MS),
+    });
+    const data = await res.json();
+    return !res.ok || data?.leaves !== false;
   } catch {
     return true;
   }

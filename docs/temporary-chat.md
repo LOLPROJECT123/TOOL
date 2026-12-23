@@ -20,7 +20,8 @@ its own terms. TOOL has no say in that. A local engine or app you use may keep
 its own records too.
 
 The page stores nothing on the device. The chat is gone when you close or leave
-it. A reply you copy goes to the device's clipboard.
+it. A reply you copy goes to the device's clipboard. What the phone's own
+keyboard does with typed words is not under TOOL's control.
 
 ## The same rules as a normal chat
 
@@ -32,7 +33,7 @@ this chat. The privacy choice here is for this chat only.
 The model gets no tools, files, memory or other chat.
 
 If a reply fails, or you stop waiting, your message returns to the box and
-nothing is sent again by itself. A paid provider may still count a request that
+nothing is sent again by itself. A local model has 2 minutes to answer. A paid provider may still count a request that
 was stopped.
 
 ## Request
@@ -40,7 +41,12 @@ was stopped.
 `POST /api/temp-chat/reply`, owner only. The body has `provider`, `model_id`,
 `endpoint`, `privacy_class` (left out: Local Only), `messages` (roles `user` and
 `assistant` only) and `allow_paid`. At most 200 messages and 256 KB of text;
-more is refused, never cut.
+more is refused, never cut. A model with a small context may leave out the
+oldest messages itself.
+
+`POST /api/temp-chat/destination`, owner only, takes `provider` and `endpoint`
+and answers whether such a request goes out to the internet. The page asks it
+to decide whether to say that the provider receives your messages.
 
 ## Not there yet
 

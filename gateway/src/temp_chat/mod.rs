@@ -31,7 +31,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/temp-chat/reply", post(reply_handler))
+    Router::new()
+        .route("/temp-chat/reply", post(reply_handler))
+        .route("/temp-chat/destination", post(destination_handler))
 }
 
 /// Stands where a chat id would, in the ledgers and the audit log.
@@ -41,6 +43,9 @@ const MAX_MESSAGES: usize = 200;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_NAME_BYTES: usize = 500;
 const MAX_REPLY_CHARS: usize = 100_000;
+
+/// The time limit the provider layer puts on a local engine's answer.
+const LOCAL_LIMIT: &str = "2 minutes";
 
 const SYSTEM_PROMPT: &str = "This is a temporary chat: it is not saved. You have no tools, no memory of other chats \
 and no access to files, and you cannot run, fetch or change anything.";
@@ -180,6 +185,32 @@ async fn reply_handler(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhereReq {
+    provider: String,
+    endpoint: Option<String>,
+}
+
+/// Whether a request to this model goes out to the internet, by the same rule
+/// that decides paid and residency. A request that cannot be read: yes.
+async fn destination_handler(_: OwnerOnly, body: Result<Json<WhereReq>, JsonRejection>) -> Json<Value> {
+    let leaves = body.map_or(true, |Json(b)| crate::providers::destination(&b.provider, b.endpoint.as_deref()).is_paid());
+    Json(json!({ "leaves": leaves }))
+}
+
+/// What to say when the request went out and no answer came of it.
+fn no_answer(e: &anyhow::Error, local: bool) -> String {
+    let timed_out = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_timeout()));
+    match upstream_status(&e.to_string()) {
+        Some(code) => format!("The model did not answer (error {code} from the provider or engine)."),
+        None if timed_out && local => {
+            format!("The model took longer than {LOCAL_LIMIT}, so TOOL stopped waiting. Nothing is sent again.")
+        }
+        None => "The model did not answer: the connection failed or the answer could not be read.".into(),
+    }
+}
+
 fn spend_refusal(e: crate::spend::SpendError) -> Refusal {
     refuse(e.status(), "spend", e.to_string())
 }
@@ -228,18 +259,14 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
         .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "The audit log could not be written, so nothing was sent."))?;
     let mut resp = crate::providers::generate_completion(&gen, &permit, &state.vault, true, 0.0).await.map_err(|e| {
         let sent = permit.was_sent();
-        let error = match (sent, upstream_status(&e.to_string())) {
-            // A refusal by this gateway, before anything went out.
-            (false, _) => e.to_string(),
-            (true, Some(code)) => format!("The model did not answer (error {code} from the provider or engine)."),
-            (true, None) => "The model did not answer: the connection failed or the answer could not be read.".into(),
-        };
+        // Not sent: a refusal by this gateway, in its own words.
+        let error = if sent { no_answer(&e, crate::providers::is_local_engine(&gen.provider)) } else { e.to_string() };
         let kind = if sent { "model_error" } else { "model_refused" };
         Refusal { status: StatusCode::BAD_GATEWAY, kind, error, sent }
     })?;
     permit.settle(&mut resp.metrics);
 
-    let recorded = record_usage(state, &resp);
+    let recorded = record_usage(state, &gen.model_id, &resp);
     if let Err(e) = &recorded {
         tracing::warn!(error = %e, "temporary chat: usage not recorded");
     }
@@ -263,14 +290,15 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
     }))
 }
 
-/// Figures only.
-fn record_usage(state: &AppState, resp: &GenerationResponse) -> anyhow::Result<()> {
+/// Figures only. The model is the one asked for: the name in an answer is the
+/// server's own text.
+fn record_usage(state: &AppState, model_id: &str, resp: &GenerationResponse) -> anyhow::Result<()> {
     let m = &resp.metrics;
     state.db.record_usage(&crate::db::UsageRecord {
         id: uuid::Uuid::new_v4().to_string(),
         session_id: LABEL.into(),
         provider: resp.provider_used.clone(),
-        model_id: resp.model_used.clone(),
+        model_id: model_id.into(),
         residency: m.residency.clone(),
         input_tokens: m.input_tokens,
         output_tokens: m.output_tokens,

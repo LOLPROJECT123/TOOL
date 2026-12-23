@@ -26,6 +26,8 @@ enum Mode {
     Fail(u16),
     /// No answer at all.
     Hold,
+    /// An answer whose names and labels are words from the chat.
+    Echo,
 }
 
 #[derive(Clone)]
@@ -89,6 +91,14 @@ async fn model() -> Model {
                         json!({
                             "choices": [ { "message": { "role": "assistant", "content": format!("reply {MARKER}") } } ],
                             "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                        }),
+                    ),
+                    Mode::Echo => (
+                        200,
+                        json!({
+                            "id": MARKER, "model": format!("m {MARKER}"), "system_fingerprint": MARKER, "service_tier": MARKER,
+                            "choices": [ { "finish_reason": MARKER, "message": { "role": "assistant", "content": "ok" } } ],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 10, "note": MARKER }
                         }),
                     ),
                     Mode::Fail(code) => (code, json!({ "error": { "message": format!("you sent {body}") } })),
@@ -365,6 +375,9 @@ async fn only_the_owner_may_use_it() {
         let bare = routes().layer(axum::Extension(principal)).with_state(e.state.clone());
         let (status, out) = call(&bare, "POST", "/temp-chat/reply", token, Some(local(&m))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+        let asked = json!({ "provider": "ollama", "endpoint": m.endpoint });
+        let (status, out) = call(&bare, "POST", "/temp-chat/destination", token, Some(asked)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     }
     let nobody = routes().with_state(e.state.clone());
     let (status, _) = call(&nobody, "POST", "/temp-chat/reply", "", Some(local(&m))).await;
@@ -553,31 +566,139 @@ async fn a_closed_connection_leaves_one_counted_reservation() {
 }
 
 #[tokio::test]
-async fn a_body_not_sent_as_json_is_refused_in_fixed_words() {
+async fn nothing_an_answer_names_is_stored_or_logged() {
     let e = env();
     let m = model().await;
+    let id = "temptest-echo";
+    price(&e, id, &m, 2.0);
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let before = rows(&e);
-    for content_type in [Some("text/plain"), Some("application/x-www-form-urlencoded"), None] {
+    for mode in [Mode::Echo, Mode::Fail(400)] {
+        m.set(mode);
+        for body in [paid(id), local(&m)] {
+            send(&e, body).await;
+        }
+    }
+    assert_eq!(m.hits(), 4);
+    nothing_kept(&e, &before, &log, "an answer that names the chat's words");
+    let models: Vec<String> = e
+        .db
+        .with_conn(|c| {
+            let mut q = c.prepare("SELECT model_id FROM usage_ledger ORDER BY model_id")?;
+            let found = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(found)
+        })
+        .unwrap();
+    assert_eq!(models, ["qwen3".to_string(), id.to_string()]);
+}
+
+#[tokio::test]
+async fn refused_bodies_are_quoted_nowhere() {
+    let e = env();
+    let m = model().await;
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let before = rows(&e);
+    let good = local(&m).to_string();
+    let json = Some("application/json");
+    let cases: Vec<(Option<&str>, Vec<u8>, u16)> = vec![
+        (None, good.clone().into_bytes(), 400),
+        (Some("text/plain"), good.clone().into_bytes(), 400),
+        (Some("application/x-www-form-urlencoded"), good.clone().into_bytes(), 400),
+        (json, format!("{{\"{MARKER}").into_bytes(), 400),
+        (json, format!("{good} {MARKER}").into_bytes(), 400),
+        (json, format!("{{\"provider\":\"{MARKER}\",\"provider\":\"{MARKER}\"}}").into_bytes(), 400),
+        (json, with(local(&m), "allow_paid", json!(MARKER)).to_string().into_bytes(), 400),
+        (json, [MARKER.as_bytes(), &[0xff, 0xfe]].concat(), 400),
+        (json, with(local(&m), "messages", json!([{ "role": "user", "content": MARKER.repeat(250_000) }])).to_string().into_bytes(), 413),
+    ];
+    for (i, (kind, body, want)) in cases.into_iter().enumerate() {
         let mut req = Request::builder()
             .method("POST")
             .uri(URI)
             .header("host", "127.0.0.1:7700")
             .header("authorization", format!("Bearer {ROOT}"));
-        if let Some(t) = content_type {
+        if let Some(t) = kind {
             req = req.header("content-type", t);
         }
-        let res = e.app.clone().oneshot(req.body(Body::from(local(&m).to_string())).unwrap()).await.unwrap();
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{content_type:?}");
+        let res = e.app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+        assert_eq!(res.status().as_u16(), want, "case {i}");
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         let out: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            out,
-            json!({ "error": "The request could not be read. Nothing was sent.", "type": "bad_request", "sent": false })
-        );
+        assert!(!out.to_string().contains(MARKER), "case {i}: {out}");
+        assert_eq!(out["sent"], false, "case {i}");
     }
     assert_eq!(m.hits(), 0);
-    assert_eq!(rows(&e), before);
-    let mut seen = 0;
-    assert_eq!(files_holding_the_marker(&e.state.config.data_dir, &mut seen), Vec::<String>::new());
-    assert!(seen > 0);
+    nothing_kept(&e, &before, &log, "refused bodies");
+}
+
+#[tokio::test]
+async fn requests_at_once_stay_under_the_provider_cap() {
+    let e = env();
+    let m = model().await;
+    m.set(Mode::Fail(500));
+    let id = "temptest-parallel";
+    price(&e, id, &m, 100.0);
+    let waits: Vec<_> = (0..20)
+        .map(|_| {
+            let app = e.app.clone();
+            tokio::spawn(async move { call(&app, "POST", URI, ROOT, Some(paid(id))).await })
+        })
+        .collect();
+    let mut refused = 0;
+    for w in waits {
+        refused += (w.await.unwrap().0 == StatusCode::PAYMENT_REQUIRED) as usize;
+    }
+    assert!(refused > 0);
+    assert_eq!(m.hits() + refused, 20);
+    assert!(crate::spend::provider_spent(&e.db, "openai").unwrap() <= 5.0);
+}
+
+#[tokio::test]
+async fn the_destination_is_judged_by_the_address() {
+    let e = env();
+    let ask = |body: Value| call(&e.app, "POST", "/api/temp-chat/destination", ROOT, Some(body));
+    for (provider, endpoint, leaves) in [
+        ("ollama", None, false),
+        ("ollama", Some("http://127.0.0.1:11434/v1"), false),
+        ("ollama", Some("http://192.168.1.20:11434/v1"), false),
+        ("ollama", Some("http://203.0.113.7:11434/v1"), true),
+        ("ollama", Some("http://models.example.com/v1"), true),
+        ("openai", None, true),
+        ("openai_compat", Some("http://localhost:8000/v1"), false),
+        ("local_builtin", None, false),
+    ] {
+        let (status, out) = ask(json!({ "provider": provider, "endpoint": endpoint })).await;
+        assert_eq!((status, out["leaves"].as_bool()), (StatusCode::OK, Some(leaves)), "{provider} {endpoint:?}");
+    }
+    // A request that cannot be read counts as leaving.
+    assert_eq!(ask(json!({ "nonsense": MARKER })).await.1, json!({ "leaves": true }));
+}
+
+#[tokio::test]
+async fn a_local_time_limit_is_named_as_one() {
+    let m = model().await;
+    m.set(Mode::Hold);
+    let client = crate::providers::endpoint_http_client(std::time::Duration::from_millis(200)).unwrap();
+    let e: anyhow::Error = client.post(&m.endpoint).body("x").send().await.unwrap_err().without_url().into();
+    assert_eq!(
+        no_answer(&e, true),
+        "The model took longer than 2 minutes, so TOOL stopped waiting. Nothing is sent again."
+    );
+    assert!(no_answer(&e, false).contains("the connection failed"));
+    let other = anyhow::anyhow!("Local engine x returned 500 Internal Server Error");
+    assert!(no_answer(&other, true).contains("error 500"));
 }

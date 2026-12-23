@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import { hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
 import { ModelPicker, resolveSelection } from '../../components/ModelPicker';
@@ -9,7 +10,7 @@ import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { getJson, messageOf } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
-import { askTemporary, leavesHome, type Reply, type Turn } from './api';
+import { askLeaves, askTemporary, type Reply, type Turn } from './api';
 import './temp.css';
 
 // The chat lives in this component's memory and nowhere else: nothing goes to
@@ -24,6 +25,15 @@ interface Setup {
   start: Selected;
   /** The Local Only lock of the computer running Harness. */
   locked: boolean;
+}
+
+/** Who receives the words: the server of an address, else the provider. */
+function receiver(provider: string, endpoint?: string): string {
+  try {
+    return endpoint ? `The server at ${new URL(endpoint).host}` : provider;
+  } catch {
+    return provider;
+  }
 }
 
 const PRIVACY_NAMES: Record<Privacy, string> = { local_only: 'Local Only', api_ok: 'API allowed' };
@@ -77,6 +87,8 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   const [sheet, setSheet] = useState<'model' | 'privacy' | null>(null);
   const [leaving, setLeaving] = useState(false);
   const [said, setSaid] = useState('');
+  const [where, setWhere] = useState<{ key: string; leaves: boolean } | null>(null);
+  const root = useRef<HTMLDivElement>(null);
   const controller = useRef<AbortController | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const stay = useRef<HTMLButtonElement>(null);
@@ -127,12 +139,48 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   const options = wanted && setup ? [...detectedModels(setup.discovery), ...hostedModelEntries(hosted, modelKey(wanted)), ...DEFAULT_MODELS] : [];
   const selection = wanted ? resolveSelection(options, wanted, null) : null;
   const model = selection?.model;
-  const cloud = !!model && leavesHome(model.provider, model.endpoint);
+  const provider = model?.provider;
+  const endpoint = model?.endpoint;
+  const whereKey = provider ? JSON.stringify([provider, endpoint ?? null]) : '';
+  useEffect(() => {
+    if (!provider) return;
+    let stale = false;
+    void askLeaves(provider, endpoint).then((leaves) => {
+      if (!stale) setWhere({ key: whereKey, leaves });
+    });
+    return () => {
+      stale = true;
+    };
+  }, [provider, endpoint, whereKey]);
+  // Nothing is sent before it is known where it would go.
+  const known = !!model && where?.key === whereKey;
+  const cloud = known && where.leaves;
+
+  // The browser can close a panel without asking first (Escape or Back a
+  // second time). The chat then comes back with the question.
+  useEffect(() => {
+    const node = root.current;
+    if (!node) return;
+    const closed = (e: Event) => {
+      const dialog = e.target as HTMLDialogElement;
+      if (dialog.open) return;
+      if (!dialog.querySelector('.m-temp')) setSheet(null);
+      else if (!unsaved) onLeft();
+      else {
+        dialog.showModal();
+        setLeaving(true);
+        stay.current?.focus();
+      }
+    };
+    // `close` does not bubble, so it is caught on the way down.
+    node.addEventListener('close', closed, true);
+    return () => node.removeEventListener('close', closed, true);
+  }, [unsaved, onLeft]);
   const level: Privacy = setup?.locked ? 'local_only' : privacy;
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || !model || selection?.problem || waiting !== null) return;
+    if (!text || !model || !known || selection?.problem || waiting !== null) return;
     const stop = new AbortController();
     controller.current = stop;
     setProblem('');
@@ -180,13 +228,13 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   };
 
   return (
-    <>
+    <div ref={root} className="m-temp-root">
       <Sheet title="Temporary chat" onClose={requestLeave}>
         <div className="m-temp">
           <div className="m-temp-top">
             <div className="m-temp-banner" role="note">
               <p>Temporary chat. TOOL doesn't save it. It's gone when you close or leave it.</p>
-              {cloud && <p>{model.provider} receives your messages and may keep them under its own terms.</p>}
+              {cloud && <p>{receiver(model!.provider, model!.endpoint)} receives your messages and may keep them under its own terms.</p>}
             </div>
             {setupProblem && (
               <p className="m-problem" role="alert">
@@ -246,6 +294,8 @@ function Chat({ onLeft }: { onLeft: () => void }) {
                 aria-label="Message"
                 placeholder="Message"
                 autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
                 rows={1}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
@@ -265,7 +315,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
                   type="button"
                   className="m-round"
                   onClick={() => void send()}
-                  disabled={!draft.trim() || !model || !!selection?.problem}
+                  disabled={!draft.trim() || !known || !!selection?.problem}
                   aria-label="Send"
                 >
                   <Icon path={ICONS.send} />
@@ -314,12 +364,26 @@ function Chat({ onLeft }: { onLeft: () => void }) {
           ))}
         </Sheet>
       )}
-    </>
+    </div>
   );
 }
 
 export default function TempChatScreen() {
   const [open, setOpen] = useState(true);
+  // A browser may keep a left page and show it again on Back. The chat is
+  // dropped on the way out, before the page is put away.
+  useEffect(() => {
+    const drop = () => flushSync(() => setOpen(false));
+    const back = (e: PageTransitionEvent) => {
+      if (e.persisted) drop();
+    };
+    window.addEventListener('pagehide', drop);
+    window.addEventListener('pageshow', back);
+    return () => {
+      window.removeEventListener('pagehide', drop);
+      window.removeEventListener('pageshow', back);
+    };
+  }, []);
   if (open) return <Chat onLeft={() => setOpen(false)} />;
   return (
     <>
