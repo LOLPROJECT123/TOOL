@@ -663,9 +663,11 @@ impl Permit {
                     // is raised to the cost when the cost is higher.
                     "UPDATE spend_ledger SET status = ?5, actual_usd = ?2, settled_at = ?3,
                          reserved_usd = CASE WHEN ?5 = 'unconfirmed' THEN MAX(reserved_usd, ?2) ELSE reserved_usd END,
-                         price_source = COALESCE(?4, price_source)
+                         price_source = CASE WHEN ?6 THEN
+                             COALESCE(?4 || '; ', price_source || '; ', '') || 'may not be billed'
+                             ELSE COALESCE(?4, price_source) END
                      WHERE id = ?1",
-                    params![self.id, actual, Utc::now().to_rfc3339(), source, if unsure { "unconfirmed" } else { "settled" }],
+                    params![self.id, actual, Utc::now().to_rfc3339(), source, if unsure { "unconfirmed" } else { "settled" }, declined && self.paid],
                 )?)
             });
             if ok.is_err() {

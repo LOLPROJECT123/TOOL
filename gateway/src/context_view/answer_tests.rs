@@ -391,6 +391,13 @@ async fn a_refusal_is_settled_on_the_reported_tokens_and_never_left_reserved() {
         let req = request("claude", model, &s);
         let permit = reserve(&e.db, &req);
         let d = declined(generate_completion(&req, &permit, &vault(), true, 0.0).await);
+        // Other readers of the ledger see it too, when settled on reported tokens.
+        let priced_by: String = e
+            .db
+            .with_conn(|c| Ok(c.query_row("SELECT price_source FROM spend_ledger ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(priced_by.ends_with("; may not be billed"), status == "settled", "{model}: {priced_by}");
+        assert!(priced_by.len() > "; may not be billed".len(), "the price row's own source stays: {priced_by}");
         // Settled by the time the error is back, before the permit is dropped.
         let row = ledger(&e.db).pop().unwrap();
         assert_eq!((row.0.as_str(), row.1), (status, cost), "{model}");
