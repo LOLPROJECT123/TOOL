@@ -78,6 +78,9 @@ pub struct AgentWorktree {
     pub branch: String,
     pub created_at: i64,
     pub removed_at: Option<i64>,
+    /// Set by a removal that left something for the owner to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -183,6 +186,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentWorktree> {
         branch: r.get(3)?,
         created_at: r.get(4)?,
         removed_at: r.get(5)?,
+        notice: None,
     })
 }
 
@@ -249,6 +253,7 @@ pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>
         branch: info.branch.clone(),
         created_at: now_unix(),
         removed_at: None,
+        notice: None,
     };
     // Insert, or replace only a tombstone (a live record is never overwritten).
     let inserted = db.with_conn(|c| {
@@ -265,11 +270,14 @@ pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>
         Ok(1) => Ok(row),
         other => {
             // Do not leave an untracked checkout behind.
-            let _ = crate::worktrees::remove_worktree(ws, &info.task_id, true);
-            let why = match other {
+            let kept = crate::worktrees::remove_worktree(ws, &info.task_id, true).ok().flatten();
+            let mut why = match other {
                 Err(e) => e.to_string(),
                 _ => "this agent got a worktree at the same time".into(),
             };
+            if let Some(kept) = kept {
+                why = format!("{}. {}", why.trim_end_matches('.'), kept.note());
+            }
             Err(LeaseError::Conflict(format!("The worktree could not be recorded and was removed again: {}", why)))
         }
     }
@@ -342,7 +350,7 @@ pub fn cleanup(db: &Database, ws: &Path, task_id: &str, force: bool) -> Result<A
             .optional()?)
         })?
         .ok_or_else(|| LeaseError::NotFound("No agent worktree has this task id.".into()))?;
-    crate::worktrees::remove_worktree(ws, &row.task_id, force).map_err(|e| {
+    let kept = crate::worktrees::remove_worktree(ws, &row.task_id, force).map_err(|e| {
         LeaseError::Conflict(format!(
             "The worktree was not removed (it is still recorded): {}. If it has changes you want to drop, delete it with ?force=true.",
             e
@@ -353,7 +361,7 @@ pub fn cleanup(db: &Database, ws: &Path, task_id: &str, force: bool) -> Result<A
         c.execute("UPDATE agent_worktrees SET removed_at = ?1 WHERE task_id = ?2", params![now, row.task_id])?;
         Ok(())
     })?;
-    Ok(AgentWorktree { removed_at: Some(now), ..row })
+    Ok(AgentWorktree { removed_at: Some(now), notice: kept.map(|k| k.note()), ..row })
 }
 
 fn valid_device(s: &str) -> bool {

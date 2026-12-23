@@ -14,7 +14,8 @@ pub struct WorktreeInfo {
     pub path: String,
     pub branch: String,
     pub head: String,
-    pub dirty_files: usize,
+    /// `None` (null) when the files were not counted; `notice` says why.
+    pub dirty_files: Option<usize>,
     pub is_main: bool,
     /// Plain-language note, e.g. that git filters (LFS, git-crypt) were not applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,8 +517,8 @@ fn check_alternates(objects: &Path, own: &[&Path], depth: usize) -> std::result:
 }
 
 /// A link directly in `dir` must lead into one of the repository's own git
-/// folders `own`. `hooks` is left alone: no hook is run.
-fn check_links(dir: &Path, own: &[&Path]) -> std::result::Result<(), String> {
+/// folders `own`. With `git_folder`, `hooks` is left alone: no hook is run.
+fn check_links(dir: &Path, own: &[&Path], git_folder: bool) -> std::result::Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -526,7 +527,7 @@ fn check_links(dir: &Path, own: &[&Path]) -> std::result::Result<(), String> {
     for entry in entries {
         let entry = entry.map_err(|_| UNREADABLE.to_string())?;
         // Junctions count as links.
-        if entry.file_name() == "hooks" || !entry.file_type().map_err(|_| UNREADABLE.to_string())?.is_symlink() {
+        if (git_folder && entry.file_name() == "hooks") || !entry.file_type().map_err(|_| UNREADABLE.to_string())?.is_symlink() {
             continue;
         }
         let target = local_path(&entry.path())?;
@@ -539,9 +540,34 @@ fn check_links(dir: &Path, own: &[&Path]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Checks made before git is started in a repository, and the work tree that
-/// is then fixed for the command.
-fn check_repository(at: &GitAt) -> std::result::Result<Option<PathBuf>, String> {
+/// `check_links` for `dir` and every folder under it.
+fn check_links_below(dir: &Path, own: &[&Path], depth: usize) -> std::result::Result<(), String> {
+    check_links(dir, own, false)?;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        // Real folders only; links were judged above.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth >= 32 {
+                return Err("the repository's refs are nested too deep".into());
+            }
+            check_links_below(&entry.path(), own, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// What `check_repository` settled, then fixed for every git command.
+struct Checked {
+    top: PathBuf,
+    /// The folder of objects, refs and settings that was checked; `None` when
+    /// the git folder is missing or broken.
+    common: Option<PathBuf>,
+}
+
+/// Checks made before git is started in a repository.
+fn check_repository(at: &GitAt) -> std::result::Result<Option<Checked>, String> {
     let Some((top, git_dir)) = discover(at)? else {
         return Ok(None);
     };
@@ -552,13 +578,21 @@ fn check_repository(at: &GitAt) -> std::result::Result<Option<PathBuf>, String> 
     }
     // A git dir that is missing or broken is for git to report.
     if !local_path(&git_dir)?.is_dir() {
-        return Ok(Some(top));
+        return Ok(Some(Checked { top, common: None }));
     }
     let common = common_dir(&git_dir)?;
     // Links inside the git folders that git would follow.
     let own_git = local_canonical(&git_dir)?;
-    for dir in [own_git.clone(), common.clone(), common.join("objects")] {
-        check_links(&dir, &[&own_git, &common])?;
+    let own: [&Path; 2] = [&own_git, &common];
+    for dir in [own_git.clone(), common.clone()] {
+        check_links(&dir, &own, true)?;
+    }
+    // And one level further down, where git also reads.
+    for name in ["objects", "objects/pack", "objects/info", "info"] {
+        check_links(&common.join(name), &own, false)?;
+    }
+    for dir in [&own_git, &common] {
+        check_links_below(&dir.join("refs"), &own, 0)?;
     }
     // git looks at every registered worktree (`worktree list`, `prune`).
     let registered = local_path(&common.join("worktrees"))?;
@@ -574,7 +608,7 @@ fn check_repository(at: &GitAt) -> std::result::Result<Option<PathBuf>, String> 
     let objects = local_path(&common.join("objects"))?;
     let canon_top = local_canonical(&top)?;
     check_alternates(&objects, &[&common, &canon_top], 0)?;
-    Ok(Some(top))
+    Ok(Some(Checked { top, common: Some(common) }))
 }
 
 /// One scope's `git config --null --get-all safe.directory` output added to
@@ -633,10 +667,15 @@ fn safe_directory_for(entries: &[String], top: &Path) -> Option<String> {
 }
 
 /// What is fixed for every git process started in a repository, the config
-/// reads as well as the command: location, work tree and `safe.directory`.
-fn place_git(cmd: &mut Command, at: &GitAt, top: Option<&Path>, safe: &[String]) {
+/// reads as well as the command: location, work tree, common folder and
+/// `safe.directory`.
+fn place_git(cmd: &mut Command, at: &GitAt, checked: Option<&Checked>, safe: &[String]) {
     at.push_location(cmd);
-    let Some(top) = top else { return };
+    let Some(Checked { top, common }) = checked else { return };
+    if let Some(common) = common {
+        // git then does not work it out again from what is on disk.
+        cmd.env("GIT_COMMON_DIR", common);
+    }
     if at.git_dir.is_none() {
         // Wins over `core.worktree` in the repository's config.
         cmd.env("GIT_WORK_TREE", top);
@@ -651,11 +690,11 @@ fn place_git(cmd: &mut Command, at: &GitAt, top: Option<&Path>, safe: &[String])
 
 /// Read-only `git config` (reading config never starts a program).
 /// `Ok(None)` when no key matched; `Err` on any other failure.
-fn git_config_read(dir: Option<(&GitAt, Option<&Path>, &[String])>, scope: &[&str], args: &[&str], env: &[(String, String)]) -> std::result::Result<Option<Vec<u8>>, String> {
+fn git_config_read(dir: Option<(&GitAt, Option<&Checked>, &[String])>, scope: &[&str], args: &[&str], env: &[(String, String)]) -> std::result::Result<Option<Vec<u8>>, String> {
     let mut cmd = crate::sandbox::scrubbed_host_command("git");
     cmd.envs(env.iter().cloned()).arg("--no-pager");
     match dir {
-        Some((at, top, safe)) => place_git(&mut cmd, at, top, safe),
+        Some((at, checked, safe)) => place_git(&mut cmd, at, checked, safe),
         None => {
             cmd.current_dir(std::env::temp_dir());
         }
@@ -738,16 +777,16 @@ fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
 
 #[cfg(test)]
 fn repo_filter_drivers_at(at: &GitAt) -> std::result::Result<Vec<String>, String> {
-    let top = check_repository(at)?;
-    read_filter_drivers(at, top.as_deref(), &global_carryover().safe_directories, &hardened_git_env())
+    let checked = check_repository(at)?;
+    read_filter_drivers(at, checked.as_ref(), &global_carryover().safe_directories, &hardened_git_env())
 }
 
-fn read_filter_drivers(at: &GitAt, top: Option<&Path>, safe: &[String], env: &[(String, String)]) -> std::result::Result<Vec<String>, String> {
+fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], env: &[(String, String)]) -> std::result::Result<Vec<String>, String> {
     // Every key, each with its scope: a key from the repository itself shows
     // that git really read its config. Without that, "no filters" would not
     // mean anything.
     let args = ["--null", "--show-scope", "--name-only", "--get-regexp", "."];
-    let out = git_config_read(Some((at, top, safe)), &[], &args, env)?.unwrap_or_default();
+    let out = git_config_read(Some((at, checked, safe)), &[], &args, env)?.unwrap_or_default();
     let text = String::from_utf8_lossy(&out);
     let fields: Vec<&str> = text.split_terminator('\0').collect();
     let (mut names, mut keys, mut read) = (Vec::new(), Vec::new(), false);
@@ -829,16 +868,16 @@ fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
     let mut read_env = hardened_git_env();
     read_env.extend_from_slice(extra_env);
     let mut filters = Vec::new();
-    let mut run_top = None;
+    let mut of_run = None;
     for d in ctx {
-        let top = check_repository(d).map_err(not_run)?;
-        filters.extend(read_filter_drivers(d, top.as_deref(), safe, &read_env).map_err(not_run)?);
+        let checked = check_repository(d).map_err(not_run)?;
+        filters.extend(read_filter_drivers(d, checked.as_ref(), safe, &read_env).map_err(not_run)?);
         if std::ptr::eq(*d, run) {
-            run_top = Some(top);
+            of_run = Some(checked);
         }
     }
-    let top = match run_top {
-        Some(top) => top,
+    let checked = match of_run {
+        Some(checked) => checked,
         None => check_repository(run).map_err(not_run)?,
     };
     filters.sort();
@@ -851,7 +890,7 @@ fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
         .env("GIT_ALLOW_PROTOCOL", "")
         .envs(extra_env.iter().cloned())
         .arg("--no-pager");
-    place_git(&mut cmd, run, top.as_deref(), safe);
+    place_git(&mut cmd, run, checked.as_ref(), safe);
     for kv in hardened_git_overrides().into_iter().chain(global_carryover().overrides.iter().cloned()) {
         cmd.arg("-c").arg(kv);
     }
@@ -938,10 +977,10 @@ pub fn create_worktree(
             if let Ok((mut rm, _)) = hardened_git_ctx(&repo_at, &[&repo_at]) {
                 let _ = rm.args(["worktree", "remove", "--force"]).arg(&wt_path).output();
             }
-            if let Ok((mut br, _)) = hardened_git_ctx(&repo_at, &[&repo_at]) {
-                let _ = br.args(["branch", "-D", &branch]).output();
-            }
-            return Err(e);
+            return Err(match delete_branch(&repo_at, &branch, true) {
+                Some(kept) => anyhow::Error::msg(FailedCreate { why: format!("{:#}", e), kept }),
+                None => e,
+            });
         }
     };
 
@@ -951,7 +990,7 @@ pub fn create_worktree(
         path: wt_path.to_string_lossy().to_string(),
         branch,
         head,
-        dirty_files: 0,
+        dirty_files: Some(0),
         is_main: false,
         notice: filter_notice(&filters),
     })
@@ -1116,8 +1155,8 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
                 }
             };
             let (dirty_files, notice) = match at.and_then(|a| git_dirty_count(&a)) {
-                Ok(v) => v,
-                Err(e) => (0, Some(format!("Changed files were not counted: {}", e))),
+                Ok((n, notice)) => (Some(n), notice),
+                Err(e) => (None, Some(format!("Changed files were not counted: {}", e))),
             };
             results.push(WorktreeInfo {
                 task_id,
@@ -1160,23 +1199,18 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
     let wt_at = worktree_git_at(repo_path, &wt_path).map_err(|e| anyhow!("Worktree '{}' was not inspected: {}.", safe_id, e))?;
     let git = || hardened_git_ctx(&wt_at, &[&wt_at]);
 
-    let stat_out = git()?
-        .0
-        .args(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--stat", "HEAD"])
-        .output()
-        .context("git diff --stat failed")?;
-
-    let diff_out = git()?
-        .0
-        .args(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"])
-        .output()
-        .context("git diff failed")?;
-
-    let (mut status_cmd, filters) = git()?;
-    let status_out = status_cmd
-        .args(["status", "--porcelain", "--ignore-submodules=all"])
-        .output()
-        .context("git status failed")?;
+    // Any failure is an error: empty output must mean "no changes".
+    let run = |args: &[&str]| -> Result<(std::process::Output, Vec<String>)> {
+        let (mut cmd, filters) = git()?;
+        let out = cmd.args(args).output().context("git could not be started")?;
+        if !out.status.success() {
+            return Err(anyhow!("Worktree '{}' could not be compared: git {} failed: {}", safe_id, args[0], String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok((out, filters))
+    };
+    let (stat_out, _) = run(&["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--stat", "HEAD"])?;
+    let (diff_out, _) = run(&["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"])?;
+    let (status_out, filters) = run(&["status", "--porcelain", "--ignore-submodules=all"])?;
 
     let changed_files: Vec<String> = String::from_utf8_lossy(&status_out.stdout)
         .lines()
@@ -1194,16 +1228,81 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
     })
 }
 
-/// Cleanly remove an isolated worktree and its temporary branch.
-pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<()> {
+/// A branch TOOL meant to delete that is still there.
+#[derive(Debug, Clone)]
+pub struct KeptBranch {
+    pub branch: String,
+}
+
+impl KeptBranch {
+    pub fn note(&self) -> String {
+        format!(
+            "The branch {b} could not be deleted and is still there. To delete it, run `git branch -D {b}` in the repository.",
+            b = self.branch
+        )
+    }
+}
+
+/// A failed creation that also left its branch behind.
+#[derive(Debug)]
+pub struct FailedCreate {
+    pub why: String,
+    pub kept: KeptBranch,
+}
+
+impl std::fmt::Display for FailedCreate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. {}", self.why.trim_end_matches('.'), self.kept.note())
+    }
+}
+
+/// The commit a local branch points at; `None` when there is no such branch
+/// or it could not be read.
+fn branch_commit(repo_at: &GitAt, branch: &str) -> Option<String> {
+    let out = hardened_git(repo_at).ok()?.args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", branch)]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Delete `branch`; without `force` only if its commits are in HEAD, and it
+/// is otherwise kept on purpose. Returned when it should be gone and is not:
+/// git's exit code does not tell (a settings file it cannot write only warns).
+fn delete_branch(repo_at: &GitAt, branch: &str, force: bool) -> Option<KeptBranch> {
+    let commit = branch_commit(repo_at, branch)?;
+    let merged = || {
+        hardened_git(repo_at).ok().and_then(|mut c| c.args(["merge-base", "--is-ancestor", &commit, "HEAD"]).output().ok()).is_some_and(|o| o.status.success())
+    };
+    if !force && !merged() {
+        return None;
+    }
+    if let Ok(mut c) = hardened_git(repo_at) {
+        let _ = c.args(["branch", "-D", branch]).output();
+    }
+    branch_commit(repo_at, branch).map(|_| KeptBranch { branch: branch.to_string() })
+}
+
+/// Whether git's record `admin` is that of the worktree `id` in
+/// `.harness-worktrees`.
+fn records_worktree(admin: &Path, id: &str) -> bool {
+    std::fs::read_to_string(admin.join("gitdir"))
+        .is_ok_and(|t| t.trim_end_matches(['\n', '\r']).replace('\\', "/").ends_with(&format!("/.harness-worktrees/{}/.git", id)))
+}
+
+/// Cleanly remove an isolated worktree and its temporary branch. `task_id` is
+/// the worktree's exact name. The branch is returned when it could not be
+/// deleted.
+pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<Option<KeptBranch>> {
+    let unknown = || anyhow!("No TOOL worktree has the name '{}'. Nothing was removed.", task_id);
     let safe_id = sanitize_task_id(task_id)?;
+    if safe_id != task_id {
+        return Err(unknown());
+    }
     let wt_path = worktrees_root(repo_path).join(&safe_id);
     refuse_network(&wt_path)?;
     let repo_at = GitAt::repo(repo_path);
     let admin = repo_path.join(".git").join("worktrees").join(&safe_id);
     let present = std::fs::symlink_metadata(&wt_path).is_ok();
-    if !present && !admin.exists() {
-        return Err(anyhow!("Worktree '{}' not found", safe_id));
+    if (!present && !admin.exists()) || (admin.exists() && !records_worktree(&admin, &safe_id)) {
+        return Err(unknown());
     }
     if present && (is_link(&worktrees_root(repo_path)) || is_link(&wt_path)) {
         // A link put in place of the worktree: remove the link itself
@@ -1250,12 +1349,7 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<(
         return Err(anyhow!("git still lists worktree '{}' after pruning", safe_id));
     }
 
-    let branch = format!("harness/{}", safe_id);
-    let _ = hardened_git(&repo_at)?
-        .args(["branch", if force { "-D" } else { "-d" }, &branch])
-        .output();
-
-    Ok(())
+    Ok(delete_branch(&repo_at, &format!("harness/{}", safe_id), force))
 }
 
 /// OMP-inspired zero-fork in-process Rust code search that returns Hashline-anchored matches
@@ -1903,3 +1997,7 @@ mod diagnostics_tests;
 
 #[cfg(test)]
 mod git_guard_tests;
+
+#[cfg(test)]
+#[path = "followup_tests.rs"]
+mod followup_tests;
