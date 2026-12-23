@@ -12,6 +12,9 @@ interface Span {
   duration_ns: number | null;
   provider: string | null;
   model_asked: string | null;
+  model_served: string | null;
+  served_tracked: boolean;
+  decline_category: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
   ttft_ms: number | null;
@@ -25,6 +28,7 @@ interface Status {
   spans: number;
   max_spans: number;
   dropped: number;
+  declined: number;
 }
 
 interface Preview {
@@ -39,6 +43,7 @@ const STATUS: Record<string, string> = {
   ok: 'Finished',
   running: 'Still running',
   refused: 'Refused before anything was sent',
+  declined: 'The provider declined',
   failed: 'Failed',
   cancelled: 'Stopped',
   interrupted: 'Cut off by a restart',
@@ -48,6 +53,7 @@ const STATUS: Record<string, string> = {
 const REASONS: Record<string, string> = {
   refused_before_sending: 'a check refused it before it left',
   spend_refused: 'the spending limit refused it',
+  provider_declined: 'no other model was asked',
   engine_unreachable: 'the engine could not be reached',
   call_failed: 'the model did not return a reply',
   cancelled: 'it was stopped',
@@ -123,7 +129,13 @@ function TurnView({ spans, open }: { spans: Span[]; open: boolean }) {
         {total == null ? 'length not known' : ms(total)}
       </summary>
       <p>
-        {turn.provider ?? 'unknown provider'} · {turn.model_asked ?? 'model not reported'}
+        {turn.provider ?? 'unknown provider'} · asked for {turn.model_asked ?? 'a model whose name is not stored'}
+        {call?.served_tracked && (call.status === 'ok' || call.status === 'declined')
+          ? ` · answered by ${call.model_served ?? 'a model that was not reported'}`
+          : call?.model_served
+            ? ` · the reply named ${call.model_served}`
+            : ''}
+        {call?.decline_category ? ` · category: ${call.decline_category}` : ''}
         {why ? ` · ${why}` : ''}
       </p>
       {total != null && total > 0 && (
@@ -241,7 +253,8 @@ function Export({ sessionId }: { sessionId: string | null }) {
       <h4>Save a copy</h4>
       <p>
         A file in the OpenTelemetry (OTLP) JSON format. It is saved on this computer; TOOL sends it nowhere. It holds
-        times, counts, model names and chat ID numbers, and no messages.
+        times, counts, model names, chat ID numbers and, where a provider declined a request, its category. It holds no
+        messages.
       </p>
       <fieldset style={{ border: 0, padding: 0, display: 'flex', flexWrap: 'wrap', gap: 12 }} onChange={() => setPreview(null)}>
         <legend>What to include</legend>
@@ -330,6 +343,7 @@ function Panel({ sessionId }: { sessionId: string | null }) {
           <p>
             {n(status.spans)} timed steps kept (the newest {n(status.max_spans)}).
             {status.dropped > 0 ? ` ${n(status.dropped)} could not be recorded since TOOL started.` : ''}
+            {status.declined > 0 ? ` Declined by a provider: ${n(status.declined)} (not counted as errors).` : ''}
           </p>
         </>
       )}

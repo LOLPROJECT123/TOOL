@@ -75,6 +75,7 @@ fn arm_summary(arm: &str, trials: &[&Trial], paid: bool) -> Value {
         "graded": graded,
         "not_graded": count(trials, "not_graded"),
         "errors": count(trials, "error"),
+        "declined": count(trials, "declined"),
         "stopped": count(trials, "stopped"),
         "malformed": trials.iter().filter(|t| t.malformed).count(),
         "solve_rate": ratio(passed as f64, graded as f64),
@@ -138,7 +139,7 @@ fn task_cell(trials: &[&Trial]) -> Value {
 /// ended in an error counts as not passed.
 fn rate(trials: &[&Trial], errors_fail: bool) -> Option<f64> {
     let passed = count(trials, "passed");
-    let errors = if errors_fail { count(trials, "error") } else { 0 };
+    let errors = if errors_fail { count(trials, "error") + count(trials, "declined") } else { 0 };
     ratio(passed as f64, (passed + count(trials, "failed") + errors) as f64)
 }
 
@@ -192,6 +193,7 @@ type ByTask<'a> = BTreeMap<&'a str, [Vec<&'a Trial>; 2]>;
 fn comparison(by_task: &ByTask, trials_per_arm: u32, a: &[&Trial], b: &[&Trial]) -> Value {
     let errors = [count(a, "error"), count(b, "error")];
     let not_graded = [count(a, "not_graded"), count(b, "not_graded")];
+    let declined = [count(a, "declined"), count(b, "declined")];
     let main = paired(by_task, false);
     let n = main.n;
     // A task counts as passed in an arm when most graded trials passed.
@@ -200,14 +202,20 @@ fn comparison(by_task: &ByTask, trials_per_arm: u32, a: &[&Trial], b: &[&Trial])
     let pass_to_fail = rates.iter().filter(|(a, b)| *a > 0.5 && *b <= 0.5).count();
     let fail_to_pass = rates.iter().filter(|(a, b)| *a <= 0.5 && *b > 0.5).count();
     let total_errors = errors[0] + errors[1];
-    let errored = if total_errors > 0 {
+    let mut errored = if total_errors > 0 {
         format!(" {total_errors} trials ended in an error and are not part of this comparison.")
     } else {
         String::new()
     };
+    let total_declined = declined[0] + declined[1];
+    if total_declined > 0 {
+        errored.push_str(&format!(
+            " {total_declined} trials were declined by the provider and are not part of this comparison."
+        ));
+    }
     let mut out = json!({
         "tasks": n, "pass_to_fail": pass_to_fail, "fail_to_pass": fail_to_pass,
-        "errors": errors, "not_graded": not_graded,
+        "errors": errors, "not_graded": not_graded, "declined": declined,
     });
     if main.verdict == "too_few" {
         out["verdict"] = json!("too_few");
@@ -233,12 +241,12 @@ fn comparison(by_task: &ByTask, trials_per_arm: u32, a: &[&Trial], b: &[&Trial])
     };
     sentence.push_str(&errored);
     // Trials left out of one arm more than the other can make the difference.
-    let uneven = errors[0] != errors[1] || not_graded[0] != not_graded[1];
+    let uneven = errors[0] != errors[1] || not_graded[0] != not_graded[1] || declined[0] != declined[1];
     if uneven && verdict != "unclear" && paired(by_task, true).verdict != verdict {
         verdict = "unclear";
         sentence = format!(
-            "No clear difference between A and B ({size}): the result changes when trials that ended in an error are counted as failures (A {}, B {}).",
-            errors[0], errors[1]
+            "No clear difference between A and B ({size}): the result changes when trials that ended in an error or were declined are counted as failures (A {}, B {}).",
+            errors[0] + declined[0], errors[1] + declined[1]
         );
     }
     for (key, value) in [

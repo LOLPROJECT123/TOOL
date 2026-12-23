@@ -8,13 +8,14 @@ stays in the local database. Nothing is sent anywhere.
 
 One span for each chat turn, one for its model call, and one when older
 messages were tucked away to make room. A span holds: ids and parent, start,
-length, status, provider, model asked, model served (only if different), input,
+length, status, provider, model asked, model served (as the provider reported it; empty if it reported none), input,
 output and cache-read token counts as the provider reported them, time to the
 first visible text and how it was obtained (empty when there was no text, and
 for the built-in engine), a reason from a fixed list, retry count, TOOL
 version, privacy class, and whether the request left this computer. That is
 "yes" only when a reply came back from another computer, "no" when nothing was
-sent or the model is on this computer, and "not known" otherwise.
+sent or the model is on this computer, and "not known" otherwise. A refusal's
+category is kept; its explanation and any partial reply are not.
 
 It never holds prompts, replies, reasoning, titles, notes, tool arguments or
 output, file paths, addresses, account names, keys or error text, other than
@@ -31,7 +32,9 @@ count is empty for Claude.
 ## Status and refusals
 
 `ok`, `refused` (nothing was sent), `failed`, `cancelled` (Stop),
-`interrupted` (the gateway stopped first; no length is known) and `running`. A
+`declined` (the provider refused the request; reason `provider_declined`,
+counted apart from errors), `interrupted` (the gateway stopped first; no length
+is known) and `running`. A
 span still running after the 15-minute run limit is shown as `end_not_recorded`.
 A reply that could not be saved is `failed`; an engine that does not answer is
 `failed` with `engine_unreachable`.

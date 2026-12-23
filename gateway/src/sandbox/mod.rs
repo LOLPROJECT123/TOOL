@@ -1,4 +1,5 @@
 pub mod device_probe;
+pub mod git_guard;
 pub mod lifecycle;
 
 use crate::db::{ApprovalOutcome, Database};
@@ -463,7 +464,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
     if e.old_string.is_empty() {
         return effect_err("error", "old_string is empty; nothing was changed.".into());
     }
-    let target = match resolve_confined_path(workspace_dir, &e.path) {
+    let target = match git_guard::resolve_for_write(workspace_dir, &e.path) {
         Ok(t) => t,
         Err(r) => return effect_err("blocked_confinement", r),
     };
@@ -486,7 +487,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
     } else {
         src.replacen(e.old_string.as_str(), &e.new_string, 1)
     };
-    match std::fs::write(&target, updated) {
+    match git_guard::write_file(&target, updated.as_bytes()) {
         Ok(()) => (
             "executed".into(),
             Some(0),
@@ -494,6 +495,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             String::new(),
             format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
         ),
+        Err(e @ git_guard::NotWritten::Linked) => effect_err("blocked_confinement", e.to_string()),
         Err(err) => effect_err("error", format!("Failed to write file: {}", err)),
     }
 }
@@ -2769,17 +2771,23 @@ async fn perform_effect(
     if req.tool_name == "file_write" {
         // Format: "<path>\n<content>" or "<path> <content>"
         let (raw_path, content) = split_file_write(&req.command);
-        match resolve_confined_path(workspace_dir, raw_path) {
+        match git_guard::resolve_for_write(workspace_dir, raw_path) {
             Ok(target) => {
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let (status, exit_code, stderr, reason) = match std::fs::write(&target, content) {
+                let (status, exit_code, stderr, reason) = match git_guard::write_file(&target, content.as_bytes()) {
                     Ok(()) => (
                         "executed".to_string(),
                         Some(0),
                         String::new(),
                         format!("Wrote confined workspace file under tier {:?}.", tier_info.tier),
+                    ),
+                    Err(e @ git_guard::NotWritten::Linked) => (
+                        "blocked_confinement".to_string(),
+                        None,
+                        e.to_string(),
+                        e.to_string(),
                     ),
                     Err(e) => (
                         "error".to_string(),
