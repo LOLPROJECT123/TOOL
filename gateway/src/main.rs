@@ -104,6 +104,8 @@ async fn main() -> anyhow::Result<()> {
     // Before any tool can run: undo sandbox permissions left by a previous
     // gateway process that did not shut down cleanly.
     sandbox::init_sandbox_cleanup(&cfg.data_dir);
+    // Copies of the device checker left by a gateway that was killed.
+    sandbox::device_probe::remove_leftovers_in_background();
     let db = Database::open(&cfg.db_path)?;
     // Chat runs live in memory (#55); a row still `running` is from a
     // gateway that stopped mid-reply.
