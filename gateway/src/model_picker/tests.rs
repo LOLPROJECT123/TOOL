@@ -45,6 +45,9 @@ fn entry(provider: &str, model: &str, dest: Destination) -> Entry {
         paid: dest == Destination::Internet,
         price: None,
         not_for_chat: None,
+        refusals_removed: None,
+        suggested_ctx: None,
+        basis: None,
     }
 }
 
@@ -216,7 +219,7 @@ fn measured_code_tests_count_only_with_enough_runs() {
 // ---------- fit ----------
 
 fn hw(ram: f64, gpu: Option<f64>) -> Hardware {
-    Hardware { free_ram_gb: ram, free_gpu_gb: gpu, gpu_reading_reliable: true, cards: gpu.is_some() as usize }
+    Hardware { free_ram_gb: ram, free_gpu_gb: gpu, gpu_reading_reliable: true, cards: gpu.is_some() as usize, unified: false, kept_free_gb: None }
 }
 
 #[test]
@@ -317,6 +320,7 @@ fn closed() -> Engines {
         probe_timeout: PATIENT,
         detail_deadline: PATIENT,
         build_client: gather::probe_client,
+        free_ram_gb: gather::free_ram_gb,
     }
 }
 
@@ -529,6 +533,8 @@ async fn agents_helpers_and_phones_get_403() {
             ("POST", "/model-picker/unload", json!({"provider": "ollama", "model_id": "m"})),
             ("POST", "/model-picker/cancel", json!({"engine": "ollama"})),
             ("PUT", "/model-picker/predictive", json!({"on": true})),
+            ("GET", "/model-picker/predictive", json!({})),
+            ("GET", "/model-picker/starting-model", json!({})),
         ] {
             let (status, _) = call(&s, closed(), who.clone(), method, uri, body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{} {}", method, uri);
@@ -667,7 +673,7 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let run = running(Some(&host)).expect("ready");
-    assert_eq!((run.model_id.as_str(), run.context, run.ready), ("tiny-q4.gguf", Some(4096), true));
+    assert_eq!((run.model_id.as_str(), run.ready), ("tiny-q4.gguf", true));
     assert_eq!(run.model_file, model_id_of(&path));
     let key = crate::engine_host::key_for(&reqwest::Url::parse(&run.base_url).unwrap()).expect("our server");
     assert!(!serde_json::to_string(&run).unwrap().contains(&key));
@@ -675,6 +681,7 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     let got = gather::gather(&s, &engines, 8192).await;
     let ours: Vec<_> = got.entries.iter().filter(|e| e.name.starts_with("tiny-q4")).collect();
     assert_eq!(ours.len(), 1, "one entry, not a file and a server");
+    assert_eq!(ours[0].loaded_ctx, Field::of(Source::Reported, Some(4096)), "what the server says");
     assert_eq!((ours[0].provider.as_str(), ours[0].model_id.as_str()), ("llamacpp", "tiny-q4.gguf"));
     assert_eq!(ours[0].endpoint.as_deref(), Some(run.base_url.as_str()));
     assert!(!serde_json::to_string(&got.entries).unwrap().contains(&key));
@@ -881,7 +888,7 @@ fn report(source: &str, cards: &[(f64, f64)]) -> crate::detect::SystemDiscoveryR
 
 #[test]
 fn a_doubtful_graphics_reading_never_says_too_large() {
-    let h = gather::hardware(&report("windows-cim", &[(4.0, 4.0)]));
+    let h = gather::hardware(&report("windows-cim", &[(4.0, 4.0)]), 16.0);
     assert!(!h.gpu_reading_reliable);
     let mut shaky = hw(2.0, Some(4.0));
     shaky.gpu_reading_reliable = false;
@@ -889,11 +896,11 @@ fn a_doubtful_graphics_reading_never_says_too_large() {
     assert_eq!(fit(&shaky, Some(40.0), None, 0.0, 8192, false).badge, Badge::Unknown);
 
     // Unreadable is not 0 GB.
-    let h = gather::hardware(&report("amd-sysfs", &[(0.0, 0.0)]));
+    let h = gather::hardware(&report("amd-sysfs", &[(0.0, 0.0)]), 16.0);
     assert_eq!((h.free_gpu_gb, h.gpu_reading_reliable), (None, false));
 
     // Two cards: the freer one, not the sum, and it is said.
-    let h = gather::hardware(&report("nvidia-smi", &[(8.0, 6.0), (8.0, 7.0)]));
+    let h = gather::hardware(&report("nvidia-smi", &[(8.0, 6.0), (8.0, 7.0)]), 16.0);
     assert_eq!((h.free_gpu_gb, h.cards), (Some(7.0), 2));
     let f = fit(&hw(16.0, Some(7.0)), Some(4.0), Some(1.0), 0.0, 8192, false);
     assert!(!f.reason.contains("graphics cards"));
@@ -1369,6 +1376,10 @@ struct Fake {
     local_shows: Option<usize>,
     shows: usize,
     size: u64,
+    /// The context `/api/ps` reports for a loaded model.
+    loaded_context: Option<u64>,
+    /// `general.finetune` in `/api/show`.
+    finetune: Option<&'static str>,
 }
 
 impl Fake {
@@ -1446,12 +1457,13 @@ fn answer(fake: &Mutex<Fake>, request: &str) -> Option<(&'static str, String)> {
             return ok(json!({"remote_host": "https://example.com", "remote_model": "x"}));
         }
         ok(json!({"model_info":{"llama.block_count":1,"llama.attention.head_count":1,"llama.embedding_length":8,
-                  "llama.context_length":4096},"capabilities":["completion"]}))
+                  "llama.context_length":4096,"general.finetune":f.finetune},"capabilities":["completion"]}))
     } else if request.starts_with("GET /api/ps") && f.mode != "nops" {
         let models: Vec<_> = f
             .loaded
             .iter()
-            .map(|n| json!({"name": n, "size": 2147483648u64, "size_vram": 1073741824u64, "expires_at": "2030-01-01T00:00:00Z"}))
+            .map(|n| json!({"name": n, "size": 2147483648u64, "size_vram": 1073741824u64, "expires_at": "2030-01-01T00:00:00Z",
+                            "context_length": f.loaded_context}))
             .collect();
         ok(json!({ "models": models }))
     } else if request.starts_with("POST /api/generate") {
@@ -1813,6 +1825,12 @@ struct Llama {
 
 /// Two model files and a stand-in llama-server; `record_two` records the second.
 fn llama(record_two: bool) -> Llama {
+    let plain = crate::model_integrity::scanner::build_test_gguf(Some("{{ x }}"), &[]);
+    llama_with(record_two, &plain, &plain)
+}
+
+/// `llama` with these two files.
+fn llama_with(record_two: bool, first: &[u8], second: &[u8]) -> Llama {
     use crate::engine_host::{Host, HostConfig};
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
@@ -1824,8 +1842,9 @@ fn llama(record_two: bool) -> Llama {
     std::fs::write(bin.join("mode"), "ok").unwrap();
     let models = dir.path().join("models");
     std::fs::create_dir_all(&models).unwrap();
-    let one = gguf(&models, "one-q4.gguf", "{{ x }}");
-    let two = gguf(&models, "two-q4.gguf", "{{ x }}");
+    let (one, two) = (models.join("one-q4.gguf"), models.join("two-q4.gguf"));
+    std::fs::write(&one, first).unwrap();
+    std::fs::write(&two, second).unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let s = state(&data, discovery(&[&one, &two], &[]));
@@ -2109,4 +2128,515 @@ fn agent(s: &AppState) -> Principal {
     )
     .unwrap();
     principal::resolve(&s.db, ROOT, &token).unwrap()
+}
+
+// ---------- memory split, context size ----------
+
+#[test]
+fn the_parts_of_the_split_add_up_to_the_free_memory() {
+    let mut h = hw(10.0, Some(8.0));
+    h.kept_free_gb = Some(1.5);
+    let sum = fit(&h, Some(4.0), Some(1.0), 0.5, 8192, false).sum.unwrap();
+    assert_eq!((sum.free_gb, sum.kept_free_gb, sum.left_gb), (18.0, Some(1.5), Some(10.35)));
+    let parts = sum.weights_gb.unwrap() + sum.context_gb.unwrap() + sum.extra_gb + 1.5 + 10.35;
+    assert!((parts - sum.free_gb).abs() < 0.001, "{sum:?}");
+    // Short of memory is shown as short, not as zero.
+    assert_eq!(fit(&h, Some(20.0), Some(1.0), 0.0, 8192, false).sum.unwrap().left_gb, Some(-5.15));
+    // Nothing is made up: a loaded model, a doubtful reading or a missing number.
+    assert_eq!(fit(&h, Some(4.0), Some(1.0), 0.0, 8192, true).sum.unwrap().left_gb, None);
+    assert_eq!(fit(&h, Some(4.0), None, 0.0, 8192, false).sum.unwrap().left_gb, None);
+    h.gpu_reading_reliable = false;
+    assert_eq!(fit(&h, Some(4.0), Some(1.0), 0.0, 8192, false).sum.unwrap().left_gb, None);
+}
+
+#[test]
+fn a_shared_memory_pool_is_counted_once() {
+    let with = |unified_memory: bool, cards: &[bool]| {
+        let mut v = serde_json::to_value(report("test", &vec![(12.0, 6.0); cards.len()])).unwrap();
+        for (card, unified) in v["gpus"]["value"].as_array_mut().unwrap().iter_mut().zip(cards) {
+            card["unified"] = json!(unified);
+        }
+        v["memory"]["value"]["unified_memory"] = json!(unified_memory);
+        v["memory"]["value"]["usable_for_models_gb"] = json!(6.5);
+        gather::hardware(&serde_json::from_value(v).unwrap(), 16.0)
+    };
+    // The scan marks the memory or every graphics processor as shared.
+    for h in [with(true, &[true]), with(true, &[false]), with(false, &[true])] {
+        assert_eq!((h.unified, h.free_gpu_gb, h.cards, h.kept_free_gb), (true, None, 0, Some(1.5)), "{h:?}");
+        let sum = fit(&h, Some(1.0), Some(1.0), 0.0, 8192, false).sum.unwrap();
+        assert_eq!((sum.shared_pool, sum.free_gb), (true, h.free_ram_gb));
+    }
+    // A shared one beside a separate card leaves the card's own memory counted.
+    let h = with(false, &[true, false]);
+    assert_eq!((h.unified, h.free_gpu_gb, h.cards), (false, Some(6.0), 1));
+}
+
+/// 1 GB of context memory for every 8K tokens.
+fn gigabyte_per_8k() -> Arch {
+    Arch { layers: Some(32), kv_heads: Some(8), key_length: Some(128), ..Default::default() }
+}
+
+#[test]
+fn the_suggested_context_is_the_largest_that_is_allowed_and_fits() {
+    let suggest = |ram, limit| gather::suggest_context(&hw(ram, None), Some(2.0), &gigabyte_per_8k(), 0.0, limit, false);
+    // 2 GB model, 0.65 GB engine memory: 8K needs 3.65, 16K 4.65, 32K 6.65, 64K 10.65.
+    for (ram, want) in [
+        (10.65, Some(65536)),
+        (10.64, Some(32768)),
+        (6.65, Some(32768)),
+        (6.64, Some(16384)),
+        (4.65, Some(16384)),
+        (4.64, Some(8192)),
+        (3.65, Some(8192)),
+        (3.64, None),
+    ] {
+        assert_eq!(suggest(ram, Some(131072)).tokens, want, "{ram}");
+    }
+    assert_eq!(suggest(64.0, Some(32768)).tokens, Some(32768));
+    assert_eq!(suggest(64.0, Some(32767)).tokens, Some(16384));
+    assert!(suggest(64.0, Some(32768)).reason.starts_with("32K is the largest"));
+    let not_known = |s: Suggestion| assert!(s.tokens.is_none() && s.reason.starts_with("Not known"), "{s:?}");
+    not_known(suggest(3.0, Some(131072)));
+    not_known(suggest(64.0, Some(4096)));
+    not_known(suggest(64.0, None));
+    let h = hw(64.0, None);
+    not_known(gather::suggest_context(&h, None, &gigabyte_per_8k(), 0.0, Some(32768), false));
+    not_known(gather::suggest_context(&h, Some(2.0), &Arch::default(), 0.0, Some(32768), false));
+    not_known(gather::suggest_context(&h, Some(2.0), &gigabyte_per_8k(), 0.0, Some(32768), true));
+}
+
+#[tokio::test]
+async fn a_smaller_loaded_context_than_the_chat_needs_is_said() {
+    let mut e = local("m");
+    e.loaded_ctx = Field::of(Source::Reported, Some(4096));
+    let said = context_short(&e, 9000).unwrap();
+    assert!(said.contains("4096") && said.contains("9000") && said.contains("does not change"), "{said}");
+    assert_eq!(context_short(&e, 4096), None);
+    e.loaded_ctx = Field::unknown();
+    assert_eq!(context_short(&e, 9000), None);
+
+    let (_d, s) = plain();
+    let (engines, fake) = loader("ok").await;
+    fake.lock().unwrap().loaded = vec!["tiny:1b".into()];
+    fake.lock().unwrap().loaded_context = Some(4096);
+    let (_, v) = call(&s, engines, owner(&s), "POST", "/model-picker", json!({"context_needed": 9000})).await;
+    let of = |name: &str| v["entries"].as_array().unwrap().iter().find(|e| e["model_id"] == name).unwrap().clone();
+    let said = of("tiny:1b")["context_short"].as_str().unwrap().to_string();
+    assert!(said.starts_with("Ollama") && said.contains("4096") && said.contains("9000"), "{said}");
+    assert!(of("other:1b")["context_short"].is_null());
+}
+
+// ---------- models changed to refuse less ----------
+
+#[test]
+fn the_class_is_recognised_by_whole_words_only() {
+    for name in [
+        "llama3.2-abliterated:3b",
+        "someone/qwen3-abliterate",
+        "Model-Abliteration-Q4.gguf",
+        "mistral_uncensored_v2",
+        "UNCENSORED2",
+        "m-abliteratedv3",
+        "decensored-7b",
+        "gemma-refusal-removed",
+        "gemma_refusals_removed",
+        "x-norefusal",
+        "x No Refusals",
+        "QwenAbliterated",
+        "Llama3Uncensored",
+        "abliteratedQ4",
+        "Qwen3-8B-abliterated-v2.1",
+        "abliterated_i1-GGUF",
+        "un-censored",
+        "UnCensored-7b",
+        "refusal-free",
+        "DeCensored",
+        "Llama-3-8B-DeCensored-GGUF",
+    ] {
+        assert!(gather::says_refusals_removed(name), "{name}");
+    }
+    for name in [
+        "obliterated-7b",
+        "unabliterated",
+        "uncensorednet",
+        "censored-model",
+        "refusal-study",
+        "removed-duplicates",
+        "llama3.2:3b",
+        "Mixtral-8x7B",
+        "gemma-3n-E4B-it",
+        "Llama-Guard-3",
+        "refusal-classifier",
+        "refusal-freeze",
+        "",
+    ] {
+        assert!(!gather::says_refusals_removed(name), "{name}");
+    }
+}
+
+/// A GGUF header of strings, one string list and 32-bit numbers.
+fn header(strings: &[(&str, &str)], tags: &[&str], numbers: &[(&str, u32)]) -> Vec<u8> {
+    let text = |b: &mut Vec<u8>, s: &str| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    };
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(((strings.len() + numbers.len() + usize::from(!tags.is_empty())) as u64).to_le_bytes());
+    for (key, value) in strings {
+        text(&mut b, key);
+        b.extend(8u32.to_le_bytes());
+        text(&mut b, value);
+    }
+    if !tags.is_empty() {
+        text(&mut b, "general.tags");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend((tags.len() as u64).to_le_bytes());
+        tags.iter().for_each(|t| text(&mut b, t));
+    }
+    for (key, value) in numbers {
+        text(&mut b, key);
+        b.extend(4u32.to_le_bytes());
+        b.extend(value.to_le_bytes());
+    }
+    b
+}
+
+#[test]
+fn the_class_is_read_from_the_file_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |strings: &[(&str, &str)], tags: &[&str]| {
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, header(strings, tags, &[("llama.context_length", 4096)])).unwrap();
+        let arch = gather::read_arch(&path).unwrap();
+        assert_eq!(arch.ctx, Some(4096), "the rest of the header is still read");
+        arch.refusals_removed
+    };
+    assert!(read(&[("general.name", "Qwen 3 Abliterated")], &[]));
+    assert!(read(&[("general.finetune", "uncensored")], &[]));
+    assert!(read(&[("general.basename", "x-decensored")], &[]));
+    assert!(read(&[], &["chat", "abliterated"]));
+    assert!(!read(&[("general.name", "Obliterated")], &["chat"]));
+    assert!(!read(&[("general.description", "This model is not uncensored.")], &[]));
+}
+
+#[tokio::test]
+async fn a_changed_model_is_only_used_when_the_owner_chooses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let by_name = gguf(dir.path(), "m-abliterated-q4.gguf", "{{ x }}");
+    let by_header = dir.path().join("plain-q4.gguf");
+    std::fs::write(&by_header, header(&[("general.finetune", "uncensored")], &[], &[])).unwrap();
+    // A folder's name is not the model's name.
+    let folder = dir.path().join("uncensored");
+    std::fs::create_dir(&folder).unwrap();
+    let plain = gguf(&folder, "other-q4.gguf", "{{ x }}");
+    let s = state(dir.path(), discovery(&[&by_name, &by_header, &plain], &[]));
+    let (_, v) = call(&s, closed(), owner(&s), "POST", "/model-picker", json!({})).await;
+    let class = |p: &Path| {
+        v["entries"].as_array().unwrap().iter().find(|e| e["model_id"] == p.to_str().unwrap()).unwrap()["refusals_removed"].clone()
+    };
+    assert_eq!((class(&by_name), class(&by_header), class(&plain)), (json!("name"), json!("header"), json!(null)), "{v}");
+
+    let mut changed = local("m-abliterated");
+    changed.refusals_removed = Some("name");
+    let mut weak = local("weak");
+    weak.fit.badge = Badge::Unknown;
+    weak.tok_per_sec = Field::of(Source::Measured, Some(1.0));
+    let c = pick(&[changed.clone(), weak], "api_ok", false, None, Some(&key(&changed)));
+    assert_eq!(c.pick.as_ref().unwrap().model_id, "weak");
+    assert!(c.runners_up.iter().any(|r| r.why_not == NOT_ON_ITS_OWN), "{c:?}");
+    // Not even as the current model, when nothing else is left.
+    let c = pick(&[changed.clone()], "api_ok", false, None, Some(&key(&changed)));
+    assert_eq!((c.status, c.pick), ("none", None));
+    // By hand it works like any other model.
+    let c = pick(&[changed.clone()], "api_ok", false, Some(&key(&changed)), None);
+    assert_eq!(c.status, "pinned");
+    assert!(changed.file_check.is_none() && !changed.blocked());
+}
+
+#[tokio::test]
+async fn a_changed_model_is_not_loaded_while_typing_but_loads_when_asked() {
+    let (_d, s) = plain();
+    let (engines, fake) = loader("ok").await;
+    fake.lock().unwrap().finetune = Some("abliterated");
+    let loads = Loads::new(engines.clone(), quick());
+    via(&s, &loads, "PUT", "/model-picker/predictive", json!({"on": true})).await;
+    let refused = loads.predict(&s, "owner".into(), "ollama", "tiny:1b").await.unwrap_err();
+    assert!(refused.contains("only loaded when you ask"), "{refused}");
+    assert_eq!(fake.lock().unwrap().generates().len(), 0);
+    let used = json!({"provider": "ollama", "model_id": "tiny:1b"});
+    let (status, v) = call(&s, engines, owner(&s), "POST", "/model-picker/use", used).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = ollama(&s, &loads, "load", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    settled(&s, &loads, "ollama").await;
+    assert_eq!(fake.lock().unwrap().generates().len(), 1);
+}
+
+// ---------- leftovers ----------
+
+#[tokio::test]
+async fn turning_typing_loads_off_while_tool_looks_sends_nothing() {
+    let (_d, s) = plain();
+    let (engines, fake) = loader("ok").await;
+    let held = Arc::new(tokio::sync::Notify::new());
+    fake.lock().unwrap().hold_show = Some(held.clone());
+    let loads = Loads::new(engines, quick());
+    via(&s, &loads, "PUT", "/model-picker/predictive", json!({"on": true})).await;
+    let (l, st) = (loads.clone(), s.clone());
+    let typing = tokio::spawn(async move { l.predict(&st, "owner".into(), "ollama", "tiny:1b").await });
+    let until = std::time::Instant::now() + PATIENT;
+    while fake.lock().unwrap().shows == 0 {
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    via(&s, &loads, "PUT", "/model-picker/predictive", json!({"on": false})).await;
+    held.notify_one();
+    assert_eq!(typing.await.unwrap(), Err("Loading while you type is off."));
+    settled(&s, &loads, "ollama").await;
+    assert_eq!(fake.lock().unwrap().generates().len(), 0);
+}
+
+#[test]
+fn a_waiting_caller_reads_when_the_first_one_ran_out_of_time() {
+    use std::time::Duration;
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    runtime.block_on(async {
+        // The only thread for reads is taken, so the first read cannot start in time.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || held.recv());
+        let reads = Arc::new(gather::Reads::new(8));
+        let call = |deadline: Duration| {
+            let reads = reads.clone();
+            tokio::spawn(async move { gather::look_at(&reads, [("p".to_string(), false)].into(), deadline, |_, _| 1).await })
+        };
+        let first = call(Duration::from_millis(50));
+        let second = call(PATIENT);
+        assert!(first.await.unwrap().is_empty());
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        assert_eq!(second.await.unwrap().get("p"), Some(&1));
+    });
+}
+
+#[tokio::test]
+async fn the_starting_message_goes_when_the_server_is_ready_or_stopped() {
+    let l = Llama::serving_one(true).await;
+    let (_, v) = via(&l.s, &l.loads, "GET", "/model-picker/loads", json!({})).await;
+    assert!(v["llamacpp"]["last"].is_null(), "{v}");
+    l.host.stop(&l.s.db, "owner").await;
+    let (_, v) = via(&l.s, &l.loads, "GET", "/model-picker/loads", json!({})).await;
+    assert!(v["llamacpp"]["last"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn the_server_starts_with_the_suggested_or_the_chosen_context() {
+    let shape = |layers: u32, heads: u32, dim: u32| {
+        let numbers = [
+            ("llama.block_count", layers),
+            ("llama.attention.head_count", heads),
+            ("llama.attention.key_length", dim),
+            ("llama.context_length", 32768),
+        ];
+        header(&[], &[], &numbers)
+    };
+    // The first needs almost nothing for its context, the second 1 GB for
+    // every 8K tokens.
+    let mut l = llama_with(true, &shape(1, 1, 8), &shape(32, 8, 128));
+    // 8 GB free, whatever this computer has.
+    l.loads = Loads::new(Engines { free_ram_gb: || 8.0, ..l.loads.engines.clone() }, quick());
+    let host = l.host.clone();
+    let context = || async { host.status().await.run.and_then(|r| r.settings.context) };
+
+    let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", file(&l.one)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    l.ready("one-q4.gguf").await;
+    assert_eq!(context().await, Some(32768), "the suggested size: the model's own limit");
+
+    let mut body = l.replace();
+    body["context"] = json!(100);
+    assert_eq!(via(&l.s, &l.loads, "POST", "/model-picker/load", body.clone()).await.0, StatusCode::BAD_REQUEST);
+    // 128 GB of context memory: asked a second time, and nothing is stopped.
+    body["context"] = json!(1_048_576);
+    let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", body.clone()).await;
+    assert_eq!((status, v["needs"].as_str()), (StatusCode::CONFLICT, Some("confirm_too_large")), "{v}");
+    assert_eq!(context().await, Some(32768));
+    body["confirm_too_large"] = json!(true);
+    let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    l.ready("two-q4.gguf").await;
+    assert_eq!(context().await, Some(1_048_576), "the owner's choice");
+    l.host.stop(&l.s.db, "owner").await;
+}
+
+// ---------- the model a new chat starts with ----------
+
+#[tokio::test]
+async fn a_new_chat_never_starts_with_a_changed_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let by_name = gguf(dir.path(), "a-abliterated.gguf", "{{ x }}");
+    let by_header = dir.path().join("b-plain.gguf");
+    std::fs::write(&by_header, header(&[("general.finetune", "uncensored")], &[], &[])).unwrap();
+    let plain = gguf(dir.path(), "c-plain.gguf", "{{ x }}");
+    let ask = |files: Vec<std::path::PathBuf>, engines: Engines| async move {
+        let data = tempfile::tempdir().unwrap();
+        let files: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
+        // A cloud key is configured: it changes nothing here.
+        let s = state(data.path(), discovery(&files, &["gemini"]));
+        call(&s, engines, owner(&s), "GET", "/model-picker/starting-model", json!({})).await
+    };
+    let (status, v) = ask(vec![by_name.clone(), by_header.clone(), plain.clone()], closed()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["model"]["model_id"], plain.to_str().unwrap(), "{v}");
+    // The order is the scan's.
+    let (_, v) = ask(vec![plain.clone(), by_name.clone()], closed()).await;
+    assert_eq!(v["model"]["model_id"], plain.to_str().unwrap(), "{v}");
+    // Only changed models: said so, and nothing is put in their place.
+    let (_, v) = ask(vec![by_name, by_header], closed()).await;
+    assert_eq!(v, json!({"local_models": true, "model": null, "changed_only": true}));
+    let (_, v) = ask(vec![], closed()).await;
+    assert_eq!(v, json!({"local_models": false, "model": null, "changed_only": false}));
+    // No time to read the header: an error, not the unchecked first entry.
+    let (status, v) = ask(vec![plain], Engines { file_deadline: std::time::Duration::ZERO, ..closed() }).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(v["model"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn ollamas_header_counts_for_the_starting_model_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut found = discovery(&[], &[]);
+    found["local_models"] = json!([{"id": "t", "name": "tiny:1b", "source_runtime": "ollama", "format": "GGUF", "quant": "",
+        "size_gb": 1.0, "est_params_b": 1.0, "path_or_ref": "tiny:1b", "license_hint": "", "endpoint": "http://127.0.0.1:11434/v1"}]);
+    let s = state(dir.path(), found);
+    let (engines, fake) = loader("ok").await;
+    let get = |engines: Engines| call(&s, engines, owner(&s), "GET", "/model-picker/starting-model", json!({}));
+    let (_, v) = get(engines.clone()).await;
+    assert_eq!(v["model"], json!({"source_runtime": "ollama", "model_id": "tiny:1b"}), "{v}");
+    fake.lock().unwrap().finetune = Some("abliterated");
+    let (_, v) = get(engines.clone()).await;
+    assert_eq!(v, json!({"local_models": true, "model": null, "changed_only": true}));
+    assert!(fake.lock().unwrap().generates().is_empty(), "nothing is loaded");
+    let (status, v) = get(closed()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+}
+
+#[tokio::test]
+async fn a_file_that_was_not_read_through_is_not_the_starting_model() {
+    let dir = tempfile::tempdir().unwrap();
+    // A value of an unknown type ends the reading before the name.
+    let mut half = header(&[], &[], &[]);
+    half[16..24].copy_from_slice(&2u64.to_le_bytes());
+    for (key, kind, value) in [("a.b", 99u32, &b""[..]), ("general.finetune", 8, b"uncensored")] {
+        half.extend((key.len() as u64).to_le_bytes());
+        half.extend(key.as_bytes());
+        half.extend(kind.to_le_bytes());
+        if kind == 8 {
+            half.extend((value.len() as u64).to_le_bytes());
+        }
+        half.extend(value);
+    }
+    for (name, bytes) in [("half.gguf", half), ("other.gguf", b"XXXX".to_vec())] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let s = state(data.path(), discovery(&[&file], &[]));
+        let (status, v) = call(&s, closed(), owner(&s), "GET", "/model-picker/starting-model", json!({})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}: {v}");
+        assert!(v["model"].is_null(), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_ollama_runs_elsewhere_is_not_the_starting_model() {
+    let found = |name: &str| {
+        let mut found = discovery(&[], &[]);
+        found["local_models"] = json!([{"id": name, "name": name, "source_runtime": "ollama", "format": "GGUF", "quant": "",
+            "size_gb": 1.0, "est_params_b": 1.0, "path_or_ref": name, "license_hint": "", "endpoint": "http://127.0.0.1:11434/v1"}]);
+        found
+    };
+    let elsewhere = json!({"local_models": true, "model": null, "changed_only": false});
+    for (name, show, status) in [
+        ("big:120b-cloud", json!({"model_info": {}}), StatusCode::OK),
+        ("copy:1b", json!({"remote_host": "https://example.com", "remote_model": "x"}), StatusCode::OK),
+        ("odd:1b", json!([]), StatusCode::SERVICE_UNAVAILABLE),
+        ("empty:1b", json!({}), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), found(name));
+        let engines = fake_ollama_with(json!({"models": []}), Some(show)).await;
+        let (got, v) = call(&s, engines, owner(&s), "GET", "/model-picker/starting-model", json!({})).await;
+        assert_eq!(got, status, "{name}: {v}");
+        if status == StatusCode::OK {
+            assert_eq!(v, elsewhere, "{name}");
+        } else {
+            assert!(v["model"].is_null(), "{name}: {v}");
+        }
+    }
+}
+
+#[test]
+fn a_long_list_of_tags_or_a_long_name_is_read_within_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |mut bytes: Vec<u8>, extra: &[u8]| {
+        bytes.extend(extra);
+        let path = dir.path().join("h.gguf");
+        std::fs::write(&path, bytes).unwrap();
+        gather::read_arch(&path).unwrap()
+    };
+    // A list of bytes under the tags key is stepped over in one go: the key
+    // after it is still read.
+    let mut bytes = header(&[], &[], &[]);
+    bytes[16..24].copy_from_slice(&2u64.to_le_bytes());
+    let mut list = (12u64).to_le_bytes().to_vec();
+    list.extend(b"general.tags");
+    list.extend(9u32.to_le_bytes());
+    list.extend(0u32.to_le_bytes());
+    list.extend((8u64 << 20).to_le_bytes());
+    list.extend(vec![0u8; 8 << 20]);
+    let after = header(&[], &[], &[("llama.context_length", 4096)]);
+    list.extend(&after[24..]);
+    assert_eq!(read(bytes, &list).ctx, Some(4096));
+
+    // The start of a long name counts, and what follows it is still read.
+    let long = format!("abliterated {}", "a".repeat(600));
+    let arch = read(header(&[("general.name", &long)], &[], &[("llama.context_length", 4096)]), &[]);
+    assert_eq!((arch.refusals_removed, arch.ctx), (true, Some(4096)));
+}
+
+#[test]
+fn a_size_that_would_also_be_short_of_memory_is_not_suggested() {
+    let mut h = hw(10.65, None);
+    h.kept_free_gb = Some(1.5);
+    let suggested = gather::suggest_context(&h, Some(2.0), &gigabyte_per_8k(), 0.0, Some(131072), false);
+    assert_eq!(suggested.tokens, Some(32768));
+    let left = fit(&h, Some(2.0), gigabyte_per_8k().context_gb(32768, "f16"), 0.0, 32768, false).sum.unwrap().left_gb;
+    assert!(left.unwrap() >= 0.0, "{left:?}");
+}
+
+#[tokio::test]
+async fn the_context_of_tools_server_is_what_it_reports_not_what_was_asked() {
+    let numbers =
+        [("llama.block_count", 1), ("llama.attention.head_count", 1), ("llama.attention.key_length", 8), ("llama.context_length", 32768)];
+    let shape = header(&[], &[], &numbers);
+    let l = llama_with(true, &shape, &shape);
+    let mut body = file(&l.one);
+    body["context"] = json!(131072);
+    let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    l.ready("one-q4.gguf").await;
+    let engines = Engines { host: Some(l.host.clone()), ..closed() };
+    let (_, v) = call(&l.s, engines, owner(&l.s), "POST", "/model-picker", json!({"context_needed": 60000})).await;
+    let e = v["entries"].as_array().unwrap().iter().find(|e| e["hosted"] == true).unwrap();
+    // The stand-in server reports 4096.
+    assert_eq!(e["loaded_ctx"], json!({"value": 4096, "source": "reported"}), "{v}");
+    assert!(e["context_short"].as_str().unwrap().contains("4096"), "{v}");
+    // No time to answer: the list still comes, and the size is unknown.
+    let engines = Engines { host: Some(l.host.clone()), probe_timeout: std::time::Duration::ZERO, ..closed() };
+    let (_, v) = call(&l.s, engines, owner(&l.s), "POST", "/model-picker", json!({})).await;
+    let e = v["entries"].as_array().unwrap().iter().find(|e| e["hosted"] == true).unwrap();
+    assert_eq!(e["loaded_ctx"]["value"], serde_json::Value::Null, "{v}");
+    l.host.stop(&l.s.db, "owner").await;
 }

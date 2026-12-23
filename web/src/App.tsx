@@ -137,6 +137,10 @@ export default function App() {
   const [showPicker, setShowPicker] = useState(false);
   const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('api_ok');
   const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
+  // Set once the owner uses the privacy level or the lock: loading leaves them alone then.
+  const privacyTouched = useRef(false);
+  const chosenNow = useRef(chosen);
+  chosenNow.current = chosen;
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
   const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
   const [sending, setSending] = useState(false);
@@ -171,6 +175,7 @@ export default function App() {
   }, []);
 
   const updatePrivacyPolicy = async (next: 'local_only' | 'api_ok') => {
+    privacyTouched.current = true;
     setChatError(null);
     try {
       const res = await fetch('/api/settings/local-only', {
@@ -200,6 +205,11 @@ export default function App() {
   };
 
   const loadInitial = async () => {
+    // The built-in and Local Only until more is known, also if the gateway
+    // cannot be asked. A model chosen by hand meanwhile stays.
+    const waiting: Selected = { provider: 'local_builtin', model_id: 'qwen3-4b-local' };
+    setChosen((now) => (now === chosen ? waiting : now));
+    setPrivacyClass('local_only');
     try {
       const [discRes, profRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
         fetch('/api/discovery'),
@@ -222,20 +232,37 @@ export default function App() {
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
-        if (d.local_models && d.local_models.length > 0) {
-          const m = d.local_models[0];
-          setChosen({ provider: chatProvider(m.source_runtime), model_id: m.path_or_ref || m.name });
-          setPrivacyClass('local_only');
-        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'gemini' && p.configured)) {
-          setChosen({ provider: 'gemini', model_id: 'gemini-3.5-flash-lite' });
-          setPrivacyClass('api_ok');
-        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'openrouter' && p.configured)) {
-          setChosen({ provider: 'openrouter', model_id: 'openai/gpt-4.1-mini' });
-          setPrivacyClass('api_ok');
-        } else {
-          setChosen({ provider: 'local_builtin', model_id: 'qwen3-4b-local' });
-          setPrivacyClass('local_only');
-        }
+        void (async () => {
+          try {
+            const res = await fetch('/api/model-picker/starting-model', { signal: AbortSignal.timeout(10000) });
+            if (!res.ok) return;
+            const start = await res.json();
+            const first = (provider: string, model_id: string) =>
+              setChosen((now) => (now === waiting ? { provider, model_id } : now));
+            const has = (name: string) => d.api_providers?.some((p) => p.provider === name && p.configured);
+            if (start.model) {
+              first(chatProvider(start.model.source_runtime), start.model.model_id);
+            } else if (start.changed_only) {
+              setChatError('The models on this computer were changed so they refuse less. Choose one yourself to use it.');
+            } else if (start.local_models === false && !d.local_models?.length && !gatewayLocked) {
+              // A paid model may start only where there is none on this computer.
+              const paid: Selected | null = has('gemini')
+                ? { provider: 'gemini', model_id: 'gemini-3.5-flash-lite' }
+                : has('openrouter')
+                  ? { provider: 'openrouter', model_id: 'openai/gpt-4.1-mini' }
+                  : null;
+              if (!paid) return;
+              // The lock may have been turned on since it was read.
+              const lock = await fetch('/api/settings/local-only', { signal: AbortSignal.timeout(10000) });
+              if (!lock.ok || (await lock.json())?.enabled !== false) return;
+              if (chosenNow.current !== waiting) return;
+              first(paid.provider, paid.model_id);
+              if (!privacyTouched.current) setPrivacyClass('api_ok');
+            }
+          } catch {
+            // The built-in stays.
+          }
+        })();
       }
       if (profRes.ok) {
         const p = await profRes.json();
@@ -1020,7 +1047,7 @@ export default function App() {
         </nav>
         <label className="local-only-toggle">
           <span><strong>Local Only</strong><small>Block paid API calls · free local path</small></span>
-          <input type="checkbox" checked={privacyClass==='local_only'} onChange={(e)=>setPrivacyClass(e.target.checked?'local_only':'api_ok')} aria-label="Local Only mode" />
+          <input type="checkbox" checked={privacyClass==='local_only'} onChange={(e)=>{privacyTouched.current=true;setPrivacyClass(e.target.checked?'local_only':'api_ok');}} aria-label="Local Only mode" />
         </label>
 
         <div className="section-label">Recent</div>
