@@ -19,7 +19,7 @@ mod tests;
 
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
-use crate::providers::{ChatMessage, GenerationRequest, GenerationResponse};
+use crate::providers::{ChatMessage, Declined, GenerationRequest, GenerationResponse};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -199,6 +199,22 @@ async fn destination_handler(_: OwnerOnly, body: Result<Json<WhereReq>, JsonReje
     Json(json!({ "leaves": leaves }))
 }
 
+/// The provider declined. The call is already settled; its usage figures are
+/// kept and no reply is. The sentence can quote the chat, so it is only
+/// returned to the page, never logged or stored.
+fn declined(state: &AppState, model_id: &str, d: &Declined) -> Refusal {
+    // The row's own model name is the answer's text; the one asked for is kept.
+    let row = crate::db::UsageRecord { model_id: model_id.into(), ..d.usage_record(LABEL) };
+    if let Err(e) = state.db.record_usage(&row) {
+        tracing::warn!(error = %e, "temporary chat: usage not recorded");
+    }
+    let mut error = d.message();
+    if let Some(category) = &d.category {
+        error.push_str(&format!(" Category: {category}."));
+    }
+    Refusal { status: StatusCode::UNPROCESSABLE_ENTITY, kind: "provider_declined", error, sent: true }
+}
+
 /// What to say when the request went out and no answer came of it.
 fn no_answer(e: &anyhow::Error, local: bool) -> String {
     let timed_out = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_timeout()));
@@ -258,6 +274,9 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
         )
         .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "The audit log could not be written, so nothing was sent."))?;
     let mut resp = crate::providers::generate_completion(&gen, &permit, &state.vault, true, 0.0).await.map_err(|e| {
+        if let Some(d) = e.downcast_ref::<Declined>() {
+            return declined(state, &gen.model_id, d);
+        }
         let sent = permit.was_sent();
         // Not sent: a refusal by this gateway, in its own words.
         let error = if sent { no_answer(&e, crate::providers::is_local_engine(&gen.provider)) } else { e.to_string() };
@@ -277,6 +296,7 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
     Ok(json!({
         "text": text,
         "cut": cut,
+        "cut_off": m.cut_off,
         "provider": resp.provider_used,
         "model": resp.model_used,
         "residency": m.residency,
