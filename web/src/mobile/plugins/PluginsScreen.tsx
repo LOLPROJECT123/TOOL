@@ -6,12 +6,14 @@ import { ICONS } from '../shell/iconPaths';
 import {
   adapterStatus,
   canApproveVersion,
+  canAutoOpenImported,
   filterByQuery,
   formatBudget,
   formatNumber,
   formatRank,
   formatTokens,
   isCurrentDetailRequest,
+  needsFullLayoutHint,
   originLabel,
   parseAdapters,
   parseImportResult,
@@ -21,8 +23,10 @@ import {
   parseSkillPacks,
   parseSkillVersionDetail,
   pickActiveVersion,
+  pickCardDisplayVersion,
   pickPendingVersion,
   pickRecommendedActivateVersion,
+  pluralize,
   shortHash,
   skillPackStatus,
   statusLabel,
@@ -85,8 +89,10 @@ export default function PluginsScreen() {
   const [detailNotice, setDetailNotice] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  // Track the open version and latest request sequence so late answers never swap or reopen sheets.
+  // Track open sheets and latest detail request sequence so late answers never swap or reopen sheets.
   const openVersionRef = useRef<string | null>(null);
+  const lockOpenRef = useRef(false);
+  const importOpenRef = useRef(false);
   const detailSeqRef = useRef(0);
 
   const [lockOpen, setLockOpen] = useState(false);
@@ -247,13 +253,15 @@ export default function PluginsScreen() {
     };
   }, []);
 
-  const openVersionDetail = useCallback(async (versionId: string) => {
+  const openVersionDetail = useCallback(async (versionId: string, opts?: { preserveNotice?: boolean }) => {
     const seq = ++detailSeqRef.current;
     openVersionRef.current = versionId;
     setDetailVersionId(versionId);
     setDetail(null);
     setDetailError(null);
-    setDetailNotice(null);
+    if (!opts?.preserveNotice) {
+      setDetailNotice(null);
+    }
     setDetailLoading(true);
     try {
       const raw = await getJson<unknown>(
@@ -299,17 +307,18 @@ export default function PluginsScreen() {
     else void loadTools();
   };
 
-  const reportError = (msg: string, inDetail: boolean) => {
-    if (inDetail && openVersionRef.current !== null) {
+  const reportError = (msg: string, targetVersionId: string | null, packName: string) => {
+    if (targetVersionId !== null && openVersionRef.current === targetVersionId) {
       setDetailError(msg);
     } else {
-      setActionError(msg);
+      setActionError(`${packName}: ${msg}`);
     }
   };
 
   const runActivate = async (name: string, versionId: string, versionNo: number | null, fromDetail: boolean) => {
+    const targetVersionId = fromDetail ? versionId : null;
     setBusyKey(`activate:${name}:${versionId}`);
-    if (fromDetail) {
+    if (fromDetail && openVersionRef.current === versionId) {
       setDetailError(null);
       setDetailNotice(null);
     } else {
@@ -331,19 +340,19 @@ export default function PluginsScreen() {
       }
       await loadSkills();
       if (openVersionRef.current === versionId) {
-        await openVersionDetail(versionId);
+        await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
-      reportError(messageOf(e, 'Could not use this skill pack version.'), fromDetail);
+      reportError(messageOf(e, 'Could not use this skill pack version.'), targetVersionId, name);
     } finally {
       setBusyKey(null);
     }
   };
 
   const runDisable = async (name: string, fromDetail: boolean) => {
-    const requestedVersionId = openVersionRef.current;
+    const requestedVersionId = fromDetail ? openVersionRef.current : null;
     setBusyKey(`disable:${name}`);
-    if (fromDetail) {
+    if (fromDetail && requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
       setDetailError(null);
       setDetailNotice(null);
     } else {
@@ -357,17 +366,17 @@ export default function PluginsScreen() {
         postJson({}),
       );
       const msg = `Disabled "${name}" in every chat.`;
-      if (fromDetail && requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
+      if (requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
         setDetailNotice(msg);
       } else {
         setActionNotice(msg);
       }
       await loadSkills();
       if (requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
-        await openVersionDetail(requestedVersionId);
+        await openVersionDetail(requestedVersionId, { preserveNotice: true });
       }
     } catch (e) {
-      reportError(messageOf(e, 'Could not disable skill pack.'), fromDetail);
+      reportError(messageOf(e, 'Could not disable skill pack.'), requestedVersionId, name);
     } finally {
       setBusyKey(null);
     }
@@ -400,24 +409,31 @@ export default function PluginsScreen() {
       }
       await loadSkills();
       if (openVersionRef.current === version.id) {
-        await openVersionDetail(version.id);
+        await openVersionDetail(version.id, { preserveNotice: true });
       }
     } catch (e) {
-      if (openVersionRef.current === version.id) {
-        setDetailError(messageOf(e, `Could not ${decision} skill pack.`));
-      } else {
-        setActionError(messageOf(e, `Could not ${decision} skill pack.`));
-      }
+      reportError(messageOf(e, `Could not ${decision} skill pack.`), version.id, version.name);
     } finally {
       setBusyKey(null);
     }
   };
 
   const openLockCheck = () => {
+    lockOpenRef.current = true;
     setLockOpen(true);
     setLockError(null);
     setLockResult(null);
     setLockText('');
+  };
+
+  const closeLockCheck = () => {
+    lockOpenRef.current = false;
+    setLockOpen(false);
+  };
+
+  const closeImport = () => {
+    importOpenRef.current = false;
+    setImportOpen(false);
   };
 
   const loadCurrentLockfile = async () => {
@@ -498,7 +514,10 @@ export default function PluginsScreen() {
       if (parsed.value.earlier_rejected) {
         setEarlierRejectedIds((prev) => ({ ...prev, [parsed.value.version_id]: true }));
       }
-      setImportOpen(false);
+      if (importOpenRef.current) {
+        importOpenRef.current = false;
+        setImportOpen(false);
+      }
       setImportForm(EMPTY_IMPORT_FORM);
       setActionNotice(
         parsed.value.existing
@@ -506,7 +525,9 @@ export default function PluginsScreen() {
           : `Imported "${parsed.value.name}" waiting for review. Read it before approving.`,
       );
       await loadSkills();
-      await openVersionDetail(parsed.value.version_id);
+      if (canAutoOpenImported(openVersionRef.current, lockOpenRef.current)) {
+        await openVersionDetail(parsed.value.version_id);
+      }
     } catch (err) {
       setImportError(messageOf(err, 'Could not import skill pack.'));
     } finally {
@@ -579,6 +600,7 @@ export default function PluginsScreen() {
                 type="button"
                 className="m-pill m-strong"
                 onClick={() => {
+                  importOpenRef.current = true;
                   setImportError(null);
                   setImportOpen(true);
                 }}
@@ -619,7 +641,7 @@ export default function PluginsScreen() {
           </p>
           {skillsUnreadable > 0 && (
             <p className="m-problem" role="alert">
-              {skillsUnreadable} unreadable skill pack or version entry could not be shown.
+              {pluralize(skillsUnreadable, 'skill pack or version entry', 'skill pack or version entries')} could not be read and could not be shown.
             </p>
           )}
           {skillsLoading ? (
@@ -643,7 +665,7 @@ export default function PluginsScreen() {
                 const activeVersion = pickActiveVersion(pack);
                 const pendingVersion = pickPendingVersion(pack);
                 const recommendedActivate = pickRecommendedActivateVersion(pack);
-                const latest = pack.versions[0];
+                const displayVersion = pickCardDisplayVersion(pack);
                 const badgeClass =
                   status === 'active'
                     ? 'pl-badge pl-badge-ok'
@@ -652,7 +674,8 @@ export default function PluginsScreen() {
                       : status === 'blocked'
                         ? 'pl-badge pl-badge-bad'
                         : 'pl-badge';
-                const activeDesc = activeVersion?.description ?? latest?.description ?? '';
+                const cardDesc = displayVersion?.description ?? '';
+                const cardLicense = displayVersion?.license ?? '';
                 const useLabel =
                   recommendedActivate && recommendedActivate.version_no !== null
                     ? `Use version ${recommendedActivate.version_no}`
@@ -675,10 +698,10 @@ export default function PluginsScreen() {
                           : 'A new version is waiting for you.'}
                       </p>
                     )}
-                    {activeDesc && <p className="pl-card-desc">{activeDesc}</p>}
+                    {cardDesc && <p className="pl-card-desc">{cardDesc}</p>}
                     <div className="pl-meta">
                       <span>{formatTokens(pack.approx_tokens)}</span>
-                      {latest?.license && <span>License: {latest.license}</span>}
+                      {cardLicense && <span>License: {cardLicense}</span>}
                       {pack.eval_status && <span>{pack.eval_status}</span>}
                     </div>
                     <div className="pl-card-actions">
@@ -777,7 +800,7 @@ export default function PluginsScreen() {
           </p>
           {adaptersUnreadable > 0 && (
             <p className="m-problem" role="alert">
-              {adaptersUnreadable} adapter record had missing or unreadable fields.
+              {pluralize(adaptersUnreadable, 'adapter record', 'adapter records')} had missing or unreadable fields.
             </p>
           )}
           {adaptersLoading ? (
@@ -788,7 +811,11 @@ export default function PluginsScreen() {
             </p>
           ) : filteredAdapters.length === 0 ? (
             <div className="pl-empty">
-              {query.trim() ? 'No adapters match your search.' : 'No LoRA adapters registered.'}
+              {query.trim()
+                ? 'No adapters match your search.'
+                : adaptersUnreadable > 0
+                  ? 'No readable adapter records could be shown.'
+                  : 'No LoRA adapters registered.'}
             </div>
           ) : (
             <ul className="pl-list">
@@ -807,6 +834,11 @@ export default function PluginsScreen() {
                       <span className={badgeClass}>{st.label}</span>
                     </div>
                     {adapter.problem && <p className="m-problem">{adapter.problem}</p>}
+                    {needsFullLayoutHint(adapter.problem) && (
+                      <p className="pl-note">
+                        Open the full layout under More to manage or re-check this adapter.
+                      </p>
+                    )}
                     <div className="pl-meta">
                       <span>Rank: {formatNumber(adapter.declared_rank)}</span>
                       <span>Detected rank: {formatRank(adapter.detected_rank)}</span>
@@ -840,7 +872,7 @@ export default function PluginsScreen() {
           </p>
           {toolsUnreadable > 0 && (
             <p className="m-problem" role="alert">
-              {toolsUnreadable} unreadable agent description entry could not be shown.
+              {pluralize(toolsUnreadable, 'agent description entry', 'agent description entries')} could not be read and could not be shown.
             </p>
           )}
           {toolsLoading ? (
@@ -957,9 +989,10 @@ export default function PluginsScreen() {
                   </div>
                 </div>
 
-                {(detail.changes.added.length > 0 ||
-                  detail.changes.removed.length > 0 ||
-                  detail.changes.changed.length > 0) && (
+                {detail.changes.against_version_id &&
+                  (detail.changes.added.length > 0 ||
+                    detail.changes.removed.length > 0 ||
+                    detail.changes.changed.length > 0) && (
                   <div className="pl-sheet-section">
                     <h3>Changes against the version in use</h3>
                     {detail.changes.added.length > 0 && (
@@ -1102,7 +1135,7 @@ export default function PluginsScreen() {
       )}
 
       {lockOpen && (
-        <Sheet title="Lockfile check" onClose={() => setLockOpen(false)}>
+        <Sheet title="Lockfile check" onClose={closeLockCheck}>
           <div className="m-scroll">
             <div className="pl-form">
               <p className="pl-notice">
@@ -1164,7 +1197,7 @@ export default function PluginsScreen() {
       )}
 
       {importOpen && (
-        <Sheet title="Import skill pack" onClose={() => setImportOpen(false)}>
+        <Sheet title="Import skill pack" onClose={closeImport}>
           <div className="m-scroll">
             <form className="pl-form" onSubmit={(e) => void submitImport(e)}>
               <p className="pl-notice">

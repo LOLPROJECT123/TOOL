@@ -371,6 +371,10 @@ export function isCurrentDetailRequest(
   return requestSeq === activeSeq && openVersionId !== null && requestVersionId === openVersionId;
 }
 
+export function canAutoOpenImported(openVersionId: string | null, lockOpen: boolean): boolean {
+  return openVersionId === null && !lockOpen;
+}
+
 export function parseLockfile(raw: unknown): ParseResult<Lockfile> {
   if (!isRecord(raw) || raw.lockfile_version !== 1 || !Array.isArray(raw.skills)) {
     return { ok: false, error: 'Could not read the lockfile (expected lockfile_version 1).' };
@@ -553,12 +557,26 @@ export function pickActiveVersion(pack: SkillPack): SkillVersionSummary | null {
 }
 
 export function pickPendingVersion(pack: SkillPack): SkillVersionSummary | null {
-  return pack.versions.find((v) => v.state === 'candidate') ?? null;
+  return pack.versions.find((v) => v.state === 'candidate' && v.blocked !== true) ?? null;
 }
 
 export function pickRecommendedActivateVersion(pack: SkillPack): SkillVersionSummary | null {
   if (pack.active_version_id) return null;
   return pack.versions.find((v) => v.state === 'approved' && v.blocked === false) ?? null;
+}
+
+/** Single coherent version for card description and license: active -> recommended -> newest. */
+export function pickCardDisplayVersion(pack: SkillPack): SkillVersionSummary | null {
+  return pickActiveVersion(pack) ?? pickRecommendedActivateVersion(pack) ?? pack.versions[0] ?? null;
+}
+
+export function pluralize(count: number, singular: string, plural: string): string {
+  return count === 1 ? `1 ${singular}` : `${count} ${plural}`;
+}
+
+export function needsFullLayoutHint(problem: string | null): boolean {
+  if (!problem) return false;
+  return /re-?check|remove it/i.test(problem);
 }
 
 export function skillPackStatus(pack: SkillPack): SkillPackStatus {

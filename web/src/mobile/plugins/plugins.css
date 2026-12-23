@@ -288,13 +288,16 @@
 
 .pl-file-summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.25rem 0.5rem;
   padding: 0.5rem 0.625rem;
   border-radius: 0.75rem;
   background: var(--bg-surface-subtle);
   cursor: pointer;
   font-family: var(--font-mono);
   font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }

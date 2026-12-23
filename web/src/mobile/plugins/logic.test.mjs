@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   adapterStatus,
   canApproveVersion,
+  canAutoOpenImported,
   filterByQuery,
   formatBudget,
   formatNumber,
   formatRank,
   formatTokens,
   isCurrentDetailRequest,
+  needsFullLayoutHint,
   originLabel,
   parseAdapters,
   parseImportResult,
@@ -18,8 +20,10 @@ import {
   parseSkillPacks,
   parseSkillVersionDetail,
   pickActiveVersion,
+  pickCardDisplayVersion,
   pickPendingVersion,
   pickRecommendedActivateVersion,
+  pluralize,
   shortHash,
   skillPackStatus,
   updateImportField,
@@ -120,6 +124,21 @@ describe('parseSkillPacks', () => {
     };
     assert.equal(pickRecommendedActivateVersion(pack)?.id, 'v1');
     assert.equal(pickRecommendedActivateVersion(pack)?.version_no, 1);
+    assert.equal(pickCardDisplayVersion(pack)?.id, 'v1');
+  });
+
+  it('does not treat a blocked candidate as waiting for the user', () => {
+    const pack = {
+      name: 'blocked-pack',
+      active_version_id: null,
+      approx_tokens: null,
+      eval_status: null,
+      versions: [
+        { id: 'v2', version_no: 2, state: 'candidate', blocked: true, block_count: 1, warn_count: 0, description: 'Bad', commit: '', license: 'MIT', created_at: '' },
+      ],
+    };
+    assert.equal(pickPendingVersion(pack), null);
+    assert.equal(pickCardDisplayVersion(pack)?.id, 'v2');
   });
 
   it('rejects malformed payload without returning zero counts', () => {
@@ -185,12 +204,18 @@ describe('parseSkillVersionDetail and canApproveVersion', () => {
   });
 });
 
-describe('isCurrentDetailRequest', () => {
+describe('isCurrentDetailRequest and canAutoOpenImported', () => {
   it('accepts only the latest request for the still-open version', () => {
     assert.equal(isCurrentDetailRequest(3, 3, 'v2', 'v2'), true);
     assert.equal(isCurrentDetailRequest(2, 3, 'v2', 'v2'), false);
     assert.equal(isCurrentDetailRequest(3, 3, 'v1', 'v2'), false);
     assert.equal(isCurrentDetailRequest(3, 3, 'v2', null), false);
+  });
+
+  it('only auto-opens an imported pack when no other sheet is open', () => {
+    assert.equal(canAutoOpenImported(null, false), true);
+    assert.equal(canAutoOpenImported('v1', false), false);
+    assert.equal(canAutoOpenImported(null, true), false);
   });
 });
 
@@ -210,13 +235,22 @@ describe('parseAdapters and adapterStatus', () => {
         },
         {
           row_id: 2,
-          name: 'missing-fields',
+          name: 'missing-problem-field',
+          damaged: false,
+          blocked: false,
         },
         {
           row_id: 3,
+          name: 'has-problem',
+          damaged: false,
+          blocked: false,
+          problem: 'File changed on disk. Press Re-check.',
+        },
+        {
+          row_id: 4,
           damaged: true,
           blocked: true,
-          problem: 'This record is damaged.',
+          problem: 'This record is damaged. Remove it.',
         },
       ],
     });
@@ -224,8 +258,11 @@ describe('parseAdapters and adapterStatus', () => {
     assert.equal(ok.value.unreadableCount, 1);
     assert.equal(adapterStatus(ok.value.adapters[0]).label, 'No problem found');
     assert.equal(adapterStatus(ok.value.adapters[1]).label, 'Unknown');
-    assert.equal(ok.value.adapters[2].name, 'Unnamed record');
-    assert.equal(adapterStatus(ok.value.adapters[2]).label, 'Damaged');
+    assert.equal(adapterStatus(ok.value.adapters[2]).label, 'Needs attention');
+    assert.equal(needsFullLayoutHint(ok.value.adapters[2].problem), true);
+    assert.equal(ok.value.adapters[3].name, 'Unnamed record');
+    assert.equal(adapterStatus(ok.value.adapters[3]).label, 'Damaged');
+    assert.equal(needsFullLayoutHint(ok.value.adapters[3].problem), true);
     assert.equal(formatRank(ok.value.adapters[1].detected_rank), 'Not detected');
     assert.equal(formatNumber(ok.value.adapters[1].declared_rank), 'Unreadable');
     assert.equal(parseAdapters({ adapters: 123 }).ok, false);
@@ -324,12 +361,15 @@ describe('updateImportField and validateImportForm', () => {
       repo_path: 'local-skills',
       commit: 'A'.repeat(40),
       path: '',
-      own_work: true,
+      own_work: false,
       expected_content_sha256: 'b'.repeat(64),
     });
     assert.equal(topFolder.ok, true);
     assert.equal(topFolder.value.path, '');
     assert.equal(topFolder.value.commit, 'a'.repeat(40));
+    assert.equal(topFolder.value.own_work, false);
+    assert.equal(pluralize(1, 'entry', 'entries'), '1 entry');
+    assert.equal(pluralize(2, 'entry', 'entries'), '2 entries');
 
     assert.equal(
       validateImportForm({ repo_path: '', commit: 'a'.repeat(40), path: 'x', own_work: false, expected_content_sha256: '' }).ok,
