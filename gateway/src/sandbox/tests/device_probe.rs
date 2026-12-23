@@ -5,6 +5,7 @@ use super::*;
 use crate::principal::{AgentPrincipal, Cap, DevicePrincipal, OwnerPrincipal, Principal};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
@@ -215,7 +216,6 @@ async fn agents_helpers_and_phones_are_refused() {
 mod windows {
     use super::*;
     use crate::sandbox::{run_isolated, SandboxMode, SandboxTier};
-    use std::path::Path;
 
     /// A real launch in the AppContainer. CI gives it the two devices, so
     /// this says nothing about stock Windows Server.
@@ -229,8 +229,10 @@ mod windows {
         let devices = report.devices.expect("a result");
         assert!(
             !matches!(devices.nul, DeviceState::CouldNotCheck { code: None }),
-            "the check's child gave no answer: {devices:?}"
+            "the check's child gave no answer: {devices:?}; launch: {}",
+            TEST_LAUNCH.with(|t| t.borrow().clone())
         );
+        println!("DEVICE_CHECK_LAUNCH {}", TEST_LAUNCH.with(|t| t.borrow().clone()));
         if crate::sandbox::sandbox_required_for_test() {
             assert_eq!(devices, WORKS);
         }
@@ -281,4 +283,252 @@ mod windows {
             assert!(ran_confined(&r), "{program}: {r:?}");
         }
     }
+}
+
+/// A check folder as the gateway leaves it: the name, and the checker.
+fn leftover(temp: &Path) -> std::path::PathBuf {
+    let dir = temp.join(new_folder_name());
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join(CHECKER), b"x").unwrap();
+    dir
+}
+
+/// A time at which everything made just now is old.
+fn later() -> SystemTime {
+    SystemTime::now() + LEFTOVER_AGE + Duration::from_secs(60)
+}
+
+#[test]
+fn old_leftovers_are_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let full = leftover(temp.path());
+    let empty = temp.path().join(new_folder_name());
+    std::fs::create_dir(&empty).unwrap();
+    assert_eq!(remove_leftovers(temp.path(), later()), 2);
+    assert!(!full.exists() && !empty.exists());
+}
+
+#[test]
+fn a_new_folder_is_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = leftover(temp.path());
+    assert_eq!(remove_leftovers(temp.path(), SystemTime::now()), 0);
+    assert!(dir.join(CHECKER).exists());
+}
+
+#[test]
+fn only_the_exact_name_directly_in_the_folder_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let others = [
+        "other".to_string(),
+        format!("{FOLDER_PREFIX}{}", &id[1..]),
+        format!("{FOLDER_PREFIX}{id}0"),
+        format!("{FOLDER_PREFIX}{}g", &id[1..]),
+        format!("{FOLDER_PREFIX}{id}.old"),
+        format!("x{FOLDER_PREFIX}{id}"),
+    ];
+    for name in &others {
+        std::fs::create_dir(temp.path().join(name)).unwrap();
+        std::fs::write(temp.path().join(name).join(CHECKER), b"x").unwrap();
+    }
+    let deeper = leftover(&temp.path().join(&others[0]));
+    let a_file = temp.path().join(new_folder_name());
+    std::fs::write(&a_file, b"x").unwrap();
+    assert_eq!(remove_leftovers(temp.path(), later()), 0);
+    for name in &others {
+        assert!(temp.path().join(name).join(CHECKER).exists(), "{name}");
+    }
+    assert!(deeper.join(CHECKER).exists() && a_file.exists());
+}
+
+#[test]
+fn a_folder_with_anything_else_in_it_is_left_whole() {
+    let temp = tempfile::tempdir().unwrap();
+    let extra = leftover(temp.path());
+    std::fs::write(extra.join("notes.txt"), b"x").unwrap();
+    let nested = temp.path().join(new_folder_name());
+    std::fs::create_dir_all(nested.join(CHECKER)).unwrap();
+    assert_eq!(remove_leftovers(temp.path(), later()), 0);
+    assert!(extra.join(CHECKER).exists() && extra.join("notes.txt").exists());
+    assert!(nested.join(CHECKER).is_dir());
+}
+
+#[test]
+fn a_link_or_junction_is_left_and_not_followed() {
+    let temp = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = leftover(elsewhere.path());
+    let link = temp.path().join(new_folder_name());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // A junction needs no special right.
+    #[cfg(target_os = "windows")]
+    assert!(std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&link, &target])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(remove_leftovers(temp.path(), later()), 0);
+    assert!(target.join(CHECKER).exists(), "the link was followed");
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "the link was removed");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_file_in_use_is_left() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = leftover(temp.path());
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(CHECKER)).unwrap();
+    assert_eq!(remove_leftovers(temp.path(), later()), 0);
+    assert!(dir.join(CHECKER).exists());
+    drop(held);
+    assert_eq!(remove_leftovers(temp.path(), later()), 1);
+}
+
+fn new_gate() -> &'static Gate {
+    Box::leak(Box::new(Gate::new()))
+}
+
+fn is_stopped(r: Option<Result<LaunchOutput, String>>) -> bool {
+    matches!(r, Some(Ok(o)) if o.cancelled && o.exit_code.is_none())
+}
+
+/// A launcher that answers when the test says so.
+fn held_launch(
+    answer: &str,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<Arc<AtomicBool>>,
+    impl FnOnce(Arc<AtomicBool>) -> std::pin::Pin<Box<dyn Future<Output = Result<LaunchOutput, String>> + Send>>,
+) {
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let answer = out(answer);
+    let launch = move |cancel| {
+        let _ = started.send(cancel);
+        Box::pin(async move {
+            let _ = released.await;
+            Ok(answer)
+        }) as std::pin::Pin<Box<dyn Future<Output = Result<LaunchOutput, String>> + Send>>
+    };
+    (release, has_started, launch)
+}
+
+/// The outer limit only makes a missing Stop fail instead of hang.
+async fn soon<T>(f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), f).await.expect("did not end")
+}
+
+#[tokio::test]
+async fn a_stop_during_the_first_check_ends_the_wait_and_keeps_the_check() {
+    let gate = new_gate();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (release, started, launch) = held_launch(&lines("ok", "ok", "ok"));
+    let flag = cancel.clone();
+    let first = tokio::spawn(async move { gate.before_run("git", &flag, DEADLINE, launch).await });
+    let check_kill = soon(started).await.unwrap();
+    // Another command waits for the same check.
+    let second = tokio::spawn(async move {
+        gate.before_run("git", &AtomicBool::new(false), DEADLINE, |_| async { Err("a second check".to_string()) }).await
+    });
+    cancel.store(true, Ordering::SeqCst);
+    assert!(is_stopped(soon(first).await.unwrap()));
+    assert!(!check_kill.load(Ordering::SeqCst), "the Stop ended the check");
+    assert_eq!(gate.last(), None, "a Stop was stored as an answer");
+    release.send(()).unwrap();
+    assert!(soon(second).await.unwrap().is_none());
+    assert_eq!(gate.last(), Some(WORKS));
+}
+
+#[tokio::test]
+async fn nothing_starts_after_a_stop() {
+    let t = Duration::from_secs(5);
+    let stopped = AtomicBool::new(true);
+    let gate = new_gate();
+    // Programs that need no check, and git before a check.
+    for program in ["python", "git"] {
+        assert!(is_stopped(gate.before_run(program, &stopped, t, |_| async { Err("no".to_string()) }).await), "{program}");
+    }
+    assert_eq!(gate.last(), None);
+    // The Stop arrives with a "works" answer, and with a "denied" one.
+    for answer in [lines("ok", "ok", "ok"), lines("err 5", "err 5", "ok")] {
+        let gate = new_gate();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let got = gate.before_run("git", &cancel, t, move |_| async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(out(&answer))
+        });
+        assert!(is_stopped(got.await));
+    }
+    // Without a Stop, a refusal is still a refusal.
+    let gate = new_gate();
+    let answer = lines("err 5", "err 5", "ok");
+    let got = gate.before_run("git", &AtomicBool::new(false), t, move |_| async move { Ok(out(&answer)) }).await;
+    assert!(matches!(got, Some(Err(why)) if why.contains("Check again")));
+}
+
+/// Stop through the real background routes while the first check is still
+/// running.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn a_background_command_stopped_during_the_check_ends_as_stopped() {
+    use crate::sandbox::lifecycle::{spawn, BgProcessManager, BgSpawnBody, BgState, Viewer};
+    if !crate::sandbox::real_sandbox_or_skip("a_background_command_stopped_during_the_check_ends_as_stopped") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir(&ws).unwrap();
+    let db = crate::db::Database::open(&dir.path().join("harness.db")).unwrap();
+    let session = db.create_session("bg", "local_only", "m", "ollama", "balanced", "plain", "llamacpp_local").unwrap().id;
+    let mgr = BgProcessManager::new();
+    let owner = Principal::Owner(OwnerPrincipal { session_id: None });
+    let body = |approval: Option<&str>| -> BgSpawnBody {
+        serde_json::from_value(serde_json::json!({
+            "session_id": session, "argv": ["git", "--version"], "sandbox_mode": "workspace_write",
+            "approval_id": approval,
+        }))
+        .unwrap()
+    };
+    let (_, asked) = spawn(&mgr, &db, dir.path(), &ws, &owner, body(None)).await;
+    let approval = asked["approval"]["id"].as_str().unwrap_or_else(|| panic!("{asked}")).to_string();
+    let code = db.list_approvals().unwrap()[0]["code"].as_str().unwrap().to_string();
+    db.decide_approval(&code, "approved", "owner", None).unwrap();
+
+    // The first check is running and does not answer yet.
+    let gate = new_gate();
+    let (release, started, launch) = held_launch(&lines("ok", "ok", "ok"));
+    let first = tokio::spawn(async move { gate.check(false, DEADLINE, launch).await });
+    soon(started).await.unwrap();
+    TEST_GATE.set(Some(gate));
+
+    let (status, v) = spawn(&mgr, &db, dir.path(), &ws, &owner, body(Some(&approval))).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    let id = v["command"]["id"].as_str().unwrap().to_string();
+    let everyone = Viewer::Owner { session: None };
+    mgr.stop(&id, &everyone).expect("running");
+    let view = soon(async {
+        loop {
+            let view = mgr.list_for(&everyone).into_iter().find(|c| c.id == id).unwrap();
+            if view.finished_at.is_some() {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    TEST_GATE.set(None);
+    assert_eq!(view.state, BgState::Stopped, "{}", view.reason);
+    assert_eq!(view.exit_code, None);
+    assert!(view.stdout.is_empty(), "{}", view.stdout);
+    let audit = db.list_audit_log().unwrap();
+    assert!(audit.iter().any(|a| a["outcome"] == "stopped"), "{audit:?}");
+    assert!(!audit.iter().any(|a| a["outcome"] == "failed" || a["outcome"] == "exited"), "{audit:?}");
+    release.send(()).unwrap();
+    assert_eq!(soon(first).await.unwrap(), WORKS);
 }

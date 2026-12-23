@@ -20,6 +20,7 @@ import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
+import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
 import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
@@ -32,6 +33,7 @@ import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import { useSlashCommands } from './components/CommandMenu';
 import { BtwPanel } from './components/BtwPanel';
+import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -145,6 +147,8 @@ export default function App() {
     ttftSource: 'measured' | 'reported' | 'estimated';
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  /** Held by the call that is sending or queueing the draft, until it is taken. */
+  const takingDraft = useRef<object | null>(null);
   // Session whose reply this tab is currently watching, and the open chat.
   const runSessionRef = useRef<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
@@ -562,6 +566,11 @@ export default function App() {
         setChatError(payload.error || 'Streaming error');
       } else if (currentEvent === 'cancelled') {
         outcome = 'cancelled';
+        if (payload.saved === false) {
+          // Keep the text on screen: it is the only copy.
+          outcome = 'error';
+          setChatError('The reply was stopped, but what was written could not be saved. Copy it now if you need it.');
+        }
       } else if (currentEvent === 'done') {
         outcome = 'done';
         if (payload.compaction?.snapshot_id) setLastCompactionId(payload.compaction.snapshot_id);
@@ -604,7 +613,8 @@ export default function App() {
       });
       if (!res.ok || !res.body) return;
       const outcome = await consumeRunStream(res, performance.now(), true);
-      if (outcome === 'done' && !controller.signal.aborted) {
+      // A stopped reply is saved with the chat, so the live copy goes too.
+      if ((outcome === 'done' || outcome === 'cancelled') && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
@@ -622,9 +632,28 @@ export default function App() {
     }
   };
 
-  const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
+  // `typed` is what the composer held, when the words came from it.
+  const sendMessage = async (
+    overrideText?: string,
+    overrideLevel?: typeof explanationLevel,
+    typed: string | undefined = overrideText === undefined ? prompt : undefined,
+  ) => {
     const text = (overrideText ?? prompt).trim();
-    if (!text || sending) return;
+    if (!text) return;
+    // Words that were not taken go back before anything typed since, once.
+    const putBack = (words: string) =>
+      setPrompt((draft) => (draft && draft !== words ? `${words}\n\n${draft}` : words));
+    // A second Enter must not take the same draft again.
+    if (typed !== undefined && takingDraft.current) {
+      // Slash input has already cleared the box.
+      if (overrideText !== undefined) putBack(typed);
+      return;
+    }
+    if (sending) {
+      // A typed message waits its turn; the other buttons do nothing meanwhile.
+      if (overrideText === undefined) void queueDraft('queue');
+      return;
+    }
     // With no chat yet there is no pin: check before making one.
     if (!activeSessionId && selection.problem) {
       setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
@@ -634,6 +663,8 @@ export default function App() {
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
+    const mine = {};
+    if (typed !== undefined) takingDraft.current = mine;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqStart = performance.now();
@@ -648,6 +679,8 @@ export default function App() {
         return;
       }
       if (!overrideText) setPrompt('');
+      // The draft is taken (slash input cleared the box already).
+      if (takingDraft.current === mine) takingDraft.current = null;
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -663,13 +696,23 @@ export default function App() {
       });
       if (!res.ok || !res.body) {
         const errData = await res.json().catch(() => ({}));
+        // Another reply got there first: keep the words by queueing them.
+        if (res.status === 409 && errData.status === 'working') {
+          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
+          // Not queued (a full queue, say): the words go back in the box.
+          if (problem && typed !== undefined) putBack(typed);
+          if (problem) setChatError(problem);
+          setStreamingText(null);
+          return;
+        }
         setChatError(errData.error || `Failed to stream message (${res.status})`);
         setStreamingText(null);
         return;
       }
 
       const outcome = await consumeRunStream(res, reqStart, false);
-      if (outcome === 'done' && !controller.signal.aborted) {
+      // A stopped reply is saved with the chat, so the live copy goes too.
+      if ((outcome === 'done' || outcome === 'cancelled') && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
@@ -679,11 +722,62 @@ export default function App() {
         setChatError((err as Error)?.message || 'Failed to send message');
       }
     } finally {
+      if (takingDraft.current === mine) takingDraft.current = null;
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
         runSessionRef.current = null;
         setSending(false);
       }
+    }
+  };
+
+  const queuedModel = (model: ChatOption, level?: typeof explanationLevel) => ({
+    provider: model.provider,
+    model_id: model.model_id,
+    endpoint: model.endpoint,
+    privacy_class: privacyClass,
+    explanation_level: level ?? explanationLevel,
+  });
+
+  const chatQueue = useChatQueue({
+    sessionId: activeSessionId,
+    watching: sending,
+    currentModel: selectedModel.model_id,
+    onSent: (sid) => {
+      fetch(`/api/sessions/${sid}/events?after_seq=0`)
+        .then((r) => r.json())
+        .then((data) => {
+          if (sid === activeSessionRef.current && Array.isArray(data)) setEvents(data);
+        })
+        .then(() => attachToRun(sid))
+        .catch(() => {});
+    },
+  });
+
+  /** Send the draft while a reply is being written. */
+  const queueDraft = async (mode: SendMode) => {
+    const text = prompt.trim();
+    const sid = runSessionRef.current ?? activeSessionId;
+    if (!text || !sid || takingDraft.current) return;
+    // A command is run, never sent to a model.
+    if (text.startsWith('/')) {
+      void slash.submit();
+      return;
+    }
+    setChatError(null);
+    const mine = {};
+    takingDraft.current = mine;
+    try {
+      const target = await modelForSend(sid);
+      if ('error' in target) {
+        setChatError(target.error);
+        return;
+      }
+      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
+      if (problem) setChatError(problem);
+      else setPrompt((draft) => (draft.trim() === text ? '' : draft));
+    } finally {
+      if (takingDraft.current === mine) takingDraft.current = null;
     }
   };
 
@@ -760,19 +854,22 @@ export default function App() {
     }
   };
 
+  const queueCommand = { queue: chatQueue.show };
   // Slash commands (#110): each calls what its button calls.
   const slash = useSlashCommands({
     text: prompt,
     setText: handlePromptChange,
     sessionId: activeSessionId,
     running: sending,
-    send: sendMessage,
+    // Slash input hands over composer words (`//x`, a path), so they can be put back.
+    send: (text?: string) => sendMessage(text, undefined, prompt),
     actions: {
       new: handleNewChat,
       sessions: () => {
         setSidebarOpen(true);
         window.setTimeout(() => document.querySelector<HTMLInputElement>('input[aria-label="Search chats"]')?.focus(), 0);
       },
+      ...queueCommand,
       compact: handleManualCompact,
       stop: stopGeneration,
       model: () => document.getElementById('model-picker')?.focus(),
@@ -1316,6 +1413,9 @@ export default function App() {
                           </>
                         )}
                       </div>
+                      {(ev.payload as { stopped_early?: boolean } | undefined)?.stopped_early && (
+                        <span className="metrics-chip">Stopped early · tokens and cost not reported</span>
+                      )}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
@@ -1413,6 +1513,7 @@ export default function App() {
                   onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
                 />
               )}
+              {chatQueue.panel}
               {slash.menu}
               <div className="composer-box">
                 <textarea
@@ -1425,7 +1526,8 @@ export default function App() {
                     if (slash.onKeyDown(e)) return;
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      void slash.submit();
+                      if (sending && sendModeOf(e) !== 'queue') void queueDraft(sendModeOf(e));
+                      else void slash.submit();
                     }
                   }}
                 />
@@ -1505,6 +1607,8 @@ export default function App() {
                     </select>
                   </div>
                   {sending ? (
+                    <>
+                    <SendChoices disabled={!prompt.trim()} onSend={(mode) => void queueDraft(mode)} />
                     <button
                       id="stop-btn"
                       className="btn danger"
@@ -1512,6 +1616,7 @@ export default function App() {
                     >
                       Stop
                     </button>
+                    </>
                   ) : (
                     <button
                       id="send-btn"
@@ -1705,7 +1810,12 @@ export default function App() {
             <FailuresPanel />
           </div>
         )}
-        {tab === 'context' && <ContextPanel sessionId={activeSessionId} />}
+        {tab === 'context' && (
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            <ContextPanel sessionId={activeSessionId} />
+            <TracePanel sessionId={activeSessionId} />
+          </div>
+        )}
         {tab === 'terminal' && (
           <div className="content-scroll">
             <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>

@@ -75,6 +75,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("memory", &[], "Go to", "Open Terminal & Sandbox, where memory notes are reviewed.", Needs::Nothing),
     cmd("agents", &[], "Go to", "Open the agents page.", Needs::Nothing),
     cmd("eval", &[], "Go to", "Open the Eval Arena.", Needs::Nothing),
+    cmd("queue", &[], "Chat", "Show the messages waiting to be sent in this chat.", Needs::Nothing),
 ];
 
 const SURFACE: &str = "Web app";
