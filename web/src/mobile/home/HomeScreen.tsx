@@ -25,6 +25,8 @@ interface Props {
   openTask: (() => void) | null;
   active: boolean;
   reachable: boolean;
+  /** The sign-in notice is up: it says why nothing loads, once. */
+  signedOut: boolean;
 }
 
 const greeting = (hour: number) => (hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening');
@@ -40,7 +42,8 @@ export function HomeScreen(props: Props) {
   };
   const [hello] = useState(() => greeting(new Date().getHours()));
   const fresh = !chatId && chat.streamingText === null;
-  const privacyName = !chat.ready ? 'Privacy unknown' : chat.privacy === 'local_only' ? 'Local Only' : 'API allowed';
+  const privacyName = !chat.ready ? 'Privacy unknown' : chat.effective.name;
+  const stricter = chat.ready && chat.effective.level !== chat.privacy;
 
   return (
     <>
@@ -93,7 +96,7 @@ export function HomeScreen(props: Props) {
               {privacyName}
             </button>
           </div>
-          {chat.setupProblem && (
+          {chat.setupProblem && !props.signedOut && (
             <p className="m-problem">
               {chat.setupProblem}
               <button type="button" className="m-text-button" onClick={chat.retrySetup}>
@@ -105,9 +108,9 @@ export function HomeScreen(props: Props) {
           {fresh ? (
             <div className="m-scroll">
               <h1 className="m-greeting">{hello}</h1>
-              <NeedsYou active={props.active} reachable={props.reachable} />
+              {!props.signedOut && <NeedsYou active={props.active} reachable={props.reachable} />}
               <h2 className="m-subhead">Recent chats</h2>
-              {sessionsProblem && <p className="m-problem">{sessionsProblem}</p>}
+              {sessionsProblem && !props.signedOut && <p className="m-problem">{sessionsProblem}</p>}
               {!sessionsProblem && sessions?.length === 0 && <p>No chats yet.</p>}
               <ChatRows sessions={(sessions ?? []).slice(0, 5)} onOpen={props.openChat} />
             </div>
@@ -144,6 +147,7 @@ export function HomeScreen(props: Props) {
       {privacyOpen && (
         <Sheet title="Privacy" onClose={() => setPrivacyOpen(false)}>
           <p>This sets the Local Only lock on the computer running Harness, for every device and bot.</p>
+          {stricter && <p>This chat is {chat.effective.name}, which is stricter than your choice here, so that is what it is sent with.</p>}
           {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
           {(['local_only', 'api_ok'] as const).map((value) => (
             <button

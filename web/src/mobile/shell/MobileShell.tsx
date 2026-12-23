@@ -1,20 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import '../theme.css';
 import { HomeScreen } from '../home/HomeScreen';
 import { Sidebar } from '../home/Sidebar';
 import { useChat } from '../home/useChat';
 import { useSessions } from '../home/useSessions';
-import { useKeyboard, useTheme, useWholeScreenViewport } from './device';
+import { storageWorks, useHeight, useKeyboard, useSignInNotice, useTheme, useWholeScreenViewport } from './device';
 import { Icon } from './icons';
 import { ICONS } from './iconPaths';
-import { switchLayout } from './layout';
+import { NOT_SWITCHED, switchLayout } from './layout';
 import { MoreScreen } from './MoreScreen';
 import { keepShellFiles, useReachable } from './offline';
 import { PROFILES_KEY, activeProfile, changeActive, forgetChat, opened, readProfiles, type LastScreen, type Profile, type TabId } from './profiles';
 import { ProfilesSheet } from './ProfilesSheet';
 import { UNREACHABLE } from './reach';
 import { EntryRecents, RecentsSheet } from './RecentsSheet';
-import { ENTRIES } from './registry';
+import { useRegistry } from './registry';
 import { ScreenHost } from './ScreenHost';
 import { TabBar } from './TabBar';
 
@@ -22,8 +22,8 @@ keepShellFiles();
 document.documentElement.dataset.shell = 'mobile';
 
 const TITLES: Record<TabId, string> = { home: 'Home', agent: 'Agent', images: 'Images', more: 'More' };
-const tabEntry = (id: TabId) => ENTRIES.find((e) => e.place === 'tab' && e.id === id);
-const tiles = ENTRIES.filter((e) => e.place === 'tile');
+const canStore = storageWorks();
+const NOT_STORED = 'This device does not let Harness save settings: pins, profiles and the last screen last only until you close it.';
 
 const load = () => {
   try {
@@ -39,12 +39,26 @@ export default function MobileShell() {
   const [theme, setTheme] = useTheme();
   const reachable = useReachable();
   const typing = useKeyboard();
+  const height = useHeight();
+  const short = height !== 'enough';
+  const signIn = useSignInNotice();
+  const registry = useRegistry();
+  const tabEntry = (id: TabId) => registry.entries.find((e) => e.place === 'tab' && e.id === id);
+  const tiles = registry.entries.filter((e) => e.place === 'tile');
+  /** Where focus goes after a screen was opened or left. */
+  const focusNext = useRef<string | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [listOpen, setListOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [recentsFor, setRecentsFor] = useState<TabId | null>(null);
   const [itemId, setItemId] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
+  useEffect(() => {
+    const say = () => setNotice('This device does not let Harness save settings, so the layout cannot be changed.');
+    window.addEventListener(NOT_SWITCHED, say);
+    return () => window.removeEventListener(NOT_SWITCHED, say);
+  }, []);
 
   useEffect(() => {
     try {
@@ -71,6 +85,7 @@ export default function MobileShell() {
   };
   const chat = useChat({
     chatId,
+    chatPrivacy: sessions?.find((s) => s.id === chatId)?.privacy_class ?? null,
     setChatId: (id) => go({ chatId: id }),
     reachable,
     onListChanged: () => void refresh(),
@@ -85,10 +100,35 @@ export default function MobileShell() {
     // Tapping More again goes back to the grid.
     go(next === 'more' && tab === 'more' ? { screen: null } : { tab: next });
   };
+  // Signed in again: read what could not be read before.
+  const wasSignedOut = useRef(false);
+  const readAgain = useRef(() => {});
+  useEffect(() => {
+    readAgain.current = () => {
+      chat.retrySetup();
+      void refresh();
+    };
+  });
+  useEffect(() => {
+    if (!signIn && wasSignedOut.current) readAgain.current();
+    wasSignedOut.current = !!signIn;
+  }, [signIn]);
   const openScreen = (id: string) => {
     setItemId(null);
+    focusNext.current = 'heading';
     change((p) => ({ ...p, recent: opened(p.recent, id), last: { ...p.last, tab: 'more', screen: id } }));
   };
+
+  useEffect(() => {
+    const next = focusNext.current;
+    if (!next) return;
+    focusNext.current = null;
+    if (next === 'heading') heading.current?.focus();
+    else document.querySelector<HTMLElement>(`[data-tile="${next}"]`)?.focus();
+  }, [tab, screen]);
+
+  // On a short screen the tabs would cover the chat: they move into the chat list.
+  const tabsInList = short && tab === 'home';
 
   const agent = tabEntry('agent');
   const current = tab === 'more' ? tiles.find((t) => t.id === screen) : tabEntry(tab);
@@ -139,10 +179,15 @@ export default function MobileShell() {
   };
 
   return (
-    <div className="m-root">
+    <div className="m-root" data-tiny={height === 'tiny' ? (typing || chat.sending ? 'busy' : 'idle') : undefined}>
       {!reachable && (
         <div className="m-banner" role="status">
           {UNREACHABLE}
+        </div>
+      )}
+      {signIn && (
+        <div className="m-banner" role="alert">
+          {signIn}
         </div>
       )}
       {notice && (
@@ -172,6 +217,7 @@ export default function MobileShell() {
           openTask={agent ? () => showTab('agent') : null}
           active={tab === 'home'}
           reachable={reachable}
+          signedOut={!!signIn}
         />
       </main>
 
@@ -179,11 +225,20 @@ export default function MobileShell() {
         <main className="m-main">
           <header className="m-head">
             {tab === 'more' && current && (
-              <button type="button" className="m-pill" onClick={() => go({ screen: null })}>
+              <button
+                type="button"
+                className="m-pill"
+                onClick={() => {
+                  focusNext.current = screen;
+                  go({ screen: null });
+                }}
+              >
                 Back
               </button>
             )}
-            <h1>{current?.title ?? TITLES[tab]}</h1>
+            <h1 ref={heading} tabIndex={-1}>
+              {current?.title ?? TITLES[tab]}
+            </h1>
             <button type="button" className="m-icon" onClick={() => setRecentsFor(tab)} aria-label="Recent">
               <Icon path={ICONS.recent} />
             </button>
@@ -200,16 +255,17 @@ export default function MobileShell() {
               showProfiles={() => setProfilesOpen(true)}
               theme={theme}
               setTheme={setTheme}
+              problems={[...registry.problems, ...(canStore ? [] : [NOT_STORED])]}
             />
           ) : (
             <div className="m-scroll m-center">
-              <p>Not available yet</p>
+              <p>{registry.loaded ? 'Not available yet' : 'Loading…'}</p>
             </div>
           )}
         </main>
       )}
 
-      {!typing && <TabBar tab={tab} onTab={showTab} onRecents={setRecentsFor} />}
+      {!typing && !tabsInList && <TabBar tab={tab} onTab={showTab} onRecents={setRecentsFor} />}
 
       {listOpen && (
         <Sidebar
@@ -223,6 +279,21 @@ export default function MobileShell() {
             go({ tab: 'home' });
           }}
           onClose={() => setListOpen(false)}
+          tabs={
+            tabsInList && (
+              <TabBar
+                tab={tab}
+                onTab={(next) => {
+                  setListOpen(false);
+                  showTab(next);
+                }}
+                onRecents={(next) => {
+                  setListOpen(false);
+                  setRecentsFor(next);
+                }}
+              />
+            )
+          }
         />
       )}
       {recentsFor && recents()}

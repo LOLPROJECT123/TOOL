@@ -9,9 +9,10 @@ Decided once, when the app starts, in `web/src/mobile/shell/layout.ts`:
 
 1. The owner's last choice on this device, if there is one.
 2. The Tauri app on Android, iPhone or iPad: the phone layout.
-3. A finger as the main pointer and a screen whose shorter side is 600 px or
-   less: the phone layout.
-4. Else the full layout.
+3. Android or iOS, with a finger as the main pointer and a screen whose
+   shorter side is 600 px or less: the phone layout.
+4. Else the full layout. Windows, macOS and Linux devices keep it, also small
+   touch ones.
 
 The screen is measured, not the window, so resizing a window changes nothing.
 "Open the full layout" is under More. After that, a "Phone layout" button in
@@ -41,10 +42,13 @@ Rules:
   those tabs say "Not available yet". With an `agent` entry, the Task switch
   on Home opens it.
 - `place: 'tile'` adds a tile to More. There is no tile without an entry.
-- The ids `home` and `more` are taken. An entry that breaks a rule, or repeats
-  an id (first by folder name wins), is left out.
-- `entry.tsx` is loaded with the shell, so keep it small and put the screen in
-  the lazy component.
+- The ids `home` and `more` are taken. An entry that breaks a rule, cannot be
+  loaded, or repeats an id (first by folder name wins) is left out, and More
+  says so. The other screens work as usual.
+- Each `entry.tsx` is loaded on its own when the shell starts, so keep it small
+  and put the screen in the lazy component.
+- `recents` must give a list of `{ id, title }`. If it throws or gives
+  something else, the Recent panel says it could not read them.
 
 The component is the default export of its file and receives one prop:
 
@@ -73,12 +77,25 @@ and unmounted when the owner leaves it.
 - Panels over the screen use `shell/Sheet.tsx`.
 - Do not store chat text or titles on the device.
 
+## Chat
+
+- A new chat starts on a model on this computer, as Local Only. When the
+  gateway has `GET /api/model-picker/starting-model`, its answer is used; if
+  that fails, the built-in model. A paid provider is used only after the owner
+  picks it.
+- The privacy chip shows the level messages are really sent with: the stricter
+  of the chat's own and the chosen one.
+- If the connection drops while a message is sent and the chat cannot be read,
+  the words come back to the box, the app keeps looking, and it removes them
+  again once they turn out to be in the chat. Until that is known, sending them
+  again asks first.
+
 ## What is kept on the device
 
 `localStorage` only: the layout choice, the appearance choice, and the
 profiles (name, pinned tiles, recently opened tiles, last tab, screen and chat
 id). Profiles only change how the app looks. They don't protect or separate
-chats.
+chats. If the device refuses to store, More says so.
 
 ## Offline
 
@@ -90,5 +107,7 @@ time while offline cannot load.
 
 Temporary chat, agents, images, library, projects, scheduled tasks, code,
 plugins, voice, settings and widgets. Starting a task from the phone layout.
-Some slash commands answer that their screen is in the full layout. Not tried
+Some slash commands answer that their screen is in the full layout. Chat from a
+real phone is not possible yet: the gateway answers only on its own computer,
+and a phone's sign-in covers approvals only. That follows separately. Not tried
 on a real phone. There is no iOS project in the repository.

@@ -43,6 +43,8 @@ export function useKeyboard(): boolean {
     let fullest = view.height;
     let width = view.width;
     const measure = () => {
+      // Zoomed in: the visible area is only a part of the page. Leave it be.
+      if (Math.abs(view.scale - 1) > 0.01) return;
       // Turning the device starts the comparison again.
       if (view.width !== width) {
         width = view.width;
@@ -65,6 +67,76 @@ export function useKeyboard(): boolean {
     };
   }, []);
   return open;
+}
+
+/** Less than this many lines of text high: the tab bar would cover the chat. */
+const SHORT_REM = 24;
+/** Less than this: only the chat and the message box are left. */
+const TINY_REM = 15;
+
+/** How little height there is for the text size: enough, short or tiny. */
+export function useHeight(): 'enough' | 'short' | 'tiny' {
+  const [height, setHeight] = useState<'enough' | 'short' | 'tiny'>('enough');
+  useEffect(() => {
+    // One rem square: it changes size when the text size does.
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;left:0;top:0;width:1rem;height:1rem;visibility:hidden;pointer-events:none';
+    document.body.append(probe);
+    const view = window.visualViewport;
+    const measure = () => {
+      if (view && Math.abs(view.scale - 1) > 0.01) return;
+      const rem = probe.getBoundingClientRect().height || 16;
+      const lines = (view?.height ?? window.innerHeight) / rem;
+      setHeight(lines < TINY_REM ? 'tiny' : lines < SHORT_REM ? 'short' : 'enough');
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(probe);
+    window.addEventListener('resize', measure);
+    view?.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+      view?.removeEventListener('resize', measure);
+      probe.remove();
+    };
+  }, []);
+  return height;
+}
+
+/**
+ * The sign-in notice `authFetch` puts over the page. The shell shows its words
+ * in its own place instead, so it covers nothing.
+ */
+export function useSignInNotice(): string {
+  const [text, setText] = useState('');
+  useEffect(() => {
+    const words = new MutationObserver(() => read());
+    const read = () => {
+      const banner = document.getElementById('harness-pair-banner');
+      words.disconnect();
+      if (banner) words.observe(banner, { childList: true, characterData: true, subtree: true });
+      setText(banner?.textContent ?? '');
+    };
+    const arrivals = new MutationObserver(read);
+    arrivals.observe(document.body, { childList: true });
+    read();
+    return () => {
+      arrivals.disconnect();
+      words.disconnect();
+    };
+  }, []);
+  return text;
+}
+
+/** False when this device refuses to store anything. */
+export function storageWorks(): boolean {
+  try {
+    localStorage.setItem('harness-mobile-check', '1');
+    localStorage.removeItem('harness-mobile-check');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Draw under the notch and home bar (the CSS keeps clear of them). */

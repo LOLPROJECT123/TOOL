@@ -2,9 +2,11 @@
 
 export const FORBIDDEN = 'This device may not do this.';
 export const UNREACHABLE = "Can't reach Harness.";
+export const SIGNED_OUT = 'Not signed in.';
 
 /** The message for a refused request: a 403 is always the same sentence. */
 export const problemText = (status: number, data: unknown, otherwise: string): string => {
+  if (status === 401) return SIGNED_OUT;
   if (status === 403) return FORBIDDEN;
   const error = (data as { error?: unknown } | null)?.error;
   return typeof error === 'string' && error ? error : `${otherwise} (${status})`;

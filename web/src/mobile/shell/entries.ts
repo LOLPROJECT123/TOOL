@@ -42,16 +42,49 @@ const isEntry = (value: unknown): value is MobileEntry => {
   );
 };
 
-/**
- * The usable entries of the found modules, by path, so the order is the same
- * every time. A module that does not fit the contract, or repeats an id, is
- * left out.
- */
-export function readEntries(modules: Record<string, unknown>): MobileEntry[] {
-  const out: MobileEntry[] = [];
-  for (const path of Object.keys(modules).sort()) {
-    const m = modules[path];
-    if (isEntry(m) && !out.some((e) => e.id === m.id)) out.push(m);
+const safely = (value: unknown): value is MobileEntry => {
+  try {
+    return isEntry(value);
+  } catch {
+    return false;
   }
-  return out;
+};
+
+/** What importing one `entry.tsx` gave. */
+export interface Found {
+  path: string;
+  /** The module, or null when it could not be loaded. */
+  module: unknown;
+}
+
+/**
+ * The usable entries, by path, so the order is the same every time, and a
+ * plain sentence for each one that was left out.
+ */
+export function readEntries(found: Found[]): { entries: MobileEntry[]; problems: string[] } {
+  const entries: MobileEntry[] = [];
+  const problems: string[] = [];
+  const folders = new Map<string, string>();
+  const folder = (path: string) => path.split('/').at(-2) ?? path;
+  for (const { path, module } of [...found].sort((a, b) => (a.path < b.path ? -1 : 1))) {
+    const name = folder(path);
+    if (module === null) problems.push(`The screen in "${name}" could not be loaded and is left out.`);
+    else if (!safely(module)) problems.push(`The screen in "${name}" does not fit and is left out.`);
+    else if (folders.has(module.id)) problems.push(`The screens in "${folders.get(module.id)}" and "${name}" share an id. Only the first is shown.`);
+    else {
+      folders.set(module.id, name);
+      entries.push(module);
+    }
+  }
+  return { entries, problems };
+}
+
+/** A screen's recent items, checked. Rejects when it does not give a list. */
+export function readRecents(entry: MobileEntry): Promise<Recent[]> {
+  return Promise.resolve()
+    .then(() => entry.recents?.() ?? [])
+    .then((items: unknown) => {
+      if (!Array.isArray(items)) throw new Error('not a list');
+      return items.filter((r): r is Recent => typeof r?.id === 'string' && typeof r?.title === 'string');
+    });
 }

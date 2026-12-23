@@ -4,6 +4,10 @@
 export const giveBack = (draft: string, words: string): string =>
   draft && draft !== words ? `${words}\n\n${draft}` : words;
 
+/** Removes words that were given back, once they turn out to be in the chat. */
+export const takeBack = (draft: string, words: string): string =>
+  draft === words ? '' : draft.startsWith(`${words}\n\n`) ? draft.slice(words.length + 2) : draft;
+
 /** True when a message from the owner newer than `after` holds these words. */
 export const wasStored = (
   events: { seq: number; actor_kind: string; payload?: { text?: string } }[],

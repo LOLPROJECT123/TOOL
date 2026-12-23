@@ -18,9 +18,11 @@ interface Props {
   showProfiles: () => void;
   theme: ThemeChoice;
   setTheme: (theme: ThemeChoice) => void;
+  /** Screens left out, and anything else worth saying. */
+  problems: string[];
 }
 
-export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProfiles, theme, setTheme }: Props) {
+export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProfiles, theme, setTheme, problems }: Props) {
   const press = useLongPress();
   const [menu, setMenu] = useState<MobileEntry | null>(null);
   const [notice, setNotice] = useState('');
@@ -41,6 +43,7 @@ export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProf
           <button
             type="button"
             className="m-tile"
+            data-tile={t.id}
             {...press(
               () => pin(t.id),
               () => onOpen(t.id),
@@ -76,6 +79,11 @@ export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProf
       <p role="status" className="m-note">
         {notice}
       </p>
+      {problems.map((p) => (
+        <p key={p} className="m-problem">
+          {p}
+        </p>
+      ))}
 
       <h2 className="m-subhead">This device</h2>
       <button type="button" className="m-row" onClick={showProfiles}>

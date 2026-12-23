@@ -44,6 +44,9 @@
   color-scheme: dark;
 }
 
+/* The shell shows the sign-in notice itself, where it covers nothing. */
+:root[data-shell='mobile'] #harness-pair-banner { display: none; }
+
 .m-root {
   position: fixed;
   left: 0;
@@ -91,7 +94,21 @@
   min-height: 44px;
   min-width: 44px;
 }
-.m-root input[type='checkbox'] { width: 24px; height: 24px; }
+.m-root [role='option'] { min-height: 44px; }
+.m-root label:has(> select),
+.m-root select.select-pill { min-width: 0; max-width: 100%; }
+/* index.css gives the main button white text, which the light accent of the
+   dark theme cannot carry. */
+.m-root button.btn.primary { color: var(--m-on-accent); }
+.m-root input[type='checkbox'] { flex: none; width: 24px; height: 24px; }
+/* The label around a checkbox is what a finger hits. */
+.m-root label:has(> input[type='checkbox']) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+}
+.m-root label.kv-row:has(> input[type='checkbox']) { display: flex; }
 .m-root .kv-row { min-height: 44px; }
 .m-root button:disabled { opacity: 0.45; cursor: default; }
 
@@ -272,11 +289,30 @@
   white-space: nowrap;
 }
 
-.m-dock { padding: 0.25rem 0.75rem 0.5rem; }
-/* Waiting messages, commands and side questions never push the box away. */
-.m-extra { max-height: 30dvh; overflow-y: auto; }
-.m-choices { max-height: 20dvh; overflow-y: auto; margin-bottom: 0.25rem; }
+/* The message box and Stop keep their place. What sits above them shrinks and
+   scrolls, and the chat keeps a few lines. */
+.m-main > .m-scroll { min-height: 3rem; }
+.m-dock {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0.25rem 0.75rem 0.5rem;
+}
+.m-error,
+.m-extra,
+.m-choices { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
+.m-error { max-height: 20dvh; }
+.m-extra { max-height: 30dvh; }
+.m-choices { max-height: 20dvh; margin-bottom: 0.25rem; }
+/* Hardly any height (a phone on its side): the chat and the box come first.
+   While typing or while a reply runs, the header makes room too. */
+.m-root[data-tiny='busy'] .m-head,
+.m-root[data-tiny] .m-chips,
+.m-root[data-tiny] .m-extra,
+.m-root[data-tiny] .m-choices { display: none; }
+.m-root[data-tiny] .m-dock { padding-top: 0; padding-bottom: 0.25rem; }
 .m-composer {
+  flex: none;
   display: flex;
   align-items: flex-end;
   gap: 0.375rem;
@@ -290,7 +326,7 @@
   flex: 1;
   min-width: 0;
   field-sizing: content;
-  max-height: 30dvh;
+  max-height: min(30dvh, 8rem);
   resize: none;
   border: none;
   background: transparent;
@@ -400,6 +436,7 @@
   justify-content: space-between;
   gap: 0.5rem;
 }
+.m-sheet .m-tabs { margin: 0.5rem 0 0; flex: none; }
 .m-sheet .m-scroll { padding-left: 0; padding-right: 0; }
 .m-bottom-bar { display: flex; gap: 0.5rem; padding-top: 0.5rem; }
 .m-root input[type='search'],

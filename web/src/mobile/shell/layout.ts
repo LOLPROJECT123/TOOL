@@ -19,14 +19,14 @@ const isMobileSystem = (d: Device) =>
   /Android|iPhone|iPad|iPod/.test(d.userAgent) || (/Macintosh/.test(d.userAgent) && d.touchPoints > 1);
 
 /**
- * The owner's choice wins. Else phones and the mobile app get the phone
- * layout. The screen is measured, not the window, so resizing a desktop
- * window changes nothing.
+ * The owner's choice wins. Else the mobile app, and Android or iOS devices
+ * with a phone-sized screen, get the phone layout. The screen is measured, not
+ * the window, so resizing a window changes nothing.
  */
 export function chooseLayout(stored: string | null, d: Device): Layout {
   if (stored === 'mobile' || stored === 'full') return stored;
   if (d.tauri && isMobileSystem(d)) return 'mobile';
-  return d.coarse && d.shortSide <= 600 ? 'mobile' : 'full';
+  return isMobileSystem(d) && d.coarse && d.shortSide <= 600 ? 'mobile' : 'full';
 }
 
 export function readChoice(): string | null {
@@ -48,10 +48,14 @@ export function readDevice(): Device {
 }
 
 /** Remember the choice on this device and open that layout. */
+/** Sent when the choice cannot be saved, so the layout stays. */
+export const NOT_SWITCHED = 'harness-layout-not-saved';
+
 export function switchLayout(to: Layout): boolean {
   try {
     localStorage.setItem(LAYOUT_KEY, to);
   } catch {
+    window.dispatchEvent(new Event(NOT_SWITCHED));
     return false;
   }
   window.location.reload();

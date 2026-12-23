@@ -1,17 +1,25 @@
+import { useEffect, useRef } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { BtwPanel } from '../../components/BtwPanel';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import type { Chat } from './useChat';
 
+/** A tap meant for Send must not land on the Stop that took its place. */
+const STOP_AFTER_MS = 500;
+
 export function Composer({ chat, chatId }: { chat: Chat; chatId: string | null }) {
   const { prompt, slash, sending, btw } = chat;
+  const since = useRef(0);
+  useEffect(() => {
+    if (sending) since.current = performance.now();
+  }, [sending]);
   return (
     <div className="m-dock">
       {chat.error && (
-        <div className="m-problem" role="alert">
+        <div className="m-problem m-error" role="alert">
           {chat.error}
-          {sending ? null : chat.streamingText !== null && (
+          {sending ? null : (chat.streamingText !== null || chat.unsure) && (
             <button type="button" className="m-text-button" onClick={chat.reconnect}>
               Look again
             </button>
@@ -32,6 +40,17 @@ export function Composer({ chat, chatId }: { chat: Chat; chatId: string | null }
             onClose={() => chat.setBtw(null)}
             onAddToChat={(t) => chat.changePrompt(prompt ? `${prompt}\n\n${t}` : t)}
           />
+        </div>
+      )}
+      {chat.asking && (
+        <div className="m-problem" role="alert">
+          Harness can't tell yet whether this message arrived.
+          <button type="button" className="m-text-button" onClick={chat.sendAnyway}>
+            Send it again
+          </button>
+          <button type="button" className="m-text-button" onClick={chat.keepWaiting}>
+            Wait
+          </button>
         </div>
       )}
       <div className="m-extra">
@@ -61,7 +80,9 @@ export function Composer({ chat, chatId }: { chat: Chat; chatId: string | null }
           }}
         />
         {sending ? (
-          <button type="button" className="m-round" onClick={() => void chat.stop()} aria-label="Stop the reply">
+          <button type="button" className="m-round" onClick={() => {
+              if (performance.now() - since.current >= STOP_AFTER_MS) void chat.stop();
+            }} aria-label="Stop the reply">
             <Icon path={ICONS.stop} />
           </button>
         ) : (

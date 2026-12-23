@@ -6,13 +6,23 @@ import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { getJson, messageOf, postJson, problemText, UNREACHABLE } from '../shell/reach';
-import { DEFAULT_MODELS, detectedModels, startingChoice, type Privacy } from './models';
-import { frameReader, giveBack, wasStored, type Frame } from './words';
+import { DEFAULT_MODELS, askStartingModel, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
+import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
 // The chat on the phone. The rules for sending, queueing, stopping, picking a
 // reply up again and giving words back are those of App.tsx.
 
 const LEVEL = 'Simple';
+/** Pauses between tries to read a chat after a lost connection. */
+const RETRY_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+
+/** Words given back while it was not known whether the chat holds them. */
+interface Doubt {
+  sid: string;
+  text: string;
+  /** The chat's last message before the send, or null when that was not known. */
+  after: number | null;
+}
 const LOST = 'Lost the connection to the reply. It may still be running.';
 
 export interface LiveMetrics {
@@ -30,6 +40,8 @@ async function readPin(sessionId: string): Promise<Key | null> {
 
 export interface ChatOptions {
   chatId: string | null;
+  /** The open chat's privacy level, when the list is known. */
+  chatPrivacy: string | null;
   setChatId: (id: string | null) => void;
   reachable: boolean;
   /** The chat list changed. */
@@ -40,12 +52,12 @@ export interface ChatOptions {
   notHere: (name: string) => void;
 }
 
-export function useChat({ chatId, setChatId, reachable, onListChanged, showList, showModels, notHere }: ChatOptions) {
+export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChanged, showList, showModels, notHere }: ChatOptions) {
   const [loadedEvents, setLoadedEvents] = useState<{ sid: string; list: EventRecord[] } | null>(null);
   const events = loadedEvents && loadedEvents.sid === chatId ? loadedEvents.list : [];
   const [prompt, setPrompt] = useState('');
   const [discovery, setDiscovery] = useState<SystemDiscoveryReport | null>(null);
-  const [chosen, setChosen] = useState<Selected>(DEFAULT_MODELS[2]);
+  const [chosen, setChosen] = useState<Selected>(DEFAULT_MODELS[0]);
   // Local Only until the gateway has said otherwise.
   const [privacy, setPrivacy] = useState<Privacy>('local_only');
   const [lockSource, setLockSource] = useState<string | null>(null);
@@ -68,6 +80,15 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
   const preloadTimer = useRef<number | null>(null);
   /** The stream broke: the text on screen is only part of the reply. */
   const lost = useRef(false);
+  const doubtRef = useRef<Doubt | null>(null);
+  const [doubt, setDoubtState] = useState<Doubt | null>(null);
+  const setDoubt = useCallback((next: Doubt | null) => {
+    doubtRef.current = next;
+    setDoubtState(next);
+  }, []);
+  /** Words the owner is asked about before they are sent a second time. */
+  const [asking, setAsking] = useState<string | null>(null);
+  const effective = effectivePrivacy(privacy, chatPrivacy);
 
   useEffect(() => {
     if (!reachable || ready) return;
@@ -78,12 +99,12 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
           getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.'),
           getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.'),
         ]);
+        const start = startingChoice(found, await askStartingModel());
         if (stale) return;
-        const start = startingChoice(found, !!lock.enabled);
         setDiscovery(found);
         setLockSource(lock.source ?? null);
-        setChosen(start.model);
-        setPrivacy(lock.enabled ? 'local_only' : start.privacy);
+        setChosen(start);
+        // Local Only stays until the owner chooses otherwise.
         setSetupProblem(null);
         setReady(true);
       } catch (e) {
@@ -167,7 +188,7 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
     const res = await fetch(
       '/api/model-picker/use',
-      postJson({ session_id: sid, privacy_class: privacy, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
+      postJson({ session_id: sid, privacy_class: effective.level, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -208,14 +229,25 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
       getJson<EventRecord[]>(`/api/sessions/${encodeURIComponent(sid)}/events?after_seq=0`, 'Could not load this chat.').then(
         (list) => {
           if (sid === activeRef.current) setLoadedEvents({ sid, list });
+          const open = doubtRef.current;
+          if (open && open.sid === sid && open.after !== null) {
+            if (wasStored(list, open.text, open.after)) {
+              setPrompt((draft) => takeBack(draft, open.text));
+              setError(null);
+            }
+            setAsking(null);
+            setDoubt(null);
+          }
           return list;
         },
         (e) => {
-          if (sid === activeRef.current) setError(messageOf(e, 'Could not load this chat.'));
+          // After a lost reply or send, that message stays up while we retry.
+          const waiting = lost.current || doubtRef.current?.sid === sid;
+          if (sid === activeRef.current && !waiting) setError(messageOf(e, 'Could not load this chat.'));
           return null;
         },
       ),
-    [],
+    [setDoubt],
   );
 
   const clearLive = () => {
@@ -372,9 +404,26 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
     provider: model.provider,
     model_id: model.model_id,
     endpoint: model.endpoint,
-    privacy_class: privacy,
+    privacy_class: effective.level,
     explanation_level: LEVEL,
   });
+
+  /**
+   * Before words are sent that may already be in the chat: look again. True
+   * when they must not be sent now.
+   */
+  const heldBack = async (text: string): Promise<boolean> => {
+    const open = doubtRef.current;
+    if (!open || open.sid !== chatId || !text.includes(open.text)) return false;
+    const list = await loadEvents(open.sid);
+    if (list && open.after !== null) {
+      if (!wasStored(list, open.text, open.after)) return false;
+      setError('That message is already in the chat, so it was not sent again.');
+      return true;
+    }
+    setAsking(text);
+    return true;
+  };
 
   // `typed` is what the composer held, when the words came from it.
   const send = async (override?: string, typed: string | undefined = override === undefined ? prompt : undefined) => {
@@ -403,13 +452,19 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
       if (override !== undefined && typed !== undefined) putBack(typed);
       return;
     }
+    const mine = {};
+    if (typed !== undefined) takingDraft.current = mine;
+    if (await heldBack(text)) {
+      if (takingDraft.current === mine) takingDraft.current = null;
+      if (override !== undefined && typed !== undefined) putBack(typed);
+      return;
+    }
+    setAsking(null);
     setError(null);
     lost.current = false;
     setStreamingText('');
     setMetrics(null);
     setSending(true);
-    const mine = {};
-    if (typed !== undefined) takingDraft.current = mine;
     const controller = new AbortController();
     controllerRef.current = controller;
     const started = performance.now();
@@ -417,12 +472,17 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
     let cleared = override !== undefined && typed !== undefined;
     let posted = false;
     let answered = false;
-    const before = events.at(-1)?.seq ?? 0;
+    // The chat's last message before this one, so an older message with the
+    // same words is never taken for this one.
+    let before: number | null = null;
     // The gateway may have kept the message with the chat before it failed.
-    // If it did not, the words go back in the box.
+    // If it did not, or that cannot be read yet, the words go back in the box.
     const putBackUnlessStored = async (sid: string) => {
       const list = await loadEvents(sid);
-      if (typed !== undefined && !(list && wasStored(list, text, before))) putBack(typed);
+      if (typed === undefined) return;
+      if (list && before !== null && wasStored(list, text, before)) return;
+      putBack(typed);
+      if (!list || before === null) setDoubt({ sid, text: typed.trim(), after: before });
     };
     try {
       let sid = chatId;
@@ -433,8 +493,17 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
         setChatId(sid);
       }
       runSessionRef.current = sid;
+      if (!chatId) before = 0;
+      else {
+        const known = loadedEvents?.sid === sid ? loadedEvents.list : await loadEvents(sid);
+        before = known ? (known.at(-1)?.seq ?? 0) : null;
+      }
       const target = await modelForSend(sid);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        // Stopped before anything was sent: no reply is on its way.
+        if (controllerRef.current === controller) setStreamingText(null);
+        return;
+      }
       if ('error' in target) {
         setError(target.error);
         setStreamingText(null);
@@ -455,7 +524,7 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
           provider: target.model.provider,
           model_id: target.model.model_id,
           endpoint: target.model.endpoint,
-          privacy_class: privacy,
+          privacy_class: effective.level,
           explanation_level: LEVEL,
         }),
       });
@@ -482,7 +551,11 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
         setError(posted ? 'Lost the connection. The reply may still be running.' : messageOf(err, UNREACHABLE));
         lost.current = answered;
         if (!answered) setStreamingText(null);
-        if (posted && !answered && runSessionRef.current) await putBackUnlessStored(runSessionRef.current);
+        if (posted && !answered && runSessionRef.current) {
+          await putBackUnlessStored(runSessionRef.current);
+          // Reading the chat may have failed too: the reply may still be running.
+          if (doubtRef.current) setError('Lost the connection. The reply may still be running.');
+        }
       }
     } finally {
       // Never taken by the gateway: cleared words go back.
@@ -519,6 +592,7 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
     const mine = {};
     takingDraft.current = mine;
     try {
+      if (await heldBack(text)) return;
       const target = await modelForSend(sid);
       if ('error' in target) {
         setError(target.error);
@@ -575,6 +649,20 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
       document.removeEventListener('visibilitychange', look);
     };
   }, [reachable]);
+
+  // While it is not known whether words arrived, keep trying to read the chat.
+  useEffect(() => {
+    if (!doubt || doubt.after === null) return;
+    let timer: number;
+    let tries = 0;
+    const look = () => {
+      if (activeRef.current === doubt.sid && !controllerRef.current) comeBack.current();
+      else void loadEvents(doubt.sid);
+      timer = window.setTimeout(look, RETRY_MS[Math.min(++tries, RETRY_MS.length - 1)]);
+    };
+    timer = window.setTimeout(look, RETRY_MS[0]);
+    return () => window.clearTimeout(timer);
+  }, [doubt, loadEvents]);
 
   // Only if the owner turned loading while typing on.
   const typingLoads = useTypingLoads();
@@ -640,6 +728,7 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
     prompt,
     changePrompt,
     privacy,
+    effective,
     lockSource,
     changePrivacy,
     ready,
@@ -664,6 +753,16 @@ export function useChat({ chatId, setChatId, reachable, onListChanged, showList,
     btw,
     setBtw,
     reconnect: () => comeBack.current(),
+    /** It is not known whether words given back arrived. */
+    unsure: !!doubt && doubt.sid === chatId,
+    asking: asking !== null,
+    sendAnyway: () => {
+      const words = asking;
+      setAsking(null);
+      setDoubt(null);
+      if (words !== null) void send();
+    },
+    keepWaiting: () => setAsking(null),
   };
 }
 

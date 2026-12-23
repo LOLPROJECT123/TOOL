@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { ReactNode } from 'react';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
@@ -28,9 +29,11 @@ interface Props {
   onOpen: (id: string) => void;
   onNew: () => void;
   onClose: () => void;
+  /** The screen tabs, when the screen is too short to keep them below. */
+  tabs: ReactNode;
 }
 
-export function Sidebar({ sessions, problem, current, onOpen, onNew, onClose }: Props) {
+export function Sidebar({ sessions, problem, current, onOpen, onNew, onClose, tabs }: Props) {
   const [search, setSearch] = useState('');
   const found = (sessions ?? []).filter((s) => s.title.toLowerCase().includes(search.toLowerCase()));
   return (
@@ -47,6 +50,7 @@ export function Sidebar({ sessions, problem, current, onOpen, onNew, onClose }: 
           <Icon path={ICONS.new} size={18} /> New
         </button>
       </div>
+      {tabs}
     </Sheet>
   );
 }

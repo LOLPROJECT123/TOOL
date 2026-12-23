@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { MobileEntry, Recent } from './entries';
+import { readRecents, type MobileEntry, type Recent } from './entries';
 import { Sheet } from './Sheet';
 
 interface Props {
@@ -34,7 +34,7 @@ export function EntryRecents({ entry, onPick, onClose }: { entry: MobileEntry; o
   });
   useEffect(() => {
     let stale = false;
-    entry.recents?.().then(
+    if (entry.recents) readRecents(entry).then(
       (items) => !stale && setState({ items, empty: 'Nothing recent yet.' }),
       () => !stale && setState({ items: [], empty: 'Could not load the recent items.' }),
     );
