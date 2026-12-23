@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { BtwPanel } from '../../components/BtwPanel';
 import { Icon } from '../shell/icons';
@@ -25,7 +25,24 @@ export function Composer({ chat, chatId, onSettings }: Props) {
     was.current = sending;
     since.current = performance.now();
   }, [sending]);
-  const justSwapped = () => performance.now() - since.current < STOP_AFTER_MS;
+  /** A press came too soon after the button changed, and did nothing. */
+  const [early, setEarly] = useState(false);
+  useEffect(() => {
+    if (!early) return;
+    const timer = window.setTimeout(() => setEarly(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [early]);
+  const press = (act: () => void) => () => {
+    if (performance.now() - since.current < STOP_AFTER_MS) setEarly(true);
+    else {
+      setEarly(false);
+      act();
+    }
+  };
+  // A key held down must not press again once the button has changed.
+  const noRepeat = (e: { key: string; repeat: boolean; preventDefault: () => void }) => {
+    if (e.repeat && e.key === 'Enter') e.preventDefault();
+  };
   return (
     <div className="m-dock">
       {chat.error && (
@@ -46,6 +63,17 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           </button>
         </div>
       )}
+      {chat.lockNote && !chat.asking && (
+        <div className="m-problem m-error" role="alert">
+          {chat.lockNote}
+          <button type="button" className="m-text-button" onClick={chat.closeLockNote}>
+            Close
+          </button>
+        </div>
+      )}
+      <p className="m-hidden" role="status">
+        {early ? 'That button had just changed, so the press did nothing.' : ''}
+      </p>
       {btw && btw.sid === chatId && (
         <div className="m-extra">
           <BtwPanel
@@ -110,16 +138,26 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           }}
         />
         {sending ? (
-          <button type="button" className="m-round" onClick={() => {
-              if (!justSwapped()) void chat.stop();
-            }} aria-label="Stop the reply">
+          <button
+            type="button"
+            className="m-round"
+            style={early ? { opacity: 0.45 } : undefined}
+            onClick={press(() => void chat.stop())}
+            onKeyDown={noRepeat}
+            aria-label="Stop the reply"
+          >
             <Icon path={ICONS.stop} />
           </button>
         ) : (
-          <button type="button" className="m-round" onClick={(e) => {
-              // `detail` is 0 for a press from the keyboard, which cannot miss.
-              if (e.detail === 0 || !justSwapped()) void slash.submit();
-            }} disabled={!prompt.trim()} aria-label="Send">
+          <button
+            type="button"
+            className="m-round"
+            style={early ? { opacity: 0.45 } : undefined}
+            onClick={press(() => void slash.submit())}
+            onKeyDown={noRepeat}
+            disabled={!prompt.trim()}
+            aria-label="Send"
+          >
             <Icon path={ICONS.send} />
           </button>
         )}

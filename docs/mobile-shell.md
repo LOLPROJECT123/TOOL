@@ -104,10 +104,17 @@ and unmounted when the owner leaves it.
   very large text on a very small screen, its buttons come first and the words
   scroll; the message box is one line high meanwhile.
 - Send and Stop share a place. For half a second after one turns into the
-  other, a tap does nothing. Enter on a keyboard works at once.
+  other, a press on that button does nothing, by finger, mouse or keyboard: the
+  button dims and a screen reader is told. Enter in the message box works at
+  once.
 - When words cannot be queued because it is not known whether they arrived, the
-  reason stays until the owner types, sends or closes it, and changes once the
-  chat can be read.
+  reason stays until the owner types, sends or closes it. Once the chat can be
+  read, the screen says whether the message arrived, also after it was closed,
+  and says why if the words leave the box.
+- The Local Only lock is read again when Home is shown, when the page comes back
+  to the front and before each send. If it was turned on elsewhere, the screen
+  says so and the words stay in the box. While it cannot be read, privacy shows
+  as unknown and messages are sent as Local Only.
 
 ## What is kept on the device
 

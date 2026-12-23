@@ -29,7 +29,11 @@ interface Doubt {
   after: number | null;
   /** The chat was read and still cannot say: stop looking by itself. */
   read?: boolean;
+  /** The words came back instead of being queued: say how it turned out. */
+  queued?: boolean;
 }
+const LOCKED_ELSEWHERE = 'Local Only was turned on elsewhere, so nothing from here goes to an online model.';
+const LOCK_STOPPED = 'Local Only was turned on elsewhere. Nothing was sent; your words are still in the box.';
 const LOST = 'Lost the connection to the reply. It may still be running.';
 const LOST_SEND = 'Lost the connection. The reply may still be running.';
 const NOT_ARRIVED = 'That message did not arrive. It is back in the box.';
@@ -70,6 +74,23 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   // Local Only until the gateway has said otherwise.
   const [privacy, setPrivacy] = useState<Privacy>('local_only');
   const [lockSource, setLockSource] = useState<string | null>(null);
+  /** The last read of the lock failed: nothing may go to an online model. */
+  const [lockUnknown, setLockUnknown] = useState(false);
+  /** Said when the lock turned out to have been turned on somewhere else. */
+  const [lockNote, setLockNote] = useState<string | null>(null);
+  // The same two, for a send that is already under way.
+  const privacyRef = useRef<Privacy>('local_only');
+  const lockUnknownRef = useRef(false);
+  /** Counts the owner's own changes: a read begun before one is out of date. */
+  const lockChanges = useRef(0);
+  const choose = useCallback((next: Privacy) => {
+    privacyRef.current = next;
+    setPrivacy(next);
+  }, []);
+  const known = useCallback((yes: boolean) => {
+    lockUnknownRef.current = !yes;
+    setLockUnknown(!yes);
+  }, []);
   const [ready, setReady] = useState(false);
   const [startNote, setStartNote] = useState<string | null>(null);
   const [setupProblem, setSetupProblem] = useState<string | null>(null);
@@ -101,9 +122,44 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
    * running reply up does not clear it: only the owner does.
    */
   const [kept, setKept] = useState<{ sid: string; message: string } | null>(null);
+  const promptRef = useRef(prompt);
+  useEffect(() => {
+    promptRef.current = prompt;
+  }, [prompt]);
   /** Words the owner is asked about before they are sent a second time. */
   const [asking, setAsking] = useState<string | null>(null);
-  const effective = effectivePrivacy(privacy, chatPrivacy);
+  const shownPrivacy: Privacy = lockUnknown ? 'local_only' : privacy;
+  const effective = effectivePrivacy(shownPrivacy, chatPrivacy);
+  /** The level to send with now, which may be newer than the last render's. */
+  const sendLevel = () => effectivePrivacy(lockUnknownRef.current ? 'local_only' : privacyRef.current, chatPrivacy).level;
+
+  /** Reads the lock again. It can only make this page stricter. */
+  const readLock = useCallback(async () => {
+    const asked = lockChanges.current;
+    try {
+      const lock = await getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.');
+      if (typeof lock.enabled !== 'boolean') throw new Error('lock');
+      if (asked !== lockChanges.current) return;
+      known(true);
+      setLockSource(lock.source ?? null);
+      if (!lock.enabled) setLockNote(null);
+      else if (privacyRef.current === 'api_ok') {
+        choose('local_only');
+        setLockNote(LOCKED_ELSEWHERE);
+      }
+    } catch {
+      if (asked === lockChanges.current) known(false);
+    }
+  }, [choose, known]);
+
+  /** Before words leave. True when the lock has been turned on meanwhile. */
+  const lockedMeanwhile = async () => {
+    const was = privacyRef.current;
+    await readLock();
+    const locked = was === 'api_ok' && privacyRef.current === 'local_only';
+    setLockNote(locked ? LOCK_STOPPED : null);
+    return locked;
+  };
 
   useEffect(() => {
     if (!reachable || ready) return;
@@ -120,6 +176,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setStartNote(builtInReason(answer));
         setDiscovery(found);
         setLockSource(lock.source ?? null);
+        known(true);
         setChosen(start);
         // Local Only stays until the owner chooses otherwise.
         setSetupProblem(null);
@@ -131,15 +188,18 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     return () => {
       stale = true;
     };
-  }, [reachable, ready, setupTry]);
+  }, [reachable, ready, setupTry, known]);
 
   const changePrivacy = async (next: Privacy) => {
     setError(null);
+    setLockNote(null);
+    lockChanges.current += 1;
     try {
       const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
       const data = await res.json().catch(() => ({}));
       if (res.status === 409) {
-        setPrivacy('local_only');
+        choose('local_only');
+        known(true);
         setLockSource(data.source ?? 'env');
         setError(data.error || 'Local Only is locked on by the computer running Harness.');
         return;
@@ -148,7 +208,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setError(problemText(res.status, data, 'Could not change the privacy level.'));
         return;
       }
-      setPrivacy(data.enabled ? 'local_only' : 'api_ok');
+      lockChanges.current += 1;
+      choose(data.enabled ? 'local_only' : 'api_ok');
+      known(true);
       setLockSource(data.source ?? null);
     } catch {
       setError('Could not reach Harness to change the privacy level.');
@@ -205,11 +267,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
     const res = await fetch(
       '/api/model-picker/use',
-      postJson({ session_id: sid, privacy_class: effective.level, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
+      postJson({ session_id: sid, privacy_class: sendLevel(), provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (shown()) setRefused(modelKey(want));
+      // Not a refusal of the model while the lock cannot be read.
+      if (shown() && !lockUnknownRef.current) setRefused(modelKey(want));
       const why = problemText(res.status, data, UNAVAILABLE_MESSAGE);
       return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
     }
@@ -224,7 +287,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       'Could not start a chat.',
       postJson({
         title,
-        privacy_class: privacy,
+        privacy_class: lockUnknownRef.current ? 'local_only' : privacyRef.current,
         provider: base.provider,
         model_id: base.model_id,
         efficiency_mode: 'Auto',
@@ -251,14 +314,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
             // With the chat's earlier state unknown, only absence is certain.
             const seen = wasStored(list, open.text, open.after ?? 0);
             if (seen && open.after !== null) {
+              // If the box loses words, say why.
+              const emptied = takeBack(promptRef.current, open.typed) !== promptRef.current;
               setPrompt((draft) => takeBack(draft, open.typed));
               setError(null);
+              setKept({ sid, message: emptied ? 'That message arrived, so it was taken out of the box.' : 'That message arrived.' });
             } else if (!seen && sid === activeRef.current) {
               setError((said) => (said === LOST_SEND ? NOT_ARRIVED : said));
             }
             if (!seen || open.after !== null) {
-              const outcome = seen ? 'That message arrived, so it was taken out of the box.' : NOT_ARRIVED;
-              setKept((k) => (k && k.sid === sid ? { sid, message: outcome } : k));
+              if (!seen && open.queued) setKept({ sid, message: NOT_ARRIVED });
               setAsking(null);
               setDoubt(null);
             } else if (!open.read) {
@@ -431,7 +496,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     provider: model.provider,
     model_id: model.model_id,
     endpoint: model.endpoint,
-    privacy_class: effective.level,
+    privacy_class: sendLevel(),
     explanation_level: LEVEL,
   });
 
@@ -456,9 +521,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       const seen = wasStored(list, open.text, open.after ?? 0);
       if (!seen) {
         setError(null);
+        setKept(open.queued ? { sid: open.sid, message: 'The earlier try did not arrive.' } : null);
         return null;
       }
       if (open.after !== null) {
+        // The line below says it.
+        setKept(null);
         setError('That message is already in the chat, so it was not sent again.');
         return { keep: text === open.text ? '' : takeBack(typed, open.typed) };
       }
@@ -498,6 +566,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setKept(null);
     const mine = {};
     if (typed !== undefined) takingDraft.current = mine;
+    if (await lockedMeanwhile()) {
+      if (takingDraft.current === mine) takingDraft.current = null;
+      if (override !== undefined && typed !== undefined) putBack(typed);
+      return;
+    }
     const held = await heldBack(text, typed ?? '');
     if (held) {
       if (takingDraft.current === mine) takingDraft.current = null;
@@ -575,7 +648,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           provider: target.model.provider,
           model_id: target.model.model_id,
           endpoint: target.model.endpoint,
-          privacy_class: effective.level,
+          privacy_class: sendLevel(),
           explanation_level: LEVEL,
         }),
       });
@@ -596,7 +669,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           if (seen !== false) {
             if (typed !== undefined) {
               putBack(typed);
-              setDoubt({ sid, text, typed, after: before });
+              setDoubt({ sid, text, typed, after: before, queued: true });
             }
             setKept({ sid, message: "Harness can't tell yet whether this message arrived, so it was not queued." });
             return;
@@ -662,6 +735,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const mine = {};
     takingDraft.current = mine;
     try {
+      if (await lockedMeanwhile()) return;
       if (await heldBack(text, prompt)) return;
       const target = await modelForSend(sid);
       if ('error' in target) {
@@ -719,6 +793,21 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       document.removeEventListener('visibilitychange', look);
     };
   }, [reachable]);
+
+  // The lock may have been turned on while the page was not in front.
+  useEffect(() => {
+    const look = () => {
+      if (document.visibilityState === 'visible') void readLock();
+    };
+    const soon = reachable ? window.setTimeout(look, 0) : undefined;
+    document.addEventListener('visibilitychange', look);
+    window.addEventListener('focus', look);
+    return () => {
+      window.clearTimeout(soon);
+      document.removeEventListener('visibilitychange', look);
+      window.removeEventListener('focus', look);
+    };
+  }, [reachable, readLock]);
 
   // While it is not known whether words arrived, keep trying to read the chat.
   useEffect(() => {
@@ -798,9 +887,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     events,
     prompt,
     changePrompt,
-    privacy,
+    privacy: shownPrivacy,
     effective,
     lockSource,
+    lockUnknown,
+    lockNote,
+    closeLockNote: () => setLockNote(null),
+    readLock,
     changePrivacy,
     ready,
     setupProblem,
