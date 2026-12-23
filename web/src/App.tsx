@@ -32,6 +32,7 @@ import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, 
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import { useSlashCommands } from './components/CommandMenu';
+import { OwnCommandsCard } from './components/OwnCommandsCard';
 import { BtwPanel } from './components/BtwPanel';
 import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
 import {
@@ -84,6 +85,9 @@ const BUILTIN_MODELS = [
 const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
 
 /** The chat's pinned model, or null. Throws when it cannot be read. */
+/** In an error that holds the only copy of the words; watching a reply keeps it. */
+const NOT_PUT_BACK = 'Could not check whether your message was saved, so it was not put back.';
+
 async function readPin(sessionId: string): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
   if (!res.ok) throw new Error('pin');
@@ -629,7 +633,7 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     runSessionRef.current = sid;
-    setChatError(null);
+    setChatError((e) => (e?.includes(NOT_PUT_BACK) ? e : null));
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
@@ -659,6 +663,26 @@ export default function App() {
     }
   };
 
+  /**
+   * Whether the gateway saved `text` as a message after event `after`, read
+   * from the chat itself. Null when the chat cannot be read.
+   */
+  const wasSaved = async (sid: string, text: string, after: number): Promise<boolean | null> => {
+    try {
+      const res = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
+      const list: EventRecord[] | null = res.ok ? await res.json() : null;
+      if (!Array.isArray(list)) return null;
+      if (sid === activeSessionRef.current) setEvents(list);
+      return list.some((e) => e.seq > after && e.actor_kind === 'user' && e.payload?.text === text);
+    } catch {
+      return null;
+    }
+  };
+
+  /** Take the sent words out of the box, keeping anything typed since. */
+  const removeSent = (sent: string) =>
+    setPrompt((draft) => (draft.startsWith(sent) ? draft.slice(sent.length).trimStart() : draft));
+
   // `typed` is what the composer held, when the words came from it.
   const sendMessage = async (
     overrideText?: string,
@@ -670,20 +694,25 @@ export default function App() {
     // Words that were not taken go back before anything typed since, once.
     const putBack = (words: string) =>
       setPrompt((draft) => (draft && draft !== words ? `${words}\n\n${draft}` : words));
+    // Slash input has already cleared the box, so words not sent go back.
+    const giveBack = () => {
+      if (overrideText !== undefined && typed !== undefined) putBack(typed);
+    };
     // A second Enter must not take the same draft again.
     if (typed !== undefined && takingDraft.current) {
-      // Slash input has already cleared the box.
-      if (overrideText !== undefined) putBack(typed);
+      giveBack();
       return;
     }
     if (sending) {
       // A typed message waits its turn; the other buttons do nothing meanwhile.
       if (overrideText === undefined) void queueDraft('queue');
+      else giveBack();
       return;
     }
     // With no chat yet there is no pin: check before making one.
     if (!activeSessionId && selection.problem) {
       setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
+      giveBack();
       return;
     }
     setChatError(null);
@@ -695,19 +724,41 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqStart = performance.now();
+    // Set once the words are on their way to the gateway.
+    let posted = false;
+    // A chat whose running reply to watch once this send is done.
+    let watch: string | null = null;
     try {
       const sid = await ensureSession();
       runSessionRef.current = sid;
       const target = await modelForSend(sid);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        giveBack();
+        return;
+      }
       if ('error' in target) {
         setChatError(target.error);
         setStreamingText(null);
+        giveBack();
         return;
       }
-      if (!overrideText) setPrompt('');
+      if (!overrideText && typed !== undefined) removeSent(typed);
       // The draft is taken (slash input cleared the box already).
       if (takingDraft.current === mine) takingDraft.current = null;
+      const lastSeq = events.reduce((n, e) => (e.session_id === sid ? Math.max(n, e.seq) : n), 0);
+      // After a failure the words go back only if the gateway did not save
+      // them, so they are never there twice.
+      const unsure = (why: string) =>
+        typed === undefined
+          ? why
+          : `${why} ${NOT_PUT_BACK} Your message: ${typed}`;
+      const failed = async (why: string, notSaved: boolean) => {
+        const saved = notSaved ? false : await wasSaved(sid, text, lastSeq);
+        if (saved === false && typed !== undefined) putBack(typed);
+        setChatError(saved === null ? unsure(why) : why);
+        setStreamingText(null);
+      };
+      posted = true;
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -720,20 +771,35 @@ export default function App() {
           privacy_class: privacyClass,
           explanation_level: overrideLevel ?? explanationLevel,
         }),
+      }).catch(async (err: Error) => {
+        if (err.name !== 'AbortError') await failed(err.message || 'Failed to send message', false);
+        return null;
       });
+      if (!res) return;
       if (!res.ok || !res.body) {
         const errData = await res.json().catch(() => ({}));
         // Another reply got there first: keep the words by queueing them.
         if (res.status === 409 && errData.status === 'working') {
-          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
-          // Not queued (a full queue, say): the words go back in the box.
-          if (problem && typed !== undefined) putBack(typed);
-          if (problem) setChatError(problem);
+          // The reply may be to this very message: a request the browser
+          // sent again after a dropped connection finds it already saved.
+          const saved = await wasSaved(sid, text, lastSeq);
+          if (saved === true) {
+            watch = sid;
+          } else if (saved === null) {
+            setChatError(unsure(errData.error || 'This chat is still working on a reply.'));
+          } else {
+            const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
+            // Not queued (a full queue, say): the words go back in the box.
+            if (problem && typed !== undefined) putBack(typed);
+            if (problem) setChatError(problem);
+          }
           setStreamingText(null);
           return;
         }
-        setChatError(errData.error || `Failed to stream message (${res.status})`);
-        setStreamingText(null);
+        // These are refused before the message is stored. After any other
+        // answer it may have been stored, so the chat is read first.
+        const refused = [400, 401, 403, 404, 409, 413].includes(res.status);
+        await failed(errData.error || `Failed to stream message (${res.status})`, refused);
         return;
       }
 
@@ -747,6 +813,7 @@ export default function App() {
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
         setChatError((err as Error)?.message || 'Failed to send message');
+        if (!posted) giveBack();
       }
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
@@ -755,6 +822,7 @@ export default function App() {
         runSessionRef.current = null;
         setSending(false);
       }
+      if (watch) void attachToRun(watch);
     }
   };
 
@@ -781,28 +849,41 @@ export default function App() {
     },
   });
 
-  /** Send the draft while a reply is being written. */
-  const queueDraft = async (mode: SendMode) => {
-    const text = prompt.trim();
-    const sid = runSessionRef.current ?? activeSessionId;
-    if (!text || !sid || takingDraft.current) return;
+  /**
+   * Send the draft while a reply is being written. `parsed` is what the
+   * command parser read the draft as. A returned message says why it was not
+   * queued; the words then stay in the box.
+   */
+  const queueDraft = async (mode: SendMode, parsed?: string): Promise<string | null> => {
+    const typed = prompt;
+    const text = parsed ?? typed.trim();
+    // The chat that was open at Enter, even if another one is open by now.
+    const sid = activeSessionId ?? runSessionRef.current;
+    const stays = 'Your words are still in the box.';
+    if (!text || !sid || takingDraft.current) return `This could not be queued. ${stays}`;
     // A command is run, never sent to a model.
-    if (text.startsWith('/')) {
-      void slash.submit();
-      return;
+    if (parsed === undefined && text.startsWith('/')) {
+      void slash.submit(mode);
+      return null;
     }
+    // Names the chat when it is no longer the one on screen.
+    const notQueued = (why: string) => {
+      const elsewhere = activeSessionRef.current !== sid;
+      const title = sessions.find((s) => s.id === sid)?.title;
+      const where = elsewhere ? ` in the chat “${title ?? 'you were in'}”` : '';
+      setChatError(elsewhere ? `Not queued${where}: ${why}` : why);
+      return `This could not be queued${where}. ${stays}`;
+    };
     setChatError(null);
     const mine = {};
     takingDraft.current = mine;
     try {
       const target = await modelForSend(sid);
-      if ('error' in target) {
-        setChatError(target.error);
-        return;
-      }
+      if ('error' in target) return notQueued(target.error);
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
-      if (problem) setChatError(problem);
-      else setPrompt((draft) => (draft.trim() === text ? '' : draft));
+      if (problem) return notQueued(problem);
+      removeSent(typed);
+      return null;
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
     }
@@ -890,6 +971,7 @@ export default function App() {
     running: sending,
     // Slash input hands over composer words (`//x`, a path), so they can be put back.
     send: (text?: string) => sendMessage(text, undefined, prompt),
+    queue: (text, mode) => queueDraft(mode, text),
     actions: {
       new: handleNewChat,
       sessions: () => {
@@ -1812,6 +1894,7 @@ export default function App() {
           <div className="content-scroll"><div className="container-narrow">
             <section className="summary-banner"><div><h2>Settings</h2><p>Plain controls for privacy, explanations, speed and appearance. Everything runs locally by default; paid models are optional.</p></div></section>
             <VoiceSettingsPanel />
+            <OwnCommandsCard />
             <div className="card"><div className="kv-list">
               <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
               <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
