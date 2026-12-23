@@ -110,6 +110,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** New chat presses: a new chat has no id to tell one from the next. */
   const [visit, setVisit] = useState(0);
   const visits = useRef(0);
+  /** Set while a send's request has not left: stopping it ends only the wait. */
+  const notLeft = useRef<AbortController | null>(null);
   /** The send that has not reached the gateway yet. */
   const unsent = useRef<object | null>(null);
   const runSessionRef = useRef<string | null>(null);
@@ -511,6 +513,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const stop = async () => {
     const controller = controllerRef.current;
     const sid = runSessionRef.current;
+    // Nothing of this page is on the gateway yet: only the waiting ends, at
+    // once. A reply running in the chat is someone else's, and is left alone.
+    if (controller && notLeft.current === controller) {
+      letGo();
+      clearLive();
+      return;
+    }
     if (sid) {
       try {
         const res = await fetch(`/api/sessions/${sid}/cancel`, { method: 'POST' });
@@ -630,6 +639,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     // A new chat has no id yet: nothing else may pass for it meanwhile.
     runSessionRef.current = chatId;
     unsent.current = mine;
+    notLeft.current = controller;
     const started = performance.now();
     // Slash input clears the box before it hands the words over.
     let cleared = override !== undefined && typed !== undefined;
@@ -692,6 +702,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       }
       unsent.current = null;
       if (takingDraft.current === mine) takingDraft.current = null;
+      notLeft.current = null;
       posted = true;
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',

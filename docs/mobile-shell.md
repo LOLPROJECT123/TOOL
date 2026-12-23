@@ -113,6 +113,8 @@ and unmounted when the owner leaves it.
   reason stays until the owner types, sends or closes it. Once the chat can be
   read, the screen says whether the message arrived, also after it was closed,
   and says why if the words leave the box.
+- Stop before a message has left ends only the waiting: a reply that another
+  device has running in that chat goes on.
 - The Local Only lock is read again when Home is shown, when the page comes back
   to the front, before each send and before queueing. If it was turned on
   elsewhere, the screen says so and the words stay in the box. While it cannot be read, privacy shows
