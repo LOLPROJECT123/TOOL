@@ -1014,7 +1014,7 @@ fn another_versions_name_is_not_priced_by_a_shorter_row() {
     let refused = reserve_ask(&db, &run, &ask("openai_compat", "acme-2.1", 10), cap(5.0)).unwrap_err();
     let text = refused.to_string();
     assert_eq!(refused.code(), "no_price");
-    for part in ["acme-2.1", "PUT /api/spend/prices", "ends in \"-\""] {
+    for part in ["acme-2.1", "PUT /api/spend/prices", "ends in \"-\"", "needs its own row"] {
         assert!(text.contains(part), "{text}");
     }
     let far = Some("http://engine.example.com/v1");
@@ -1081,5 +1081,81 @@ fn several_starts_at_once_add_the_ledger_column() {
                 assert_eq!(open.join().unwrap(), Ok(()), "round {round}");
             }
         });
+    }
+}
+
+#[test]
+fn only_a_real_date_keeps_a_shorter_row_under_a_longer_one() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[
+        ("cheap", 1.0), ("x", 1.0), ("x-v2", 100.0), ("x-5", 1.0), ("x-5-2", 100.0),
+        ("mistral-large", 1.0), ("mistral-large-2", 100.0), ("x-2", 1.0), ("x-2-1", 100.0),
+    ]);
+    for (model, row) in [
+        ("x-5-20260101", "x-5"),
+        ("x-5-2026-01-01", "x-5"),
+        ("x-5@20260101", "x-5"),
+        ("x-5-latest", "x-5"),
+    ] {
+        assert_eq!(pattern_of(&db, "openai_compat", model).as_deref(), Some(row), "{model}");
+    }
+    for (model, longer) in [
+        ("x-5-200", "x-5-2"),
+        ("x-5-2000", "x-5-2"),
+        ("x-5-2411", "x-5-2"),
+        ("x-5-200.100", "x-5-2"),
+        ("x-5-20261301", "x-5-2"),
+        ("x-5-20260230", "x-5-2"),
+        ("x-5.20260101", "x-5-2"),
+        ("x-v20", "x-v2"),
+        ("mistral-large-2411", "mistral-large-2"),
+        ("x-2-1106", "x-2-1"),
+    ] {
+        let run = Run::start("owner", limits(50.0, 8));
+        let refused = reserve_ask(&db, &run, &ask("openai_compat", model, 10), cap(50.0)).unwrap_err();
+        assert_eq!(refused.code(), "no_price", "{model}");
+        // Answered by it: unconfirmed, at the longer row, the dearer one.
+        assert_eq!(settle_answered(&db, "cheap", model), ("unconfirmed".into(), 0.1), "{model} {longer}");
+    }
+}
+
+/// One call reserved for `asked`, answered by `answered` with 1000 output
+/// tokens: the ledger row's status and cost.
+fn settle_answered(db: &Database, asked: &str, answered: &str) -> (String, f64) {
+    let run = Run::start("owner", limits(50.0, 8));
+    let p = reserve_ask(db, &run, &ask("openai_compat", asked, 1_000), cap(50.0)).unwrap();
+    p.mark_sent();
+    let mut m = GenerationMetrics { output_tokens: 1_000, usage_reported: true, model_answered: Some(answered.into()), ..Default::default() };
+    p.settle(&mut m);
+    db.with_conn(|c| Ok(c.query_row("SELECT status, actual_usd FROM spend_ledger ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?))
+        .unwrap()
+}
+
+#[test]
+fn an_answer_with_no_price_of_its_own_is_counted_at_the_dearer_row() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("acme", 1.0), ("acme-2", 100.0), ("acme-3", 1.0), ("big", 1000.0), ("acme-4", 5.0)]);
+    for asked in ["acme", "acme-mini", "acme-3"] {
+        for answered in ["acme-2.1", "acme-20"] {
+            assert_eq!(settle_answered(&db, asked, answered), ("unconfirmed".into(), 0.1), "{asked} {answered}");
+        }
+    }
+    assert_eq!(settle_answered(&db, "big", "acme-2.1"), ("unconfirmed".into(), 1.0));
+    // A name no row begins keeps the reserved price.
+    assert_eq!(settle_answered(&db, "acme", "other"), ("settled".into(), 0.001));
+    // The asked model with its date written after a dot.
+    assert_eq!(settle_answered(&db, "acme-4", "acme-4.20260101"), ("settled".into(), 0.005));
+    // Another version of an exact row.
+    prices::upsert(&db, price("openai_compat", "solo-4", 0.0, 5.0)).unwrap();
+    assert_eq!(settle_answered(&db, "solo-4", "solo-4.1"), ("unconfirmed".into(), 0.005));
+}
+
+#[test]
+fn a_longer_exact_row_also_stops_the_shorter_row() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("x", 1.0)]);
+    prices::upsert(&db, price("openai_compat", "x-2", 0.0, 100.0)).unwrap();
+    for (model, row) in [("x-2", Some("x-2")), ("x-3", Some("x")), ("x-2.1", None), ("x-2-mini", None), ("x-2-20260101", None)] {
+        assert_eq!(pattern_of(&db, "openai_compat", model).as_deref(), row, "{model}");
     }
 }

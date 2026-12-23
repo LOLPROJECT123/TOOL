@@ -53,7 +53,7 @@ pub enum SpendError {
 }
 
 /// How to add a missing price row. Settings only lists the rows.
-const ADD_A_PRICE: &str = "To add a price row, send it to PUT /api/spend/prices (Settings only lists the rows). A row for several versions of a model has match_kind \"prefix\" and a model_pattern that ends in \"-\".";
+const ADD_A_PRICE: &str = "To add a price row, send it to PUT /api/spend/prices (Settings only lists the rows). A row for several versions of a model has match_kind \"prefix\" and a model_pattern that ends in \"-\". Such a row does not cover the name without the \"-\", which needs its own row.";
 
 impl std::fmt::Display for SpendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -583,24 +583,30 @@ impl Permit {
             return None;
         }
         let asked = prices::normalize(&self.model);
-        let row = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())).ok().and_then(Result::ok);
-        // A name that begins with the reserved row's pattern and is not covered
-        // by it is another version. Without a row of its own it is priced on the
-        // reserved row, unconfirmed.
         let dated = dated_form(&name, &asked) || dated_form(&asked, &name);
-        if let Some(held) = &self.price {
-            let another = name.starts_with(&held.model_pattern) && !prices::covers(&held.model_pattern, answered);
-            if another && !dated && !row.as_ref().is_some_and(|r| names_model(answered, &r.model_pattern)) {
-                return Some((held.clone(), false));
+        let row = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())).ok().and_then(Result::ok);
+        let Some(row) = row else {
+            // No price for the answering name. If a row's pattern begins it, it
+            // is another version of something priced: the dearer of that row
+            // and the reserved one, unconfirmed. Otherwise the reserved row.
+            if dated {
+                return None;
             }
-        }
-        let row = row?;
+            let held = self.price.as_ref()?;
+            let begun = db.with_conn(|c| Ok(prices::begun_by(c, &self.provider, answered)?)).ok().flatten();
+            let another = name.starts_with(&held.model_pattern) && !prices::covers(&held.model_pattern, answered);
+            if begun.is_none() && !another {
+                return None;
+            }
+            let dearer = begun.filter(|b| prices::cost_of(b, metrics) > prices::cost_of(held, metrics));
+            return Some((dearer.unwrap_or_else(|| held.clone()), false));
+        };
         // A dated name of the asked model, or of the reserved row (an owner's
         // exact price), stays on the reserved row unless a longer row is that
         // model's own. The built-in rows are often shorter than a model name,
         // and a date can begin like a longer row (`claude-fable-5-2025…`
         // starts with `claude-fable-5-2`).
-        let same = |p: &str| dated_form(&name, &asked) || dated_form(&asked, &name) || names_model(answered, p);
+        let same = |p: &str| dated || names_model(answered, p);
         let reserved = self.price.as_ref().map(|p| p.model_pattern.as_str());
         let longer_own = |p: &str| row.model_pattern.len() > p.len() && names_model(answered, &row.model_pattern);
         if reserved.is_some_and(|p| !longer_own(p) && same(p)) {
