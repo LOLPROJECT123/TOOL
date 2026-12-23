@@ -8,7 +8,9 @@ For the open chat, the Context tab shows what each request to the model was made
 - **Tokens per part** are an estimate from the byte count.
 - **Input, cache read and cache write tokens** are the provider's figures, or "not reported".
 - **Does not add up** means the parts and the separately measured total differ. Nothing is adjusted.
-- **Model named in the reply** is shown only when it differs from the model you asked for.
+- **Model named in the reply** is the name the provider sent back, shown beside the model you asked for. If the provider sent none, the tab says "answering model not reported". A longer dated name is shown as sent; TOOL does not call it a different model. Rows from earlier versions kept the name only when it differed.
+- **Declined** means the provider refused the request. No reply was kept, nothing was sent to another model, and only the provider's category is recorded.
+- **Cut off** means the provider said the reply reached the length limit.
 
 ## Said versus recorded
 
@@ -27,7 +29,7 @@ The difference compares the full text of the tucked-away messages (for a large t
 
 ## What is stored
 
-One row per request: sizes, counts, part labels, provider and model names, and reported usage. No prompt, reply, note, skill or file text.
+One row per request: sizes, counts, part labels, provider and model names, the refusal category if any, and reported usage. No prompt, reply, note, skill or file text.
 
 ## Limits
 

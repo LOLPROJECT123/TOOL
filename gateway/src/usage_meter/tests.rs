@@ -229,6 +229,9 @@ fn request(e: &Env, sid: &str, seq: i64, provider: &str, model: &str, stated: bo
             usage: replied.then(|| Usage { input_tokens: input, ..Usage::default() }),
             model_served: None,
             prefix: None,
+            declined: false,
+            decline_category: None,
+            cut_off: false,
         },
         context::MAX_ROWS_PER_SESSION,
     )
