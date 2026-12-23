@@ -50,7 +50,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
         </div>
       )}
       {chat.asking && (
-        <div className="m-problem" role="alert">
+        <div className="m-problem m-ask" role="alert">
           Harness can't tell yet whether this message arrived.
           <button type="button" className="m-text-button" onClick={chat.sendAnyway}>
             Send it again

@@ -21,14 +21,15 @@ export class GatewayProblem extends Error {
 }
 
 /** A read that takes longer than this is given up. */
-const READ_MS = 8000;
+export const READ_MS = 8000;
 
 /**
  * JSON from the gateway, or a `GatewayProblem` with a plain message. Reads
- * have a time limit. Changes don't: giving one up would not undo it.
+ * have a time limit of `readMs`. Changes don't: giving one up would not undo
+ * it.
  */
-export async function getJson<T>(url: string, otherwise: string, init?: RequestInit): Promise<T> {
-  const limit = init?.method ? undefined : AbortSignal.timeout(READ_MS);
+export async function getJson<T>(url: string, otherwise: string, init?: RequestInit, readMs = READ_MS): Promise<T> {
+  const limit = init?.method ? undefined : AbortSignal.timeout(readMs);
   let res: Response;
   try {
     res = await fetch(url, limit ? { ...init, signal: limit } : init);

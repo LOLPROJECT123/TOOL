@@ -5,7 +5,7 @@ import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } 
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
-import { getJson, messageOf, postJson, problemText, UNREACHABLE } from '../shell/reach';
+import { getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
 import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
@@ -14,6 +14,8 @@ import { frameReader, giveBack, takeBack, wasStored, type Frame } from './words'
 
 const LEVEL = 'Simple';
 /** Pauses between tries to read a chat after a lost connection. */
+/** The first look for models on a slow computer takes a while. */
+const DISCOVERY_MS = 30000;
 const RETRY_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 
 /** Words given back while it was not known whether the chat holds them. */
@@ -40,7 +42,7 @@ export interface LiveMetrics {
 }
 
 async function readPin(sessionId: string): Promise<Key | null> {
-  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
+  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal: AbortSignal.timeout(READ_MS) });
   if (!res.ok) throw new Error('pin');
   return (await res.json()).pin;
 }
@@ -105,7 +107,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       try {
         const [lock, found] = await Promise.all([
           getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.'),
-          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.'),
+          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.', undefined, DISCOVERY_MS),
         ]);
         const answer = await askStartingModel();
         const start = startingChoice(found, answer);
@@ -435,7 +437,14 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     if (!open || open.sid !== chatId || !text.includes(open.text)) return null;
     const said = error;
     setError('Looking whether that message already arrived…');
-    const list = await loadEvents(open.sid);
+    let list = await loadEvents(open.sid);
+    // This read failed, but another one may have settled the matter meanwhile:
+    // then what it saw is read again.
+    if (!list && doubtRef.current?.text !== open.text) {
+      list = await loadEvents(open.sid);
+      // Still unreadable: keep asking, also on the next Send.
+      if (!list) setDoubt(open);
+    }
     if (list) {
       const seen = wasStored(list, open.text, open.after ?? 0);
       if (!seen) return null;
@@ -498,6 +507,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     let cleared = override !== undefined && typed !== undefined;
     let posted = false;
     let answered = false;
+    /** The reply to these words is already being written. */
+    let follow = false;
     // The chat's last message before this one, so an older message with the
     // same words is never taken for this one.
     let before: number | null = null;
@@ -563,6 +574,22 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setStreamingText(null);
         // Another reply got there first: keep the words by queueing them.
         if (res.status === 409 && data.status === 'working') {
+          // A browser may send a request again by itself. Then the chat holds
+          // the words already, and queueing would store them twice.
+          const list = await loadEvents(sid);
+          const seen = list ? wasStored(list, text, before ?? 0) : null;
+          if (seen && before !== null) {
+            follow = true;
+            return;
+          }
+          if (seen !== false) {
+            if (typed !== undefined) {
+              putBack(typed);
+              setDoubt({ sid, text, typed, after: before });
+            }
+            setError("Harness can't tell yet whether this message arrived, so it was not queued.");
+            return;
+          }
           const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model));
           if (problem) {
             if (typed !== undefined) putBack(typed);
@@ -595,6 +622,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         runSessionRef.current = null;
         setSending(false);
       }
+      // After this send has let go, so the running reply can be picked up.
+      if (follow) window.setTimeout(() => comeBack.current(), 0);
     }
   };
 

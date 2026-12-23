@@ -116,6 +116,11 @@ export function HomeScreen(props: Props) {
       ) : (
         <>
           <div className="m-chips">{chips(() => {})}</div>
+          {!chat.ready && !chat.setupProblem && !props.signedOut && props.reachable && (
+            <p className="m-note" role="status">
+              Looking for models…
+            </p>
+          )}
           {chat.setupProblem && !props.signedOut && (
             <p className="m-problem">
               {chat.setupProblem}

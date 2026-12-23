@@ -55,9 +55,7 @@ export function startingChoice(discovery: SystemDiscoveryReport, gateway: Gatewa
 export function builtInReason(gateway: GatewayStart | 'absent' | 'failed'): string | null {
   if (typeof gateway === 'string' || gateway.model || gateway.local_models !== true) return null;
   if (typeof gateway.changed_only !== 'boolean') return null;
-  return gateway.changed_only
-    ? 'Using the built-in model: the models found were changed to refuse less, or run elsewhere.'
-    : 'Using the built-in model: the models found run on another computer.';
+  return "Using the built-in model: the models found can't be used here as the starting model.";
 }
 
 /** Stricter first; the same order as the gateway's. */
