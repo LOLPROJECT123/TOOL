@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   EventRecord,
   RuntimeAdapterInfo,
@@ -84,10 +84,14 @@ const BUILTIN_MODELS = [
 /** The provider name the chat uses for a model found on this computer. */
 const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
 
-/** The chat's pinned model, or null. Throws when it cannot be read. */
+const LOCKED_NOTE = 'Local Only is locked for the gateway. Change it in the privacy menu under the message box.';
+const ENV_LOCKED_NOTE =
+  'Local Only is locked by HARNESS_LOCAL_ONLY where the gateway was started. Remove it there and restart TOOL to change this.';
+
 /** In an error that holds the only copy of the words; watching a reply keeps it. */
 const NOT_PUT_BACK = 'Could not check whether your message was saved, so it was not put back.';
 
+/** The chat's pinned model, or null. Throws when it cannot be read. */
 async function readPin(sessionId: string): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
   if (!res.ok) throw new Error('pin');
@@ -142,11 +146,36 @@ export default function App() {
   const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
   // Set once the owner uses the privacy level or the lock: loading leaves them alone then.
   const privacyTouched = useRef(false);
+  // The last change of the lock sent from this page.
+  const lockChange = useRef<Promise<void> | null>(null);
   const chosenNow = useRef(chosen);
   chosenNow.current = chosen;
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
   const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
   const [sending, setSending] = useState(false);
+  // Send takes Stop's place when a reply ends, so it stays off for a second:
+  // a click meant for Stop must not send the draft. Enter in the box still does.
+  const [wasSending, setWasSending] = useState(sending);
+  const [sendHeld, setSendHeld] = useState(0);
+  if (wasSending !== sending) {
+    setWasSending(sending);
+    if (!sending) setSendHeld((n) => n + 1);
+  }
+  useEffect(() => {
+    if (!sendHeld) return;
+    const timer = window.setTimeout(() => setSendHeld(0), 1000);
+    return () => window.clearTimeout(timer);
+  }, [sendHeld]);
+  // Stop takes its focus with it when a reply ends: the message box gets it.
+  const stopFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (sending || !stopFocused.current) return;
+    stopFocused.current = false;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    // On a touch screen the frame round the box, so no keyboard opens.
+    const touch = window.matchMedia('(pointer: coarse)').matches;
+    document.querySelector<HTMLElement>(touch ? '.composer-box' : '#chat-composer')?.focus();
+  }, [sending]);
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [streamMetrics, setStreamMetrics] = useState<{
     tokPerSec: number | null;
@@ -161,6 +190,8 @@ export default function App() {
   const runSessionRef = useRef<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
+  // An error that stays until the owner types, sends or closes it.
+  const keptError = useRef<string | null>(null);
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
   // Side question panel (#110): the chat it was opened for and its first question.
   const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
@@ -177,7 +208,16 @@ export default function App() {
     } catch { /* ignore */ }
   }, []);
 
-  const updatePrivacyPolicy = async (next: 'local_only' | 'api_ok') => {
+  const updatePrivacyPolicy = (next: 'local_only' | 'api_ok') => {
+    privacyTouched.current = true;
+    const earlier = lockChange.current;
+    lockChange.current = (async () => {
+      await earlier;
+      await sendLockChange(next);
+    })();
+  };
+
+  const sendLockChange = async (next: 'local_only' | 'api_ok') => {
     privacyTouched.current = true;
     setChatError(null);
     try {
@@ -213,6 +253,12 @@ export default function App() {
     const waiting: Selected = { provider: 'local_builtin', model_id: 'qwen3-4b-local' };
     setChosen((now) => (now === chosen ? waiting : now));
     setPrivacyClass('local_only');
+    const changeBefore = lockChange.current;
+    // A locked gateway always shows, whatever was picked while it was read.
+    const showLock = (lock: { enabled?: boolean; source?: string | null }) => {
+      setLocalOnlyLockSource(lock.source ?? null);
+      if (lock.enabled) setPrivacyClass('local_only');
+    };
     try {
       const [discRes, profRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
         fetch('/api/discovery'),
@@ -227,10 +273,24 @@ export default function App() {
       if (lockRes.ok) {
         const lockData = await lockRes.json();
         gatewayLocked = Boolean(lockData?.enabled);
-        setLocalOnlyLockSource(lockData?.source ?? null);
-        if (gatewayLocked) {
-          setPrivacyClass('local_only');
-        }
+        if (lockChange.current === changeBefore) showLock(lockData ?? {});
+      }
+      if (lockChange.current !== changeBefore) {
+        // Changed from here since it was read: read it again once that is done.
+        void (async () => {
+          let change: Promise<void> | null;
+          let now: { enabled?: boolean; source?: string | null } | null;
+          do {
+            change = lockChange.current;
+            await change;
+            now = await fetch('/api/settings/local-only', { signal: AbortSignal.timeout(10000) })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null);
+          } while (change !== lockChange.current);
+          // Unreadable: the stricter level is shown.
+          if (now) showLock(now);
+          else setPrivacyClass('local_only');
+        })();
       }
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
@@ -258,9 +318,9 @@ export default function App() {
               // The lock may have been turned on since it was read.
               const lock = await fetch('/api/settings/local-only', { signal: AbortSignal.timeout(10000) });
               if (!lock.ok || (await lock.json())?.enabled !== false) return;
-              if (chosenNow.current !== waiting) return;
+              if (chosenNow.current !== waiting || privacyTouched.current) return;
               first(paid.provider, paid.model_id);
-              if (!privacyTouched.current) setPrivacyClass('api_ok');
+              setPrivacyClass('api_ok');
             }
           } catch {
             // The built-in stays.
@@ -463,8 +523,11 @@ export default function App() {
   // Only if the owner turned loading while typing on (debounced). Otherwise
   // typing sends nothing.
   const typingLoads = useTypingLoads();
+  const lockNote =
+    localOnlyLockSource === 'env' ? ENV_LOCKED_NOTE : localOnlyLockSource !== null ? LOCKED_NOTE : undefined;
   const handlePromptChange = (val: string) => {
     setPrompt(val);
+    setChatError((e) => (e === keptError.current ? null : e));
     if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
     if (typingLoads && val.trim().length > 8 && selectedModel) {
       preloadTimer.current = window.setTimeout(() => {
@@ -524,7 +587,12 @@ export default function App() {
   };
 
   /** Read one run's SSE stream (fresh send or re-attach) into the chat view. */
-  const consumeRunStream = async (res: Response, reqStart: number, reattached: boolean) => {
+  const consumeRunStream = async (
+    res: Response,
+    reqStart: number,
+    reattached: boolean,
+    onError?: (why: string) => void,
+  ) => {
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -595,6 +663,9 @@ export default function App() {
       } else if (currentEvent === 'error') {
         outcome = 'error';
         setChatError(payload.error || 'Streaming error');
+        // A declined reply is not kept, so what was shown of it goes too.
+        if (payload.declined) setStreamingText(null);
+        onError?.(payload.error || '');
       } else if (currentEvent === 'cancelled') {
         outcome = 'cancelled';
         if (payload.saved === false) {
@@ -633,7 +704,7 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     runSessionRef.current = sid;
-    setChatError((e) => (e?.includes(NOT_PUT_BACK) ? e : null));
+    setChatError((e) => (e === keptError.current || e?.includes(NOT_PUT_BACK) ? e : null));
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
@@ -683,6 +754,15 @@ export default function App() {
   const removeSent = (sent: string) =>
     setPrompt((draft) => (draft.startsWith(sent) ? draft.slice(sent.length).trimStart() : draft));
 
+  /** An error about chat `sid`: names it once another chat is open. */
+  const about = (sid: string, why: string) => {
+    if (!activeSessionRef.current || activeSessionRef.current === sid) return why;
+    const name = `the chat “${sessions.find((s) => s.id === sid)?.title ?? 'you were in'}”`;
+    return /this chat/i.test(why)
+      ? why.replace(/this chat/i, (found) => found[0] + name.slice(1))
+      : `In ${name}: ${why}`;
+  };
+
   // `typed` is what the composer held, when the words came from it.
   const sendMessage = async (
     overrideText?: string,
@@ -701,6 +781,15 @@ export default function App() {
     // A second Enter must not take the same draft again.
     if (typed !== undefined && takingDraft.current) {
       giveBack();
+      return;
+    }
+    // The command parser answered after another chat was opened. The words
+    // belong to the chat open at Enter: the gateway sends them from its queue,
+    // so nothing of that reply shows here.
+    if (activeSessionId && activeSessionRef.current !== activeSessionId) {
+      void queueDraft('queue', text).then((problem) => {
+        if (problem) giveBack();
+      });
       return;
     }
     if (sending) {
@@ -755,7 +844,7 @@ export default function App() {
       const failed = async (why: string, notSaved: boolean) => {
         const saved = notSaved ? false : await wasSaved(sid, text, lastSeq);
         if (saved === false && typed !== undefined) putBack(typed);
-        setChatError(saved === null ? unsure(why) : why);
+        setChatError(saved === null ? unsure(about(sid, why)) : about(sid, why));
         setStreamingText(null);
       };
       posted = true;
@@ -786,12 +875,12 @@ export default function App() {
           if (saved === true) {
             watch = sid;
           } else if (saved === null) {
-            setChatError(unsure(errData.error || 'This chat is still working on a reply.'));
+            setChatError(unsure(about(sid, errData.error || 'This chat is still working on a reply.')));
           } else {
             const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
             // Not queued (a full queue, say): the words go back in the box.
             if (problem && typed !== undefined) putBack(typed);
-            if (problem) setChatError(problem);
+            if (problem) setChatError((keptError.current = about(sid, problem)));
           }
           setStreamingText(null);
           return;
@@ -803,13 +892,26 @@ export default function App() {
         return;
       }
 
-      const outcome = await consumeRunStream(res, reqStart, false);
+      let streamError: string | null = null;
+      const outcome = await consumeRunStream(res, reqStart, false, (why) => {
+        streamError = why;
+      });
       // A stopped reply is saved with the chat, so the live copy goes too.
       if ((outcome === 'done' || outcome === 'cancelled') && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
       await refreshAfterRun(sid);
+      // Words the chat does not hold come back. Stored ones can be copied there.
+      const why = streamError as string | null;
+      if (why !== null && typed !== undefined) {
+        const saved = await wasSaved(sid, text, lastSeq);
+        if (saved === false) putBack(typed);
+        else if (saved === null) setChatError(unsure(about(sid, why)));
+        else if (why.startsWith('Blocked by ')) {
+          setChatError(about(sid, `${why} Your message is in the chat. Nothing was sent to a model.`));
+        }
+      }
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
         setChatError((err as Error)?.message || 'Failed to send message');
@@ -871,7 +973,7 @@ export default function App() {
       const elsewhere = activeSessionRef.current !== sid;
       const title = sessions.find((s) => s.id === sid)?.title;
       const where = elsewhere ? ` in the chat “${title ?? 'you were in'}”` : '';
-      setChatError(elsewhere ? `Not queued${where}: ${why}` : why);
+      setChatError((keptError.current = elsewhere ? `Not queued${where}: ${why}` : why));
       return `This could not be queued${where}. ${stays}`;
     };
     setChatError(null);
@@ -884,6 +986,9 @@ export default function App() {
       if (problem) return notQueued(problem);
       removeSent(typed);
       return null;
+    } catch {
+      // Thrown words must still come back, so this is an answer too.
+      return notQueued('The gateway could not be reached.');
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
     }
@@ -1068,9 +1173,9 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <label className="local-only-toggle">
-          <span><strong>Local Only</strong><small>Block paid API calls · free local path</small></span>
-          <input type="checkbox" checked={privacyClass==='local_only'} onChange={(e)=>{privacyTouched.current=true;setPrivacyClass(e.target.checked?'local_only':'api_ok');}} aria-label="Local Only mode" />
+        <label className="local-only-toggle" title={lockNote}>
+          <span><strong>Local Only</strong><small id="local-only-note">{lockNote ?? 'Block paid API calls · free local path'}</small></span>
+          <input type="checkbox" checked={privacyClass==='local_only' || localOnlyLockSource !== null} disabled={localOnlyLockSource !== null} onChange={(e)=>{privacyTouched.current=true;setPrivacyClass(e.target.checked?'local_only':'api_ok');}} aria-label="Local Only mode" aria-describedby="local-only-note" />
         </label>
 
         <div className="section-label">Recent</div>
@@ -1525,6 +1630,7 @@ export default function App() {
                       {(ev.payload as { stopped_early?: boolean } | undefined)?.stopped_early && (
                         <span className="metrics-chip">Stopped early · tokens and cost not reported</span>
                       )}
+                      {(ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off && <span className="metrics-chip">Cut off · reached the length limit</span>}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
@@ -1564,8 +1670,11 @@ export default function App() {
 
             <div className="composer-dock">
               {chatError && (
-                <div className="context-meter" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
-                  <span>{chatError}</span>
+                <div className="context-meter chat-error" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
+                  <span tabIndex={0}>{chatError}</span>
+                  <button type="button" className="btn sm" aria-label="Close this message" onClick={() => setChatError(null)}>
+                    Close
+                  </button>
                 </div>
               )}
               <div className="context-meter">
@@ -1624,7 +1733,7 @@ export default function App() {
               )}
               {chatQueue.panel}
               {slash.menu}
-              <div className="composer-box">
+              <div className="composer-box" tabIndex={-1}>
                 <textarea
                   id="chat-composer"
                   placeholder="Ask anything…"
@@ -1720,6 +1829,8 @@ export default function App() {
                     <SendChoices disabled={!prompt.trim()} onSend={(mode) => void queueDraft(mode)} />
                     <button
                       id="stop-btn"
+                      onFocus={() => (stopFocused.current = true)}
+                      onBlur={() => (stopFocused.current = false)}
                       className="btn danger"
                       onClick={stopGeneration}
                     >
@@ -1731,7 +1842,7 @@ export default function App() {
                       id="send-btn"
                       className="btn primary"
                       onClick={() => void slash.submit()}
-                      disabled={!prompt.trim()}
+                      disabled={!prompt.trim() || sendHeld > 0}
                     >
                       Send
                     </button>
