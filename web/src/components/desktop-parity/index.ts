@@ -2,6 +2,7 @@ export { DesktopParityHub, type DesktopParityHubProps } from './DesktopParityHub
 export {
   CANONICAL_SLOTS,
   buildParitySlots,
+  filterParitySlots,
   getAvailableSlots,
   getDesktopParityRegistry,
   getUnavailableSlots,
@@ -9,6 +10,8 @@ export {
   readEntries,
   readRecents,
   resolveInitialSlotId,
+  summarizeAvailability,
+  type AvailabilitySummary,
   type CanonicalSlotDef,
   type Found,
   type MobileEntry,

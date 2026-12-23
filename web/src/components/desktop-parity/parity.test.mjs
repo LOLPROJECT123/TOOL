@@ -3,10 +3,12 @@ import test from 'node:test';
 import {
   CANONICAL_SLOTS,
   buildParitySlots,
+  filterParitySlots,
   getAvailableSlots,
   getUnavailableSlots,
   nextNavIndex,
   resolveInitialSlotId,
+  summarizeAvailability,
 } from './registry.ts';
 
 const StubComponent = () => null;
@@ -119,4 +121,60 @@ test('nextNavIndex handles arrow keys, Home, End, wrapping, and non-nav keys', (
   assert.equal(nextNavIndex(1, 'End', 4), 3);
   assert.equal(nextNavIndex(1, 'Enter', 4), null);
   assert.equal(nextNavIndex(0, 'ArrowDown', 0), null);
+});
+
+test('filterParitySlots matches by title or id case-insensitively and handles empty queries', () => {
+  const { slots } = buildParitySlots([
+    { path: '../../mobile/temp/entry.tsx', module: makeEntry({ id: 'temp-chat', title: 'Temporary chat', place: 'tile' }) },
+  ]);
+
+  assert.equal(filterParitySlots(slots, '').length, 9);
+  assert.equal(filterParitySlots(slots, '   ').length, 9);
+  assert.deepEqual(
+    filterParitySlots(slots, 'SET').map((s) => s.id),
+    ['settings'],
+  );
+  assert.deepEqual(
+    filterParitySlots(slots, 'temp-ch').map((s) => s.id),
+    ['temp-chat'],
+  );
+  assert.deepEqual(
+    filterParitySlots(slots, 's').map((s) => s.id),
+    ['images', 'projects', 'scheduled', 'plugins', 'settings'],
+  );
+  assert.equal(filterParitySlots(slots, 'zzzz-missing').length, 0);
+});
+
+test('summarizeAvailability reports honest available/total counts and label', () => {
+  const empty = buildParitySlots([]).slots;
+  assert.deepEqual(summarizeAvailability(empty), {
+    available: 0,
+    total: 8,
+    label: '0 of 8 screens in this build',
+  });
+
+  const partial = buildParitySlots([
+    { path: '../../mobile/agent/entry.tsx', module: makeEntry({ id: 'agent', title: 'Agent', place: 'tab' }) },
+    { path: '../../mobile/temp/entry.tsx', module: makeEntry({ id: 'temp-chat', title: 'Temporary chat', place: 'tile' }) },
+  ]).slots;
+  assert.deepEqual(summarizeAvailability(partial), {
+    available: 2,
+    total: 9,
+    label: '2 of 9 screens in this build',
+  });
+});
+
+test('nextNavIndex wraps correctly across filtered slot lists', () => {
+  const { slots } = buildParitySlots([
+    { path: '../../mobile/temp/entry.tsx', module: makeEntry({ id: 'temp-chat', title: 'Temporary chat', place: 'tile' }) },
+  ]);
+  const filtered = filterParitySlots(slots, 'ag');
+  assert.deepEqual(filtered.map((s) => s.id), ['agent', 'images']);
+  assert.equal(nextNavIndex(0, 'ArrowDown', filtered.length), 1);
+  assert.equal(nextNavIndex(1, 'ArrowDown', filtered.length), 0);
+  assert.equal(nextNavIndex(0, 'ArrowUp', filtered.length), 1);
+  assert.equal(nextNavIndex(0, 'End', filtered.length), 1);
+
+  const noMatches = filterParitySlots(slots, 'does-not-exist');
+  assert.equal(nextNavIndex(0, 'ArrowDown', noMatches.length), null);
 });

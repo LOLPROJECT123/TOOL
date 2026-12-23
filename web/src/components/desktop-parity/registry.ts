@@ -116,12 +116,43 @@ export function buildParitySlots(found: Found[]): ParityRegistry {
   return { slots, problems };
 }
 
+export interface AvailabilitySummary {
+  available: number;
+  total: number;
+  label: string;
+}
+
 export function getAvailableSlots(slots: readonly ParitySlot[]): ParitySlot[] {
   return slots.filter((slot) => slot.available);
 }
 
 export function getUnavailableSlots(slots: readonly ParitySlot[]): ParitySlot[] {
   return slots.filter((slot) => !slot.available);
+}
+
+export function filterParitySlots(
+  slots: readonly ParitySlot[],
+  query: string,
+): ParitySlot[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return [...slots];
+  return slots.filter(
+    (slot) =>
+      slot.title.toLowerCase().includes(normalized) ||
+      slot.id.toLowerCase().includes(normalized),
+  );
+}
+
+export function summarizeAvailability(
+  slots: readonly ParitySlot[],
+): AvailabilitySummary {
+  const total = slots.length;
+  const available = slots.reduce((count, slot) => count + (slot.available ? 1 : 0), 0);
+  return {
+    available,
+    total,
+    label: `${available} of ${total} screens in this build`,
+  };
 }
 
 export function resolveInitialSlotId(

@@ -9,10 +9,12 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  filterParitySlots,
   getDesktopParityRegistry,
   nextNavIndex,
   readRecents,
   resolveInitialSlotId,
+  summarizeAvailability,
   type MobileEntry,
   type ParitySlot,
   type Recent,
@@ -51,6 +53,7 @@ function ParityIcon({ path }: { path: string }) {
 interface ErrorBoundaryProps {
   title: string;
   onRetry: () => void;
+  onBackToFirstAvailable?: () => void;
   children: ReactNode;
 }
 
@@ -73,16 +76,30 @@ class ScreenErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySta
           <p className="dph-state-body">
             This screen could not be displayed right now. The rest of the app is unaffected.
           </p>
-          <button
-            type="button"
-            className="dph-action-btn"
-            onClick={() => {
-              this.setState({ hasError: false });
-              this.props.onRetry();
-            }}
-          >
-            Try again
-          </button>
+          <div className="dph-state-actions">
+            <button
+              type="button"
+              className="dph-action-btn"
+              onClick={() => {
+                this.setState({ hasError: false });
+                this.props.onRetry();
+              }}
+            >
+              Try again
+            </button>
+            {this.props.onBackToFirstAvailable && (
+              <button
+                type="button"
+                className="dph-action-btn"
+                onClick={() => {
+                  this.setState({ hasError: false });
+                  this.props.onBackToFirstAvailable?.();
+                }}
+              >
+                Back to first available screen
+              </button>
+            )}
+          </div>
         </div>
       );
     }
@@ -93,10 +110,11 @@ class ScreenErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySta
 interface RecentsPanelProps {
   entry: MobileEntry;
   onPick: (itemId: string) => void;
+  onRetry: () => void;
   onClose: () => void;
 }
 
-function RecentsPanel({ entry, onPick, onClose }: RecentsPanelProps) {
+function RecentsPanel({ entry, onPick, onRetry, onClose }: RecentsPanelProps) {
   const [state, setState] = useState<{
     loading: boolean;
     items: Recent[];
@@ -124,11 +142,20 @@ function RecentsPanel({ entry, onPick, onClose }: RecentsPanelProps) {
     };
   }, [entry]);
 
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    }
+  };
+
   return (
     <div
       className="dph-recents-panel"
       role="region"
       aria-label={`Recent in ${entry.title}`}
+      onKeyDown={handleKeyDown}
     >
       <div className="dph-recents-header">
         <span className="dph-recents-title">Recent in {entry.title}</span>
@@ -147,9 +174,12 @@ function RecentsPanel({ entry, onPick, onClose }: RecentsPanelProps) {
         </p>
       )}
       {!state.loading && state.error && (
-        <p className="dph-recents-error" role="alert">
-          {state.error}
-        </p>
+        <div className="dph-recents-error-wrap" role="alert">
+          <p className="dph-recents-error">{state.error}</p>
+          <button type="button" className="dph-action-btn" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
       )}
       {!state.loading && !state.error && state.items.length === 0 && (
         <p className="dph-recents-note">Nothing recent yet.</p>
@@ -198,53 +228,148 @@ export function DesktopParityHub({
     initialScreenId,
     id: resolveInitialSlotId(slots, initialScreenId),
   }));
+  const [filterQuery, setFilterQuery] = useState('');
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [selectedItems, setSelectedItems] = useState<Record<string, string | null>>({});
   const [recentsOpenFor, setRecentsOpenFor] = useState<string | null>(null);
+  const [recentsAttempt, setRecentsAttempt] = useState(0);
   const [retryCount, setRetryCount] = useState(0);
+
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const drawerToggleRef = useRef<HTMLButtonElement | null>(null);
+  const recentsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const paneTitleRef = useRef<HTMLHeadingElement | null>(null);
 
   const activeId =
     selection.initialScreenId === initialScreenId
       ? selection.id
       : resolveInitialSlotId(slots, initialScreenId);
 
+  const visibleSlots = useMemo(
+    () => filterParitySlots(slots, filterQuery),
+    [slots, filterQuery],
+  );
+  const availability = useMemo(() => summarizeAvailability(slots), [slots]);
+  const firstAvailableSlot = useMemo(
+    () => slots.find((slot) => slot.available) ?? null,
+    [slots],
+  );
+
   const activeSlot = slots.find((slot) => slot.id === activeId) ?? slots[0] ?? null;
   const activeEntry = activeSlot?.entry ?? null;
   const activeItemId = activeSlot ? (selectedItems[activeSlot.id] ?? null) : null;
   const recentsOpen = activeSlot !== null && recentsOpenFor === activeSlot.id;
 
-  const selectSlot = (id: string) => {
+  const focusDrawerToggle = () => {
+    requestAnimationFrame(() => {
+      drawerToggleRef.current?.focus();
+    });
+  };
+
+  const closeDrawer = (returnFocus: boolean) => {
+    setDrawerOpen(false);
+    if (returnFocus) focusDrawerToggle();
+  };
+
+  const closeRecents = (returnFocus: boolean) => {
+    setRecentsOpenFor(null);
+    if (returnFocus) {
+      requestAnimationFrame(() => {
+        recentsButtonRef.current?.focus();
+      });
+    }
+  };
+
+  const selectSlot = (id: string, moveFocusToTitle = false) => {
     setSelection({ initialScreenId, id });
     setRecentsOpenFor(null);
+    if (drawerOpen) {
+      setDrawerOpen(false);
+      focusDrawerToggle();
+      return;
+    }
+    if (moveFocusToTitle) {
+      requestAnimationFrame(() => {
+        paneTitleRef.current?.focus();
+      });
+    }
   };
 
   const handleNavKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const nextIndex = nextNavIndex(index, event.key, slots.length);
+    const nextIndex = nextNavIndex(index, event.key, visibleSlots.length);
     if (nextIndex === null) return;
     event.preventDefault();
-    const target = slots[nextIndex];
+    const target = visibleSlots[nextIndex];
     if (!target) return;
-    selectSlot(target.id);
+    setSelection({ initialScreenId, id: target.id });
+    setRecentsOpenFor(null);
     navRefs.current[nextIndex]?.focus();
+  };
+
+  const handleRailKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Escape' && drawerOpen) {
+      event.preventDefault();
+      closeDrawer(true);
+    }
   };
 
   const handlePickRecent = (itemId: string) => {
     if (!activeSlot) return;
     setSelectedItems((prev) => ({ ...prev, [activeSlot.id]: itemId }));
-    setRecentsOpenFor(null);
+    closeRecents(true);
   };
+
+  const handleBackToFirstAvailable =
+    firstAvailableSlot && firstAvailableSlot.id !== activeSlot?.id
+      ? () => selectSlot(firstAvailableSlot.id, true)
+      : undefined;
 
   const ActiveComponent = activeEntry?.Component ?? null;
 
   return (
     <section className="dph-shell" aria-label="Workspace parity hub">
-      <nav className="dph-rail" aria-label="Workspace screens">
+      <div className="dph-mobile-bar">
+        <button
+          ref={drawerToggleRef}
+          type="button"
+          className="dph-drawer-toggle"
+          aria-expanded={drawerOpen}
+          aria-controls="dph-rail-panel"
+          onClick={() => setDrawerOpen((prev) => !prev)}
+        >
+          <ParityIcon path="M4 7h16M4 12h16M4 17h16" />
+          <span>Screens</span>
+        </button>
+        {onClose && (
+          <button
+            type="button"
+            className="dph-icon-btn"
+            onClick={onClose}
+            aria-label="Close workspace"
+            title="Close workspace"
+          >
+            <ParityIcon path="M6 6l12 12M18 6 6 18" />
+          </button>
+        )}
+      </div>
+
+      <nav
+        id="dph-rail-panel"
+        className={`dph-rail${drawerOpen ? ' is-open' : ''}`}
+        aria-label="Workspace screens"
+        onKeyDown={handleRailKeyDown}
+      >
         <div className="dph-rail-header">
-          <h2 className="dph-rail-title">Workspace</h2>
+          <div className="dph-rail-heading">
+            <h2 className="dph-rail-title">Workspace</h2>
+            <p className="dph-summary" aria-live="polite">
+              {availability.label}
+            </p>
+          </div>
           {onClose && (
             <button
               type="button"
-              className="dph-icon-btn"
+              className="dph-icon-btn dph-desktop-close"
               onClick={onClose}
               aria-label="Close workspace"
               title="Close workspace"
@@ -254,34 +379,64 @@ export function DesktopParityHub({
           )}
         </div>
 
-        <ul className="dph-nav-list">
-          {slots.map((slot, index) => {
-            const isActive = slot.id === activeSlot?.id;
-            const statusLabel = slot.available ? 'Available' : 'Not included yet';
-            return (
-              <li key={slot.id}>
-                <button
-                  ref={(el) => {
-                    navRefs.current[index] = el;
-                  }}
-                  type="button"
-                  className={`dph-nav-item${isActive ? ' is-active' : ''}`}
-                  aria-current={isActive ? 'page' : undefined}
-                  onClick={() => selectSlot(slot.id)}
-                  onKeyDown={(event) => handleNavKeyDown(event, index)}
-                >
-                  <ParityIcon path={slot.icon} />
-                  <span className="dph-nav-label">{slot.title}</span>
-                  <span
-                    className={`dph-dot${slot.available ? ' is-available' : ' is-unavailable'}`}
-                    title={statusLabel}
-                    aria-label={statusLabel}
-                  />
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+        <div className="dph-filter-wrap">
+          <input
+            type="search"
+            className="dph-filter-input"
+            aria-label="Filter screens"
+            placeholder="Filter screens…"
+            value={filterQuery}
+            onChange={(event) => setFilterQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && filterQuery) {
+                event.stopPropagation();
+                setFilterQuery('');
+              }
+            }}
+          />
+        </div>
+
+        {visibleSlots.length === 0 ? (
+          <div className="dph-empty-filter" role="status">
+            <p className="dph-state-body">No matching screens.</p>
+            <button
+              type="button"
+              className="dph-action-btn"
+              onClick={() => setFilterQuery('')}
+            >
+              Clear filter
+            </button>
+          </div>
+        ) : (
+          <ul className="dph-nav-list">
+            {visibleSlots.map((slot, index) => {
+              const isActive = slot.id === activeSlot?.id;
+              const statusLabel = slot.available ? 'Available' : 'Not included yet';
+              return (
+                <li key={slot.id}>
+                  <button
+                    ref={(el) => {
+                      navRefs.current[index] = el;
+                    }}
+                    type="button"
+                    className={`dph-nav-item${isActive ? ' is-active' : ''}`}
+                    aria-current={isActive ? 'page' : undefined}
+                    onClick={() => selectSlot(slot.id)}
+                    onKeyDown={(event) => handleNavKeyDown(event, index)}
+                  >
+                    <ParityIcon path={slot.icon} />
+                    <span className="dph-nav-label">{slot.title}</span>
+                    <span
+                      className={`dph-dot${slot.available ? ' is-available' : ' is-unavailable'}`}
+                      title={statusLabel}
+                      aria-label={statusLabel}
+                    />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
 
         {problems.length > 0 && (
           <details className="dph-problems">
@@ -303,7 +458,9 @@ export function DesktopParityHub({
             <header className="dph-pane-header">
               <div className="dph-pane-heading">
                 <ParityIcon path={activeSlot.icon} />
-                <h1 className="dph-pane-title">{activeSlot.title}</h1>
+                <h1 ref={paneTitleRef} tabIndex={-1} className="dph-pane-title">
+                  {activeSlot.title}
+                </h1>
                 {!activeSlot.available && (
                   <span className="dph-status-pill">Unavailable</span>
                 )}
@@ -312,6 +469,7 @@ export function DesktopParityHub({
               {activeEntry?.recents && (
                 <div className="dph-recents-anchor">
                   <button
+                    ref={recentsButtonRef}
                     type="button"
                     className="dph-action-btn"
                     aria-expanded={recentsOpen}
@@ -320,15 +478,22 @@ export function DesktopParityHub({
                         prev === activeSlot.id ? null : activeSlot.id,
                       )
                     }
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape' && recentsOpen) {
+                        event.preventDefault();
+                        closeRecents(true);
+                      }
+                    }}
                   >
                     Recent
                   </button>
                   {recentsOpen && (
                     <RecentsPanel
-                      key={activeEntry.id}
+                      key={`${activeEntry.id}:${recentsAttempt}`}
                       entry={activeEntry}
                       onPick={handlePickRecent}
-                      onClose={() => setRecentsOpenFor(null)}
+                      onRetry={() => setRecentsAttempt((count) => count + 1)}
+                      onClose={() => closeRecents(true)}
                     />
                   )}
                 </div>
@@ -346,6 +511,7 @@ export function DesktopParityHub({
                   key={`${activeSlot.id}:${retryCount}`}
                   title={activeSlot.title}
                   onRetry={() => setRetryCount((count) => count + 1)}
+                  onBackToFirstAvailable={handleBackToFirstAvailable}
                 >
                   <Suspense
                     fallback={
