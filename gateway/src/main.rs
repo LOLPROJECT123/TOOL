@@ -42,6 +42,7 @@ mod search;
 mod skill_packs;
 mod spend;
 mod superbot;
+mod temp_chat;
 mod tools;
 mod trace_log;
 mod usage_meter;
