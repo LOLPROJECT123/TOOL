@@ -1000,33 +1000,45 @@ pub async fn generate_session_completion(
 
 type Sent = (CompletionOutcome, Option<prefix::Fingerprint>);
 
-/// Test seam: send a paid OpenAI-compatible provider's calls for one model
-/// id to a loopback mock instead of the real API. Test builds only.
+/// Test seam: send a paid provider's calls for one model id to a stand-in
+/// instead of the real API. The entry belongs to the thread that set it, and
+/// each test has its own, so tests that share a model name cannot disturb one
+/// another. Test builds only.
 #[cfg(test)]
 pub(crate) fn set_test_base_url(model_id: &str, base: Option<String>) {
-    let mut m = test_base_urls().lock().unwrap();
-    match base {
+    TEST_BASE_URLS.with_borrow_mut(|m| match base {
         Some(b) => {
             m.insert(model_id.to_string(), b);
         }
         None => {
             m.remove(model_id);
         }
-    }
+    });
 }
 
 #[cfg(test)]
-fn test_base_urls() -> &'static std::sync::Mutex<HashMap<String, String>> {
-    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
-    M.get_or_init(Default::default)
+thread_local! {
+    static TEST_BASE_URLS: std::cell::RefCell<HashMap<String, String>> = Default::default();
 }
 
+/// Where a test's request goes without a stand-in: a port on this computer
+/// where nothing listens.
+#[cfg(test)]
+pub(crate) const NO_STAND_IN: &str = "http://127.0.0.1:9";
+
+/// Tests use stand-in servers only. Without an entry for the model, an address
+/// is kept only when it is one: on this computer, or under a test's own name.
 #[cfg(test)]
 fn remote_base<'a>(req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
-    match test_base_urls().lock().unwrap().get(&req.model_id) {
-        Some(b) => std::borrow::Cow::Owned(b.clone()),
-        None => std::borrow::Cow::Borrowed(default),
+    if let Some(b) = TEST_BASE_URLS.with_borrow(|m| m.get(&req.model_id).cloned()) {
+        return std::borrow::Cow::Owned(b);
     }
+    let stand_in = parse_endpoint(default).ok().is_some_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host == "localhost" || classify_host(host) == HostClass::Loopback || net::test_names::known(host)
+        })
+    });
+    std::borrow::Cow::Borrowed(if stand_in { default } else { NO_STAND_IN })
 }
 
 #[cfg(not(test))]
