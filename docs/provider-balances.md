@@ -49,7 +49,7 @@ spend record.
 
 ## Turning it on and off
 
-There is no page for this yet. As the owner:
+Use these requests as the owner:
 
 | Request | What it does |
 | --- | --- |
@@ -62,8 +62,8 @@ to the first and last to apply that chat's privacy setting too.
 
 Keys are stored with `POST /api/providers/key` and
 `{"provider": "...", "api_key": "..."}`. DeepSeek and OpenRouter can also be
-picked in Settings. The Settings list has no Ollama Cloud entry yet, so store
-that key with the request above, using the name `ollama_cloud`. It is separate
+picked in Settings. Ollama Cloud: store its key with the request above, as
+`ollama_cloud`. It is separate
 from `ollama`, the engine on your computer: the cloud key is never sent there,
 and storing it adds no model to any list.
 

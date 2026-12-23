@@ -133,6 +133,8 @@ fn amount(label: &str, unit: &str, text: Option<&str>) -> Amount {
         None => unknown(label, unit, "The provider's number could not be read exactly."),
         Some(n) if n < 0 => unknown(label, unit, "The provider gave a negative number."),
         Some(n) => {
+            // Zero has no sign.
+            let text = if n == 0 { text.trim_start_matches('-') } else { text };
             let shown = if text.contains(['e', 'E']) { plain(n) } else { text.to_string() };
             known(label, shown, unit)
         }

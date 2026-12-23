@@ -60,6 +60,8 @@ struct StandIn {
     replies: Arc<Mutex<HashMap<String, Reply>>>,
     /// (path, every header value joined)
     seen: Arc<Mutex<Vec<(String, String)>>>,
+    /// Runs when a request has arrived, before it is answered.
+    on_hit: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
 }
 
 impl StandIn {
@@ -75,6 +77,9 @@ impl StandIn {
                 let headers: Vec<String> =
                     req.headers().iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes()))).collect();
                 s.seen.lock().unwrap().push((path.clone(), format!("{}\n{}", req.uri(), headers.join("\n"))));
+                if let Some(f) = s.on_hit.lock().unwrap().as_ref() {
+                    f();
+                }
                 let reply = s.replies.lock().unwrap().get(&path).cloned().unwrap_or_else(|| status(404));
                 if reply.hang {
                     std::future::pending::<()>().await;
@@ -836,4 +841,202 @@ fn the_key_goes_only_to_these_hosts() {
     for p in super::Provider::ALL {
         assert_eq!(super::fetch::url(p, "/x"), format!("https://{}/x", p.host()));
     }
+}
+
+// ---- keys entered by card, and OpenRouter's half answers --------------------
+
+/// Runs itself again without the variable, which would stop the card being made.
+#[tokio::test]
+async fn a_key_entered_by_card_forgets_the_old_answer_and_refusal() {
+    const NAME: &str = "balances::tests::a_key_entered_by_card_forgets_the_old_answer_and_refusal";
+    if std::env::var("HARNESS_TEST_BALANCE_CARD").is_err() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("HARNESS_TEST_BALANCE_CARD", "1")
+            .env_remove("DEEPSEEK_API_KEY")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let e = env().await;
+    let full = crate::api::build_router(e.state.clone());
+    e.on("deepseek").await;
+    e.list("").await;
+    e.pass(60);
+    e.stand_in.answer(DEEPSEEK_PATH, status(401));
+    assert!(state_of(&e.refresh("deepseek").await).contains("did not accept the key"));
+    // The key is gone from the store without any route having been used.
+    e.state.vault.set_key("deepseek", String::new());
+    let sid = e.state.db.create_session("c", "api_ok", "m", "claude", "Auto", "Standard", "native").unwrap().id;
+    let card = json!({ "session_id": sid, "kind": "secret_request", "title": "Key", "summary": "Key", "provider": "deepseek" });
+    let (st, card) = call(&full, "POST", "/api/inbox/cards", ROOT, Some(card)).await;
+    assert_eq!(st, StatusCode::CREATED, "{card}");
+    let body = json!({ "payload_hash": card["payload_hash"], "secret": "sk-test-by-card-0000000001" });
+    let uri = format!("/api/inbox/cards/{}/secret", card["id"].as_str().unwrap());
+    let (st, v) = call(&full, "POST", &uri, ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(super::latest(&e.state.db, "deepseek").is_none());
+    e.stand_in.answer(DEEPSEEK_PATH, ok(DEEPSEEK_OK));
+    e.pass(60);
+    assert_eq!(state_of(&e.refresh("deepseek").await), "Up to date.");
+}
+
+#[tokio::test]
+async fn a_refusal_to_read_the_account_is_kept_when_the_key_question_fails() {
+    for (code, wait) in [(500, None), (429, Some("60"))] {
+        let e = env().await;
+        e.on("openrouter").await;
+        e.stand_in.answer(CREDITS_PATH, status(403));
+        let mut r = status(code);
+        r.headers.extend(wait.map(|w| ("retry-after", w.to_string())));
+        e.stand_in.answer(KEY_PATH, r);
+        e.refresh("openrouter").await;
+        e.stand_in.answer(KEY_PATH, ok(KEY_OK));
+        e.pass(60);
+        e.refresh("openrouter").await;
+        assert_eq!((e.stand_in.hits(CREDITS_PATH), e.stand_in.hits(KEY_PATH)), (1, 2), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_account_question_is_shown_as_unknown_beside_the_limit() {
+    let e = env().await;
+    e.on("openrouter").await;
+    e.stand_in.answer(CREDITS_PATH, status(500));
+    e.stand_in.answer(KEY_PATH, ok(r#"{"data":{"limit":50,"limit_remaining":7}}"#));
+    let v = e.refresh("openrouter").await;
+    assert_eq!(
+        amounts(&v)[0],
+        ("account credits left".to_string(), "?".to_string(), "USD".to_string())
+    );
+    assert_eq!(values(&v), ["?", "7"]);
+    assert_eq!(v["amounts"][0]["reason"], "OpenRouter answered with error 500.");
+}
+
+// ---- clocks, waits and changes during a request ------------------------------
+
+#[tokio::test]
+async fn a_clock_set_back_does_not_block_asking() {
+    let e = env().await;
+    e.on("deepseek").await;
+    let mut r = status(429);
+    r.headers.push(("retry-after", "3600".into()));
+    e.stand_in.answer(DEEPSEEK_PATH, r);
+    e.refresh("deepseek").await;
+    e.stand_in.answer(DEEPSEEK_PATH, ok(DEEPSEEK_OK));
+    // A little back: the limits still hold.
+    e.pass(-30);
+    e.refresh("deepseek").await;
+    assert_eq!(e.stand_in.total(), 1);
+    // Far back: a wait that now lies more than a day ahead is dropped.
+    e.pass(-200_000);
+    let v = e.refresh("deepseek").await;
+    assert_eq!(e.stand_in.total(), 2);
+    assert_eq!(v["old"], false);
+    e.pass(-86_400);
+    e.lock(true);
+    let v = e.list("").await;
+    assert_eq!(of(&v, "deepseek")["old"], true, "an answer from the future is old");
+    // With no wait at all, the time of the last attempt alone does not block.
+    e.lock(false);
+    e.refresh("deepseek").await;
+    assert_eq!(e.stand_in.total(), 3);
+}
+
+#[tokio::test]
+async fn a_chat_made_local_only_just_before_the_send_stops_it() {
+    let e = env().await;
+    e.on("deepseek").await;
+    let sid = e.state.db.create_session("c", "api_ok", "m", "claude", "Auto", "Standard", "native").unwrap().id;
+    let mut engine = e.engine.clone();
+    let db = e.state.db.clone();
+    let id = sid.clone();
+    engine.before_send = Some(Arc::new(move || {
+        db.with_conn(|c| {
+            c.execute("UPDATE sessions SET privacy_class = 'local_only' WHERE id = ?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    }));
+    let app = app_for(&e.state, engine, owner());
+    let (_, v) = call(&app, "POST", &format!("/provider-balances/deepseek/refresh?session={sid}"), ROOT, None).await;
+    assert_eq!(state_of(&v), "Local Only is on, so nothing is sent.");
+    assert_eq!(e.stand_in.total(), 0);
+}
+
+#[tokio::test]
+async fn a_request_cut_short_still_counts() {
+    let e = env().await;
+    e.on("deepseek").await;
+    e.stand_in.answer(DEEPSEEK_PATH, Reply { hang: true, ..ok("") });
+    let app = e.app.clone();
+    let caller = tokio::spawn(async move { call(&app, "POST", "/provider-balances/deepseek/refresh", ROOT, None).await });
+    while e.stand_in.total() == 0 {
+        tokio::task::yield_now().await;
+    }
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    e.stand_in.answer(DEEPSEEK_PATH, ok(DEEPSEEK_OK));
+    e.refresh("deepseek").await;
+    assert_eq!(e.stand_in.total(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_for_a_replaced_key_is_not_kept() {
+    let e = env().await;
+    e.on("deepseek").await;
+    let db = e.state.db.clone();
+    *e.stand_in.on_hit.lock().unwrap() = Some(Box::new(move || super::key_stored(&db, "deepseek")));
+    e.refresh("deepseek").await;
+    assert_eq!(e.stand_in.total(), 1);
+    assert!(super::latest(&e.state.db, "deepseek").is_none());
+}
+
+#[tokio::test]
+async fn airplane_mode_sends_nothing() {
+    let e = env().await;
+    e.on("deepseek").await;
+    *e.state.offline.airplane_mode.write().unwrap() = true;
+    let v = e.refresh("deepseek").await;
+    assert_eq!(state_of(&v), "The outgoing-connection check refused the request.");
+    assert_eq!(e.stand_in.total(), 0);
+}
+
+#[tokio::test]
+async fn long_waits_and_busy_providers_are_waited_for() {
+    for (code, wait) in [(429, "99999999999999999999999999"), (503, "86400")] {
+        let e = env().await;
+        e.on("deepseek").await;
+        let mut r = status(code);
+        r.headers.push(("retry-after", wait.to_string()));
+        e.stand_in.answer(DEEPSEEK_PATH, r);
+        let v = e.refresh("deepseek").await;
+        assert_eq!(state_of(&v), "DeepSeek asked TOOL to wait before asking again.", "{code}");
+        e.pass(86_399);
+        e.refresh("deepseek").await;
+        assert_eq!(e.stand_in.total(), 1, "{code}");
+        e.pass(1);
+        e.refresh("deepseek").await;
+        assert_eq!(e.stand_in.total(), 2, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn turning_on_what_is_on_changes_nothing() {
+    let e = env().await;
+    e.on("deepseek").await;
+    e.stand_in.answer(DEEPSEEK_PATH, status(401));
+    e.refresh("deepseek").await;
+    let records = e.audit().len();
+    let v = e.turn("deepseek", true).await;
+    assert!(state_of(&v).contains("did not accept the key"), "{v}");
+    assert_eq!(e.audit().len(), records);
+}
+
+#[test]
+fn zero_has_no_sign() {
+    let v = parse::read_json(r#"{"balance_infos":[{"currency":"USD","total_balance":"-0.00"}]}"#).unwrap();
+    assert_eq!(parse::deepseek(&v).unwrap().amounts[0].value.as_deref(), Some("0.00"));
 }

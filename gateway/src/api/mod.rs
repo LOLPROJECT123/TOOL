@@ -2421,7 +2421,12 @@ async fn submit_inbox_secret(
         .inbox
         .submit_secret(&card_id, &req.payload_hash, &req.secret, &state.vault, &state.db)
     {
-        Ok(card) => Json(serde_json::json!({ "ok": true, "card": card })).into_response(),
+        Ok(card) => {
+            if let Some(provider) = &card.provider {
+                crate::balances::key_stored(&state.db, provider);
+            }
+            Json(serde_json::json!({ "ok": true, "card": card })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),

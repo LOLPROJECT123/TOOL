@@ -90,7 +90,8 @@ pub fn url(p: Provider, path: &str) -> String {
 /// Asked too recently, or told to wait.
 fn too_soon(row: &Row, now: i64, manual: bool) -> bool {
     let min = if manual { REFRESH_SECS } else { EVERY_SECS };
-    row.retry_until.is_some_and(|t| now < t)
+    // A wait further off than any TOOL accepts means the clock moved.
+    row.retry_until.is_some_and(|t| now < t && t - now <= MAX_RETRY_AFTER)
         || row.last_attempt.is_some_and(|t| (now - t).abs() < min)
 }
 
@@ -107,7 +108,7 @@ impl Engine {
                 destination: url.into(),
                 payload_preview: String::new(),
                 allowlist: vec![p.host().into()],
-                airplane_mode: false,
+                airplane_mode: *state.offline.airplane_mode.read().unwrap(),
             },
         );
         if !egress.is_ok_and(|e| e.allowed) {
@@ -162,7 +163,7 @@ impl Engine {
             200 => {}
             401 => return Err(Failed::Unauthorized),
             403 => return Err(Failed::Forbidden),
-            429 => {
+            s if s == 429 || (s == 503 && response.headers().contains_key("retry-after")) => {
                 let wait = response.headers().get("retry-after").and_then(|v| v.to_str().ok());
                 return Err(Failed::Limited(wait.and_then(|v| retry_after(v, (self.clock)()))));
             }
@@ -236,7 +237,12 @@ impl Engine {
         if !denied {
             match self.json(state, p, row.generation, session, "/api/v1/credits").await {
                 Ok(v) => amounts = parse::openrouter_credits(&v).ok_or_else(bad)?,
-                Err(Failed::Forbidden) => denied = true,
+                Err(Failed::Forbidden) => {
+                    denied = true;
+                    // Kept at once, whatever the next question gives.
+                    store::deny_account(&state.db, p, row.generation)
+                        .map_err(|_| Failed::Other("TOOL could not keep its records.".into()))?;
+                }
                 Err(Failed::Other(why)) => account_problem = Some(why),
                 Err(e) => return Err(e),
             }
@@ -253,6 +259,10 @@ impl Engine {
             }
             Err(e) => return Err(e),
         }
+        // Say what is missing rather than leave the figure out.
+        if let Some(why) = account_problem.as_deref().filter(|_| !amounts.is_empty()) {
+            amounts.insert(0, parse::unknown("account credits left", "USD", why));
+        }
         if amounts.is_empty() {
             if denied {
                 return Ok(Outcome {
@@ -263,11 +273,7 @@ impl Engine {
             }
             return Err(Failed::Other(account_problem.unwrap_or_else(|| BAD_FORMAT.into())));
         }
-        let note = if denied {
-            Some("This key may not read the account's credits, so only its own limit is shown.".into())
-        } else {
-            account_problem
-        };
+        let note = denied.then(|| "This key may not read the account's credits, so only its own limit is shown.".into());
         let mut outcome = answered(amounts, note, (self.clock)());
         outcome.account_denied = denied;
         Ok(outcome)
@@ -312,6 +318,8 @@ fn retry_after(value: &str, now: i64) -> Option<i64> {
     let value = value.trim();
     let secs = match value.parse::<i64>() {
         Ok(n) => n,
+        // A number too large to hold.
+        Err(_) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => MAX_RETRY_AFTER,
         Err(_) => chrono::DateTime::parse_from_rfc2822(value).ok()?.timestamp() - now,
     };
     Some(secs.clamp(0, MAX_RETRY_AFTER))

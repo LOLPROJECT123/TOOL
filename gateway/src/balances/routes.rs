@@ -149,11 +149,14 @@ async fn set(
     let Some(p) = Provider::from_id(&provider) else {
         return fail(StatusCode::NOT_FOUND, "TOOL cannot ask this provider for a balance.");
     };
-    if let Err(e) = store::set_enabled(&state.db, p, setting.enabled) {
-        return unreadable(e);
+    match store::set_enabled(&state.db, p, setting.enabled) {
+        Ok(true) => {
+            let action = if setting.enabled { "turn_on" } else { "turn_off" };
+            audit(&state, &owner.label(), p, action, "ok", "");
+        }
+        Ok(false) => {}
+        Err(e) => return unreadable(e),
     }
-    let action = if setting.enabled { "turn_on" } else { "turn_off" };
-    audit(&state, &owner.label(), p, action, "ok", "");
     match entry(&state, &engine, p, None) {
         Ok(body) => Json(body).into_response(),
         Err(e) => unreadable(e),

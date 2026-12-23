@@ -37,7 +37,7 @@ pub struct Row {
 impl Row {
     /// An answer is old after 15 minutes, or once a later attempt failed.
     pub fn is_old(&self, now: i64) -> bool {
-        self.answer.as_ref().is_some_and(|a| self.problem.is_some() || self.stopped.is_some() || now - a.measured_at >= EVERY_SECS)
+        self.answer.as_ref().is_some_and(|a| self.problem.is_some() || self.stopped.is_some() || a.measured_at > now || now - a.measured_at >= EVERY_SECS)
     }
 }
 
@@ -91,17 +91,29 @@ fn ensure_row(c: &Connection, p: Provider) -> Result<()> {
     Ok(())
 }
 
-/// Turning on starts a stopped provider again. The time limits stay.
-pub fn set_enabled(db: &Database, p: Provider, enabled: bool) -> Result<()> {
+/// Turning on starts a stopped provider again. The time limits stay. Turning
+/// on what is already on changes nothing; `false` says so.
+pub fn set_enabled(db: &Database, p: Provider, enabled: bool) -> Result<bool> {
     with_table(db, |c| {
         ensure_row(c, p)?;
-        c.execute(
+        let changed = c.execute(
             "UPDATE provider_balances SET enabled = ?2, generation = generation + 1,
                  stopped = CASE WHEN ?2 THEN NULL ELSE stopped END,
                  problem = CASE WHEN ?2 THEN NULL ELSE problem END,
                  account_denied = CASE WHEN ?2 THEN 0 ELSE account_denied END
-             WHERE provider = ?1",
+             WHERE provider = ?1 AND NOT (enabled AND ?2)",
             params![p.id(), enabled],
+        )?;
+        Ok(changed > 0)
+    })
+}
+
+/// This key may not read the account. Only for the key and setting of `generation`.
+pub fn deny_account(db: &Database, p: Provider, generation: i64) -> Result<()> {
+    with_table(db, |c| {
+        c.execute(
+            "UPDATE provider_balances SET account_denied = 1 WHERE provider = ?1 AND generation = ?2",
+            params![p.id(), generation],
         )?;
         Ok(())
     })
