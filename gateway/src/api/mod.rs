@@ -173,6 +173,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::trace_log::routes())
         // Failure types and regression cases (#67), owner only.
         .merge(crate::failure_mining::routes::routes())
+        // Usage meter (#145): owner only.
+        .merge(crate::usage_meter::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))

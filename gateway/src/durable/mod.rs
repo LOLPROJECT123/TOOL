@@ -434,7 +434,7 @@ pub fn execute_code_mode(
                 }
             },
             CodeModeOp::EditHashline { path, edits } => {
-                let target = match resolve_confined_path(workspace, path) {
+                let target = match crate::sandbox::git_guard::resolve_for_write(workspace, path) {
                     Ok(t) => t,
                     Err(reason) => {
                         all_ok = false;
@@ -458,8 +458,8 @@ pub fn execute_code_mode(
                     .map_err(|e| anyhow!(e))
                     .and_then(|src| hashline_apply(&src, edits))
                     .and_then(|applied| {
-                        std::fs::write(&target, format!("{}\n", applied.updated_content))
-                            .map_err(|e| anyhow!(e))?;
+                        crate::sandbox::git_guard::write_file(&target, format!("{}\n", applied.updated_content).as_bytes())
+                            .map_err(|e| anyhow!("{e}"))?;
                         Ok(applied)
                     }) {
                     Ok(applied) => {
