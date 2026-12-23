@@ -1768,9 +1768,9 @@ impl Database {
 }
 
 /// Approvals are bound to the server-derived requester (part of the action
-/// hash since "approval-v2"). A row with no requester from before that cannot
-/// be matched to one, so it fails closed: pending ones are expired (ask
-/// again), approved ones are marked used.
+/// hash since "approval-v2"). A row with no recorded requester cannot be matched
+/// to one, so it fails closed: pending ones are expired (ask again), approved
+/// ones are marked used.
 ///
 /// Done once, in one transaction that also records it, so a start that stops
 /// part way leaves nothing changed. A database that has the column but no
@@ -2114,6 +2114,36 @@ mod tests {
         assert!(now[6].2.is_none(), "and one approved for a requester can still be used");
         assert_eq!(now[0].1, "expired");
         assert!(now[1].2.is_some());
+    }
+
+    /// A start that waited for the write lock looks again, and leaves alone
+    /// what was made after the first one finished.
+    #[test]
+    fn a_start_that_waited_leaves_new_approvals() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        old_database(&path);
+        let first = Connection::open(&path).unwrap();
+        first
+            .execute_batch("CREATE TABLE schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL); BEGIN IMMEDIATE;")
+            .unwrap();
+        let second = Connection::open(&path).unwrap();
+        std::thread::scope(|s| {
+            let waiting = s.spawn(move || bind_approvals_to_requester(&second));
+            // Long enough for it to have looked once and to be at the lock.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            first
+                .execute_batch(
+                    "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+                     INSERT INTO schema_steps VALUES ('approvals_requester', 'x');
+                     INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at)
+                     VALUES ('z_new', 's', 'x', 'low', 'z', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+                     COMMIT;",
+                )
+                .unwrap();
+            waiting.join().unwrap().unwrap();
+        });
+        assert_eq!(approvals(&path).last().unwrap().1, "pending");
     }
 
     #[test]

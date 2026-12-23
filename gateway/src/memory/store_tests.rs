@@ -530,3 +530,34 @@ fn a_permanent_note_is_still_found_after_a_refused_replacement_expires() {
         .unwrap();
     assert_eq!(indexed, 1);
 }
+
+#[test]
+fn only_an_old_note_that_is_still_approved_is_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+    let now = Utc::now().timestamp();
+    let (old, shorter) = replacing(&store, Some(30), 1, now);
+    let (longer, _) = store
+        .propose(
+            Proposal {
+                owner_id: "owner".into(),
+                proposed_by: "owner".into(),
+                source_session_id: "s1".into(),
+                tier: CurationTier::Accepted,
+                title: String::new(),
+                content: "LATERFACT".into(),
+                rationale: String::new(),
+                supersedes: Some(old.clone()),
+                ttl_secs: Some(31 * 86_400),
+                max_pending_for_session: None,
+                origin_privacy: "api_ok".into(),
+                supersede_own_chat_only: false,
+            },
+            now,
+        )
+        .unwrap();
+    store.decide(&longer, true, None, "owner", now).unwrap();
+    assert_eq!(state_of(&store, &old), CurationState::Superseded);
+    // Nothing is left to replace, so the shorter one can be approved.
+    store.decide(&shorter, true, None, "owner", now).unwrap();
+}
