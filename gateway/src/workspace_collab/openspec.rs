@@ -251,6 +251,13 @@ fn confine(ws: &Path, rel: &str) -> SResult<()> {
         .map_err(|e| err(StatusCode::FORBIDDEN, format!("{} Nothing was changed.", e)))
 }
 
+/// Refuse an OpenSpec folder that lies in a repository's git settings.
+fn confine_write(ws: &Path, rel: &str) -> SResult<()> {
+    crate::sandbox::git_guard::resolve_for_write(ws, rel)
+        .map(|_| ())
+        .map_err(|e| err(StatusCode::FORBIDDEN, format!("{} Nothing was changed.", e)))
+}
+
 /// `<ws>/openspec/<sub>`, every level checked (and created if asked).
 fn spec_dir(ws: &Path, sub: &str, create: bool) -> SResult<PathBuf> {
     std::fs::create_dir_all(ws).map_err(internal)?;
@@ -258,6 +265,10 @@ fn spec_dir(ws: &Path, sub: &str, create: bool) -> SResult<PathBuf> {
     // created through a link that leads out of the workspace.
     let open = ws.join("openspec");
     confine(ws, "openspec")?;
+    if create {
+        // Asked for a name inside `<sub>`, so `<sub>` itself is checked too.
+        confine_write(ws, &format!("openspec/{}/new", sub))?;
+    }
     real_dir(&open, create)?;
     let d = open.join(sub);
     confine(ws, &format!("openspec/{}", sub))?;
@@ -303,6 +314,8 @@ fn read_limited(p: &Path) -> SResult<Vec<u8>> {
 /// rename replaces whatever directory entry was at `name` (file, hard link
 /// or link) instead of writing through it.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> SResult<()> {
+    let dir = std::fs::canonicalize(dir).map_err(internal)?;
+    crate::sandbox::git_guard::check_write(name, &dir.join(name)).map_err(|e| err(StatusCode::FORBIDDEN, e))?;
     let tmp = dir.join(format!(".{}.{}.tmp", name, uuid::Uuid::new_v4().simple()));
     let res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
