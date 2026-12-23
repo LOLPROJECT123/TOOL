@@ -481,7 +481,16 @@ fn damaged_path(record: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// `None` when there is no record. One that cannot be read is set aside.
+/// The item's number as the name of its record has it.
+fn id_in_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(RECORD_PREFIX)?;
+    let rest = rest.strip_suffix(DAMAGED_SUFFIX).unwrap_or(rest);
+    let id = rest.strip_suffix(RECORD_SUFFIX)?;
+    Some(id.strip_suffix(OWN_MARK).unwrap_or(id))
+}
+
+/// `None` when there is no record. One that cannot be read, or that is not of
+/// the item its name says, is set aside.
 fn load(path: &Path) -> Result<Option<Record>, String> {
     let body = match std::fs::read(path) {
         Ok(b) => b,
@@ -490,11 +499,16 @@ fn load(path: &Path) -> Result<Option<Record>, String> {
     };
     let version = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("version")?.as_u64());
     if version.is_some_and(|v| v != u64::from(RECORD_VERSION)) {
-        return Err(format!("the record {} is from another version of TOOL and is left as it is", path.display()));
+        return Err(format!(
+            "the record {} is from another version of TOOL and is left as it is: start the newer TOOL once, then run the command again",
+            path.display()
+        ));
     }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let record = serde_json::from_slice::<Record>(&body)
         .ok()
-        .filter(|r| r.version == RECORD_VERSION && r.sids.iter().all(|s| is_container_sid(s)));
+        .filter(|r| r.version == RECORD_VERSION && r.sids.iter().all(|s| is_container_sid(s)))
+        .filter(|r| id_in_name(&name) == Some(r.id.as_str()));
     if record.is_none() {
         std::fs::rename(path, damaged_path(path))
             .map_err(|e| format!("the damaged record {} could not be set aside: {}; delete it", path.display(), e))?;
@@ -1102,13 +1116,7 @@ pub(super) fn recorded(journal: &Path) -> impl Fn(&Path) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(RECORD_PREFIX)?;
-            let rest = rest.strip_suffix(DAMAGED_SUFFIX).unwrap_or(rest);
-            let id = rest.strip_suffix(RECORD_SUFFIX)?;
-            Some(id.strip_suffix(OWN_MARK).unwrap_or(id).to_string())
-        })
+        .filter_map(|e| id_in_name(&e.file_name().to_string_lossy()).map(str::to_string))
         .collect();
     move |path| !ids.is_empty() && Item::open_to_read(path).ok().and_then(|i| i.about().ok()).is_some_and(|a| ids.contains(&a.id))
 }
@@ -1752,13 +1760,15 @@ mod tests {
         assert_eq!(records(&r.journal), 1, "another error");
         // Its volume is not there.
         let nowhere = r.ws.join("nowhere").join(".git");
-        set_record(&file, |b| {
-            let id = b["id"].as_str().unwrap().to_string();
-            b["id"] = format!("{}{}", "0".repeat(16), &id[16..]).into();
-            b["path"] = nowhere.display().to_string().into();
-        });
+        let mut elsewhere: Record = serde_json::from_slice(&body).unwrap();
+        elsewhere.id = format!("{}{}", "0".repeat(16), &elsewhere.id[16..]);
+        elsewhere.path = nowhere;
+        let renamed = record_path(&r.journal, &elsewhere.id, false);
+        std::fs::remove_file(&file).unwrap();
+        save(&renamed, &elsewhere).unwrap();
         recover(&r.journal);
-        assert_eq!(records(&r.journal), 1, "no volume");
+        assert!(renamed.exists(), "no volume");
+        std::fs::remove_file(&renamed).unwrap();
         std::fs::write(&file, &body).unwrap();
         recover_stale_runs(&r.journal);
         assert_eq!(records(&r.journal), 0);
@@ -1869,6 +1879,25 @@ mod tests {
         set_record(&file, |b| b["version"] = RECORD_VERSION.into());
         recover_stale_runs(&r.journal);
         assert_eq!(entries(&r.ws), original);
+        assert_eq!(records(&r.journal), 0);
+    }
+
+    #[test]
+    fn a_record_that_is_not_of_the_item_in_its_name_is_set_aside() {
+        let _serial = serial();
+        let r = repo();
+        start(&r).simulate_crash();
+        let file = record_of(&r, &r.ws.join(".git"));
+        let body = std::fs::read(&file).unwrap();
+        set_record(&file, |b| {
+            let id = b["id"].as_str().unwrap().to_string();
+            b["id"] = format!("{}{}", &id[..17], "0".repeat(32)).into();
+        });
+        recover(&r.journal);
+        assert!(damaged_path(&file).exists());
+        std::fs::remove_file(damaged_path(&file)).unwrap();
+        std::fs::write(&file, &body).unwrap();
+        recover_stale_runs(&r.journal);
         assert_eq!(records(&r.journal), 0);
     }
 

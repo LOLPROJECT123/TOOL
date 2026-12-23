@@ -1174,11 +1174,38 @@ struct Settings {
     includes: Vec<String>,
 }
 
-/// A strict reader of git's settings file format. `None` for anything it is
-/// not sure about.
 fn parse_settings(bytes: &[u8]) -> Option<Settings> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut out = Settings::default();
+    let mut unusable = false;
+    each_setting(bytes, &mut |section, subsection, name, value| {
+        let text = || value.and_then(|v| String::from_utf8(v.to_vec()).ok());
+        let slot = match (section, subsection, name) {
+            ("core", false, "hookspath") => &mut out.hooks_path,
+            ("core", false, "worktree") => &mut out.worktree,
+            // `include.path` and `includeIf.<condition>.path`.
+            ("include" | "includeif", _, "path") => {
+                match text() {
+                    Some(path) => out.includes.push(path),
+                    None => unusable = true,
+                }
+                return;
+            }
+            _ => return,
+        };
+        match text() {
+            Some(t) => *slot = Some(t),
+            None => unusable = true,
+        }
+    })?;
+    (!unusable).then_some(out)
+}
+
+/// A strict reader of git's settings file format. Calls `f` for each setting
+/// with its section and name in lower case, whether the section has a
+/// subsection, and the value if it has one. `None` for anything it is not sure
+/// about.
+pub(crate) fn each_setting(bytes: &[u8], f: &mut dyn FnMut(&str, bool, &str, Option<&[u8]>)) -> Option<()> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut section = String::new();
     let mut subsection = false;
     let mut i = 0;
@@ -1248,22 +1275,12 @@ fn parse_settings(bytes: &[u8]) -> Option<Settings> {
                     None | Some(b'\n' | b'#' | b';') => None,
                     Some(_) => return None,
                 };
-                let slot = match (section.as_str(), subsection, name.as_str()) {
-                    ("core", false, "hookspath") => &mut out.hooks_path,
-                    ("core", false, "worktree") => &mut out.worktree,
-                    // `include.path` and `includeIf.<condition>.path`.
-                    ("include" | "includeif", _, "path") => {
-                        out.includes.push(String::from_utf8(value?).ok()?);
-                        continue;
-                    }
-                    _ => continue,
-                };
-                *slot = Some(String::from_utf8(value?).ok()?);
+                f(&section, subsection, &name, value.as_deref());
             }
             _ => return None,
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// A value from `i` to the end of its line(s): the bytes and where it ends.
@@ -1817,7 +1834,11 @@ pub(super) mod tests {
         folder_link(&linked.join("etc"), &ws.join("their-etc"));
         // An entry outside that leads into the workspace.
         folder_link(&base.join("alias"), &inner);
+        // The workspace itself on `PATH`: the folder above it is not asked.
+        write(&ws.join("git.exe"), "");
+        names_hooks(base.join(r"etc\gitconfig"), "h-above");
         let path = [
+            ws.clone(),
             good.join("cmd"),
             inner.join("cmd"),
             base.join(r"alias\cmd"),
@@ -1868,6 +1889,18 @@ pub(super) mod tests {
         }
         let said = computer_files(&[("LOCALAPPDATA", &local)], &[], &[], &ws).unwrap_err();
         assert!(said.contains("too many"), "{said}");
+    }
+
+    #[test]
+    fn every_setting_is_handed_on() {
+        let mut seen = Vec::new();
+        let text = b"\xef\xbb\xbf[Core]\n\tbare\n[submodule \"a\"]\n\tURL = x y ; c\n";
+        each_setting(text, &mut |section, sub, name, value| {
+            seen.push(format!("{section} {sub} {name} {:?}", value.map(String::from_utf8_lossy)));
+        })
+        .unwrap();
+        assert_eq!(seen, ["core false bare None", "submodule true url Some(\"x y\")"]);
+        assert_eq!(each_setting(b"[core\n", &mut |_, _, _, _| {}), None);
     }
 
     #[test]
