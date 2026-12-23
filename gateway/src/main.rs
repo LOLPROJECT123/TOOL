@@ -2,6 +2,7 @@ mod agents;
 mod auth;
 mod api;
 mod autocompact;
+mod balances;
 mod benchmark;
 mod blackboard;
 mod btw;

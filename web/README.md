@@ -1,5 +1,7 @@
 # React + TypeScript + Vite
 
+Page tests: `npm test` runs every `src/**/*.test.mjs` with Node's test runner and needs Node 22.18 or newer.
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:

@@ -40,8 +40,7 @@ fn sandbox_evidence_report() {
 /// The command's environment holds no cargo variable of the gateway's own.
 /// The hook installer settings are added for the command: each is there once,
 /// with exactly its value.
-#[cfg_attr(windows, allow(dead_code))]
-fn assert_no_gateway_env(env: &str) {
+pub(super) fn assert_no_gateway_env(env: &str) {
     let mut lines: Vec<&str> = env.lines().collect();
     for (name, value) in crate::sandbox::git_map::HOOK_INSTALLER_ENV {
         let ours = format!("{name}={value}");
