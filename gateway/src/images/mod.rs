@@ -1,11 +1,11 @@
-//! Mobile Images gallery, local deterministic canvas generator, and starter templates (#138).
+//! Mobile Images gallery, local deterministic pattern generator, and starter templates (#138).
 //!
-//! - SQLite table `mobile_images` (created on demand; does not modify `db/mod.rs`).
-//! - 100% offline-friendly: local SVG canvas previews with zero external URLs.
+//! - SQLite table `mobile_images` is the single source of truth (no disk `.svg` drift).
+//! - 100% offline-friendly: local SVG pattern previews with zero external URLs.
 //! - Local Only enforced strictly: BYOK requests are refused when Local Only is on.
 //! - Never fakes remote generation for `fleet` or `byok`.
 //! - Redacts prompts via `sandbox::redact_persisted` + delimiter-aware token scrubbing.
-//! - Rejects path traversal and symlinks on image IDs, directory, and file paths.
+//! - Rejects invalid/traversal image IDs.
 
 use crate::api::AppState;
 use crate::db::Database;
@@ -19,7 +19,6 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::{Component, Path as FsPath, PathBuf};
 use uuid::Uuid;
 
 pub const MAX_PROMPT_CHARS: usize = 1000;
@@ -43,7 +42,6 @@ pub struct ImageRecord {
     pub width: u32,
     pub height: u32,
     pub backend: String,
-    pub model_id: String,
     pub style: String,
     pub cost_usd: f64,
     pub cost_label: String,
@@ -73,8 +71,6 @@ pub struct CreateImageReq {
     pub prompt: String,
     pub aspect: Option<String>,
     pub backend: Option<String>,
-    #[allow(dead_code)]
-    pub model_id: Option<String>,
     pub style: Option<String>,
 }
 
@@ -101,7 +97,7 @@ pub fn ensure_schema(db: &Database) -> anyhow::Result<()> {
                 width INTEGER NOT NULL,
                 height INTEGER NOT NULL,
                 backend TEXT NOT NULL,
-                model_id TEXT NOT NULL,
+                model_id TEXT NOT NULL DEFAULT 'local-pattern-v1',
                 style TEXT NOT NULL,
                 cost_usd REAL NOT NULL,
                 cost_label TEXT NOT NULL,
@@ -127,21 +123,6 @@ pub fn is_safe_id(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !id.contains("..")
-}
-
-/// Compute a safe file path inside `images_dir` for `<id>.svg`, rejecting traversal.
-pub fn safe_image_file_path(images_dir: &FsPath, id: &str) -> Result<PathBuf, &'static str> {
-    if !is_safe_id(id) {
-        return Err("Invalid image id.");
-    }
-    let file_name = format!("{id}.svg");
-    let candidate = PathBuf::from(&file_name);
-    let mut comps = candidate.components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => {}
-        _ => return Err("Invalid image file path."),
-    }
-    Ok(images_dir.join(file_name))
 }
 
 pub fn aspect_dimensions(aspect: &str) -> (&'static str, u32, u32) {
@@ -196,14 +177,14 @@ pub fn check_create_backend(
         return Err((
             StatusCode::CONFLICT,
             "backend_unavailable",
-            "No remote BYOK image backend is configured on this gateway yet. Switch to Local to generate offline.",
+            "No remote BYOK image backend is configured on this gateway yet.",
         ));
     }
     if backend == "fleet" {
         return Err((
             StatusCode::CONFLICT,
             "backend_unavailable",
-            "No fleet image server is configured yet. Switch to Local to generate offline.",
+            "No fleet image server is configured yet.",
         ));
     }
     Ok(())
@@ -251,17 +232,17 @@ pub(crate) fn redact_delimited_secrets(input: &str) -> String {
 fn sanitize_prompt(raw: &str) -> Result<(String, usize), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Enter a prompt first.".into());
+        return Err("Enter some words first.".into());
     }
     if trimmed.chars().count() > MAX_PROMPT_CHARS {
-        return Err(format!("Prompt must be {MAX_PROMPT_CHARS} characters or fewer."));
+        return Err(format!("Text must be {MAX_PROMPT_CHARS} characters or fewer."));
     }
     let clean = redact_delimited_secrets(trimmed);
     let changed = usize::from(clean != trimmed);
     Ok((clean, changed))
 }
 
-/// Non-cryptographic deterministic FNV-1a 64-bit hash for local SVG artwork layout.
+/// Non-cryptographic deterministic FNV-1a 64-bit hash for local SVG pattern layout.
 fn fnv1a_visual_seed(prompt: &str, aspect: &str, style: &str, variant_tag: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let prime: u64 = 0x0100_0000_01b3;
@@ -298,7 +279,7 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-/// Deterministic, 100% offline SVG canvas generator. No external resources or scripts.
+/// Deterministic, 100% offline SVG pattern generator. No external resources or scripts.
 pub fn render_local_svg(prompt: &str, aspect: &str, style: &str, seed: u64) -> (u32, u32, String) {
     let (norm_aspect, w, h) = aspect_dimensions(aspect);
     let style = normalize_style(Some(style));
@@ -350,7 +331,7 @@ pub fn render_local_svg(prompt: &str, aspect: &str, style: &str, seed: u64) -> (
     let short_caption: String = prompt.chars().take(68).collect();
     let suffix = if prompt.chars().count() > 68 { "…" } else { "" };
     let caption = xml_escape(&format!("{short_caption}{suffix}"));
-    let title = xml_escape(&format!("Local canvas ({norm_aspect}, {style}): {prompt}"));
+    let title = xml_escape(&format!("Pattern, made on this computer ({norm_aspect}, {style}): {prompt}"));
     let pad = 24;
     let cap_y = h.saturating_sub(28);
     let meta_y = h.saturating_sub(12);
@@ -397,7 +378,7 @@ pub fn render_local_svg(prompt: &str, aspect: &str, style: &str, seed: u64) -> (
 <rect width="{w}" height="{h}" fill="url(#g)" />
 {shape_overlay}
 <text x="{tx}" y="{cap_y}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600" fill="{fg}">{caption}</text>
-<text x="{tx}" y="{meta_y}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="{fg}" opacity="0.72">local canvas · {norm_aspect} · {style} · id {seed_short}</text>
+<text x="{tx}" y="{meta_y}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="{fg}" opacity="0.72">pattern · {norm_aspect} · {style} · id {seed_short}</text>
 </svg>"##,
         tx = pad + 8,
         seed_short = seed & 0xffff_ffff,
@@ -409,81 +390,60 @@ pub fn render_local_svg(prompt: &str, aspect: &str, style: &str, seed: u64) -> (
 pub fn starter_templates() -> Vec<PromptTemplate> {
     vec![
         PromptTemplate {
-            id: "tpl-wireframe".into(),
-            title: "App wireframe card".into(),
-            category: "Design".into(),
-            prompt: "Clean mobile dashboard wireframe with rounded cards and calm spacing".into(),
+            id: "tpl-grid".into(),
+            title: "Grid pattern".into(),
+            category: "Pattern".into(),
+            prompt: "Quiet notes on blue grid lines".into(),
             aspect: "3:4".into(),
             style: "blueprint".into(),
             source: "local-starter".into(),
         },
         PromptTemplate {
-            id: "tpl-arch".into(),
-            title: "System diagram".into(),
-            category: "Engineering".into(),
-            prompt: "Local-first architecture block diagram connecting phone, gateway, and SQLite".into(),
+            id: "tpl-lines".into(),
+            title: "Light line pattern".into(),
+            category: "Pattern".into(),
+            prompt: "Project check-in card on soft gray grid".into(),
             aspect: "16:9".into(),
             style: "diagram".into(),
             source: "local-starter".into(),
         },
         PromptTemplate {
-            id: "tpl-poster".into(),
-            title: "Minimalist poster".into(),
-            category: "Visual".into(),
-            prompt: "Geometric Bauhaus poster in warm terracotta and slate tones".into(),
+            id: "tpl-warm".into(),
+            title: "Warm colour pattern".into(),
+            category: "Pattern".into(),
+            prompt: "Evening reading list".into(),
             aspect: "3:4".into(),
             style: "poster".into(),
             source: "local-starter".into(),
         },
         PromptTemplate {
             id: "tpl-aurora".into(),
-            title: "Calm wallpaper".into(),
-            category: "Visual".into(),
-            prompt: "Soft layered aurora gradient wallpaper for dark mode phone screen".into(),
+            title: "Dark gradient pattern".into(),
+            category: "Pattern".into(),
+            prompt: "Focus session".into(),
             aspect: "3:4".into(),
             style: "aurora".into(),
             source: "local-starter".into(),
         },
         PromptTemplate {
-            id: "tpl-icon".into(),
-            title: "Square icon draft".into(),
-            category: "Design".into(),
-            prompt: "Simple rounded square app icon with balanced concentric circles".into(),
+            id: "tpl-circles".into(),
+            title: "Square circle pattern".into(),
+            category: "Pattern".into(),
+            prompt: "Weekend plan".into(),
             aspect: "1:1".into(),
             style: "minimal".into(),
             source: "local-starter".into(),
         },
         PromptTemplate {
-            id: "tpl-deck".into(),
-            title: "Slide cover".into(),
-            category: "Notes".into(),
-            prompt: "Minimalist presentation cover slide with clean grid lines and soft contrast".into(),
+            id: "tpl-wide".into(),
+            title: "Wide cover pattern".into(),
+            category: "Pattern".into(),
+            prompt: "Weekly summary".into(),
             aspect: "16:9".into(),
             style: "blueprint".into(),
             source: "local-starter".into(),
         },
     ]
-}
-
-fn images_dir(state: &AppState) -> PathBuf {
-    state.config.data_dir.join("images")
-}
-
-fn persist_svg_file(dir: &FsPath, id: &str, svg: &str) -> Result<u64, String> {
-    let path = safe_image_file_path(dir, id).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create images folder: {e}"))?;
-    let dir_meta =
-        std::fs::symlink_metadata(dir).map_err(|e| format!("Could not inspect images folder: {e}"))?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err("Images folder must be a real directory, not a symlink.".into());
-    }
-    if let Ok(file_meta) = std::fs::symlink_metadata(&path) {
-        if file_meta.file_type().is_symlink() {
-            return Err("Refusing to overwrite a symlink inside images folder.".into());
-        }
-    }
-    std::fs::write(&path, svg.as_bytes()).map_err(|e| format!("Could not write image file: {e}"))?;
-    Ok(svg.len() as u64)
 }
 
 fn insert_image(db: &Database, rec: &ImageRecord) -> anyhow::Result<()> {
@@ -501,7 +461,7 @@ fn insert_image(db: &Database, rec: &ImageRecord) -> anyhow::Result<()> {
                 rec.width,
                 rec.height,
                 rec.backend,
-                rec.model_id,
+                "local-pattern-v1",
                 rec.style,
                 rec.cost_usd,
                 rec.cost_label,
@@ -527,18 +487,17 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImageRecord> {
         width: r.get::<_, i64>(3)? as u32,
         height: r.get::<_, i64>(4)? as u32,
         backend: r.get(5)?,
-        model_id: r.get(6)?,
-        style: r.get(7)?,
-        cost_usd: r.get(8)?,
-        cost_label: r.get(9)?,
-        status: r.get(10)?,
-        seed: r.get::<_, i64>(11)? as u64,
-        version: r.get(12)?,
-        parent_id: r.get(13)?,
-        bytes: r.get::<_, i64>(14)? as u64,
-        svg: r.get(15)?,
-        created_at: r.get(16)?,
-        updated_at: r.get(17)?,
+        style: r.get(6)?,
+        cost_usd: r.get(7)?,
+        cost_label: r.get(8)?,
+        status: r.get(9)?,
+        seed: r.get::<_, i64>(10)? as u64,
+        version: r.get(11)?,
+        parent_id: r.get(12)?,
+        bytes: r.get::<_, i64>(13)? as u64,
+        svg: r.get(14)?,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
     })
 }
 
@@ -546,7 +505,7 @@ pub fn list_images(db: &Database) -> anyhow::Result<Vec<ImageRecord>> {
     ensure_schema(db)?;
     db.with_conn(|c| {
         let mut stmt = c.prepare(
-            "SELECT id, prompt, aspect, width, height, backend, model_id, style,
+            "SELECT id, prompt, aspect, width, height, backend, style,
                     cost_usd, cost_label, status, seed, version, parent_id, bytes, svg, created_at, updated_at
              FROM mobile_images
              ORDER BY updated_at DESC, created_at DESC",
@@ -562,7 +521,7 @@ pub fn get_image(db: &Database, id: &str) -> anyhow::Result<Option<ImageRecord>>
     ensure_schema(db)?;
     db.with_conn(|c| {
         let mut stmt = c.prepare(
-            "SELECT id, prompt, aspect, width, height, backend, model_id, style,
+            "SELECT id, prompt, aspect, width, height, backend, style,
                     cost_usd, cost_label, status, seed, version, parent_id, bytes, svg, created_at, updated_at
              FROM mobile_images
              WHERE id = ?1",
@@ -574,7 +533,6 @@ pub fn get_image(db: &Database, id: &str) -> anyhow::Result<Option<ImageRecord>>
 
 pub fn create_local_image(
     db: &Database,
-    dir: &FsPath,
     prompt_raw: &str,
     aspect_opt: Option<&str>,
     style_opt: Option<&str>,
@@ -587,8 +545,8 @@ pub fn create_local_image(
     let style = normalize_style(style_opt);
     let seed = fnv1a_visual_seed(&prompt, aspect, style, variant_tag);
     let (width, height, svg) = render_local_svg(&prompt, aspect, style, seed);
+    let bytes = svg.len() as u64;
     let id = Uuid::new_v4().to_string();
-    let bytes = persist_svg_file(dir, &id, &svg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let now = Utc::now().to_rfc3339();
     let rec = ImageRecord {
         id,
@@ -597,7 +555,6 @@ pub fn create_local_image(
         width,
         height,
         backend: "local".into(),
-        model_id: "local-canvas-v1".into(),
         style: style.to_string(),
         cost_usd: 0.0,
         cost_label: cost_label_for("local").into(),
@@ -654,11 +611,9 @@ async fn create_image_handler(
         return (status, Json(json!({ "error": error, "type": kind }))).into_response();
     }
 
-    let dir = images_dir(&state);
     let variant_tag = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
     match create_local_image(
         &state.db,
-        &dir,
         &req.prompt,
         req.aspect.as_deref(),
         req.style.as_deref(),
@@ -688,11 +643,11 @@ async fn edit_image_handler(
     }
     let existing = match get_image(&state.db, &id) {
         Ok(Some(img)) => img,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Image not found." }))).into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Pattern not found." }))).into_response(),
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Could not read image: {e}") })),
+                Json(json!({ "error": format!("Could not read pattern: {e}") })),
             )
                 .into_response()
         }
@@ -706,11 +661,7 @@ async fn edit_image_handler(
     let next_version = existing.version + 1;
     let seed = fnv1a_visual_seed(&prompt, aspect, style, next_version as u64);
     let (width, height, svg) = render_local_svg(&prompt, aspect, style, seed);
-    let dir = images_dir(&state);
-    let bytes = match persist_svg_file(&dir, &id, &svg) {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
-    };
+    let bytes = svg.len() as u64;
     let now = Utc::now().to_rfc3339();
     let updated = ImageRecord {
         prompt,
@@ -726,7 +677,7 @@ async fn edit_image_handler(
         ..existing
     };
     let res = state.db.with_conn(|c| {
-        c.execute(
+        let rows = c.execute(
             "UPDATE mobile_images
              SET prompt = ?1, aspect = ?2, width = ?3, height = ?4, style = ?5,
                  seed = ?6, version = ?7, bytes = ?8, svg = ?9, updated_at = ?10
@@ -745,13 +696,14 @@ async fn edit_image_handler(
                 updated.id,
             ],
         )?;
-        Ok(())
+        Ok(rows)
     });
     match res {
-        Ok(()) => Json(json!({ "image": updated, "redacted_secrets": redacted })).into_response(),
+        Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Pattern not found." }))).into_response(),
+        Ok(_) => Json(json!({ "image": updated, "redacted_secrets": redacted })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Could not save image edit: {e}") })),
+            Json(json!({ "error": format!("Could not save pattern edit: {e}") })),
         )
             .into_response(),
     }
@@ -768,11 +720,11 @@ async fn variations_handler(
     }
     let existing = match get_image(&state.db, &id) {
         Ok(Some(img)) => img,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Image not found." }))).into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Pattern not found." }))).into_response(),
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Could not read image: {e}") })),
+                Json(json!({ "error": format!("Could not read pattern: {e}") })),
             )
                 .into_response()
         }
@@ -781,13 +733,11 @@ async fn variations_handler(
         .and_then(|Json(r)| r.count)
         .unwrap_or(2)
         .clamp(1, MAX_VARIATIONS);
-    let dir = images_dir(&state);
     let base_tag = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
     let mut created = Vec::with_capacity(count);
     for idx in 0..count {
         match create_local_image(
             &state.db,
-            &dir,
             &existing.prompt,
             Some(&existing.aspect),
             Some(&existing.style),
@@ -821,21 +771,11 @@ async fn delete_image_handler(
         Ok(n)
     });
     match deleted {
-        Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Image not found." }))).into_response(),
-        Ok(_) => {
-            if let Ok(path) = safe_image_file_path(&images_dir(&state), &id) {
-                if std::fs::symlink_metadata(&path)
-                    .map(|m| !m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            Json(json!({ "deleted": true, "id": id })).into_response()
-        }
+        Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Pattern not found." }))).into_response(),
+        Ok(_) => Json(json!({ "deleted": true, "id": id })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Could not delete image: {e}") })),
+            Json(json!({ "error": format!("Could not delete pattern: {e}") })),
         )
             .into_response(),
     }
@@ -844,6 +784,66 @@ async fn delete_image_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{build_router, AppState};
+    use crate::config::GatewayConfig;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    const TEST_OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123";
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let mut cfg = GatewayConfig::default();
+        cfg.data_dir = dir.to_path_buf();
+        cfg.db_path = dir.join("test.db");
+        cfg.auth_token = TEST_OWNER_TOKEN.into();
+        let db = Database::open(&cfg.db_path).unwrap();
+        AppState {
+            durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+            superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+            collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+            inbox: crate::inbox::InboxState::open(&cfg.db_path, TEST_OWNER_TOKEN).unwrap(),
+            db,
+            config: cfg,
+            vault: crate::providers::SecretVault::default(),
+            warm_pool: crate::runtime::WarmPool::new(1),
+            discovery: Arc::new(RwLock::new(None)),
+            pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+            fleet: crate::fleet::FleetState::default(),
+            agents: crate::agents::AgentState::default(),
+            messaging: crate::messaging::MessagingState::default(),
+            blackboard: crate::blackboard::BlackboardState::default(),
+            offline: crate::offline::OfflineState::default(),
+            engine: crate::harness_engine::EngineRuntimeState::default(),
+            ecosystem: crate::local_engines::EcosystemState::default(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+        }
+    }
+
+    async fn call_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(
+                body.map(|v| Body::from(v.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, val)
+    }
 
     #[test]
     fn rejects_path_traversal_ids() {
@@ -854,9 +854,6 @@ mod tests {
         assert!(!is_safe_id("foo..bar"));
         assert!(!is_safe_id("foo.svg"));
         assert!(is_safe_id("abc-123_XYZ"));
-        let dir = PathBuf::from("C:/tmp/images");
-        assert!(safe_image_file_path(&dir, "../escape").is_err());
-        assert!(safe_image_file_path(&dir, "valid-id_1").is_ok());
     }
 
     #[test]
@@ -869,14 +866,24 @@ mod tests {
     }
 
     #[test]
-    fn local_svg_escapes_markup_strips_control_chars_and_normalizes_style() {
-        let (w1, h1, s1) =
-            render_local_svg("<script>alert(1)</script>\u{0000}\u{0007} & hills", "16:9", "evil\"onclick=", 42);
-        let (w2, h2, s2) =
-            render_local_svg("<script>alert(1)</script>\u{0000}\u{0007} & hills", "16:9", "minimal", 42);
+    fn local_svg_escapes_quotes_markup_control_chars_and_normalizes_style() {
+        let (w1, h1, s1) = render_local_svg(
+            "\"quoted\" 'single' <script>alert(1)</script>\u{0000}\u{0007} & hills",
+            "16:9",
+            "evil\"onclick=",
+            42,
+        );
+        let (w2, h2, s2) = render_local_svg(
+            "\"quoted\" 'single' <script>alert(1)</script>\u{0000}\u{0007} & hills",
+            "16:9",
+            "minimal",
+            42,
+        );
         assert_eq!((w1, h1), (768, 432));
         assert_eq!((w2, h2), (768, 432));
         assert_eq!(s1, s2);
+        assert!(s1.contains("&quot;quoted&quot;"));
+        assert!(s1.contains("&#39;single&#39;"));
         assert!(!s1.contains("<script>"));
         assert!(!s1.contains('\u{0000}'));
         assert!(!s1.contains('\u{0007}'));
@@ -902,17 +909,97 @@ mod tests {
         assert_eq!(kind, "backend_unavailable");
     }
 
+    #[tokio::test]
+    async fn handler_enforces_local_only_for_byok_and_404_on_missing_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        state
+            .db
+            .set_setting(
+                crate::privacy::LOCK_SETTING_KEY,
+                &json!({ "enabled": true }),
+                true,
+            )
+            .unwrap();
+        let app = build_router(state);
+
+        let (status, body) = call_json(
+            &app,
+            "POST",
+            "/api/images/create",
+            TEST_OWNER_TOKEN,
+            Some(json!({ "prompt": "calm wave", "backend": "byok" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["type"], "local_only");
+
+        let (edit_status, _) = call_json(
+            &app,
+            "POST",
+            "/api/images/does-not-exist/edit",
+            TEST_OWNER_TOKEN,
+            Some(json!({ "prompt": "updated" })),
+        )
+        .await;
+        assert_eq!(edit_status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn rejects_agent_and_phone_tokens_with_403() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let (_, agent_token) = crate::principal::issue_agent(
+            &state.db,
+            &crate::principal::IssueAgent {
+                agent_id: "worker-1".into(),
+                session_id: "sess-1".into(),
+                caps: vec![],
+                max_sandbox_mode: None,
+                ttl_minutes: Some(10),
+                max_calls: None,
+                max_depth: None,
+            },
+        )
+        .unwrap();
+        let (_, phone_token) = crate::principal::issue_device(
+            &state.db,
+            &crate::principal::IssueDevice {
+                name: "phone-1".into(),
+                scopes: vec![crate::principal::DeviceScope::ReadApprovals],
+                ttl_days: Some(1),
+            },
+        )
+        .unwrap();
+        let app = build_router(state);
+
+        for tok in [&agent_token, &phone_token] {
+            let (s1, _) = call_json(&app, "GET", "/api/images", tok, None).await;
+            assert_eq!(s1, StatusCode::FORBIDDEN);
+            let (s2, _) = call_json(
+                &app,
+                "POST",
+                "/api/images/create",
+                tok,
+                Some(json!({ "prompt": "nope" })),
+            )
+            .await;
+            assert_eq!(s2, StatusCode::FORBIDDEN);
+            let (s3, _) = call_json(&app, "DELETE", "/api/images/abc", tok, None).await;
+            assert_eq!(s3, StatusCode::FORBIDDEN);
+        }
+    }
+
     #[test]
-    fn sqlite_crud_round_trip() {
+    fn sqlite_crud_round_trip_without_disk_files() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Database::open(&tmp.path().join("img.db")).unwrap();
-        let dir = tmp.path().join("images");
         let (created, _) =
-            create_local_image(&db, &dir, "calm mountain", Some("4:3"), Some("minimal"), None, 7)
+            create_local_image(&db, "calm mountain", Some("4:3"), Some("minimal"), None, 7)
                 .unwrap();
         assert_eq!(created.backend, "local");
         assert_eq!(created.cost_label, "$0.00 (local)");
-        assert!(dir.join(format!("{}.svg", created.id)).is_file());
+        assert!(!tmp.path().join("images").exists());
 
         let listed = list_images(&db).unwrap();
         assert_eq!(listed.len(), 1);

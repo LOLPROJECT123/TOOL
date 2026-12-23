@@ -1,31 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  backendNotice,
-  costLabelFor,
+  NO_IMAGE_MODEL_NOTE,
+  PATTERN_LABEL,
   formatImageBytes,
   splitMasonry,
   svgToDataUrl,
   validatePrompt,
 } from './logic.ts';
 
-test('costLabelFor returns honest labels for each backend', () => {
-  assert.equal(costLabelFor('local'), '$0.00 (local)');
-  assert.equal(costLabelFor('fleet'), 'fleet (self-hosted)');
-  assert.equal(costLabelFor('byok'), 'BYOK est');
+test('honest pattern labels are exported', () => {
+  assert.equal(PATTERN_LABEL, 'Pattern, made on this computer');
+  assert.match(NO_IMAGE_MODEL_NOTE, /no image model here yet/i);
 });
 
-test('validatePrompt rejects empty and overly long prompts', () => {
-  assert.equal(validatePrompt('   '), 'Enter a prompt first.');
-  assert.equal(validatePrompt('a'.repeat(1001)), 'Prompt must be 1000 characters or fewer.');
+test('validatePrompt rejects empty and overly long text', () => {
+  assert.equal(validatePrompt('   '), 'Enter some words first.');
+  assert.equal(validatePrompt('a'.repeat(1001)), 'Text must be 1000 characters or fewer.');
   assert.equal(validatePrompt('calm mountain ridge'), null);
-});
-
-test('backendNotice enforces Local Only for BYOK', () => {
-  assert.equal(backendNotice('local', true), null);
-  assert.match(backendNotice('byok', true) ?? '', /Local Only/i);
-  assert.match(backendNotice('byok', false) ?? '', /not configured/i);
-  assert.match(backendNotice('fleet', false) ?? '', /fleet/i);
 });
 
 test('svgToDataUrl produces offline UTF-8 data URL', () => {

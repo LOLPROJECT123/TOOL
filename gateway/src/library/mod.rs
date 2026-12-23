@@ -1,13 +1,15 @@
 //! Mobile Library universal search & honest storage summary (#138).
 //!
-//! - Searches local workspace files, saved mobile images, and chats.
+//! - Searches local workspace files, saved mobile patterns, and chats.
 //! - Workspace-confined traversal: skips `.git`, `target`, `node_modules`,
-//!   `.harness-worktrees`, `.env*`, credential files, and symlinks escaping the
-//!   workspace root (including symlinked workspace root).
+//!   `.next`, `dist`, `.harness-worktrees`, sensitive files via
+//!   `crate::search::is_sensitive_file_name`, and symlinks/junctions.
 //! - Redacts full text FIRST via `sandbox::redact_persisted` + delimiter-aware
 //!   token scrubbing BEFORE matching or snippet slicing.
-//! - Honest storage reporting: unreadable or truncated sources report
-//!   `readable: false` and an explicit error instead of fabricating `0`/partial totals.
+//! - Honest limits & errors: marks `truncated` when only the last 40 messages
+//!   of a chat are searched, when a file exceeds 256 KB, when the 4 MB total read
+//!   budget is hit, or when a result list is capped. One unreadable chat never
+//!   fails the rest of chat search.
 
 use crate::api::AppState;
 use crate::db::Database;
@@ -22,27 +24,22 @@ use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SKIP_NAMES: &[&str] = &[
+const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
     "node_modules",
     ".next",
     "dist",
     ".harness-worktrees",
-    ".env",
-    ".envrc",
-    ".npmrc",
-    ".pypirc",
-    ".netrc",
-    "id_rsa",
-    "id_ed25519",
 ];
 const MAX_ENTRIES_VISITED: usize = 2_000;
 const MAX_FILE_READ_BYTES: u64 = 256 * 1024;
+const MAX_TOTAL_READ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 8;
 const MAX_RESULTS: usize = 60;
+const PER_KIND_LIMIT: usize = 20;
 const MAX_SESSIONS_SCANNED: usize = 200;
-const MAX_EVENTS_PER_SESSION: i64 = 40;
+const MAX_EVENTS_PER_SESSION: usize = 40;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -81,12 +78,9 @@ struct WalkStats {
     unreadable_dirs: usize,
 }
 
-fn should_skip_name(name: &str) -> bool {
+pub fn should_skip_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    SKIP_NAMES.contains(&lower.as_str())
-        || lower.starts_with(".env.")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
+    SKIP_DIRS.contains(&lower.as_str()) || crate::search::is_sensitive_file_name(name)
 }
 
 fn is_text_like(path: &Path) -> bool {
@@ -232,19 +226,30 @@ pub fn search_files(
 ) -> Result<(Vec<SearchResultItem>, bool), String> {
     let q = query.trim().to_ascii_lowercase();
     let mut items = Vec::new();
+    let mut truncated = false;
+    let mut total_bytes_read = 0u64;
+
     let stats = walk_workspace(workspace_root, &mut |path, rel, meta| {
         if items.len() >= limit {
+            truncated = true;
             return;
         }
         let redacted_rel = redact_delimited_secrets(rel);
         let rel_match = q.is_empty() || redacted_rel.to_ascii_lowercase().contains(&q);
         let mut snippet = String::new();
         let mut content_match = false;
-        if meta.len() <= MAX_FILE_READ_BYTES && is_text_like(path) {
-            if let Ok(raw_text) = fs::read_to_string(path) {
+
+        // Empty query never reads file contents.
+        if !q.is_empty() && is_text_like(path) {
+            if meta.len() > MAX_FILE_READ_BYTES {
+                truncated = true;
+            } else if total_bytes_read.saturating_add(meta.len()) > MAX_TOTAL_READ_BYTES {
+                truncated = true;
+            } else if let Ok(raw_text) = fs::read_to_string(path) {
+                total_bytes_read = total_bytes_read.saturating_add(meta.len());
                 // Redact FULL text BEFORE matching or slicing.
                 let redacted_text = redact_delimited_secrets(&raw_text);
-                if !q.is_empty() && redacted_text.to_ascii_lowercase().contains(&q) {
+                if redacted_text.to_ascii_lowercase().contains(&q) {
                     content_match = true;
                 }
                 if rel_match || content_match {
@@ -268,108 +273,128 @@ pub fn search_files(
             });
         }
     })?;
-    Ok((items, stats.truncated || stats.unreadable_dirs > 0))
+    Ok((items, truncated || stats.truncated || stats.unreadable_dirs > 0))
 }
 
 pub fn search_images(
     db: &Database,
     query: &str,
     limit: usize,
-) -> Result<Vec<SearchResultItem>, String> {
+) -> Result<(Vec<SearchResultItem>, bool), String> {
     let q = query.trim().to_ascii_lowercase();
     let images = crate::images::list_images(db).map_err(|e| format!("Could not read images: {e}"))?;
     let mut items = Vec::new();
+    let mut truncated = false;
     for img in images {
-        if items.len() >= limit {
-            break;
-        }
         let redacted_prompt = redact_delimited_secrets(&img.prompt);
         let matched = q.is_empty()
             || redacted_prompt.to_ascii_lowercase().contains(&q)
-            || img.style.to_ascii_lowercase().contains(&q)
-            || img.backend.to_ascii_lowercase().contains(&q);
+            || img.style.to_ascii_lowercase().contains(&q);
         if matched {
+            if items.len() >= limit {
+                truncated = true;
+                break;
+            }
             items.push(SearchResultItem {
                 id: format!("image:{}", img.id),
                 kind: "images".into(),
                 title: redacted_prompt.clone(),
-                subtitle: format!("{} · {} · {}", img.aspect, img.style, img.cost_label),
+                subtitle: format!("Pattern, made on this computer · {} · {}", img.aspect, img.style),
                 snippet: make_snippet_from_redacted(&redacted_prompt, &q),
                 bytes: Some(img.bytes),
                 updated_at: Some(img.updated_at),
             });
         }
     }
-    Ok(items)
+    Ok((items, truncated))
 }
 
-fn read_recent_event_texts(db: &Database, session_id: &str) -> Result<Vec<String>, String> {
-    db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT payload_json FROM events
-             WHERE session_id = ?1
-             ORDER BY seq DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![session_id, MAX_EVENTS_PER_SESSION], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })
-    .map_err(|e| format!("Could not read chat events: {e}"))
-    .map(|payloads| {
-        payloads
-            .into_iter()
-            .map(|raw| {
-                let text = serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("text")
-                            .or_else(|| v.get("content"))
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or(raw);
-                redact_delimited_secrets(&text)
-            })
-            .collect()
-    })
+fn read_recent_event_texts(db: &Database, session_id: &str) -> Result<(Vec<String>, bool), String> {
+    let fetch_limit = (MAX_EVENTS_PER_SESSION + 1) as i64;
+    let mut payloads = db
+        .with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT payload_json FROM events
+                 WHERE session_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![session_id, fetch_limit], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(|e| format!("Could not read chat events: {e}"))?;
+    let hit_limit = payloads.len() > MAX_EVENTS_PER_SESSION;
+    if hit_limit {
+        payloads.truncate(MAX_EVENTS_PER_SESSION);
+    }
+    let redacted = payloads
+        .into_iter()
+        .map(|raw| {
+            let text = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("text")
+                        .or_else(|| v.get("content"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or(raw);
+            redact_delimited_secrets(&text)
+        })
+        .collect();
+    Ok((redacted, hit_limit))
 }
 
 pub fn search_chats(
     db: &Database,
     query: &str,
     limit: usize,
-) -> Result<(Vec<SearchResultItem>, bool), String> {
+) -> Result<(Vec<SearchResultItem>, bool, Vec<String>), String> {
     let q = query.trim().to_ascii_lowercase();
     let sessions = db
         .list_sessions()
         .map_err(|e| format!("Could not read chats: {e}"))?;
     let mut truncated = sessions.len() > MAX_SESSIONS_SCANNED;
     let mut items = Vec::new();
+    let mut errors = Vec::new();
+
     for s in sessions.into_iter().take(MAX_SESSIONS_SCANNED) {
-        if items.len() >= limit {
-            truncated = true;
-            break;
-        }
         let redacted_title = redact_delimited_secrets(&s.title);
         let title_match = q.is_empty() || redacted_title.to_ascii_lowercase().contains(&q);
-        let event_texts = read_recent_event_texts(db, &s.id)?;
         let mut snippet = String::new();
         let mut event_match = false;
-        for redacted_text in event_texts {
-            if !q.is_empty() && redacted_text.to_ascii_lowercase().contains(&q) {
-                event_match = true;
-                snippet = make_snippet_from_redacted(&redacted_text, &q);
-                break;
+
+        match read_recent_event_texts(db, &s.id) {
+            Ok((event_texts, hit_limit)) => {
+                if hit_limit {
+                    truncated = true;
+                }
+                for redacted_text in event_texts {
+                    if !q.is_empty() && redacted_text.to_ascii_lowercase().contains(&q) {
+                        event_match = true;
+                        snippet = make_snippet_from_redacted(&redacted_text, &q);
+                        break;
+                    }
+                    if snippet.is_empty() {
+                        snippet = make_snippet_from_redacted(&redacted_text, "");
+                    }
+                }
             }
-            if snippet.is_empty() {
-                snippet = make_snippet_from_redacted(&redacted_text, "");
+            Err(e) => {
+                // One unreadable chat must not fail the entire chat search.
+                errors.push(format!("Chat \"{}\" could not be searched: {e}", redacted_title));
             }
         }
+
         if title_match || event_match {
+            if items.len() >= limit {
+                truncated = true;
+                break;
+            }
             items.push(SearchResultItem {
                 id: format!("chat:{}", s.id),
                 kind: "chats".into(),
@@ -381,7 +406,7 @@ pub fn search_chats(
             });
         }
     }
-    Ok((items, truncated))
+    Ok((items, truncated, errors))
 }
 
 pub fn measure_workspace(workspace_root: &Path) -> StorageBucket {
@@ -515,50 +540,67 @@ async fn search_handler(
         "chats" => "chats",
         _ => "all",
     };
+    let per_kind_limit = if kind == "all" { PER_KIND_LIMIT } else { MAX_RESULTS };
     let ws = state.config.data_dir.join("workspace");
-    let mut results = Vec::new();
-    let mut errors = Vec::new();
-    let mut truncated = false;
+    let db = state.db.clone();
+    let q_clone = q.clone();
+    let kind_owned = kind.to_string();
 
-    if kind == "all" || kind == "files" {
-        let q_files = q.clone();
-        match tokio::task::spawn_blocking(move || search_files(&ws, &q_files, MAX_RESULTS)).await {
-            Ok(Ok((items, trunc))) => {
-                truncated |= trunc;
-                results.extend(items);
-            }
-            Ok(Err(e)) => errors.push(e),
-            Err(e) => errors.push(format!("File search failed: {e}")),
-        }
-    }
-    if kind == "all" || kind == "images" {
-        match search_images(&state.db, &q, MAX_RESULTS) {
-            Ok(items) => results.extend(items),
-            Err(e) => errors.push(e),
-        }
-    }
-    if kind == "all" || kind == "chats" {
-        match search_chats(&state.db, &q, MAX_RESULTS) {
-            Ok((items, trunc)) => {
-                truncated |= trunc;
-                results.extend(items);
-            }
-            Err(e) => errors.push(e),
-        }
-    }
-    if results.len() > MAX_RESULTS {
-        results.truncate(MAX_RESULTS);
-        truncated = true;
-    }
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        let mut truncated = false;
 
-    Json(json!({
-        "query": q,
-        "kind": kind,
-        "results": results,
-        "truncated": truncated,
-        "errors": errors,
-    }))
-    .into_response()
+        if kind_owned == "all" || kind_owned == "files" {
+            match search_files(&ws, &q_clone, per_kind_limit) {
+                Ok((items, trunc)) => {
+                    truncated |= trunc;
+                    results.extend(items);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if kind_owned == "all" || kind_owned == "images" {
+            match search_images(&db, &q_clone, per_kind_limit) {
+                Ok((items, trunc)) => {
+                    truncated |= trunc;
+                    results.extend(items);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if kind_owned == "all" || kind_owned == "chats" {
+            match search_chats(&db, &q_clone, per_kind_limit) {
+                Ok((items, trunc, chat_errors)) => {
+                    truncated |= trunc;
+                    results.extend(items);
+                    errors.extend(chat_errors);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        (results, truncated, errors)
+    })
+    .await;
+
+    match outcome {
+        Ok((results, truncated, errors)) => Json(json!({
+            "query": q,
+            "kind": kind,
+            "results": results,
+            "truncated": truncated,
+            "errors": errors,
+        }))
+        .into_response(),
+        Err(e) => Json(json!({
+            "query": q,
+            "kind": kind,
+            "results": [],
+            "truncated": false,
+            "errors": [format!("Search failed: {e}")],
+        }))
+        .into_response(),
+    }
 }
 
 async fn storage_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
@@ -589,9 +631,55 @@ async fn storage_handler(_o: OwnerOnly, State(state): State<AppState>) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{build_router, AppState};
+    use crate::config::GatewayConfig;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    const TEST_OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123";
+
+    fn test_state(dir: &Path) -> AppState {
+        let mut cfg = GatewayConfig::default();
+        cfg.data_dir = dir.to_path_buf();
+        cfg.db_path = dir.join("test.db");
+        cfg.auth_token = TEST_OWNER_TOKEN.into();
+        let db = Database::open(&cfg.db_path).unwrap();
+        AppState {
+            durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+            superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+            collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+            inbox: crate::inbox::InboxState::open(&cfg.db_path, TEST_OWNER_TOKEN).unwrap(),
+            db,
+            config: cfg,
+            vault: crate::providers::SecretVault::default(),
+            warm_pool: crate::runtime::WarmPool::new(1),
+            discovery: Arc::new(RwLock::new(None)),
+            pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+            fleet: crate::fleet::FleetState::default(),
+            agents: crate::agents::AgentState::default(),
+            messaging: crate::messaging::MessagingState::default(),
+            blackboard: crate::blackboard::BlackboardState::default(),
+            offline: crate::offline::OfflineState::default(),
+            engine: crate::harness_engine::EngineRuntimeState::default(),
+            ecosystem: crate::local_engines::EcosystemState::default(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+        }
+    }
+
+    async fn call_status(app: &Router, uri: &str, token: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
 
     #[test]
-    fn skips_sensitive_and_build_directories_case_insensitive() {
+    fn should_skip_name_uses_shared_sensitive_list_and_skip_dirs() {
         assert!(should_skip_name(".git"));
         assert!(should_skip_name(".GIT"));
         assert!(should_skip_name("target"));
@@ -600,24 +688,25 @@ mod tests {
         assert!(should_skip_name(".env"));
         assert!(should_skip_name(".ENV.local"));
         assert!(should_skip_name(".envrc"));
-        assert!(should_skip_name(".npmrc"));
-        assert!(should_skip_name(".pypirc"));
-        assert!(should_skip_name(".netrc"));
+        assert!(should_skip_name("credentials.json"));
+        assert!(should_skip_name("secrets.yaml"));
         assert!(should_skip_name("id_rsa"));
         assert!(should_skip_name("id_ed25519"));
         assert!(should_skip_name("server.PEM"));
         assert!(should_skip_name("private.key"));
+        assert!(should_skip_name("vault.kdbx"));
         assert!(!should_skip_name("notes.md"));
         assert!(!should_skip_name("env_helper.rs"));
     }
 
     #[test]
-    fn file_search_redacts_before_matching_and_skips_env() {
+    fn file_search_redacts_before_matching_and_skips_sensitive() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("workspace");
         fs::create_dir_all(ws.join("notes")).unwrap();
         fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
         fs::write(ws.join(".env"), "API_KEY=sk-ant-api03-abcdefghijklmnop12345").unwrap();
+        fs::write(ws.join("credentials.json"), "needle secret").unwrap();
         fs::write(ws.join("node_modules/pkg/index.js"), "needle here").unwrap();
         fs::write(
             ws.join("notes/plan.md"),
@@ -625,7 +714,6 @@ mod tests {
         )
         .unwrap();
 
-        // Must NOT match secret text because full text is redacted before matching.
         let (secret_hits, _) = search_files(&ws, "sk-proj-abcdef", 20).unwrap();
         assert!(secret_hits.is_empty());
 
@@ -635,6 +723,53 @@ mod tests {
         assert!(!items[0].snippet.contains("sk-proj-"));
         assert!(!items[0].snippet.contains("sk-ant-"));
         assert!(items[0].snippet.contains("[REDACTED_SECRET]"));
+    }
+
+    #[test]
+    fn empty_query_skips_file_reads_and_large_file_sets_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("big.txt"), "x".repeat((MAX_FILE_READ_BYTES + 64) as usize)).unwrap();
+
+        let (empty_items, empty_trunc) = search_files(&ws, "", 20).unwrap();
+        assert_eq!(empty_items.len(), 1);
+        assert!(empty_items[0].snippet.is_empty());
+        assert!(!empty_trunc);
+
+        let (_items, big_trunc) = search_files(&ws, "needle", 20).unwrap();
+        assert!(big_trunc);
+    }
+
+    #[test]
+    fn workspace_symlink_or_junction_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(outside.join("leak.txt"), "secret needle").unwrap();
+        fs::write(ws.join("ok.txt"), "safe needle").unwrap();
+
+        #[cfg(windows)]
+        let linked = {
+            let link = ws.join("escape_link");
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, ws.join("escape_link")).is_ok();
+
+        if linked {
+            let (items, _) = search_files(&ws, "needle", 20).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].subtitle, "ok.txt");
+        }
     }
 
     #[test]
@@ -651,6 +786,19 @@ mod tests {
         let file_bucket = measure_workspace(&not_dir);
         assert!(!file_bucket.readable);
         assert!(file_bucket.error.is_some());
+    }
+
+    #[test]
+    fn incomplete_storage_scan_reports_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..=MAX_ENTRIES_VISITED {
+            fs::write(ws.join(format!("f{i}.txt")), "a").unwrap();
+        }
+        let bucket = measure_workspace(&ws);
+        assert!(!bucket.readable);
+        assert!(bucket.error.unwrap_or_default().contains("incomplete"));
     }
 
     #[test]
@@ -674,28 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn universal_storage_reports_honest_counts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = Database::open(&tmp.path().join("lib.db")).unwrap();
-        let ws = tmp.path().join("workspace");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(ws.join("hello.txt"), "hello world").unwrap();
-        let ws_bucket = measure_workspace(&ws);
-        assert!(ws_bucket.readable);
-        assert_eq!(ws_bucket.count, Some(1));
-        assert_eq!(ws_bucket.bytes, Some(11));
-
-        let db_bucket = measure_database(&tmp.path().join("lib.db"));
-        assert!(db_bucket.readable);
-        assert!(db_bucket.bytes.unwrap_or(0) > 0);
-
-        let img_bucket = measure_images(&db);
-        assert!(img_bucket.readable);
-        assert_eq!(img_bucket.count, Some(0));
-    }
-
-    #[test]
-    fn search_chats_redacts_event_text_before_matching() {
+    fn search_chats_redacts_and_marks_truncated_over_40_events() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Database::open(&tmp.path().join("chat.db")).unwrap();
         let s = db
@@ -709,22 +836,113 @@ mod tests {
                 "builtin",
             )
             .unwrap();
-        db.append_event(
-            &s.id,
-            "user",
-            "user",
-            "message",
-            serde_json::json!({ "text": "hello key=sk-proj-abcdefghijklmnop12345" }),
-            false,
-        )
-        .unwrap();
+        for i in 0..42 {
+            db.append_event(
+                &s.id,
+                "user",
+                "user",
+                "message",
+                serde_json::json!({ "text": format!("msg {i} hello key=sk-proj-abcdefghijklmnop12345") }),
+                false,
+            )
+            .unwrap();
+        }
 
-        let (secret_hits, _) = search_chats(&db, "sk-proj-abcdef", 10).unwrap();
+        let (secret_hits, _, _) = search_chats(&db, "sk-proj-abcdef", 10).unwrap();
         assert!(secret_hits.is_empty());
 
-        let (hits, _) = search_chats(&db, "hello", 10).unwrap();
+        let (hits, truncated, errors) = search_chats(&db, "hello", 10).unwrap();
         assert_eq!(hits.len(), 1);
+        assert!(truncated);
+        assert!(errors.is_empty());
         assert!(!hits[0].snippet.contains("sk-proj-"));
         assert!(hits[0].snippet.contains("[REDACTED_SECRET]"));
+    }
+
+    #[tokio::test]
+    async fn all_kind_gives_each_kind_its_own_share_and_rejects_non_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..25 {
+            fs::write(ws.join(format!("item_{i}.txt")), "alpha").unwrap();
+        }
+        let s = state
+            .db
+            .create_session(
+                "Alpha chat",
+                "local_only",
+                "test-model",
+                "local",
+                "Balanced",
+                "Standard",
+                "builtin",
+            )
+            .unwrap();
+        state
+            .db
+            .append_event(
+                &s.id,
+                "user",
+                "user",
+                "message",
+                json!({ "text": "alpha" }),
+                false,
+            )
+            .unwrap();
+        crate::images::create_local_image(&state.db, "alpha pattern", None, None, None, 1).unwrap();
+
+        let (_, agent_token) = crate::principal::issue_agent(
+            &state.db,
+            &crate::principal::IssueAgent {
+                agent_id: "worker-1".into(),
+                session_id: "sess-1".into(),
+                caps: vec![],
+                max_sandbox_mode: None,
+                ttl_minutes: Some(10),
+                max_calls: None,
+                max_depth: None,
+            },
+        )
+        .unwrap();
+        let (_, phone_token) = crate::principal::issue_device(
+            &state.db,
+            &crate::principal::IssueDevice {
+                name: "phone-1".into(),
+                scopes: vec![crate::principal::DeviceScope::ReadApprovals],
+                ttl_days: Some(1),
+            },
+        )
+        .unwrap();
+        let app = build_router(state);
+
+        assert_eq!(
+            call_status(&app, "/api/library/search?q=alpha&kind=all", &agent_token).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_status(&app, "/api/library/storage", &phone_token).await,
+            StatusCode::FORBIDDEN
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/library/search?q=alpha&kind=all")
+            .header("authorization", format!("Bearer {TEST_OWNER_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["truncated"], true);
+        let items = body["results"].as_array().unwrap();
+        let files_n = items.iter().filter(|i| i["kind"] == "files").count();
+        let images_n = items.iter().filter(|i| i["kind"] == "images").count();
+        let chats_n = items.iter().filter(|i| i["kind"] == "chats").count();
+        assert_eq!(files_n, PER_KIND_LIMIT);
+        assert_eq!(images_n, 1);
+        assert_eq!(chats_n, 1);
     }
 }

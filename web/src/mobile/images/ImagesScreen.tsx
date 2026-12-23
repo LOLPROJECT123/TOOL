@@ -5,16 +5,14 @@ import { Sheet } from '../shell/Sheet';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import {
   ASPECT_OPTIONS,
-  BACKEND_OPTIONS,
+  NO_IMAGE_MODEL_NOTE,
+  PATTERN_LABEL,
   STYLE_OPTIONS,
-  backendNotice,
-  costLabelFor,
   formatImageBytes,
   splitMasonry,
   svgToDataUrl,
   validatePrompt,
   type ImageAspect,
-  type ImageBackend,
   type ImageRecord,
   type ImageStyle,
   type ImagesResponse,
@@ -32,7 +30,6 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const [tab, setTab] = useState<ViewTab>('yours');
   const [images, setImages] = useState<ImageRecord[]>([]);
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
-  const [localOnly, setLocalOnly] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [templatesError, setTemplatesError] = useState<string | null>(null);
@@ -43,12 +40,12 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const [editStyle, setEditStyle] = useState<ImageStyle>('minimal');
   const [viewerBusy, setViewerBusy] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [aspect, setAspect] = useState<ImageAspect>('1:1');
   const [style, setStyle] = useState<ImageStyle>('minimal');
-  const [backend, setBackend] = useState<ImageBackend>('local');
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -56,11 +53,10 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     setLoading(true);
     setError(null);
     try {
-      const data = await getJson<ImagesResponse>('/api/images', 'Could not read images.');
+      const data = await getJson<ImagesResponse>('/api/images', 'Could not read patterns.');
       setImages(data.images);
-      setLocalOnly(Boolean(data.local_only));
     } catch (e) {
-      setError(messageOf(e, 'Could not read images.'));
+      setError(messageOf(e, 'Could not read patterns.'));
     } finally {
       setLoading(false);
     }
@@ -69,10 +65,10 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const loadTemplates = useCallback(async () => {
     setTemplatesError(null);
     try {
-      const data = await getJson<TemplatesResponse>('/api/images/templates', 'Could not read prompt templates.');
+      const data = await getJson<TemplatesResponse>('/api/images/templates', 'Could not read starter words.');
       setTemplates(data.templates);
     } catch (e) {
-      setTemplatesError(messageOf(e, 'Could not read prompt templates.'));
+      setTemplatesError(messageOf(e, 'Could not read starter words.'));
     }
   }, []);
 
@@ -96,17 +92,16 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       setEditAspect((ASPECT_OPTIONS.includes(selected.aspect as ImageAspect) ? selected.aspect : '1:1') as ImageAspect);
       setEditStyle((STYLE_OPTIONS.includes(selected.style as ImageStyle) ? selected.style : 'minimal') as ImageStyle);
       setViewerError(null);
+      setConfirmDelete(false);
     }
   }, [selected]);
 
   const [leftCol, rightCol] = useMemo(() => splitMasonry(images), [images]);
-  const activeBackendNotice = backendNotice(backend, localOnly);
 
   function openCreateWith(nextPrompt = '', nextAspect: ImageAspect = '1:1', nextStyle: ImageStyle = 'minimal') {
     setPrompt(nextPrompt);
     setAspect(nextAspect);
     setStyle(nextStyle);
-    setBackend('local');
     setCreateError(null);
     setCreateOpen(true);
   }
@@ -117,24 +112,20 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       setCreateError(promptIssue);
       return;
     }
-    if (backend !== 'local') {
-      setCreateError(backendNotice(backend, localOnly) ?? 'This backend is not available.');
-      return;
-    }
     setCreateBusy(true);
     setCreateError(null);
     try {
       const res = await getJson<{ image: ImageRecord }>(
         '/api/images/create',
-        'Could not create image.',
-        postJson({ prompt: prompt.trim(), aspect, style, backend }),
+        'Could not make pattern.',
+        postJson({ prompt: prompt.trim(), aspect, style, backend: 'local' }),
       );
       setImages((prev) => [res.image, ...prev]);
       setCreateOpen(false);
       setTab('yours');
       setSelectedId(res.image.id);
     } catch (e) {
-      setCreateError(messageOf(e, 'Could not create image.'));
+      setCreateError(messageOf(e, 'Could not make pattern.'));
     } finally {
       setCreateBusy(false);
     }
@@ -170,13 +161,13 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     try {
       const res = await getJson<{ variations: ImageRecord[] }>(
         `/api/images/${encodeURIComponent(selected.id)}/variations`,
-        'Could not create variations.',
+        'Could not make variations.',
         postJson({ count: 2 }),
       );
       setImages((prev) => [...res.variations, ...prev]);
       if (res.variations[0]) setSelectedId(res.variations[0].id);
     } catch (e) {
-      setViewerError(messageOf(e, 'Could not create variations.'));
+      setViewerError(messageOf(e, 'Could not make variations.'));
     } finally {
       setViewerBusy(false);
     }
@@ -189,12 +180,12 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     try {
       const res = await getJson<{ image: ImageRecord }>(
         `/api/images/${encodeURIComponent(selected.id)}/edit`,
-        'Could not regenerate image.',
+        'Could not redraw pattern.',
         postJson({ prompt: selected.prompt, aspect: selected.aspect, style: selected.style }),
       );
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
     } catch (e) {
-      setViewerError(messageOf(e, 'Could not regenerate image.'));
+      setViewerError(messageOf(e, 'Could not redraw pattern.'));
     } finally {
       setViewerBusy(false);
     }
@@ -207,13 +198,14 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     try {
       await getJson<{ deleted: boolean }>(
         `/api/images/${encodeURIComponent(selected.id)}`,
-        'Could not delete image.',
+        'Could not delete pattern.',
         { method: 'DELETE' },
       );
       setImages((prev) => prev.filter((img) => img.id !== selected.id));
       setSelectedId(null);
+      setConfirmDelete(false);
     } catch (e) {
-      setViewerError(messageOf(e, 'Could not delete image.'));
+      setViewerError(messageOf(e, 'Could not delete pattern.'));
     } finally {
       setViewerBusy(false);
     }
@@ -239,7 +231,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     >
       <img
         src={svgToDataUrl(img.svg)}
-        alt={img.prompt}
+        alt={`${PATTERN_LABEL}: ${img.prompt}`}
         style={{ display: 'block', width: '100%', height: 'auto' }}
       />
       <div style={{ padding: '0.5rem 0.625rem', width: '100%' }}>
@@ -255,9 +247,9 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
           {img.prompt}
         </div>
         <div className="m-meta" style={{ marginTop: '0.25rem' }}>
-          <span>{img.aspect}</span>
+          <span>{PATTERN_LABEL}</span>
           <span>·</span>
-          <span>{img.cost_label}</span>
+          <span>{img.aspect}</span>
         </div>
       </div>
     </button>
@@ -266,7 +258,12 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', paddingBottom: '1rem' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-        <div className="m-switch" role="group" aria-label="Image views" style={{ margin: 0 }}>
+        <div
+          className="m-switch"
+          role="group"
+          aria-label="Pattern views"
+          style={{ margin: 0, flexWrap: 'wrap', maxWidth: '100%' }}
+        >
           <button
             type="button"
             aria-pressed={tab === 'yours'}
@@ -286,10 +283,10 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
           type="button"
           className="m-pill m-strong"
           onClick={() => openCreateWith()}
-          style={{ marginLeft: 'auto' }}
+          style={{ marginLeft: 'auto', maxWidth: '100%' }}
         >
           <Icon path={ICONS.new} size={18} />
-          <span>Create</span>
+          <span>Make a pattern</span>
         </button>
       </div>
 
@@ -303,15 +300,15 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               </button>
             </div>
           )}
-          {loading && !error && <p className="m-note">Loading local gallery…</p>}
+          {loading && !error && <p className="m-note">Loading local patterns…</p>}
           {!loading && !error && images.length === 0 && (
             <div className="m-center" style={{ padding: '2rem 1rem', gap: '0.75rem' }}>
-              <p>No local images yet.</p>
+              <p>No patterns yet.</p>
               <p className="m-note" style={{ fontSize: '0.875rem' }}>
-                Create a local canvas offline ($0.00) or start from a template in Discover.
+                {NO_IMAGE_MODEL_NOTE}
               </p>
               <button type="button" className="m-pill m-strong" onClick={() => openCreateWith()}>
-                Create image
+                Make a pattern
               </button>
             </div>
           )}
@@ -334,7 +331,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       {tab === 'discover' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
           <div className="m-strip" style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-            <span>Local starter prompts only. Offline-friendly — no hosted feed or external image URLs.</span>
+            <span>Local starter patterns only. Offline-friendly — no hosted feed or external image URLs.</span>
           </div>
           {templatesError && <p className="m-problem">{templatesError}</p>}
           <ul className="m-rows" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -349,7 +346,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', minWidth: 0, flex: 1 }}>
                     <strong style={{ fontSize: '0.95rem' }}>{tpl.title}</strong>
                     <span style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>{tpl.prompt}</span>
-                    <small>{tpl.category} · {tpl.aspect} · {tpl.style} · {tpl.source}</small>
+                    <small>{tpl.aspect} · {tpl.style} · {tpl.source}</small>
                   </div>
                 </button>
               </li>
@@ -359,15 +356,19 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       )}
 
       {createOpen && (
-        <Sheet title="Create image" onClose={() => setCreateOpen(false)}>
+        <Sheet title="Make a pattern" onClose={() => setCreateOpen(false)}>
           <div className="m-scroll" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <div className="m-strip" style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
+              <span>{NO_IMAGE_MODEL_NOTE}</span>
+            </div>
+
             <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-              <span className="m-meta">Prompt</span>
+              <span className="m-meta">Words on the pattern</span>
               <textarea
                 rows={3}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Describe what to generate…"
+                placeholder="Type a short label or note…"
                 style={{
                   width: '100%',
                   border: '1px solid var(--border)',
@@ -381,7 +382,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.5rem' }}>
               <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-                <span className="m-meta">Aspect</span>
+                <span className="m-meta">Shape</span>
                 <select
                   value={aspect}
                   onChange={(e) => setAspect(e.target.value as ImageAspect)}
@@ -419,54 +420,27 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               </label>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-              <span className="m-meta">Backend</span>
-              <div style={{ display: 'flex', gap: '0.375rem', flexWrap: 'wrap' }}>
-                {BACKEND_OPTIONS.map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    className={backend === opt ? 'm-pill m-strong' : 'm-pill'}
-                    aria-pressed={backend === opt}
-                    onClick={() => {
-                      setBackend(opt);
-                      setCreateError(null);
-                    }}
-                  >
-                    {opt === 'local' ? 'Local' : opt === 'fleet' ? 'Fleet' : 'BYOK'}
-                  </button>
-                ))}
-              </div>
-              <small style={{ color: 'var(--text-muted)' }}>Cost: {costLabelFor(backend)}</small>
-            </div>
-
-            {activeBackendNotice && (
-              <div className="m-strip" style={{ fontSize: '0.875rem' }}>
-                <span>{activeBackendNotice}</span>
-              </div>
-            )}
-
             {createError && <p className="m-problem">{createError}</p>}
 
             <button
               type="button"
               className="m-pill m-strong"
-              disabled={createBusy || backend !== 'local'}
+              disabled={createBusy}
               onClick={() => void handleCreate()}
               style={{ justifyContent: 'center', width: '100%' }}
             >
-              {createBusy ? 'Creating…' : `Create (${costLabelFor(backend)})`}
+              {createBusy ? 'Drawing…' : 'Make a pattern'}
             </button>
           </div>
         </Sheet>
       )}
 
       {selected && (
-        <Sheet title="Image" onClose={() => setSelectedId(null)}>
+        <Sheet title="Pattern" onClose={() => setSelectedId(null)}>
           <div className="m-scroll" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <img
               src={svgToDataUrl(selected.svg)}
-              alt={selected.prompt}
+              alt={`${PATTERN_LABEL}: ${selected.prompt}`}
               style={{
                 display: 'block',
                 width: '100%',
@@ -476,11 +450,11 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
             />
 
             <div className="m-meta">
+              <span>{PATTERN_LABEL}</span>
+              <span>·</span>
               <span>{selected.aspect}</span>
               <span>·</span>
               <span>{selected.style}</span>
-              <span>·</span>
-              <span>{selected.cost_label}</span>
               <span>·</span>
               <span>v{selected.version}</span>
               <span>·</span>
@@ -488,7 +462,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
             </div>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-              <span className="m-meta">Edit prompt</span>
+              <span className="m-meta">Edit words</span>
               <textarea
                 rows={2}
                 value={editPrompt}
@@ -506,7 +480,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.5rem' }}>
               <select
-                aria-label="Edit aspect"
+                aria-label="Edit shape"
                 value={editAspect}
                 onChange={(e) => setEditAspect(e.target.value as ImageAspect)}
                 style={{
@@ -556,7 +530,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
                 disabled={viewerBusy}
                 onClick={() => void handleRegenerate()}
               >
-                Regenerate
+                Redraw
               </button>
               <button
                 type="button"
@@ -566,15 +540,37 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               >
                 Variations (2)
               </button>
-              <button
-                type="button"
-                className="m-pill"
-                disabled={viewerBusy}
-                onClick={() => void handleDelete()}
-                style={{ color: 'var(--danger-text)', marginLeft: 'auto' }}
-              >
-                Delete
-              </button>
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  className="m-pill"
+                  disabled={viewerBusy}
+                  onClick={() => setConfirmDelete(true)}
+                  style={{ color: 'var(--danger-text)', marginLeft: 'auto' }}
+                >
+                  Delete
+                </button>
+              ) : (
+                <div style={{ display: 'flex', gap: '0.375rem', flexWrap: 'wrap', marginLeft: 'auto' }}>
+                  <button
+                    type="button"
+                    className="m-pill"
+                    disabled={viewerBusy}
+                    onClick={() => setConfirmDelete(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="m-pill"
+                    disabled={viewerBusy}
+                    onClick={() => void handleDelete()}
+                    style={{ color: 'var(--danger-text)', fontWeight: 600 }}
+                  >
+                    Confirm delete
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </Sheet>
