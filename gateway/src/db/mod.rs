@@ -2104,12 +2104,14 @@ mod tests {
         c.execute_batch(
             "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
              INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at, requested_by)
-             VALUES ('f_new', 's', 'x', 'low', 'f', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'owner');",
+             VALUES ('f_new', 's', 'x', 'low', 'f', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'owner'),
+                    ('g_new', 's', 'x', 'low', 'g', 'approved', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'owner');",
         )
         .unwrap();
         drop(Database::open(&path).unwrap());
         let now = approvals(&path);
         assert_eq!(now[5].1, "pending", "one with a requester stays");
+        assert!(now[6].2.is_none(), "and one approved for a requester can still be used");
         assert_eq!(now[0].1, "expired");
         assert!(now[1].2.is_some());
     }
