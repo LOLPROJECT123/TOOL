@@ -75,6 +75,8 @@ struct Run {
     frames: VecDeque<Frame>,
     overflowed: bool,
     partial_text: String,
+    /// Provider and model of the reply, from its `meta` frame.
+    model: (String, String),
     tx: broadcast::Sender<Frame>,
     abort: Option<tokio::task::AbortHandle>,
     finished_at: Option<Instant>,
@@ -213,6 +215,7 @@ impl RunHub {
                 frames: VecDeque::new(),
                 overflowed: false,
                 partial_text: String::new(),
+                model: Default::default(),
                 tx,
                 abort: None,
                 finished_at: None,
@@ -247,8 +250,12 @@ impl RunHub {
     pub fn publish(&self, session_id: &str, epoch: &str, event: &str, data: serde_json::Value) -> bool {
         let mut runs = self.runs.lock().unwrap();
         let Some(r) = runs.get_mut(session_id) else { return false };
-        if r.epoch != epoch || r.state != RunState::Working {
+        if r.epoch != epoch || r.state != RunState::Working || r.finishing {
             return false;
+        }
+        if event == "meta" {
+            let field = |k: &str| data.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            r.model = (field("provider"), field("model"));
         }
         if event == "delta" {
             if let Some(d) = data.get("delta").and_then(|v| v.as_str()) {
@@ -292,22 +299,48 @@ impl RunHub {
 
     /// Explicit Stop: abort the generation task (which drops the upstream
     /// request) and end the run as `cancelled`.
+    #[cfg(test)]
     pub fn cancel(&self, session_id: &str) -> CancelOutcome {
+        self.cancel_keeping(session_id, |_, _, _| true).0
+    }
+
+    /// `cancel` that first hands the text written so far, with its provider
+    /// and model, to `keep`, and says whether `keep` saved it (#110). `keep`
+    /// runs without the registry lock. Until it returns the run stays
+    /// `Working` and `finishing`: the aborted task can't publish or save, and
+    /// no new run can begin, so what is kept lands before the next message.
+    pub fn cancel_keeping(
+        &self,
+        session_id: &str,
+        keep: impl FnOnce(&str, &str, &str) -> bool,
+    ) -> (CancelOutcome, bool) {
+        let (epoch, partial, model) = {
+            let mut runs = self.runs.lock().unwrap();
+            let Some(r) = runs.get_mut(session_id) else { return (CancelOutcome::NotRunning, true) };
+            if r.state != RunState::Working {
+                return (CancelOutcome::NotRunning, true);
+            }
+            if r.finishing {
+                return (CancelOutcome::TooLate, true);
+            }
+            if let Some(h) = r.abort.take() {
+                h.abort();
+            }
+            r.finishing = true;
+            (r.epoch.clone(), r.partial_text.clone(), r.model.clone())
+        };
+        // A panic in `keep` counts as not saved, so the run still ends.
+        let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keep(&partial, &model.0, &model.1)))
+            .unwrap_or(false);
         let mut runs = self.runs.lock().unwrap();
-        let Some(r) = runs.get_mut(session_id) else { return CancelOutcome::NotRunning };
-        if r.state != RunState::Working {
-            return CancelOutcome::NotRunning;
+        if let Some(r) = runs.get_mut(session_id).filter(|r| r.epoch == epoch) {
+            let data = serde_json::json!({ "reason": "Stopped by you.", "saved": saved });
+            r.push("cancelled", data.to_string());
+            r.state = RunState::Cancelled;
+            r.finishing = false;
+            r.finished_at = Some(Instant::now());
         }
-        if r.finishing {
-            return CancelOutcome::TooLate;
-        }
-        if let Some(h) = r.abort.take() {
-            h.abort();
-        }
-        r.push("cancelled", serde_json::json!({ "reason": "Stopped by you." }).to_string());
-        r.state = RunState::Cancelled;
-        r.finished_at = Some(Instant::now());
-        CancelOutcome::Cancelled
+        (CancelOutcome::Cancelled, saved)
     }
 
     pub fn snapshot(&self, session_id: &str) -> Option<RunSnapshot> {

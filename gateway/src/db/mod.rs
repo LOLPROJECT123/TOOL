@@ -567,6 +567,10 @@ impl Database {
         crate::btw::store::migrate(&conn)?;
         // What each request was made of: sizes and counts only (#48).
         crate::context_view::store::migrate(&conn)?;
+        // Messages waiting to be sent (#110).
+        crate::chat_queue::store::migrate(&conn)?;
+        // Local timing spans, metadata only (#48).
+        crate::trace_log::store::migrate(&conn)?;
         // Saved regression cases (#67).
         crate::failure_mining::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
