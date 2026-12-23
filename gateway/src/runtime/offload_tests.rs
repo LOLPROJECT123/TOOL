@@ -564,3 +564,53 @@ fn migration_upgrades_an_existing_database_and_legacy_undo_still_works() {
     assert!(!res.blob_ids.is_empty());
     restore(&db, &res.snapshot_id, &owner()).unwrap();
 }
+
+/// Run `f` while a second connection holds the database's write lock, which it
+/// gives up shortly afterwards. A transaction that reads before it writes must
+/// take the lock when it begins, so that it waits; begun without it, SQLite
+/// refuses its first write at once.
+fn while_another_connection_writes<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> T {
+    let other = rusqlite::Connection::open(path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let commit = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let out = f();
+    commit.join().unwrap();
+    out
+}
+
+#[test]
+fn compaction_waits_for_another_writer() {
+    let (dir, db) = open();
+    let sid = session(&db);
+    for i in 0..8 {
+        msg(&db, &sid, i);
+    }
+    let done = while_another_connection_writes(&dir.path().join("ctx.db"), || maybe_compact(&db, &sid, &opts(true)));
+    assert_eq!(done.expect("compaction").expect("something to tuck away").events_compacted, 4);
+}
+
+#[test]
+fn putting_back_waits_for_another_writer() {
+    let (dir, db) = open();
+    let sid = session(&db);
+    for i in 0..8 {
+        msg(&db, &sid, i);
+    }
+    force_compact(&db, &sid);
+    // Pinned turns are left in place, so the next compaction starts with the
+    // earlier summary: putting it back then reads before it writes.
+    for ev in events(&db, &sid) {
+        if ev.event_type == "message" && !ev.compacted {
+            db.set_event_pinned(&ev.id, true).unwrap();
+        }
+    }
+    for i in 8..16 {
+        msg(&db, &sid, i);
+    }
+    let second = force_compact(&db, &sid);
+    let back = while_another_connection_writes(&dir.path().join("ctx.db"), || restore(&db, &second.snapshot_id, &owner()));
+    assert!(back.expect("put back").events_restored > 0);
+}

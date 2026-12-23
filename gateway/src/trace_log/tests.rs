@@ -703,6 +703,40 @@ async fn nothing_says_a_request_left_before_it_was_sent() {
 }
 
 #[tokio::test]
+async fn only_a_reply_shows_that_a_request_left_this_computer() {
+    let reply = crate::providers::GenerationResponse {
+        text: "ok".into(),
+        metrics: Default::default(),
+        model_used: "m".into(),
+        provider_used: "claude".into(),
+    };
+    for (sent, answered, want) in [(true, true, Some(true)), (true, false, None), (false, false, Some(false))] {
+        let e = env();
+        let sid = chat(&e, "c");
+        let turn = super::Turn::start(&e.db, &sid, "claude", "m", "api_ok");
+        let req = crate::providers::GenerationRequest {
+            provider: "claude".into(),
+            model_id: "m".into(),
+            endpoint: None,
+            privacy_class: "api_ok".into(),
+            explanation_level: "Simple".into(),
+            messages: vec![],
+            temperature: 0.1,
+            max_tokens: 5,
+            context_limit: 4096,
+        };
+        let reply = answered.then_some(&reply);
+        turn.scope(async move {
+            super::call_started(&req);
+            super::call_finished(reply, sent, false);
+        })
+        .await;
+        let rows = recorded(&e, &sid).await;
+        assert_eq!(of(&rows, "model_call").left_computer, want, "sent={sent} answered={answered}");
+    }
+}
+
+#[tokio::test]
 async fn a_reply_that_could_not_be_saved_is_not_ok() {
     for stream in [false, true] {
         let e = env();

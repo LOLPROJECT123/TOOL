@@ -187,8 +187,8 @@ enum Message {
     Flush(SyncSender<()>),
 }
 
-/// Writes spans on its own thread and its own database connection, so a chat
-/// never waits on account of tracing.
+/// Writes spans on its own thread and its own database connection. Queuing a
+/// span never waits; SQLite still takes one writer at a time.
 pub struct Recorder {
     tx: SyncSender<Message>,
     dropped: Arc<AtomicU64>,
