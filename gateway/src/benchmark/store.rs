@@ -51,7 +51,7 @@ pub struct Trial {
     pub arm: String,
     pub task_id: String,
     pub trial: u32,
-    /// passed | failed | not_graded | error | stopped
+    /// passed | failed | not_graded | error | declined | stopped
     pub outcome: String,
     pub reason: String,
     pub malformed: bool,

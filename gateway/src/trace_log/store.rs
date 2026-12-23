@@ -53,7 +53,17 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_trace_spans_session ON trace_spans(session_id, start_ns);
         CREATE INDEX IF NOT EXISTS idx_trace_spans_running ON trace_spans(run_id) WHERE status = 'running';",
-    )
+    )?;
+    // Columns added later. `served_tracked` marks rows where an empty
+    // `model_served` means "not reported".
+    for (col, ddl) in [("decline_category", "TEXT"), ("served_tracked", "INTEGER NOT NULL DEFAULT 0")] {
+        let exists: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('trace_spans') WHERE name = ?1")?.exists(params![col])?;
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE trace_spans ADD COLUMN {col} {ddl};"))?;
+        }
+    }
+    Ok(())
 }
 
 /// This process. A span still "running" under another one was cut off.
@@ -117,7 +127,7 @@ fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
         let finished = c.execute(
             "UPDATE trace_spans SET status = ?2, duration_ns = ?3, model_served = ?4, input_tokens = ?5,
                 output_tokens = ?6, cached_tokens = ?7, ttft_ms = ?8, ttft_source = ?9, error_class = ?10,
-                left_computer = ?11 WHERE span_id = ?1",
+                left_computer = ?11, decline_category = ?12 WHERE span_id = ?1",
             params![
                 s.span_id,
                 s.status.label(),
@@ -130,6 +140,7 @@ fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
                 a.ttft_source,
                 a.error_class.map(|e| e.label()),
                 a.left_computer,
+                a.decline_category,
             ],
         )?;
         if finished > 0 || !on {
@@ -138,8 +149,9 @@ fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
         c.execute(
             "INSERT INTO trace_spans (span_id, trace_id, parent_id, session_id, run_id, kind, status, start_ns,
                 duration_ns, provider, model_asked, model_served, input_tokens, output_tokens, cached_tokens,
-                ttft_ms, ttft_source, error_class, retry_count, harness_version, privacy_class, left_computer)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                ttft_ms, ttft_source, error_class, retry_count, harness_version, privacy_class, left_computer,
+                decline_category, served_tracked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 1)",
             params![
                 s.span_id,
                 s.trace_id,
@@ -163,6 +175,7 @@ fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
                 env!("CARGO_PKG_VERSION"),
                 a.privacy_class,
                 a.left_computer,
+                a.decline_category,
             ],
         )?;
         let over: i64 = c.query_row("SELECT COUNT(*) FROM trace_spans", [], |r| r.get::<_, i64>(0))? - max;
@@ -309,11 +322,14 @@ pub struct Row {
     pub harness_version: String,
     pub privacy_class: Option<String>,
     pub left_computer: Option<bool>,
+    pub decline_category: Option<String>,
+    /// False for rows from before the answering model was kept apart.
+    pub served_tracked: bool,
 }
 
 const COLUMNS: &str = "span_id, trace_id, parent_id, session_id, kind, status, start_ns, duration_ns, provider,
     model_asked, model_served, input_tokens, output_tokens, cached_tokens, ttft_ms, ttft_source, error_class,
-    retry_count, harness_version, privacy_class, left_computer";
+    retry_count, harness_version, privacy_class, left_computer, decline_category, served_tracked";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -338,6 +354,8 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         harness_version: r.get(18)?,
         privacy_class: r.get(19)?,
         left_computer: r.get(20)?,
+        decline_category: r.get(21)?,
+        served_tracked: r.get(22)?,
     })
 }
 
@@ -383,6 +401,15 @@ pub fn turns(db: &Database, session_id: &str, limit: i64) -> Result<Vec<Vec<Row>
                 Ok(rows.into_iter().map(settled).collect())
             })
             .collect()
+    })
+}
+
+/// Model calls the provider declined, among the spans kept.
+pub fn declined_count(db: &Database) -> Result<i64> {
+    db.with_conn(|c| {
+        Ok(c.query_row("SELECT COUNT(*) FROM trace_spans WHERE kind = 'model_call' AND status = 'declined'", [], |r| {
+            r.get(0)
+        })?)
     })
 }
 

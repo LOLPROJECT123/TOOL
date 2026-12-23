@@ -67,6 +67,166 @@ pub struct GenerationMetrics {
     /// counts. Spend settlement keeps the full reservation when false (#71).
     #[serde(default)]
     pub usage_reported: bool,
+    /// The model the provider says answered (#48), cleaned. `None`: it did
+    /// not say. Never filled in from the name that was asked for.
+    #[serde(default)]
+    pub model_answered: Option<String>,
+    /// The provider says the length limit cut this reply off.
+    #[serde(default)]
+    pub cut_off: bool,
+}
+
+/// What the owner is told after a refusal. TOOL never picks another model by
+/// itself.
+pub const DECLINE_ADVICE: &str =
+    "Nothing was sent to another model. Rephrase it, or choose another model and send again.";
+
+/// Added in a chat, where the declined message stays in the history.
+pub const DECLINE_STAYS: &str =
+    "Your message stays in this chat, so it may be declined again while it is part of the chat.";
+
+/// The longest refusal category kept, in characters.
+const CATEGORY_CHARS: usize = 40;
+
+/// The provider declined the request (#48). It is an error, so a caller that
+/// does nothing special stores no reply. `Display` leaves out the provider's
+/// explanation, so logging the error cannot record it.
+#[derive(Debug, Clone)]
+pub struct Declined {
+    pub provider: String,
+    pub model_asked: String,
+    /// The provider's own label, cleaned. `None`: it gave none.
+    pub category: Option<String>,
+    /// The provider's own words, bounded and scrubbed. For display only.
+    pub explanation: Option<String>,
+    /// Part of a reply had been produced. It is dropped.
+    pub output_started: bool,
+    /// Usage and cost. The partial text is not kept anywhere.
+    pub metrics: GenerationMetrics,
+}
+
+fn provider_title(provider: &str) -> &str {
+    match provider {
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        "openai" => "OpenAI",
+        "openrouter" => "OpenRouter",
+        "opencode" => "OpenCode",
+        "deepseek" => "DeepSeek",
+        "minimax" => "MiniMax",
+        "qwen" => "Qwen",
+        "bedrock" => "Amazon Bedrock",
+        "azure_foundry" => "Azure AI Foundry",
+        "databricks" => "Databricks",
+        "openai_compat" => "The custom provider",
+        _ => "The model engine",
+    }
+}
+
+/// A refusal category as it may be stored: unknown values are fine, but only
+/// short plain labels.
+fn clean_category(raw: &str) -> Option<String> {
+    let (s, _) = crate::egress::redact_secrets_and_pii(raw);
+    let s: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(CATEGORY_CHARS)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (!s.is_empty()).then_some(s)
+}
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} declined this request. {}", provider_title(&self.provider), DECLINE_ADVICE)
+    }
+}
+
+impl std::error::Error for Declined {}
+
+impl Declined {
+    /// The text a person reads: the fixed sentences, then the provider's
+    /// explanation marked as theirs.
+    pub fn message(&self) -> String {
+        match &self.explanation {
+            Some(why) => format!("{self} {}'s explanation: \"{why}\"", provider_title(&self.provider)),
+            None => self.to_string(),
+        }
+    }
+
+    /// `message` for a chat, where the declined message stays.
+    pub fn chat_message(&self) -> String {
+        format!("{} {}", self.message(), DECLINE_STAYS)
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "provider": self.provider,
+            "category": self.category,
+            "explanation": self.explanation,
+            "output_started": self.output_started,
+            "model_answered": self.metrics.model_answered,
+        })
+    }
+
+    /// The usage-ledger row for this call.
+    pub fn usage_record(&self, session_id: &str) -> crate::db::UsageRecord {
+        let m = &self.metrics;
+        crate::db::UsageRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: session_id.to_string(),
+            provider: self.provider.clone(),
+            model_id: m.model_answered.clone().unwrap_or_else(|| self.model_asked.clone()),
+            residency: m.residency.clone(),
+            input_tokens: m.input_tokens,
+            output_tokens: m.output_tokens,
+            cached_tokens: m.cached_tokens,
+            ttft_ms: m.ttft_ms,
+            cold_load_ms: m.cold_load_ms,
+            tok_per_sec: m.tok_per_sec,
+            cache_hit_rate: m.cache_hit_rate,
+            context_used: m.context_used,
+            context_limit: m.context_limit,
+            est_cost_usd: m.est_cost_usd,
+            cost_source: m.cost_source.clone(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            cache: crate::db::UsageCacheFields::from_metrics(m),
+        }
+    }
+}
+
+/// Apply what the provider said about why it stopped: a refusal becomes the
+/// `Declined` error (dropping the text and reasoning), a length limit marks
+/// the reply.
+pub fn finish_call(
+    req: &GenerationRequest,
+    mut outcome: CompletionOutcome,
+    stop: replay::Stop,
+    output_started: bool,
+    api_key: &str,
+) -> Result<CompletionOutcome> {
+    match stop {
+        replay::Stop::Complete => {}
+        replay::Stop::CutOff => outcome.response.metrics.cut_off = true,
+        replay::Stop::Declined { category, explanation } => {
+            return Err(Declined {
+                provider: req.provider.clone(),
+                model_asked: req.model_id.clone(),
+                category: category.as_deref().and_then(clean_category),
+                explanation: explanation
+                    .map(|e| scrub_upstream_error(&e, api_key).chars().filter(|c| !c.is_control()).collect()),
+                output_started,
+                metrics: outcome.response.metrics,
+            }
+            .into());
+        }
+    }
+    Ok(outcome)
+}
+
+/// The model a reply names, cleaned, or nothing.
+pub fn reported_model(v: &serde_json::Value) -> Option<String> {
+    v.as_str().and_then(crate::trace_log::clean_model)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,9 +1004,21 @@ async fn dispatch(
     cold_load_ms: f64,
 ) -> Result<Sent> {
     crate::trace_log::call_started(req);
-    let sent = dispatch_untraced(req, permit, history, session_cache, vault, warm_start, cold_load_ms).await;
+    let mut sent = dispatch_untraced(req, permit, history, session_cache, vault, warm_start, cold_load_ms).await;
+    // A refusal is settled here, once, for every caller. Nothing is awaited
+    // between the reply arriving and this, so Stop cannot come in between.
+    if let Err(e) = &mut sent {
+        if let Some(d) = e.downcast_mut::<Declined>() {
+            settle_declined(req, permit, d);
+        }
+    }
     let unreachable = sent.as_ref().is_err_and(|e| e.is::<model_origin::Unreachable>());
-    crate::trace_log::call_finished(sent.as_ref().ok().map(|(o, _)| &o.response), permit.was_sent(), unreachable);
+    crate::trace_log::call_finished(
+        sent.as_ref().ok().map(|(o, _)| &o.response),
+        permit.was_sent(),
+        unreachable,
+        sent.as_ref().err().and_then(|e| e.downcast_ref::<Declined>()),
+    );
     sent
 }
 
@@ -1126,7 +1298,7 @@ pub async fn start_local_stream(req: &GenerationRequest, permit: &crate::spend::
     // An accepted stream stays open until its reply has been read (#48).
     if !matches!(started, LocalStreamStart::Sent { .. }) {
         let unreachable = matches!(&started, LocalStreamStart::Failed(e) if e.is::<model_origin::Unreachable>());
-        crate::trace_log::call_finished(None, permit.was_sent(), unreachable);
+        crate::trace_log::call_finished(None, permit.was_sent(), unreachable, None);
     }
     started
 }
@@ -1200,6 +1372,15 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     }
 }
 
+/// Label and settle a refused call. Every path that gets a `Declined` calls
+/// this exactly once, before anything else is awaited.
+pub fn settle_declined(req: &GenerationRequest, permit: &crate::spend::Permit, d: &mut Declined) {
+    label_destination(req, &mut d.metrics);
+    permit.settle_declined(&mut d.metrics);
+    // The category only: the explanation is never logged.
+    tracing::info!(provider = %d.provider, category = d.category.as_deref().unwrap_or("none"), "provider declined the request");
+}
+
 /// Record a streamed session turn's prefix in its metrics.
 pub fn observe_session_prefix(session_id: &str, metrics: &mut GenerationMetrics, fp: prefix::Fingerprint) {
     metrics.prefix = Some(prefix::observe(session_id, fp));
@@ -1242,7 +1423,7 @@ async fn call_anthropic_claude(
     let mut retried = false;
     let json: serde_json::Value = loop {
         let resp = client
-            .post("https://api.anthropic.com/v1/messages")
+            .post(format!("{}/v1/messages", remote_base(req, "https://api.anthropic.com")))
             .header("x-api-key", &api_key)
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
@@ -1270,6 +1451,7 @@ async fn call_anthropic_claude(
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let (text, native) = replay::parse_anthropic(&json);
+    let output_started = json["content"].as_array().is_some_and(|c| !c.is_empty());
     let reasoning = native.map(|n| replay::record(&target, replay::FORMAT_ANTHROPIC, n));
 
     // `input_tokens` excludes cache reads and writes; normalise first so
@@ -1285,11 +1467,14 @@ async fn call_anthropic_claude(
         0.0
     };
 
-    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
+    let answered = reported_model(&json["model"]);
+    let outcome = CompletionOutcome { reasoning, response: GenerationResponse {
         text,
-        model_used: req.model_id.clone(),
+        model_used: answered.clone().unwrap_or_else(|| req.model_id.clone()),
         provider_used: "claude".into(),
         metrics: GenerationMetrics {
+            model_answered: answered,
+            cut_off: false,
             input_tokens: usage.input_total,
             output_tokens: out_tok,
             cached_tokens: usage.cache_read,
@@ -1309,7 +1494,9 @@ async fn call_anthropic_claude(
             warm_start,
             usage_reported: json["usage"]["input_tokens"].is_i64() && json["usage"]["output_tokens"].is_i64(),
         },
-    }}, Some(fp)))
+    }};
+    let stop = replay::anthropic_stop(&json);
+    Ok((finish_call(req, outcome, stop, output_started, &api_key)?, Some(fp)))
 }
 
 async fn call_google_gemini(
@@ -1339,7 +1526,8 @@ async fn call_google_gemini(
     }
 
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        "{}/v1beta/models/{}:generateContent",
+        remote_base(req, "https://generativelanguage.googleapis.com"),
         req.model_id
     );
     let body = serde_json::json!({
@@ -1411,17 +1599,22 @@ async fn call_google_gemini(
     } else {
         0.0
     };
+    let answered = reported_model(&json["modelVersion"]);
+    // As before: the name the server sent, else the one asked for.
     let resolved_model = json["modelVersion"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| req.model_id.clone());
+    let output_started = !text.is_empty();
 
-    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
+    let outcome = CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: resolved_model,
         provider_used: "gemini".into(),
         metrics: GenerationMetrics {
+            model_answered: answered,
+            cut_off: false,
             input_tokens: in_tok,
             output_tokens: out_tok,
             cached_tokens: cached_tok,
@@ -1442,7 +1635,9 @@ async fn call_google_gemini(
             usage_reported: json["usageMetadata"]["promptTokenCount"].is_i64()
                 && json["usageMetadata"]["candidatesTokenCount"].is_i64(),
         },
-    }}, Some(fp)))
+    }};
+    let stop = replay::gemini_stop(&json);
+    Ok((finish_call(req, outcome, stop, output_started, &api_key)?, Some(fp)))
 }
 
 async fn call_remote_openai_compat(
@@ -1568,17 +1763,22 @@ async fn call_remote_openai_compat(
     } else {
         0.0
     };
+    let answered = reported_model(&json["model"]);
+    // As before: the name the server sent, else the one asked for.
     let resolved_model = json["model"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| req.model_id.clone());
+    let output_started = !text.is_empty();
 
-    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
+    let outcome = CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: resolved_model,
         provider_used: provider_id.to_string(),
         metrics: GenerationMetrics {
+            model_answered: answered,
+            cut_off: false,
             input_tokens: in_tok,
             output_tokens: out_tok,
             cached_tokens: cached_tok,
@@ -1598,7 +1798,9 @@ async fn call_remote_openai_compat(
             warm_start,
             usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
-    }}, Some(fp)))
+    }};
+    let stop = replay::openai_stop(&json["choices"][0]);
+    Ok((finish_call(req, outcome, stop, output_started, &api_key)?, Some(fp)))
 }
 
 /// Add the key of a server TOOL started, when `url` is that server (#118).
@@ -1676,11 +1878,14 @@ async fn call_local_openai_compat(
         0.0
     };
 
-    Ok((CompletionOutcome { reasoning, response: GenerationResponse {
+    let output_started = !text.is_empty();
+    let outcome = CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: req.model_id.clone(),
         provider_used: req.provider.clone(),
         metrics: GenerationMetrics {
+            model_answered: reported_model(&json["model"]),
+            cut_off: false,
             input_tokens: in_tok,
             output_tokens: out_tok,
             cached_tokens: usage.cache_read,
@@ -1700,7 +1905,9 @@ async fn call_local_openai_compat(
             warm_start,
             usage_reported: json["usage"]["prompt_tokens"].is_i64() && json["usage"]["completion_tokens"].is_i64(),
         },
-    }}, Some(fp)))
+    }};
+    let stop = replay::openai_stop(&json["choices"][0]);
+    Ok((finish_call(req, outcome, stop, output_started, "")?, Some(fp)))
 }
 
 /// Built-in zero-dependency local diagnostic/echo engine so Phase 1 works offline before a GGUF is downloaded.
@@ -1770,6 +1977,8 @@ async fn call_local_builtin(
             residency: "Local".into(),
             warm_start,
             usage_reported: false,
+            model_answered: None,
+            cut_off: false,
         },
     })
 }

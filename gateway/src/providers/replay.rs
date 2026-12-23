@@ -132,6 +132,73 @@ pub fn parse_anthropic(json: &Value) -> (String, Option<Value>) {
     (anthropic_visible_text(content), native)
 }
 
+/// Why a reply ended, as far as the provider says (#48). Anything not listed
+/// is a complete reply: nothing is guessed from the text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stop {
+    Complete,
+    /// The length limit cut the reply off.
+    CutOff,
+    /// The provider declined. `explanation` is its own text, not yet cleaned.
+    Declined { category: Option<String>, explanation: Option<String> },
+}
+
+fn text_of(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string)
+}
+
+/// Anthropic Messages: `stop_reason` alone says whether it was a refusal
+/// (platform.claude.com/docs/en/build-with-claude/refusals-and-fallback).
+pub fn anthropic_stop(json: &Value) -> Stop {
+    match json["stop_reason"].as_str() {
+        Some("refusal") => Stop::Declined {
+            category: text_of(&json["stop_details"]["category"]),
+            explanation: text_of(&json["stop_details"]["explanation"]),
+        },
+        Some("max_tokens" | "model_context_window_exceeded") => Stop::CutOff,
+        _ => Stop::Complete,
+    }
+}
+
+/// Gemini generateContent: a blocked prompt (`promptFeedback.blockReason`) or
+/// a `finishReason` that names a content block (ai.google.dev/api/generate-content).
+pub fn gemini_stop(json: &Value) -> Stop {
+    let feedback = &json["promptFeedback"];
+    if let Some(reason) = feedback["blockReason"].as_str().filter(|r| !r.ends_with("_UNSPECIFIED")) {
+        return Stop::Declined {
+            category: Some(reason.to_string()),
+            explanation: text_of(&feedback["blockReasonMessage"]),
+        };
+    }
+    let candidate = &json["candidates"][0];
+    match candidate["finishReason"].as_str() {
+        Some(
+            reason @ ("SAFETY" | "RECITATION" | "LANGUAGE" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+            | "MODEL_ARMOR" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "ESCALATION"),
+        ) => Stop::Declined {
+            category: Some(reason.to_string()),
+            explanation: text_of(&candidate["finishMessage"]),
+        },
+        Some("MAX_TOKENS" | "CONTINUATION") => Stop::CutOff,
+        _ => Stop::Complete,
+    }
+}
+
+/// One OpenAI chat-completions choice, or one streamed chunk of it:
+/// `refusal` text, or `finish_reason` "content_filter" / "length"
+/// (developers.openai.com/api/reference/resources/chat).
+pub fn openai_stop(choice: &Value) -> Stop {
+    let refusal = text_of(&choice["message"]["refusal"]).or_else(|| text_of(&choice["delta"]["refusal"]));
+    if refusal.is_some() {
+        return Stop::Declined { category: Some("refusal".into()), explanation: refusal };
+    }
+    match choice["finish_reason"].as_str() {
+        Some("content_filter") => Stop::Declined { category: Some("content_filter".into()), explanation: None },
+        Some("length") => Stop::CutOff,
+        _ => Stop::Complete,
+    }
+}
+
 /// Parse a Gemini generateContent response: (visible text, native parts if
 /// any part carried a thought or thought signature). Thought parts are never
 /// visible text.
