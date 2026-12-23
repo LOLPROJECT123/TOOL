@@ -1016,12 +1016,43 @@ pub(crate) struct SendMessageReq {
     pub(crate) queued: Option<crate::chat_queue::Queued>,
 }
 
+/// The answer of a send that runs in its own task, so that a client that
+/// leaves does not lose the message.
+async fn own_task(task: tokio::task::JoinHandle<axum::response::Response>) -> axum::response::Response {
+    task.await.unwrap_or_else(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "Something went wrong while handling the message. Look at the chat before sending it again."
+            })),
+        )
+            .into_response()
+    })
+}
+
 async fn send_message(
     State(state): State<AppState>,
     principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
+    own_task(tokio::spawn(async move {
+        let gate = crate::chat_queue::lock(&state, &session_id).await;
+        answer_message(state, principal, session_id, req, gate).await
+    }))
+    .await
+}
+
+/// One chat turn without streaming. `gate`, the chat's lock, is held until the
+/// reply is being written, so that Stop does not wait for the whole reply.
+async fn answer_message(
+    state: AppState,
+    principal: crate::principal::Principal,
+    session_id: String,
+    req: SendMessageReq,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+) -> axum::response::Response {
+    let stops = crate::chat_queue::stops(&state, &session_id);
     let session = match state.db.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Session not found" }))).into_response(),
@@ -1080,6 +1111,18 @@ async fn send_message(
     };
 
     let _ = state.db.update_session_status(&session_id, "running");
+    if crate::chat_queue::hold_back(&state, &session_id, stops) {
+        let _ = state.db.update_session_status(&session_id, "cancelled");
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "Stopped before anything was sent to the model.",
+                "status": "cancelled",
+                "user_event": user_event
+            })),
+        )
+            .into_response();
+    }
 
     // 2. Compile context & auto-compact using small-window profile when ctx <= 32k
     // Only when the client stated its window or the provider is local: the 16384 fallback is a
@@ -1225,6 +1268,8 @@ async fn send_message(
             }
         }
     }));
+    // The reply is being written: Stop and the next message need not wait.
+    drop(gate);
 
     match handle.await {
         Ok(Ok((assistant_event, metrics))) => Json(serde_json::json!({
@@ -1560,7 +1605,13 @@ async fn send_message_stream(
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
-    stream_message(state, principal, session_id, req).await
+    // The queue holds the chat's lock when it calls `stream_message`; a typed
+    // message takes it here.
+    own_task(tokio::spawn(async move {
+        let _gate = crate::chat_queue::lock(&state, &session_id).await;
+        stream_message(state, principal, session_id, req).await
+    }))
+    .await
 }
 
 /// One streamed chat turn. A typed message and a queued one (#110) both go
@@ -1571,6 +1622,7 @@ pub(crate) async fn stream_message(
     session_id: String,
     req: SendMessageReq,
 ) -> axum::response::Response {
+    let stops = crate::chat_queue::stops(&state, &session_id);
     let session = match state.db.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -1754,6 +1806,7 @@ pub(crate) async fn stream_message(
                 .into_response()
         }
     };
+    let state_bg = state.clone();
     let db_bg = state.db.clone();
     let vault_bg = state.vault.clone();
     let sid_bg = session_id.clone();
@@ -1776,6 +1829,13 @@ pub(crate) async fn stream_message(
                 "privacy_class": gen_req.privacy_class,
             }),
         );
+
+        // Stop pressed while the message was being prepared: nothing is sent.
+        if crate::chat_queue::hold_back(&state_bg, &sid_bg, stops) {
+            hub_bg.cancel(&sid_bg);
+            let _ = db_bg.update_session_status(&sid_bg, "cancelled");
+            return RunOutcome::Cancelled;
+        }
 
         if gen_req.privacy_class == "local_only"
             && crate::providers::is_third_party_api(&gen_req.provider)
