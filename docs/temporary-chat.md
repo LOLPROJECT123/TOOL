@@ -33,7 +33,9 @@ this chat. The privacy choice here is for this chat only.
 The model gets no tools, files, memory or other chat.
 
 If a reply fails, or you stop waiting, your message returns to the box and
-nothing is sent again by itself. A local model has 2 minutes to answer. A paid provider may still count a request that
+nothing is sent again by itself. If the provider declines a request, its
+refusal is shown as plain text, the usage figures are kept and your message
+returns to the box. A reply that the length limit ended says so. A local model has 2 minutes to answer. A paid provider may still count a request that
 was stopped.
 
 ## Request

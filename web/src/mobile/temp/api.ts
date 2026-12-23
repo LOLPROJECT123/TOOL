@@ -10,6 +10,8 @@ export interface Turn {
 export interface Reply {
   text: string;
   cut: boolean;
+  /** The model's own length limit ended the reply. */
+  cut_off: boolean;
   provider: string;
   model: string;
   residency: string;
@@ -49,6 +51,10 @@ export async function askTemporary(ask: Ask, signal: AbortSignal): Promise<Answe
   }
   const data = await res.json().catch(() => null);
   if (res.ok && typeof data?.text === 'string') return { reply: data as Reply };
+  // The connection broke while the gateway's answer was arriving.
+  if (data === null && (res.ok || res.status === 422 || res.status === 502)) {
+    return { problem: 'The reply was lost on the way.', sent: true };
+  }
   return { problem: problemText(res.status, data, 'No reply.'), sent: data?.sent === true };
 }
 
