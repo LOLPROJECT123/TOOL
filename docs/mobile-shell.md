@@ -124,9 +124,10 @@ time while offline cannot load.
 
 ## Not there yet
 
-Temporary chat, agents, images, library, projects, scheduled tasks, code,
+Agents, images, library, projects, scheduled tasks, code,
 plugins, voice, settings and widgets. Starting a task from the phone layout.
 Some slash commands answer that their screen is in the full layout. Chat from a
 real phone is not possible yet: the gateway answers only on its own computer,
 and a phone's sign-in covers approvals only. That follows separately. Not tried
 on a real phone. There is no iOS project in the repository.
+The temporary chat is described in [temporary-chat.md](temporary-chat.md).
