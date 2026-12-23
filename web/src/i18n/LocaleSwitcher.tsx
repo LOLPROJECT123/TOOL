@@ -1,6 +1,6 @@
 import { useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { rovingTabIndexKeyDown, useAnnouncer } from './a11y.tsx';
-import { useI18n } from './index.ts';
+import { useI18n, translate } from './index.ts';
 import type { LocaleCode } from './types.ts';
 
 export interface LocaleSwitcherProps {
@@ -26,7 +26,7 @@ export function LocaleSwitcher({ className, onChange }: LocaleSwitcherProps) {
     setLocale(next);
     onChange?.(next);
     const meta = localeMetadata[next];
-    announce(t('a11y.languageChanged', { language: meta.nativeName }), {
+    announce(translate(next, 'a11y.languageChanged', { language: meta.nativeName }), {
       politeness: 'polite',
     });
   };
@@ -36,7 +36,7 @@ export function LocaleSwitcher({ className, onChange }: LocaleSwitcherProps) {
       event,
       index,
       supportedLocales.length,
-      'horizontal',
+      'both',
       dir,
     );
     if (nextIndex !== null) {

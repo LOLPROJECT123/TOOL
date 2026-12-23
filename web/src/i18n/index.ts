@@ -24,6 +24,7 @@ import {
 import {
   formatCount,
   formatCurrency,
+  formatItemCount,
   formatRelativeMinutes,
   formatShortDate,
 } from './format.ts';
@@ -55,6 +56,7 @@ export {
   contrastRatio,
   formatCount,
   formatCurrency,
+  formatItemCount,
   formatRelativeMinutes,
   formatShortDate,
   hasAccessibleName,
@@ -258,20 +260,20 @@ export interface LocaleProviderProps {
   readonly children?: ReactNode;
 }
 
+/**
+ * Returns the saved locale choice if valid, or defaults to `'en'`.
+ * Does NOT auto-switch to browser languages while screens are still in English.
+ */
+export function useStoredOrDefaultLocale(stored?: string | null): LocaleCode {
+  const candidate = stored !== undefined ? stored : readStoredLocale();
+  return matchLocaleTag(candidate) ?? DEFAULT_LOCALE;
+}
+
 function detectInitialLocale(initialLocale?: LocaleCode): LocaleCode {
   if (initialLocale && SUPPORTED_SET.has(initialLocale)) {
     return initialLocale;
   }
-  const stored = readStoredLocale();
-  const navLanguages =
-    typeof navigator !== 'undefined'
-      ? navigator.languages?.length
-        ? navigator.languages
-        : navigator.language
-          ? [navigator.language]
-          : undefined
-      : undefined;
-  return resolveLocale(stored, navLanguages);
+  return matchLocaleTag(readStoredLocale()) ?? DEFAULT_LOCALE;
 }
 
 /**

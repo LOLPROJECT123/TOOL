@@ -43,13 +43,13 @@ export const en = {
   'privacy.localOnly': 'Local only',
   'privacy.localOnlyTitle': 'Private on this device',
   'privacy.localOnlyDescription':
-    'Your conversations and files stay on this device and are not sent to remote servers.',
-  'privacy.noCloudNotice': 'Cloud sync is off.',
+    'Nothing is sent to paid or outside AI providers. Models on your own computer or your own network can be used.',
   'privacy.toggleLabel': 'Keep everything local only',
-  'privacy.clearLocalData': 'Clear local data',
+  'privacy.leavesComputer': 'This leaves your computer.',
+  'privacy.mayCostMoney': 'This may cost money.',
 
   // Honest error & status states
-  'error.deviceUnsupported': 'This device may not do this.',
+  'error.notAllowed': 'This device may not do this.',
   'error.cannotReach': "Can't reach Harness.",
   'error.unknown': 'Unknown',
   'error.notAvailableYet': 'Not available yet',
@@ -79,7 +79,7 @@ export const en = {
   // Onboarding
   'onboarding.checkComputer': 'Check this computer',
   'onboarding.privacyPlainWords': 'Privacy in plain words',
-  'onboarding.skipForNow': 'Skip for now',
+  'onboarding.skipForNow': 'Skip',
   'onboarding.next': 'Next',
   'onboarding.back': 'Back',
 

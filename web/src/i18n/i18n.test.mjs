@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  createAnnouncerQueueState,
+  createTrapStack,
+  dequeueAnnouncement,
+  enqueueAnnouncement,
+} from './a11yHelpers.ts';
+import {
   DEFAULT_LOCALE,
   MIN_TOUCH_TARGET_PX,
   SUPPORTED_LOCALES,
@@ -8,6 +14,7 @@ import {
   contrastRatio,
   formatCount,
   formatCurrency,
+  formatItemCount,
   formatRelativeMinutes,
   formatShortDate,
   getNextRovingIndex,
@@ -17,6 +24,7 @@ import {
   meetsWcagAA,
   resolveLocale,
   translate,
+  useStoredOrDefaultLocale,
 } from './index.ts';
 import { ar } from './locales/ar.ts';
 import { en } from './locales/en.ts';
@@ -66,8 +74,25 @@ describe('i18n locale catalogs', () => {
     }
   });
 
-  it('preserves required honest copy and accessibility labels in English', () => {
-    assert.equal(en['error.deviceUnsupported'], 'This device may not do this.');
+  it('preserves required honest copy, refusal translations, and Local Only accuracy', () => {
+    assert.equal(en['error.notAllowed'], 'This device may not do this.');
+    assert.equal(es['error.notAllowed'], 'Este dispositivo no tiene permiso para hacer esto.');
+    assert.equal(fr['error.notAllowed'], "Cet appareil n'est pas autorisé à faire cela.");
+    assert.equal(ar['error.notAllowed'], 'هذا الجهاز غير مسموح له بالقيام بذلك.');
+
+    assert.equal(
+      en['privacy.localOnlyDescription'],
+      'Nothing is sent to paid or outside AI providers. Models on your own computer or your own network can be used.',
+    );
+    assert.equal(en['privacy.leavesComputer'], 'This leaves your computer.');
+    assert.equal(en['privacy.mayCostMoney'], 'This may cost money.');
+    assert.equal('privacy.noCloudNotice' in en, false);
+    assert.equal('privacy.clearLocalData' in en, false);
+
+    assert.equal(en['onboarding.skipForNow'], 'Skip');
+    assert.equal(en['common.retry'], 'Try again');
+    assert.equal(en['state.tryAgain'], 'Try again');
+
     assert.equal(en['error.cannotReach'], "Can't reach Harness.");
     assert.equal(en['error.unknown'], 'Unknown');
     assert.equal(en['error.notAvailableYet'], 'Not available yet');
@@ -77,13 +102,11 @@ describe('i18n locale catalogs', () => {
     assert.equal(en['usage.badge.noCost'], 'No cost');
     assert.equal(en['onboarding.checkComputer'], 'Check this computer');
     assert.equal(en['onboarding.privacyPlainWords'], 'Privacy in plain words');
-    assert.equal(en['onboarding.skipForNow'], 'Skip for now');
     assert.equal(en['onboarding.next'], 'Next');
     assert.equal(en['onboarding.back'], 'Back');
     assert.equal(en['state.couldNotRead'], 'Could not read this right now.');
     assert.equal(en['state.timedOut'], 'That took too long to answer.');
     assert.equal(en['state.showingOlderCopy'], 'Showing an older copy.');
-    assert.equal(en['state.tryAgain'], 'Try again');
     assert.equal(en['state.goBack'], 'Go back');
     assert.equal(en['parity.filterScreens'], 'Filter screens');
     assert.equal(en['parity.noMatchingScreens'], 'No matching screens.');
@@ -92,6 +115,13 @@ describe('i18n locale catalogs', () => {
     assert.equal(en['a11y.close'], 'Close');
     assert.equal(en['a11y.loading'], 'Loading…');
     assert.equal(en['a11y.refresh'], 'Refresh');
+  });
+
+  it('uses lowercase mid-sentence relative time templates for es and fr', () => {
+    assert.equal(formatRelativeMinutes('es', -5), 'hace 5 min');
+    assert.equal(formatRelativeMinutes('es', 15), 'en 15 min');
+    assert.equal(formatRelativeMinutes('fr', -5), 'il y a 5 min');
+    assert.equal(formatRelativeMinutes('fr', 15), 'dans 15 min');
   });
 });
 
@@ -118,8 +148,16 @@ describe('translate()', () => {
   });
 });
 
-describe('resolveLocale() and localeDirection()', () => {
-  it('matches BCP-47 tags accurately', () => {
+describe('useStoredOrDefaultLocale(), resolveLocale(), and localeDirection()', () => {
+  it('defaults to English unless a valid stored locale is explicitly chosen', () => {
+    assert.equal(useStoredOrDefaultLocale(null), 'en');
+    assert.equal(useStoredOrDefaultLocale(undefined), 'en');
+    assert.equal(useStoredOrDefaultLocale('de'), 'en');
+    assert.equal(useStoredOrDefaultLocale('ar'), 'ar');
+    assert.equal(useStoredOrDefaultLocale('es-MX'), 'es');
+  });
+
+  it('matches BCP-47 tags accurately in resolveLocale()', () => {
     assert.equal(resolveLocale('es-MX', ['en-US']), 'es');
     assert.equal(resolveLocale('ar-SA', ['en-US']), 'ar');
     assert.equal(resolveLocale('fr_CA', ['en-US']), 'fr');
@@ -152,18 +190,101 @@ describe('safe Intl formatters', () => {
     assert.equal(formatShortDate('en', null), 'Unknown');
     assert.equal(formatRelativeMinutes('en', Number.NaN), 'Unknown');
     assert.equal(formatRelativeMinutes('ar', undefined), 'غير معروف');
+    assert.equal(formatItemCount('en', Number.NaN), 'Unknown');
   });
 
-  it('never throws on invalid currency code and formats valid values', () => {
-    assert.equal(formatCount('en', 1234), '1,234');
+  it('never shows small positive costs as zero and preserves unknown currency codes', () => {
+    assert.equal(formatCurrency('en', 0.0004, 'USD'), 'less than $0.01');
+    assert.equal(formatCurrency('en', 0.0049, 'USD'), 'less than $0.01');
+    assert.equal(formatCurrency('en', 0.0049, 'EUR'), 'less than 0.01 EUR');
+    assert.equal(formatCurrency('es', 0.0049, 'USD'), 'menos de $0.01');
     assert.equal(formatCurrency('en', 12.5, 'USD'), '$12.50');
-    assert.ok(formatCurrency('en', 12.5, 'INVALID_CODE').includes('12.5'));
+
+    const unknownCur = formatCurrency('en', 12.5, 'INVALID_CODE');
+    assert.ok(unknownCur.includes('12.50'));
+    assert.ok(unknownCur.includes('INVALID_CODE'));
+  });
+
+  it('preserves full BCP-47 tag (e.g. es-MX) for Intl.NumberFormat', () => {
+    const formatted = formatCurrency('es-MX', 1234.5, 'USD');
+    assert.ok(formatted.includes('1,234.50'), `Expected es-MX grouping in "${formatted}"`);
+  });
+
+  it('parses date-only YYYY-MM-DD strings as local calendar dates and includes non-current year', () => {
+    const formatted = formatShortDate('en', '2026-05-01');
+    assert.ok(formatted.includes('May'), `Expected May in "${formatted}"`);
+    assert.ok(formatted.includes('1'), `Expected day 1 in "${formatted}"`);
+
+    const otherYear = formatShortDate('en', '2020-05-01');
+    assert.ok(otherYear.includes('2020'), `Expected year 2020 in "${otherYear}"`);
+  });
+
+  it('handles plurals via Intl.PluralRules across en, es, fr, and ar', () => {
+    assert.equal(formatItemCount('en', 1), '1 item');
+    assert.equal(formatItemCount('en', 2), '2 items');
+    assert.equal(formatItemCount('es', 1), '1 elemento');
+    assert.equal(formatItemCount('es', 3), '3 elementos');
+    assert.equal(formatItemCount('fr', 1), '1 élément');
+    assert.equal(formatItemCount('fr', 4), '4 éléments');
+    assert.equal(formatItemCount('ar', 1), 'عنصر واحد');
+    assert.equal(formatItemCount('ar', 2), 'عنصران');
+    assert.ok(formatItemCount('ar', 3).includes('عناصر'));
+    assert.ok(formatItemCount('ar', 11).includes('عنصرًا'));
+  });
+
+  it('formats relative minutes and counts', () => {
+    assert.equal(formatCount('en', 1234), '1,234');
     assert.equal(formatRelativeMinutes('en', 0), 'Just now');
     assert.equal(formatRelativeMinutes('en', -5), '5 min ago');
     assert.equal(formatRelativeMinutes('en', 15), 'In 15 min');
     assert.equal(formatRelativeMinutes('en', -120), '2 hr ago');
     assert.equal(formatRelativeMinutes('en', 2880), 'In 2 d');
-    assert.ok(formatShortDate('en', new Date('2026-05-01T12:00:00Z')).includes('May'));
+  });
+});
+
+describe('announcer FIFO queue', () => {
+  it('keeps distinct messages arriving within 250ms and drops exact consecutive duplicates', () => {
+    let state = createAnnouncerQueueState();
+
+    const first = enqueueAnnouncement(state, 'Saved.', 1000);
+    assert.equal(first.accepted, true);
+    assert.equal(first.shouldEmitNow, true);
+    state = first.nextState;
+
+    // Distinct message arriving 50ms later must be queued, NOT dropped.
+    const second = enqueueAnnouncement(state, 'Not saved: the disk is full.', 1050);
+    assert.equal(second.accepted, true);
+    assert.equal(second.shouldEmitNow, false);
+    assert.equal(second.delayMs, 200);
+    state = second.nextState;
+
+    // Exact duplicate of the queued message must be dropped.
+    const dup = enqueueAnnouncement(state, 'Not saved: the disk is full.', 1060);
+    assert.equal(dup.accepted, false);
+    state = dup.nextState;
+
+    const drained = dequeueAnnouncement(state, 1250);
+    assert.equal(drained.message, 'Not saved: the disk is full.');
+    assert.equal(drained.nextState.queue.length, 0);
+  });
+});
+
+describe('focus trap stack', () => {
+  it('only treats the topmost active panel as eligible for Escape', () => {
+    const stack = createTrapStack();
+    const outer = Symbol('outer');
+    const inner = Symbol('inner');
+
+    stack.push(outer);
+    assert.equal(stack.isTop(outer), true);
+
+    stack.push(inner);
+    assert.equal(stack.isTop(outer), false);
+    assert.equal(stack.isTop(inner), true);
+
+    stack.remove(inner);
+    assert.equal(stack.isTop(outer), true);
+    assert.equal(stack.size(), 1);
   });
 });
 

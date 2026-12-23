@@ -1,6 +1,8 @@
-# Accessibility (WCAG 2.2 AA) & i18n Guide
+# Accessibility Helpers & i18n Guide
 
-This guide documents the shared accessibility, localization, and RTL foundation in `web/src/i18n/`.
+This guide documents the shared accessibility helpers, localization catalogs, and RTL foundation in `web/src/i18n/`.
+
+> **Current status:** No screen is translated yet and no language switcher is mounted yet. `LocaleProvider` defaults to English (`'en'`) unless an explicit `initialLocale` prop or a saved choice in `localStorage` is present.
 
 ## Supported Locales
 
@@ -34,17 +36,18 @@ export function Root() {
 }
 ```
 
+Note that `a11y.css` sets global `:focus-visible` outlines and `@media (prefers-reduced-motion: reduce)` rules once imported.
+
 Inside any web or mobile screen:
 
 ```tsx
 import { useI18n } from '../i18n/index.ts';
 
 function UsageSummary({ count, amount }: { count?: number; amount?: number }) {
-  const { t, dir, formatCount, formatCurrency, formatRelativeMinutes } = useI18n();
+  const { t, dir, formatCurrency, formatRelativeMinutes } = useI18n();
 
   return (
     <section dir={dir} aria-label={t('usage.label.usage')}>
-      <p>{t('common.itemCount', { count: formatCount(count) })}</p>
       <p>{formatCurrency(amount, 'USD')}</p>
       <p>{formatRelativeMinutes(-5)}</p>
     </section>
@@ -54,18 +57,23 @@ function UsageSummary({ count, amount }: { count?: number; amount?: number }) {
 
 ### Key Rules
 
+- **Default to English**: `LocaleProvider` uses `useStoredOrDefaultLocale()` and does **not** auto-switch to `navigator.languages` while screens are still in English. `resolveLocale(preferred, navigator.languages)` is kept as a pure helper for when screens are translated.
 - **No raw HTML in translations**: `translate()` performs plain-text `{{param}}` interpolation only.
-- **Honest unknown values**: `formatCount`, `formatCurrency`, `formatShortDate`, and `formatRelativeMinutes` never throw and return the localized `Unknown` string (`error.unknown`) for `NaN`, non-finite numbers, or invalid dates—never `0` or `NaN`.
+- **Honest unknown values**: `formatCount`, `formatItemCount`, `formatCurrency`, `formatShortDate`, and `formatRelativeMinutes` never throw and return the localized `Unknown` string (`error.unknown`) for `NaN`, non-finite numbers, or invalid dates—never `0` or `NaN`.
+- **Small positive costs**: `formatCurrency` never rounds `0 < amount < 0.01` down to `$0.00`; it returns localized `"less than $0.01"` (or `"less than 0.01 <CUR>"` for non-USD). Unknown currency codes are appended visibly instead of silently dropped.
+- **BCP-47 tags preserved**: `formatCount`, `formatItemCount`, `formatCurrency`, `formatShortDate`, and `formatRelativeMinutes` pass the full BCP-47 tag (e.g. `es-MX`) to `Intl.*` formatters.
+- **Date-only strings**: `formatShortDate` parses `"YYYY-MM-DD"` in local calendar time (not UTC midnight) and includes the year when it differs from the current calendar year.
 - **Key parity**: Every new key added to `web/src/i18n/locales/en.ts` must also be added to `es.ts`, `fr.ts`, and `ar.ts`. TypeScript enforces this and `node --test src/i18n/i18n.test.mjs` verifies no missing or empty strings.
-- **BCP-47 resolution**: `resolveLocale(preferred, navigator.languages)` matches regional tags such as `es-MX -> es` and `ar-SA -> ar`, falling back to `en`.
 
-## Accessibility Utilities (`web/src/i18n/a11y.tsx`)
+## Accessibility Helpers (`web/src/i18n/a11y.tsx`)
 
 ### `SkipLink`
-Renders a keyboard-focusable link targeting `#main-content` (hidden visually until focused, minimum 44x44px hit target). Make sure your primary `<main>` element has `id="main-content"`.
+Renders a keyboard-focusable link targeting `#main-content` (hidden visually until focused, minimum 44x44px hit target). The host page must add `id="main-content"` to its primary `<main>` element when mounting `SkipLink`.
+
+In `a11y.css`, `.skip-link` uses high-contrast defaults in both light mode (`#1a73e8` background, `#ffffff` text) and dark mode (`[data-theme='dark']`: `#8ab4f8` background, `#131314` text).
 
 ### `AnnouncerProvider`, `useAnnouncer()`, and `LiveRegion`
-Use `announce(message, { politeness: 'polite' | 'assertive' })` for async state changes (such as switching locale, saving settings, or connection errors). Identical consecutive messages within 1200ms and bursts faster than 250ms are suppressed so timers do not spam screen readers.
+Use `announce(message, { politeness: 'polite' | 'assertive' })` for async state changes (such as switching locale, saving settings, or connection errors). Exact consecutive duplicates within `1200ms` are suppressed; distinct messages arriving within `250ms` are FIFO-queued and drained sequentially so none are dropped.
 
 ### `useFocusTrap(containerRef, active, onEscape)`
 Use inside modals, bottom sheets, drawers, and popovers:
@@ -76,31 +84,24 @@ useFocusTrap(sheetRef, isOpen, onClose);
 ```
 
 - Moves focus into the container when `active` becomes `true`.
-- Cycles `Tab` and `Shift+Tab` inside focusable descendants.
-- Calls `onEscape` when `Escape` is pressed.
+- Filters out hidden/invisible focusable elements (`hidden`, `disabled`, `aria-hidden="true"` ancestors, `display: none`, `visibility: hidden`, or zero client rects).
+- Maintains a stack of active traps so pressing `Escape` only invokes `onEscape` for the topmost active panel.
+- Cycles `Tab` and `Shift+Tab` inside visible focusable descendants.
 - Restores focus to the triggering element on close.
 
 ### `rovingTabIndexKeyDown(event, currentIndex, count, orientation, dir)`
 Use for tabs, segmented controls, and toolbars. Supports `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`, `Home`, and `End`. In `dir === 'rtl'`, `ArrowRight` moves backward and `ArrowLeft` moves forward.
 
 ### `LocaleSwitcher` (`web/src/i18n/LocaleSwitcher.tsx`)
-Ready-to-mount, accessible `>=44px` language picker supporting `en` (English), `es` (Español), `fr` (Français), and `ar` (العربية — RTL):
-
-```tsx
-import { LocaleSwitcher } from '../i18n/LocaleSwitcher.tsx';
-
-function LanguageSettings() {
-  return <LocaleSwitcher />;
-}
-```
+Ready-to-mount, `>=44px` language picker supporting `en` (English), `es` (Español), `fr` (Français), and `ar` (العربية — RTL). Not mounted in the app yet.
 
 - Displays native endonyms with `lang` and `dir` attributes on each option.
-- Uses RTL-aware arrow-key navigation via `rovingTabIndexKeyDown`.
-- Announces language switches politely via `useAnnouncer()`.
+- Uses RTL-aware arrow-key navigation via `rovingTabIndexKeyDown` (`orientation: 'both'`, supporting Left/Right/Up/Down).
+- Announces language switches politely in the **newly selected** locale via `useAnnouncer()`.
 - Wraps cleanly at 320px viewport width and 200% text zoom using `.locale-switcher` styles in `a11y.css`.
 
 ### `a11yAudit` Helpers (`web/src/i18n/a11yAudit.ts`)
-Pure, zero-DOM-dependency WCAG 2.2 AA audit functions (re-exported from `web/src/i18n/index.ts`):
+Pure, zero-DOM-dependency check functions (re-exported from `web/src/i18n/index.ts`):
 
 - `contrastRatio(hexFg, hexBg)`: Computes WCAG 2.x luminance contrast ratio for 3- or 6-digit hex colors (returns `null` on invalid input).
 - `meetsWcagAA(hexFg, hexBg, largeText?)`: Checks `>= 4.5:1` for normal text or `>= 3.0:1` for large text/UI components.
@@ -120,10 +121,10 @@ Pure, zero-DOM-dependency WCAG 2.2 AA audit functions (re-exported from `web/src
 - Mirror directional icons (chevrons, back/next arrows) when `[dir="rtl"]`.
 - Verify Arabic (`ar`) screens visually to ensure controls, focus order, and arrow-key navigation match reading direction.
 
-## 320px / 200% Zoom / 44px Touch-Target Checklist
+## Rule References & Checklist
 
 - [ ] **320px viewport (WCAG 1.4.10 Reflow)**: No horizontal scrolling on core screens at 320px width; toolbars and chips wrap or scroll inside labeled containers.
 - [ ] **200% zoom (WCAG 1.4.4 Resize Text)**: Text remains readable without clipping, overlapping badges, or disappearing controls.
-- [ ] **44px touch target (WCAG 2.5.8 / mobile)**: Buttons, tab items, icon actions, and sheet close controls meet `2.75rem x 2.75rem` (apply `.touch-target` or `.touch-target-block`).
-- [ ] **Keyboard focus**: Visible focus ring (`:focus-visible`) on every interactive control; focus order follows visual order; dialogs trap and restore focus.
+- [ ] **Touch targets**: `44px` is WCAG 2.5.5 (AAA) Target Size (Enhanced); WCAG 2.5.8 (AA) Target Size (Minimum) requires `24px`. Apply `.touch-target` or `.touch-target-block` for `44x44px` mobile hit areas.
+- [ ] **Keyboard focus (WCAG 2.4.7 Focus Visible)**: Visible focus ring (`:focus-visible`) on every interactive control; focus order follows visual order; dialogs trap and restore focus. (Note: WCAG 2.4.11 is *Focus Not Obscured*, not focus rings.)
 - [ ] **Reduced motion & contrast**: Respects `@media (prefers-reduced-motion: reduce)` and `@media (prefers-contrast: more)`.

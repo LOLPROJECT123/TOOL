@@ -44,13 +44,13 @@ export const fr: MessageCatalog = {
   'privacy.localOnly': 'Local uniquement',
   'privacy.localOnlyTitle': 'Privé sur cet appareil',
   'privacy.localOnlyDescription':
-    'Vos conversations et fichiers restent sur cet appareil et ne sont pas envoyés vers des serveurs distants.',
-  'privacy.noCloudNotice': 'La synchronisation cloud est désactivée.',
+    "Rien n'est envoyé à des fournisseurs d'IA payants ou externes. Les modèles sur votre propre ordinateur ou votre propre réseau peuvent être utilisés.",
   'privacy.toggleLabel': 'Tout garder en local uniquement',
-  'privacy.clearLocalData': 'Effacer les données locales',
+  'privacy.leavesComputer': 'Ceci quitte votre ordinateur.',
+  'privacy.mayCostMoney': "Ceci peut coûter de l'argent.",
 
   // Honest error & status states
-  'error.deviceUnsupported': 'Cet appareil ne peut peut-être pas faire cela.',
+  'error.notAllowed': "Cet appareil n'est pas autorisé à faire cela.",
   'error.cannotReach': 'Impossible de joindre Harness.',
   'error.unknown': 'Inconnu',
   'error.notAvailableYet': 'Pas encore disponible',
@@ -70,17 +70,17 @@ export const fr: MessageCatalog = {
 
   // Relative time formatting
   'time.justNow': 'À l’instant',
-  'time.minutesAgo': 'Il y a {{count}} min',
-  'time.inMinutes': 'Dans {{count}} min',
-  'time.hoursAgo': 'Il y a {{count}} h',
-  'time.inHours': 'Dans {{count}} h',
-  'time.daysAgo': 'Il y a {{count}} j',
-  'time.inDays': 'Dans {{count}} j',
+  'time.minutesAgo': 'il y a {{count}} min',
+  'time.inMinutes': 'dans {{count}} min',
+  'time.hoursAgo': 'il y a {{count}} h',
+  'time.inHours': 'dans {{count}} h',
+  'time.daysAgo': 'il y a {{count}} j',
+  'time.inDays': 'dans {{count}} j',
 
   // Onboarding
   'onboarding.checkComputer': 'Vérifier cet ordinateur',
   'onboarding.privacyPlainWords': 'Confidentialité en termes simples',
-  'onboarding.skipForNow': 'Passer pour le moment',
+  'onboarding.skipForNow': 'Passer',
   'onboarding.next': 'Suivant',
   'onboarding.back': 'Retour',
 

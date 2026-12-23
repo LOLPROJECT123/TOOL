@@ -1,6 +1,7 @@
 /**
  * Safe Intl formatting wrappers.
  * Never throw on invalid inputs, and never silently turn unknown/NaN numbers into 0.
+ * Preserves full BCP-47 tags (e.g. `es-MX`) when calling `Intl.*` formatters.
  */
 
 import { ar } from './locales/ar.ts';
@@ -16,87 +17,186 @@ const FORMAT_CATALOGS: Readonly<Record<LocaleCode, Readonly<Record<MessageKey, s
   ar,
 };
 
-function getTemplate(locale: LocaleCode, key: MessageKey): string {
-  return FORMAT_CATALOGS[locale]?.[key] ?? en[key];
+function toBaseLocale(localeTag: string): LocaleCode {
+  const primary = localeTag.trim().toLowerCase().split(/[-_]/, 1)[0];
+  if (primary === 'es' || primary === 'fr' || primary === 'ar') return primary;
+  return 'en';
 }
 
-function getUnknownLabel(locale: LocaleCode): string {
-  return getTemplate(locale, 'error.unknown');
+function getTemplate(localeTag: string, key: MessageKey): string {
+  const base = toBaseLocale(localeTag);
+  return FORMAT_CATALOGS[base]?.[key] ?? en[key];
+}
+
+function getUnknownLabel(localeTag: string): string {
+  return getTemplate(localeTag, 'error.unknown');
 }
 
 function interpolateCount(template: string, count: string): string {
   return template.replaceAll('{{count}}', count);
 }
 
+const LESS_THAN_SMALL_COST: Readonly<Record<LocaleCode, { usd: string; other: (cur: string) => string }>> = {
+  en: { usd: 'less than $0.01', other: (cur) => `less than 0.01 ${cur}` },
+  es: { usd: 'menos de $0.01', other: (cur) => `menos de 0.01 ${cur}` },
+  fr: { usd: 'moins de 0,01 $', other: (cur) => `moins de 0,01 ${cur}` },
+  ar: { usd: 'أقل من 0.01 $', other: (cur) => `أقل من 0.01 ${cur}` },
+};
+
+const ITEM_COUNT_FORMS: Readonly<
+  Record<LocaleCode, Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }>
+> = {
+  en: {
+    one: '{{count}} item',
+    other: '{{count}} items',
+  },
+  es: {
+    one: '{{count}} elemento',
+    other: '{{count}} elementos',
+  },
+  fr: {
+    one: '{{count}} élément',
+    other: '{{count}} éléments',
+  },
+  ar: {
+    zero: 'لا عناصر',
+    one: 'عنصر واحد',
+    two: 'عنصران',
+    few: '{{count}} عناصر',
+    many: '{{count}} عنصرًا',
+    other: '{{count}} عنصر',
+  },
+};
+
 /**
- * Formats a finite numeric count for the given locale.
+ * Formats a finite numeric count for the given BCP-47 locale tag (e.g. `es-MX`).
  * Returns the localized honest "Unknown" label for NaN, Infinity, null, undefined, or non-numbers.
  */
 export function formatCount(
-  locale: LocaleCode,
+  localeTag: string,
   value: number | null | undefined,
   options?: Intl.NumberFormatOptions,
 ): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return getUnknownLabel(locale);
+    return getUnknownLabel(localeTag);
   }
   try {
-    return new Intl.NumberFormat(locale, options).format(value);
+    return new Intl.NumberFormat(localeTag, options).format(value);
   } catch {
     return String(value);
   }
 }
 
 /**
- * Formats a finite currency amount for the given locale and ISO 4217 currency code.
- * Returns the localized honest "Unknown" label for invalid amounts instead of 0 or NaN.
+ * Formats an item count with `Intl.PluralRules` across `en`, `es`, `fr`, and `ar`
+ * (including Arabic zero/one/two/few/many/other forms).
+ */
+export function formatItemCount(
+  localeTag: string,
+  count: number | null | undefined,
+): string {
+  if (typeof count !== 'number' || !Number.isFinite(count)) {
+    return getUnknownLabel(localeTag);
+  }
+  const base = toBaseLocale(localeTag);
+  const forms = ITEM_COUNT_FORMS[base] ?? ITEM_COUNT_FORMS.en;
+  let rule: Intl.LDMLPluralRule = 'other';
+  try {
+    rule = new Intl.PluralRules(localeTag).select(count);
+  } catch {
+    rule = count === 1 ? 'one' : 'other';
+  }
+  const template = forms[rule] ?? forms.other;
+  return interpolateCount(template, formatCount(localeTag, count));
+}
+
+/**
+ * Formats a finite currency amount for the given BCP-47 locale tag and ISO 4217 currency code.
+ * - Returns the localized honest "Unknown" label for invalid amounts instead of 0 or NaN.
+ * - Small positive amounts (`0 < amount < 0.01`) are never rounded down to `$0.00`.
+ * - Unknown/unrecognized currency codes are appended visibly rather than silently dropped.
  */
 export function formatCurrency(
-  locale: LocaleCode,
+  localeTag: string,
   amount: number | null | undefined,
   currency = 'USD',
   options?: Intl.NumberFormatOptions,
 ): string {
   if (typeof amount !== 'number' || !Number.isFinite(amount)) {
-    return getUnknownLabel(locale);
+    return getUnknownLabel(localeTag);
+  }
+  const normalizedCurrency = currency.trim().toUpperCase();
+  if (amount > 0 && amount < 0.01) {
+    const base = toBaseLocale(localeTag);
+    const label = LESS_THAN_SMALL_COST[base] ?? LESS_THAN_SMALL_COST.en;
+    return normalizedCurrency === 'USD' ? label.usd : label.other(normalizedCurrency || currency);
   }
   try {
-    return new Intl.NumberFormat(locale, {
+    return new Intl.NumberFormat(localeTag, {
       style: 'currency',
-      currency,
+      currency: normalizedCurrency || currency,
       ...options,
     }).format(amount);
   } catch {
-    // Fallback if currency code is invalid/unsupported in this runtime.
-    return formatCount(locale, amount, { maximumFractionDigits: 2 });
+    // Fallback if currency code is invalid/unsupported: keep the raw currency code visible.
+    const formatted = formatCount(localeTag, amount, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    return normalizedCurrency ? `${formatted} ${normalizedCurrency}` : formatted;
   }
+}
+
+const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function parseDateValue(value: Date | number | string): Date {
+  if (value instanceof Date) return value;
+  if (typeof value === 'string') {
+    const match = DATE_ONLY_PATTERN.exec(value.trim());
+    if (match) {
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      // Parse YYYY-MM-DD in local calendar time so US time zones do not shift to the previous day.
+      return new Date(year, month - 1, day);
+    }
+  }
+  return new Date(value);
 }
 
 /**
  * Formats a Date, epoch timestamp, or date string using a short locale-appropriate style.
- * Returns the localized honest "Unknown" label for invalid dates.
+ * - Date-only `YYYY-MM-DD` strings are parsed as local calendar dates.
+ * - Includes the year when it differs from the current calendar year (unless overridden in `options`).
+ * - Returns the localized honest "Unknown" label for invalid dates.
  */
 export function formatShortDate(
-  locale: LocaleCode,
+  localeTag: string,
   value: Date | number | string | null | undefined,
   options?: Intl.DateTimeFormatOptions,
 ): string {
   if (value === null || value === undefined || value === '') {
-    return getUnknownLabel(locale);
+    return getUnknownLabel(localeTag);
   }
   if (typeof value === 'number' && !Number.isFinite(value)) {
-    return getUnknownLabel(locale);
+    return getUnknownLabel(localeTag);
   }
-  const date = value instanceof Date ? value : new Date(value);
+  const date = parseDateValue(value);
   if (!Number.isFinite(date.getTime())) {
-    return getUnknownLabel(locale);
+    return getUnknownLabel(localeTag);
   }
+  const currentYear = new Date().getFullYear();
+  const includeYear =
+    options?.year !== undefined ? options.year : date.getFullYear() !== currentYear ? 'numeric' : undefined;
+
+  const formatOptions: Intl.DateTimeFormatOptions = {
+    month: 'short',
+    day: 'numeric',
+    ...(includeYear ? { year: includeYear } : {}),
+    ...options,
+  };
   try {
-    return new Intl.DateTimeFormat(locale, {
-      month: 'short',
-      day: 'numeric',
-      ...options,
-    }).format(date);
+    return new Intl.DateTimeFormat(localeTag, formatOptions).format(date);
   } catch {
     return date.toISOString().slice(0, 10);
   }
@@ -107,42 +207,42 @@ export function formatShortDate(
  * Returns the localized honest "Unknown" label for invalid/non-finite inputs.
  */
 export function formatRelativeMinutes(
-  locale: LocaleCode,
+  localeTag: string,
   deltaMinutes: number | null | undefined,
 ): string {
   if (typeof deltaMinutes !== 'number' || !Number.isFinite(deltaMinutes)) {
-    return getUnknownLabel(locale);
+    return getUnknownLabel(localeTag);
   }
 
   const rounded = Math.round(deltaMinutes);
   if (rounded === 0) {
-    return getTemplate(locale, 'time.justNow');
+    return getTemplate(localeTag, 'time.justNow');
   }
 
   const absMinutes = Math.abs(rounded);
   const isPast = rounded < 0;
 
   if (absMinutes < 60) {
-    const formatted = formatCount(locale, absMinutes);
+    const formatted = formatCount(localeTag, absMinutes);
     return interpolateCount(
-      getTemplate(locale, isPast ? 'time.minutesAgo' : 'time.inMinutes'),
+      getTemplate(localeTag, isPast ? 'time.minutesAgo' : 'time.inMinutes'),
       formatted,
     );
   }
 
   const absHours = Math.round(absMinutes / 60);
   if (absHours < 24) {
-    const formatted = formatCount(locale, absHours);
+    const formatted = formatCount(localeTag, absHours);
     return interpolateCount(
-      getTemplate(locale, isPast ? 'time.hoursAgo' : 'time.inHours'),
+      getTemplate(localeTag, isPast ? 'time.hoursAgo' : 'time.inHours'),
       formatted,
     );
   }
 
   const absDays = Math.round(absHours / 24);
-  const formatted = formatCount(locale, absDays);
+  const formatted = formatCount(localeTag, absDays);
   return interpolateCount(
-    getTemplate(locale, isPast ? 'time.daysAgo' : 'time.inDays'),
+    getTemplate(localeTag, isPast ? 'time.daysAgo' : 'time.inDays'),
     formatted,
   );
 }

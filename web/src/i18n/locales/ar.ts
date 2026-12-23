@@ -44,13 +44,13 @@ export const ar: MessageCatalog = {
   'privacy.localOnly': 'محلي فقط',
   'privacy.localOnlyTitle': 'خاص على هذا الجهاز',
   'privacy.localOnlyDescription':
-    'تبقى محادثاتك وملفاتك على هذا الجهاز ولا يتم إرسالها إلى خوادم بعيدة.',
-  'privacy.noCloudNotice': 'المزامنة السحابية متوقفة.',
+    'لا يتم إرسال أي شيء إلى مزودي ذكاء اصطناعي مدفوعين أو خارجيين. يمكن استخدام النماذج الموجودة على جهازك أو شبكتك الخاصة.',
   'privacy.toggleLabel': 'إبقاء كل شيء محليًا فقط',
-  'privacy.clearLocalData': 'مسح البيانات المحلية',
+  'privacy.leavesComputer': 'يغادر هذا جهازك.',
+  'privacy.mayCostMoney': 'قد يكلّف هذا مالاً.',
 
   // Honest error & status states
-  'error.deviceUnsupported': 'قد لا يدعم هذا الجهاز هذا الإجراء.',
+  'error.notAllowed': 'هذا الجهاز غير مسموح له بالقيام بذلك.',
   'error.cannotReach': 'تعذر الاتصال بـ Harness.',
   'error.unknown': 'غير معروف',
   'error.notAvailableYet': 'غير متاح بعد',
@@ -80,7 +80,7 @@ export const ar: MessageCatalog = {
   // Onboarding
   'onboarding.checkComputer': 'فحص هذا الجهاز',
   'onboarding.privacyPlainWords': 'الخصوصية بكلمات واضحة',
-  'onboarding.skipForNow': 'تخطي الآن',
+  'onboarding.skipForNow': 'تخطي',
   'onboarding.next': 'التالي',
   'onboarding.back': 'رجوع',
 

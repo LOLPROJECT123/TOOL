@@ -1,4 +1,4 @@
-/* WCAG 2.2 AA Accessibility & RTL Foundation Utilities */
+/* Accessibility & RTL Foundation Utilities */
 
 .sr-only {
   position: absolute;
@@ -24,12 +24,17 @@
   min-width: 2.75rem;
   padding-inline: 1rem;
   padding-block: 0.5rem;
-  background: var(--accent, #0b57d0);
+  background: var(--accent, #1a73e8);
   color: #ffffff;
   font-weight: 600;
   text-decoration: none;
   border-radius: var(--radius-sm, 10px);
   box-shadow: var(--shadow-md, 0 4px 20px rgba(15, 23, 42, 0.2));
+}
+
+[data-theme='dark'] .skip-link {
+  background: var(--accent, #8ab4f8);
+  color: #131314;
 }
 
 .skip-link:focus,
@@ -39,13 +44,13 @@
   outline-offset: 2px;
 }
 
-/* High-contrast visible keyboard focus ring (WCAG 2.4.7 / 2.4.11) */
+/* Visible keyboard focus ring (WCAG 2.4.7 Focus Visible) */
 :where(a, button, input, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid var(--accent, #0b57d0);
+  outline: 2px solid var(--accent, #1a73e8);
   outline-offset: 2px;
 }
 
-/* Minimum 44x44px interactive touch target (WCAG 2.5.8 / mobile HIG) */
+/* Minimum 44x44px interactive touch target (WCAG 2.5.5 AAA / mobile HIG; 2.5.8 AA is 24px) */
 .touch-target {
   min-height: 2.75rem;
   min-width: 2.75rem;

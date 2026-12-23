@@ -10,6 +10,13 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import {
+  createAnnouncerQueueState,
+  createTrapStack,
+  dequeueAnnouncement,
+  enqueueAnnouncement,
+  type AnnouncerQueueState,
+} from './a11yHelpers.ts';
 import { getNextRovingIndex, useI18n } from './index.ts';
 import type { RovingOrientation, TextDirection } from './types.ts';
 
@@ -25,6 +32,8 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+const activeTrapStack = createTrapStack();
+
 export interface SkipLinkProps {
   /** Target element id (with or without leading `#`). Defaults to `#main-content`. */
   readonly href?: string;
@@ -34,7 +43,7 @@ export interface SkipLinkProps {
 }
 
 /**
- * WCAG 2.4.1 Bypass Blocks skip link.
+ * Skip-navigation link targeting `#main-content` (host page must provide that element id).
  * Visually hidden until focused via keyboard; minimum 44x44px hit target when shown.
  */
 export function SkipLink({ href = '#main-content', label, className }: SkipLinkProps) {
@@ -80,7 +89,7 @@ export function LiveRegion({
 
 export interface AnnounceOptions {
   readonly politeness?: LivePoliteness;
-  /** Minimum ms between announcements on the same channel (prevents timer spam). */
+  /** Minimum ms between consecutive announcements on the same channel. */
   readonly minIntervalMs?: number;
   /** Suppress identical consecutive messages within this window (ms). */
   readonly dedupeWindowMs?: number;
@@ -102,44 +111,86 @@ export interface AnnouncerProviderProps {
 }
 
 /**
- * App-level polite & assertive screen-reader announcer with deduplication and throttling.
+ * App-level polite & assertive screen-reader announcer.
+ * Drops exact consecutive duplicates within `dedupeWindowMs`, and FIFO-queues distinct
+ * messages arriving within `minIntervalMs` so none are dropped.
  */
 export function AnnouncerProvider({ children }: AnnouncerProviderProps) {
   const [politeMessage, setPoliteMessage] = useState('');
   const [assertiveMessage, setAssertiveMessage] = useState('');
 
-  const lastStateRef = useRef<
-    Record<LivePoliteness, { message: string; at: number }>
-  >({
-    polite: { message: '', at: 0 },
-    assertive: { message: '', at: 0 },
+  const queuesRef = useRef<Record<LivePoliteness, AnnouncerQueueState>>({
+    polite: createAnnouncerQueueState(),
+    assertive: createAnnouncerQueueState(),
+  });
+  const timersRef = useRef<Record<LivePoliteness, ReturnType<typeof setTimeout> | null>>({
+    polite: null,
+    assertive: null,
   });
 
-  const announce = useCallback((rawMessage: string, options?: AnnounceOptions) => {
-    const message = rawMessage.trim();
-    if (!message) return;
-
-    const politeness: LivePoliteness = options?.politeness ?? 'polite';
-    const minIntervalMs = options?.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS;
-    const dedupeWindowMs = options?.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS;
-    const now = Date.now();
-    const prev = lastStateRef.current[politeness];
-
-    if (prev.message === message && now - prev.at < dedupeWindowMs) {
-      return;
-    }
-    if (prev.at > 0 && now - prev.at < minIntervalMs) {
-      return;
-    }
-
-    lastStateRef.current[politeness] = { message, at: now };
-
+  const emitMessage = useCallback((politeness: LivePoliteness, message: string) => {
+    const updater = (current: string) => (current === message ? `${message}\u200B` : message);
     if (politeness === 'assertive') {
-      setAssertiveMessage((current) => (current === message ? `${message}\u200B` : message));
+      setAssertiveMessage(updater);
     } else {
-      setPoliteMessage((current) => (current === message ? `${message}\u200B` : message));
+      setPoliteMessage(updater);
     }
   }, []);
+
+  const scheduleDrain = useCallback(
+    (politeness: LivePoliteness, delayMs: number, minIntervalMs: number) => {
+      const tick = () => {
+        timersRef.current[politeness] = null;
+        const { nextState, message } = dequeueAnnouncement(
+          queuesRef.current[politeness],
+          Date.now(),
+        );
+        queuesRef.current[politeness] = nextState;
+        if (message !== null) {
+          emitMessage(politeness, message);
+        }
+        if (nextState.queue.length > 0) {
+          timersRef.current[politeness] = setTimeout(tick, minIntervalMs);
+        }
+      };
+      if (timersRef.current[politeness] !== null) return;
+      timersRef.current[politeness] = setTimeout(tick, delayMs);
+    },
+    [emitMessage],
+  );
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      if (timers.polite !== null) clearTimeout(timers.polite);
+      if (timers.assertive !== null) clearTimeout(timers.assertive);
+    };
+  }, []);
+
+  const announce = useCallback(
+    (rawMessage: string, options?: AnnounceOptions) => {
+      const politeness: LivePoliteness = options?.politeness ?? 'polite';
+      const minIntervalMs = options?.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS;
+      const dedupeWindowMs = options?.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS;
+
+      const result = enqueueAnnouncement(
+        queuesRef.current[politeness],
+        rawMessage,
+        Date.now(),
+        { minIntervalMs, dedupeWindowMs },
+      );
+      queuesRef.current[politeness] = result.nextState;
+
+      if (!result.accepted) return;
+
+      if (result.shouldEmitNow) {
+        emitMessage(politeness, rawMessage.trim());
+      } else {
+        scheduleDrain(politeness, result.delayMs, minIntervalMs);
+      }
+    },
+    [emitMessage, scheduleDrain],
+  );
 
   const value = useMemo<AnnouncerContextValue>(() => ({ announce }), [announce]);
 
@@ -160,17 +211,38 @@ export function useAnnouncer(): AnnouncerContextValue {
   return useContext(AnnouncerContext);
 }
 
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hasAttribute('hidden') || el.hasAttribute('disabled')) {
+    return false;
+  }
+  if (el.closest('[hidden], [aria-hidden="true"]')) {
+    return false;
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+  }
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+    return false;
+  }
+  return true;
+}
+
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
+    isElementVisible,
   );
 }
 
 /**
  * Traps keyboard focus inside `containerRef` while `active` is true.
  * - Moves focus into the container on open (if focus is currently outside).
- * - Cycles Tab / Shift+Tab between first and last focusable descendants.
- * - Calls `onEscape` when Escape is pressed.
+ * - Filters out hidden/invisible elements (`hidden`, `aria-hidden`, `display: none`,
+ *   `visibility: hidden`, or zero client rects).
+ * - Maintains a stack of active traps so `Escape` only invokes `onEscape` on the topmost panel.
+ * - Cycles Tab / Shift+Tab between first and last visible focusable descendants.
  * - Restores focus to the previously focused element on close.
  */
 // oxlint-disable-next-line react/only-export-components
@@ -191,6 +263,9 @@ export function useFocusTrap(
     const container = containerRef.current;
     if (!container) return;
 
+    const trapId = Symbol('focus-trap');
+    activeTrapStack.push(trapId);
+
     const previouslyFocused = document.activeElement;
     previousFocusRef.current =
       previouslyFocused instanceof HTMLElement ? previouslyFocused : null;
@@ -202,6 +277,8 @@ export function useFocusTrap(
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (!activeTrapStack.isTop(trapId)) return;
+
       if (event.key === 'Escape') {
         if (onEscapeRef.current) {
           event.preventDefault();
@@ -237,6 +314,7 @@ export function useFocusTrap(
 
     document.addEventListener('keydown', handleKeyDown);
     return () => {
+      activeTrapStack.remove(trapId);
       document.removeEventListener('keydown', handleKeyDown);
       const restoreTarget = previousFocusRef.current;
       previousFocusRef.current = null;
