@@ -85,6 +85,9 @@ const BUILTIN_MODELS = [
 const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
 
 /** The chat's pinned model, or null. Throws when it cannot be read. */
+/** In an error that holds the only copy of the words; watching a reply keeps it. */
+const NOT_PUT_BACK = 'Could not check whether your message was saved, so it was not put back.';
+
 async function readPin(sessionId: string): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
   if (!res.ok) throw new Error('pin');
@@ -630,7 +633,7 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     runSessionRef.current = sid;
-    setChatError(null);
+    setChatError((e) => (e?.includes(NOT_PUT_BACK) ? e : null));
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
@@ -723,6 +726,8 @@ export default function App() {
     const reqStart = performance.now();
     // Set once the words are on their way to the gateway.
     let posted = false;
+    // A chat whose running reply to watch once this send is done.
+    let watch: string | null = null;
     try {
       const sid = await ensureSession();
       runSessionRef.current = sid;
@@ -743,14 +748,14 @@ export default function App() {
       const lastSeq = events.reduce((n, e) => (e.session_id === sid ? Math.max(n, e.seq) : n), 0);
       // After a failure the words go back only if the gateway did not save
       // them, so they are never there twice.
+      const unsure = (why: string) =>
+        typed === undefined
+          ? why
+          : `${why} ${NOT_PUT_BACK} Your message: ${typed}`;
       const failed = async (why: string, notSaved: boolean) => {
         const saved = notSaved ? false : await wasSaved(sid, text, lastSeq);
         if (saved === false && typed !== undefined) putBack(typed);
-        setChatError(
-          saved === null && typed !== undefined
-            ? `${why} Could not check whether your message was saved, so it was not put back. Your message: ${typed}`
-            : why,
-        );
+        setChatError(saved === null ? unsure(why) : why);
         setStreamingText(null);
       };
       posted = true;
@@ -775,10 +780,19 @@ export default function App() {
         const errData = await res.json().catch(() => ({}));
         // Another reply got there first: keep the words by queueing them.
         if (res.status === 409 && errData.status === 'working') {
-          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
-          // Not queued (a full queue, say): the words go back in the box.
-          if (problem && typed !== undefined) putBack(typed);
-          if (problem) setChatError(problem);
+          // The reply may be to this very message: a request the browser
+          // sent again after a dropped connection finds it already saved.
+          const saved = await wasSaved(sid, text, lastSeq);
+          if (saved === true) {
+            watch = sid;
+          } else if (saved === null) {
+            setChatError(unsure(errData.error || 'This chat is still working on a reply.'));
+          } else {
+            const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
+            // Not queued (a full queue, say): the words go back in the box.
+            if (problem && typed !== undefined) putBack(typed);
+            if (problem) setChatError(problem);
+          }
           setStreamingText(null);
           return;
         }
@@ -808,6 +822,7 @@ export default function App() {
         runSessionRef.current = null;
         setSending(false);
       }
+      if (watch) void attachToRun(watch);
     }
   };
 
@@ -836,31 +851,39 @@ export default function App() {
 
   /**
    * Send the draft while a reply is being written. `parsed` is what the
-   * command parser read the draft as. False: not queued, the words stay.
+   * command parser read the draft as. A returned message says why it was not
+   * queued; the words then stay in the box.
    */
-  const queueDraft = async (mode: SendMode, parsed?: string): Promise<boolean> => {
+  const queueDraft = async (mode: SendMode, parsed?: string): Promise<string | null> => {
     const typed = prompt;
     const text = parsed ?? typed.trim();
-    const sid = runSessionRef.current ?? activeSessionId;
-    if (!text || !sid || takingDraft.current) return false;
+    // The chat that was open at Enter, even if another one is open by now.
+    const sid = activeSessionId ?? runSessionRef.current;
+    const stays = 'Your words are still in the box.';
+    if (!text || !sid || takingDraft.current) return `This could not be queued. ${stays}`;
     // A command is run, never sent to a model.
     if (parsed === undefined && text.startsWith('/')) {
       void slash.submit(mode);
-      return false;
+      return null;
     }
+    // Names the chat when it is no longer the one on screen.
+    const notQueued = (why: string) => {
+      const elsewhere = activeSessionRef.current !== sid;
+      const title = sessions.find((s) => s.id === sid)?.title;
+      const where = elsewhere ? ` in the chat “${title ?? 'you were in'}”` : '';
+      setChatError(elsewhere ? `Not queued${where}: ${why}` : why);
+      return `This could not be queued${where}. ${stays}`;
+    };
     setChatError(null);
     const mine = {};
     takingDraft.current = mine;
     try {
       const target = await modelForSend(sid);
-      if ('error' in target) {
-        setChatError(target.error);
-        return false;
-      }
+      if ('error' in target) return notQueued(target.error);
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
-      if (problem) setChatError(problem);
-      else removeSent(typed);
-      return !problem;
+      if (problem) return notQueued(problem);
+      removeSent(typed);
+      return null;
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
     }

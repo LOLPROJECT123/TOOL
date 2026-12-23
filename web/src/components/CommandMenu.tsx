@@ -51,8 +51,8 @@ interface Options {
   running: boolean;
   /** The composer's normal send: no argument sends the draft. */
   send: (text?: string) => void;
-  /** Queue the parser's text while a reply is being written. False or absent: not queued. */
-  queue?: (text: string, mode: SendMode) => Promise<boolean>;
+  /** Queue the parser's text while a reply is being written. A message: not queued, and why. */
+  queue?: (text: string, mode: SendMode) => Promise<string | null>;
   actions: SlashActions;
 }
 
@@ -228,9 +228,10 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
       if (textRef.current !== asked) return;
       if (data.kind === 'text') {
         if (running) {
-          if (!(await queue?.(data.text, mode))) {
-            fail('A reply is being written and this could not be queued. Your words are still in the box.');
-          }
+          const problem = queue
+            ? await queue(data.text, mode)
+            : 'A reply is being written and this could not be queued. Your words are still in the box.';
+          if (problem) fail(problem);
           return;
         }
         setText('');
