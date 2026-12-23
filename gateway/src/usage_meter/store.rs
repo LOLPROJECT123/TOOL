@@ -45,11 +45,19 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             amount REAL NOT NULL,
             currency TEXT NOT NULL,
             as_of TEXT NOT NULL,
-            entered_at TEXT NOT NULL
+            entered_at TEXT NOT NULL,
+            ledger_rowid INTEGER
         );
         -- Today, history and since-a-date reads.
         CREATE INDEX IF NOT EXISTS idx_spend_created ON spend_ledger(created_at);",
-    )
+    )?;
+    let has_rowid = conn
+        .prepare("SELECT 1 FROM pragma_table_info('usage_meter_balances') WHERE name = 'ledger_rowid'")?
+        .exists([])?;
+    if !has_rowid {
+        conn.execute_batch("ALTER TABLE usage_meter_balances ADD COLUMN ledger_rowid INTEGER")?;
+    }
+    Ok(())
 }
 
 /// Midnight that starts `date` in `zone`. A midnight the clocks skip begins
@@ -86,6 +94,21 @@ pub struct Totals {
     pub latest: String,
 }
 
+impl Totals {
+    pub fn add(&mut self, t: &Totals) {
+        self.paid_rows += t.paid_rows;
+        self.settled_usd += t.settled_usd;
+        self.rough += t.rough;
+        self.reserved += t.reserved;
+        self.reserved_usd += t.reserved_usd;
+        self.unconfirmed += t.unconfirmed;
+        self.unconfirmed_usd += t.unconfirmed_usd;
+        if t.latest > self.latest {
+            self.latest = t.latest.clone();
+        }
+    }
+}
+
 /// A settled figure is rough (not a measured cost) when no actual cost was
 /// stored, when it was carried over from before the ledger, when its price
 /// was typed in or is an upper bound, when the call may not have been billed,
@@ -103,8 +126,26 @@ macro_rules! rough_sql {
     };
 }
 
+/// One ledger row, as `sums` reads it.
+macro_rules! rows_sql {
+    ($rest:literal) => {
+        concat!(
+            "SELECT rowid, provider, run_id = 'carryover', paid, status, actual_usd, reserved_usd, ",
+            rough_sql!(),
+            ", created_at FROM spend_ledger",
+            $rest
+        )
+    };
+}
+
+pub const ROW_SQL: &str = rows_sql!(" WHERE rowid = ?1");
+pub const ROWS_AFTER_SQL: &str = rows_sql!(" WHERE rowid > ?1");
+pub const ROWS_BETWEEN_SQL: &str =
+    rows_sql!(" INDEXED BY idx_spend_created WHERE created_at >= ?1 AND created_at < ?2");
+
 /// `?1` is when this gateway started: a call held since before then counts
-/// as unconfirmed.
+/// as unconfirmed. The plain sums, which tests compare the kept ones with.
+#[cfg(test)]
 macro_rules! totals_sql {
     ($from:literal, $where:literal) => {
         concat!(
@@ -128,13 +169,16 @@ macro_rules! totals_sql {
     };
 }
 
+#[cfg(test)]
 pub const ALL_TIME_SQL: &str = totals_sql!("spend_ledger", "");
 /// Carried-over spend has no real date, so no dated period includes it.
+#[cfg(test)]
 pub const BETWEEN_SQL: &str = totals_sql!(
     "spend_ledger INDEXED BY idx_spend_created",
     " WHERE created_at >= ?2 AND created_at < ?3 AND run_id != 'carryover'"
 );
 
+#[cfg(test)]
 fn map_totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<Totals> {
     Ok(Totals {
         provider: r.get(0)?,
@@ -149,12 +193,14 @@ fn map_totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<Totals> {
     })
 }
 
+#[cfg(test)]
 pub fn all_time(conn: &Connection, started: &str) -> Result<Vec<Totals>> {
     let mut stmt = conn.prepare(ALL_TIME_SQL)?;
     let rows = stmt.query_map(params![started], map_totals)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
+#[cfg(test)]
 pub fn between(conn: &Connection, started: &str, from: &str, to: &str) -> Result<Vec<Totals>> {
     let mut stmt = conn.prepare(BETWEEN_SQL)?;
     let rows = stmt.query_map(params![started, from, to], map_totals)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -165,39 +211,6 @@ pub const BEGAN_SQL: &str = "SELECT MIN(created_at) FROM spend_ledger";
 
 pub fn ledger_began(conn: &Connection) -> Result<Option<String>> {
     Ok(conn.query_row(BEGAN_SQL, [], |r| r.get(0))?)
-}
-
-/// One paid spend row, for the chart.
-pub struct Row {
-    pub created_at: String,
-    pub provider: String,
-    pub status: String,
-    pub actual_usd: Option<f64>,
-    pub reserved_usd: f64,
-    pub rough: bool,
-}
-
-pub const HISTORY_SQL: &str = concat!(
-    "SELECT created_at, provider, status, actual_usd, reserved_usd, ",
-    rough_sql!(),
-    " FROM spend_ledger INDEXED BY idx_spend_created
-      WHERE created_at >= ?1 AND paid = 1 AND run_id != 'carryover'"
-);
-
-pub fn history_rows(conn: &Connection, from: &str, mut each: impl FnMut(Row)) -> Result<()> {
-    let mut stmt = conn.prepare(HISTORY_SQL)?;
-    let mut rows = stmt.query(params![from])?;
-    while let Some(r) = rows.next()? {
-        each(Row {
-            created_at: r.get(0)?,
-            provider: r.get(1)?,
-            status: r.get(2)?,
-            actual_usd: r.get(3)?,
-            reserved_usd: r.get(4)?,
-            rough: r.get(5)?,
-        });
-    }
-    Ok(())
 }
 
 /// One chat's saved replies for one provider and model.
@@ -286,14 +299,25 @@ pub struct Balance {
     /// YYYY-MM-DD on this computer.
     pub as_of: String,
     pub entered_at: String,
+    /// The highest ledger rowid when it was typed; `None` for a balance
+    /// stored before that was kept.
+    pub ledger_rowid: Option<i64>,
 }
 
 pub fn balances(conn: &Connection) -> Result<Vec<Balance>> {
-    let mut stmt =
-        conn.prepare("SELECT provider, amount, currency, as_of, entered_at FROM usage_meter_balances ORDER BY provider")?;
+    let mut stmt = conn.prepare(
+        "SELECT provider, amount, currency, as_of, entered_at, ledger_rowid FROM usage_meter_balances ORDER BY provider",
+    )?;
     let rows = stmt
         .query_map([], |r| {
-            Ok(Balance { provider: r.get(0)?, amount: r.get(1)?, currency: r.get(2)?, as_of: r.get(3)?, entered_at: r.get(4)? })
+            Ok(Balance {
+                provider: r.get(0)?,
+                amount: r.get(1)?,
+                currency: r.get(2)?,
+                as_of: r.get(3)?,
+                entered_at: r.get(4)?,
+                ledger_rowid: r.get(5)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
@@ -301,11 +325,20 @@ pub fn balances(conn: &Connection) -> Result<Vec<Balance>> {
 
 pub fn set_balance(conn: &Connection, b: &Balance) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO usage_meter_balances (provider, amount, currency, as_of, entered_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO usage_meter_balances (provider, amount, currency, as_of, entered_at, ledger_rowid)
+         VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(rowid), 0) FROM spend_ledger))",
         params![b.provider, b.amount, b.currency, b.as_of, b.entered_at],
     )?;
     Ok(())
+}
+
+pub const STAMPS_SQL: &str = "SELECT MIN(created_at), MAX(created_at) FROM spend_ledger NOT INDEXED WHERE rowid > ?1";
+
+/// The earliest and latest stamp of the ledger rows after `rowid`.
+pub fn stamps_after(conn: &Connection, rowid: i64) -> Result<Option<(String, String)>> {
+    let (low, high): (Option<String>, Option<String>) =
+        conn.prepare_cached(STAMPS_SQL)?.query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(low.zip(high))
 }
 
 pub fn delete_balance(conn: &Connection, provider: &str) -> Result<()> {
