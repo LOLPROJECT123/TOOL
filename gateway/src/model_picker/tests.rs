@@ -1357,10 +1357,13 @@ async fn use_and_pin_ask_what_the_send_path_asks() {
 #[derive(Default)]
 struct Fake {
     loaded: Vec<String>,
+    /// Keeps the next `/api/show` waiting until it is told.
+    hold_show: Option<Arc<tokio::sync::Notify>>,
     /// Every request: its first line and body.
     requests: Vec<String>,
     /// `ok`, `ignore` (accepts, loads nothing), `silent` (never answers a
-    /// load) or `refuse`.
+    /// load), `refuse`, `refusepath` (refuses, quoting a path) or `nops`
+    /// (`/api/ps` fails).
     mode: &'static str,
     /// `/api/show` says "runs elsewhere" after this many calls.
     local_shows: Option<usize>,
@@ -1405,6 +1408,11 @@ async fn loader(mode: &'static str) -> (Engines, Arc<Mutex<Fake>>) {
                         break text;
                     }
                 };
+                let held = if text.starts_with("POST /api/show") { fake.lock().unwrap().hold_show.take() } else { None };
+                if let Some(held) = held {
+                    fake.lock().unwrap().shows += 1;
+                    held.notified().await;
+                }
                 let answer = answer(&fake, &text);
                 let Some((status, body)) = answer else {
                     // Silent: hold the connection until the caller gives up.
@@ -1439,7 +1447,7 @@ fn answer(fake: &Mutex<Fake>, request: &str) -> Option<(&'static str, String)> {
         }
         ok(json!({"model_info":{"llama.block_count":1,"llama.attention.head_count":1,"llama.embedding_length":8,
                   "llama.context_length":4096},"capabilities":["completion"]}))
-    } else if request.starts_with("GET /api/ps") {
+    } else if request.starts_with("GET /api/ps") && f.mode != "nops" {
         let models: Vec<_> = f
             .loaded
             .iter()
@@ -1452,6 +1460,7 @@ fn answer(fake: &Mutex<Fake>, request: &str) -> Option<(&'static str, String)> {
         let unload = v["keep_alive"] == json!(0);
         match f.mode {
             "silent" if !unload => None,
+            "refusepath" => Some(("500 Internal Server Error", json!({"error": "open /home/someone/models/blob: denied"}).to_string())),
             "refuse" => Some(("500 Internal Server Error", json!({"error": "out of memory"}).to_string())),
             "ignore" => ok(json!({"model": model, "done": true})),
             _ => {
@@ -1594,7 +1603,7 @@ async fn a_silent_engine_delays_nothing_and_a_load_can_be_cancelled() {
     let limited = Loads::new(engines, LoadConfig { load_limit: std::time::Duration::from_millis(100), ..quick() });
     assert_eq!(ollama(&s, &limited, "load", json!({})).await.0, StatusCode::ACCEPTED);
     let v = settled(&s, &limited, "ollama").await;
-    assert_eq!(v["ollama"]["last"]["result"], "not_loaded", "{v}");
+    assert_eq!(v["ollama"]["last"]["result"], "timed_out", "{v}");
     assert!(v["ollama"]["last"]["message"].as_str().unwrap().contains("may still be loading"), "{v}");
 }
 
@@ -1793,8 +1802,17 @@ async fn the_warm_pool_routes_load_nothing_for_others_or_when_off() {
     assert!(s.warm_pool.list().is_empty());
 }
 
-#[tokio::test]
-async fn the_picker_starts_and_stops_the_llama_server_through_the_engine_host() {
+struct Llama {
+    dir: tempfile::TempDir,
+    s: AppState,
+    loads: Loads,
+    host: crate::engine_host::Host,
+    one: std::path::PathBuf,
+    two: std::path::PathBuf,
+}
+
+/// Two model files and a stand-in llama-server; `record_two` records the second.
+fn llama(record_two: bool) -> Llama {
     use crate::engine_host::{Host, HostConfig};
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
@@ -1812,7 +1830,9 @@ async fn the_picker_starts_and_stops_the_llama_server_through_the_engine_host() 
     std::fs::create_dir_all(&data).unwrap();
     let s = state(&data, discovery(&[&one, &two], &[]));
     crate::model_integrity::observe(&s.db, &one).unwrap();
-    crate::model_integrity::observe(&s.db, &two).unwrap();
+    if record_two {
+        crate::model_integrity::observe(&s.db, &two).unwrap();
+    }
     let host = Host::new(HostConfig {
         search_dirs: Some(vec![bin.clone()]),
         start_deadline: PATIENT,
@@ -1821,25 +1841,158 @@ async fn the_picker_starts_and_stops_the_llama_server_through_the_engine_host() 
         ..Default::default()
     });
     let loads = Loads::new(Engines { host: Some(host.clone()), ..closed() }, quick());
-    let ready = |name: &'static str| {
-        let (s, loads) = (s.clone(), loads.clone());
-        async move {
-            let until = std::time::Instant::now() + PATIENT;
-            loop {
-                let v = settled(&s, &loads, "llamacpp").await;
-                if v["llamacpp"]["server"]["state"] == "ready" && v["llamacpp"]["server"]["model"] == name {
-                    return v;
-                }
-                assert!(std::time::Instant::now() < until, "{v}");
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    Llama { dir, s, loads, host, one, two }
+}
+
+impl Llama {
+    async fn ready(&self, name: &str) {
+        let until = std::time::Instant::now() + PATIENT;
+        loop {
+            let v = settled(&self.s, &self.loads, "llamacpp").await;
+            if v["llamacpp"]["server"]["state"] == "ready" && v["llamacpp"]["server"]["model"] == name {
+                return;
             }
+            assert!(std::time::Instant::now() < until, "{v}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    };
-    let file = |p: &Path| json!({"provider": "llamacpp", "model_id": p.to_str().unwrap()});
+    }
+
+    /// Start the first file and wait until it serves.
+    async fn serving_one(record_two: bool) -> Llama {
+        let l = llama(record_two);
+        let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", file(&l.one)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+        l.ready("one-q4.gguf").await;
+        l
+    }
+
+    fn replace(&self) -> serde_json::Value {
+        let mut body = file(&self.two);
+        body["replace"] = json!(true);
+        body
+    }
+
+    /// The first server still serves.
+    fn still_one(&self) -> bool {
+        crate::engine_host::running(Some(&self.host)).is_some_and(|r| r.model_id == "one-q4.gguf")
+    }
+}
+
+fn file(p: &Path) -> serde_json::Value {
+    json!({"provider": "llamacpp", "model_id": p.to_str().unwrap()})
+}
+
+#[tokio::test]
+async fn a_reply_that_starts_during_the_checks_is_not_cut_off() {
+    let l = Llama::serving_one(true).await;
+    let (s, open) = (l.s.clone(), Arc::new(Mutex::new(None)));
+    let kept = open.clone();
+    *l.loads.before_stop.lock().unwrap() = Some(Box::new(move |_| {
+        *kept.lock().unwrap() = Some(reserve_for(&s, "llamacpp", "one-q4.gguf"));
+    }));
+    assert_eq!(via(&l.s, &l.loads, "POST", "/model-picker/load", l.replace()).await.0, StatusCode::ACCEPTED);
+    let v = settled(&l.s, &l.loads, "llamacpp").await;
+    assert!(l.still_one(), "{v}");
+    assert_eq!(v["llamacpp"]["last"]["result"], "not_loaded", "{v}");
+    assert!(v["llamacpp"]["last"]["message"].as_str().unwrap().contains("answering"), "{v}");
+    l.host.stop(&l.s.db, "owner").await;
+}
+
+#[tokio::test]
+async fn cancelling_a_replacement_leaves_the_old_server_running() {
+    let l = Llama::serving_one(true).await;
+    *l.loads.before_stop.lock().unwrap() = Some(Box::new(|asked| asked.store(true, std::sync::atomic::Ordering::SeqCst)));
+    assert_eq!(via(&l.s, &l.loads, "POST", "/model-picker/load", l.replace()).await.0, StatusCode::ACCEPTED);
+    let v = settled(&l.s, &l.loads, "llamacpp").await;
+    assert!(l.still_one(), "{v}");
+    assert_eq!(v["llamacpp"]["last"]["result"], "cancelled", "{v}");
+    assert!(v["llamacpp"]["last"]["message"].as_str().unwrap().contains("before anything was stopped"), "{v}");
+    l.host.stop(&l.s.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_replacement_that_cannot_start_stops_nothing() {
+    // The second file is not recorded.
+    let l = Llama::serving_one(false).await;
+    let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", l.replace()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    let mut wrong = l.replace();
+    crate::model_integrity::observe(&l.s.db, &l.two).unwrap();
+    wrong["program"] = json!(l.dir.path().join("not-a-server").to_str().unwrap());
+    let (status, v) = via(&l.s, &l.loads, "POST", "/model-picker/load", wrong).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    settled(&l.s, &l.loads, "llamacpp").await;
+    assert!(l.still_one());
+    l.host.stop(&l.s.db, "owner").await;
+}
+
+#[tokio::test]
+async fn an_engines_error_text_is_not_recorded() {
+    let (_d, s) = plain();
+    let (engines, _fake) = loader("refusepath").await;
+    let loads = Loads::new(engines, quick());
+    assert_eq!(ollama(&s, &loads, "load", json!({})).await.0, StatusCode::ACCEPTED);
+    let v = settled(&s, &loads, "ollama").await;
+    assert!(v["ollama"]["last"]["message"].as_str().unwrap().contains("/home/someone"), "{v}");
+    assert_eq!(load_rows(&s), ["tiny:1b"]);
+}
+
+#[tokio::test]
+async fn typing_loads_only_into_an_empty_engine() {
+    for (mode, resident, why) in [
+        ("ok", vec!["tiny:1b"], "It is already loaded."),
+        ("ok", vec!["other:1b"], "Another model is loaded."),
+        ("nops", vec![], "TOOL could not tell what Ollama has loaded."),
+    ] {
+        let (_d, s) = plain();
+        let (engines, fake) = loader(mode).await;
+        fake.lock().unwrap().loaded = resident.iter().map(|m| m.to_string()).collect();
+        let loads = Loads::new(engines, LoadConfig { cooldown: PATIENT * 60, ..quick() });
+        via(&s, &loads, "PUT", "/model-picker/predictive", json!({"on": true})).await;
+        assert_eq!(loads.predict(&s, "owner".into(), "ollama", "tiny:1b").await, Err(why));
+        // One question to the engine, and the next pause asks nothing.
+        for _ in 0..4 {
+            assert!(loads.predict(&s, "owner".into(), "ollama", "tiny:1b").await.is_err());
+        }
+        assert_eq!(fake.lock().unwrap().requests.len(), 1);
+        let (_, v) = via(&s, &loads, "GET", "/model-picker/loads", json!({})).await;
+        assert!(v["ollama"]["busy"].is_null(), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn while_typing_is_deciding_nothing_shows_and_the_owner_comes_first() {
+    let (_d, s) = plain();
+    let (engines, fake) = loader("ok").await;
+    let held = Arc::new(tokio::sync::Notify::new());
+    fake.lock().unwrap().hold_show = Some(held.clone());
+    let loads = Loads::new(engines, quick());
+    via(&s, &loads, "PUT", "/model-picker/predictive", json!({"on": true})).await;
+    let (l, st) = (loads.clone(), s.clone());
+    let typing = tokio::spawn(async move { l.predict(&st, "owner".into(), "ollama", "tiny:1b").await });
+    let until = std::time::Instant::now() + PATIENT;
+    while fake.lock().unwrap().shows == 0 {
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let (_, v) = via(&s, &loads, "GET", "/model-picker/loads", json!({})).await;
+    assert!(v["ollama"]["busy"].is_null(), "{v}");
+    let (status, v) = ollama(&s, &loads, "load", json!({"model_id": "other:1b"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    settled(&s, &loads, "ollama").await;
+    held.notify_one();
+    assert_eq!(typing.await.unwrap(), Err("You loaded or unloaded something meanwhile."));
+    assert_eq!(fake.lock().unwrap().generates().len(), 1);
+}
+
+#[tokio::test]
+async fn the_picker_starts_and_stops_the_llama_server_through_the_engine_host() {
+    let l = llama(true);
+    let (s, loads, host, one, two) = (l.s.clone(), l.loads.clone(), l.host.clone(), l.one.clone(), l.two.clone());
 
     let (status, v) = via(&s, &loads, "POST", "/model-picker/load", file(&one)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{v}");
-    ready("one-q4.gguf").await;
+    l.ready("one-q4.gguf").await;
 
     // Another model: the one that will stop is named, and nothing changes.
     let (status, v) = via(&s, &loads, "POST", "/model-picker/load", file(&two)).await;
@@ -1856,13 +2009,104 @@ async fn the_picker_starts_and_stops_the_llama_server_through_the_engine_host() 
     drop(permit);
     let (status, v) = via(&s, &loads, "POST", "/model-picker/load", replace).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{v}");
-    ready("two-q4.gguf").await;
+    l.ready("two-q4.gguf").await;
 
     let stop = json!({"provider": "llamacpp", "model_id": "two-q4.gguf", "hosted": true});
     let (status, v) = via(&s, &loads, "POST", "/model-picker/unload", stop).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{v}");
     assert_eq!(host.status().await.state, crate::engine_host::Phase::Stopped);
-    // A path is recorded as its file name.
-    let audit = audit_text(&s);
-    assert!(audit.contains("one-q4.gguf") && !audit.contains("models\\\\\\\\one-q4") && !audit.contains("models/one-q4"), "{audit}");
+    // The ids were given as paths; the rows name the files only.
+    let models = load_rows(&s);
+    assert!(models.iter().any(|m| m == "one-q4.gguf") && models.iter().any(|m| m == "two-q4.gguf"), "{models:?}");
+    assert!(models.iter().all(|m| m == "one-q4.gguf" || m == "two-q4.gguf"), "{models:?}");
+    let folder = l.dir.path().file_name().unwrap().to_str().unwrap();
+    for r in serde_json::to_value(s.db.list_audit_log().unwrap()).unwrap().as_array().unwrap() {
+        if r["tool_name"] == "model_load" {
+            let text = format!("{} {}", r["command_or_args"], r["reason"]);
+            assert!(!text.contains(folder), "{text}");
+        }
+    }
+}
+
+/// The model of each audit row this module wrote, after checking that no text
+/// in the row holds a path.
+fn load_rows(s: &AppState) -> Vec<String> {
+    let rows = serde_json::to_value(s.db.list_audit_log().unwrap()).unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["tool_name"] == "model_load")
+        .map(|r| {
+            let what: serde_json::Value = serde_json::from_str(r["command_or_args"].as_str().unwrap()).unwrap();
+            let fields = r.as_object().unwrap().iter().filter(|(k, _)| !matches!(k.as_str(), "command_or_args" | "sandbox_mode"));
+            for text in fields.map(|f| f.1).chain(what.as_object().unwrap().values()).filter_map(|v| v.as_str()) {
+                assert!(!text.contains('/') && !text.contains('\\'), "{r}");
+            }
+            what["model"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_path_in_either_form_is_recorded_as_its_file_name() {
+    let (_d, s) = plain();
+    for id in [r"C:\Users\someone\models\m.gguf", "C:/Users/someone/models/m.gguf", "/home/someone/models/m.gguf", r"\\host\share\m.gguf"] {
+        super::load::audit(&s.db, "owner", "start", "llamacpp", id, "ok", "");
+    }
+    assert_eq!(load_rows(&s), ["m.gguf"; 4]);
+}
+
+#[tokio::test]
+async fn only_the_owners_call_loads_the_predicted_model() {
+    let (_d, s) = plain();
+    let (engines, fake) = loader("ok").await;
+    let loads = Loads::new(engines, quick());
+    via(&s, &loads, "PUT", "/model-picker/predictive", json!({"on": true})).await;
+    let agent = agent(&s);
+    for caller in [None, Some(agent)] {
+        assert_eq!(loads.predict_for(&s, caller, "ollama", "tiny:1b").await, Err("Only the owner can load a model."));
+    }
+    assert_eq!(fake.lock().unwrap().requests.len(), 0);
+    loads.predict_for(&s, Some(owner(&s)), "ollama", "tiny:1b").await.unwrap();
+    settled(&s, &loads, "ollama").await;
+    assert_eq!(fake.lock().unwrap().generates().len(), 1);
+}
+
+#[tokio::test]
+async fn the_warm_pool_routes_check_the_owner_themselves() {
+    let (_d, s) = plain();
+    let app = crate::api::warm_pool_routes().layer(Extension(agent(&s))).with_state(s.clone());
+    let call = |uri: &'static str, body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder().method("POST").uri(uri).header("content-type", "application/json");
+            let res = app.oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default())
+        }
+    };
+    let (status, v) = call("/warm-pool/preload", json!({"provider": "ollama", "model_id": "tiny:1b"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    let (status, v) = call("/router/predict", json!({"prompt": "hello"})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v["decision"].is_object() && v["preloaded"].is_null(), "{v}");
+}
+
+fn agent(s: &AppState) -> Principal {
+    let sid = session(s, "local_only");
+    let (_, token) = principal::issue_agent(
+        &s.db,
+        &IssueAgent {
+            agent_id: "a1".into(),
+            session_id: sid,
+            caps: vec![Cap::ToolsCall],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: None,
+        },
+    )
+    .unwrap();
+    principal::resolve(&s.db, ROOT, &token).unwrap()
 }

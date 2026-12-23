@@ -72,6 +72,8 @@ impl Default for LoadConfig {
 struct Cancel {
     asked: AtomicBool,
     wake: Notify,
+    /// The new llama.cpp server is being started: stopping it is this cancel.
+    started: AtomicBool,
 }
 
 struct Busy {
@@ -92,9 +94,17 @@ struct Last {
 struct Inner {
     busy: HashMap<&'static str, Busy>,
     last: HashMap<&'static str, Last>,
-    /// When typing last started a load, or the owner last unloaded.
+    /// When typing last looked at loading, or the owner last unloaded.
     held_since: Option<Instant>,
+    /// Typing is deciding whether to load. Not shown, and blocks no owner action.
+    deciding: bool,
+    /// Actions that have taken a slot, so typing sees that one happened.
+    actions: u64,
 }
+
+/// Runs between the checks and the stop of a replacement.
+#[cfg(test)]
+type Hook = Box<dyn FnOnce(&AtomicBool) + Send>;
 
 /// One action at a time per engine.
 #[derive(Clone)]
@@ -104,6 +114,8 @@ pub struct Loads {
     /// Reservations older than this gateway run are left from a stopped one.
     since: DateTime<Utc>,
     inner: Arc<Mutex<Inner>>,
+    #[cfg(test)]
+    pub(super) before_stop: Arc<Mutex<Option<Hook>>>,
 }
 
 /// An engine's one action slot, free again when dropped.
@@ -119,6 +131,15 @@ impl Drop for Slot {
     }
 }
 
+/// Typing's look, over when dropped.
+struct Deciding(Arc<Mutex<Inner>>);
+
+impl Drop for Deciding {
+    fn drop(&mut self) {
+        lock(&self.0).deciding = false;
+    }
+}
+
 fn lock(inner: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -130,7 +151,9 @@ pub fn global() -> &'static Loads {
 
 /// A model as audit rows and messages name it: a path is its file name.
 fn label(model_id: &str) -> String {
-    let path_like = std::path::Path::new(model_id).is_absolute() || model_id.starts_with(['/', '.']) || model_id.contains('\\');
+    // Either system's form, on either system.
+    let drive = model_id.get(1..3) == Some(":/");
+    let path_like = drive || std::path::Path::new(model_id).is_absolute() || model_id.starts_with(['/', '.']) || model_id.contains('\\');
     let name = if path_like { model_id.rsplit(['/', '\\']).next().unwrap_or(model_id) } else { model_id };
     name.chars().take(200).collect()
 }
@@ -139,7 +162,7 @@ fn short(text: &str) -> String {
     text.chars().take(MAX_REASON).collect()
 }
 
-fn audit(db: &Database, actor: &str, action: &str, engine: &str, model: &str, result: &str, reason: &str) {
+pub(super) fn audit(db: &Database, actor: &str, action: &str, engine: &str, model: &str, result: &str, reason: &str) {
     let what = json!({ "action": action, "engine": engine, "model": label(model) });
     if let Err(e) = db.record_audit("model_load", actor, "model_load", &what.to_string(), "n/a", None, Some(actor), result, reason) {
         tracing::warn!(error = %e, "could not write the model load audit row");
@@ -240,7 +263,14 @@ fn needs(what: &str, why: String, extra: Value) -> Response {
 
 impl Loads {
     pub fn new(engines: Engines, config: LoadConfig) -> Loads {
-        Loads { engines, config, since: Utc::now(), inner: Arc::default() }
+        Loads {
+            engines,
+            config,
+            since: Utc::now(),
+            inner: Arc::default(),
+            #[cfg(test)]
+            before_stop: Arc::default(),
+        }
     }
 
     fn slot(&self, engine: &'static str, model: &str, action: &'static str) -> Result<Slot, Response> {
@@ -250,19 +280,21 @@ impl Loads {
         }
         let cancel = Arc::new(Cancel::default());
         inner.busy.insert(engine, Busy { model: model.into(), action, cancel: cancel.clone() });
+        inner.actions += 1;
         Ok(Slot { inner: self.inner.clone(), engine, cancel })
     }
 
     fn finish(&self, slot: Slot, db: &Database, actor: &str, model: &str, action: &'static str, result: &'static str, message: String) {
-        audit(db, actor, action, slot.engine, model, result, &message);
+        // The message can quote an engine, and so a path: it is not recorded.
+        audit(db, actor, action, slot.engine, model, result, "");
         lock(&self.inner).last.insert(slot.engine, Last { model: model.into(), action, result, message });
     }
 
-    /// Is a local model with this name answering a request TOOL sent? Every
-    /// model call holds a spend reservation until its reply ends, fails or is
-    /// stopped. A reservation can be left behind by a gateway that ended, so an
-    /// old one only may be answering. Requests sent to an engine by other
-    /// programs are not seen.
+    /// Is a local model with this name answering a request TOOL sent? Chats
+    /// and other calls through the spend gate hold a reservation until the
+    /// reply ends, fails or is stopped. A reservation can be left behind by a
+    /// gateway that ended, so an old one only may be answering. Benchmarks and
+    /// other programs' requests are not seen.
     fn in_use(&self, db: &Database, model: &str) -> InUse {
         let rows: anyhow::Result<Vec<(String, String, String)>> = db.with_conn(|c| {
             let mut q = c.prepare("SELECT provider, model_id, created_at FROM spend_ledger WHERE status = 'reserved'")?;
@@ -519,43 +551,66 @@ impl Loads {
                 self.free_to_stop(&state.db, name, req.confirm_in_use)?;
             }
         }
-        let program = match req.program.clone() {
-            Some(p) => p,
-            None => {
-                let (host, db, data) = (host.clone(), state.db.clone(), state.config.data_dir.clone());
-                let mut found = match tokio::task::spawn_blocking(move || host.options(&db, &data)).await {
-                    Ok(Ok(o)) => o.programs,
-                    _ => return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not look for llama-server.")),
-                };
-                match found.len() {
-                    0 => return Err(refuse(StatusCode::CONFLICT, "No llama-server was found on this computer.")),
-                    1 => found.remove(0).path,
-                    _ => {
-                        let why = "Choose which llama-server to use.".to_string();
-                        return Err(needs("program", why, json!({ "programs": found })));
-                    }
-                }
+        // What engine_host would refuse is found out before anything is stopped.
+        let found = {
+            let (host, db, data) = (host.clone(), state.db.clone(), state.config.data_dir.clone());
+            match tokio::task::spawn_blocking(move || host.options(&db, &data)).await {
+                Ok(Ok(o)) => o,
+                _ => return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not look for llama-server.")),
             }
         };
+        if !found.models.iter().any(|m| m.id == model_file && m.usable) {
+            return Err(refuse(StatusCode::CONFLICT, "TOOL cannot start that file: it is not recorded or did not pass its checks."));
+        }
+        let mut programs = found.programs;
+        let program = match req.program.clone() {
+            Some(p) if programs.iter().any(|f| f.path == p) => p,
+            Some(_) => return Err(refuse(StatusCode::CONFLICT, "That is not one of the llama-server programs found on this computer.")),
+            None => match programs.len() {
+                0 => return Err(refuse(StatusCode::CONFLICT, "No llama-server was found on this computer.")),
+                1 => programs.remove(0).path,
+                _ => {
+                    let why = "Choose which llama-server to use.".to_string();
+                    return Err(needs("program", why, json!({ "programs": programs })));
+                }
+            },
+        };
+        let old = now.run.filter(|_| running).map(|r| r.model_name);
+        let confirmed = req.confirm_in_use;
         // The context the memory estimate was worked out for.
         let context = e.fit.sum.as_ref().and_then(|s| u32::try_from(s.context_tokens).ok()).filter(|c| *c >= 256);
         let start = StartRequest { program, model_id: model_file, context, ..Default::default() };
         let (loads, db, data, model) = (self.clone(), state.db.clone(), state.config.data_dir.clone(), e.model_id);
         tokio::spawn(async move {
             let cancel = slot.cancel.clone();
-            if running {
-                host.stop(&db, &actor).await;
+            #[cfg(test)]
+            if let Some(hook) = loads.before_stop.lock().unwrap().take() {
+                hook(&cancel.asked);
             }
+            let shown = old.clone().unwrap_or_else(|| "The other model".into());
+            // Nothing is awaited between these looks and the stop.
+            let answering = old.as_deref().is_some_and(|n| loads.free_to_stop(&db, n, confirmed).is_err());
             let (result, message) = if cancel.asked.load(Ordering::SeqCst) {
-                ("cancelled", "Cancelled before the server started.".to_string())
+                ("cancelled", "Cancelled before anything was stopped or started.".to_string())
+            } else if answering {
+                ("not_loaded", format!("Not started: {shown} is answering, or may be. It was left running."))
             } else {
-                match host.start(db.clone(), data, actor.clone(), start).await {
-                    Ok(()) if cancel.asked.load(Ordering::SeqCst) => {
-                        host.stop(&db, &actor).await;
-                        ("cancelled", "The server was stopped.".to_string())
+                if running {
+                    host.stop(&db, &actor).await;
+                }
+                let stopped = if running { format!(" {shown} was stopped.") } else { String::new() };
+                cancel.started.store(true, Ordering::SeqCst);
+                if cancel.asked.load(Ordering::SeqCst) {
+                    ("cancelled", format!("Cancelled: the new server was not started.{stopped}"))
+                } else {
+                    match host.start(db.clone(), data, actor.clone(), start).await {
+                        Ok(()) if cancel.asked.load(Ordering::SeqCst) => {
+                            host.stop(&db, &actor).await;
+                            ("cancelled", format!("The new server was stopped.{stopped}"))
+                        }
+                        Ok(()) => ("starting", "The server is starting.".to_string()),
+                        Err((_, why)) => ("not_loaded", format!("{}{stopped}", short(&why))),
                     }
-                    Ok(()) => ("starting", "The server is starting.".to_string()),
-                    Err((_, why)) => ("not_loaded", short(&why)),
                 }
             };
             loads.finish(slot, &db, &actor, &model, "start", result, message);
@@ -609,7 +664,10 @@ impl Loads {
                 }
                 let host = self.host();
                 let now = host.status().await;
-                let starting = now.state == Phase::Starting;
+                // While a replacement is still waiting, a server that is
+                // starting is the old one: it is left alone.
+                let ours = pending.as_ref().map_or(true, |p| p.1.started.load(Ordering::SeqCst));
+                let starting = now.state == Phase::Starting && ours;
                 if pending.is_none() && !starting {
                     return Err(nothing());
                 }
@@ -618,7 +676,7 @@ impl Loads {
                     host.stop(&state.db, actor).await;
                 }
                 audit(&state.db, actor, "cancel", LLAMACPP, &model, "ok", "");
-                Ok("The server was stopped.")
+                Ok(if starting { "The server was stopped." } else { "Cancel asked. The list shows what is running." })
             }
             _ => Err(nothing()),
         }
@@ -637,21 +695,53 @@ impl Loads {
         if self.ollama_root().is_err() {
             return Err(ONLY_HERE);
         }
-        let slot = self.slot(OLLAMA, model_id, "load").map_err(|_| "Another load or unload is in progress.")?;
-        if lock(&self.inner).held_since.is_some_and(|t| t.elapsed() < self.config.cooldown) {
-            return Err("A model was loaded or unloaded a moment ago.");
+        // A look counts for the cooldown, so typing asks the engine rarely.
+        let (_deciding, actions) = {
+            let mut inner = lock(&self.inner);
+            if inner.deciding || inner.busy.contains_key(OLLAMA) {
+                return Err("Another load or unload is in progress.");
+            }
+            if inner.held_since.is_some_and(|t| t.elapsed() < self.config.cooldown) {
+                return Err("A model was looked at, loaded or unloaded a moment ago.");
+            }
+            inner.held_since = Some(Instant::now());
+            inner.deciding = true;
+            (Deciding(self.inner.clone()), inner.actions)
+        };
+        // Ollama may remove another model to make room, so only into an empty one.
+        let asker = self.client(self.config.request_limit).map_err(|_| "The request could not be prepared.")?;
+        let listed = self.resident(&asker).await.ok_or("TOOL could not tell what Ollama has loaded.")?;
+        if listed.iter().any(|r| !same_model(&r.model, model_id)) {
+            return Err("Another model is loaded.");
+        }
+        if !listed.is_empty() {
+            return Err("It is already loaded.");
         }
         let req = LoadReq { provider: provider.into(), model_id: model_id.into(), ..Default::default() };
         let e = self.loadable(state, &req).await.map_err(|_| "That model cannot be loaded.")?;
-        if e.loaded.value != Some(false) {
-            return Err("It is already loaded, or that cannot be told.");
-        }
         if e.fit.badge != Badge::Fits {
             return Err("It may not fit in the memory free now.");
         }
         self.runs_here(&e.model_id).await.map_err(|_| "TOOL could not confirm that it runs on this computer.")?;
-        lock(&self.inner).held_since = Some(Instant::now());
+        // Busy only now that a request will be sent. An owner action wins.
+        if lock(&self.inner).actions != actions {
+            return Err("You loaded or unloaded something meanwhile.");
+        }
+        let slot = self.slot(OLLAMA, &e.model_id, "load").map_err(|_| "Another load or unload is in progress.")?;
         self.send_load(state, actor, slot, e.model_id, Keep::Default).map_err(|_| "The request could not be prepared.")
+    }
+
+    /// `predict` for a caller of a route others may call too: only the
+    /// owner's call loads anything.
+    pub async fn predict_for(
+        &self,
+        state: &AppState,
+        caller: Option<crate::principal::Principal>,
+        provider: &str,
+        model_id: &str,
+    ) -> Result<(), &'static str> {
+        let Some(owner) = caller.filter(|p| p.is_owner()) else { return Err("Only the owner can load a model.") };
+        self.predict(state, owner.label(), provider, model_id).await
     }
 
     /// What the engines report now, and what TOOL is doing.
@@ -693,7 +783,7 @@ fn loaded_result(sent: Sent, listed: Option<bool>, limit: Duration) -> (&'static
         (Sent::Refused(why), false) => ("not_loaded", format!("Ollama refused: {why}")),
         (Sent::Refused(why), true) => ("unknown", format!("Ollama lists it, but refused the request: {why}")),
         (Sent::TimedOut, false) => (
-            "not_loaded",
+            "timed_out",
             format!("Ollama had not loaded it within {} seconds. It may still be loading; refresh to see.", limit.as_secs()),
         ),
         (_, true) => ("unknown", "Ollama lists it, but did not say that loading finished.".into()),
@@ -751,6 +841,11 @@ pub(super) async fn cancel(
 #[derive(Debug, Deserialize)]
 pub(super) struct PredictiveReq {
     on: bool,
+}
+
+/// The switch alone, without asking any engine.
+pub(super) async fn read_predictive(_o: OwnerOnly, State(state): State<AppState>) -> Response {
+    Json(json!({ "predictive": predictive_on(&state) })).into_response()
 }
 
 pub(super) async fn set_predictive(OwnerOnly(p): OwnerOnly, State(state): State<AppState>, Json(req): Json<PredictiveReq>) -> Response {

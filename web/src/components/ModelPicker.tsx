@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { modelKey } from './EngineHostPanel';
 
 // Model picker (#117). Owner-only. Shows what the gateway reports about each
@@ -219,6 +219,47 @@ const ANSWER: Record<Exclude<Question['needs'], 'program'>, { label: string; fie
 };
 
 const LOADS_EVERY_MS = 3000;
+const SWITCH_EVERY_MS = 30000;
+
+// ---- Whether typing may load a model. Off until the gateway says otherwise. ----
+
+let typingLoads = false;
+const typingListeners = new Set<() => void>();
+let typingTimer: number | undefined;
+
+function setTypingLoads(on: boolean) {
+  if (on === typingLoads) return;
+  typingLoads = on;
+  typingListeners.forEach((tell) => tell());
+}
+
+async function readTypingLoads() {
+  try {
+    const res = await fetch('/api/model-picker/predictive', { signal: AbortSignal.timeout(10000) });
+    setTypingLoads(res.ok && (await res.json()).predictive === true);
+  } catch {
+    setTypingLoads(false);
+  }
+}
+
+// Read at the start, on return to the window and now and then; never on typing.
+function watchTypingLoads(tell: () => void) {
+  typingListeners.add(tell);
+  if (typingListeners.size === 1) {
+    void readTypingLoads();
+    window.addEventListener('focus', readTypingLoads);
+    typingTimer = window.setInterval(readTypingLoads, SWITCH_EVERY_MS);
+  }
+  return () => {
+    typingListeners.delete(tell);
+    if (typingListeners.size === 0) {
+      window.removeEventListener('focus', readTypingLoads);
+      window.clearInterval(typingTimer);
+    }
+  };
+}
+
+export const useTypingLoads = () => useSyncExternalStore(watchTypingLoads, () => typingLoads);
 
 const sameName = (a: string, b: string) => {
   const full = (s: string) => (s.split('/').pop()!.includes(':') ? s : `${s}:latest`).toLowerCase();
@@ -242,7 +283,9 @@ function useLoads() {
   const refresh = useCallback(async () => {
     try {
       const res = await fetch('/api/model-picker/loads', { signal: AbortSignal.timeout(10000) });
-      setView(res.ok ? await res.json() : null);
+      const next: LoadsView | null = res.ok ? await res.json() : null;
+      if (next) setTypingLoads(next.predictive);
+      setView(next);
     } catch {
       setView(null);
     }
@@ -286,10 +329,18 @@ type Loading = ReturnType<typeof useLoads>;
 
 function Asking({ loading }: { loading: Loading }) {
   const q = loading.question;
+  const box = useRef<HTMLDivElement>(null);
+  // The question can appear far from the button: go to it, and back after.
+  useEffect(() => {
+    if (!q) return;
+    const before = document.activeElement as HTMLElement | null;
+    box.current?.focus();
+    return () => before?.focus();
+  }, [q]);
   if (!q) return null;
   const go = (extra: Record<string, unknown>) => void loading.send(q.url, { ...q.body, ...extra });
   return (
-    <div role="alertdialog" aria-label="Please confirm" className="card">
+    <div ref={box} tabIndex={-1} role="alertdialog" aria-label="Please confirm" className="card">
       <p>{q.why}</p>
       {q.needs === 'program' ? (
         q.programs?.map((p) => (

@@ -327,7 +327,7 @@ pub fn build_auto_config_plan(
             wear_budget_gb_per_day: 40,
             warm_pool_size: 2,
             speculative_mode: "ngram-mod (acceptance-gated)".into(),
-            description: "Lowest latency: aggressive warm pool, Q4_K_M, predictive preload while typing.".into(),
+            description: "Aimed at low latency, with Q4_K_M quantisation.".into(),
         },
         PerformanceProfile {
             name: "Balanced".into(),
@@ -366,7 +366,7 @@ pub fn build_auto_config_plan(
             wear_budget_gb_per_day: 5,
             warm_pool_size: 0,
             speculative_mode: "off".into(),
-            description: "Battery & thermal friendly: minimal warm pool, smaller model, zero swap thrash.".into(),
+            description: "For battery and heat: a smaller model.".into(),
         },
     ];
 

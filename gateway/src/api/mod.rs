@@ -862,6 +862,15 @@ async fn validate_spec_pair_handler(Json(req): Json<ValidateSpecPairReq>) -> imp
         .into_response()
 }
 
+/// The two routes that may load a model, without the gateway's allowlist in
+/// front of them, so a test can check their own owner checks.
+#[cfg(test)]
+pub(crate) fn warm_pool_routes() -> Router<AppState> {
+    Router::new()
+        .route("/warm-pool/preload", post(preload_model))
+        .route("/router/predict", post(router_predict_and_preload))
+}
+
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.warm_pool.list())
 }
@@ -2102,11 +2111,10 @@ async fn router_predict_and_preload(
     // Only the owner's call may load the predicted model, and only if they
     // turned loading while typing on.
     let mut preloaded = None;
-    if let Some(axum::Extension(p)) = principal.filter(|p| p.0.is_owner()) {
-        let (provider, model) = (&decision.chosen_provider, &decision.chosen_model);
-        if crate::model_picker::load::global().predict(&state, p.label(), provider, model).await.is_ok() {
-            preloaded = Some(serde_json::json!({ "provider": provider, "model_id": model, "state": "loading" }));
-        }
+    let (provider, model) = (&decision.chosen_provider, &decision.chosen_model);
+    let caller = principal.map(|p| p.0);
+    if crate::model_picker::load::global().predict_for(&state, caller, provider, model).await.is_ok() {
+        preloaded = Some(serde_json::json!({ "provider": provider, "model_id": model, "state": "loading" }));
     }
     Json(serde_json::json!({
         "decision": decision,

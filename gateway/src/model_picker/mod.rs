@@ -57,7 +57,7 @@ fn router(loads: load::Loads) -> Router<AppState> {
         .route("/model-picker/load", post(load::load))
         .route("/model-picker/unload", post(load::unload))
         .route("/model-picker/cancel", post(load::cancel))
-        .route("/model-picker/predictive", put(load::set_predictive))
+        .route("/model-picker/predictive", get(load::read_predictive).put(load::set_predictive))
         .layer(Extension(engines))
         .layer(Extension(loads))
 }

@@ -79,17 +79,20 @@ Before loading, the estimate is shown against free memory. A model marked "too
 large" needs a second confirmation. TOOL never unloads a model on its own to
 make room. It does not unload a model that is answering in TOOL. A request
 record that was never marked finished (for example after the gateway ended)
-shows as "may still be answering", and you decide.
+shows as "may still be answering", and you decide. Benchmarks and requests from
+other programs are not seen.
 
 One load or unload runs at a time per engine. A load has a time limit of 5
 minutes (llama.cpp: the server's own limit). Cancel closes TOOL's request to
 Ollama, which may still finish loading; for llama.cpp it stops the server.
 
 **Load while I type** is off by default. When on, typing in a chat with an
-Ollama model loads it, only if it is installed here, is not loaded, is estimated
-to fit, and no check of it failed. TOOL records no file check for Ollama's own
+Ollama model loads it, only if it is installed here, Ollama lists no loaded
+model, it is estimated to fit, and no check of it failed. With the switch off,
+typing sends nothing. TOOL records no file check for Ollama's own
 copies, so these show as "not checked by TOOL". At most one such load runs, with
-a minute between loads, also after you unload something.
+a minute between looks, also after you unload something. Your own actions come
+first.
 
 Loading, unloading and these settings are for the owner only, and each is
 written to the audit log with the model (a file path as its file name).
