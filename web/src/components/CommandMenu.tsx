@@ -12,6 +12,8 @@ interface Command {
   takes_args: boolean;
   available: boolean;
   reason: string | null;
+  /** One of the owner's own commands. */
+  yours?: boolean;
 }
 
 interface Skill {
@@ -50,6 +52,18 @@ interface Options {
   send: (text?: string) => void;
   actions: SlashActions;
 }
+
+/** One of the owner's own commands, listed after the built-in ones. */
+const ownCommand = (o: { name: string; help: string }): Command => ({
+  name: o.name,
+  help: o.help || 'Your saved text',
+  aliases: [],
+  group: 'Yours',
+  takes_args: true,
+  available: true,
+  reason: null,
+  yours: true,
+});
 
 /** The command word being typed, or null when the text isn't one. */
 const typedWord = (text: string) => /^\/([^\s/\\]*)$/.exec(text)?.[1]?.toLowerCase() ?? null;
@@ -92,11 +106,14 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
   const [skills, setSkills] = useState<Skill[]>([]);
   const [picked, setPicked] = useState<{ word: string; label: string } | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ for: string; message: string } | null>(null);
+  // `undo` is the typed command a filled-in text replaced.
+  const [notice, setNotice] = useState<{ for: string; message: string; undo?: string } | null>(null);
   const busy = useRef(false);
   const textRef = useRef(text);
   useEffect(() => {
     textRef.current = text;
+    // Once the filled-in text is edited or sent, there is nothing to undo.
+    setNotice((n) => (n?.undo !== undefined && n.for !== text ? null : n));
   }, [text]);
 
   const word = typedWord(text);
@@ -110,7 +127,8 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
         if (!res.ok) throw new Error(String(res.status));
         const data = await res.json();
         if (stale) return;
-        setCommands(data.commands ?? []);
+        setCommands([...(data.commands ?? []), ...(data.own ?? []).map(ownCommand)]);
+        if (data.own_error) setNotice({ for: textRef.current, message: data.own_error });
         setSkills(data.skills ?? []);
       })
       .catch(() => {
@@ -172,6 +190,12 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
     else run(entry.command.name, '');
   };
 
+  const undoFill = (typed: string) => {
+    setNotice(null);
+    setText(typed);
+    document.getElementById('chat-composer')?.focus();
+  };
+
   const submit = async () => {
     if (!text.trim().startsWith('/')) {
       send();
@@ -195,6 +219,21 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
         if (running) return;
         setText('');
         send(data.text);
+      } else if (data.kind === 'own') {
+        if (!data.available) {
+          fail(data.reason ?? 'Not available right now.');
+          return;
+        }
+        // Only into the box: the owner reads it and sends it.
+        const missing = data.missing?.length ? ` No words for ${data.missing.join(', ')}, so left empty.` : '';
+        const added = data.added ? ` Added at the end: ${data.added}` : '';
+        setNotice({
+          for: data.text,
+          message: `Filled in your command /${data.name}. Nothing is sent yet.${missing}${added}`,
+          undo: asked,
+        });
+        textRef.current = data.text;
+        setText(data.text);
       } else if (data.kind === 'command') {
         if (data.available) run(data.name, data.args ?? '');
         else fail(data.reason ?? 'Not available right now.');
@@ -211,6 +250,11 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
   /** True when the key belongs to the menu (or to text being composed). */
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return true;
+    if (notice?.undo !== undefined && notice.for === text && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'z') {
+      e.preventDefault();
+      undoFill(notice.undo);
+      return true;
+    }
     if (!open) return false;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
@@ -291,6 +335,7 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
                 }}
               >
                 <strong>{label}</strong>
+                {entry.kind === 'command' && entry.command.yours && <span> (yours)</span>}
                 {aliases && <span className="mono"> {aliases}</span>}
                 <span> — {item.help}</span>
                 {entry.kind === 'skill' && entry.skill.on && <span> (on)</span>}
@@ -301,7 +346,16 @@ export function useSlashCommands({ text, setText, sessionId, running, send, acti
         </ul>
       )}
       <div role="status" aria-live="polite" style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-        {notice && notice.for === text ? <div style={{ marginBottom: 8 }}>{notice.message}</div> : null}
+        {notice && notice.for === text ? (
+          <div style={{ marginBottom: 8, overflowWrap: 'anywhere' }}>
+            {notice.message}
+            {notice.undo !== undefined && (
+              <button type="button" className="btn sm" style={{ marginLeft: 8 }} onClick={() => undoFill(notice.undo!)}>
+                Undo
+              </button>
+            )}
+          </div>
+        ) : null}
       </div>
     </>
   );

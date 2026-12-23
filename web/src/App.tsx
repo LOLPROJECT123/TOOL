@@ -32,6 +32,7 @@ import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, 
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import { useSlashCommands } from './components/CommandMenu';
+import { OwnCommandsCard } from './components/OwnCommandsCard';
 import { BtwPanel } from './components/BtwPanel';
 import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
 import {
@@ -632,6 +633,22 @@ export default function App() {
     }
   };
 
+  /**
+   * Whether the gateway saved `text` as a message after event `after`, read
+   * from the chat itself. Null when the chat cannot be read.
+   */
+  const wasSaved = async (sid: string, text: string, after: number): Promise<boolean | null> => {
+    try {
+      const res = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
+      const list: EventRecord[] | null = res.ok ? await res.json() : null;
+      if (!Array.isArray(list)) return null;
+      if (sid === activeSessionRef.current) setEvents(list);
+      return list.some((e) => e.seq > after && e.actor_kind === 'user' && e.payload?.text === text);
+    } catch {
+      return null;
+    }
+  };
+
   // `typed` is what the composer held, when the words came from it.
   const sendMessage = async (
     overrideText?: string,
@@ -643,20 +660,25 @@ export default function App() {
     // Words that were not taken go back before anything typed since, once.
     const putBack = (words: string) =>
       setPrompt((draft) => (draft && draft !== words ? `${words}\n\n${draft}` : words));
+    // Slash input has already cleared the box, so words not sent go back.
+    const giveBack = () => {
+      if (overrideText !== undefined && typed !== undefined) putBack(typed);
+    };
     // A second Enter must not take the same draft again.
     if (typed !== undefined && takingDraft.current) {
-      // Slash input has already cleared the box.
-      if (overrideText !== undefined) putBack(typed);
+      giveBack();
       return;
     }
     if (sending) {
       // A typed message waits its turn; the other buttons do nothing meanwhile.
       if (overrideText === undefined) void queueDraft('queue');
+      else giveBack();
       return;
     }
     // With no chat yet there is no pin: check before making one.
     if (!activeSessionId && selection.problem) {
       setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
+      giveBack();
       return;
     }
     setChatError(null);
@@ -668,19 +690,39 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqStart = performance.now();
+    // Set once the words are on their way to the gateway.
+    let posted = false;
     try {
       const sid = await ensureSession();
       runSessionRef.current = sid;
       const target = await modelForSend(sid);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        giveBack();
+        return;
+      }
       if ('error' in target) {
         setChatError(target.error);
         setStreamingText(null);
+        giveBack();
         return;
       }
       if (!overrideText) setPrompt('');
       // The draft is taken (slash input cleared the box already).
       if (takingDraft.current === mine) takingDraft.current = null;
+      const lastSeq = events.reduce((n, e) => (e.session_id === sid ? Math.max(n, e.seq) : n), 0);
+      // After a failure the words go back only if the gateway did not save
+      // them, so they are never there twice.
+      const failed = async (why: string, notSaved: boolean) => {
+        const saved = notSaved ? false : await wasSaved(sid, text, lastSeq);
+        if (saved === false && typed !== undefined) putBack(typed);
+        setChatError(
+          saved === null && typed !== undefined
+            ? `${why} Could not check whether your message was saved, so it was not put back. Your message: ${typed}`
+            : why,
+        );
+        setStreamingText(null);
+      };
+      posted = true;
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -693,7 +735,11 @@ export default function App() {
           privacy_class: privacyClass,
           explanation_level: overrideLevel ?? explanationLevel,
         }),
+      }).catch(async (err: Error) => {
+        if (err.name !== 'AbortError') await failed(err.message || 'Failed to send message', false);
+        return null;
       });
+      if (!res) return;
       if (!res.ok || !res.body) {
         const errData = await res.json().catch(() => ({}));
         // Another reply got there first: keep the words by queueing them.
@@ -705,8 +751,10 @@ export default function App() {
           setStreamingText(null);
           return;
         }
-        setChatError(errData.error || `Failed to stream message (${res.status})`);
-        setStreamingText(null);
+        // A 4xx is refused before the message is stored, except a spend
+        // refusal (402). Anything else may have been stored first.
+        const refused = res.status >= 400 && res.status < 500 && res.status !== 402;
+        await failed(errData.error || `Failed to stream message (${res.status})`, refused);
         return;
       }
 
@@ -720,6 +768,7 @@ export default function App() {
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
         setChatError((err as Error)?.message || 'Failed to send message');
+        if (!posted) giveBack();
       }
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
@@ -1785,6 +1834,7 @@ export default function App() {
           <div className="content-scroll"><div className="container-narrow">
             <section className="summary-banner"><div><h2>Settings</h2><p>Plain controls for privacy, explanations, speed and appearance. Everything runs locally by default; paid models are optional.</p></div></section>
             <VoiceSettingsPanel />
+            <OwnCommandsCard />
             <div className="card"><div className="kv-list">
               <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
               <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
