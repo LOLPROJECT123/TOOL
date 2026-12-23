@@ -190,7 +190,9 @@ pub(crate) fn covers(pattern: &str, model: &str) -> bool {
 }
 
 /// Pick the row for `model`: an exact row first, else the longest prefix
-/// row that covers it. Missing, not yet effective, expired or not a valid
+/// row that covers it. A longer row that the name begins with but that does not
+/// cover it is another version's, so a shorter row does not price the name,
+/// unless it is that shorter row's own model with a date or version. Missing, not yet effective, expired or not a valid
 /// price: refused.
 pub fn lookup(
     conn: &Connection,
@@ -214,9 +216,13 @@ pub fn lookup(
                 COLS
             ))?;
             let rows = stmt.query_map(params![provider], row_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
+            let begun: Vec<PriceRow> = rows.into_iter().filter(|r| norm.starts_with(&r.model_pattern)).collect();
+            let longest = begun.iter().map(|r| r.model_pattern.len()).max();
+            begun
+                .into_iter()
                 .filter(|r| covers(&r.model_pattern, model))
                 .max_by_key(|r| r.model_pattern.len())
+                .filter(|r| Some(r.model_pattern.len()) == longest || super::names_model(model, &r.model_pattern))
         }
     };
     let missing = || SpendError::NoPrice { provider: provider.into(), model: model.into(), local_label_host: None };

@@ -817,11 +817,13 @@ fn a_local_engine_name_whose_cap_the_owner_set_is_on_the_budgets_page() {
     let (_d, db) = db();
     prices::upsert(&db, price("openai", "m-listed", 1.0, 1.0)).unwrap();
     settled(&db, "openai", "m-listed", None, GenerationMetrics { input_tokens: 1, usage_reported: true, ..Default::default() });
-    let set = ["HARNESS_BUDGET_CAP_VLLM", "HARNESS_BUDGET_CAP_OPENAI", "HARNESS_BUDGET_CAP_TYPO", "PATH"];
+    let set = ["HARNESS_BUDGET_CAP_VLLM", "HARNESS_BUDGET_CAP_OPENAI", "HARNESS_BUDGET_CAP_TYPO", "harness_budget_cap_ollama", "PATH"];
     let now = listed_providers(&db, set.into_iter().map(Into::into));
     // Once each: the fixed twelve, then the engine.
     assert_eq!(now[..PAID_PROVIDERS.len()], *PAID_PROVIDERS);
-    assert_eq!(now[PAID_PROVIDERS.len()..], ["vllm"]);
+    // Windows reads the lower-case name too.
+    let engines: &[&str] = if cfg!(windows) { &["ollama", "vllm"] } else { &["vllm"] };
+    assert_eq!(now[PAID_PROVIDERS.len()..], *engines);
 }
 
 #[test]
@@ -976,4 +978,108 @@ fn a_call_settles_on_the_price_it_was_reserved_at() {
     prices::upsert(&db, price("openai", "m-held", 0.0, 1.0)).unwrap();
     let mut m = GenerationMetrics { output_tokens: 1_000, usage_reported: true, model_answered: Some("m-held".into()), ..Default::default() };
     assert!((p.settle(&mut m) - 0.1).abs() < 1e-12);
+}
+
+fn prefix_rows(db: &Database, rows: &[(&str, f64)]) {
+    for (pattern, output) in rows {
+        let row = prices::PriceRow { match_kind: "prefix".into(), ..price("openai_compat", pattern, 0.0, *output) };
+        prices::upsert(db, row).unwrap();
+    }
+}
+
+#[test]
+fn another_versions_name_is_not_priced_by_a_shorter_row() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("acme", 1.0), ("acme-2", 100.0), ("llama", 1.0), ("llama-3", 2.0), ("llama-3.2", 3.0)]);
+    for (model, row) in [
+        ("acme", Some("acme")),
+        ("acme-mini", Some("acme")),
+        ("acme-20260101", Some("acme")),
+        ("acme-2", Some("acme-2")),
+        ("acme-2-mini", Some("acme-2")),
+        ("acme-2.1", None),
+        ("acme-20", None),
+        ("llama-guard", Some("llama")),
+        ("llama-3", Some("llama-3")),
+        ("llama-3:8b", Some("llama-3")),
+        ("llama-3.2", Some("llama-3-2")),
+        ("llama-3.2:1b", Some("llama-3-2")),
+        ("llama-3.1", None),
+        ("llama-3.25", None),
+        ("llama-31", None),
+    ] {
+        assert_eq!(pattern_of(&db, "openai_compat", model).as_deref(), row, "{model}");
+    }
+    let run = Run::start("owner", limits(5.0, 8));
+    let refused = reserve_ask(&db, &run, &ask("openai_compat", "acme-2.1", 10), cap(5.0)).unwrap_err();
+    let text = refused.to_string();
+    assert_eq!(refused.code(), "no_price");
+    for part in ["acme-2.1", "PUT /api/spend/prices", "ends in \"-\""] {
+        assert!(text.contains(part), "{text}");
+    }
+    let far = Some("http://engine.example.com/v1");
+    let ask = Ask { endpoint: far, ..ask("ollama", "acme-2.1", 10) };
+    let text = reserve_ask(&db, &run, &ask, cap(5.0)).unwrap_err().to_string();
+    assert!(text.contains("local engine") && text.contains("PUT /api/spend/prices"), "{text}");
+}
+
+#[test]
+fn an_answer_from_another_version_stays_unconfirmed() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("acme-4", 10_000.0), ("acme-5", 10_000.0), ("acme-5.1", 1.0)]);
+    let settle = |asked: &str, answered: &str| {
+        let run = Run::start("owner", limits(50.0, 8));
+        let p = reserve_ask(&db, &run, &ask("openai_compat", asked, 1_000), cap(50.0)).unwrap();
+        p.mark_sent();
+        let mut m = GenerationMetrics { output_tokens: 1, usage_reported: true, model_answered: Some(answered.into()), ..Default::default() };
+        p.settle(&mut m);
+        let row: (String, f64) = db
+            .with_conn(|c| Ok(c.query_row("SELECT status, reserved_usd FROM spend_ledger ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?))
+            .unwrap();
+        (row.0, row.1, m.cost_source)
+    };
+    for answered in ["acme-4.1", "acme-40"] {
+        assert_eq!(settle("acme-4", answered), ("unconfirmed".into(), 10.0, "price_row_other_model_unconfirmed".into()), "{answered}");
+    }
+    // A date, or a version with a row of its own, is known.
+    assert_eq!(settle("acme-4", "acme-4-20260101").0, "settled");
+    assert_eq!(settle("acme-5", "acme-5.1"), ("settled".into(), 10.0, "price_row_answering_model".into()));
+    // An unrelated name keeps the reserved row's price.
+    assert_eq!(settle("acme-4", "other-model").0, "settled");
+}
+
+#[test]
+fn an_answering_models_price_is_not_the_providers_bill() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-asked", 1.0, 1.0)).unwrap();
+    prices::upsert(&db, price("openai", "m-answered", 2.0, 2.0)).unwrap();
+    let m = GenerationMetrics { input_tokens: 10, output_tokens: 10, usage_reported: true, model_answered: Some("m-answered".into()), ..Default::default() };
+    settled(&db, "openai", "m-asked", None, m);
+    assert_eq!(billed_column(&db), [Some(0)]);
+}
+
+#[test]
+fn several_starts_at_once_add_the_ledger_column() {
+    for round in 0..10 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = Database::open(&path).unwrap();
+        db.with_conn(|c| Ok(c.execute_batch("ALTER TABLE spend_ledger DROP COLUMN billed_by_provider")?)).unwrap();
+        drop(db);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let opens: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        let c = Connection::open(&path).unwrap();
+                        start.wait();
+                        migrate(&c).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for open in opens {
+                assert_eq!(open.join().unwrap(), Ok(()), "round {round}");
+            }
+        });
+    }
 }

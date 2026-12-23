@@ -52,6 +52,9 @@ pub enum SpendError {
     Db(String),
 }
 
+/// How to add a missing price row. Settings only lists the rows.
+const ADD_A_PRICE: &str = "To add a price row, send it to PUT /api/spend/prices (Settings only lists the rows). A row for several versions of a model has match_kind \"prefix\" and a model_pattern that ends in \"-\".";
+
 impl std::fmt::Display for SpendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -80,16 +83,17 @@ impl std::fmt::Display for SpendError {
             }
             SpendError::NoPrice { provider, model, local_label_host: Some(host) } => write!(
                 f,
-                "'{}' is a local engine, but its address {} is not recognised as this computer or your local network, so it counts as a paid service. No price is on file for {} / {}, so nothing was sent. Plain names like 'ollama', 'host.docker.internal' or Tailscale names are not recognised; use localhost, a .local name, or the machine's IP address on your network.",
+                "'{}' is a local engine, but its address {} is not recognised as this computer or your local network, so it counts as a paid service. No price is on file for {} / {}, so nothing was sent. Plain names like 'ollama', 'host.docker.internal' or Tailscale names are not recognised; use localhost, a .local name, or the machine's IP address on your network. {}",
                 provider,
                 host.as_deref().map(|h| format!("'{}'", h)).unwrap_or_else(|| "(not shown)".into()),
                 provider,
-                model
+                model,
+                ADD_A_PRICE
             ),
             SpendError::NoPrice { provider, model, local_label_host: None } => write!(
                 f,
-                "No price is on file for {} / {}, so the cost cannot be capped. Add a price row in Settings, or use a local model.",
-                provider, model
+                "No price is on file for {} / {}, so the cost cannot be capped and nothing was sent. {} Or use a local model.",
+                provider, model, ADD_A_PRICE
             ),
             SpendError::PriceExpired { provider, model, expired_on } => write!(
                 f,
@@ -578,16 +582,24 @@ impl Permit {
         if name == prices::normalize(&self.model) {
             return None;
         }
-        let row = db
-            .with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now()))
-            .ok()?
-            .ok()?;
+        let asked = prices::normalize(&self.model);
+        let row = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())).ok().and_then(Result::ok);
+        // A name that begins with the reserved row's pattern and is not covered
+        // by it is another version. Without a row of its own it is priced on the
+        // reserved row, unconfirmed.
+        let dated = dated_form(&name, &asked) || dated_form(&asked, &name);
+        if let Some(held) = &self.price {
+            let another = name.starts_with(&held.model_pattern) && !prices::covers(&held.model_pattern, answered);
+            if another && !dated && !row.as_ref().is_some_and(|r| names_model(answered, &r.model_pattern)) {
+                return Some((held.clone(), false));
+            }
+        }
+        let row = row?;
         // A dated name of the asked model, or of the reserved row (an owner's
         // exact price), stays on the reserved row unless a longer row is that
         // model's own. The built-in rows are often shorter than a model name,
         // and a date can begin like a longer row (`claude-fable-5-2025…`
         // starts with `claude-fable-5-2`).
-        let asked = prices::normalize(&self.model);
         let same = |p: &str| dated_form(&name, &asked) || dated_form(&asked, &name) || names_model(answered, p);
         let reserved = self.price.as_ref().map(|p| p.model_pattern.as_str());
         let longer_own = |p: &str| row.model_pattern.len() > p.len() && names_model(answered, &row.model_pattern);
@@ -797,7 +809,10 @@ fn listed_providers(db: &Database, set_variables: impl Iterator<Item = std::ffi:
         // Unreadable: the fixed rows say so.
         .unwrap_or_default();
     others.extend(set_variables.filter_map(|name| {
-        let provider = name.to_str()?.strip_prefix("HARNESS_BUDGET_CAP_")?.to_ascii_lowercase();
+        let name = name.to_str()?;
+        // Windows reads a variable's name in any case.
+        let name = if cfg!(windows) { name.to_ascii_uppercase() } else { name.to_string() };
+        let provider = name.strip_prefix("HARNESS_BUDGET_CAP_")?.to_ascii_lowercase();
         crate::providers::is_local_engine(&provider).then_some(provider)
     }));
     others.retain(|p| !PAID_PROVIDERS.contains(&p.as_str()));
@@ -840,6 +855,25 @@ pub fn budget_rows(db: &Database) -> serde_json::Value {
     })
 }
 
+/// Add `billed_by_provider` once, also when several starts meet: looked for
+/// again under the write lock, and a column that is already there is done.
+fn add_billed_column(conn: &Connection) -> rusqlite::Result<()> {
+    let has = |c: &Connection| -> rusqlite::Result<bool> {
+        c.prepare("SELECT 1 FROM pragma_table_info('spend_ledger') WHERE name = 'billed_by_provider'")?.exists([])
+    };
+    if has(conn)? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has(&tx)? {
+        match tx.execute_batch("ALTER TABLE spend_ledger ADD COLUMN billed_by_provider INTEGER;") {
+            Err(e) if !e.to_string().contains("duplicate column name") => return Err(e),
+            _ => {}
+        }
+    }
+    tx.commit()
+}
+
 /// Called from `Database::migrate`, after `usage_ledger` exists.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     account_notes::migrate(conn)?;
@@ -866,9 +900,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     // 1: the amount is the provider's own bill; 0: priced from a price row;
     // NULL: not known.
-    if !conn.prepare("SELECT 1 FROM pragma_table_info('spend_ledger') WHERE name = 'billed_by_provider'")?.exists([])? {
-        conn.execute_batch("ALTER TABLE spend_ledger ADD COLUMN billed_by_provider INTEGER;")?;
-    }
+    add_billed_column(conn)?;
     // Once: carry spend recorded before this ledger existed (usage_ledger)
     // into it, so upgrading does not reset anyone's caps.
     let done: bool = conn
