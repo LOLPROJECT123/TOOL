@@ -69,7 +69,10 @@ A command is not started when:
   or out of the project);
 - something in a git folder has a permission of its own that lets sandboxed
   programs change it;
-- a git folder holds more than 20,000 files besides its objects;
+- a git folder holds more than 20,000 files besides its objects (Git LFS
+  objects do not count either);
+- your account may not change the permissions of a git folder, for example
+  because another user owns it;
 - a file TOOL has to read for this is not a plain file, or is over 1 MiB;
 - the workspace is itself a git folder, or holds TOOL's data folder;
 - the drive keeps no permissions (FAT, exFAT, some network shares);
@@ -77,6 +80,9 @@ A command is not started when:
   folder, or move generated files out of it.
 
 The message says which and why.
+
+If `core.hooksPath` names a folder in the workspace that does not exist, TOOL
+makes it, empty, so that a command cannot.
 
 `HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
 `CARGO_HUSKY_DONT_INSTALL_HOOKS=true` are set for sandboxed commands, unless

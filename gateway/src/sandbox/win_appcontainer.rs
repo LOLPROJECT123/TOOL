@@ -1286,10 +1286,14 @@ impl RunScope {
             // always verified by reading the tree, and anything left is
             // removed item by item.
             let dirs: Vec<PathBuf> = std::iter::once(self.ws.clone()).chain(self.extra.iter().cloned()).collect();
+            // A folder that could not be given back keeps its entries, or it
+            // could not be given back at the next start either.
+            let recorded = self.journal_dir().ok().map(|j| super::git_hooks_hold::recorded(&j));
+            let skip = |p: &Path| recorded.as_ref().is_some_and(|r| r(p));
             for dir in &dirs {
                 let fast = self.container.revoke_dir(dir);
-                if fast.is_err() || !self.container.items_with_sid(dir).is_empty() {
-                    if let Err(e) = self.container.remove_from_tree(dir) {
+                if fast.is_err() || !self.container.items_with_sid_except(dir, &skip).is_empty() {
+                    if let Err(e) = self.container.remove_from_tree_except(dir, &skip) {
                         errors.push(match fast {
                             Err(f) => format!("{} Tree cleanup: {}", f, e),
                             Ok(_) => e,
