@@ -213,3 +213,15 @@ export function privacyShortLabel(privacyClass: unknown): string {
       return 'Privacy unknown';
   }
 }
+
+/**
+ * The words under a reply that did not end by itself, the same as in the full
+ * layout. A copied reply says `cut_off` itself, another one in its metrics.
+ */
+export function replyMarks(payload: unknown): string[] {
+  if (!isRecord(payload)) return [];
+  const marks: string[] = [];
+  if (payload.stopped_early) marks.push('Stopped early · tokens and cost not reported');
+  if ((isRecord(payload.metrics) && payload.metrics.cut_off) || payload.cut_off) marks.push('Cut off · reached the length limit');
+  return marks;
+}
