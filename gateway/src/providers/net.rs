@@ -34,6 +34,20 @@ pub const MAX_BILLED_USD: f64 = 1_000_000.0;
 /// can only be this many.
 const MAX_LOOK_UPS: usize = 4;
 
+#[cfg(test)]
+thread_local! {
+    /// A smaller limit for one test's answers, so it reaches it with little data.
+    pub(crate) static TEST_ANSWER_BYTES: std::cell::Cell<usize> = std::cell::Cell::new(MAX_ANSWER_BYTES);
+}
+
+/// `MAX_ANSWER_BYTES`, unless a test set a smaller one.
+fn answer_limit() -> usize {
+    #[cfg(test)]
+    return TEST_ANSWER_BYTES.get();
+    #[cfg(not(test))]
+    MAX_ANSWER_BYTES
+}
+
 /// An answer that was longer than TOOL reads.
 fn too_long(provider: &str) -> anyhow::Error {
     anyhow!(
@@ -71,7 +85,7 @@ pub fn refuse_redirect(provider: &str, response: &reqwest::Response, api_key: &s
 /// or is not JSON reads as `null`, so the status is still reported.
 pub async fn read_json(provider: &str, mut response: reqwest::Response) -> Result<serde_json::Value> {
     let ok = response.status().is_success();
-    let limit = if ok { MAX_ANSWER_BYTES } else { MAX_ERROR_BYTES };
+    let limit = if ok { answer_limit() } else { MAX_ERROR_BYTES };
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
         if chunk.len() > limit - body.len() {

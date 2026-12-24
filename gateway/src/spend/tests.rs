@@ -1159,3 +1159,45 @@ fn a_longer_exact_row_also_stops_the_shorter_row() {
         assert_eq!(pattern_of(&db, "openai_compat", model).as_deref(), row, "{model}");
     }
 }
+
+#[test]
+fn an_exact_row_that_begins_an_answering_name_counts() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("cheap", 1.0)]);
+    for (model, per_m) in [("big-4", 100.0), ("m-4", 1.0), ("acme", 1.0), ("acme-2", 100.0)] {
+        prices::upsert(&db, price("openai_compat", model, 0.0, per_m)).unwrap();
+    }
+    for answered in ["big-4.1", "big-4-20260101"] {
+        assert_eq!(settle_answered(&db, "cheap", answered), ("unconfirmed".into(), 0.1), "{answered}");
+    }
+    // A date or a number after the reserved row's own name is that model.
+    for answered in ["m-4-001", "m-4-20260101", "m-4-latest"] {
+        assert_eq!(settle_answered(&db, "m-4", answered), ("settled".into(), 0.001), "{answered}");
+    }
+    for answered in ["m-4-mini", "m-4.001"] {
+        assert_eq!(settle_answered(&db, "m-4", answered), ("unconfirmed".into(), 0.001), "{answered}");
+    }
+    // Not when a longer row begins it.
+    assert_eq!(settle_answered(&db, "acme", "acme-200"), ("unconfirmed".into(), 0.1));
+}
+
+#[test]
+fn a_refusal_names_the_row_that_is_in_the_way() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("openai/", 1.0)]);
+    prices::upsert(&db, price("openai_compat", "openai/gpt-4o", 0.0, 2.0)).unwrap();
+    let refusal = |model: &str, endpoint: Option<&str>, provider: &str| {
+        let run = Run::start("owner", limits(5.0, 8));
+        let ask = Ask { endpoint, ..ask(provider, model, 10) };
+        reserve_ask(&db, &run, &ask, cap(5.0)).unwrap_err().to_string()
+    };
+    let text = refusal("openai/gpt-4o:free", None, "openai_compat");
+    assert!(text.contains("begins with the price row 'openai/gpt-4o'") && text.contains("the shorter row 'openai/'"), "{text}");
+    let row = prices::PriceRow { match_kind: "prefix".into(), ..price("ollama", "openai/", 1.0, 1.0) };
+    prices::upsert(&db, row).unwrap();
+    prices::upsert(&db, price("ollama", "openai/gpt-4o", 1.0, 1.0)).unwrap();
+    let text = refusal("openai/gpt-4o:free", Some("http://engine.example.com/v1"), "ollama");
+    assert!(text.contains("local engine") && text.contains("the price row 'openai/gpt-4o'"), "{text}");
+    let text = refusal("unknown", None, "openai_compat");
+    assert!(!text.contains("begins with"), "{text}");
+}

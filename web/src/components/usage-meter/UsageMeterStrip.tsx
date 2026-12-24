@@ -1,0 +1,241 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { GatewayProblem } from '../../mobile/shell/reach';
+import { fetchUsageMeter } from './api';
+import { ContextRing } from './ContextRing';
+import { compactSummary, UNAVAILABLE_MESSAGE } from './format';
+import type { UsageMeterResponse } from './types';
+import { UsageMeterDetails } from './UsageMeterDetails';
+import './usage-meter.css';
+
+export interface UsageMeterStripProps {
+  chatId: string | null;
+  selectedModel?: string;
+  selectedProvider?: string;
+  /** True while a reply is streaming; avoids firing requests when sending starts. */
+  sending?: boolean;
+  /** Change this value (e.g. when a reply finishes) to re-fetch fresh metrics. */
+  refreshKey?: number | string;
+  /** Override presentation mode. Defaults to 'popover' on >=768px and 'sheet' on mobile. */
+  mode?: 'sheet' | 'popover';
+}
+
+function usePreferredMode(override?: 'sheet' | 'popover'): 'sheet' | 'popover' {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 768px)').matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (override || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [override]);
+
+  if (override) return override;
+  return isDesktop ? 'popover' : 'sheet';
+}
+
+interface MeterSnapshot {
+  sid: string;
+  data: UsageMeterResponse | null;
+  error: string | null;
+  errorStatus: number | null;
+  loaded: boolean;
+}
+
+export function UsageMeterStrip({
+  chatId,
+  selectedModel,
+  selectedProvider,
+  sending = false,
+  refreshKey,
+  mode: modeOverride,
+}: UsageMeterStripProps) {
+  const [snapshot, setSnapshot] = useState<MeterSnapshot | null>(null);
+  const [forbidden, setForbidden] = useState(false);
+  const [open, setOpen] = useState(false);
+  const mode = usePreferredMode(modeOverride);
+
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const activeChatRef = useRef<string | null>(chatId);
+  const forbiddenRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const queuedSidRef = useRef<string | null>(null);
+  const dirtyWhileHiddenRef = useRef(false);
+  const prevSendingRef = useRef(sending);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    activeChatRef.current = chatId;
+  }, [chatId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const requestMeter = useCallback(function runFetch(sid: string) {
+    if (!sid || forbiddenRef.current) return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      dirtyWhileHiddenRef.current = true;
+      return;
+    }
+    if (inFlightRef.current) {
+      // Keep at most one queued follow-up request.
+      queuedSidRef.current = sid;
+      return;
+    }
+
+    inFlightRef.current = true;
+    dirtyWhileHiddenRef.current = false;
+    fetchUsageMeter(sid)
+      .then((res) => {
+        if (!mountedRef.current || activeChatRef.current !== sid) return;
+        setSnapshot({ sid, data: res, error: null, errorStatus: null, loaded: true });
+      })
+      .catch((err) => {
+        if (!mountedRef.current) return;
+        const status = err instanceof GatewayProblem ? err.status : 0;
+        if (status === 403) {
+          forbiddenRef.current = true;
+          queuedSidRef.current = null;
+          setForbidden(true);
+          setOpen(false);
+          return;
+        }
+        if (activeChatRef.current !== sid) return;
+        const message = err instanceof Error ? err.message : UNAVAILABLE_MESSAGE;
+        // Preserve the last successful answer for this chat on transient errors.
+        setSnapshot((prev) => ({
+          sid,
+          data: prev && prev.sid === sid ? prev.data : null,
+          error: message,
+          errorStatus: status,
+          loaded: true,
+        }));
+      })
+      .finally(() => {
+        inFlightRef.current = false;
+        const next = queuedSidRef.current;
+        queuedSidRef.current = null;
+        if (mountedRef.current && next && !forbiddenRef.current && next === activeChatRef.current) {
+          runFetch(next);
+        }
+      });
+  }, []);
+
+  // Load when chat changes (never on initial send start).
+  useEffect(() => {
+    if (!chatId || forbiddenRef.current) return;
+    requestMeter(chatId);
+  }, [chatId, requestMeter]);
+
+  // Refresh when a reply finishes (sending transitions true -> false).
+  useEffect(() => {
+    const wasSending = prevSendingRef.current;
+    prevSendingRef.current = sending;
+    if (wasSending && !sending && chatId && !forbiddenRef.current) {
+      requestMeter(chatId);
+    }
+  }, [sending, chatId, requestMeter]);
+
+  // Refresh when caller explicitly bumps refreshKey while idle.
+  useEffect(() => {
+    if (refreshKey === undefined || sending || !chatId || forbiddenRef.current) return;
+    requestMeter(chatId);
+    // Intentionally excludes `sending` so starting a send never triggers a fetch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
+
+  // When returning to a visible tab, flush any refresh skipped while hidden.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibility = () => {
+      if (!document.hidden && dirtyWhileHiddenRef.current && activeChatRef.current && !forbiddenRef.current) {
+        requestMeter(activeChatRef.current);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [requestMeter]);
+
+  if (!chatId || forbidden) {
+    return null;
+  }
+
+  const sameSession = snapshot !== null && snapshot.sid === chatId;
+  const data = sameSession ? snapshot.data : null;
+  const error = sameSession ? snapshot.error : null;
+  const errorStatus = sameSession ? snapshot.errorStatus : null;
+  const loading = !sameSession || !snapshot.loaded;
+
+  const summary = compactSummary(data, { selectedModel, selectedProvider });
+  const fallbackLabel = error
+    ? errorStatus === 404
+      ? 'Usage unavailable'
+      : 'Usage unavailable'
+    : loading
+      ? 'Usage'
+      : 'Usage details';
+
+  return (
+    <div className="um-anchor">
+      <button
+        ref={triggerRef}
+        type="button"
+        className="um-strip"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <ContextRing percent={summary.ring} size={18} strokeWidth={2.2} />
+        <span className="um-strip-pills">
+          <span className="um-sr-only">Usage and context: </span>
+          {summary.pills.length > 0 ? (
+            summary.pills.map((pill) => (
+              <span
+                key={pill.id}
+                className={`um-strip-pill um-strip-pill-${pill.kind}`}
+                title={pill.title}
+              >
+                {pill.text}
+                <span className="um-sr-only"> ({pill.srKind}), </span>
+              </span>
+            ))
+          ) : (
+            <span className="um-strip-muted">{fallbackLabel}</span>
+          )}
+        </span>
+        {/* Outside the values, so it is never one of those dropped for room. */}
+        {error && data && (
+          <span className="um-strip-stale" title={error}>
+            stale
+            <span className="um-sr-only"> — refresh failed</span>
+          </span>
+        )}
+        <span className="um-sr-only">. Open details.</span>
+      </button>
+
+      {open && (
+        <UsageMeterDetails
+          mode={mode}
+          data={data}
+          loading={loading}
+          error={error}
+          errorStatus={errorStatus}
+          selectedModel={selectedModel}
+          selectedProvider={selectedProvider}
+          triggerRef={triggerRef}
+          onRetry={() => requestMeter(chatId)}
+          onUpdated={() => requestMeter(chatId)}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
