@@ -634,8 +634,10 @@ fn a_branch_in_use_under_another_letter_case_is_kept() {
     let record = r.join(".git/worktrees/own");
     std::fs::write(record.join("HEAD"), "ref: refs/heads/Harness/X\n").unwrap();
     assert!(branch_in_use(&at, "harness/x").unwrap(), "checked out");
-    git(&own, &["checkout", "-q", "--detach"]);
-    assert!(!branch_in_use(&at, "harness/x").unwrap());
+    // Detached by hand: where letter case matters, `Harness/X` names no branch
+    // that git could check out from.
+    std::fs::write(record.join("HEAD"), format!("{}\n", git(&r, &["rev-parse", "harness/x"]))).unwrap();
+    assert!(!branch_in_use(&at, "harness/x").unwrap(), "detached");
     std::fs::create_dir(record.join("rebase-merge")).unwrap();
     std::fs::write(record.join("rebase-merge/head-name"), "refs/heads/Harness/X\n").unwrap();
     assert!(branch_in_use(&at, "harness/x").unwrap(), "rebasing");
