@@ -177,13 +177,9 @@ export function UsageMeterStrip({
   const loading = !sameSession || !snapshot.loaded;
 
   const summary = compactSummary(data, { selectedModel, selectedProvider });
-  const fallbackLabel = error
-    ? errorStatus === 404
-      ? 'Usage unavailable'
-      : 'Usage unavailable'
-    : loading
-      ? 'Usage'
-      : 'Usage details';
+  // One short word after a failed read: it must fit at 320px with large text.
+  // Not "No usage", which would claim that nothing was used.
+  const fallbackLabel = error ? 'Unknown' : loading ? 'Usage' : 'Usage details';
 
   return (
     <div className="um-anchor">

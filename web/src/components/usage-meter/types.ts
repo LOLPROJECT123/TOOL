@@ -16,7 +16,7 @@ export interface MoneyProviderLine {
   spent?: MeterValue;
   reserved?: MeterValue;
   unconfirmed?: MeterValue;
-  unconfirmed_calls?: number;
+  unconfirmed_calls?: number | null;
 }
 
 export interface MoneyPeriod {
@@ -24,6 +24,7 @@ export interface MoneyPeriod {
   spent: MeterValue;
   reserved?: MeterValue;
   unconfirmed?: MeterValue;
+  unconfirmed_calls?: number | null;
   note?: string;
   providers: MoneyProviderLine[];
 }
@@ -74,7 +75,7 @@ export interface UsageHistoryRow {
   spent?: MeterValue;
   reserved?: MeterValue;
   unconfirmed?: MeterValue;
-  unconfirmed_calls?: number;
+  unconfirmed_calls?: number | null;
 }
 
 export interface UsageHistoryResponse {
