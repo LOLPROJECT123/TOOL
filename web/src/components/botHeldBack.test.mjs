@@ -152,6 +152,25 @@ test('words that did not go stay with their bot', async () => {
   assert.equal(box(view).props.value, '');
 });
 
+test('each bot has its own notice', async () => {
+  let n = 0;
+  const { view } = await chat({ post: () => (n++ ? json(403, { error: 'Beta may not.' }) : heldBack()) });
+  await type(view, 'for alpha');
+  await submit(view, 'Send');
+  await open(view, 'Beta');
+  await type(view, 'for beta');
+  await submit(view, 'Send');
+  assert.deepEqual(alerts(view), ['Could not send: Beta may not.']);
+  await open(view, 'Alpha');
+  assert.deepEqual(alerts(view), ['Looks like a key. Not sent.']);
+});
+
+test('the chat of the bot that was left is gone while the next one is read', async () => {
+  const { view } = await chat({ slow: { b2: held() } });
+  await open(view, 'Beta');
+  assert.deepEqual(shown(view), []);
+});
+
 test('a slow read of the bot that was left does not show under the next one', async () => {
   const slow = { superbot: held() };
   const { view } = await chat({ slow });
