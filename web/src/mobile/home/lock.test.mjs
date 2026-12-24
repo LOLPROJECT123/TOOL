@@ -272,7 +272,6 @@ describe('the lock in the chat', () => {
 
 // Words that leave: the level they go with, wherever it is named.
 describe('the level a message goes with', () => {
-  const USE = 'POST /api/model-picker/use';
   const LOCK = 'GET /api/settings/local-only';
   const PUT = 'PUT /api/settings/local-only';
   const STREAM = '/messages/stream';
@@ -298,14 +297,19 @@ describe('the level a message goes with', () => {
     await view.settle();
     return done;
   };
-  /** An answer to hold back, and how to give it. */
+  /** An answer to hold back: when it was asked for, and how to give it. */
   const hold = (g, what, body) => {
-    let give;
-    g.answers[what] = () => {
-      delete g.answers[what];
-      return new Promise((r) => (give = () => r(json(body))));
-    };
-    return () => give();
+    const held = {};
+    held.asked = new Promise((asked) => {
+      g.answers[what] = () => {
+        delete g.answers[what];
+        return new Promise((r) => {
+          held.give = () => r(json(body));
+          asked();
+        });
+      };
+    });
+    return held;
   };
 
   it('is Local Only while either switch is unanswered', async () => {
@@ -369,11 +373,12 @@ describe('the level a message goes with', () => {
       const g = sending();
       await open({ chatId });
       g.sent.length = 0;
-      const answer = hold(g, LOCK, { enabled: false });
+      const held = hold(g, LOCK, { enabled: false });
       const done = press(how);
-      await view.settle();
+      // Only now was Send certainly pressed, and the message is being checked.
+      await held.asked;
       assert.equal((await change('api_ok')).privacy, 'api_ok');
-      answer();
+      held.give();
       await done;
       await view.settle();
       assert.deepEqual(levels(g), expected, `${how} ${chatId}`);
