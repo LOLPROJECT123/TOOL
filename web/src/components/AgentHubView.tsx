@@ -131,6 +131,32 @@ const RobotAvatar: React.FC<{ shape: string; color: string; size?: number }> = (
   );
 };
 
+export interface BotSendReply {
+  held_back?: boolean;
+  notice?: string | null;
+}
+
+export function isHeldBackReply(data: unknown): { heldBack: boolean; notice: string } {
+  if (!data || typeof data !== 'object') {
+    return { heldBack: false, notice: '' };
+  }
+  const reply = data as BotSendReply;
+  if (reply.held_back === true) {
+    const notice =
+      typeof reply.notice === 'string' && reply.notice.trim()
+        ? reply.notice.trim()
+        : 'Message was held back and not sent.';
+    return { heldBack: true, notice };
+  }
+  return { heldBack: false, notice: '' };
+}
+
+export function restoreHeldBackText(current: string, heldBackText: string): string {
+  if (!heldBackText) return current;
+  if (!current.trim()) return heldBackText;
+  return `${heldBackText} ${current}`;
+}
+
 export const AgentHubView: React.FC = () => {
   const [viewMode, setViewMode] = useState<'bots' | 'team'>('bots');
   const [bots, setBots] = useState<BotProfile[]>([]);
@@ -139,6 +165,7 @@ export const AgentHubView: React.FC = () => {
   const [memories, setMemories] = useState<BotMemoryEntry[]>([]);
   const [routines, setRoutines] = useState<BotRoutine[]>([]);
   const [composer, setComposer] = useState('');
+  const [heldBackNotice, setHeldBackNotice] = useState('');
   const [sending, setSending] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(true);
   const [detailsTab, setDetailsTab] = useState<'overview' | 'memory' | 'routines' | 'screen'>('overview');
@@ -196,6 +223,7 @@ export const AgentHubView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setHeldBackNotice('');
     if (activeBotId) loadActiveBotData(activeBotId);
   }, [activeBotId]);
 
@@ -210,13 +238,21 @@ export const AgentHubView: React.FC = () => {
     const text = (overrideText ?? composer).trim();
     if (!text || !activeBot || sending) return;
     setComposer('');
+    setHeldBackNotice('');
     setSending(true);
     try {
-      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/messages`, {
+      const res = await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: text }),
       });
+      const data = await res.json().catch(() => null);
+      const { heldBack, notice } = isHeldBackReply(data);
+      if (heldBack) {
+        setComposer((prev) => restoreHeldBackText(prev, text));
+        setHeldBackNotice(notice);
+        return;
+      }
       await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
     } finally {
       setSending(false);
@@ -604,6 +640,22 @@ export const AgentHubView: React.FC = () => {
                       </button>
                     ))}
                 </div>
+
+                {heldBackNotice && (
+                  <div
+                    role="alert"
+                    style={{
+                      fontSize: 12.5,
+                      color: '#b3261e',
+                      background: 'rgba(217, 48, 37, 0.08)',
+                      border: '1px solid rgba(217, 48, 37, 0.25)',
+                      borderRadius: 12,
+                      padding: '7px 12px',
+                    }}
+                  >
+                    {heldBackNotice}
+                  </div>
+                )}
 
                 <form
                   onSubmit={(e) => sendMessage(e)}
