@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../shell/icons';
 import { Sheet } from '../shell/Sheet';
 import { getJson, messageOf } from '../shell/reach';
@@ -99,6 +99,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   const [shareUrl, setShareUrl] = useState('');
   const [shareText, setShareText] = useState('');
   const [routeNotice, setRouteNotice] = useState('');
+  const [routeError, setRouteError] = useState(false);
+
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
 
   // Link tester sheet state
   const [validatorOpen, setValidatorOpen] = useState(false);
@@ -163,37 +167,56 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   }, []);
 
   const loadStatus = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setWidgetState({ kind: 'loading' });
     setApprovalsState({ kind: 'loading' });
     setLocalOnlyState({ kind: 'loading' });
     const { nextWidget, nextApprovals, nextLocalOnly } = await fetchStatus();
+    if (!mountedRef.current || seq !== loadSeqRef.current) return;
     setWidgetState(nextWidget);
     setApprovalsState(nextApprovals);
     setLocalOnlyState(nextLocalOnly);
   }, [fetchStatus]);
 
   useEffect(() => {
-    let stale = false;
-    void fetchStatus().then(({ nextWidget, nextApprovals, nextLocalOnly }) => {
-      if (!stale) {
-        setWidgetState(nextWidget);
-        setApprovalsState(nextApprovals);
-        setLocalOnlyState(nextLocalOnly);
-      }
+    let cancelled = false;
+    mountedRef.current = true;
+    void Promise.resolve().then(() => {
+      if (cancelled || !mountedRef.current) return;
+      void loadStatus();
     });
     return () => {
-      stale = true;
+      cancelled = true;
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
     };
-  }, [fetchStatus]);
+  }, [loadStatus]);
 
-  const persistWatchLater = (next: WatchLaterItem[]) => {
-    setWatchLater(next);
+  const persistWatchLater = (next: WatchLaterItem[]): boolean => {
     try {
       localStorage.setItem(WATCH_LATER_KEY, JSON.stringify(next));
+      setWatchLater(next);
       setStorageWarning('');
+      return true;
     } catch {
       setStorageWarning('This phone refused to save Watch Later items.');
+      return false;
     }
+  };
+
+  const clearRouteFeedback = () => {
+    setRouteNotice('');
+    setRouteError(false);
+  };
+
+  const openShareSheet = () => {
+    clearRouteFeedback();
+    setShareOpen(true);
+  };
+
+  const closeShareSheet = () => {
+    clearRouteFeedback();
+    setShareOpen(false);
   };
 
   const sanitizedPreview = useMemo(
@@ -216,8 +239,14 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
 
   const handleSaveWatchLater = () => {
     const next = addWatchLaterItem(watchLater, sanitizedPreview);
-    persistWatchLater(next);
-    setRouteNotice('Saved to Watch Later on this phone only.');
+    const saved = persistWatchLater(next);
+    if (saved) {
+      setRouteError(false);
+      setRouteNotice('Saved to Watch Later on this phone only.');
+    } else {
+      setRouteError(true);
+      setRouteNotice('This phone refused to save this item to Watch Later.');
+    }
   };
 
   const sectionCardStyle = {
@@ -253,7 +282,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
       </p>
 
       {storageWarning && (
-        <p className="m-problem" role="status">
+        <p className="m-problem" role="alert">
           {storageWarning}
         </p>
       )}
@@ -290,7 +319,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
           {widgetState.kind === 'loading' ? (
             <p style={{ margin: 0, color: 'var(--text-muted)' }}>Checking waiting items…</p>
           ) : widgetState.kind === 'error' ? (
-            <p className="m-problem" style={{ margin: 0 }}>
+            <p className="m-problem" role="alert" style={{ margin: 0 }}>
               {widgetState.message}
             </p>
           ) : (
@@ -311,7 +340,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <button type="button" className="m-pill m-strong" onClick={() => setShareOpen(true)}>
+          <button type="button" className="m-pill m-strong" onClick={openShareSheet}>
             <Icon path={ICON_PATHS.share} size={18} />
             <span>Try Watch Later</span>
           </button>
@@ -386,7 +415,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         </p>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
-          <button type="button" className="m-pill m-strong" onClick={() => setShareOpen(true)}>
+          <button type="button" className="m-pill m-strong" onClick={openShareSheet}>
             <Icon path={ICON_PATHS.share} size={18} />
             <span>Save to Watch Later</span>
           </button>
@@ -461,7 +490,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             Checking pending approvals…
           </p>
         ) : approvalsState.kind === 'error' ? (
-          <p className="m-problem" style={{ margin: '0 0 0.5rem', fontSize: '0.875rem' }}>
+          <p className="m-problem" role="alert" style={{ margin: '0 0 0.5rem', fontSize: '0.875rem' }}>
             {approvalsState.message}
           </p>
         ) : (
@@ -506,9 +535,14 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
 
       {/* Share-Sheet Cleaning Sheet */}
       {shareOpen && (
-        <Sheet title="Save to Watch Later" onClose={() => setShareOpen(false)}>
+        <Sheet title="Save to Watch Later" onClose={closeShareSheet}>
           <div className="m-scroll">
-            <div className="m-switch" role="group" aria-label="Share content type" style={{ marginBottom: '0.75rem' }}>
+            <div
+              className="m-switch"
+              role="group"
+              aria-label="Share content type"
+              style={{ marginBottom: '0.75rem', flexWrap: 'wrap', maxWidth: '100%', borderRadius: '1.25rem' }}
+            >
               {(['url', 'text', 'file_ref'] as const).map((k) => (
                 <button
                   key={k}
@@ -516,7 +550,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                   aria-pressed={shareKind === k}
                   onClick={() => {
                     setShareKind(k);
-                    setRouteNotice('');
+                    clearRouteFeedback();
                   }}
                 >
                   {k === 'file_ref' ? 'File name' : k.toUpperCase()}
@@ -530,7 +564,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                 type="text"
                 maxLength={MAX_SHARE_TITLE_INPUT_LENGTH}
                 value={shareTitle}
-                onChange={(e) => setShareTitle(e.target.value)}
+                onChange={(e) => {
+                  setShareTitle(e.target.value);
+                  clearRouteFeedback();
+                }}
                 placeholder="Short label"
                 style={{
                   display: 'block',
@@ -552,7 +589,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                   type="url"
                   maxLength={MAX_SHARE_URL_LENGTH}
                   value={shareUrl}
-                  onChange={(e) => setShareUrl(e.target.value)}
+                  onChange={(e) => {
+                    setShareUrl(e.target.value);
+                    clearRouteFeedback();
+                  }}
                   placeholder="https://example.com/page"
                   style={{
                     display: 'block',
@@ -574,7 +614,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                 rows={3}
                 maxLength={MAX_SHARE_TEXT_INPUT_LENGTH}
                 value={shareText}
-                onChange={(e) => setShareText(e.target.value)}
+                onChange={(e) => {
+                  setShareText(e.target.value);
+                  clearRouteFeedback();
+                }}
                 placeholder={
                   shareKind === 'file_ref' ? 'notes.md (folder paths are removed)' : 'Paste text to clean'
                 }
@@ -596,7 +639,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               <div style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>
                 <strong>{sanitizedPreview.title}</strong>
                 {sanitizedPreview.urlRefused ? (
-                  <div className="m-problem">This link was refused because it is too long, unsafe, or contains a secret.</div>
+                  <div className="m-problem" role="status">This link was refused because it is too long, unsafe, or contains a secret.</div>
                 ) : (
                   sanitizedPreview.url && <div>{sanitizedPreview.url}</div>
                 )}
@@ -630,7 +673,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             </div>
 
             {routeNotice && (
-              <p className="m-note" role="status">
+              <p className={routeError ? 'm-problem' : 'm-note'} role={routeError ? 'alert' : 'status'}>
                 {routeNotice}
               </p>
             )}

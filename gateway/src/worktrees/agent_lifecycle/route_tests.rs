@@ -25,7 +25,10 @@ async fn waiting_requests_leave_the_workers_free() {
         tokio::spawn(async move { call(&app, "POST", "/api/worktrees", Some(ROOT), Some(body)).await })
     });
     // The map, this test, the holder, and one for each request that waits.
+    let started = std::time::Instant::now();
     while std::sync::Arc::strong_count(&lock) < 5 {
+        // Failing drops `release`, which also ends the holder.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the requests did not reach the repository lock");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let (ran, seen) = std::sync::mpsc::channel();
