@@ -24,8 +24,9 @@ export interface Reply {
   usage_recorded: boolean;
 }
 
+/** A figure the gateway reported. A negative one is not a figure. */
 function finiteNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function normalizeReply(data: Record<string, unknown>, text: string): Reply {
@@ -56,6 +57,35 @@ export interface Ask {
 }
 
 export type Answer = { reply: Reply } | { problem: string; sent: boolean };
+
+/** The request for one reply. Only a model the owner picked may cost money. */
+export function buildAsk(
+  model: { provider: string; model_id: string; endpoint?: string },
+  level: Ask['privacy_class'],
+  turns: Turn[],
+  text: string,
+  picked: boolean,
+): Ask {
+  return {
+    provider: model.provider,
+    model_id: model.model_id,
+    endpoint: model.endpoint,
+    privacy_class: level,
+    messages: [...turns.map(({ role, content }) => ({ role, content })), { role: 'user', content: text }],
+    allow_paid: picked,
+  };
+}
+
+/** Says that money may be spent when the words left for a provider. */
+export function problemAfterSending(problem: string, sent: boolean, wasCloud: boolean): string {
+  return sent && wasCloud ? `${problem} A paid provider may still count it.` : problem;
+}
+
+/** The Local Only lock. Anything but a plain "off" is locked; no record at all is an error. */
+export function localOnlyLock(data: unknown): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Could not read the privacy level.');
+  return (data as { enabled?: unknown }).enabled !== false;
+}
 
 export async function askTemporary(ask: Ask, signal: AbortSignal): Promise<Answer> {
   let res: Response;

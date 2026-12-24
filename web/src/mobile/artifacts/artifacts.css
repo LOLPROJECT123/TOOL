@@ -7,6 +7,9 @@
   margin-bottom: 0.75rem;
 }
 
+/* A long title wraps in the panel's heading. */
+.m-sheet:has(.m-art-badges) .m-sheet-head h2 { min-width: 0; overflow-wrap: anywhere; }
+
 .m-art-switch {
   flex-wrap: wrap;
   max-width: 100%;

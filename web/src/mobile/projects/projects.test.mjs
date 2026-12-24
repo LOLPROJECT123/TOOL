@@ -4,6 +4,9 @@ import {
   PINNED_KEY,
   aggregateProjects,
   buildProjects,
+  chatSends,
+  namedFailure,
+  openRequestCount,
   filterProjects,
   formatCheckedTime,
   formatRelativeTime,
@@ -175,4 +178,73 @@ test('formatRelativeTime and formatCheckedTime format plain-language times', () 
   assert.equal(formatRelativeTime('2026-12-21T08:10:00Z', now), '2d ago');
   assert.equal(formatRelativeTime('not-a-date', now), 'Unknown time');
   assert.equal(formatCheckedTime(new Date(2026, 11, 23, 8, 5)), 'Checked 08:05');
+});
+
+test('openRequestCount counts open cards only', () => {
+  assert.equal(openRequestCount([{ status: 'open' }, { status: 'done' }]), 1);
+});
+
+test('namedFailure names the thing once', () => {
+  assert.equal(namedFailure('Could not create "A"', ''), 'Could not create "A".');
+  assert.equal(namedFailure('Could not create "A"', 'Busy'), 'Could not create "A". Busy');
+  assert.equal(namedFailure('Could not create "A"', 'Could not create "A" (500)'), 'Could not create "A" (500)');
+});
+
+// A request that the test ends by hand, and a guard so a fault cannot hang.
+function held() {
+  let end;
+  const promise = new Promise((resolve, reject) => {
+    end = { resolve, reject };
+  });
+  return { create: () => promise, ...end };
+}
+
+function within(promise) {
+  let timer;
+  const late = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('still pending after 1000 ms')), 1000);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+const failure = () => 'Could not create "A".';
+
+test('a chat request is not sent twice, also after its form was closed', async () => {
+  const sends = chatSends();
+  const first = held();
+  let count = 0;
+  const create = () => {
+    count += 1;
+    return first.create();
+  };
+  const running = sends.send('A', create, () => null, failure);
+  sends.leave();
+  assert.deepEqual(sends.get().sending, { title: 'A', left: true });
+  assert.equal(await within(sends.send('A', create, () => null, failure)), false);
+  assert.equal(count, 1);
+  first.resolve();
+  assert.equal(await within(running), true);
+  assert.deepEqual(sends.get(), { sending: null, failed: [] });
+});
+
+test('a late failure is kept until dismissed, an open form takes its own', async () => {
+  const sends = chatSends();
+  const fail = async () => {
+    throw new Error('no');
+  };
+  let said = '';
+  await sends.send('A', fail, () => (m) => { said = m; }, failure);
+  assert.equal(said, 'Could not create "A".');
+  assert.deepEqual(sends.get().failed, []);
+
+  let told = 0;
+  const stop = sends.subscribe(() => { told += 1; });
+  await sends.send('A', fail, () => null, failure);
+  await sends.send('B', fail, () => null, () => 'B failed');
+  await sends.send('C', async () => {}, () => null, failure);
+  assert.deepEqual(sends.get().failed, ['Could not create "A".', 'B failed']);
+  assert.ok(told > 0);
+  stop();
+  sends.dismiss(0);
+  assert.deepEqual(sends.get().failed, ['B failed']);
 });

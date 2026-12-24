@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { FormEvent } from 'react';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
@@ -8,11 +8,14 @@ import { Sheet } from '../shell/Sheet';
 import {
   aggregateProjects,
   cardKindLabel,
+  chatSends,
   filterProjects,
   formatCheckedTime,
   formatRelativeTime,
   loadPinnedIds,
   modelLabel,
+  namedFailure,
+  openRequestCount,
   parseInboxNeedsYou,
   parseSessionsResponse,
   privacyLabel,
@@ -27,8 +30,10 @@ const REFRESH_ICON = 'M4 12a8 8 0 0 1 13.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 
 
 const COULD_NOT_CHATS = 'Could not load your chats.';
 const COULD_NOT_INBOX = 'Could not check what needs you.';
-const COULD_NOT_CREATE = 'Could not create the chat.';
 const THREAD_PAGE_SIZE = 50;
+
+// Lives as long as the page, so a request is not forgotten with the screen.
+const newChats = chatSends();
 
 export default function ProjectsScreen() {
   const [sessions, setSessions] = useState<SessionRecord[] | null>(null);
@@ -48,8 +53,9 @@ export default function ProjectsScreen() {
   const [showNew, setShowNew] = useState(false);
 
   const [newTitle, setNewTitle] = useState('');
-  const [creating, setCreating] = useState(false);
   const [createProblem, setCreateProblem] = useState<string | null>(null);
+  const sends = useSyncExternalStore(newChats.subscribe, newChats.get);
+  const creating = sends.sending !== null;
 
   const mountedRef = useRef(true);
   const snapshotSeqRef = useRef(0);
@@ -149,14 +155,13 @@ export default function ProjectsScreen() {
 
   const openNewSheet = () => {
     createGenRef.current += 1;
-    setCreating(false);
     setCreateProblem(null);
     setShowNew(true);
   };
 
   const closeNewSheet = () => {
     createGenRef.current += 1;
-    setCreating(false);
+    newChats.leave();
     setCreateProblem(null);
     setShowNew(false);
   };
@@ -170,37 +175,51 @@ export default function ProjectsScreen() {
       return;
     }
     const gen = ++createGenRef.current;
-    setCreating(true);
     setCreateProblem(null);
-    try {
-      await getJson<SessionRecord>(
-        '/api/sessions',
-        COULD_NOT_CREATE,
-        postJson({
-          title: trimmed,
-          privacy_class: 'local_only',
-          provider: 'local_builtin',
-          model_id: 'qwen3-4b-local',
-          efficiency_mode: 'Auto',
-          explanation_level: 'Simple',
-          runtime_adapter: 'native',
-        }),
-      );
-      if (mountedRef.current && createGenRef.current === gen) {
-        setNewTitle('');
-        setCreating(false);
-        setShowNew(false);
-      }
-      if (mountedRef.current) {
-        await refresh();
-      }
-    } catch (err) {
-      if (mountedRef.current && createGenRef.current === gen) {
-        setCreateProblem(messageOf(err, COULD_NOT_CREATE));
-        setCreating(false);
-      }
-    }
+    const what = `Could not create "${trimmed}"`;
+    const created = await newChats.send(
+      trimmed,
+      () =>
+        getJson<SessionRecord>(
+          '/api/sessions',
+          what,
+          postJson({
+            title: trimmed,
+            privacy_class: 'local_only',
+            provider: 'local_builtin',
+            model_id: 'qwen3-4b-local',
+            efficiency_mode: 'Auto',
+            explanation_level: 'Simple',
+            runtime_adapter: 'native',
+          }),
+        ),
+      () => (mountedRef.current && createGenRef.current === gen ? setCreateProblem : null),
+      (err) => namedFailure(what, messageOf(err, '')),
+    );
+    if (!created || !mountedRef.current) return;
+    // Only the words that were sent are cleared.
+    setNewTitle((now) => (now.trim() === trimmed ? '' : now));
+    if (createGenRef.current === gen) setShowNew(false);
+    await refresh();
   };
+
+  const sendNotes = (
+    <>
+      {sends.sending?.left && (
+        <p className="m-note" role="status">
+          Still creating &quot;{sends.sending.title}&quot;. Check the list before trying again.
+        </p>
+      )}
+      {sends.failed.map((message, i) => (
+        <p key={`${i}:${message}`} className="m-problem">
+          <span role="alert">{message}</span>{' '}
+          <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => newChats.dismiss(i)}>
+            Dismiss
+          </button>
+        </p>
+      ))}
+    </>
+  );
 
   return (
     <section aria-label="Projects">
@@ -258,9 +277,16 @@ export default function ProjectsScreen() {
         </p>
       )}
 
+      {sendNotes}
+
       {sessionsProblem && (
         <p className="m-problem" role="alert">
           {sessionsProblem}
+        </p>
+      )}
+      {sessions === null && needsYou !== null && openRequestCount(needsYou) > 0 && (
+        <p className="m-note" role="status">
+          {openRequestCount(needsYou) === 1 ? '1 request is' : `${openRequestCount(needsYou)} requests are`} waiting on you, but the chats could not be read.
         </p>
       )}
 
@@ -425,7 +451,7 @@ export default function ProjectsScreen() {
                 onChange={(e) => setNewTitle(e.target.value)}
                 placeholder="e.g. Launch plan"
                 autoFocus
-                disabled={creating}
+                disabled={sends.sending !== null && !sends.sending.left}
               />
             </div>
             {createProblem && (
@@ -433,12 +459,13 @@ export default function ProjectsScreen() {
                 {createProblem}
               </p>
             )}
+            {sendNotes}
             <div className="m-proj-actions">
               <button type="submit" className="m-pill m-strong" disabled={creating}>
-                {creating ? 'Creating…' : 'Create chat'}
+                {creating && !sends.sending?.left ? 'Creating…' : 'Create chat'}
               </button>
               <button type="button" className="m-pill" onClick={closeNewSheet}>
-                Cancel
+                {creating ? 'Close' : 'Cancel'}
               </button>
             </div>
           </form>

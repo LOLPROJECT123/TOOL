@@ -7,6 +7,9 @@
   margin-bottom: 0.625rem;
 }
 
+/* A long name wraps in the panel's heading. */
+.m-sheet:has(.m-proj-thread) .m-sheet-head h2 { min-width: 0; overflow-wrap: anywhere; }
+
 .m-proj-filters {
   display: flex;
   flex-wrap: wrap;

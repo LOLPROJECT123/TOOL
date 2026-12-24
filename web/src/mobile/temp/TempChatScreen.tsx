@@ -10,7 +10,7 @@ import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { getJson, messageOf } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
-import { askLeaves, askTemporary, type Reply, type Turn } from './api';
+import { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending, type Reply, type Turn } from './api';
 import './temp.css';
 
 // The chat lives in this component's memory and nowhere else: nothing goes to
@@ -128,12 +128,12 @@ function Chat({ onLeft }: { onLeft: () => void }) {
           getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.'),
           getJson<unknown>('/api/discovery', 'Could not look for models.'),
         ]);
-        if (!isPlainRecord(lock)) throw new Error('Could not read the privacy level.');
+        const locked = localOnlyLock(lock);
         if (!isValidDiscovery(discovery)) throw new Error('Could not look for models.');
         const start = startingChoice(discovery, await askStartingModel());
         if (stale) return;
         setSetupProblem('');
-        setSetup({ discovery, start, locked: lock.enabled !== false });
+        setSetup({ discovery, start, locked });
       } catch (e) {
         if (!stale) setSetupProblem(messageOf(e, 'Could not get ready to chat.'));
       }
@@ -217,18 +217,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
     setSaid('');
     setDraft('');
     setWaiting(text);
-    const answer = await askTemporary(
-      {
-        provider: model.provider,
-        model_id: model.model_id,
-        endpoint: model.endpoint,
-        privacy_class: level,
-        messages: [...turns.map(({ role, content }) => ({ role, content })), { role: 'user', content: text }],
-        // Only a model the owner picked for this chat may cost money.
-        allow_paid: !!picked,
-      },
-      stop.signal,
-    );
+    const answer = await askTemporary(buildAsk(model, level, turns, text, !!picked), stop.signal);
     // Stopped or left: the words are already back in the box.
     if (stop.signal.aborted) return;
     controller.current = null;
@@ -239,7 +228,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
       setSaid('Reply received.');
     } else {
       setDraft((now) => (now ? `${text}\n\n${now}` : text));
-      setProblem(answer.sent && wasCloud ? `${answer.problem} A paid provider may still count it.` : answer.problem);
+      setProblem(problemAfterSending(answer.problem, answer.sent, wasCloud));
     }
   };
 

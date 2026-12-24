@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { FormEvent } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
@@ -6,6 +6,7 @@ import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
+import { chatSends, namedFailure } from '../projects/projects';
 import {
   TEMPLATES,
   UNSAVED_WARNING_COPY,
@@ -54,10 +55,13 @@ const EMPTY_COMPOSER: ComposerDraft = {
 
 ensureBeforeUnloadListener();
 
+// Chat failures live as long as the page, until they are dismissed.
+const chatFailures = chatSends();
+
 export default function ArtifactsScreen() {
   const [tab, setTab] = useState<Tab>('explore');
   const [artifacts, setArtifacts] = useState<Artifact[]>(() => getSessionArtifacts());
-  const [notice, setNotice] = useState<string | null>(null);
+  const { failed: notices } = useSyncExternalStore(chatFailures.subscribe, chatFailures.get);
 
   const [composerOpen, setComposerOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
@@ -178,7 +182,6 @@ export default function ArtifactsScreen() {
     const gen = ++createGenRef.current;
     setCreating(true);
     setComposerProblem(null);
-    setNotice(null);
 
     const created = createArtifact({
       templateId: composer.templateId === 'blank' ? null : composer.templateId,
@@ -197,7 +200,6 @@ export default function ArtifactsScreen() {
       setTab('yours');
     }
 
-    let chatError: string | null = null;
     if (composer.alsoStartChat) {
       try {
         await getJson<SessionRecord>(
@@ -214,22 +216,30 @@ export default function ArtifactsScreen() {
           }),
         );
       } catch (err) {
-        chatError = chatCreationFailureMessage(messageOf(err, 'Could not create the chat.'));
+        chatFailures.keep(
+          namedFailure(`"${created.title}"`, chatCreationFailureMessage(messageOf(err, 'Could not create the chat.'))),
+        );
       }
     }
 
     if (!mountedRef.current) return;
 
-    // Do not close, overwrite, or leak errors into a newly opened/closed sheet.
+    // Do not close or overwrite a newly opened/closed sheet.
     if (createGenRef.current === gen) {
       setCreating(false);
-      if (chatError) setNotice(chatError);
       setComposerOpen(false);
       openEditor(created);
-    } else if (chatError) {
-      setNotice(chatError);
     }
   };
+
+  const chatNotes = notices.map((message, i) => (
+    <p key={`${i}:${message}`} className="m-problem">
+      <span role="alert">{message}</span>{' '}
+      <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => chatFailures.dismiss(i)}>
+        Dismiss
+      </button>
+    </p>
+  ));
 
   const handleSaveVersion = () => {
     if (!activeArtifact) return;
@@ -331,14 +341,7 @@ export default function ArtifactsScreen() {
         </button>
       </div>
 
-      {notice && !composerOpen && !activeArtifact && (
-        <p className="m-problem">
-          <span role="alert">{notice}</span>{' '}
-          <button type="button" className="m-text-button" onClick={() => setNotice(null)}>
-            Dismiss
-          </button>
-        </p>
-      )}
+      {!composerOpen && !activeArtifact && chatNotes}
 
       {tab === 'explore' ? (
         <>
@@ -496,6 +499,7 @@ export default function ArtifactsScreen() {
                 {composerProblem}
               </p>
             )}
+            {chatNotes}
 
             <div className="m-art-actions">
               <button type="submit" className="m-pill m-strong" disabled={creating}>
@@ -519,14 +523,7 @@ export default function ArtifactsScreen() {
         >
           <div className="m-scroll">
             <p className="m-note">{UNSAVED_WARNING_COPY}</p>
-            {notice && (
-              <p className="m-problem">
-                <span role="alert">{notice}</span>{' '}
-                <button type="button" className="m-text-button" onClick={() => setNotice(null)}>
-                  Dismiss
-                </button>
-              </p>
-            )}
+            {chatNotes}
             <div className="m-art-badges">
               <span className={activeArtifact.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
                 {kindLabel(activeArtifact.kind)}
