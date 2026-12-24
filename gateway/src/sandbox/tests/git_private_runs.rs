@@ -4,11 +4,12 @@
 //! bubblewrap on Linux below.
 
 use crate::sandbox::git_rules::{
-    bwrap_args_with, command_line, end_unfinished_runs, launched, name_git_folder, no_private_line, outcome_line,
+    bwrap_args_with, end_unfinished_runs, launched, name_git_folder, no_private_line, outcome_line,
     private_git_dir, unfinished_runs, PrivateRun, OBJECTS_AT,
 };
 use crate::sandbox::git_takeover::{Kept, Named, Outcome, RefChange, Why};
 use crate::sandbox::git_map::scan;
+use crate::sandbox::run_first::{child_pid, parse_stat, reports_on_runs, Stat, TEST_PROC};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -325,22 +326,24 @@ fn hooks_and_modules_are_bound_in_place_and_read_only() {
     assert!(!binds.iter().any(|b| b.2 == at.join(".git/worktrees")), "{binds:?}");
 }
 
+/// The launcher keeps its own first process, which ends with its parent, and
+/// the command follows as it was given.
 #[test]
-fn a_run_with_a_private_folder_has_the_command_as_first_process() {
+fn a_run_with_a_private_folder_is_started_like_any_other() {
     use crate::sandbox::*;
     let Bound { p, run, .. } = bound();
-    let has = |git: &GitKept| {
-        let tier = SandboxTier::LinuxBubblewrap;
-        let cmd = build_isolated_command(&tier, &SandboxMode::WorkspaceWrite, &p.ws, &["true"], &[], None, git, &[]).unwrap().unwrap();
-        let found = cmd.as_std().get_args().take_while(|a| *a != "--").any(|a| a == "--as-pid-1");
-        found
-    };
-    assert!(!has(&GitKept::default()));
-    assert!(has(&GitKept { private: Some(run), ..Default::default() }));
+    let tier = SandboxTier::LinuxBubblewrap;
+    let git = GitKept { private: Some(run), ..Default::default() };
+    let parts = ["git", "status"];
+    let cmd = build_isolated_command(&tier, &SandboxMode::WorkspaceWrite, &p.ws, &parts, &[], None, &git, &[]).unwrap().unwrap();
+    let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(args.iter().any(|a| a == "--die-with-parent") && !args.iter().any(|a| a == "--as-pid-1"), "{args:?}");
+    let at = args.iter().position(|a| a == "--").expect("the command");
+    assert_eq!(args[at + 1..], parts, "{args:?}");
 }
 
-/// The private folder's binds follow `--as-pid-1` as one list, with and without
-/// a covered folder.
+/// The private folder's binds are one list, with and without a covered folder,
+/// and the folder's own cover comes after them.
 #[test]
 fn a_writing_command_is_built_with_a_private_folder_and_a_covered_one() {
     use crate::sandbox::*;
@@ -354,10 +357,170 @@ fn a_writing_command_is_built_with_a_private_folder_and_a_covered_one() {
             .expect("built")
             .expect("a command");
         let args: Vec<PathBuf> = cmd.as_std().get_args().map(PathBuf::from).take_while(|a| a != Path::new("--")).collect();
-        let first: Vec<usize> = (0..args.len()).filter(|i| args[*i] == Path::new("--as-pid-1")).collect();
-        assert_eq!(first.len(), 1, "{args:?}");
-        assert!(!git.bwrap.is_empty() && args[first[0] + 1..].starts_with(&git.bwrap), "{args:?}");
-        assert_eq!(args.iter().any(|a| a == Path::new("--tmpfs") ) && args.contains(&covered[0]), !hidden.is_empty(), "{args:?}");
+        // This folder's own cover (`/tmp` has one too).
+        let cover = args.windows(2).position(|w| w[0] == Path::new("--tmpfs") && w[1] == covered[0]);
+        assert_eq!(cover.is_some(), !hidden.is_empty(), "{args:?}");
+        assert!(!git.bwrap.is_empty());
+        let end = args.windows(git.bwrap.len()).position(|w| w == git.bwrap).map(|at| at + git.bwrap.len());
+        assert!(end.is_some() && cover.is_none_or(|at| Some(at) >= end), "{args:?}");
+    }
+}
+
+#[test]
+fn a_job_that_panics_leaves_the_launcher_thread_working() {
+    let jobs = crate::sandbox::launcher_thread();
+    jobs.send(Box::new(|| panic!("a job of this test"))).unwrap();
+    let (done, said) = std::sync::mpsc::channel();
+    let then = Box::new(move || done.send(std::thread::current().name().map(String::from)).unwrap());
+    jobs.send(then).expect("the thread is there");
+    let name = said.recv_timeout(std::time::Duration::from_secs(30)).expect("done");
+    assert_eq!(name.as_deref(), Some("sandbox-launcher"));
+}
+
+/// A `/proc` for one test: this start of the computer, and processes written
+/// into it.
+struct FakeProc(tempfile::TempDir);
+
+impl FakeProc {
+    /// Used by this test's thread, with `limit` for a process to end.
+    fn new(limit: u64) -> Self {
+        let proc = FakeProc(tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(proc.0.path().join("sys/kernel/random")).unwrap();
+        proc.boot("one");
+        let used = (proc.0.path().to_path_buf(), std::time::Duration::from_millis(limit));
+        TEST_PROC.with(|t| *t.borrow_mut() = Some(used));
+        proc
+    }
+
+    fn boot(&self, id: &str) {
+        std::fs::write(self.0.path().join("sys/kernel/random/boot_id"), format!("{id}\n")).unwrap();
+    }
+
+    /// Process 41, a child of 7.
+    fn process(&self, state: char, start: u64) {
+        std::fs::create_dir_all(self.0.path().join("41")).unwrap();
+        std::fs::write(self.0.path().join("41/stat"), stat_line(state, 7, start)).unwrap();
+    }
+
+    fn gone(&self) {
+        std::fs::remove_dir_all(self.0.path().join("41")).unwrap();
+    }
+}
+
+fn stat_line(state: char, parent: u32, start: u64) -> String {
+    format!("41 (a b) c) {state} {parent}{} {start} 0\n", " 0".repeat(17))
+}
+
+#[test]
+fn what_the_launcher_and_proc_say_is_read() {
+    assert_eq!(parse_stat(&stat_line('S', 7, 900)), Some(Stat { state: 'S', parent: 7, start: 900 }));
+    assert_eq!(parse_stat("41 (a) S 7"), None);
+    assert_eq!(child_pid("{\n    \"child-pid\": 4321,\n    \"pid-namespace\": 4\n}\n"), Some(4321));
+    assert_eq!(child_pid("{ \"exit-code\": 0 }"), None);
+    assert!(reports_on_runs("  --block-fd FD\n  --json-status-fd FD\n"));
+    assert!(!reports_on_runs("  --block-fd FD\n"));
+}
+
+#[test]
+fn a_run_is_taken_over_only_once_its_first_process_has_ended() {
+    let still = Some("a process of the run is still going");
+    let lost = Some("its processes could not be followed");
+    for (case, refused) in [("going", still), ("zombie", None), ("gone", None), ("another parent", lost), ("not reported", lost)] {
+        let proc = FakeProc::new(100);
+        let p = project();
+        let before = p.head();
+        let mut run = p.start();
+        let folder = run.folder();
+        run.launching().unwrap();
+        proc.process('S', 900);
+        if case != "not reported" {
+            run.launched(41, if case == "another parent" { 8 } else { 7 });
+        }
+        p.commit_in(&run);
+        match case {
+            "zombie" => proc.process('Z', 900),
+            "gone" => proc.gone(),
+            _ => {}
+        }
+        let line = run.end(false, false, Some(0)).expect("a line");
+        match refused {
+            Some(why) => {
+                assert_eq!(p.head(), before, "{case}: {line}");
+                assert!(line.contains(why) && folder.join("kept").is_file(), "{case}: {line}");
+            }
+            None => assert_ne!(p.head(), before, "{case}: {line}"),
+        }
+    }
+}
+
+#[test]
+fn the_end_waits_until_the_first_process_is_gone() {
+    let proc = FakeProc::new(60_000);
+    let p = project();
+    let before = p.head();
+    let mut run = p.start();
+    run.launching().unwrap();
+    proc.process('S', 900);
+    run.launched(41, 7);
+    p.commit_in(&run);
+    let wait = std::time::Duration::from_millis(700);
+    let started = std::time::Instant::now();
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        proc.gone();
+        proc
+    });
+    let line = run.end(false, false, Some(0)).expect("a line");
+    assert!(started.elapsed() >= wait, "{line}");
+    assert_ne!(p.head(), before, "{line}");
+    drop(ending.join().unwrap());
+}
+
+/// The next start ends a run only when nothing of it can be going.
+#[test]
+fn a_gateway_start_ends_only_what_it_can_tell_is_over() {
+    let cases = [
+        ("not recorded", Some("its process was not recorded")),
+        ("still going", Some("could not be ended")),
+        ("restarted", None),
+        ("another start time", None),
+        ("zombie", None),
+        ("gone", None),
+    ];
+    for (case, left) in cases {
+        let proc = FakeProc::new(100);
+        let p = project();
+        let mut run = p.start();
+        let folder = run.folder();
+        run.launching().unwrap();
+        proc.process('S', 900);
+        if case != "not recorded" {
+            run.launched(41, 7);
+        }
+        p.commit_in(&run);
+        std::mem::forget(run);
+        match case {
+            "restarted" => proc.boot("two"),
+            "another start time" => proc.process('S', 901),
+            "zombie" => proc.process('Z', 900),
+            "gone" => proc.gone(),
+            _ => {}
+        }
+        let repository = files(&p.ws.join(".git"));
+        let lines = end_unfinished_runs(&p.root, unfinished_runs(&p.root));
+        let held = || git(&p.ws, &[], &["for-each-ref", "refs/tool-kept"]);
+        match left {
+            Some(why) => {
+                assert!(lines.len() == 1 && lines[0].contains("left as it is") && lines[0].contains(why), "{case}: {lines:?}");
+                assert_eq!(files(&p.ws.join(".git")), repository, "{case}");
+                assert_eq!(unfinished_runs(&p.root), std::slice::from_ref(&folder), "{case}");
+            }
+            None => assert!(!held().is_empty() && unfinished_runs(&p.root).is_empty(), "{case}: {lines:?}"),
+        }
+        // After a restart of the computer every one of them is ended.
+        proc.boot("later");
+        end_unfinished_runs(&p.root, unfinished_runs(&p.root));
+        assert!(!held().is_empty() && unfinished_runs(&p.root).is_empty(), "{case}");
     }
 }
 
@@ -430,28 +593,6 @@ fn stand_in(ws: &Path, private: Option<&Path>) -> tokio::process::Command {
     command
 }
 
-/// In place of the launcher of a run that has no private folder.
-fn without_folder_stand_in(ws: &Path, private: Option<&Path>) -> tokio::process::Command {
-    assert_eq!(private, None);
-    let mut command = tokio::process::Command::new("git");
-    command.arg("--version").current_dir(ws);
-    command
-}
-
-#[tokio::test]
-async fn a_first_word_starting_with_a_dash_gets_no_private_folder() {
-    use crate::sandbox::*;
-    let p = project();
-    TEST_GIT_RUNS.with(|r| *r.borrow_mut() = Some(p.root.clone()));
-    STAND_IN.with(|s| s.set(Some(without_folder_stand_in)));
-    let opts = RunOptions::new(std::time::Duration::from_secs(120));
-    let out = run_isolated_opts(&SandboxTier::LinuxBubblewrap, &SandboxMode::WorkspaceWrite, &p.ws, &["-a", "x", "true"], &opts)
-        .await
-        .expect("launch");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("first word starts with"), "{}", told(&out));
-    assert!(!p.root.exists() || folders(&p.root).is_empty());
-}
-
 fn folders(root: &Path) -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
     all.sort();
@@ -519,12 +660,6 @@ fn only_one_gateway_of_a_data_folder_ends_its_runs() {
     assert!(unfinished.is_dir() && !unfinished.join("kept").exists());
     drop(held);
     assert!(lock_git_runs(data.path()).is_some(), "free again");
-}
-
-#[test]
-fn a_shell_is_the_first_process_of_a_run_with_a_private_folder() {
-    assert_eq!(command_line(&["git", "status"], false), ["git", "status"]);
-    assert_eq!(command_line(&["git", "status"], true), ["/bin/sh", "-c", "(exec \"$@\"); exit $?", "sh", "git", "status"]);
 }
 
 #[test]
@@ -721,13 +856,19 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
     async fn nothing_of_a_run_is_left_running_when_it_returns() {
         let Some(tier) = tier("nothing_of_a_run_is_left_running_when_it_returns") else { return };
         let p = project();
-        let script = "setsid sh -c 'while :; do echo x >> late; done' >/dev/null 2>&1 &
-i=0; while [ ! -s late ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exit 3";
-        let out = run(&tier, &p, script, 90).await;
+        let before = p.head();
+        let script = format!(
+            "{ME} commit -q --allow-empty -m two || exit 1
+setsid sh -c 'while :; do echo x >> late; done' >/dev/null 2>&1 &
+i=0; while [ ! -s late ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exit 3"
+        );
+        let out = run(&tier, &p, &script, 90).await;
         let size = || std::fs::metadata(p.ws.join("late")).map_or(0, |m| m.len());
         let at_return = size();
         assert_eq!(out.exit_code, Some(3), "{}", told(&out));
         assert!(at_return > 0, "{}", told(&out));
+        // Taken over: the run's end was seen.
+        assert_ne!(p.head(), before, "{}", told(&out));
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(size(), at_return, "{}", told(&out));
     }
@@ -751,14 +892,15 @@ i=0; while [ ! -s late ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exit
     }
 
     #[tokio::test]
-    async fn the_command_is_the_first_process_and_none_of_the_run_is_left() {
-        let Some(tier) = tier("the_command_is_the_first_process") else { return };
+    async fn the_launcher_has_the_first_process_and_none_of_the_run_is_left() {
+        let Some(tier) = tier("the_launcher_has_the_first_process") else { return };
         let p = project();
         let word = format!("tool-run-{}", uuid::Uuid::new_v4().simple());
         // One more process, in a session of its own, still there when the
         // command ends.
         let script = format!(
             "tr '\\0' ' ' < /proc/1/cmdline; echo
+echo \"label:$(cat /proc/1/attr/current 2>&1 | tr '\\0' ' ')\"
 setsid sh -c 'echo y > started; sleep 60; :' {word} >/dev/null 2>&1 &
 i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
         );
@@ -772,9 +914,11 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
         assert_eq!(out.exit_code, Some(0), "{}", told(&out));
         assert_eq!(seen, Some(1), "the other process was not seen while the command ran: {}", told(&out));
         assert_eq!(processes_with(&word), 0, "{}", told(&out));
-        // Not bubblewrap's own first process, whose line begins with its name.
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with("/bin/sh -c (exec "), "{}", told(&out));
-        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=first-process shell=first left=none");
+        // Bubblewrap's own first process, whose line begins with its name.
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("bwrap "), "{}", told(&out));
+        let said = String::from_utf8_lossy(&out.stdout);
+        let label = said.lines().find_map(|l| l.strip_prefix("label:")).unwrap_or("?");
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=first-process first=launcher left=none label={label}");
     }
 
     /// What a command can write, as it sees the project: a yes or no each.
@@ -897,22 +1041,102 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
 
     const RUN_IN: &str = "TOOL_TEST_RUN_WS";
     const RUN_DATA: &str = "TOOL_TEST_RUN_DATA";
+    const PLAIN: &str = "TOOL_TEST_RUN_PLAIN";
 
-    /// A gateway with a run going on, as a process of its own for the test
-    /// below; without the variables it does nothing.
+    /// A gateway with a run going on, as a process of its own for the tests
+    /// below; without the variables it does nothing. With `PLAIN` the run is an
+    /// ordinary one, without a private folder.
     #[tokio::test]
     #[ignore]
     async fn runs_until_killed() {
         let (Some(ws), Some(data)) = (std::env::var_os(RUN_IN), std::env::var_os(RUN_DATA)) else { return };
-        TEST_GIT_RUNS.with(|r| *r.borrow_mut() = Some(Path::new(&data).join("git-runs")));
-        let script = format!(
-            "{ME} commit -q --allow-empty -m two && git rev-parse HEAD > made-id || exit 1
-i=0; while [ $i -lt 6000 ]; do echo x >> late; sleep 0.05; i=$((i+1)); done"
-        );
+        let plain = std::env::var_os(PLAIN).is_some();
+        if !plain {
+            TEST_GIT_RUNS.with(|r| *r.borrow_mut() = Some(Path::new(&data).join("git-runs")));
+        }
+        let first = match plain {
+            true => String::new(),
+            false => format!("{ME} commit -q --allow-empty -m two && git rev-parse HEAD > made-id || exit 1\n"),
+        };
+        let script = format!("{first}i=0; while [ $i -lt 6000 ]; do echo x >> late; sleep 0.05; i=$((i+1)); done");
         let tier = expected_os_tier_for_test().expect("a sandbox");
         let opts = RunOptions::new(Duration::from_secs(600));
         let parts = ["/bin/sh", "-c", script.as_str()];
         let _ = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, Path::new(&ws), &parts, &opts).await;
+    }
+
+    /// The processes that have a mount showing `text`, one line each: pid,
+    /// parent, name and the start of the command line.
+    fn processes_mounting(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let of = |name: &str| std::fs::read(entry.path().join(name)).map(|b| String::from_utf8_lossy(&b).into_owned());
+            if !of("mountinfo").is_ok_and(|mounts| mounts.contains(text)) {
+                continue;
+            }
+            let status = of("status").unwrap_or_default();
+            let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map_or("?", str::trim).to_string();
+            let line: String = of("cmdline").unwrap_or_default().replace('\0', " ").chars().take(80).collect();
+            found.push(format!("pid {pid} parent {} {}: {line}", field("PPid:"), field("Name:")));
+        }
+        found
+    }
+
+    /// Kills a gateway while its run writes, and waits for the writing to stop.
+    /// A failure lists what is still there.
+    async fn kill_gateway_during_a_run(p: &Project, data: &Path, plain: bool) {
+        let mut command = own_process("runs_until_killed", data);
+        command.env(RUN_IN, &p.ws);
+        if plain {
+            command.env(PLAIN, "1");
+        }
+        let mut gateway = Holder(command.spawn().expect("the test program"));
+        let size = || std::fs::metadata(p.ws.join("late")).map_or(0, |m| m.len());
+        let end = std::time::Instant::now() + Duration::from_secs(120);
+        // A run with a private folder has its first process recorded too.
+        let recorded = || {
+            let runs = std::fs::read_dir(data.join("git-runs"));
+            plain || runs.is_ok_and(|mut all| all.any(|e| e.is_ok_and(|e| e.path().join("process").is_file())))
+        };
+        while size() == 0 || !recorded() {
+            assert!(gateway.0.try_wait().unwrap().is_none() && std::time::Instant::now() < end, "no run");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // What the run's processes have mounted: the project.
+        let project = p.ws.parent().and_then(Path::file_name).unwrap().to_string_lossy().into_owned();
+        let running = || processes_mounting(&format!("/{project}/ws "));
+        let during = running();
+        assert!(!during.is_empty(), "the run's processes are not seen");
+        gateway.0.kill().unwrap();
+        gateway.0.wait().unwrap();
+
+        // The writer stops, long before its own end.
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let at = size();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if size() == at && running().is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "the run goes on after its gateway was killed.\nstill there:\n{}\nbefore the kill:\n{}",
+                running().join("\n"),
+                during.join("\n")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_run_ends_when_its_gateway_is_killed() {
+        if tier("an_ordinary_run_ends_when_its_gateway_is_killed").is_none() {
+            return;
+        }
+        let p = project();
+        let data = tempfile::tempdir().unwrap();
+        kill_gateway_during_a_run(&p, data.path(), true).await;
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=gateway-killed-plain run=stopped");
     }
 
     /// The next gateway's start, as a process of its own.
@@ -942,27 +1166,7 @@ i=0; while [ $i -lt 6000 ]; do echo x >> late; sleep 0.05; i=$((i+1)); done"
         let data = strip_verbatim_prefix(&std::fs::canonicalize(temp.path()).unwrap());
         let before = p.head();
 
-        let child = own_process("runs_until_killed", &data).env(RUN_IN, &p.ws).spawn().expect("the test program");
-        let mut gateway = Holder(child);
-        let size = || std::fs::metadata(p.ws.join("late")).map_or(0, |m| m.len());
-        let end = std::time::Instant::now() + Duration::from_secs(120);
-        while size() == 0 {
-            assert!(gateway.0.try_wait().unwrap().is_none() && std::time::Instant::now() < end, "no run");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        gateway.0.kill().unwrap();
-        gateway.0.wait().unwrap();
-
-        // The writer stops, long before its own end.
-        let end = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let at = size();
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if size() == at {
-                break;
-            }
-            assert!(std::time::Instant::now() < end, "the run goes on after its gateway was killed");
-        }
+        kill_gateway_during_a_run(&p, &data, false).await;
 
         let made = std::fs::read_to_string(p.ws.join("made-id")).unwrap().trim().to_string();
         let repository = files(&p.ws.join(".git"));
@@ -972,6 +1176,144 @@ i=0; while [ $i -lt 6000 ]; do echo x >> late; sleep 0.05; i=$((i+1)); done"
         assert_eq!(p.head(), before);
         only_kept_added(&p.ws.join(".git"), &repository);
         println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=gateway-killed run=stopped commit=held");
+    }
+
+    /// A process of this system, in the place of a run's first one.
+    fn sleeper() -> Holder {
+        Holder(std::process::Command::new("sleep").arg("600").spawn().expect("sleep"))
+    }
+
+    /// A run with a commit that no gateway finished, with `first`, a child of
+    /// this process, recorded as its first process.
+    fn left_run(p: &Project, first: Option<&Holder>) -> PathBuf {
+        let mut run = p.start();
+        let folder = run.folder();
+        run.launching().unwrap();
+        if let Some(first) = first {
+            run.launched(first.0.id(), std::process::id());
+            assert!(folder.join("process").is_file(), "not recorded");
+        }
+        p.commit_in(&run);
+        std::mem::forget(run);
+        folder
+    }
+
+    fn next_start(p: &Project) -> Vec<String> {
+        end_unfinished_runs(&p.root, unfinished_runs(&p.root))
+    }
+
+    fn held(p: &Project) -> bool {
+        !git(&p.ws, &[], &["for-each-ref", "refs/tool-kept"]).is_empty()
+    }
+
+    #[test]
+    fn a_process_still_going_at_the_next_start_is_ended_and_then_the_commit_is_held() {
+        let p = project();
+        let mut first = sleeper();
+        left_run(&p, Some(&first));
+        let lines = next_start(&p);
+        let status = first.0.try_wait().unwrap().expect("still going");
+        assert!(!status.success() && status.code().is_none(), "{status}: {lines:?}");
+        assert!(held(&p) && unfinished_runs(&p.root).is_empty(), "{lines:?}");
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=alive-at-start process=ended commit=held");
+    }
+
+    #[test]
+    fn a_process_with_another_start_time_is_left_alone() {
+        let p = project();
+        let mut first = sleeper();
+        let record = left_run(&p, Some(&first)).join("process");
+        let text = std::fs::read_to_string(&record).unwrap();
+        let (pid, start) = text.trim_end().split_once(' ').unwrap();
+        std::fs::write(&record, format!("{pid} {}\n", start.parse::<u64>().unwrap() + 1)).unwrap();
+        let lines = next_start(&p);
+        assert!(first.0.try_wait().unwrap().is_none(), "ended: {lines:?}");
+        assert!(held(&p), "{lines:?}");
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=wrong-start process=left commit=held");
+    }
+
+    #[test]
+    fn a_run_without_a_record_of_its_process_is_kept_as_it_is() {
+        let p = project();
+        let repository = files(&p.ws.join(".git"));
+        let folder = left_run(&p, None);
+        let lines = next_start(&p);
+        assert!(lines.len() == 1 && lines[0].contains("was not recorded"), "{lines:?}");
+        assert_eq!(files(&p.ws.join(".git")), repository);
+        assert_eq!(unfinished_runs(&p.root), std::slice::from_ref(&folder));
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=no-record commit=none");
+    }
+
+    /// One project whose run gets a private folder and one whose run gets none.
+    fn with_and_without() -> [(Project, bool); 2] {
+        let without = project();
+        std::fs::create_dir(without.ws.join(".git/lfs")).unwrap();
+        [(project(), true), (without, false)]
+    }
+
+    #[tokio::test]
+    async fn a_command_gets_the_three_standard_descriptors_only() {
+        let Some(tier) = tier("a_command_gets_the_three_standard_descriptors_only") else { return };
+        let opts = RunOptions::new(Duration::from_secs(60));
+        for (p, private) in with_and_without() {
+            let out = start(&tier, &p, &["ls", "/proc/self/fd"], &opts).await;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err.contains("no private git folder"), !private, "{}", told(&out));
+            // The fourth is the one `ls` reads the folder with.
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n1\n2\n3\n", "private={private}: {}", told(&out));
+        }
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=descriptors private=0-2 ordinary=0-2");
+    }
+
+    /// The command lines of the children of this process's launcher threads.
+    fn launched_by_the_launcher_thread() -> Vec<String> {
+        let mut lines = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let of = |file: &str| std::fs::read_to_string(task.path().join(file)).unwrap_or_default();
+            // The system keeps 15 bytes of a thread's name.
+            if of("comm").trim_end() != &"sandbox-launcher"[..15] {
+                continue;
+            }
+            for child in of("children").split_ascii_whitespace() {
+                let line = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+                lines.push(String::from_utf8_lossy(&line).replace('\0', " "));
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn the_launcher_is_a_child_of_the_launcher_thread() {
+        let Some(tier) = tier("the_launcher_is_a_child_of_the_launcher_thread") else { return };
+        for (p, private) in with_and_without() {
+            let running = run(&tier, &p, "echo y > started; i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done", 90);
+            let watching = async {
+                let started = appeared(p.ws.join("started")).await;
+                let lines = launched_by_the_launcher_thread();
+                std::fs::write(p.ws.join("go"), "").unwrap();
+                (started, lines)
+            };
+            let (out, (started, lines)) = tokio::join!(running, watching);
+            assert!(started, "{}", told(&out));
+            let ws = p.ws.to_string_lossy().into_owned();
+            let ours = lines.iter().filter(|l| l.starts_with("bwrap ") && l.contains(&ws)).count();
+            assert_eq!(ours, 1, "private={private}: {lines:?}");
+        }
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=launcher-thread child=bwrap");
+    }
+
+    #[tokio::test]
+    async fn sixteen_runs_at_once_all_return() {
+        let Some(tier) = tier("sixteen_runs_at_once_all_return") else { return };
+        let projects: Vec<(Project, bool)> = (0..8).flat_map(|_| with_and_without()).collect();
+        let opts = RunOptions::new(Duration::from_secs(120));
+        let runs = projects.iter().map(|(p, _)| start(&tier, p, &["git", "rev-parse", "HEAD"], &opts));
+        let outs = tokio::time::timeout(Duration::from_secs(180), futures_util::future::join_all(runs)).await;
+        for (out, (p, private)) in outs.expect("a run did not return").iter().zip(&projects) {
+            assert_eq!(out.exit_code, Some(0), "private={private}: {}", told(out));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), p.head(), "private={private}: {}", told(out));
+        }
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=sixteen-at-once returned=16");
     }
 
     /// Without a private folder the git folder is read-only, and one line says
@@ -998,13 +1340,13 @@ i=0; while [ $i -lt 6000 ]; do echo x >> late; sleep 0.05; i=$((i+1)); done"
         let (with, without) = (project(), project());
         std::fs::create_dir(without.ws.join(".git/lfs")).unwrap();
         let opts = RunOptions::new(Duration::from_secs(60));
-        // The control: only one of them has the shell as first process.
-        let first = ["/bin/sh", "-c", "tr '\\0' ' ' < /proc/1/cmdline"];
-        for (p, shell) in [(&with, true), (&without, false)] {
-            let out = start(&tier, p, &first, &opts).await;
-            assert_eq!(String::from_utf8_lossy(&out.stdout).contains("(exec "), shell, "{}", told(&out));
+        // The control: only one of them has a private folder to write in.
+        let writable = ["/bin/sh", "-c", "[ -w .git/HEAD ] && echo private || echo held"];
+        for (p, said) in [(&with, "private\n"), (&without, "held\n")] {
+            let out = start(&tier, p, &writable, &opts).await;
+            assert_eq!(String::from_utf8_lossy(&out.stdout), said, "{}", told(&out));
         }
-        // `echo` and `kill` are commands of the shell too.
+        // `echo` and `kill` are commands of a shell too: the programs run.
         let commands: [(&[&str], Option<i32>); 4] = [
             (&["echo", "--version"], Some(0)),
             (&["kill", "--version"], Some(0)),

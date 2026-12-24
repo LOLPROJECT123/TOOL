@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { formatBtwCost, isSideAnswer } from './coreHelpers';
 
 // Side questions (/btw, #110): asked about a chat without changing it. Answers
 // are shown as plain text with the recorded data they were given.
@@ -75,14 +76,34 @@ export const BtwPanel: React.FC<Props> = ({
   const [items, setItems] = useState<Item[]>([]);
   const [limit, setLimit] = useState(20);
   const [shown, setShown] = useState<string | null>(null);
-  const asked = useRef(false);
+  const askedSessionRef = useRef(sessionId);
+  const inFlightSessionRef = useRef<string | null>(null);
+  const privacyRef = useRef(privacyClass);
+  const mountedRef = useRef(true);
+  const lastAutoQuestionRef = useRef('');
+  const openerRef = useRef<HTMLElement | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
 
-  const paidModels = models.filter((m) => !isLocal(m) && m.provider !== 'local_builtin');
-  const paid = paidModels.find((m) => keyOf(m) === choice);
+  useEffect(() => {
+    privacyRef.current = privacyClass;
+  }, [privacyClass]);
 
-  const body = (text: string, model: BtwModel | undefined) => ({
-    session_id: sessionId,
+  useEffect(() => {
+    mountedRef.current = true;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    input.current?.focus();
+    return () => {
+      mountedRef.current = false;
+      if (openerRef.current?.isConnected) openerRef.current.focus();
+    };
+  }, []);
+
+  const paidAllowed = privacyClass === 'api_ok';
+  const paidModels = models.filter((m) => !isLocal(m) && m.provider !== 'local_builtin');
+  const paid = paidAllowed ? paidModels.find((m) => keyOf(m) === choice) : undefined;
+
+  const body = (text: string, model: BtwModel | undefined, sid: string = sessionId) => ({
+    session_id: sid,
     question: text,
     privacy_class: privacyClass,
     // With neither, the gateway picks the chat's or the utility local model.
@@ -92,26 +113,45 @@ export const BtwPanel: React.FC<Props> = ({
     fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
 
   const ask = async (text: string, picked: BtwModel | undefined) => {
-    if (!text.trim() || busy) return;
+    const askedSid = askedSessionRef.current;
+    if (!text.trim() || inFlightSessionRef.current === askedSid) return;
+    if (picked && privacyRef.current !== 'api_ok') {
+      setChoice('');
+      setQuote(null);
+      setError('Paid models are not allowed by the current privacy setting.');
+      return;
+    }
+    inFlightSessionRef.current = askedSid;
     setBusy(true);
     setError(null);
     try {
       let model = picked;
       if (!model) {
-        const checked = await checkCurrent(sessionId);
+        const checked = await checkCurrent(askedSid);
+        if (!mountedRef.current || askedSessionRef.current !== askedSid) return;
         if ('error' in checked) {
           setError(checked.error);
           return;
         }
         if (isLocal(checked.model)) model = checked.model;
+      } else if (privacyRef.current !== 'api_ok') {
+        setChoice('');
+        setQuote(null);
+        setError('Paid models are not allowed by the current privacy setting.');
+        return;
       }
       const res = await post('/api/btw/ask', {
-        ...body(text, model),
+        ...body(text, model, askedSid),
         allow_paid: Boolean(picked),
       });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || askedSessionRef.current !== askedSid) return;
       if (!res.ok) {
         setError(data.error ?? `The question was not answered (${res.status}).`);
+        return;
+      }
+      if (!isSideAnswer(data)) {
+        setError(`TOOL could not read the answer.${picked ? ' The paid model may still have charged for it.' : ''}`);
         return;
       }
       setItems((prev) => [data as Item, ...prev.filter((i) => i.id !== data.id)].slice(0, limit));
@@ -119,51 +159,90 @@ export const BtwPanel: React.FC<Props> = ({
       // A paid model is picked for one question only.
       setChoice('');
     } catch {
-      setError('Could not reach the gateway. The question was not answered.');
+      if (mountedRef.current && askedSessionRef.current === askedSid) {
+        setError('Could not reach the gateway. The question was not answered.');
+      }
     } finally {
-      setBusy(false);
+      if (inFlightSessionRef.current === askedSid) {
+        inFlightSessionRef.current = null;
+      }
+      if (mountedRef.current && askedSessionRef.current === askedSid) {
+        setBusy(false);
+      }
     }
   };
 
   useEffect(() => {
-    input.current?.focus();
+    if (askedSessionRef.current !== sessionId) {
+      askedSessionRef.current = sessionId;
+      inFlightSessionRef.current = null;
+      setItems([]);
+      setShown(null);
+      setError(null);
+      setQuote(null);
+      setDraft(question);
+      setChoice('');
+      setBusy(false);
+      setLimit(20);
+    }
     let stale = false;
     fetch(`/api/btw/history/${encodeURIComponent(sessionId)}`)
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error);
-        if (stale) return;
-        setLimit(data.shown_limit ?? 20);
+        if (stale || !mountedRef.current || askedSessionRef.current !== sessionId) return;
+        setLimit(typeof data.shown_limit === 'number' ? data.shown_limit : 20);
+        if (!Array.isArray(data.items) || !data.items.every(isSideAnswer)) throw new Error('unreadable');
+        const historyItems = data.items as Item[];
         // Keep an answer that arrived while the history was loading.
-        setItems((prev) => [...prev, ...(data.items as Item[]).filter((i) => !prev.some((p) => p.id === i.id))]);
+        setItems((prev) => [...prev, ...historyItems.filter((i) => !prev.some((p) => p.id === i.id))]);
       })
       .catch(() => {
-        if (!stale) setError('Could not load earlier side questions.');
+        if (!stale && mountedRef.current && askedSessionRef.current === sessionId) {
+          setError('Could not load earlier side questions.');
+        }
       });
     return () => {
       stale = true;
     };
+    // Reset only when switching sessions; `question` changes are handled below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   useEffect(() => {
-    if (!question || asked.current) return;
-    asked.current = true;
+    if (!question) {
+      lastAutoQuestionRef.current = '';
+      return;
+    }
+    const autoKey = `${sessionId}::${question}`;
+    if (autoKey === lastAutoQuestionRef.current) return;
+    lastAutoQuestionRef.current = autoKey;
     onAsked();
+    setDraft(question);
     void ask(question, undefined);
-    // Runs once for the question the panel was opened with.
+    // Re-runs when a new /btw question arrives or the session changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [question, sessionId]);
+
+  // Clear paid selection whenever privacy does not explicitly allow paid API calls.
+  useEffect(() => {
+    if (!paidAllowed && choice !== '') {
+      setChoice('');
+      setQuote(null);
+    }
+  }, [paidAllowed, choice]);
 
   // Name and cost of a paid model, before it can be asked.
   useEffect(() => {
     setQuote(null);
-    if (!paid) return;
+    if (!paid || !paidAllowed) return;
     let stale = false;
+    const sid = sessionId;
     const timer = window.setTimeout(() => {
-      post('/api/btw/quote', body(draft, paid))
+      post('/api/btw/quote', body(draft, paid, sid))
         .then(async (res) => {
           const data = await res.json().catch(() => ({}));
-          if (stale) return;
+          if (stale || !mountedRef.current || askedSessionRef.current !== sid) return;
           if (!res.ok) {
             setError(data.error ?? `No cost estimate (${res.status}).`);
             return;
@@ -172,7 +251,9 @@ export const BtwPanel: React.FC<Props> = ({
           setQuote({ key: keyOf(paid), label: data.cost_label });
         })
         .catch(() => {
-          if (!stale) setError('Could not get a cost estimate.');
+          if (!stale && mountedRef.current && askedSessionRef.current === sid) {
+            setError('Could not get a cost estimate.');
+          }
         });
     }, 400);
     return () => {
@@ -195,12 +276,12 @@ export const BtwPanel: React.FC<Props> = ({
       aria-label="Side question"
       style={{ maxHeight: '45vh', overflowY: 'auto', marginBottom: 8 }}
       onKeyDown={(e) => {
-        if (e.key === 'Escape') onClose();
+        if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.keyCode !== 229) onClose();
       }}
     >
       <div className="card-header">
         <h3 className="card-title">Side question</h3>
-        <button className="btn sm" onClick={onClose}>
+        <button type="button" className="btn sm" onClick={onClose}>
           Close
         </button>
       </div>
@@ -235,62 +316,80 @@ export const BtwPanel: React.FC<Props> = ({
         >
           <option value="">{isLocal(current) ? `Local: ${current.label}` : 'My local model'}</option>
           {paidModels.map((m) => (
-            <option key={keyOf(m)} value={keyOf(m)} disabled={privacyClass === 'local_only'}>
+            <option key={keyOf(m)} value={keyOf(m)} disabled={!paidAllowed}>
               Paid: {m.label}
             </option>
           ))}
         </select>
-        <button className="btn sm primary" disabled={!canAsk} onClick={() => void ask(draft, paid)}>
+        <button
+          type="button"
+          className="btn sm primary"
+          disabled={!canAsk}
+          style={{ overflowWrap: 'anywhere', maxWidth: '100%' }}
+          onClick={() => void ask(draft, paid)}
+        >
           {paid ? `Ask ${paid.model_id} for this question` : 'Ask'}
         </button>
       </div>
       {paid && (
-        <p className="muted-sm">
+        <p className="muted-sm" style={{ overflowWrap: 'anywhere', maxWidth: '100%' }}>
           {paid.provider} {paid.model_id}: {quote?.key === choice ? quote.label : 'getting the cost…'}
         </p>
       )}
       <div role="status" aria-live="polite">
         {busy && <p className="muted-sm">Answering…</p>}
-        {error && <p style={{ color: 'var(--danger-text)' }}>{error}</p>}
       </div>
-      {items.map((item) => (
-        <article key={item.id} style={{ borderTop: '1px solid var(--border)', paddingTop: 8, marginTop: 8 }}>
-          <strong style={{ overflowWrap: 'anywhere' }}>{item.question}</strong>
-          <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.answer}</div>
-          {!item.backed && (
-            <p style={{ color: 'var(--warn-text)' }}>
-              {item.note}
-              {item.unknown_citations.length > 0 && ` (cited ${item.unknown_citations.join(', ')})`}
+      {error && (
+        <div role="alert">
+          <p style={{ color: 'var(--danger-text)', overflowWrap: 'anywhere' }}>{error}</p>
+        </div>
+      )}
+      {items.map((item) => {
+        const formattedCost = formatBtwCost(item.cost_usd);
+        const unknownCitations = item.unknown_citations ?? [];
+        const snapshot = item.snapshot ?? [];
+        const costSourceLabel = (item.cost_source ?? 'unknown').replaceAll('_', ' ');
+        return (
+          <article key={item.id} style={{ borderTop: '1px solid var(--border)', paddingTop: 8, marginTop: 8 }}>
+            <strong style={{ overflowWrap: 'anywhere' }}>{item.question}</strong>
+            <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.answer}</div>
+            {!item.backed && (
+              <p style={{ color: 'var(--warn-text)' }}>
+                {item.note}
+                {unknownCitations.length > 0 && ` (cited ${unknownCitations.join(', ')})`}
+              </p>
+            )}
+            {item.saved === false && <p style={{ color: 'var(--warn-text)' }}>{item.save_note}</p>}
+            <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>
+              {item.provider} {item.model} · {item.residency}
+              {formattedCost !== null ? ` · $${formattedCost}` : ''} ({costSourceLabel})
             </p>
-          )}
-          {item.saved === false && <p style={{ color: 'var(--warn-text)' }}>{item.save_note}</p>}
-          <p className="muted-sm">
-            {item.provider} {item.model} · {item.residency} · ${item.cost_usd.toFixed(5)} ({item.cost_source.replaceAll('_', ' ')})
-          </p>
-          <div className="control-group" style={{ flexWrap: 'wrap' }}>
-            <button
-              className="btn sm"
-              aria-expanded={shown === item.id}
-              onClick={() => setShown(shown === item.id ? null : item.id)}
-            >
-              {shown === item.id ? 'Hide recorded data' : 'Show recorded data'}
-            </button>
-            <button className="btn sm" onClick={() => addSummary(item)}>
-              Add summary to chat
-            </button>
-          </div>
-          {shown === item.id && (
-            <ul style={{ paddingLeft: 16 }}>
-              {item.snapshot.map((p) => (
-                <li key={p.id} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                  <strong>[{p.id}]</strong> {p.source}, {p.at}
-                  <div>{p.text}</div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </article>
-      ))}
+            <div className="control-group" style={{ flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn sm"
+                aria-expanded={shown === item.id}
+                onClick={() => setShown(shown === item.id ? null : item.id)}
+              >
+                {shown === item.id ? 'Hide recorded data' : 'Show recorded data'}
+              </button>
+              <button type="button" className="btn sm" onClick={() => addSummary(item)}>
+                Add summary to chat
+              </button>
+            </div>
+            {shown === item.id && (
+              <ul style={{ paddingLeft: 16 }}>
+                {snapshot.map((p) => (
+                  <li key={p.id} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                    <strong>[{p.id}]</strong> {p.source}, {p.at}
+                    <div>{p.text}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </article>
+        );
+      })}
       {items.length > 0 && <p className="muted-sm">Showing the last {limit}.</p>}
     </section>
   );

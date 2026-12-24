@@ -105,14 +105,18 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
             <li key={quote.id} className="qs-chip">
               <div className="qs-chip-head">
                 <div className="qs-chip-source">
-                  <button
-                    type="button"
-                    className="qs-btn qs-btn-link"
-                    aria-label={`Jump to quoted message ${quote.messageLabel}`}
-                    onClick={() => onJumpToSource(quote.messageId)}
-                  >
-                    {quote.messageLabel}
-                  </button>
+                  {quote.messageId ? (
+                    <button
+                      type="button"
+                      className="qs-btn qs-btn-link"
+                      aria-label={`Jump to quoted message ${quote.messageLabel}`}
+                      onClick={() => onJumpToSource(quote.messageId)}
+                    >
+                      {quote.messageLabel}
+                    </button>
+                  ) : (
+                    <strong>{quote.messageLabel}</strong>
+                  )}
                   {quote.edited && <span className="qs-chip-edited">Edited</span>}
                   {quote.shortened && <span className="qs-chip-edited">Shortened to fit</span>}
                 </div>

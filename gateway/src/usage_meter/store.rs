@@ -91,6 +91,9 @@ pub struct Totals {
     pub reserved_usd: f64,
     pub unconfirmed: i64,
     pub unconfirmed_usd: f64,
+    /// Unconfirmed calls whose price is not known: they hold $0, and a cost
+    /// was recorded for them, which a really free call never needs.
+    pub unpriced: i64,
     pub latest: String,
 }
 
@@ -103,6 +106,7 @@ impl Totals {
         self.reserved_usd += t.reserved_usd;
         self.unconfirmed += t.unconfirmed;
         self.unconfirmed_usd += t.unconfirmed_usd;
+        self.unpriced += t.unpriced;
         if t.latest > self.latest {
             self.latest = t.latest.clone();
         }
@@ -160,6 +164,7 @@ macro_rules! totals_sql {
                 SUM(paid = 1 AND (status = 'unconfirmed' OR (status = 'reserved' AND created_at < ?1))),
                 TOTAL(CASE WHEN paid = 1 AND (status = 'unconfirmed' OR (status = 'reserved' AND created_at < ?1))
                       THEN reserved_usd END),
+                SUM(paid = 1 AND status = 'unconfirmed' AND reserved_usd = 0 AND actual_usd IS NOT NULL),
                 MAX(created_at)
              FROM ",
             $from,
@@ -189,7 +194,8 @@ fn map_totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<Totals> {
         reserved_usd: r.get(5)?,
         unconfirmed: r.get(6)?,
         unconfirmed_usd: r.get(7)?,
-        latest: r.get(8)?,
+        unpriced: r.get(8)?,
+        latest: r.get(9)?,
     })
 }
 

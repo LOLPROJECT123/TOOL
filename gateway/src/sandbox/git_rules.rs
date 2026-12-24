@@ -10,6 +10,7 @@
 
 use super::git_map::{self, GitMap};
 use super::git_private::{self, Seen, Settings};
+use super::run_first;
 use super::git_takeover::{self, Outcome, Why};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -45,15 +46,17 @@ fn check_workspace(map: &GitMap) -> Result<(), String> {
 }
 
 /// macOS takes other letter case for a folder, its rules match letters: a
-/// hooks folder of the work tree is named as the disk spells it.
+/// kept folder of the work tree is named as the disk spells it.
 fn check_spelling(map: &GitMap) -> Result<(), String> {
-    for dir in map.hooks_dirs.iter().filter(|d| !map.git_dirs.iter().any(|g| d.starts_with(g))) {
+    let hooks = map.hooks_dirs.iter().map(|d| (d, "core.hooksPath spells"));
+    let submodules = map.submodule_dirs.iter().map(|d| (d, "the repository's index spells"));
+    for (dir, who) in hooks.chain(submodules).filter(|(d, _)| !map.git_dirs.iter().any(|g| d.starts_with(g))) {
         let mut at = map.workspace.clone();
         for part in dir.strip_prefix(&map.workspace).unwrap_or(dir).components() {
             let exact = std::fs::read_dir(&at).is_ok_and(|mut all| all.any(|e| e.is_ok_and(|e| e.file_name() == part.as_os_str())));
             if !exact {
                 return Err(git_map::refused(&format!(
-                    "core.hooksPath spells {} differently from the folder on disk: correct the letter case from a normal terminal",
+                    "{who} {} differently from the folder on disk: correct the letter case from a normal terminal",
                     dir.strip_prefix(&map.workspace).unwrap_or(dir).display()
                 )));
             }
@@ -87,7 +90,7 @@ fn check_hooks_folders(map: &GitMap) -> Result<(), String> {
     });
     match missing {
         Some(dir) => Err(git_map::refused(&format!(
-            "the hooks folder {} does not exist: create it (empty), or run the hook tool's own install, from a normal terminal",
+            "the hooks folder {} does not exist: create it (empty). If this repository is yours, you can instead run the hook tool's own install in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.",
             dir.strip_prefix(&map.workspace).unwrap_or(dir).display()
         ))),
         None => Ok(()),
@@ -106,7 +109,7 @@ struct Kept<'a> {
 }
 
 fn kept(map: &GitMap) -> Kept<'_> {
-    let all: std::collections::BTreeSet<&PathBuf> = map.git_dirs.iter().chain(&map.hooks_dirs).collect();
+    let all: std::collections::BTreeSet<&PathBuf> = map.git_dirs.iter().chain(&map.hooks_dirs).chain(&map.submodule_dirs).collect();
     let mut folders: Vec<&PathBuf> =
         all.iter().copied().filter(|f| !all.iter().any(|a| a != f && f.starts_with(a))).collect();
     let outside = |p: &&PathBuf| !folders.iter().any(|f| p.starts_with(f));
@@ -124,7 +127,7 @@ const CROSS_DEVICE_NOTE: &str = "For a sandboxed command, each folder above a gi
 /// A line to add to a command's output when it shows one of the two refusals
 /// that the git note does not cover.
 pub(crate) fn note_for_output(map: &GitMap, macos: bool, stdout: &[u8], stderr: &[u8]) -> Option<&'static str> {
-    if map.git_dirs.is_empty() && map.hooks_dirs.is_empty() {
+    if map.git_dirs.is_empty() && map.hooks_dirs.is_empty() && map.submodule_dirs.is_empty() {
         return None;
     }
     let text = format!("{}\n{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)).to_lowercase();
@@ -296,16 +299,31 @@ pub(crate) struct PrivateRun {
     git_dir: PathBuf,
     /// The private git folder.
     private: PathBuf,
+    followed: Followed,
+    /// What the launcher reports to, held open until the run is over.
+    _status: Option<std::fs::File>,
     done: bool,
+}
+
+/// What is known of the run's first process.
+enum Followed {
+    /// No launcher was started.
+    Not,
+    /// One was, and its first process is not held.
+    Lost,
+    First(run_first::First),
 }
 
 impl PrivateRun {
     /// `ws` is the path the workspace is bound at.
     pub(crate) fn start(root: &Path, map: &GitMap, ws: &Path, git_dir: PathBuf) -> Result<Self, String> {
         let name = uuid::Uuid::new_v4().simple().to_string();
+        if let Some(proc) = run_first::proc_root() {
+            run_first::boot_id(&proc).ok_or("the computer's start could not be read")?;
+        }
         let seen = Seen { settings: Settings::Copy, objects: PathBuf::from(OBJECTS_AT), hooks: ws.join(".git/hooks") };
         let private = git_private::snapshot(root, &name, &map.workspace, &git_dir, &seen)?;
-        Ok(PrivateRun { root: root.to_path_buf(), name, git_dir, private: private.git_dir, done: false })
+        Ok(PrivateRun { root: root.to_path_buf(), name, git_dir, private: private.git_dir, followed: Followed::Not, _status: None, done: false })
     }
 
     /// The folder of this run.
@@ -317,6 +335,49 @@ impl PrivateRun {
     #[cfg(test)]
     pub(crate) fn private_git_folder(&self) -> &Path {
         &self.private
+    }
+
+    /// Call before the launcher is started: from here on the run is taken over
+    /// only once its first process is seen to have ended.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn launching(&mut self) -> Result<(), String> {
+        if let Some(proc) = run_first::proc_root() {
+            let boot = run_first::boot_id(&proc).ok_or("the computer's start could not be read")?;
+            git_private::note(&self.folder(), run_first::BOOT, &boot)?;
+        }
+        self.followed = Followed::Lost;
+        Ok(())
+    }
+
+    /// Takes a handle on the launcher's first process, `pid`, and records it.
+    /// Call while the launcher is a child that has not been waited for.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn launched(&mut self, pid: u32, launcher: u32) {
+        let Some(proc) = run_first::proc_root() else { return };
+        let first = match run_first::First::open(&proc, pid) {
+            Ok(Some(first)) => first,
+            _ => return tracing::warn!(pid, "The first process of a sandboxed run could not be opened"),
+        };
+        match first.stat() {
+            Ok(Some(stat)) if stat.parent == launcher => {
+                let line = format!("{} {}\n", first.pid, stat.start);
+                if let Err(e) = git_private::note(&self.folder(), run_first::PROCESS, &line) {
+                    tracing::warn!(error = %e, "The first process of a sandboxed run was not recorded");
+                }
+                self.followed = Followed::First(first);
+            }
+            _ => tracing::warn!(pid, "That process is not the sandbox launcher's"),
+        }
+    }
+
+    /// Records the run's first process and lets the launcher go on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn follow(&mut self, report: run_first::Report, launcher: Option<u32>) {
+        let (pid, release) = report.started();
+        if let (Some(pid), Some(launcher)) = (pid, launcher) {
+            self.launched(pid, launcher);
+        }
+        self._status = Some(release.release());
     }
 
     /// The command was never started.
@@ -333,7 +394,13 @@ impl PrivateRun {
     /// launcher was ended by a signal: its processes may not be gone yet.
     pub(crate) fn end(mut self, timed_out: bool, cancelled: bool, exit_code: Option<i32>) -> Option<String> {
         let folder = self.folder();
-        let line = match not_taken_over(timed_out, cancelled, exit_code) {
+        // Seen from outside: nothing of the run is going any more.
+        let unseen = match &self.followed {
+            Followed::Not => None,
+            Followed::Lost => Some("its processes could not be followed".to_string()),
+            Followed::First(first) => first.wait_end(run_first::limit()).err(),
+        };
+        let line = match not_taken_over(timed_out, cancelled, exit_code).map(String::from).or(unseen) {
             Some(why) => {
                 if let Err(e) = git_private::keep(&self.root, &self.name) {
                     tracing::warn!(error = %e, "A private git folder could not be marked as kept");
@@ -386,6 +453,11 @@ pub(crate) fn end_unfinished_runs(root: &Path, folders: Vec<PathBuf>) -> Vec<Str
     let mut lines = Vec::new();
     for folder in folders {
         let Some(name) = folder.file_name().and_then(|n| n.to_str()) else { continue };
+        // Left as it is for a later start, unless nothing of it is going.
+        if let Err(why) = run_first::end_earlier_run(&folder) {
+            lines.push(one_line(&format!("Git: a run of an earlier gateway was left as it is because {why}: {}.", folder.display())));
+            continue;
+        }
         let done = match git_private::read_record(&folder) {
             Ok(record) => {
                 lines.extend(outcome_line(&git_takeover::recover(&folder, &record.git_dir)));
@@ -525,16 +597,6 @@ pub(crate) fn outcome_line(out: &Outcome) -> Option<String> {
         line.push_str(&format!(" New commits without a signature: {}.", out.unsigned_commits));
     }
     Some(one_line(&line))
-}
-
-/// The command as it is started. In a run with a private folder a shell is the
-/// first process of the sandbox and runs the command as its child: with
-/// `exec`, so that a name is a program's as without the shell, never one of the
-/// shell's own commands.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn command_line<'a>(parts: &[&'a str], private: bool) -> Vec<&'a str> {
-    let first: &[&str] = if private { &["/bin/sh", "-c", "(exec \"$@\"); exit $?", "sh"] } else { &[] };
-    first.iter().chain(parts).copied().collect()
 }
 
 /// A string literal of the Seatbelt profile language.

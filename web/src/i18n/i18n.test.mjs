@@ -5,6 +5,7 @@ import {
   createTrapStack,
   dequeueAnnouncement,
   enqueueAnnouncement,
+  shouldWrapFocusTrap,
 } from './a11yHelpers.ts';
 import {
   DEFAULT_LOCALE,
@@ -348,6 +349,22 @@ describe('focus trap stack', () => {
     stack.remove(inner);
     assert.equal(stack.isTop(outer), true);
     assert.equal(stack.size(), 1);
+  });
+});
+
+describe('shouldWrapFocusTrap()', () => {
+  it('wraps Shift+Tab from container or first element to last', () => {
+    assert.equal(shouldWrapFocusTrap('backward', false, true, true), true);
+    assert.equal(shouldWrapFocusTrap('backward', true, false, true), true);
+    assert.equal(shouldWrapFocusTrap('backward', false, false, true), false);
+    assert.equal(shouldWrapFocusTrap('backward', false, false, false), true);
+  });
+
+  it('wraps Tab only from last element or outside container', () => {
+    assert.equal(shouldWrapFocusTrap('forward', false, true, true), false);
+    assert.equal(shouldWrapFocusTrap('forward', true, false, true), true);
+    assert.equal(shouldWrapFocusTrap('forward', false, false, true), false);
+    assert.equal(shouldWrapFocusTrap('forward', false, false, false), true);
   });
 });
 

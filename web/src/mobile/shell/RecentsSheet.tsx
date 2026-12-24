@@ -28,19 +28,29 @@ export function RecentsSheet({ title, items, empty, onPick, onClose }: Props) {
 
 /** The recents a later screen offers, or why there are none. */
 export function EntryRecents({ entry, onPick, onClose }: { entry: MobileEntry; onPick: (id: string) => void; onClose: () => void }) {
-  const [state, setState] = useState<{ items: Recent[] | null; empty: string }>({
+  const [state, setState] = useState<{ entryId: string; items: Recent[] | null; empty: string }>({
+    entryId: entry.id,
     items: entry.recents ? null : [],
     empty: 'Nothing recent yet.',
   });
   useEffect(() => {
     let stale = false;
     if (entry.recents) readRecents(entry).then(
-      (items) => !stale && setState({ items, empty: 'Nothing recent yet.' }),
-      () => !stale && setState({ items: [], empty: 'Could not load the recent items.' }),
+      (items) => !stale && setState({ entryId: entry.id, items, empty: 'Nothing recent yet.' }),
+      () => !stale && setState({ entryId: entry.id, items: [], empty: 'Could not load the recent items.' }),
     );
     return () => {
       stale = true;
     };
   }, [entry]);
-  return <RecentsSheet title={entry.title} items={state.items} empty={state.empty} onPick={onPick} onClose={onClose} />;
+  const current = state.entryId === entry.id;
+  return (
+    <RecentsSheet
+      title={entry.title}
+      items={current ? state.items : entry.recents ? null : []}
+      empty={current ? state.empty : 'Nothing recent yet.'}
+      onPick={onPick}
+      onClose={onClose}
+    />
+  );
 }

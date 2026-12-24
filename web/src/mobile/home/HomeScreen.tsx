@@ -9,6 +9,7 @@ import { Composer } from './Composer';
 import { Messages } from './Messages';
 import { NeedsYou } from './NeedsYou';
 import { ChatRows } from './Sidebar';
+import { lockLine } from './normalize';
 import type { Chat } from './useChat';
 
 interface Props {
@@ -24,6 +25,8 @@ interface Props {
   /** Goes to the Agent screen, when this build has one. */
   openTask: (() => void) | null;
   active: boolean;
+  /** Incremented whenever Home is visited or left, so transient UI resets cleanly. */
+  homeVisit: number;
   reachable: boolean;
   /** The sign-in notice is up: it says why nothing loads, once. */
   signedOut: boolean;
@@ -32,8 +35,8 @@ interface Props {
 const greeting = (hour: number) => (hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening');
 
 export function HomeScreen(props: Props) {
-  const { chat, chatId, sessions, sessionsProblem, modelsOpen, setModelsOpen, openTask } = props;
-  const [task, setTask] = useState(false);
+  const { chat, chatId, sessions, sessionsProblem, modelsOpen, setModelsOpen, openTask, homeVisit } = props;
+  const [taskFor, setTaskFor] = useState<{ chatId: string | null; visit: number } | null>(null);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelNote, setModelNote] = useState('');
@@ -43,14 +46,18 @@ export function HomeScreen(props: Props) {
     if (props.active) void readLock();
   }, [props.active, readLock]);
   const openModels = () => {
+    if (!chat.ready) return;
     setModelNote('');
     setModelsOpen(true);
   };
+  const showTask = !openTask && taskFor !== null && taskFor.chatId === chatId && taskFor.visit === homeVisit;
   const [hello] = useState(() => greeting(new Date().getHours()));
   const fresh = !chatId && chat.streamingText === null;
   const known = chat.ready && !chat.lockUnknown;
   const privacyName = known ? chat.effective.name : 'Privacy unknown';
   const stricter = known && chat.effective.level !== chat.privacy;
+  // Said as long as it holds, also before the models have been found.
+  const offLine = lockLine(chat.privacy, chat.gatewayLock);
   const chips = (before: () => void) => (
     <>
       <button
@@ -88,10 +95,10 @@ export function HomeScreen(props: Props) {
           <Icon path={ICONS.menu} />
         </button>
         <div className="m-switch" role="group" aria-label="Chat or task">
-          <button type="button" aria-pressed={!task} onClick={() => setTask(false)}>
+          <button type="button" aria-pressed={!showTask} onClick={() => setTaskFor(null)}>
             Chat
           </button>
-          <button type="button" aria-pressed={task} onClick={() => (openTask ? openTask() : setTask(true))}>
+          <button type="button" aria-pressed={showTask} onClick={() => (openTask ? openTask() : setTaskFor({ chatId, visit: homeVisit }))}>
             Task
           </button>
         </div>
@@ -102,7 +109,7 @@ export function HomeScreen(props: Props) {
           type="button"
           className="m-icon"
           onClick={() => {
-            setTask(false);
+            setTaskFor(null);
             chat.newChat();
           }}
           aria-label="New chat"
@@ -111,7 +118,7 @@ export function HomeScreen(props: Props) {
         </button>
       </header>
 
-      {task ? (
+      {showTask ? (
         <div className="m-scroll m-center">
           <h1>Tasks are not available here yet</h1>
           <p>The phone layout cannot start a task. Agents and their tasks are in the full layout.</p>
@@ -122,6 +129,11 @@ export function HomeScreen(props: Props) {
       ) : (
         <>
           <div className="m-chips">{chips(() => {})}</div>
+          {offLine && (
+            <p className="m-note m-lockline" role="status">
+              {offLine}
+            </p>
+          )}
           {!chat.ready && !chat.setupProblem && !props.signedOut && props.reachable && (
             <p className="m-note" role="status">
               Looking for models…
@@ -129,7 +141,7 @@ export function HomeScreen(props: Props) {
           )}
           {chat.setupProblem && !props.signedOut && (
             <p className="m-problem">
-              {chat.setupProblem}
+              <span role="alert">{chat.setupProblem}</span>
               <button type="button" className="m-text-button" onClick={chat.retrySetup}>
                 Try again
               </button>
@@ -142,7 +154,11 @@ export function HomeScreen(props: Props) {
               {chat.startNote && <p className="m-note">{chat.startNote}</p>}
               {!props.signedOut && <NeedsYou active={props.active} reachable={props.reachable} />}
               <h2 className="m-subhead">Recent chats</h2>
-              {sessionsProblem && !props.signedOut && <p className="m-problem">{sessionsProblem}</p>}
+              {sessionsProblem && !props.signedOut && (
+                <p className="m-problem" role="alert">
+                  {sessionsProblem}
+                </p>
+              )}
               {!sessionsProblem && sessions?.length === 0 && <p>No chats yet.</p>}
               <ChatRows sessions={(sessions ?? []).slice(0, 5)} onOpen={props.openChat} />
             </div>
@@ -155,11 +171,19 @@ export function HomeScreen(props: Props) {
 
       {settingsOpen && (
         <Sheet title="Model and privacy" onClose={() => setSettingsOpen(false)}>
-          <div className="m-chips">{chips(() => setSettingsOpen(false))}</div>
+          <div className="m-scroll">
+            <div className="m-chips">{chips(() => setSettingsOpen(false))}</div>
+          </div>
         </Sheet>
       )}
       {modelsOpen && chat.ready && (
-        <Sheet title="Model" onClose={() => setModelsOpen(false)}>
+        <Sheet
+          title="Model"
+          onClose={() => {
+            setModelNote('');
+            setModelsOpen(false);
+          }}
+        >
           <div className="m-scroll">
             {modelNote && (
               <p className="m-problem" role="alert">
@@ -183,25 +207,28 @@ export function HomeScreen(props: Props) {
       )}
       {privacyOpen && (
         <Sheet title="Privacy" onClose={() => setPrivacyOpen(false)}>
-          <p>This sets the Local Only lock on the computer running Harness, for every device and bot.</p>
-          {chat.lockUnknown && <p>The lock can't be read right now. Messages go as Local Only.</p>}
-          {stricter && <p>This chat is {chat.effective.name}, which is stricter than your choice here, so that is what it is sent with.</p>}
-          {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
-          {(['local_only', 'api_ok'] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              className="m-row"
-              aria-pressed={!chat.lockUnknown && chat.privacy === value}
-              disabled={chat.lockSource === 'env'}
-              onClick={() => {
-                void chat.changePrivacy(value);
-                setPrivacyOpen(false);
-              }}
-            >
-              <span>{value === 'local_only' ? 'Local Only' : 'API allowed (your own key)'}</span>
-            </button>
-          ))}
+          <div className="m-scroll">
+            <p>This sets the Local Only lock on the computer running Harness, for every device and bot.</p>
+            {chat.lockUnknown && <p>The lock can't be read right now. Messages go as Local Only.</p>}
+            {offLine && <p>{offLine}</p>}
+            {stricter && <p>This chat is {chat.effective.name}, which is stricter than your choice here, so that is what it is sent with.</p>}
+            {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
+            {(['local_only', 'api_ok'] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                className="m-row"
+                aria-pressed={!chat.lockUnknown && chat.privacy === value}
+                disabled={chat.lockSource === 'env'}
+                onClick={() => {
+                  void chat.changePrivacy(value);
+                  setPrivacyOpen(false);
+                }}
+              >
+                <span>{value === 'local_only' ? 'Local Only' : 'API allowed (your own key)'}</span>
+              </button>
+            ))}
+          </div>
         </Sheet>
       )}
     </>

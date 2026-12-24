@@ -844,6 +844,11 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A file of TOOL's own in a run folder, for the owner alone.
+pub(crate) fn note(run_dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    write(&run_dir.join(name), text.as_bytes())
+}
+
 /// Delete a run's folder. Links in it are removed, never followed.
 fn delete(run_dir: &Path) {
     if let Err(e) = std::fs::remove_dir_all(run_dir) {

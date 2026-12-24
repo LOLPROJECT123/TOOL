@@ -21,9 +21,15 @@ What does not work:
   folder is read-only for the command as a whole.
 - With `core.hooksPath` naming a folder in the project, a command cannot change
   anything in it.
+- Submodule folders that aren't set up yet are read-only for sandboxed
+  commands. TOOL finds them in each repository's `index` file, without starting
+  git. With a sparse index git is asked for the folder trees.
 
 A command is not started when TOOL cannot be certain that it can keep these
-folders as they are; the message says why. Cases you can fix yourself:
+folders as they are; the message says why. Cases you can fix yourself (where
+one says to run git or a hook tool: if this repository is yours, run it in a
+normal terminal; if a command made it, look at its settings and hooks first, or
+remove it):
 
 - A hook is a link that leads into a git folder, into the command's own home
   folder or to nothing, or a hooks folder is itself a link: replace the link by
@@ -32,7 +38,15 @@ folders as they are; the message says why. Cases you can fix yourself:
   folder with a working tree instead.
 - `core.hooksPath` names a folder in the project that does not exist (husky
   before its install, for example): create it (empty), or run the hook tool's
-  own install in a normal terminal.
+  own install.
+- A submodule folder is missing or is a link: make it again as an empty folder,
+  or run `git submodule update --init`.
+- Linux only: a sparse checkout leaves a submodule's folder out and it is not
+  there. Check that folder out (`git sparse-checkout add`). macOS runs the
+  command, as no `.git` can be made in the project.
+- A repository's `index` cannot be read: run `git status`.
+- A sparse index folds away more than TOOL lists: run
+  `git sparse-checkout reapply --no-sparse-index`.
 - A link on the way to TOOL's data folder lies in the project (commands that
   may write): open another folder. This holds on Windows too.
 
