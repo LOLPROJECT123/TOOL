@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { FormEvent } from 'react';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
@@ -8,11 +8,15 @@ import { Sheet } from '../shell/Sheet';
 import {
   aggregateProjects,
   cardKindLabel,
+  chatSends,
   filterProjects,
   formatCheckedTime,
   formatRelativeTime,
   loadPinnedIds,
   modelLabel,
+  namedFailure,
+  openRequestCount,
+  parseInboxNeedsYou,
   parseSessionsResponse,
   privacyLabel,
   savePinnedIds,
@@ -26,8 +30,10 @@ const REFRESH_ICON = 'M4 12a8 8 0 0 1 13.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 
 
 const COULD_NOT_CHATS = 'Could not load your chats.';
 const COULD_NOT_INBOX = 'Could not check what needs you.';
-const COULD_NOT_CREATE = 'Could not create the chat.';
 const THREAD_PAGE_SIZE = 50;
+
+// Lives as long as the page, so a request is not forgotten with the screen.
+const newChats = chatSends();
 
 export default function ProjectsScreen() {
   const [sessions, setSessions] = useState<SessionRecord[] | null>(null);
@@ -47,14 +53,28 @@ export default function ProjectsScreen() {
   const [showNew, setShowNew] = useState(false);
 
   const [newTitle, setNewTitle] = useState('');
-  const [creating, setCreating] = useState(false);
   const [createProblem, setCreateProblem] = useState<string | null>(null);
+  const sends = useSyncExternalStore(newChats.subscribe, newChats.get);
+  const creating = sends.sending !== null;
+
+  const mountedRef = useRef(true);
+  const snapshotSeqRef = useRef(0);
+  const createGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const applySnapshot = useCallback(async () => {
+    const seq = ++snapshotSeqRef.current;
     const [sessionsRes, inboxRes] = await Promise.allSettled([
       getJson<unknown>('/api/sessions', COULD_NOT_CHATS),
       getJson<InboxSnapshot>('/api/inbox', COULD_NOT_INBOX),
     ]);
+    if (!mountedRef.current || snapshotSeqRef.current !== seq) return;
 
     if (sessionsRes.status === 'fulfilled') {
       const parsed = parseSessionsResponse(sessionsRes.value);
@@ -70,15 +90,18 @@ export default function ProjectsScreen() {
       setSessionsProblem(messageOf(sessionsRes.reason, COULD_NOT_CHATS));
     }
 
-    if (inboxRes.status === 'fulfilled' && Array.isArray(inboxRes.value?.needs_you)) {
-      setNeedsYou(inboxRes.value.needs_you);
-      setInboxProblem(null);
-    } else if (inboxRes.status === 'rejected') {
-      setNeedsYou(null);
-      setInboxProblem(messageOf(inboxRes.reason, COULD_NOT_INBOX));
+    if (inboxRes.status === 'fulfilled') {
+      const parsedInbox = parseInboxNeedsYou(inboxRes.value?.needs_you);
+      if (parsedInbox === null) {
+        setNeedsYou(null);
+        setInboxProblem(COULD_NOT_INBOX);
+      } else {
+        setNeedsYou(parsedInbox);
+        setInboxProblem(null);
+      }
     } else {
       setNeedsYou(null);
-      setInboxProblem(COULD_NOT_INBOX);
+      setInboxProblem(messageOf(inboxRes.reason, COULD_NOT_INBOX));
     }
 
     setCheckedAt(formatCheckedTime(new Date()));
@@ -91,47 +114,14 @@ export default function ProjectsScreen() {
   }, [applySnapshot]);
 
   useEffect(() => {
-    let active = true;
-    const loadInitial = async () => {
-      const [sessionsRes, inboxRes] = await Promise.allSettled([
-        getJson<unknown>('/api/sessions', COULD_NOT_CHATS),
-        getJson<InboxSnapshot>('/api/inbox', COULD_NOT_INBOX),
-      ]);
-      if (!active) return;
-
-      if (sessionsRes.status === 'fulfilled') {
-        const parsed = parseSessionsResponse(sessionsRes.value);
-        if (parsed === null) {
-          setSessions(null);
-          setSessionsProblem(COULD_NOT_CHATS);
-        } else {
-          setSessions(parsed);
-          setSessionsProblem(null);
-        }
-      } else {
-        setSessions(null);
-        setSessionsProblem(messageOf(sessionsRes.reason, COULD_NOT_CHATS));
-      }
-
-      if (inboxRes.status === 'fulfilled' && Array.isArray(inboxRes.value?.needs_you)) {
-        setNeedsYou(inboxRes.value.needs_you);
-        setInboxProblem(null);
-      } else if (inboxRes.status === 'rejected') {
-        setNeedsYou(null);
-        setInboxProblem(messageOf(inboxRes.reason, COULD_NOT_INBOX));
-      } else {
-        setNeedsYou(null);
-        setInboxProblem(COULD_NOT_INBOX);
-      }
-
-      setCheckedAt(formatCheckedTime(new Date()));
-      setLoading(false);
-    };
-    void loadInitial();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void applySnapshot();
+    });
     return () => {
-      active = false;
+      cancelled = true;
     };
-  }, []);
+  }, [applySnapshot]);
 
   const aggregated = useMemo(
     () => (sessions === null ? { projects: [], orphanWaitingCards: [], waitingTotal: null } : aggregateProjects(sessions, needsYou, pinnedIds)),
@@ -153,11 +143,9 @@ export default function ProjectsScreen() {
     (filter === 'all' || filter === 'waiting');
 
   const handleTogglePin = (projectId: string) => {
-    setPinnedIds((prev) => {
-      const next = togglePinnedId(prev, projectId);
-      setPinStorageOk(savePinnedIds(next));
-      return next;
-    });
+    const next = togglePinnedId(pinnedIds, projectId);
+    setPinnedIds(next);
+    setPinStorageOk(savePinnedIds(next));
   };
 
   const handleOpenProject = (projectId: string) => {
@@ -165,43 +153,78 @@ export default function ProjectsScreen() {
     setVisibleThreads(THREAD_PAGE_SIZE);
   };
 
+  const openNewSheet = () => {
+    createGenRef.current += 1;
+    setCreateProblem(null);
+    setShowNew(true);
+  };
+
+  const closeNewSheet = () => {
+    createGenRef.current += 1;
+    newChats.leave();
+    setCreateProblem(null);
+    setShowNew(false);
+  };
+
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     const trimmed = newTitle.trim();
     if (!trimmed) {
       setCreateProblem('Enter a chat title.');
       return;
     }
-    setCreating(true);
+    const gen = ++createGenRef.current;
     setCreateProblem(null);
-    try {
-      await getJson<SessionRecord>(
-        '/api/sessions',
-        COULD_NOT_CREATE,
-        postJson({
-          title: trimmed,
-          privacy_class: 'local_only',
-          provider: 'local_builtin',
-          model_id: 'qwen3-4b-local',
-          efficiency_mode: 'Auto',
-          explanation_level: 'Simple',
-          runtime_adapter: 'native',
-        }),
-      );
-      setNewTitle('');
-      setShowNew(false);
-      await refresh();
-    } catch (err) {
-      setCreateProblem(messageOf(err, COULD_NOT_CREATE));
-    } finally {
-      setCreating(false);
-    }
+    const what = `Could not create "${trimmed}"`;
+    const created = await newChats.send(
+      trimmed,
+      () =>
+        getJson<SessionRecord>(
+          '/api/sessions',
+          what,
+          postJson({
+            title: trimmed,
+            privacy_class: 'local_only',
+            provider: 'local_builtin',
+            model_id: 'qwen3-4b-local',
+            efficiency_mode: 'Auto',
+            explanation_level: 'Simple',
+            runtime_adapter: 'native',
+          }),
+        ),
+      () => (mountedRef.current && createGenRef.current === gen ? setCreateProblem : null),
+      (err) => namedFailure(what, messageOf(err, '')),
+    );
+    if (!created || !mountedRef.current) return;
+    // Only the words that were sent are cleared.
+    setNewTitle((now) => (now.trim() === trimmed ? '' : now));
+    if (createGenRef.current === gen) setShowNew(false);
+    await refresh();
   };
+
+  const sendNotes = (
+    <>
+      {sends.sending?.left && (
+        <p className="m-note" role="status">
+          Still creating &quot;{sends.sending.title}&quot;. Check the list before trying again.
+        </p>
+      )}
+      {sends.failed.map((message, i) => (
+        <p key={`${i}:${message}`} className="m-problem">
+          <span role="alert">{message}</span>{' '}
+          <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => newChats.dismiss(i)}>
+            Dismiss
+          </button>
+        </p>
+      ))}
+    </>
+  );
 
   return (
     <section aria-label="Projects">
       <div className="m-proj-toolbar">
-        <button type="button" className="m-pill m-strong" onClick={() => setShowNew(true)}>
+        <button type="button" className="m-pill m-strong" onClick={openNewSheet}>
           <Icon path={ICONS.new} size={18} />
           <span>New chat</span>
         </button>
@@ -254,9 +277,16 @@ export default function ProjectsScreen() {
         </p>
       )}
 
+      {sendNotes}
+
       {sessionsProblem && (
         <p className="m-problem" role="alert">
           {sessionsProblem}
+        </p>
+      )}
+      {sessions === null && needsYou !== null && openRequestCount(needsYou) > 0 && (
+        <p className="m-note" role="status">
+          {openRequestCount(needsYou) === 1 ? '1 request is' : `${openRequestCount(needsYou)} requests are`} waiting on you, but the chats could not be read.
         </p>
       )}
 
@@ -274,7 +304,7 @@ export default function ProjectsScreen() {
             <>
               <strong>No chats yet</strong>
               <p>Start a Local Only chat on the computer running TOOL.</p>
-              <button type="button" className="m-pill m-strong" onClick={() => setShowNew(true)}>
+              <button type="button" className="m-pill m-strong" onClick={openNewSheet}>
                 New chat
               </button>
             </>
@@ -371,7 +401,9 @@ export default function ProjectsScreen() {
               const cards = selectedProject.waitingBySessionId[thread.id] ?? [];
               return (
                 <article key={thread.id} className="m-proj-thread">
-                  <span className="m-proj-thread-title">{thread.title || 'Untitled chat'}</span>
+                  <span className="m-proj-thread-title">
+                    {typeof thread.title === 'string' && thread.title ? thread.title : 'Untitled chat'}
+                  </span>
                   <div className="m-proj-meta">
                     <span>{privacyLabel(thread.privacy_class)}</span>
                     <span>{modelLabel(thread.model_id)}</span>
@@ -405,7 +437,7 @@ export default function ProjectsScreen() {
       )}
 
       {showNew && (
-        <Sheet title="New chat" onClose={() => setShowNew(false)}>
+        <Sheet title="New chat" onClose={closeNewSheet}>
           <form onSubmit={(e) => void handleCreate(e)}>
             <p className="m-note">
               Creates a Local Only chat on the computer running TOOL using the built-in local model. Separate projects aren&apos;t available yet.
@@ -419,7 +451,7 @@ export default function ProjectsScreen() {
                 onChange={(e) => setNewTitle(e.target.value)}
                 placeholder="e.g. Launch plan"
                 autoFocus
-                disabled={creating}
+                disabled={sends.sending !== null && !sends.sending.left}
               />
             </div>
             {createProblem && (
@@ -427,12 +459,13 @@ export default function ProjectsScreen() {
                 {createProblem}
               </p>
             )}
+            {sendNotes}
             <div className="m-proj-actions">
               <button type="submit" className="m-pill m-strong" disabled={creating}>
-                {creating ? 'Creating…' : 'Create chat'}
+                {creating && !sends.sending?.left ? 'Creating…' : 'Create chat'}
               </button>
-              <button type="button" className="m-pill" onClick={() => setShowNew(false)} disabled={creating}>
-                Cancel
+              <button type="button" className="m-pill" onClick={closeNewSheet}>
+                {creating ? 'Close' : 'Cancel'}
               </button>
             </div>
           </form>
