@@ -194,6 +194,28 @@ async fn a_tucked_away_chat_keeps_its_summary_and_puts_back_in_the_copy_only() {
 }
 
 #[tokio::test]
+async fn a_copy_made_after_putting_back_is_sent_and_marked_like_the_chat() {
+    let e = env();
+    let sid = talk(&e, 10);
+    tuck(&e, &sid).await;
+    for i in 10..20 {
+        say(&e, &sid, if i % 2 == 0 { "user" } else { "assistant" }, &format!("turn {i}"));
+    }
+    tuck(&e, &sid).await;
+    let flags = |s: &str| e.db.list_events_since(s, 0).unwrap().iter().map(|v| v.compacted).collect::<Vec<_>>();
+    let ids = summaries(&e, &sid);
+    // The newest put back, then the older one too.
+    for snapshot in [&ids[1], &ids[0]] {
+        let (st, v) = put_back(&e, snapshot).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (bid, _) = copy_of(&e, &sid).await;
+        assert_eq!(prompt(&e, &bid), prompt(&e, &sid));
+        assert_eq!(flags(&bid), flags(&sid));
+        chain_holds(&e, &bid);
+    }
+}
+
+#[tokio::test]
 async fn stored_originals_in_the_copy_outlive_the_first_chat() {
     let e = env();
     let sid = talk(&e, 10);
