@@ -600,6 +600,12 @@ fn plan(ws: &Path, map: &GitMap) -> Result<Plan, String> {
             found.insert(resolve(ws, &h, true)?);
         }
     }
+    for s in &map.submodule_dirs {
+        let s = super::strip_verbatim_prefix(s);
+        if !covered(&found, &s) {
+            found.insert(resolve(ws, &s, false)?);
+        }
+    }
     for f in &map.files {
         let f = super::strip_verbatim_prefix(f);
         if covered(&found, &f) {
@@ -664,7 +670,7 @@ fn walk(top: &Path, max: usize, open: fn(&Path) -> Result<Item, u32>) -> Result<
         out.push(Found { item, about, path });
         if out.len() + queue.len() > max {
             return Err(format!(
-                "{} holds more than {} files besides its objects: run `git gc` or remove what does not belong there, from a normal terminal",
+                "{} holds more than {} files besides its objects: remove what does not belong there, from a normal terminal. If this repository is yours, run `git gc` in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.",
                 top.display(),
                 max
             ));
@@ -1051,7 +1057,7 @@ fn hold_inner(scope: &mut RunScope, map: &GitMap, write: bool, private: &[PathBu
     if private.iter().chain(std::iter::once(&journal)).any(holds_tool_data) {
         return Err("the workspace holds TOOL's data folder: choose another workspace".into());
     }
-    if map.git_dirs.is_empty() && map.hooks_dirs.is_empty() && map.files.is_empty() {
+    if map.git_dirs.is_empty() && map.hooks_dirs.is_empty() && map.submodule_dirs.is_empty() && map.files.is_empty() {
         return Ok(());
     }
     let mut held = Held { journal: journal.clone(), run: scope.container().name().to_string(), records: Vec::new() };
@@ -2082,6 +2088,34 @@ mod tests {
             assert!(err.contains(git_map::NOT_SAVED_NOTE), "{args:?}: {err}");
         }
         assert_eq!(records(&r.journal), 0);
+    }
+
+    #[test]
+    fn a_submodule_folder_that_is_not_set_up_is_read_only() {
+        let _serial = serial();
+        let r = folder();
+        git(&r.ws, &["init", "--quiet"]);
+        let entry = format!("160000,{},vendor/lib", "1".repeat(40));
+        git(&r.ws, &["update-index", "--add", "--cacheinfo", &entry]);
+        std::fs::create_dir_all(r.ws.join("vendor").join("lib")).unwrap();
+        std::fs::create_dir_all(r.ws.join("vendor").join("plain")).unwrap();
+        settle(&r);
+        let map = git_map::scan(&r.ws).unwrap();
+        let kept = plan(&r.ws, &map).unwrap();
+        assert!(kept.read_only.contains(&r.ws.join("vendor").join("lib")), "{:?}", kept.read_only);
+        assert!(kept.keep_name.contains(&r.ws.join("vendor")), "{:?}", kept.keep_name);
+
+        let scope = start(&r);
+        // The control: the same in an ordinary folder.
+        assert_eq!(cmd(&scope, &r.ws, r"mkdir vendor\plain\.git").0, Some(0));
+        assert_eq!(cmd(&scope, &r.ws, r"echo x> vendor\beside.txt").0, Some(0));
+        for line in [r"mkdir vendor\lib\.git", r"echo x> vendor\lib\.git", r"echo x> vendor\lib\added.txt"] {
+            let (code, out) = cmd(&scope, &r.ws, line);
+            assert_ne!(code, Some(0), "{line}: {out}");
+        }
+        assert_eq!(std::fs::read_dir(r.ws.join("vendor").join("lib")).unwrap().count(), 0);
+        drop(scope);
+        std::fs::create_dir(r.ws.join("vendor").join("lib").join("after")).unwrap();
     }
 
     // ---- Time -----------------------------------------------------------

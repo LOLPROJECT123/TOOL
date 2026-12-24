@@ -16,13 +16,19 @@ import {
   formatSince,
   formatSpeed,
   formatTokens,
+  isKnown,
   KIND_LABEL,
   moneyPeriodNote,
+  parseUsageHistoryResponse,
+  parseUsageMeterResponse,
   providerLabel,
   remainingTokensValue,
   ringPercent,
   UNAVAILABLE_MESSAGE,
   validateBalanceInput,
+  balanceFailure,
+  settleBalanceWrite,
+  unconfirmedText,
 } from './format.ts';
 
 /** Matches the exact JSON shape returned by gateway/src/usage_meter/routes.rs. */
@@ -464,4 +470,241 @@ test('formatMeterError returns honest 403 and 404 messages', () => {
   assert.equal(formatMeterError(401), 'Not signed in.');
   assert.equal(formatMeterError(0), "Can't reach Harness.");
   assert.equal(formatMeterError(500, 'Server busy'), 'Server busy');
+});
+
+test('isKnown rejects unexpected kinds and non-finite numbers', () => {
+  assert.equal(isKnown({ kind: 'exact', value: 12, unit: 'tokens' }), true);
+  assert.equal(isKnown({ kind: 'estimated', value: 0, unit: 'USD' }), true);
+  assert.equal(isKnown({ kind: 'unknown', value: 5, unit: 'tokens' }), false);
+  assert.equal(isKnown({ kind: 'approx', value: 5, unit: 'tokens' }), false);
+  assert.equal(isKnown({ kind: 'exact', value: Number.NaN, unit: 'tokens' }), false);
+});
+
+test('string guards protect providerLabel, balanceCurrency, and formatMoney from non-strings', () => {
+  assert.equal(providerLabel(null), 'Unknown provider');
+  assert.equal(providerLabel(42), 'Unknown provider');
+  assert.equal(
+    balanceCurrency({
+      provider: 'openai',
+      reported: { kind: 'unknown', unit: 123 },
+      entered: null,
+      remaining: { kind: 'unknown', unit: null },
+    }, 99),
+    'USD',
+  );
+  assert.equal(formatMoney({ kind: 'exact', value: 3.5, unit: 999 }, null), '$3.50');
+});
+
+test('parseUsageMeterResponse rejects missing/non-object payloads and sanitizes malformed nested entries', () => {
+  assert.equal(parseUsageMeterResponse(null), null);
+  assert.equal(parseUsageMeterResponse('oops'), null);
+  assert.equal(parseUsageMeterResponse([]), null);
+  assert.equal(parseUsageMeterResponse({}), null);
+
+  const parsed = parseUsageMeterResponse({
+    session_id: 123,
+    generated_at: '2026-12-23T09:00:00Z',
+    context: {
+      provider: 42,
+      model: 'claude-sonnet-4',
+      model_is_last_request: 'yes',
+      used: { kind: 'bogus', value: 99, unit: 123 },
+      total: 'bad',
+      percent: { kind: 'exact', value: Number.POSITIVE_INFINITY, unit: 'percent' },
+    },
+    speed: { last_reply: { kind: 'exact', value: 'fast', unit: 'tokens_per_second' } },
+    money: {
+      currency: 456,
+      chat: {
+        no_cost: false,
+        spent: { kind: 'exact', value: 0.5, unit: 'USD' },
+        providers: [null, { provider: 77 }, { provider: 'anthropic', spent: { kind: 'bad', value: 1 } }],
+      },
+      today: null,
+      all_time: {},
+    },
+    balances: 'not-an-array',
+    plans: [null, { provider: '  ' }, { provider: 'openai', used: { kind: 'bad', value: 50 }, resets_at: null }],
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.context.provider, '');
+  assert.deepEqual(parsed.context.used, { kind: 'unknown', unit: 'tokens' });
+  assert.deepEqual(parsed.context.total, { kind: 'unknown', unit: 'tokens' });
+  assert.deepEqual(parsed.context.percent, { kind: 'unknown', unit: 'percent' });
+  assert.deepEqual(parsed.speed.last_reply, { kind: 'unknown', unit: 'tokens_per_second' });
+  assert.equal(parsed.money.currency, 'USD');
+  assert.equal(parsed.money.chat.providers.length, 1);
+  assert.equal(parsed.money.chat.providers[0].provider, 'anthropic');
+  assert.deepEqual(parsed.money.chat.providers[0].spent, { kind: 'unknown', unit: 'USD' });
+  assert.deepEqual(parsed.balances, []);
+  assert.equal(parsed.plans.length, 1);
+  assert.deepEqual(parsed.plans[0].used, { kind: 'unknown', unit: 'percent' });
+  assert.deepEqual(parsed.plans[0].resets_at, { kind: 'unknown', unit: 'unix_seconds' });
+});
+
+test('parseUsageHistoryResponse rejects non-objects and filters malformed rows', () => {
+  assert.equal(parseUsageHistoryResponse(null), null);
+  assert.equal(parseUsageHistoryResponse([]), null);
+  assert.equal(parseUsageHistoryResponse({ from: '2026-12-01' }), null);
+
+  assert.equal(
+    parseUsageHistoryResponse({
+      from: '2026-12-01',
+      to: '2026-12-02',
+      currency: 'USD',
+      rows: 'bad',
+    }),
+    null,
+  );
+  assert.equal(
+    parseUsageHistoryResponse({
+      from: '2026-12-01',
+      to: '2026-12-02',
+      currency: 'USD',
+    }),
+    null,
+  );
+
+  const history = (rows) =>
+    parseUsageHistoryResponse({ from: '2026-12-01', to: '2026-12-02', currency: 'EUR', rows });
+  const good = { date: '2026-12-02', provider: 'anthropic', spent: { kind: 'invalid', value: 10, unit: 'EUR' } };
+  assert.deepEqual(history([good])?.rows[0].spent, { kind: 'unknown', unit: 'EUR' });
+});
+
+test('one unreadable history row refuses the whole answer, so no day says "no paid calls" for it', () => {
+  const history = (rows) =>
+    parseUsageHistoryResponse({ from: '2026-12-01', to: '2026-12-02', currency: 'USD', rows });
+  const good = { date: '2026-12-02', provider: 'anthropic', no_cost: false };
+  assert.ok(history([good]));
+  for (const bad of [
+    null,
+    'row',
+    { provider: 'anthropic' },
+    { date: '2026-12-01' },
+    { date: '2026-12-01', provider: 123 },
+    { date: '2026-12-01', provider: ' ' },
+    { date: 'yesterday', provider: 'anthropic' },
+    { date: '2026-11-30', provider: 'anthropic' },
+    { date: '2026-12-03', provider: 'anthropic' },
+  ]) {
+    assert.equal(history([good, bad]), null, JSON.stringify(bad));
+  }
+});
+
+/** Every field the gateway can send, each with a value that is not a default. */
+function completeAnswer() {
+  const at = '2026-12-23T08:59:00Z';
+  const usd = (value, extra = {}) => ({ kind: 'estimated', value, source: 'spend ledger', measured_at: at, unit: 'USD', ...extra });
+  const unknown = (unit) => ({ kind: 'unknown', unit });
+  const line = () => ({
+    provider: 'anthropic',
+    no_cost: false,
+    spent: usd(1.5, { at_least: true }),
+    reserved: usd(0.25),
+    unconfirmed: unknown('USD'),
+    unconfirmed_calls: 3,
+  });
+  const period = () => ({
+    no_cost: false,
+    spent: usd(1.5, { at_least: true }),
+    reserved: usd(0.25),
+    unconfirmed: usd(0.12),
+    unconfirmed_calls: 2,
+    providers: [line(), { provider: 'ollama', no_cost: true }],
+  });
+  return {
+    ...makeRealResponse(),
+    money: {
+      currency: 'EUR',
+      chat: { ...period(), note: 'The real amount can be lower or higher.' },
+      today: { ...period(), date: '2026-12-23' },
+      all_time: { ...period(), since: '2026-12-01', no_cost: true },
+    },
+    balances: [
+      {
+        provider: 'claude',
+        reported: usd(8),
+        entered: { amount: { ...usd(10), source: 'owner entered' }, date: '2026-12-20' },
+        remaining: usd(7.5),
+        used_more_than_entered: true,
+        note: 'Calls without a confirmed cost are not taken off.',
+      },
+      { provider: 'openai', reported: unknown('USD'), entered: null, remaining: unknown('USD') },
+    ],
+  };
+}
+
+test('a complete, valid meter answer passes through unchanged', () => {
+  assert.deepEqual(parseUsageMeterResponse(completeAnswer()), completeAnswer());
+});
+
+test('a count of unconfirmed calls is kept only when it is a whole number', () => {
+  for (const bad of [-1, 1.5, '3', null]) {
+    const answer = completeAnswer();
+    answer.money.chat.unconfirmed_calls = bad;
+    assert.equal('unconfirmed_calls' in parseUsageMeterResponse(answer).money.chat, false, String(bad));
+  }
+  const rows = [{ date: '2026-12-02', provider: 'anthropic', unconfirmed_calls: 4 }];
+  const history = parseUsageHistoryResponse({ from: '2026-12-01', to: '2026-12-02', rows });
+  assert.equal(history.rows[0].unconfirmed_calls, 4);
+});
+
+test('"at least" figures are rounded down, never up', () => {
+  const money = (value) => formatMoney({ kind: 'estimated', value, unit: 'USD', at_least: true }, 'USD');
+  assert.equal(money(1.239), '≥ $1.23');
+  assert.equal(money(0.00999999), '≥ $0.0099');
+  assert.equal(money(1.29), '≥ $1.29');
+  assert.equal(money(0.29), '≥ $0.29');
+  assert.equal(formatMoney({ kind: 'estimated', value: 1.239, unit: 'USD' }, 'USD'), '$1.24');
+  assert.equal(formatPercent({ kind: 'estimated', value: 25.7, unit: 'percent', at_least: true }), '≥ 25%');
+  assert.equal(formatPercent({ kind: 'estimated', value: 6.19, unit: 'percent', at_least: true }), '≥ 6.1%');
+  assert.equal(formatSpeed({ kind: 'estimated', value: 30.19, unit: 'tokens_per_second', at_least: true }), '≥ 30.1 tok/s');
+  assert.equal(formatTokens({ kind: 'estimated', value: 4999.6, unit: 'tokens', at_least: true }), '≥ 4,999');
+});
+
+test('an unknown unconfirmed amount with a count says how many calls', () => {
+  const unknown = { kind: 'unknown', unit: 'USD' };
+  assert.equal(unconfirmedText({ unconfirmed: unknown, unconfirmed_calls: 3 }, 'USD'), 'unknown (3 calls)');
+  assert.equal(unconfirmedText({ unconfirmed: unknown, unconfirmed_calls: 1 }, 'USD'), 'unknown (1 call)');
+  assert.equal(unconfirmedText({ unconfirmed: unknown, unconfirmed_calls: 0 }, 'USD'), null);
+  assert.equal(unconfirmedText({ unconfirmed: unknown }, 'USD'), null);
+  assert.equal(unconfirmedText({}, 'USD'), null);
+  const known = { kind: 'exact', value: 0.5, unit: 'USD' };
+  assert.equal(unconfirmedText({ unconfirmed: known, unconfirmed_calls: 3 }, 'USD'), '$0.50');
+  assert.equal(unconfirmedText({ unconfirmed: { ...known, value: 0 } }, 'USD'), null);
+});
+
+async function settle(write, open) {
+  const seen = [];
+  await settleBalanceWrite(
+    write,
+    {
+      stillOpen: () => open,
+      saved: () => seen.push('saved'),
+      succeeded: () => seen.push('succeeded'),
+      failed: (reason) => seen.push(`failed: ${reason}`),
+      failedAway: (reason) => seen.push(`failed away: ${reason}`),
+    },
+    'Could not save balance.',
+  );
+  return seen;
+}
+
+test('a saved balance reaches the meter even when its editor was closed or left', async () => {
+  assert.deepEqual(await settle(async () => {}, false), ['saved']);
+  assert.deepEqual(await settle(async () => {}, true), ['saved', 'succeeded']);
+});
+
+test('a failed save is told to the editor, or to the meter once the editor is gone', async () => {
+  const fail = async () => {
+    throw new Error("Can't reach Harness.");
+  };
+  assert.deepEqual(await settle(fail, true), ["failed: Can't reach Harness."]);
+  assert.deepEqual(await settle(fail, false), ["failed away: Can't reach Harness."]);
+  assert.deepEqual(await settle(async () => Promise.reject('odd'), false), ['failed away: Could not save balance.']);
+  assert.deepEqual(balanceFailure('clear', 'openai', 'Server busy'), {
+    provider: 'openai',
+    message: 'Could not clear the balance for OpenAI. Server busy',
+  });
 });

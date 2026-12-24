@@ -60,9 +60,22 @@ inheriting permissions from the folder above, and get them back afterwards:
 - folders between those and the workspace: their content stays writable, the
   folders themselves cannot be renamed or removed by the command.
 
-A command is not started when:
+Submodule folders that aren't set up yet are read-only for sandboxed commands.
+TOOL finds them in each repository's `index` file, without starting git. With a
+sparse index git is asked for the folder trees.
+
+A command is not started in the cases below. Where one says to run git: if this
+repository is yours, run it in a normal terminal; if a command made it, look at
+its settings and hooks first, or remove it.
 
 - a git folder, a hooks folder or a folder above one is a link;
+- a submodule folder is missing or is a link: make it again as an empty folder,
+  or run `git submodule update --init`;
+- a sparse checkout leaves a submodule's folder out and it is not there: check
+  that folder out (`git sparse-checkout add`);
+- a repository's `index` cannot be read: run `git status`;
+- a sparse index folds away more than TOOL lists: run
+  `git sparse-checkout reapply --no-sparse-index`;
 - a hook, a settings file or the `index` has a second name (a hard link)
   elsewhere, or something directly in a git folder is a link;
 - a settings file of yours, or one that git includes, lies in the work tree
@@ -110,7 +123,9 @@ afterwards gives them back. For a small project this is a fraction of a second.
 It grows with the number of files: listing takes about a second for each
 100,000 files and folders, so a project near the limit of 1,000,000 adds
 several seconds to each command. A git folder with thousands of unpacked
-object files adds seconds too; `git gc`, from a normal terminal, packs them.
+object files adds seconds too; `git gc` packs them (if the repository is
+yours, in a normal terminal; if a command made it, look at its settings and
+hooks first, or remove it).
 
 If TOOL reports that its record of a folder was damaged, run the command again
 when no other sandboxed command is running. If it reports that another copy of

@@ -533,3 +533,52 @@ async fn other_device_files_stay_refused() {
     let commands = ["echo x > /dev/zero", "echo x > /dev/random", "echo x > /dev/tool-test", "echo x > plain/file"].map(String::from);
     assert_eq!(worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await, [false, false, false, true]);
 }
+
+/// The owner's git goes into a submodule folder by itself, so nothing may be
+/// made in one that is not set up.
+#[tokio::test]
+async fn nothing_is_made_in_a_submodule_folder_that_is_not_set_up() {
+    let Some(tier) = tier("nothing_is_made_in_a_submodule_folder_that_is_not_set_up") else { return };
+    let (_t, ws) = repository();
+    let entry = format!("160000,{},vendor/lib", "1".repeat(40));
+    host_git(&ws, &["update-index", "--add", "--cacheinfo", &entry]);
+    std::fs::create_dir_all(ws.join("vendor/lib")).unwrap();
+    std::fs::create_dir_all(ws.join("plain/folder")).unwrap();
+    for command in ["echo x > @/added", "mkdir @/inner", "mkdir @/.git/x"] {
+        let (ordinary, kept) = ("plain/folder", ["vendor/lib"]);
+        if command.contains(".git") {
+            // macOS refuses a new `.git` anywhere in the project: no control.
+            let commands = ["mkdir vendor/lib/.git", "echo x > vendor/lib/.git", "ln -s plain vendor/lib/.git"].map(String::from);
+            assert_eq!(worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await, [false, false, false]);
+        } else {
+            refused_on_kept(&tier, &ws, command, &kept, ordinary).await;
+        }
+    }
+    for folder in ["vendor/lib", "vendor"] {
+        let commands = [format!("mv {folder} moved"), "mv plain/folder plain/moved && mv plain/moved plain/folder".into()];
+        assert_eq!(worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await, [false, true], "{folder}");
+    }
+    assert_eq!(std::fs::read_dir(ws.join("vendor/lib")).unwrap().count(), 0);
+}
+
+/// A submodule that a sparse checkout leaves out has no folder. On macOS the
+/// command is started: no `.git` can be made anywhere in the project.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn no_git_entry_is_made_where_a_left_out_submodule_belongs() {
+    let Some(tier) = tier("no_git_entry_is_made_where_a_left_out_submodule_belongs") else { return };
+    let (_t, ws) = repository();
+    write(&ws.join("kept/a"), "a\n");
+    write(&ws.join("left/b"), "b\n");
+    host_git(&ws, &["add", "-A"]);
+    let entry = format!("160000,{},left/sub", "1".repeat(40));
+    host_git(&ws, &["update-index", "--add", "--cacheinfo", &entry]);
+    host_git(&ws, &["commit", "-qm", "two"]);
+    host_git(&ws, &["sparse-checkout", "set", "--cone", "kept"]);
+    assert!(!ws.join("left").exists());
+
+    let commands = ["mkdir -p left/sub/.git", "mkdir -p left/sub && echo x > left/sub/.git", "mkdir -p left/other"].map(String::from);
+    assert_eq!(worked(&tier, SandboxMode::WorkspaceWrite, &ws, &commands).await, [false, false, true]);
+    assert!(std::fs::symlink_metadata(ws.join("left/sub/.git")).is_err());
+    println!("EVIDENCE left-out submodule place: no .git could be made at left/sub/.git");
+}

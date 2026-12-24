@@ -35,15 +35,17 @@ fn check_workspace(map: &GitMap) -> Result<(), String> {
 }
 
 /// macOS takes other letter case for a folder, its rules match letters: a
-/// hooks folder of the work tree is named as the disk spells it.
+/// kept folder of the work tree is named as the disk spells it.
 fn check_spelling(map: &GitMap) -> Result<(), String> {
-    for dir in map.hooks_dirs.iter().filter(|d| !map.git_dirs.iter().any(|g| d.starts_with(g))) {
+    let hooks = map.hooks_dirs.iter().map(|d| (d, "core.hooksPath spells"));
+    let submodules = map.submodule_dirs.iter().map(|d| (d, "the repository's index spells"));
+    for (dir, who) in hooks.chain(submodules).filter(|(d, _)| !map.git_dirs.iter().any(|g| d.starts_with(g))) {
         let mut at = map.workspace.clone();
         for part in dir.strip_prefix(&map.workspace).unwrap_or(dir).components() {
             let exact = std::fs::read_dir(&at).is_ok_and(|mut all| all.any(|e| e.is_ok_and(|e| e.file_name() == part.as_os_str())));
             if !exact {
                 return Err(git_map::refused(&format!(
-                    "core.hooksPath spells {} differently from the folder on disk: correct the letter case from a normal terminal",
+                    "{who} {} differently from the folder on disk: correct the letter case from a normal terminal",
                     dir.strip_prefix(&map.workspace).unwrap_or(dir).display()
                 )));
             }
@@ -77,7 +79,7 @@ fn check_hooks_folders(map: &GitMap) -> Result<(), String> {
     });
     match missing {
         Some(dir) => Err(git_map::refused(&format!(
-            "the hooks folder {} does not exist: create it (empty), or run the hook tool's own install, from a normal terminal",
+            "the hooks folder {} does not exist: create it (empty). If this repository is yours, you can instead run the hook tool's own install in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.",
             dir.strip_prefix(&map.workspace).unwrap_or(dir).display()
         ))),
         None => Ok(()),
@@ -96,7 +98,7 @@ struct Kept<'a> {
 }
 
 fn kept(map: &GitMap) -> Kept<'_> {
-    let all: std::collections::BTreeSet<&PathBuf> = map.git_dirs.iter().chain(&map.hooks_dirs).collect();
+    let all: std::collections::BTreeSet<&PathBuf> = map.git_dirs.iter().chain(&map.hooks_dirs).chain(&map.submodule_dirs).collect();
     let mut folders: Vec<&PathBuf> =
         all.iter().copied().filter(|f| !all.iter().any(|a| a != f && f.starts_with(a))).collect();
     let outside = |p: &&PathBuf| !folders.iter().any(|f| p.starts_with(f));
@@ -114,7 +116,7 @@ const CROSS_DEVICE_NOTE: &str = "For a sandboxed command, each folder above a gi
 /// A line to add to a command's output when it shows one of the two refusals
 /// that the git note does not cover.
 pub(crate) fn note_for_output(map: &GitMap, macos: bool, stdout: &[u8], stderr: &[u8]) -> Option<&'static str> {
-    if map.git_dirs.is_empty() && map.hooks_dirs.is_empty() {
+    if map.git_dirs.is_empty() && map.hooks_dirs.is_empty() && map.submodule_dirs.is_empty() {
         return None;
     }
     let text = format!("{}\n{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)).to_lowercase();
