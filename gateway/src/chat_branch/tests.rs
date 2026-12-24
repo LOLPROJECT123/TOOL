@@ -158,8 +158,8 @@ async fn what_was_set_for_the_chat_comes_along() {
     assert_eq!(text_of(&e, &format!("SELECT class FROM memory_chat_privacy WHERE session_id = '{bid}'")), "local_only");
     assert!(text_of(&e, &format!("SELECT value_json FROM settings WHERE key = 'model_picker.pin.{bid}'")).contains("picked"));
     assert_eq!(
-        text_of(&e, &format!("SELECT group_concat(name || ':' || COALESCE(last_result, '-')) FROM skill_pack_sessions WHERE session_id = '{bid}'")),
-        "tidy:-"
+        text_of(&e, &format!("SELECT CAST(COUNT(*) AS TEXT) FROM skill_pack_sessions WHERE session_id = '{bid}'")),
+        "0"
     );
 }
 

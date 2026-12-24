@@ -549,15 +549,8 @@ fn copy_settings(c: &Connection, parent_id: &str, new_id: &str) -> Result<(), Re
          SELECT ?2, enabled, limit_tokens, paused FROM autocompact_settings WHERE session_id = ?1",
         params![parent_id, new_id],
     )?;
-    // Skills turned on here, where the skill is still approved.
-    c.execute(
-        "INSERT INTO skill_pack_sessions (session_id, name)
-         SELECT ?2, s.name FROM skill_pack_sessions s
-         JOIN skill_packs p ON p.name = s.name
-         JOIN skill_pack_versions v ON v.id = p.active_version_id AND v.state = 'approved'
-         WHERE s.session_id = ?1",
-        params![parent_id, new_id],
-    )?;
+    // Skills are not turned on in the copy: a branched chat starts with them off.
+
     // The strictest privacy the first chat was ever sent with.
     c.execute(
         "INSERT INTO memory_chat_privacy (session_id, class, updated_at)
