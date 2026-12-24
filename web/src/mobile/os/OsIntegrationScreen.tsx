@@ -179,26 +179,44 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   }, [fetchStatus]);
 
   useEffect(() => {
+    let cancelled = false;
     mountedRef.current = true;
     void Promise.resolve().then(() => {
-      if (mountedRef.current) void loadStatus();
+      if (cancelled || !mountedRef.current) return;
+      void loadStatus();
     });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       loadSeqRef.current += 1;
     };
   }, [loadStatus]);
 
   const persistWatchLater = (next: WatchLaterItem[]): boolean => {
-    setWatchLater(next);
     try {
       localStorage.setItem(WATCH_LATER_KEY, JSON.stringify(next));
+      setWatchLater(next);
       setStorageWarning('');
       return true;
     } catch {
       setStorageWarning('This phone refused to save Watch Later items.');
       return false;
     }
+  };
+
+  const clearRouteFeedback = () => {
+    setRouteNotice('');
+    setRouteError(false);
+  };
+
+  const openShareSheet = () => {
+    clearRouteFeedback();
+    setShareOpen(true);
+  };
+
+  const closeShareSheet = () => {
+    clearRouteFeedback();
+    setShareOpen(false);
   };
 
   const sanitizedPreview = useMemo(
@@ -322,7 +340,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <button type="button" className="m-pill m-strong" onClick={() => setShareOpen(true)}>
+          <button type="button" className="m-pill m-strong" onClick={openShareSheet}>
             <Icon path={ICON_PATHS.share} size={18} />
             <span>Try Watch Later</span>
           </button>
@@ -397,7 +415,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         </p>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
-          <button type="button" className="m-pill m-strong" onClick={() => setShareOpen(true)}>
+          <button type="button" className="m-pill m-strong" onClick={openShareSheet}>
             <Icon path={ICON_PATHS.share} size={18} />
             <span>Save to Watch Later</span>
           </button>
@@ -517,7 +535,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
 
       {/* Share-Sheet Cleaning Sheet */}
       {shareOpen && (
-        <Sheet title="Save to Watch Later" onClose={() => setShareOpen(false)}>
+        <Sheet title="Save to Watch Later" onClose={closeShareSheet}>
           <div className="m-scroll">
             <div
               className="m-switch"
@@ -532,8 +550,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                   aria-pressed={shareKind === k}
                   onClick={() => {
                     setShareKind(k);
-                    setRouteNotice('');
-                    setRouteError(false);
+                    clearRouteFeedback();
                   }}
                 >
                   {k === 'file_ref' ? 'File name' : k.toUpperCase()}
@@ -547,7 +564,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                 type="text"
                 maxLength={MAX_SHARE_TITLE_INPUT_LENGTH}
                 value={shareTitle}
-                onChange={(e) => setShareTitle(e.target.value)}
+                onChange={(e) => {
+                  setShareTitle(e.target.value);
+                  clearRouteFeedback();
+                }}
                 placeholder="Short label"
                 style={{
                   display: 'block',
@@ -569,7 +589,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                   type="url"
                   maxLength={MAX_SHARE_URL_LENGTH}
                   value={shareUrl}
-                  onChange={(e) => setShareUrl(e.target.value)}
+                  onChange={(e) => {
+                    setShareUrl(e.target.value);
+                    clearRouteFeedback();
+                  }}
                   placeholder="https://example.com/page"
                   style={{
                     display: 'block',
@@ -591,7 +614,10 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
                 rows={3}
                 maxLength={MAX_SHARE_TEXT_INPUT_LENGTH}
                 value={shareText}
-                onChange={(e) => setShareText(e.target.value)}
+                onChange={(e) => {
+                  setShareText(e.target.value);
+                  clearRouteFeedback();
+                }}
                 placeholder={
                   shareKind === 'file_ref' ? 'notes.md (folder paths are removed)' : 'Paste text to clean'
                 }
@@ -613,7 +639,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               <div style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>
                 <strong>{sanitizedPreview.title}</strong>
                 {sanitizedPreview.urlRefused ? (
-                  <div className="m-problem" role="alert">This link was refused because it is too long, unsafe, or contains a secret.</div>
+                  <div className="m-problem" role="status">This link was refused because it is too long, unsafe, or contains a secret.</div>
                 ) : (
                   sanitizedPreview.url && <div>{sanitizedPreview.url}</div>
                 )}

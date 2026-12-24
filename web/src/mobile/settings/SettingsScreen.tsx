@@ -74,8 +74,8 @@ export default function SettingsScreen(_props: ScreenProps) {
     }
   }, []);
 
-  const refreshTrace = useCallback(async () => {
-    if (traceBusyRef.current) return;
+  const refreshTrace = useCallback(async (allowWhileBusy = false) => {
+    if (!allowWhileBusy && traceBusyRef.current) return;
     const seq = ++traceSeqRef.current;
     setTrace((s) => ({ ...s, loading: true, error: null }));
     try {
@@ -161,9 +161,10 @@ export default function SettingsScreen(_props: ScreenProps) {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     mountedRef.current = true;
     void Promise.resolve().then(() => {
-      if (!mountedRef.current) return;
+      if (cancelled || !mountedRef.current) return;
       void refreshLocalOnly();
       void refreshTrace();
       void refreshPrincipals();
@@ -171,6 +172,7 @@ export default function SettingsScreen(_props: ScreenProps) {
       void refreshAbout();
     });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       localOnlySeqRef.current += 1;
       traceSeqRef.current += 1;
@@ -203,8 +205,7 @@ export default function SettingsScreen(_props: ScreenProps) {
       setTraceNotice(null);
       setTraceError(messageOf(e, 'Could not update Record timing.'));
       // Re-read from gateway after any failed change so the screen stays honest.
-      traceBusyRef.current = false;
-      await refreshTrace();
+      await refreshTrace(true);
     } finally {
       traceBusyRef.current = false;
       if (mountedRef.current) setTraceBusy(false);
@@ -311,7 +312,7 @@ export default function SettingsScreen(_props: ScreenProps) {
               {principals.loading ? (
                 <span className="ms-item-sub">Reading…</span>
               ) : principals.error ? (
-                <span role="alert" className="ms-item-error">
+                <span className="ms-item-error">
                   {principals.error}
                 </span>
               ) : (
@@ -330,6 +331,11 @@ export default function SettingsScreen(_props: ScreenProps) {
             </span>
           </button>
         </div>
+        {principals.error && (
+          <span className="ms-sr-only" role="alert">
+            {principals.error}
+          </span>
+        )}
       </section>
 
       {/* Spend & Budgets */}

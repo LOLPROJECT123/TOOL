@@ -169,11 +169,14 @@ export default function VoiceScreen(_props: ScreenProps) {
   }, [fetchVoiceStatus]);
 
   useEffect(() => {
+    let cancelled = false;
     mountedRef.current = true;
     void Promise.resolve().then(() => {
-      if (mountedRef.current) void fetchVoiceStatus();
+      if (cancelled || !mountedRef.current) return;
+      void fetchVoiceStatus();
     });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       loadSeqRef.current += 1;
       localOnlySeqRef.current += 1;
