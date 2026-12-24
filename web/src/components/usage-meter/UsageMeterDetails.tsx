@@ -34,6 +34,7 @@ import {
   mayMoveFocus,
   balanceWarning,
   popoverBoxes,
+  popoverBounds,
   popoverFit,
   type BalanceFailure,
 } from './format';
@@ -950,7 +951,7 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
     const popover = popoverRef.current;
     const anchor = popover?.parentElement;
     if (!popover || !anchor) return;
-    const root = popover.closest('.m-root');
+    const root = popoverBounds<Element>(popover);
     let written = '';
     const fit = () => {
       const page = root?.getBoundingClientRect() ?? { top: 0, height: window.innerHeight };

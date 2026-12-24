@@ -11,7 +11,8 @@
   max-width: 100%;
 }
 
-/* The component sets its own limit on the element, so this one has to win. */
-.desktop-meter .um-popover {
-  max-height: min(36rem, var(--meter-room, 70dvh)) !important;
+.desktop-meter-note {
+  padding: 0 0.75rem 2px;
+  font-size: 12px;
+  color: var(--text-muted);
 }

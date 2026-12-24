@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { gpuBandwidth, gpuMemory, replyCost, roomAbove } from './meterText.ts';
+import { contextNotKnown, gpuBandwidth, gpuMemory, replyCost } from './meterText.ts';
 
 const paid = (cost_source, est_cost_usd = 0.5) => replyCost({ cost_source, est_cost_usd, residency: 'Third-party API' });
 
@@ -73,12 +73,15 @@ describe('GPU figures', () => {
   });
 });
 
-describe('roomAbove', () => {
-  it('counts from the top of the column, not of the page', () => {
-    assert.equal(roomAbove(452, 49), 387);
+describe('contextNotKnown', () => {
+  const message = (payload = {}) => ({ event_type: 'message', payload });
+
+  it('says so for a copied chat, whose replies carry no figures', () => {
+    assert.equal(contextNotKnown([message(), message({ text: 'a copied reply' })]), true);
   });
 
-  it('keeps enough for the heading', () => {
-    assert.equal(roomAbove(80, 49), 96);
+  it('leaves a new chat and a chat with figures to the strip', () => {
+    assert.equal(contextNotKnown([]), false);
+    assert.equal(contextNotKnown([message(), message({ metrics: { context_used: 1 } })]), false);
   });
 });

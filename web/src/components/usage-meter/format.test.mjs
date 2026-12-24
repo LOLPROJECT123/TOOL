@@ -31,6 +31,7 @@ import {
   unconfirmedText,
   balanceWarning,
   mayMoveFocus,
+  popoverBounds,
   popoverFit,
   focusAfterDismiss,
   lowForNotice,
@@ -822,4 +823,14 @@ test('a failed save is told to the editor, or to the meter once the editor is go
     provider: 'openai',
     message: 'Could not clear the balance for OpenAI. Server busy',
   });
+});
+
+test('the popover may use the phone layout or else the chat column, not the whole page', () => {
+  const inside = (...there) => ({ closest: (selector) => (there.includes(selector) ? selector : null) });
+  assert.equal(popoverBounds(inside('.m-root', '.chat-wrap')), '.m-root');
+  assert.equal(popoverBounds(inside('.chat-wrap', '.composer-dock')), '.chat-wrap');
+  assert.equal(popoverBounds(inside()), null);
+  assert.deepEqual(popoverBoxes(inside('.chat-wrap', '.composer-dock')), ['.chat-wrap', '.composer-dock']);
+  // Under a top bar 49 high: room is counted from the column's top.
+  assert.deepEqual(popoverFit(452, { top: 49, height: 751 }), { maxHeight: 'min(36rem, 387px)', bottom: '' });
 });
