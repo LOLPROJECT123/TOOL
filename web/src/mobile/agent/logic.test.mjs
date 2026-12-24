@@ -258,7 +258,7 @@ describe('normalizeBgJobs and stop handling', () => {
   });
 
   it('keeps the words but stops asking when a list can no longer tell', () => {
-    for (const commands of [[], [{ id: 'a', state: 'unknown', argv: [] }]]) {
+    for (const commands of [[], ...['unknown', 'paused'].map((state) => [{ id: 'a', state, argv: [] }])]) {
       const { failures } = settleStopFailures({ a: lost }, commands);
       assert.equal(stopFailureText(failures.a), stopFailureText(lost));
       assert.equal(awaitsList(failures.a), false);

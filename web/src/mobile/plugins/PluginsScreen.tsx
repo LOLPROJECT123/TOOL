@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getJson, messageOf, postJson } from '../shell/reach';
+import { GatewayProblem, getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
@@ -12,6 +12,8 @@ import {
   formatNumber,
   formatRank,
   actionFailedText,
+  answerLost,
+  packChangeFailed,
   claim,
   packBusyKey,
   failedPackMessages,
@@ -327,6 +329,11 @@ export default function PluginsScreen() {
     }
   };
 
+  const readAgain = async (versionId: string) => {
+    await loadSkills();
+    if (mountedRef.current && inSheet(versionId)) await openVersionDetail(versionId);
+  };
+
   const runActivate = async (name: string, versionId: string, versionNo: number | null) => {
     const key = packBusyKey(name);
     if (!claim(busyKeysRef.current, key)) return;
@@ -352,7 +359,12 @@ export default function PluginsScreen() {
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      const what = `Could not use ${versionNo !== null ? `version ${versionNo}` : 'the selected version'} of ${name}`;
+      const lost = answerLost(e instanceof GatewayProblem ? e.status : null);
+      // Show how it is now, then say what is not known.
+      if (lost) await readAgain(versionId);
+      if (!mountedRef.current) return;
+      const label = versionNo !== null ? `version ${versionNo}` : 'the selected version';
+      const what = packChangeFailed(name, label, lost);
       reportError(actionFailedText(what, messageOf(e, 'Please try again.')), versionId, name);
     } finally {
       busyKeysRef.current.delete(key);
@@ -392,7 +404,11 @@ export default function PluginsScreen() {
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(actionFailedText(`Could not disable ${name}`, messageOf(e, 'Please try again.')), versionId, name);
+      const lost = answerLost(e instanceof GatewayProblem ? e.status : null);
+      if (lost) await readAgain(versionId);
+      if (!mountedRef.current) return;
+      const what = packChangeFailed(name, null, lost);
+      reportError(actionFailedText(what, messageOf(e, 'Please try again.')), versionId, name);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {

@@ -435,6 +435,19 @@ export function claim(busy: Set<string>, key: string): boolean {
   return true;
 }
 
+/**
+ * No usable answer came (nothing, or one that cannot be read): the change may
+ * or may not have happened. `null`: not an answer of the gateway at all.
+ */
+export const answerLost = (status: number | null): boolean =>
+  status === null || status === 0 || (status >= 200 && status < 300);
+
+/** What a failed Use or Disable says; `version` is null for Disable. */
+export function packChangeFailed(name: string, version: string | null, lost: boolean): string {
+  if (version === null) return lost ? `Could not confirm that ${name} is disabled` : `Could not disable ${name}`;
+  return lost ? `Could not confirm that ${name} now uses ${version}` : `Could not use ${version} of ${name}`;
+}
+
 export function actionFailedText(what: string, message: string): string {
   return `${what}: ${message}`;
 }

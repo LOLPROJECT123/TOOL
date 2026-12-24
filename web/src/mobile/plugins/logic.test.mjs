@@ -37,6 +37,8 @@ import {
   packSays,
   failedPackMessages,
   actionFailedText,
+  answerLost,
+  packChangeFailed,
   claim,
   packBusyKey,
 } from './logic.ts';
@@ -58,6 +60,26 @@ describe('messages of a pack on the page', () => {
 
   it('keeps failures over a refresh', () => {
     assert.deepEqual(failedPackMessages({ a: ok('x'), b: bad('y') }), { b: bad('y') });
+  });
+});
+
+describe('a lost answer to Use or Disable', () => {
+  it('is told apart from a refusal', () => {
+    for (const status of [null, 0, 200, 204]) assert.equal(answerLost(status), true, String(status));
+    for (const status of [400, 403, 409, 500]) assert.equal(answerLost(status), false, String(status));
+  });
+
+  it('claims neither that it happened nor that it did not', () => {
+    assert.equal(packChangeFailed('docs', 'version 2', true), 'Could not confirm that docs now uses version 2');
+    assert.equal(packChangeFailed('docs', 'version 2', false), 'Could not use version 2 of docs');
+    assert.equal(packChangeFailed('docs', null, true), 'Could not confirm that docs is disabled');
+    assert.equal(packChangeFailed('docs', null, false), 'Could not disable docs');
+  });
+
+  it('is followed by a read of the list, for both', () => {
+    const screen = readFileSync(new URL('./PluginsScreen.tsx', import.meta.url), 'utf8');
+    assert.equal(screen.match(/if \(lost\) await readAgain\(versionId\);/g)?.length, 2);
+    assert.match(screen, /const readAgain = async \(versionId: string\) => \{\s+await loadSkills\(\);/);
   });
 });
 
