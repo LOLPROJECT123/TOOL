@@ -36,7 +36,7 @@ const MAX_LOOK_UPS: usize = 4;
 
 #[cfg(test)]
 thread_local! {
-    /// A smaller limit for one test's answers, so it reaches it with little data.
+    /// A smaller limit for one test's answers and stream lines, so it reaches them with little data.
     pub(crate) static TEST_ANSWER_BYTES: std::cell::Cell<usize> = std::cell::Cell::new(MAX_ANSWER_BYTES);
 }
 
@@ -106,6 +106,8 @@ pub async fn read_json(provider: &str, mut response: reqwest::Response) -> Resul
 pub fn limit_stream(response: reqwest::Response, line_max: usize, total_max: usize) -> reqwest::Response {
     const CUT_OFF: &[u8] =
         b"\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+    #[cfg(test)]
+    let line_max = line_max.min(TEST_ANSWER_BYTES.get());
     let status = response.status();
     let start = (Some(Box::pin(response.bytes_stream())), 0usize, 0usize);
     let limited = futures_util::stream::unfold(start, move |(stream, mut total, mut line)| async move {
