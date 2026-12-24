@@ -20,7 +20,7 @@ interface Props {
 export function Composer({ chat, chatId, onSettings }: Props) {
   const { prompt, slash, sending, btw } = chat;
   const short = useHeight() === 'short';
-  const since = useRef(0);
+  const since = useRef(-STOP_AFTER_MS);
   const was = useRef(sending);
   // Before the new button can be tapped.
   useLayoutEffect(() => {
@@ -50,30 +50,30 @@ export function Composer({ chat, chatId, onSettings }: Props) {
     // Its own class: other screens use the dock too, and keep their header.
     <div className="m-dock m-home-dock" data-short={short || undefined}>
       {chat.error && (
-        <div className="m-problem m-error" role="alert">
-          {chat.error}
+        <div className="m-problem m-error">
+          <span role="alert">{chat.error}</span>
           {sending ? null : (chat.streamingText !== null || chat.unsure) && (
             <button type="button" className="m-text-button" onClick={chat.reconnect}>
               Look again
             </button>
           )}
-          <button type="button" className="m-text-button" onClick={chat.closeError}>
+          <button type="button" className="m-text-button" aria-label="Close error" onClick={chat.closeError}>
             Close
           </button>
         </div>
       )}
       {chat.kept && !chat.asking && (
-        <div className="m-problem m-error" role="alert">
-          {chat.kept}
-          <button type="button" className="m-text-button" onClick={chat.closeKept}>
+        <div className="m-problem m-error">
+          <span role="alert">{chat.kept}</span>
+          <button type="button" className="m-text-button" aria-label="Close message notice" onClick={chat.closeKept}>
             Close
           </button>
         </div>
       )}
       {chat.lockNote && !chat.asking && (
-        <div className="m-problem m-error" role="alert">
-          {chat.lockNote}
-          <button type="button" className="m-text-button" onClick={chat.closeLockNote}>
+        <div className="m-problem m-error">
+          <span role="alert">{chat.lockNote}</span>
+          <button type="button" className="m-text-button" aria-label="Close privacy notice" onClick={chat.closeLockNote}>
             Close
           </button>
         </div>
@@ -103,8 +103,8 @@ export function Composer({ chat, chatId, onSettings }: Props) {
         </div>
       )}
       {chat.asking && (
-        <div className="m-problem m-ask" role="alert">
-          Harness can't tell yet whether this message arrived.
+        <div className="m-problem m-ask">
+          <span role="alert">Harness can't tell yet whether this message arrived.</span>
           <button type="button" className="m-text-button" onClick={chat.sendAnyway}>
             Send it again
           </button>

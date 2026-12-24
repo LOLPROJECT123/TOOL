@@ -1,11 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getJson, messageOf } from '../shell/reach';
 import { switchLayout } from '../shell/layout';
-
-interface Lane {
-  key: string;
-  count: number;
-}
+import { parseInboxLanes } from './normalize';
 
 const EVERY_MS = 20000;
 
@@ -17,16 +13,16 @@ export function NeedsYou({ active, reachable }: { active: boolean; reachable: bo
     if (!active) return;
     if (!reachable) return;
     let stale = false;
+    let seq = 0;
     const look = async () => {
+      const mine = ++seq;
       try {
-        const { lanes } = await getJson<{ lanes: Lane[] }>('/api/inbox/lanes', 'Could not check what needs you.');
-        const count = (key: string) => lanes.find((l) => l.key === key)?.count;
-        const waiting = count('waiting');
-        const working = count('working');
-        if (waiting === undefined || working === undefined) throw new Error('lanes');
-        if (!stale) setState({ waiting, working });
+        const data = await getJson<unknown>('/api/inbox/lanes', 'Could not check what needs you.');
+        const parsed = parseInboxLanes(data);
+        if (!parsed) throw new Error('lanes');
+        if (!stale && mine === seq) setState(parsed);
       } catch (e) {
-        if (!stale) setState({ problem: messageOf(e, 'Could not check what needs you.') });
+        if (!stale && mine === seq) setState({ problem: messageOf(e, 'Could not check what needs you.') });
       }
     };
     void look();

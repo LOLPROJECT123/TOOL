@@ -277,6 +277,8 @@ pub fn lookup(
             provider: provider.into(),
             model: model.into(),
             expired_on: row.expires_on.clone(),
+            pattern: row.model_pattern.clone(),
+            match_kind: row.match_kind.clone(),
         }));
     }
     if today < from || validate(&row).is_err() {

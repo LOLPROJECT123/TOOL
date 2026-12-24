@@ -302,6 +302,8 @@
 .m-extra,
 .m-choices { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
 .m-error { max-height: 20dvh; }
+/* The lasting line about the computer's lock: it scrolls rather than push the box out. */
+.m-root .m-lockline { flex: 0 1 auto; min-height: 1.5rem; max-height: 20dvh; overflow-y: auto; margin: 0; padding: 0 0.75rem; overflow-wrap: anywhere; }
 .m-extra { max-height: 30dvh; }
 .m-choices { max-height: 20dvh; margin-bottom: 0.25rem; }
 /* Hardly any height (a phone on its side): the chat and the box come first.
@@ -475,9 +477,10 @@
   justify-content: space-between;
   gap: 0.5rem;
 }
+.m-sheet-head h2 { min-width: 0; overflow-wrap: anywhere; }
 .m-sheet .m-tabs { margin: 0.5rem 0 0; flex: none; }
 .m-sheet .m-scroll { padding-left: 0; padding-right: 0; }
-.m-bottom-bar { display: flex; gap: 0.5rem; padding-top: 0.5rem; }
+.m-bottom-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; padding-top: 0.5rem; }
 .m-root input[type='search'],
 .m-bottom-bar input,
 .m-root .m-row select {
@@ -486,8 +489,11 @@
   background: var(--bg-surface-subtle);
   padding: 0 1rem;
 }
-.m-bottom-bar input { flex: 1; min-width: 0; }
+.m-root .m-row select { max-width: 100%; }
+.m-bottom-bar input { flex: 1 1 8rem; min-width: 0; }
 .m-profile { display: flex; align-items: center; gap: 0.25rem; }
+.m-profile > .m-row { flex: 1; min-width: 0; width: auto; }
+.m-profile > .m-text-button { flex: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .m-root * {

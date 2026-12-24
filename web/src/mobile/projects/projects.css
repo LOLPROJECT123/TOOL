@@ -7,6 +7,9 @@
   margin-bottom: 0.625rem;
 }
 
+/* A long name wraps in the panel's heading. */
+.m-sheet:has(.m-proj-thread) .m-sheet-head h2 { min-width: 0; overflow-wrap: anywhere; }
+
 .m-proj-filters {
   display: flex;
   flex-wrap: wrap;
@@ -27,16 +30,19 @@
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+  min-width: 0;
   padding: 0.875rem;
   border: 1px solid var(--border);
   border-radius: 1.25rem;
   background: var(--bg-surface-subtle);
+  overflow-wrap: anywhere;
 }
 
 .m-proj-card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 0.5rem;
 }
 
@@ -151,6 +157,8 @@
 }
 
 .m-proj-field input {
+  width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--border);
   border-radius: 0.875rem;
   background: var(--bg-surface-subtle);
