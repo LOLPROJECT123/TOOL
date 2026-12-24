@@ -8,6 +8,8 @@ mod git_private;
 mod git_takeover;
 /// The first process of such a run, seen from outside.
 mod run_first;
+#[cfg(unix)]
+mod descriptors;
 #[cfg(target_os = "windows")]
 mod git_hooks_hold;
 
@@ -1590,17 +1592,14 @@ async fn run_isolated_inner(
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.kill_on_drop(true);
+    // The command gets the three standard descriptors; the launcher also gets
+    // those it reports on.
     #[cfg(target_os = "linux")]
-    if let Some(report) = &report {
-        let inherited = report.inherited();
-        // SAFETY: `fcntl` alone, which may be called between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || match inherited.iter().all(|fd| libc::fcntl(*fd, libc::F_SETFD, 0) != -1) {
-                true => Ok(()),
-                false => Err(std::io::Error::last_os_error()),
-            });
-        }
-    }
+    let kept: Vec<i32> = report.iter().flat_map(|report| report.inherited()).collect();
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let kept: Vec<i32> = Vec::new();
+    #[cfg(unix)]
+    descriptors::only_standard(cmd.as_std_mut(), &kept);
     #[cfg(target_os = "linux")]
     let spawned = match *tier == SandboxTier::LinuxBubblewrap {
         true => spawn_lasting(cmd).await,
@@ -2382,7 +2381,7 @@ async fn spawn_lasting(mut cmd: Command) -> std::io::Result<tokio::process::Chil
         let _ = reply.send(cmd.spawn());
     }))
     .map_err(|_| std::io::Error::other("the sandbox launcher thread is gone; TOOL has to be restarted"))?;
-    answer.await.map_err(|_| std::io::Error::other("the sandbox launcher could not start the command"))?
+    answer.await.map_err(|_| std::io::Error::other("the sandbox launcher failed while starting the command"))?
 }
 
 /// Whether the installed bubblewrap can say what it started. Asked once.

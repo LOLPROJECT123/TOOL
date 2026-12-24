@@ -1251,17 +1251,37 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
         [(project(), true), (without, false)]
     }
 
+    /// The descriptors of this process that a program it starts would get.
+    fn handed_on() -> Vec<i32> {
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        let numbers = open.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+        // SAFETY: a question about a number.
+        let mut numbers: Vec<i32> = numbers.filter(|&fd| fd > 2 && unsafe { libc::fcntl(fd, libc::F_GETFD) } == 0).collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
     #[tokio::test]
     async fn a_command_gets_the_three_standard_descriptors_only() {
+        use std::os::fd::AsRawFd;
         let Some(tier) = tier("a_command_gets_the_three_standard_descriptors_only") else { return };
+        // One that a started program gets unless it is taken away.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: the flags of an open file of this test.
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+        let had = handed_on();
+        println!("handed on to the programs this test process starts: {had:?}");
+        assert!(had.contains(&file.as_raw_fd()), "{had:?}");
         let opts = RunOptions::new(Duration::from_secs(60));
+        let mut seen = Vec::new();
         for (p, private) in with_and_without() {
             let out = start(&tier, &p, &["ls", "/proc/self/fd"], &opts).await;
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(err.contains("no private git folder"), !private, "{}", told(&out));
-            // The fourth is the one `ls` reads the folder with.
-            assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n1\n2\n3\n", "private={private}: {}", told(&out));
+            let none = String::from_utf8_lossy(&out.stderr).contains("no private git folder");
+            seen.push((private, !none, String::from_utf8_lossy(&out.stdout).into_owned(), told(&out)));
         }
+        // The fourth is the one `ls` reads the folder with.
+        let wrong: Vec<_> = seen.iter().filter(|(private, had_one, listed, _)| private != had_one || listed != "0\n1\n2\n3\n").collect();
+        assert!(wrong.is_empty(), "(private, got a folder, listed, run): {wrong:#?}");
         println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=descriptors private=0-2 ordinary=0-2");
     }
 
@@ -1310,6 +1330,8 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
         let runs = projects.iter().map(|(p, _)| start(&tier, p, &["git", "rev-parse", "HEAD"], &opts));
         let outs = tokio::time::timeout(Duration::from_secs(180), futures_util::future::join_all(runs)).await;
         for (out, (p, private)) in outs.expect("a run did not return").iter().zip(&projects) {
+            let none = String::from_utf8_lossy(&out.stderr).contains("no private git folder");
+            assert_eq!(none, !private, "{}", told(out));
             assert_eq!(out.exit_code, Some(0), "private={private}: {}", told(out));
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), p.head(), "private={private}: {}", told(out));
         }
