@@ -194,18 +194,21 @@ struct Line {
     spent: Option<Value>,
     reserved: Value,
     unconfirmed: Value,
+    /// How many calls are unconfirmed; `None` where that is not known.
+    unconfirmed_calls: Option<i64>,
 }
 
 impl Line {
     fn json(&self) -> Body {
         match &self.spent {
-            None => json!({ "provider": self.provider, "no_cost": true }),
+            None => json!({ "provider": self.provider, "no_cost": true, "unconfirmed_calls": self.unconfirmed_calls }),
             Some(spent) => json!({
                 "provider": self.provider,
                 "no_cost": false,
                 "spent": spent,
                 "reserved": self.reserved,
                 "unconfirmed": self.unconfirmed,
+                "unconfirmed_calls": self.unconfirmed_calls,
             }),
         }
     }
@@ -241,7 +244,13 @@ fn ledger_line(t: &Totals, now: &str) -> Line {
         provider: name(&t.provider),
         spent,
         reserved: held(t.reserved, t.reserved_usd),
-        unconfirmed: held(t.unconfirmed, t.unconfirmed_usd),
+        // With one price unknown the sum is neither a lower nor an upper limit.
+        unconfirmed: if t.unpriced > 0 {
+            Value::unknown(USD)
+        } else {
+            held(t.unconfirmed, t.unconfirmed_usd)
+        },
+        unconfirmed_calls: Some(t.unconfirmed),
     }
 }
 
@@ -255,11 +264,18 @@ fn period(lines: Vec<Line>, when_empty: Value) -> Body {
             Value::sum(&parts, USD)
         }
     };
+    // One provider's unknown unconfirmed amount leaves the total unknown.
+    let unconfirmed = if lines.iter().any(|l| l.spent.is_some() && l.unconfirmed.value.is_none()) {
+        Value::unknown(USD)
+    } else {
+        total(|l| Some(&l.unconfirmed))
+    };
     json!({
         "no_cost": !lines.is_empty() && lines.iter().all(|l| l.spent.is_none()),
         "spent": total(|l| l.spent.as_ref()),
         "reserved": total(|l| Some(&l.reserved)),
-        "unconfirmed": total(|l| Some(&l.unconfirmed)),
+        "unconfirmed": unconfirmed,
+        "unconfirmed_calls": lines.iter().map(|l| l.unconfirmed_calls).sum::<Option<i64>>(),
         "providers": lines.iter().map(Line::json).collect::<Vec<_>>(),
     })
 }
@@ -320,7 +336,7 @@ fn chat_period(conn: &Connection, sid: &str, now: DateTime<Utc>) -> anyhow::Resu
     // A total that "may be less" must not be read as a limit while a call is
     // left out of it.
     let either_way = sums().any(|s| s.over) && sums().any(|s| s.missing > 0);
-    let lines = by_provider
+    let lines: Vec<Line> = by_provider
         .into_iter()
         .map(|(provider, sum)| {
             let spent = sum.map(|s| {
@@ -341,10 +357,17 @@ fn chat_period(conn: &Connection, sid: &str, now: DateTime<Utc>) -> anyhow::Resu
                     v.or_more()
                 }
             });
-            Line { provider: name(&provider), spent, reserved: Value::unknown(USD), unconfirmed: Value::unknown(USD) }
+            // A chat's replies don't say which calls are unconfirmed.
+            let unconfirmed_calls = spent.is_none().then_some(0);
+            let (reserved, unconfirmed) = (Value::unknown(USD), Value::unknown(USD));
+            Line { provider: name(&provider), spent, reserved, unconfirmed, unconfirmed_calls }
         })
         .collect();
+    let no_replies = lines.is_empty();
     let mut body = period(lines, Value::unknown(USD));
+    if no_replies {
+        body["unconfirmed_calls"] = Body::Null;
+    }
     if either_way {
         body["note"] = json!(EITHER_WAY);
     }

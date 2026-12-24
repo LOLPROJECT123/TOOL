@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import {
   bringIntoView,
+  checks,
   isModelList,
+  isPickedModel,
   isValidModelPickerNeeds,
   listFailureText,
   parseOptionalPositiveInt,
-  pressCounter,
+  readLoads,
   sendGate,
   withControlHeld,
 } from './coreHelpers';
@@ -338,19 +340,18 @@ function untilText(until: string | null) {
 
 function useLoads() {
   const [view, setView] = useState<LoadsView | null>(null);
+  /** Why there is no view. */
+  const [problem, setProblem] = useState('');
   const [error, setError] = useState('');
   const [question, setQuestion] = useState<Question | null>(null);
   const [gate] = useState(sendGate);
 
   const refresh = useCallback(async () => {
-    try {
-      const res = await fetch('/api/model-picker/loads', { signal: AbortSignal.timeout(10000) });
-      const next: LoadsView | null = res.ok ? await res.json() : null;
-      if (next) setTypingLoads(next.predictive);
-      setView(next);
-    } catch {
-      setView(null);
-    }
+    const read = await readLoads(() => fetch('/api/model-picker/loads', { signal: AbortSignal.timeout(10000) }));
+    const next = read.view as LoadsView | null;
+    if (next) setTypingLoads(next.predictive);
+    setView(next);
+    setProblem(read.problem);
   }, []);
 
   useEffect(() => {
@@ -380,7 +381,7 @@ function useLoads() {
         body: JSON.stringify(body),
       });
       if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
+        const d = (await res.json().catch(() => null)) ?? {};
         if (isValidModelPickerNeeds(d.needs)) {
           setQuestion({ url, body, needs: d.needs, why: typeof d.error === 'string' ? d.error : 'Please confirm.', programs: d.programs });
         } else {
@@ -395,7 +396,7 @@ function useLoads() {
     await refresh();
   };
 
-  return { view, error, question, send, dismiss: () => setQuestion(null) };
+  return { view, problem, error, question, send, dismiss: () => setQuestion(null) };
 }
 
 type Loading = ReturnType<typeof useLoads>;
@@ -456,8 +457,24 @@ function Asking({ loading }: { loading: Loading }) {
 
 /** What is loaded and what TOOL is doing about it. */
 function Memory({ loading }: { loading: Loading }) {
-  const { view, error, send } = loading;
-  if (!view) return <p className="muted-sm">TOOL could not tell what is loaded.</p>;
+  const { view, problem, error, send } = loading;
+  // What a load or unload said or asks stays, also when the view cannot be read.
+  return (
+    <div style={{ overflowWrap: 'anywhere' }}>
+      {error && <Problem text={error} />}
+      <Asking loading={loading} />
+      {view ? (
+        <Reported view={view} send={send} />
+      ) : problem ? (
+        <p role="alert">{problem}</p>
+      ) : (
+        <p className="muted-sm">TOOL could not tell what is loaded.</p>
+      )}
+    </div>
+  );
+}
+
+function Reported({ view, send }: { view: LoadsView; send: Loading['send'] }) {
   const { ollama, llamacpp } = view;
   const server = llamacpp.server;
   const serving = server.state === 'ready' || server.state === 'starting';
@@ -467,9 +484,7 @@ function Memory({ loading }: { loading: Loading }) {
     </button>
   );
   return (
-    <div style={{ overflowWrap: 'anywhere' }}>
-      {error && <Problem text={error} />}
-      <Asking loading={loading} />
+    <>
       <div role="status">
         {ollama.busy && (
           <p>
@@ -534,7 +549,7 @@ function Memory({ loading }: { loading: Loading }) {
         <span>Load an Ollama model while I type (uses memory)</span>
         <input type="checkbox" checked={view.predictive} onChange={(e) => void send('/api/model-picker/predictive', { on: e.target.checked }, 'PUT')} />
       </label>
-    </div>
+    </>
   );
 }
 
@@ -683,7 +698,9 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
   const currentRef = useRef(current);
   const [pinBusy, setPinBusy] = useState(false);
   const [paidBusy, setPaidBusy] = useState(false);
-  const [pressUse] = useState(pressCounter);
+  /** The Use button whose choice the gateway is checking. */
+  const [checking, setChecking] = useState<string | null>(null);
+  const [uses] = useState(() => checks(setChecking));
 
   useEffect(() => {
     promptRef.current = prompt;
@@ -783,21 +800,24 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
 
   // Closing the picker, or a model taken from the chat's own list, counts as a
   // newer press: an older Use must not put the owner back on a model they left.
-  useEffect(
-    () => () => {
-      pressUse();
-    },
-    [pressUse, current?.provider, current?.model_id, current?.hosted],
-  );
+  useEffect(() => () => uses.drop(), [uses, current?.provider, current?.model_id, current?.hosted]);
+
+  // A button of this chat, so another chat does not show its check.
+  const spot = (button: string) => `${sessionId}|${button}`;
+  const labelFor = (button: string, idle: string) => (checking === spot(button) ? 'Checking… keep this open' : idle);
 
   // The newest press wins, also when the answers come back in the other order.
-  const use = async (model: Key) => {
-    const newestPress = pressUse();
+  const use = async (model: Key, button: string) => {
+    const check = uses.start(spot(button));
     const shown = stillShown();
     const { provider, model_id, hosted } = model;
     const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id, hosted };
-    const d = await send('/api/model-picker/use', 'POST', request, () => newestPress() && shown());
-    if (d) onChoose?.(d as PickedModel);
+    const d = await send('/api/model-picker/use', 'POST', request, () => check.newest() && shown());
+    check.done();
+    // `send` has already said why there is no answer.
+    if (d === null) return;
+    if (isPickedModel(d)) onChoose?.(d as PickedModel);
+    else setError('TOOL could not read the answer.');
   };
 
   const allowPaid = (allow: boolean) =>
@@ -873,8 +893,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
               </p>
             ))}
             {data.choice.pick && onChoose && (
-              <button type="button" className="btn sm" onClick={() => use(data.choice.pick!)}>
-                Use this model
+              <button type="button" className="btn sm" onClick={() => use(data.choice.pick!, 'choice')}>
+                {labelFor('choice', 'Use this model')}
               </button>
             )}
             {(data.pin || data.pin_error) && (
@@ -973,8 +993,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                         </p>
                       )}
                       {onChoose && (
-                        <button type="button" className="btn sm" disabled={!usable || !e.running} onClick={() => use(e)}>
-                          Use
+                        <button type="button" className="btn sm" disabled={!usable || !e.running} onClick={() => use(e, modelKey(e))}>
+                          {labelFor(modelKey(e), 'Use')}
                         </button>
                       )}
                       {sessionId && (

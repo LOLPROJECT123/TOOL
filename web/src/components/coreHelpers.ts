@@ -241,6 +241,32 @@ export function pressCounter(): () => () => boolean {
 }
 
 /**
+ * Which button's choice is being checked. The newest press wins: `show` is told
+ * where it was pressed, and null once it is answered or dropped. An older press
+ * that ends late changes nothing.
+ */
+export function checks(show: (at: string | null) => void) {
+  const press = pressCounter();
+  return {
+    start(at: string) {
+      const newest = press();
+      show(at);
+      return {
+        newest,
+        done: () => {
+          if (newest()) show(null);
+        },
+      };
+    },
+    /** A press still being checked no longer counts. */
+    drop() {
+      press();
+      show(null);
+    },
+  };
+}
+
+/**
  * Holds back a request only while the very same one is on its way, and only for
  * a load: everything else, above all Cancel and Unload, is always sent.
  * Returns what to call when the request is over, or null when it is held back.
@@ -329,6 +355,78 @@ export function isQueueList(data: unknown): boolean {
 /** One answered side question. */
 export function isSideAnswer(data: unknown): boolean {
   return isObject(data) && hasStrings(data, ['id', 'question', 'answer']) && typeof data.backed === 'boolean';
+}
+
+/** The model that `/api/model-picker/use` says the chat may use. */
+export function isPickedModel(data: unknown): boolean {
+  return (
+    isObject(data) &&
+    hasStrings(data, ['provider', 'model_id', 'name']) &&
+    data.provider !== '' &&
+    data.model_id !== '' &&
+    (data.hosted === undefined || typeof data.hosted === 'boolean') &&
+    (data.endpoint === undefined || isStringOrNull(data.endpoint))
+  );
+}
+
+const isStringOrNull = (value: unknown) => value === null || typeof value === 'string';
+const isNumberOrNull = (value: unknown) => value === null || typeof value === 'number';
+const isInUse = (value: unknown) => value === 'no' || value === 'maybe' || value === 'yes';
+
+/** What an engine is doing and what it said last. */
+const isEngineWork = (value: unknown): value is Record<string, unknown> =>
+  isObject(value) &&
+  (value.busy === null || (isObject(value.busy) && hasStrings(value.busy, ['model', 'action']))) &&
+  (value.last === null || (isObject(value.last) && hasStrings(value.last, ['model', 'message'])));
+
+/** What is loaded, with everything the panel reads from it. */
+export function isLoadsView(data: unknown): boolean {
+  if (!isObject(data) || typeof data.predictive !== 'boolean') return false;
+  const { ollama, llamacpp } = data;
+  if (!isEngineWork(ollama) || !isEngineWork(llamacpp)) return false;
+  const server = llamacpp.server;
+  return (
+    isObject(server) &&
+    typeof server.state === 'string' &&
+    isStringOrNull(server.model) &&
+    isStringOrNull(server.reason) &&
+    isInUse(server.in_use) &&
+    // Null means Ollama did not answer; an empty list means nothing is loaded.
+    (ollama.loaded === null ||
+      (Array.isArray(ollama.loaded) &&
+        ollama.loaded.every(
+          (m) =>
+            isObject(m) &&
+            typeof m.model === 'string' &&
+            isNumberOrNull(m.memory_gb) &&
+            isNumberOrNull(m.gpu_memory_gb) &&
+            isStringOrNull(m.until) &&
+            isInUse(m.in_use),
+        )))
+  );
+}
+
+/**
+ * Read what is loaded. Either `view` is a whole answer and `problem` is empty,
+ * or there is no view and `problem` says why.
+ */
+export async function readLoads(
+  ask: () => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>,
+): Promise<{ view: unknown; problem: string }> {
+  const failed = (why: string) => ({ view: null, problem: `TOOL could not tell what is loaded. ${why}` });
+  let answered = false;
+  try {
+    const res = await ask();
+    answered = true;
+    if (!res.ok) {
+      const d = await res.json().catch(() => null);
+      return failed(isObject(d) && typeof d.error === 'string' ? d.error : `Request failed (HTTP ${res.status}).`);
+    }
+    const view = await res.json();
+    return isLoadsView(view) ? { view, problem: '' } : failed('TOOL could not read the answer.');
+  } catch {
+    return failed(answered ? 'TOOL could not read the answer.' : 'The gateway could not be reached.');
+  }
 }
 
 /**
