@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { gpuBandwidth, gpuMemory, replyCost } from './meterText.ts';
+import { gpuBandwidth, gpuMemory, replyCost, roomAbove } from './meterText.ts';
 
 const paid = (cost_source, est_cost_usd = 0.5) => replyCost({ cost_source, est_cost_usd, residency: 'Third-party API' });
 
@@ -70,5 +70,15 @@ describe('GPU figures', () => {
     for (const est_bandwidth_gbps of [0, undefined, null, NaN]) {
       assert.equal(gpuBandwidth({ est_bandwidth_gbps }), 'Unknown');
     }
+  });
+});
+
+describe('roomAbove', () => {
+  it('counts from the top of the column, not of the page', () => {
+    assert.equal(roomAbove(452, 49), 387);
+  });
+
+  it('keeps enough for the heading', () => {
+    assert.equal(roomAbove(80, 49), 96);
   });
 });

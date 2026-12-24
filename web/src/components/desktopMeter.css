@@ -3,3 +3,15 @@
   max-width: 780px;
   margin: 0 auto 4px;
 }
+
+/* A very long model name stays inside the message box below the meter. */
+.composer-controls .control-group,
+.composer-controls select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* The component sets its own limit on the element, so this one has to win. */
+.desktop-meter .um-popover {
+  max-height: min(36rem, var(--meter-room, 70dvh)) !important;
+}

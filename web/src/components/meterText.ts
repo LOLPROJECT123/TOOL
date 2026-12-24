@@ -52,3 +52,6 @@ export function gpuMemory(gpu: GpuFigures, source: string): string {
 export function gpuBandwidth(gpu: GpuFigures): string {
   return above(gpu.est_bandwidth_gbps) ? `${gpu.est_bandwidth_gbps} GB/s` : 'Unknown';
 }
+
+/** The height the details may take above the meter; never too low for their Close button. */
+export const roomAbove = (meterTop: number, columnTop: number): number => Math.max(96, Math.floor(meterTop - columnTop - 16));
