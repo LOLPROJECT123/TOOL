@@ -46,6 +46,8 @@ pub enum SandboxTier {
     PolicyOnlyFallback,
 }
 
+mod git_index;
+mod git_trees;
 #[cfg_attr(windows, allow(dead_code))]
 mod git_map;
 #[cfg_attr(windows, allow(dead_code))]
