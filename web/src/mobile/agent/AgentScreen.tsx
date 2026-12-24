@@ -16,7 +16,7 @@ import {
   formatTimestamp,
   hasStoppingBgJob,
   isBgJobStoppable,
-  isRequestCurrent,
+  makePollGate,
   normalizeAdapters,
   normalizeBgJobs,
   normalizeInboxSummary,
@@ -27,11 +27,18 @@ import {
   statusBadgeForBgState,
   statusBadgeForLifecycle,
   statusBadgeForOwnerTask,
+  afterFailedBgRead,
+  awaitsList,
+  settleStopFailures,
+  stopFailureText,
+  withFailure,
+  withoutFailure,
+  type BgList,
   type AdaptersResult,
+  type StopFailures,
   type AgentLifecycle,
   type AgentTabSegment,
   type BgJob,
-  type BgJobsResult,
   type ExternalAdapterEntry,
   type InboxSummary,
   type LifecyclesResult,
@@ -86,7 +93,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   const [inbox, setInbox] = useState<Loadable<InboxSummary>>({ kind: 'loading' });
   const [ownerTasks, setOwnerTasks] = useState<Loadable<OwnerTask[]>>({ kind: 'loading' });
   const [lifecycles, setLifecycles] = useState<Loadable<LifecyclesResult>>({ kind: 'loading' });
-  const [bgJobs, setBgJobs] = useState<Loadable<BgJobsResult>>({ kind: 'loading' });
+  const [bgJobs, setBgJobs] = useState<BgList>({ kind: 'loading' });
   const [adapters, setAdapters] = useState<Loadable<AdaptersResult>>({ kind: 'loading' });
   const [lastReadAt, setLastReadAt] = useState<string | null>(null);
 
@@ -94,15 +101,23 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   const [prevItemId, setPrevItemId] = useState<string | null>(itemId);
   const [dismissedItemId, setDismissedItemId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Failed stops, by command id: until dismissed, stopped again, or the list
+  // shows that the command ended.
+  const [stopFailures, setStopFailures] = useState<StopFailures>({});
+  const stopFailuresRef = useRef<StopFailures>({});
 
   const [confirmStop, setConfirmStop] = useState<BgJob | null>(null);
-  const [stopState, setStopState] = useState<{ busy: boolean; error: string | null }>({
-    busy: false,
-    error: null,
-  });
+  // Busy belongs to the command, so closing and reopening the sheet keeps it.
+  const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
 
   const mountedRef = useRef(true);
-  const stopSeqRef = useRef(0);
+  const stoppingRef = useRef<Set<string>>(new Set());
+  const openStopIdRef = useRef<string | null>(null);
+  const inboxSeqRef = useRef(0);
+  const tasksSeqRef = useRef(0);
+  const lifecyclesSeqRef = useRef(0);
+  const bgJobsSeqRef = useRef(0);
+  const adaptersSeqRef = useRef(0);
 
   if (prevItemId !== itemId) {
     setPrevItemId(itemId);
@@ -115,8 +130,17 @@ export default function AgentScreen({ itemId }: ScreenProps) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      stopSeqRef.current += 1;
+      inboxSeqRef.current += 1;
+      tasksSeqRef.current += 1;
+      lifecyclesSeqRef.current += 1;
+      bgJobsSeqRef.current += 1;
+      adaptersSeqRef.current += 1;
     };
+  }, []);
+
+  const keepStopFailures = useCallback((next: StopFailures) => {
+    stopFailuresRef.current = next;
+    setStopFailures(next);
   }, []);
 
   const markRead = useCallback(() => {
@@ -124,81 +148,96 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   }, []);
 
   const loadInbox = useCallback(async () => {
+    const seq = ++inboxSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/inbox', 'Could not check waiting approvals.');
       const data = normalizeInboxSummary(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && inboxSeqRef.current === seq) {
         setInbox({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && inboxSeqRef.current === seq) {
         setInbox({ kind: 'error', message: messageOf(e, 'Could not check waiting approvals.') });
       }
     }
   }, [markRead]);
 
   const loadOwnerTasks = useCallback(async () => {
+    const seq = ++tasksSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/owner-tasks', 'Could not load steps for you.');
       const data = normalizeOwnerTasks(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && tasksSeqRef.current === seq) {
         setOwnerTasks({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && tasksSeqRef.current === seq) {
         setOwnerTasks({ kind: 'error', message: messageOf(e, 'Could not load steps for you.') });
       }
     }
   }, [markRead]);
 
   const loadLifecycles = useCallback(async () => {
+    const seq = ++lifecyclesSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/agents/lifecycle', 'Could not load agents.');
       const data = normalizeLifecycles(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && lifecyclesSeqRef.current === seq) {
         setLifecycles({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && lifecyclesSeqRef.current === seq) {
         setLifecycles({ kind: 'error', message: messageOf(e, 'Could not load agents.') });
       }
     }
   }, [markRead]);
 
-  const loadBgJobs = useCallback(async () => {
+  const readBgJobs = useCallback(async () => {
+    const seq = ++bgJobsSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/sandbox/bg', 'Could not load background commands.');
       const data = normalizeBgJobs(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && bgJobsSeqRef.current === seq) {
         setBgJobs({ kind: 'ready', data });
         markRead();
+        const settled = settleStopFailures(stopFailuresRef.current, data.commands);
+        keepStopFailures(settled.failures);
+        for (const job of settled.ended) {
+          setNotice(describeStopBgOutcome(job));
+          if (openStopIdRef.current === job.id) {
+            openStopIdRef.current = null;
+            setConfirmStop(null);
+          }
+        }
       }
     } catch (e) {
-      if (mountedRef.current) {
-        setBgJobs({
-          kind: 'error',
-          message: messageOf(e, 'Could not load background commands.'),
-        });
+      if (mountedRef.current && bgJobsSeqRef.current === seq) {
+        const message = messageOf(e, 'Could not load background commands.');
+        setBgJobs((prev) => afterFailedBgRead(prev, message));
       }
     }
-  }, [markRead]);
+  }, [markRead, keepStopFailures]);
+
+  const [bgGate] = useState(makePollGate);
+  const loadBgJobs = useCallback(() => bgGate.run(readBgJobs), [bgGate, readBgJobs]);
 
   const loadAdapters = useCallback(async () => {
+    const seq = ++adaptersSeqRef.current;
     try {
       const raw = await getJson<unknown>(
         '/api/agents/external/adapters',
         'Could not load external agents.',
       );
       const data = normalizeAdapters(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && adaptersSeqRef.current === seq) {
         setAdapters({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && adaptersSeqRef.current === seq) {
         setAdapters({ kind: 'error', message: messageOf(e, 'Could not load external agents.') });
       }
     }
@@ -214,21 +253,27 @@ export default function AgentScreen({ itemId }: ScreenProps) {
 
   // Initial load: reuse the exact `load*` functions so every throw (including normalize*) is caught.
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || !mountedRef.current) return;
       refreshAll();
-    }, 0);
-    return () => window.clearTimeout(timer);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAll]);
 
   // Poll background commands every few seconds while any command is stopping.
   const anyStopping = bgJobs.kind === 'ready' && hasStoppingBgJob(bgJobs.data.commands);
+  // Also while a Stop is unsettled, so that it gets settled.
+  const unsettled = Object.values(stopFailures).some(awaitsList);
   useEffect(() => {
-    if (!anyStopping) return;
+    if (!anyStopping && !unsettled) return;
     const timer = window.setInterval(() => {
-      void loadBgJobs();
+      void bgGate.poll(readBgJobs);
     }, STOPPING_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [anyStopping, loadBgJobs]);
+  }, [anyStopping, unsettled, bgGate, readBgJobs]);
 
   // Derive detail/error for an incoming `itemId` from the shell's Recent sheet.
   let recentDetail: DetailSelection | null = null;
@@ -253,18 +298,23 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   }
   const activeDetail = detail ?? recentDetail;
 
+  const openStopSheet = (job: BgJob) => {
+    openStopIdRef.current = job.id;
+    setConfirmStop(job);
+  };
+
   const closeStopSheet = () => {
-    stopSeqRef.current += 1;
-    setStopState({ busy: false, error: null });
+    openStopIdRef.current = null;
     setConfirmStop(null);
   };
 
   const performStopBg = async () => {
-    if (!confirmStop) return;
+    if (!confirmStop || stoppingRef.current.has(confirmStop.id)) return;
     const targetId = confirmStop.id;
-    const seq = stopSeqRef.current + 1;
-    stopSeqRef.current = seq;
-    setStopState({ busy: true, error: null });
+    const targetArgv = confirmStop.argv;
+    stoppingRef.current.add(targetId);
+    setStoppingIds((prev) => ({ ...prev, [targetId]: true }));
+    keepStopFailures(withoutFailure(stopFailuresRef.current, targetId));
     try {
       const raw = await getJson<unknown>(
         '/api/sandbox/bg/stop',
@@ -272,11 +322,12 @@ export default function AgentScreen({ itemId }: ScreenProps) {
         postJson({ id: targetId }),
       );
       const { command } = normalizeStopBgResult(raw);
-      if (!mountedRef.current || !isRequestCurrent(stopSeqRef.current, seq)) return;
-      setStopState({ busy: false, error: null });
-      setConfirmStop(null);
-      setDetail(null);
+      if (!mountedRef.current) return;
+      if (openStopIdRef.current === targetId) closeStopSheet();
+      setDetail((prev) => (prev?.kind === 'bg' && prev.job.id === targetId ? null : prev));
+      keepStopFailures(withoutFailure(stopFailuresRef.current, targetId));
       setNotice(describeStopBgOutcome(command));
+      bgJobsSeqRef.current += 1;
       setBgJobs((prev) => {
         if (prev.kind !== 'ready') return prev;
         return {
@@ -289,13 +340,25 @@ export default function AgentScreen({ itemId }: ScreenProps) {
       });
       void loadBgJobs();
     } catch (err) {
-      if (!mountedRef.current || !isRequestCurrent(stopSeqRef.current, seq)) return;
-      setStopState({
-        busy: false,
-        error: messageOf(err, 'Could not stop the command.'),
-      });
+      if (!mountedRef.current) return;
+      const msg = messageOf(err, 'Could not stop the command.');
+      const failure = { argv: targetArgv, message: msg, stillRunning: false };
+      keepStopFailures(withFailure(stopFailuresRef.current, targetId, failure));
+      // Only the answer may be lost: look what became of the command.
+      void loadBgJobs();
+    } finally {
+      stoppingRef.current.delete(targetId);
+      if (mountedRef.current) {
+        setStoppingIds((prev) => {
+          const next = { ...prev };
+          delete next[targetId];
+          return next;
+        });
+      }
     }
   };
+
+  const stopBusy = confirmStop !== null && Boolean(stoppingIds[confirmStop.id]);
 
   const visibleOwnerTasks =
     ownerTasks.kind === 'ready' ? filterOwnerTasks(ownerTasks.data, filter) : [];
@@ -334,9 +397,24 @@ export default function AgentScreen({ itemId }: ScreenProps) {
         {lastReadAt && <span>Last read {formatTimestamp(lastReadAt)}</span>}
       </div>
 
+      {Object.entries(stopFailures).map(([id, failure]) => (
+        <div key={id} className="m-agent-note">
+          <span className="m-problem" role="alert">
+            {stopFailureText(failure)}
+          </span>{' '}
+          <button
+            type="button"
+            className="m-text-button"
+            onClick={() => keepStopFailures(withoutFailure(stopFailuresRef.current, id))}
+          >
+            Dismiss
+          </button>
+        </div>
+      ))}
+
       {notice && (
-        <div className="m-agent-note" role="status">
-          {notice}{' '}
+        <div className="m-agent-note">
+          <span role="status">{notice}</span>{' '}
           <button type="button" className="m-text-button" onClick={() => setNotice(null)}>
             Dismiss
           </button>
@@ -494,6 +572,11 @@ export default function AgentScreen({ itemId }: ScreenProps) {
           )}
           {bgJobs.kind === 'ready' && (
             <>
+              {bgJobs.oldBecause && (
+                <p className="m-problem" role="alert">
+                  {bgJobs.oldBecause} This list is old.
+                </p>
+              )}
               {bgJobs.data.note && <p className="m-agent-note">{bgJobs.data.note}</p>}
               {bgJobs.data.commands.length === 0 ? (
                 <p className="m-agent-empty">No background commands are running or recorded.</p>
@@ -522,10 +605,8 @@ export default function AgentScreen({ itemId }: ScreenProps) {
                             <button
                               type="button"
                               className="m-agent-danger-btn"
-                              onClick={() => {
-                                setStopState({ busy: false, error: null });
-                                setConfirmStop(job);
-                              }}
+                              aria-label={`Stop ${formatCommand(job.argv)}`}
+                              onClick={() => openStopSheet(job)}
                             >
                               Stop
                             </button>
@@ -613,22 +694,22 @@ export default function AgentScreen({ itemId }: ScreenProps) {
           <div className="m-scroll">
             <p>This will request stopping this command and everything it started.</p>
             <pre className="m-agent-pre">{formatCommand(confirmStop.argv)}</pre>
-            {stopState.error && (
+            {stopFailures[confirmStop.id] && (
               <p className="m-problem" role="alert">
-                {stopState.error}
+                {stopFailureText(stopFailures[confirmStop.id])}
               </p>
             )}
             <div className="m-agent-sheet-actions">
               <button type="button" className="m-pill" onClick={closeStopSheet}>
-                {stopState.busy ? 'Close' : 'Keep running'}
+                {stopBusy ? 'Close' : 'Keep running'}
               </button>
               <button
                 type="button"
                 className="m-agent-danger-btn"
-                disabled={stopState.busy}
+                disabled={stopBusy}
                 onClick={() => void performStopBg()}
               >
-                {stopState.busy ? 'Stopping…' : 'Stop command'}
+                {stopBusy ? 'Stopping…' : 'Stop command'}
               </button>
             </div>
           </div>
@@ -781,10 +862,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
                     <button
                       type="button"
                       className="m-agent-danger-btn"
-                      onClick={() => {
-                        setStopState({ busy: false, error: null });
-                        setConfirmStop(activeDetail.job);
-                      }}
+                      onClick={() => openStopSheet(activeDetail.job)}
                     >
                       Stop command
                     </button>

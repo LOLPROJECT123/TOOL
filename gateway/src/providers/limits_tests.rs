@@ -217,13 +217,28 @@ async fn a_relative_redirect_is_not_followed() {
 
 #[tokio::test]
 async fn an_answer_over_the_limit_is_a_plain_error() {
-    // Far longer than any real answer, and valid JSON all the way through.
-    let body = format!(r#"{{"choices":[{{"message":{{"content":"{}"}}}}],"content":[],"candidates":[]}}"#, "a".repeat(33 << 20));
+    // The real size is checked in `the_answer_limit_is_32_mb`.
+    net::TEST_ANSWER_BYTES.set(16 << 10);
+    // Over the limit, and valid JSON all the way through.
+    let body = format!(r#"{{"choices":[{{"message":{{"content":"{}"}}}}],"content":[],"candidates":[]}}"#, "a".repeat(32 << 10));
     let (base, _) = stand_in(reply("200 OK", "", &body)).await;
     for req in every_path("long", &base) {
         let error = send(&req).await.expect_err("too long").to_string();
         assert!(error.contains("longer than"), "{}: {error}", req.provider);
     }
+}
+
+/// The limit itself, on an answer that is already in memory.
+#[tokio::test]
+async fn the_answer_limit_is_32_mb() {
+    let read = |length: usize| {
+        let json = format!("{{}}{}", " ".repeat(length - 2));
+        net::read_json("openai", reqwest::Response::from(axum::http::Response::new(reqwest::Body::from(json))))
+    };
+    assert_eq!(net::MAX_ANSWER_BYTES, 32 << 20);
+    read(net::MAX_ANSWER_BYTES).await.unwrap();
+    let error = read(net::MAX_ANSWER_BYTES + 1).await.expect_err("too long").to_string();
+    assert!(error.contains("longer than 32 MB"), "{error}");
 }
 
 #[tokio::test]
@@ -289,6 +304,11 @@ async fn a_redirect_host_containing_the_key_is_not_shown() {
     }
 }
 
+thread_local! {
+    /// Bytes of endless answers handed to the socket, for a failure message.
+    static SENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An answer that never ends: headers, then `chunk` until the reader leaves.
 /// The semaphore gets one permit for every connection the reader closed.
 async fn endless(status: &str, chunk: &'static [u8]) -> (String, Arc<tokio::sync::Semaphore>) {
@@ -304,7 +324,10 @@ async fn endless(status: &str, chunk: &'static [u8]) -> (String, Arc<tokio::sync
                 let mut buf = vec![0u8; 16384];
                 let _ = s.read(&mut buf).await;
                 let _ = s.write_all(head.as_bytes()).await;
-                while s.write_all(chunk).await.is_ok() {}
+                // `chunk` is one byte repeated, so a part of it may be sent again.
+                while let Ok(n @ 1..) = s.write(chunk).await {
+                    SENT.set(SENT.get() + n);
+                }
                 left.add_permits(1);
             });
         }
@@ -345,8 +368,13 @@ async fn read_with(req: &GenerationRequest, permit: &crate::spend::Permit) -> Ve
     let LocalStreamStart::Sent { resp, .. } = start_local_stream(req, permit).await else { panic!("not sent") };
     let mut stream = resp.bytes_stream();
     let mut all = Vec::new();
+    let started = std::time::Instant::now();
     while let Some(chunk) = stream.next().await {
-        all.extend_from_slice(&chunk.unwrap());
+        // Tells a connection that stood still from one that was slow.
+        let chunk = chunk.unwrap_or_else(|e| {
+            panic!("after {} bytes and {} s, {} bytes sent: {e:?}", all.len(), started.elapsed().as_secs(), SENT.get())
+        });
+        all.extend_from_slice(&chunk);
         assert!(all.len() <= net::MAX_STREAM_BYTES + 1024, "no limit");
     }
     all
@@ -654,8 +682,10 @@ fn ledger(db: &crate::db::Database) -> (String, f64) {
 
 #[tokio::test]
 async fn a_paid_answer_that_was_stopped_keeps_its_reservation() {
+    // Little data: what is kept does not depend on the size of the limit.
+    net::TEST_ANSWER_BYTES.set(16 << 10);
     // Not streamed.
-    let body = format!(r#"{{"choices":[],"pad":"{}"}}"#, "a".repeat(33 << 20));
+    let body = format!(r#"{{"choices":[],"pad":"{}"}}"#, "a".repeat(32 << 10));
     let (base, _) = stand_in(reply("200 OK", "", &body)).await;
     let (_dir, db, req) = paid("openai_compat", "f5a-paid.example.com", &base);
     let permit = reserve(&db, &req);
