@@ -494,6 +494,46 @@ describe('reach.ts', () => {
     );
     assert.equal(controller.signal.aborted, false);
   });
+
+  it('combines caller signal and timeout via AbortController fallback when AbortSignal.any is unavailable', async () => {
+    const origAnyDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
+    try {
+      stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
+        const sig = init?.signal;
+        if (!sig) {
+          reject(new Error('missing fallback combined signal'));
+          return;
+        }
+        sig.addEventListener('abort', () => {
+          reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      }));
+
+      // Timeout path still fires without aborting caller
+      const slowCtrl = new AbortController();
+      await assert.rejects(
+        getJson('/api/library/search?q=slow', 'Search failed', { signal: slowCtrl.signal }, 25),
+        (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+      );
+      assert.equal(slowCtrl.signal.aborted, false);
+
+      // Caller abort path rejects with abort error, not GatewayProblem
+      const cancelCtrl = new AbortController();
+      const pending = getJson('/api/library/search?q=cancel', 'Search failed', { signal: cancelCtrl.signal }, 5000);
+      cancelCtrl.abort(new DOMException('Caller cancelled', 'AbortError'));
+      await assert.rejects(
+        pending,
+        (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
+      );
+    } finally {
+      if (origAnyDesc) {
+        Object.defineProperty(AbortSignal, 'any', origAnyDesc);
+      } else {
+        delete AbortSignal.any;
+      }
+    }
+  });
 });
 
 describe('layout.ts', () => {

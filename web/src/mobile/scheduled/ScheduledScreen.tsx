@@ -102,7 +102,7 @@ export default function ScheduledScreen() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
 
   // Create / Edit Sheet state
   const [editingTask, setEditingTask] = useState<ScheduledTask | 'new' | null>(null);
@@ -146,11 +146,13 @@ export default function ScheduledScreen() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     mountedRef.current = true;
     void Promise.resolve().then(() => {
-      if (mountedRef.current) void loadTasks();
+      if (!cancelled && mountedRef.current) void loadTasks();
     });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       loadSeqRef.current += 1;
       historySeqRef.current += 1;
@@ -238,6 +240,10 @@ export default function ScheduledScreen() {
           postJson(built.payload, 'POST'),
         );
         if (!mountedRef.current) return;
+        if (!res?.task || typeof res.task !== 'object' || typeof res.task.id !== 'string') {
+          setFormError('Could not save task.');
+          return;
+        }
         setTasks((prev) => [res.task, ...prev]);
       } else if (editingTask) {
         const res = await getJson<{ task: ScheduledTask }>(
@@ -246,6 +252,10 @@ export default function ScheduledScreen() {
           postJson(built.payload, 'PUT'),
         );
         if (!mountedRef.current) return;
+        if (!res?.task || typeof res.task !== 'object' || typeof res.task.id !== 'string') {
+          setFormError('Could not save task.');
+          return;
+        }
         setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
       }
       setConfirmDiscard(false);
@@ -260,8 +270,26 @@ export default function ScheduledScreen() {
     }
   };
 
+  const addBusy = (id: string) => {
+    setBusyIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  };
+
+  const removeBusy = (id: string) => {
+    setBusyIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  };
+
   const togglePause = async (task: ScheduledTask) => {
-    setBusyId(task.id);
+    addBusy(task.id);
     setActionError(null);
     const action = task.status === 'active' ? 'pause' : 'resume';
     try {
@@ -271,13 +299,17 @@ export default function ScheduledScreen() {
         { method: 'POST' },
       );
       if (!mountedRef.current) return;
+      if (!res?.task || typeof res.task !== 'object' || typeof res.task.id !== 'string') {
+        setActionError(`Could not ${action} task.`);
+        return;
+      }
       setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
     } catch (err) {
       if (!mountedRef.current) return;
       setActionError(messageOf(err, `Could not ${action} task.`));
     } finally {
       if (mountedRef.current) {
-        setBusyId(null);
+        removeBusy(task.id);
       }
     }
   };
@@ -285,7 +317,7 @@ export default function ScheduledScreen() {
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     const id = deleteTarget.id;
-    setBusyId(id);
+    addBusy(id);
     setActionError(null);
     try {
       await getJson<{ deleted: boolean }>(
@@ -302,7 +334,7 @@ export default function ScheduledScreen() {
       setDeleteTarget(null);
     } finally {
       if (mountedRef.current) {
-        setBusyId(null);
+        removeBusy(id);
       }
     }
   };
@@ -369,7 +401,7 @@ export default function ScheduledScreen() {
       {!loading && !error && tasks.length > 0 && (
         <ul className="m-rows">
           {tasks.map((task) => {
-            const isBusy = busyId === task.id;
+            const isBusy = busyIds.has(task.id);
             const pauseLabel = task.status === 'active' ? `Pause ${task.title}` : `Resume ${task.title}`;
             return (
               <li key={task.id} style={cardStyle}>
@@ -711,7 +743,7 @@ export default function ScheduledScreen() {
         <Sheet
           title="Delete task?"
           onClose={() => {
-            if (busyId !== deleteTarget.id) setDeleteTarget(null);
+            if (!busyIds.has(deleteTarget.id)) setDeleteTarget(null);
           }}
         >
           <div className="m-scroll">
@@ -722,7 +754,7 @@ export default function ScheduledScreen() {
               <button
                 type="button"
                 className="m-pill"
-                disabled={busyId === deleteTarget.id}
+                disabled={busyIds.has(deleteTarget.id)}
                 onClick={() => setDeleteTarget(null)}
               >
                 Cancel
@@ -731,10 +763,10 @@ export default function ScheduledScreen() {
                 type="button"
                 className="m-pill"
                 style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-text)', fontWeight: 600 }}
-                disabled={busyId === deleteTarget.id}
+                disabled={busyIds.has(deleteTarget.id)}
                 onClick={() => void confirmDelete()}
               >
-                {busyId === deleteTarget.id ? 'Deleting…' : 'Delete'}
+                {busyIds.has(deleteTarget.id) ? 'Deleting…' : 'Delete'}
               </button>
             </div>
           </div>

@@ -108,6 +108,19 @@ export default function LibraryScreen(_props: ScreenProps) {
     try {
       const data = await getJson<StorageResponse>('/api/library/storage', 'Could not read storage summary.');
       if (seq !== storageSeqRef.current || !mountedRef.current) return;
+      const isBucket = (v: unknown) => v !== null && typeof v === 'object';
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !isBucket(data.workspace) ||
+        !isBucket(data.images) ||
+        !isBucket(data.database) ||
+        !isBucket(data.chats)
+      ) {
+        setStorage(null);
+        setStorageError('Could not read storage summary.');
+        return;
+      }
       setStorage(data);
     } catch (e) {
       if (seq !== storageSeqRef.current || !mountedRef.current) return;
@@ -127,9 +140,13 @@ export default function LibraryScreen(_props: ScreenProps) {
   }, [clearSearchTimer]);
 
   useEffect(() => {
+    let cancelled = false;
     void Promise.resolve().then(() => {
-      if (mountedRef.current) void loadStorage();
+      if (!cancelled && mountedRef.current) void loadStorage();
     });
+    return () => {
+      cancelled = true;
+    };
   }, [loadStorage]);
 
   useEffect(() => {

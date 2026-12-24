@@ -109,11 +109,15 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     void Promise.resolve().then(() => {
-      if (!mountedRef.current) return;
+      if (cancelled || !mountedRef.current) return;
       void loadGallery();
       void loadTemplates();
     });
+    return () => {
+      cancelled = true;
+    };
   }, [loadGallery, loadTemplates]);
 
   const [prevItemId, setPrevItemId] = useState<string | null>(itemId);
@@ -201,13 +205,13 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       );
       if (!mountedRef.current) return;
       if (!res?.image || typeof res.image !== 'object') {
-        setViewerError('Could not save edit.');
+        if (selectedIdRef.current === targetId) setViewerError('Could not save edit.');
         return;
       }
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
     } catch (e) {
       if (!mountedRef.current) return;
-      setViewerError(messageOf(e, 'Could not save edit.'));
+      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not save edit.'));
     } finally {
       if (mountedRef.current) {
         setViewerBusy(false);
@@ -228,7 +232,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       );
       if (!mountedRef.current) return;
       if (!res || !Array.isArray(res.variations)) {
-        setViewerError('Could not make variations.');
+        if (selectedIdRef.current === targetId) setViewerError('Could not make variations.');
         return;
       }
       setImages((prev) => [...res.variations, ...prev]);
@@ -237,7 +241,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      setViewerError(messageOf(e, 'Could not make variations.'));
+      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not make variations.'));
     } finally {
       if (mountedRef.current) {
         setViewerBusy(false);
@@ -258,13 +262,13 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       );
       if (!mountedRef.current) return;
       if (!res?.image || typeof res.image !== 'object') {
-        setViewerError('Could not redraw pattern.');
+        if (selectedIdRef.current === targetId) setViewerError('Could not redraw pattern.');
         return;
       }
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
     } catch (e) {
       if (!mountedRef.current) return;
-      setViewerError(messageOf(e, 'Could not redraw pattern.'));
+      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not redraw pattern.'));
     } finally {
       if (mountedRef.current) {
         setViewerBusy(false);
@@ -291,7 +295,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      setViewerError(messageOf(e, 'Could not delete pattern.'));
+      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not delete pattern.'));
     } finally {
       if (mountedRef.current) {
         setViewerBusy(false);
