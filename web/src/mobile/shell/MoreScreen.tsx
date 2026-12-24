@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { MobileEntry } from './entries';
 import { Icon } from './icons';
 import { ICONS } from './iconPaths';
@@ -26,6 +26,13 @@ export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProf
   const press = useLongPress();
   const [menu, setMenu] = useState<MobileEntry | null>(null);
   const [notice, setNotice] = useState('');
+  const refocusTile = useRef<string | null>(null);
+  useEffect(() => {
+    if (menu || !refocusTile.current) return;
+    const id = refocusTile.current;
+    refocusTile.current = null;
+    document.querySelector<HTMLElement>(`[data-tile="${id}"]`)?.focus();
+  }, [menu, pins]);
   const { pinned, rest } = arrangeTiles(tiles, pins);
   // Pins of screens this build does not have take no place.
   const shownPins = pinned.map((t) => t.id);
@@ -105,28 +112,31 @@ export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProf
 
       {menu && (
         <Sheet title={menu.title} onClose={() => setMenu(null)}>
-          <button
-            type="button"
-            className="m-row"
-            onClick={() => {
-              pin(menu.id);
-              setMenu(null);
-            }}
-          >
-            <span>{menuPinned ? 'Unpin' : 'Pin'}</span>
-          </button>
-          {menuPinned &&
-            ([-1, 1] as const).map((step) => (
-              <button
-                key={step}
-                type="button"
-                className="m-row"
-                disabled={shownPins[shownPins.indexOf(menu.id) + step] === undefined}
-                onClick={() => setPins(movePin(shownPins, menu.id, step))}
-              >
-                <span>{step < 0 ? 'Move earlier' : 'Move later'}</span>
-              </button>
-            ))}
+          <div className="m-scroll">
+            <button
+              type="button"
+              className="m-row"
+              onClick={() => {
+                refocusTile.current = menu.id;
+                pin(menu.id);
+                setMenu(null);
+              }}
+            >
+              <span>{menuPinned ? 'Unpin' : 'Pin'}</span>
+            </button>
+            {menuPinned &&
+              ([-1, 1] as const).map((step) => (
+                <button
+                  key={step}
+                  type="button"
+                  className="m-row"
+                  disabled={shownPins[shownPins.indexOf(menu.id) + step] === undefined}
+                  onClick={() => setPins(movePin(shownPins, menu.id, step))}
+                >
+                  <span>{step < 0 ? 'Move earlier' : 'Move later'}</span>
+                </button>
+              ))}
+          </div>
         </Sheet>
       )}
     </div>

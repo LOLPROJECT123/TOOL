@@ -27,10 +27,13 @@ export const cutTaken = (draft: string, words: string): string =>
 
 /** True when a message from the owner newer than `after` holds these words. */
 export const wasStored = (
-  events: { seq: number; actor_kind: string; payload?: { text?: string } }[],
+  events: { seq: number; actor_kind: string; payload?: { text?: unknown } }[],
   words: string,
   after: number,
-): boolean => events.some((e) => e.seq > after && e.actor_kind === 'user' && e.payload?.text?.trim() === words.trim());
+): boolean =>
+  events.some(
+    (e) => e.seq > after && e.actor_kind === 'user' && typeof e.payload?.text === 'string' && e.payload.text.trim() === words.trim(),
+  );
 
 export interface Frame {
   event: string;

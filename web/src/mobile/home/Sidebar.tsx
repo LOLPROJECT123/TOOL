@@ -4,6 +4,7 @@ import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import type { SessionRecord } from '../../types';
+import { privacyShortLabel } from './normalize';
 
 export function ChatRows({ sessions, current, onOpen }: { sessions: SessionRecord[]; current?: string | null; onOpen: (id: string) => void }) {
   return (
@@ -13,7 +14,7 @@ export function ChatRows({ sessions, current, onOpen }: { sessions: SessionRecor
           <button type="button" className="m-row" aria-current={s.id === current ? 'true' : undefined} onClick={() => onOpen(s.id)}>
             <span>{s.title}</span>
             <small>
-              {s.model_id} · {s.privacy_class === 'local_only' ? 'Local' : 'API OK'}
+              {s.model_id} · {privacyShortLabel(s.privacy_class)}
             </small>
           </button>
         </li>
@@ -35,11 +36,15 @@ interface Props {
 
 export function Sidebar({ sessions, problem, current, onOpen, onNew, onClose, tabs }: Props) {
   const [search, setSearch] = useState('');
-  const found = (sessions ?? []).filter((s) => s.title.toLowerCase().includes(search.toLowerCase()));
+  const found = (sessions ?? []).filter((s) => (typeof s.title === 'string' ? s.title : '').toLowerCase().includes(search.toLowerCase()));
   return (
     <Sheet title="Chats" side onClose={onClose}>
       <div className="m-scroll">
-        {problem && <p className="m-problem">{problem}</p>}
+        {problem && (
+          <p className="m-problem" role="alert">
+            {problem}
+          </p>
+        )}
         {!problem && sessions === null && <p>Loading chats…</p>}
         {sessions !== null && found.length === 0 && <p>{search ? 'No chat matches.' : 'No chats yet.'}</p>}
         <ChatRows sessions={found} current={current} onOpen={onOpen} />

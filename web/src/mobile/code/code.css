@@ -127,6 +127,10 @@
   position: sticky;
   top: 0;
   z-index: 5;
+  max-height: 40dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  background: var(--bg-app);
 }
 
 .m-code-notice {
@@ -164,7 +168,7 @@
   gap: 0.375rem;
   min-height: 44px;
   min-width: 44px;
-  padding: 0 0.9rem;
+  padding: 0.375rem 0.9rem;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--bg-surface-subtle);

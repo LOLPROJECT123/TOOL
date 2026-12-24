@@ -10,9 +10,15 @@ export function useReachable(): boolean {
     let stopped = false;
     let timer: number | undefined;
     let looking = false;
+    let retrySoon = false;
     const look = async () => {
-      if (looking || stopped) return;
+      if (stopped) return;
+      if (looking) {
+        retrySoon = true;
+        return;
+      }
       looking = true;
+      retrySoon = false;
       window.clearTimeout(timer);
       let ok = false;
       try {
@@ -25,6 +31,11 @@ export function useReachable(): boolean {
       looking = false;
       if (stopped) return;
       setReachable(ok);
+      if (retrySoon) {
+        retrySoon = false;
+        void look();
+        return;
+      }
       timer = window.setTimeout(look, ok ? WHEN_UP_MS : WHEN_DOWN_MS);
     };
     void look();

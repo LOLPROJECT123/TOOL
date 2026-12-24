@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type { SendMode } from './ChatQueue';
 
 // Slash commands (#110). The gateway owns the list and decides whether text
@@ -128,7 +128,16 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   const [notice, setNotice] = useState<{ for: string; message: string; undo?: string } | null>(null);
   const busy = useRef(false);
   const busyBranch = useRef(false);
+  const skillBusyRef = useRef(false);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const sessionRef = useRef(sessionId);
   const textRef = useRef(text);
+  const baseId = useId();
+  const menuId = 'slash-menu';
+  const optionId = (i: number) => `${baseId}-slash-opt-${i}`;
+  useEffect(() => {
+    sessionRef.current = sessionId;
+  }, [sessionId]);
   useEffect(() => {
     textRef.current = text;
     // Once the filled-in text is edited or sent, there is nothing to undo.
@@ -209,22 +218,34 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   };
 
   const turnOnSkill = async (skill: Skill) => {
-    if (!sessionId) return;
+    if (!sessionId || skillBusyRef.current) return;
+    skillBusyRef.current = true;
+    const askedSessionId = sessionId;
+    const askedText = textRef.current;
     try {
-      const res = await fetch(`/api/skill-packs/session/${encodeURIComponent(sessionId)}`, {
+      const res = await fetch(`/api/skill-packs/session/${encodeURIComponent(askedSessionId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: skill.name, on: true }),
       });
       const data = await res.json().catch(() => ({}));
+      if (sessionRef.current !== askedSessionId) return;
       if (!res.ok) {
         setNotice({ for: textRef.current, message: data.error ?? `Could not turn the skill on (${res.status}).` });
         return;
       }
-      setText('');
-      setNotice({ for: '', message: `Skill ${skill.name} is on for this chat.` });
+      if (textRef.current === askedText) {
+        setText('');
+        setNotice({ for: '', message: `Skill ${skill.name} is on for this chat.` });
+      } else {
+        setNotice({ for: textRef.current, message: `Skill ${skill.name} is on for this chat.` });
+      }
     } catch {
-      setNotice({ for: textRef.current, message: 'Could not reach the gateway. The skill was not turned on.' });
+      if (sessionRef.current === askedSessionId) {
+        setNotice({ for: textRef.current, message: 'Could not reach the gateway. The skill was not turned on.' });
+      }
+    } finally {
+      skillBusyRef.current = false;
     }
   };
 
@@ -242,8 +263,11 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   const undoFill = (typed: string) => {
     setNotice(null);
     setText(typed);
-    // Desktop and phone composers both carry this attribute.
-    document.querySelector<HTMLTextAreaElement>('textarea[aria-autocomplete="list"]')?.focus();
+    if (composerRef.current?.isConnected) {
+      composerRef.current.focus();
+    } else {
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-autocomplete="list"]')?.focus();
+    }
   };
 
   const submit = async (mode: SendMode = 'queue') => {
@@ -254,16 +278,26 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
     if (busy.current) return;
     busy.current = true;
     const asked = text;
-    const fail = (message: string) => setNotice({ for: asked, message });
+    const askedSessionId = sessionId;
+    const fail = (message: string) => {
+      if (sessionRef.current === askedSessionId) setNotice({ for: asked, message });
+    };
     try {
       const res = await fetch('/api/commands/parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: asked, session_id: sessionId }),
+        body: JSON.stringify({ text: asked, session_id: askedSessionId }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error);
-      if (textRef.current !== asked) return;
+      if (sessionRef.current !== askedSessionId || textRef.current !== asked) return;
+      if (!res.ok) {
+        const msg =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : `Could not check the command (HTTP ${res.status}).`;
+        fail(msg);
+        return;
+      }
       if (data.kind === 'text') {
         if (running) {
           const problem = queue
@@ -304,6 +338,7 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
 
   /** True when the key belongs to the menu (or to text being composed). */
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    composerRef.current = e.currentTarget;
     if (e.nativeEvent.isComposing || e.keyCode === 229) return true;
     // A held Enter does nothing more, so a text just filled in is not sent unread.
     if (e.key === 'Enter' && !e.shiftKey && e.repeat) {
@@ -333,7 +368,11 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
     const entry = entries[active];
     if (e.key === 'Tab' && !e.shiftKey && entry.kind === 'command') {
       e.preventDefault();
-      setText(`/${entry.command.name} `);
+      if (entry.command.available) {
+        setText(`/${entry.command.name} `);
+      } else {
+        setNotice({ for: text, message: entry.command.reason ?? 'Not available right now.' });
+      }
       return true;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -345,20 +384,22 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   };
 
   useEffect(() => {
-    if (active >= 0) document.getElementById(`slash-opt-${active}`)?.scrollIntoView({ block: 'nearest' });
-  }, [active]);
+    if (active >= 0) document.getElementById(`${baseId}-slash-opt-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [active, baseId]);
 
   const inputProps = {
+    role: 'combobox' as const,
+    'aria-expanded': open,
     'aria-autocomplete': 'list' as const,
-    'aria-controls': open ? 'slash-menu' : undefined,
-    'aria-activedescendant': active >= 0 ? `slash-opt-${active}` : undefined,
+    'aria-controls': open ? menuId : undefined,
+    'aria-activedescendant': active >= 0 ? optionId(active) : undefined,
   };
 
   const menu = (
     <>
       {open && (
         <ul
-          id="slash-menu"
+          id={menuId}
           role="listbox"
           aria-label="Commands"
           style={{
@@ -379,7 +420,7 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
             return (
               <li
                 key={label}
-                id={`slash-opt-${i}`}
+                id={optionId(i)}
                 role="option"
                 aria-selected={i === active}
                 aria-disabled={!item.available}
