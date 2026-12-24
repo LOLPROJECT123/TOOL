@@ -103,6 +103,11 @@ case "$os" in
     ;;
 esac
 
+# TOOL's data folder in a workspace that holds it (bubblewrap).
+if [ "$os" = linux ]; then
+  run_group "data folder" "sandbox::tests::data_folder::" 9
+fi
+
 # Conditions the result depends on (Windows: the CI-only NUL and mount point
 # manager grants and the pinned Git for Windows; see ci.yml).
 if [ "$os" = windows ]; then

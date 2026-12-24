@@ -33,6 +33,8 @@ folders as they are; the message says why. Cases you can fix yourself:
 - `core.hooksPath` names a folder in the project that does not exist (husky
   before its install, for example): create it (empty), or run the hook tool's
   own install in a normal terminal.
+- A link on the way to TOOL's data folder lies in the project (commands that
+  may write): open another folder. This holds on Windows too.
 
 Commands also stay refused in these cases until you repair them:
 
@@ -55,7 +57,10 @@ So that hook tools do not try to install hooks, sandboxed commands get
 
 ## Linux (bubblewrap)
 
-- TOOL's own data folder is empty for a sandboxed command.
+- A sandboxed command does not see TOOL's own data folder; where the project
+  holds it, the folder is empty and read-only for the command. The data folder
+  itself cannot be opened as the project. For a command that may write, each
+  folder above it is its own mount: a move across it says "cross-device".
 - A settings file in the project that `.git/config` includes (`include.path`)
   stops commands: move it into `.git` or out of the project.
 - A new repository that a command makes in the project is part of the command's

@@ -17,6 +17,7 @@ fn layout() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let home = data.join("agent-homes").join("one");
     std::fs::create_dir_all(&home).unwrap();
     write(&data.join("auth-token"), "token\n");
+    write(&data.join("agent-homes").join("two").join("notes"), "another session's\n");
     git_dir(&ws.join(".git"), "");
     git_dir(&data.join("workspace").join(".git"), "");
     git_dir(&home.join("repo").join(".git"), "");
@@ -25,7 +26,7 @@ fn layout() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
 
 /// The mounts bubblewrap is asked for, in order, as `flag destination`.
 fn mounts(mode: SandboxMode, ws: &Path, home: Option<&Path>, git: &GitKept, hidden: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    let cmd = build_isolated_command(&SandboxTier::LinuxBubblewrap, &mode, ws, &["true"], &[], home, git, hidden).unwrap();
+    let cmd = build_isolated_command(&SandboxTier::LinuxBubblewrap, &mode, ws, &["true"], &[], home, git, hidden).unwrap().unwrap();
     let args: Vec<PathBuf> = cmd.as_std().get_args().map(PathBuf::from).collect();
     let mut out = Vec::new();
     for (i, a) in args.iter().enumerate() {
@@ -59,7 +60,8 @@ fn the_data_folder_in_a_workspace_is_empty_in_every_mode() {
     ] {
         let m = mounts(mode, &ws, Some(&home), git, &hidden);
         // Nothing of the data folder is bound over the empty one.
-        for path in [data.clone(), data.join("auth-token"), data.join("workspace").join(".git").join("config")] {
+        let another = data.join("agent-homes").join("two").join("notes");
+        for path in [data.clone(), data.join("auth-token"), another, data.join("workspace").join(".git").join("config")] {
             assert_eq!(last(&m, &path), ("--tmpfs", data.as_path()), "{path:?} {m:?}");
         }
         // The command's home is there, with what is kept in it.
@@ -115,6 +117,109 @@ fn a_data_folder_given_by_a_link_is_covered_where_it_leads() {
     std::fs::remove_dir_all(&data).unwrap();
     let said = hidden_in_workspace(&ws, std::slice::from_ref(&link)).unwrap_err();
     assert!(said.contains("could not be resolved"), "{said}");
+}
+
+#[test]
+fn a_list_of_binds_that_is_not_in_threes_is_refused() {
+    let (_t, ws, data, _home) = layout();
+    let hidden = std::slice::from_ref(&data);
+    let bind = [PathBuf::from("--ro-bind"), ws.clone(), ws.clone()];
+    assert!(cover_args(hidden, None, "--bind", &bind).is_ok());
+    let mut more = vec![PathBuf::from("--as-pid-1")];
+    more.extend(bind.iter().cloned());
+    assert!(cover_args(hidden, None, "--bind", &more).is_err());
+    // Three words that are not a bind.
+    let other = [PathBuf::from("--as-pid-1"), ws.clone(), ws];
+    assert!(cover_args(hidden, None, "--bind", &other).is_err());
+}
+
+#[test]
+fn a_data_folder_in_a_system_folder_has_its_own_message() {
+    // There on Linux and macOS.
+    if !Path::new("/usr").is_dir() || cfg!(windows) {
+        return;
+    }
+    let (_t, ws, _data, _home) = layout();
+    let said = hidden_in_workspace(&ws, &[PathBuf::from("/usr/share")]).unwrap_err();
+    assert!(said.contains("lies in a system folder"), "{said}");
+}
+
+/// A link to a folder: a junction on Windows (needs no extra right).
+fn folder_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
+}
+
+#[test]
+fn a_link_in_the_workspace_on_the_way_to_the_data_folder_stops_writing_commands() {
+    let t = tempfile::tempdir().unwrap();
+    let base = resolved(t.path()).unwrap();
+    let ws = base.join("ws");
+    for dir in [ws.join("real").join("data"), base.join("outside").join("data")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    // In the workspace, leading out of it and to another place in it; above
+    // the workspace; and one beside it.
+    folder_link(&ws.join("out"), &base.join("outside"));
+    folder_link(&ws.join("in"), &ws.join("real"));
+    folder_link(&base.join("above"), &base);
+    folder_link(&base.join("beside"), &base.join("outside"));
+    for mode in [SandboxMode::WorkspaceWrite, SandboxMode::ReadOnly] {
+        let writes = mode != SandboxMode::ReadOnly;
+        for link in ["out", "in"] {
+            let given = [ws.join(link).join("data")];
+            for at in [ws.clone(), base.join("above").join("ws")] {
+                let said = check_data_folder_links(&mode, &at, &given);
+                assert_eq!(said.is_err(), writes, "{link} {mode:?} {said:?}");
+                if let Err(said) = said {
+                    assert!(said.contains("is a link on the way to TOOL's data folder") && said.contains(link), "{said}");
+                }
+            }
+        }
+        for given in [base.join("above").join("ws").join("real").join("data"), base.join("beside").join("data")] {
+            assert_eq!(check_data_folder_links(&mode, &ws, std::slice::from_ref(&given)), Ok(()), "{given:?}");
+        }
+    }
+}
+
+#[test]
+fn a_link_that_another_link_leads_to_counts_as_well() {
+    let t = tempfile::tempdir().unwrap();
+    let base = resolved(t.path()).unwrap();
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(base.join("kept").join("data")).unwrap();
+    // Outside the workspace to a link inside it, which leads out again.
+    folder_link(&ws.join("l2"), &base.join("kept"));
+    folder_link(&base.join("d"), &ws.join("l2").join("data"));
+    let given = [base.join("d")];
+    let said = check_data_folder_links(&SandboxMode::WorkspaceWrite, &ws, &given).unwrap_err();
+    assert!(said.contains("is a link on the way to TOOL's data folder") && said.contains("l2"), "{said}");
+    assert_eq!(check_data_folder_links(&SandboxMode::ReadOnly, &ws, &given), Ok(()));
+    // Links that lead in a circle are not followed for ever.
+    folder_link(&base.join("one"), &base.join("two"));
+    folder_link(&base.join("two"), &base.join("one"));
+    let said = check_data_folder_links(&SandboxMode::WorkspaceWrite, &ws, &[base.join("one").join("x")]).unwrap_err();
+    assert!(said.contains("too many links"), "{said}");
+}
+
+#[tokio::test]
+async fn the_path_given_at_start_is_the_one_checked() {
+    let t = tempfile::tempdir().unwrap();
+    let base = resolved(t.path()).unwrap();
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(base.join("kept").join("data")).unwrap();
+    folder_link(&ws.join("way"), &base.join("kept"));
+    register_protected_dir(&ws.join("way").join("data"));
+    let opts = RunOptions::new(std::time::Duration::from_secs(5));
+    // Refused before the program is looked for.
+    let said = run_isolated_opts(&SandboxTier::PolicyOnlyFallback, &SandboxMode::WorkspaceWrite, &ws, &["no-such-program"], &opts)
+        .await
+        .unwrap_err();
+    assert!(said.contains("is a link on the way to TOOL's data folder"), "{said}");
 }
 
 #[cfg(target_os = "linux")]
