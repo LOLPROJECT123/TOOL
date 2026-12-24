@@ -422,9 +422,24 @@ fn two_paths_to_one_folder_are_one_reading_and_two_folders_are_two() {
 }
 
 #[test]
+fn a_repeated_id_alone_does_not_make_two_folders_one() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("a"), root.path().join("b"));
+    std::fs::create_dir_all(a.join("in_a")).unwrap();
+    std::fs::create_dir_all(b.join("in_b")).unwrap();
+    let mut folders = Folders::default();
+    let first = folders.list(&a).unwrap();
+    // As from a file system that gives both folders one id.
+    folders.by_id.insert(folder_id(&b).unwrap(), (a.clone(), first));
+    let names: Vec<_> = folders.list(&b).unwrap().iter().map(|(n, _)| n.clone()).collect();
+    assert_eq!(names, ["in_b"]);
+}
+
+#[test]
 fn an_answer_that_names_no_folder_is_not_an_id() {
     assert_eq!(usable_id(1, 0), None);
     assert_eq!(usable_id(1, u128::MAX), None);
+    assert_eq!(usable_id(1, u128::from(u64::MAX)), None);
     assert_eq!(usable_id(1, 7), Some((1, 7)));
 }
 
@@ -572,7 +587,7 @@ fn a_branch_taken_up_while_it_is_removed_is_written_back() {
     let commit = git(&r, &["rev-parse", "harness/t"]);
     taken_up_before_deletion(root.path(), &r);
     let note = delete_branch(&GitAt::repo(&r), "harness/t", true).expect("the branch stays").note();
-    assert!(note.contains("is in use by a worktree, so it was kept"), "{note}");
+    assert!(note.contains("is in use by a worktree, so it was kept") && note.contains("(reflog) is gone"), "{note}");
     assert_eq!(git(&r, &["rev-parse", "refs/heads/harness/t"]), commit);
 }
 
@@ -591,7 +606,7 @@ fn a_branch_that_cannot_be_written_back_is_said_with_its_commit() {
         }))
     });
     let note = delete_branch(&GitAt::repo(&r), "harness/t", true).expect("said").note();
-    assert!(note.contains(&format!("`git branch harness/t {commit}`")), "{note}");
+    assert!(note.contains(&format!("`git branch harness/t {commit}`")) && note.contains("could not be confirmed"), "{note}");
 }
 
 #[test]
@@ -607,7 +622,8 @@ fn writing_a_branch_back_never_replaces_one_of_the_same_name() {
             git(&at, &["update-ref", "refs/heads/harness/t", &to]);
         }))
     });
-    delete_branch(&GitAt::repo(&r), "harness/t", true).expect("the branch stays");
+    let note = delete_branch(&GitAt::repo(&r), "harness/t", true).expect("the branch stays").note();
+    assert!(note.contains("changed while it was being removed"), "{note}");
     assert_eq!(git(&r, &["rev-parse", "refs/heads/harness/t"]), newer);
 }
 
@@ -620,7 +636,7 @@ fn a_branch_whose_use_cannot_be_checked_after_deletion_is_written_back() {
     let state = r.join(".git/rebase-merge/head-name");
     BEFORE_BRANCH_DELETE.with(|w| *w.borrow_mut() = Some(Box::new(move || std::fs::create_dir_all(&state).unwrap())));
     let note = delete_branch(&GitAt::repo(&r), "harness/t", true).expect("the branch stays").note();
-    assert!(note.contains("could not be checked"), "{note}");
+    assert!(note.contains("could not be checked, so it was kept") && note.contains("(reflog) is gone"), "{note}");
     assert!(r.join(".git/refs/heads/harness/t").is_file());
 }
 

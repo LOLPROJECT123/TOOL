@@ -660,10 +660,11 @@ fn check_alternates(objects: &Path, own: &[&Path], depth: usize) -> std::result:
     Ok(())
 }
 
-/// A file system that has no id for a folder answers with zero (Unix) or all
-/// ones (Windows). Neither says which folder it is.
+/// A file system that has no id for a folder answers with zero (on Unix, and on
+/// Windows where it also means "not supported") or with all ones, in 64 or 128
+/// bits. None of these says which folder it is.
 fn usable_id(volume: u64, id: u128) -> Option<(u64, u128)> {
-    (id != 0 && id != u128::MAX).then_some((volume, id))
+    (id != 0 && id != u128::from(u64::MAX) && id != u128::MAX).then_some((volume, id))
 }
 
 /// Which folder a path leads to: its volume and file id, not its text.
@@ -722,7 +723,8 @@ thread_local! {
 #[derive(Default)]
 struct Folders {
     by_path: std::collections::HashMap<PathBuf, Listing>,
-    by_id: std::collections::HashMap<(u64, u128), Listing>,
+    /// The listing of each folder id, and the folder it was read from.
+    by_id: std::collections::HashMap<(u64, u128), (PathBuf, Listing)>,
     /// Folders that links lead to, already looked through for the repository
     /// being checked.
     looked_through: std::collections::HashSet<PathBuf>,
@@ -735,9 +737,14 @@ impl Folders {
             return Ok(listing.clone());
         }
         let id = folder_id(dir);
-        if let Some(listing) = id.and_then(|id| self.by_id.get(&id)).cloned() {
-            self.by_path.insert(dir.to_path_buf(), listing.clone());
-            return Ok(listing);
+        if let Some((read, listing)) = id.and_then(|id| self.by_id.get(&id)) {
+            // Some mapped drives and FUSE file systems may repeat an id, so
+            // the two paths must also lead to the same place.
+            if local_canonical(read).is_ok_and(|read| local_canonical(dir) == Ok(read)) {
+                let listing = listing.clone();
+                self.by_path.insert(dir.to_path_buf(), listing.clone());
+                return Ok(listing);
+            }
         }
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -762,7 +769,7 @@ impl Folders {
         let listing = Listing::new(listing);
         self.by_path.insert(dir.to_path_buf(), listing.clone());
         if let Some(id) = id {
-            self.by_id.insert(id, listing.clone());
+            self.by_id.entry(id).or_insert_with(|| (dir.to_path_buf(), listing.clone()));
         }
         Ok(listing)
     }
@@ -1533,7 +1540,10 @@ enum Kept {
     NotChecked,
     Changed,
     InUse,
-    /// Deleted, then found in use, and not written back: the commit it had.
+    /// Deleted, then written back: `in_use` is false when whether a worktree
+    /// uses it could not be told.
+    WrittenBack { in_use: bool },
+    /// Deleted, and writing it back could not be confirmed: the commit it had.
     NotRestored(String),
 }
 
@@ -1545,7 +1555,9 @@ impl KeptBranch {
             Kept::NotChecked => format!("The branch {b} could not be checked, so it was not deleted. Look at it in the repository before you delete it."),
             Kept::Changed => format!("The branch {b} changed while it was being removed, so it was kept. Look at its commits before you delete it."),
             Kept::InUse => format!("The branch {b} is in use by a worktree, so it was kept."),
-            Kept::NotRestored(commit) => format!("The branch {b} is in use by a worktree, but it was deleted and could not be written back. To restore it, run `git branch {b} {commit}` in the repository."),
+            Kept::WrittenBack { in_use: true } => format!("The branch {b} is in use by a worktree, so it was kept. Its earlier history (reflog) is gone."),
+            Kept::WrittenBack { in_use: false } => format!("The branch {b} could not be checked, so it was kept. Its earlier history (reflog) is gone."),
+            Kept::NotRestored(commit) => format!("The branch {b} may be in use by a worktree. It was deleted, and writing it back could not be confirmed. If it is missing, run `git branch {b} {commit}` in the repository."),
         }
     }
 }
@@ -1669,12 +1681,14 @@ fn delete_branch(repo_at: &GitAt, branch: &str, force: bool) -> Option<KeptBranc
             run()
         }
         // Only if there is still no branch of this name.
-        if let Ok(mut c) = hardened_git(repo_at) {
-            let _ = c.args(["update-ref", &format!("refs/heads/{branch}"), &commit, ""]).output();
-        }
-        return match (branch_commit(repo_at, branch), used) {
-            (Ok(Some(_)), Ok(_)) => kept(Kept::InUse),
-            (Ok(Some(_)), Err(_)) => kept(Kept::NotChecked),
+        let wrote = hardened_git(repo_at)
+            .ok()
+            .and_then(|mut c| c.args(["update-ref", &format!("refs/heads/{branch}"), &commit, ""]).output().ok())
+            .is_some_and(|o| o.status.success());
+        return match (branch_commit(repo_at, branch), wrote) {
+            (Ok(Some(_)), true) => kept(Kept::WrittenBack { in_use: used.is_ok() }),
+            // Someone else made it again.
+            (Ok(Some(_)), false) => kept(Kept::Changed),
             _ => kept(Kept::NotRestored(commit)),
         };
     }
