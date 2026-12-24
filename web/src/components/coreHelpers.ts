@@ -46,9 +46,11 @@ export function reorderWaitingItems<T extends { id: string; state: string }>(
 }
 
 // Attributes after a language, as in `js title="a"` or `js {1,3}`. Every part
-// starts with a space or a brace, so a long line is still read in one pass.
+// starts with a space or a brace, and a brace always starts a part of its own
+// (`key={id}` is `key=` and `{id}`), so each character can be read in one way
+// only. Otherwise a failing match tries every way, which takes forever.
 const FENCE_INFO =
-  /^[a-zA-Z0-9_+#.-]*(?:[ \t]*\{[^{}`]*\}|[ \t]+[\w.-]+=(?:"[^"`]*"|'[^'`]*'|[^\s`"']+))*$/;
+  /^[a-zA-Z0-9_+#.-]*(?:[ \t]*\{[^{}`]*\}|[ \t]+[\w.-]+=(?:"[^"`]*"|'[^'`]*'|[^\s`"'{}]+|(?=\{)))*$/;
 /** What may stand before a fence that starts its line: indent and a list marker. */
 const LINE_START = /^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?$/;
 

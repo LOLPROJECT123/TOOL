@@ -153,6 +153,50 @@ test('no text is ever lost', () => {
   }
 });
 
+/** Fails, rather than hangs, when splitting takes a second or more. */
+function atOnce(name, text) {
+  const started = performance.now();
+  splitMarkdownFences(text);
+  const took = performance.now() - started;
+  assert.ok(took < 1000, `${name}: ${took.toFixed(0)} ms`);
+}
+
+// The places where an expression reads the text: after a fence that opens a
+// line, one that follows words, inside a block, and after a fence in a block.
+const PLACES = {
+  'at the start': (s) => `${F}${s}\n`,
+  'after a language': (s) => `${F}js${s}\n`,
+  'after words': (s) => `Run: ${F}js${s}\n`,
+  'in a block': (s) => `${F}js\n${s}\n`,
+  'on an inner fence': (s) => `${F}md\n${F}js${s}\n`,
+};
+
+test('a label with braces in its values is read at once', () => {
+  // The string CodeQL names for exponential backtracking. A broken expression
+  // never ends on thousands of them; with about 30 it ends, and fails.
+  for (const piece of ['!{}\t-=', '!{{}}\t-=', ' a={}', ' a=b{}', '{}']) {
+    for (const [place, put] of Object.entries(PLACES)) {
+      atOnce(`${piece} ${place}`, put(`\t-=${piece.repeat(20_000)}"`));
+    }
+  }
+});
+
+test('rows and mixes of the characters the expressions use are split at once', () => {
+  const size = 200_000;
+  const chars = [' ', '\t', '1', 'a', 'r', '{', '}', '=', '"', "'", '`', '-', '.', ')', '!', ':', ',', '#', '+', '\\', '\r'];
+  for (const [place, put] of Object.entries(PLACES)) {
+    for (const ch of chars) atOnce(`${JSON.stringify(ch)} ${place}`, put(`${ch.repeat(size)}x`));
+  }
+  const next = random(99);
+  const parts = [...chars, ' ', ' ', '=', '{', '}', F, ' a=', '{}', '\n'];
+  for (let round = 0; round < 8; round++) {
+    // Every second mix is one long line.
+    const from = round % 2 ? parts : parts.filter((part) => part !== '\n');
+    const mix = Array.from({ length: size / 2 }, () => from[Math.floor(next() * from.length)]).join('');
+    for (const [place, put] of Object.entries(PLACES)) atOnce(`mix ${round} ${place}`, put(mix));
+  }
+});
+
 test('a 200 KB reply of any awkward shape is split at once', () => {
   const size = 200_000;
   const fill = (piece) => piece.repeat(Math.ceil(size / piece.length));
