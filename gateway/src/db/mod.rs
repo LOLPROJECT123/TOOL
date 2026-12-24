@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -505,24 +505,7 @@ impl Database {
         if !has_workspace {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN workspace TEXT;")?;
         }
-        // Approvals are bound to the server-derived requester (part of the
-        // action hash since "approval-v2"). Rows from before cannot be
-        // matched to a requester, so on upgrade they fail closed: pending
-        // ones are expired (ask again), and approved ones are marked used
-        // (an older build ran them when the code was entered).
-        let has_requested_by: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'")?
-            .exists([])?;
-        if !has_requested_by {
-            conn.execute_batch(
-                "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
-                 UPDATE approvals SET status = 'expired' WHERE status = 'pending';",
-            )?;
-            conn.execute(
-                "UPDATE approvals SET consumed_at = ?1 WHERE status = 'approved' AND consumed_at IS NULL",
-                params![Utc::now().to_rfc3339()],
-            )?;
-        }
+        bind_approvals_to_requester(&conn)?;
         // #27: sandbox approval hashes include the workspace HEAD
         // ("approval-v3"). A sandbox approval still pending from before can
         // never match a v3 hash, so on upgrade it is expired (ask again)
@@ -1784,6 +1767,43 @@ impl Database {
     }
 }
 
+/// Approvals are bound to the server-derived requester (part of the action
+/// hash since "approval-v2"). A row with no recorded requester cannot be matched
+/// to one, so it fails closed: pending ones are expired (ask again), approved
+/// ones are marked used.
+///
+/// Done once, in one transaction that also records it, so a start that stops
+/// part way leaves nothing changed. A database that has the column but no
+/// record gets the step again; it only ever takes approvals away.
+fn bind_approvals_to_requester(conn: &Connection) -> rusqlite::Result<()> {
+    let has_column = |c: &Connection| -> rusqlite::Result<bool> {
+        c.prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'")?.exists([])
+    };
+    let done = |c: &Connection| -> rusqlite::Result<bool> {
+        Ok(has_column(c)? && c.prepare("SELECT 1 FROM schema_steps WHERE name = 'approvals_requester'")?.exists([])?)
+    };
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL);")?;
+    if done(conn)? {
+        return Ok(());
+    }
+    // The write lock first, then look again: another start may have done it.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if done(&tx)? {
+        return Ok(());
+    }
+    if !has_column(&tx)? {
+        tx.execute_batch("ALTER TABLE approvals ADD COLUMN requested_by TEXT;")?;
+    }
+    let now = Utc::now().to_rfc3339();
+    tx.execute("UPDATE approvals SET status = 'expired' WHERE status = 'pending' AND requested_by IS NULL", [])?;
+    tx.execute(
+        "UPDATE approvals SET consumed_at = ?1 WHERE status = 'approved' AND consumed_at IS NULL AND requested_by IS NULL",
+        params![now],
+    )?;
+    tx.execute("INSERT OR REPLACE INTO schema_steps (name, done_at) VALUES ('approvals_requester', ?1)", params![now])?;
+    tx.commit()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1981,5 +2001,169 @@ mod tests {
         assert_eq!(events[0].seq, 1);
         assert_eq!(events[1].seq, 2);
         assert!(events[1].pinned);
+    }
+
+    type ApprovalState = (String, String, Option<String>, Option<String>);
+
+    /// Every approval as (id, status, consumed_at, requested_by).
+    fn approvals(path: &Path) -> Vec<ApprovalState> {
+        let c = Connection::open(path).unwrap();
+        let has = c.prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'").unwrap().exists([]).unwrap();
+        let by = if has { "requested_by" } else { "NULL" };
+        let mut s = c.prepare(&format!("SELECT id, status, consumed_at, {by} FROM approvals ORDER BY id")).unwrap();
+        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    /// One approval of each kind in a database from before requesters were
+    /// recorded.
+    fn old_database(path: &Path) {
+        drop(Database::open(path).unwrap());
+        let c = Connection::open(path).unwrap();
+        for (id, status, used) in [
+            ("a_pending", "pending", None),
+            ("b_approved", "approved", None),
+            ("c_used", "approved", Some("2026-01-01T00:00:00+00:00")),
+            ("d_denied", "denied", None),
+            ("e_expired", "expired", None),
+        ] {
+            c.execute(
+                "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at, consumed_at)
+                 VALUES (?1, 's', 'x', 'low', ?1, ?2, '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?3)",
+                params![id, status, used],
+            )
+            .unwrap();
+        }
+        c.execute_batch("ALTER TABLE approvals DROP COLUMN requested_by; DROP TABLE schema_steps;").unwrap();
+    }
+
+    fn assert_upgraded(path: &Path) {
+        let now = approvals(path);
+        let status: Vec<&str> = now.iter().map(|a| a.1.as_str()).collect();
+        assert_eq!(status, ["expired", "approved", "approved", "denied", "expired"]);
+        assert!(now[0].2.is_none() && now[3].2.is_none() && now[4].2.is_none(), "{now:?}");
+        assert!(now[1].2.is_some(), "an approved one can no longer be used");
+        assert_eq!(now[2].2.as_deref(), Some("2026-01-01T00:00:00+00:00"), "used stays as it was");
+    }
+
+    #[test]
+    fn the_requester_upgrade_happens_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        old_database(&path);
+        drop(Database::open(&path).unwrap());
+        assert_upgraded(&path);
+        // Made since, with no recorded requester: a later start leaves them.
+        let db = Database::open(&path).unwrap();
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let (_, code) = db.create_pending_approval("s", "new", "low", &exp).unwrap();
+        db.create_pending_approval("s", "waiting", "low", &exp).unwrap();
+        db.decide_approval(&code, "approved", "owner", None).unwrap();
+        drop(db);
+        let before = approvals(&path);
+        drop(Database::open(&path).unwrap());
+        assert_eq!(approvals(&path), before);
+    }
+
+    /// The upgrade stopped at each of its statements: nothing has changed, and
+    /// the next start does all of it.
+    #[test]
+    fn a_requester_upgrade_that_stops_part_way_changes_nothing() {
+        for stop in [
+            "BEFORE UPDATE OF status ON approvals",
+            "BEFORE UPDATE OF consumed_at ON approvals",
+            "BEFORE INSERT ON schema_steps",
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            old_database(&path);
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL);
+                 CREATE TRIGGER stop {stop} BEGIN SELECT RAISE(ABORT, 'stopped here'); END;"
+            ))
+            .unwrap();
+            let before = approvals(&path);
+            let failed = Database::open(&path).err().expect(stop);
+            assert!(format!("{failed:#}").contains("stopped here"), "{stop}: {failed:#}");
+            assert_eq!(approvals(&path), before, "{stop}");
+            let column = c.prepare("SELECT requested_by FROM approvals").is_ok();
+            assert!(!column, "{stop}: the column was left behind");
+            c.execute_batch("DROP TRIGGER stop;").unwrap();
+            drop(Database::open(&path).unwrap());
+            assert_upgraded(&path);
+        }
+    }
+
+    #[test]
+    fn a_column_without_the_rest_of_the_upgrade_is_finished() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("half.db");
+        old_database(&path);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+             INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at, requested_by)
+             VALUES ('f_new', 's', 'x', 'low', 'f', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'owner'),
+                    ('g_new', 's', 'x', 'low', 'g', 'approved', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'owner');",
+        )
+        .unwrap();
+        drop(Database::open(&path).unwrap());
+        let now = approvals(&path);
+        assert_eq!(now[5].1, "pending", "one with a requester stays");
+        assert!(now[6].2.is_none(), "and one approved for a requester can still be used");
+        assert_eq!(now[0].1, "expired");
+        assert!(now[1].2.is_some());
+    }
+
+    /// A start that waited for the write lock looks again, and leaves alone
+    /// what was made after the first one finished.
+    #[test]
+    fn a_start_that_waited_leaves_new_approvals() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        old_database(&path);
+        let first = Connection::open(&path).unwrap();
+        first
+            .execute_batch("CREATE TABLE schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL); BEGIN IMMEDIATE;")
+            .unwrap();
+        let second = Connection::open(&path).unwrap();
+        std::thread::scope(|s| {
+            let waiting = s.spawn(move || bind_approvals_to_requester(&second));
+            // Long enough for it to have looked once and to be at the lock.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            first
+                .execute_batch(
+                    "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+                     INSERT INTO schema_steps VALUES ('approvals_requester', 'x');
+                     INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at)
+                     VALUES ('z_new', 's', 'x', 'low', 'z', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+                     COMMIT;",
+                )
+                .unwrap();
+            waiting.join().unwrap().unwrap();
+        });
+        assert_eq!(approvals(&path).last().unwrap().1, "pending");
+    }
+
+    #[test]
+    fn two_starts_at_once_upgrade_once() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            old_database(&path);
+            drop(Connection::open(&path).unwrap());
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        let c = Connection::open(&path).unwrap();
+                        start.wait();
+                        bind_approvals_to_requester(&c).unwrap_or_else(|e| panic!("round {round}: {e}"));
+                    });
+                }
+            });
+            assert_upgraded(&path);
+        }
     }
 }

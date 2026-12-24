@@ -329,7 +329,9 @@ impl SecretVault {
         }
     }
 
-    pub fn get_key(&self, provider: &str) -> Option<String> {
+    /// The key the owner stored (in memory or the keychain), never one from
+    /// the environment.
+    pub fn stored_key(&self, provider: &str) -> Option<String> {
         if let Some(k) = self.keys.read().unwrap().get(provider).cloned() {
             return Some(k);
         }
@@ -338,6 +340,13 @@ impl SecretVault {
                 self.keys.write().unwrap().insert(provider.to_string(), k.clone());
                 return Some(k);
             }
+        }
+        None
+    }
+
+    pub fn get_key(&self, provider: &str) -> Option<String> {
+        if let Some(k) = self.stored_key(provider) {
+            return Some(k);
         }
         match provider {
             "claude" => std::env::var("ANTHROPIC_API_KEY").ok(),
@@ -1000,33 +1009,45 @@ pub async fn generate_session_completion(
 
 type Sent = (CompletionOutcome, Option<prefix::Fingerprint>);
 
-/// Test seam: send a paid OpenAI-compatible provider's calls for one model
-/// id to a loopback mock instead of the real API. Test builds only.
+/// Test seam: send a paid provider's calls for one model id to a stand-in
+/// instead of the real API. The entry belongs to the thread that set it, and
+/// each test has its own, so tests that share a model name cannot disturb one
+/// another. Test builds only.
 #[cfg(test)]
 pub(crate) fn set_test_base_url(model_id: &str, base: Option<String>) {
-    let mut m = test_base_urls().lock().unwrap();
-    match base {
+    TEST_BASE_URLS.with_borrow_mut(|m| match base {
         Some(b) => {
             m.insert(model_id.to_string(), b);
         }
         None => {
             m.remove(model_id);
         }
-    }
+    });
 }
 
 #[cfg(test)]
-fn test_base_urls() -> &'static std::sync::Mutex<HashMap<String, String>> {
-    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
-    M.get_or_init(Default::default)
+thread_local! {
+    static TEST_BASE_URLS: std::cell::RefCell<HashMap<String, String>> = Default::default();
 }
 
+/// Where a test's request goes without a stand-in: a port on this computer
+/// where nothing listens.
+#[cfg(test)]
+pub(crate) const NO_STAND_IN: &str = "http://127.0.0.1:9";
+
+/// Tests use stand-in servers only. Without an entry for the model, an address
+/// is kept only when it is one: on this computer, or under a test's own name.
 #[cfg(test)]
 fn remote_base<'a>(req: &GenerationRequest, default: &'a str) -> std::borrow::Cow<'a, str> {
-    match test_base_urls().lock().unwrap().get(&req.model_id) {
-        Some(b) => std::borrow::Cow::Owned(b.clone()),
-        None => std::borrow::Cow::Borrowed(default),
+    if let Some(b) = TEST_BASE_URLS.with_borrow(|m| m.get(&req.model_id).cloned()) {
+        return std::borrow::Cow::Owned(b);
     }
+    let stand_in = parse_endpoint(default).ok().is_some_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host == "localhost" || classify_host(host) == HostClass::Loopback || net::test_names::known(host)
+        })
+    });
+    std::borrow::Cow::Borrowed(if stand_in { default } else { NO_STAND_IN })
 }
 
 #[cfg(not(test))]
@@ -2322,6 +2343,33 @@ mod security_tests {
         let v = SecretVault::with_backend(Arc::new(keychain::MemoryFallbackKeychain::default()));
         v.set_key(provider, key.into());
         v
+    }
+
+    /// Runs itself again with and without the variable, so no other test sees it.
+    #[test]
+    fn stored_key_never_reads_the_environment_and_get_key_still_does() {
+        const NAME: &str = "providers::security_tests::stored_key_never_reads_the_environment_and_get_key_still_does";
+        const VAR: &str = "DEEPSEEK_API_KEY";
+        if let Ok(mode) = std::env::var("HARNESS_TEST_STORED_KEY") {
+            let v = SecretVault::with_backend(Arc::new(keychain::MemoryFallbackKeychain::default()));
+            let from_env = (mode == "set").then(|| "sk-test-from-env".to_string());
+            assert_eq!(v.stored_key("deepseek"), None);
+            assert_eq!(v.get_key("deepseek"), from_env);
+            v.set_key("deepseek", "sk-test-stored".into());
+            assert_eq!(v.stored_key("deepseek").as_deref(), Some("sk-test-stored"));
+            assert_eq!(v.get_key("deepseek").as_deref(), Some("sk-test-stored"));
+            return;
+        }
+        for mode in ["set", "unset"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", NAME]).env("HARNESS_TEST_STORED_KEY", mode).env_remove(VAR);
+            if mode == "set" {
+                child.env(VAR, "sk-test-from-env");
+            }
+            let out = child.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success() && text.contains("1 passed"), "{mode}: {text}");
+        }
     }
 
     async fn gen_compat(endpoint: String, vault: &SecretVault) -> Result<GenerationResponse> {

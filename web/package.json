@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node -e \"if (!require('fs').globSync('src/**/*.test.mjs').length) { console.error('No tests found'); process.exit(1) }\" && node --test \"src/**/*.test.mjs\"",
     "preview": "vite preview",
     "tauri:dev": "npx @tauri-apps/cli@2 dev",
     "tauri:build": "npx @tauri-apps/cli@2 build",

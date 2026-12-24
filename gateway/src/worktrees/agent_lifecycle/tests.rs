@@ -833,3 +833,6 @@ async fn tampered_or_missing_forks_can_be_deleted_and_remade() {
     let (_, fa) = owner_fork(&e.app, &pa).await;
     assert!(fa.join("shared.txt").exists());
 }
+
+#[path = "route_tests.rs"]
+mod route_tests;
