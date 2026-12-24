@@ -86,10 +86,15 @@ pub fn redact_secrets_and_pii(input: &str) -> (String, usize) {
 /// occurrence of a value `redact_persisted` takes out, both looked for in the
 /// text as it is, and joined where they touch or overlap.
 pub(crate) fn hidden_ranges(text: &str) -> Vec<(usize, usize)> {
+    hidden_ranges_with(text, &crate::sandbox::secret_values())
+}
+
+/// `hidden_ranges` with the known values already read.
+pub(crate) fn hidden_ranges_with(text: &str, known: &[String]) -> Vec<(usize, usize)> {
     let mut ranges = secret_forms::find(text);
-    for value in crate::sandbox::secret_values() {
+    for value in known {
         let mut from = 0;
-        while let Some(at) = text.get(from..).and_then(|rest| rest.find(&value)) {
+        while let Some(at) = text.get(from..).and_then(|rest| rest.find(value.as_str())) {
             let start = from + at;
             ranges.push((start, start + value.len()));
             // The next one may begin inside this one.
@@ -219,22 +224,14 @@ pub fn as_shown(content: &str) -> String {
     crate::sandbox::redact_persisted(&mark_each_line(content)).replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
 }
 
-/// Give each search match its line as its whole file shows it. Only files with
-/// a match are read again.
-pub fn mark_matches(root: &std::path::Path, res: &mut crate::worktrees::FastSearchResult) {
-    let mut files: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for m in &mut res.matches {
-        let lines = files.entry(m.file.clone()).or_insert_with(|| {
-            let text = std::fs::read_to_string(root.join(&m.file)).unwrap_or_default();
-            as_shown(&text).lines().map(str::to_string).collect()
-        });
-        let shown = lines.get(m.line - 1).map_or(SECRET_MARK, String::as_str);
-        if shown != m.text {
-            m.text = shown.to_string();
-            m.hash = crate::harness_engine::line_hash(shown);
-            m.hashline_ref = format!("{}:{}:{}| {}", m.file, m.line, m.hash, m.text);
-        }
-    }
+/// Line `index` (from 0) of `file` as the file is shown. `shown` keeps the
+/// whole file between calls, so that it is worked out once, and only for a file
+/// that is asked about.
+///
+/// A search keeps a hit only when this line holds the query as well.
+pub(crate) fn shown_line<'a>(shown: &'a mut Option<Vec<String>>, file: &str, index: usize) -> &'a str {
+    let lines = shown.get_or_insert_with(|| as_shown(file).lines().map(str::to_string).collect());
+    lines.get(index).map_or(SECRET_MARK, String::as_str)
 }
 
 fn is_cloud_metadata_or_forbidden_host(dest: &str) -> bool {

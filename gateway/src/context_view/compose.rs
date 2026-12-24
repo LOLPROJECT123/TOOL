@@ -275,7 +275,7 @@ pub fn compose(
 ) -> Result<Composition> {
     let mut sent = req.clone();
     for m in &mut sent.messages {
-        m.content = crate::egress::redact_secrets_and_pii(&m.content).0;
+        m.content = crate::sandbox::redact_persisted(&m.content);
     }
     let events = history_events(db, session_id, sent.messages.len())?;
     let (kinds, summaries) = classify(&sent.messages, injected, &events, &user_event.id);

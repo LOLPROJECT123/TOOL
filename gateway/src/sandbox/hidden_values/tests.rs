@@ -84,7 +84,7 @@ async fn file_write_does_not_put_a_placeholder_over_a_value() {
     e.put("app.conf", &settings());
     let shown = e.shown("app.conf").await;
     let out = e.write("app.conf", &shown.replace("size = 1", "size = 2")).await;
-    assert_eq!((out.status.as_str(), out.stderr.as_str()), ("error", hidden_values::REFUSAL));
+    assert_eq!((out.status.as_str(), out.stderr.as_str()), ("error", hidden_values::refusal("app.conf").as_str()));
     assert_eq!(e.get("app.conf"), settings());
 }
 
@@ -96,7 +96,7 @@ async fn file_edit_does_not_put_a_placeholder_over_a_value() {
     let line = shown.lines().nth(1).unwrap();
     let out = e.edit("app.conf", &key(), line).await;
     assert_eq!(out.status, "error");
-    assert!(out.reason.contains(hidden_values::REFUSAL), "{}", out.reason);
+    assert!(out.reason.contains(&hidden_values::refusal("app.conf")), "{}", out.reason);
     assert_eq!(e.get("app.conf"), settings());
     // The other lines can be edited.
     assert_eq!(e.edit("app.conf", "size = 1", "size = 2").await.status, "executed");
@@ -112,7 +112,7 @@ async fn a_hashline_edit_does_not_put_a_placeholder_over_a_value() {
     let (ok, summary) = e.hashline("app.conf", 2, shown.lines().nth(1).unwrap());
     assert!(!ok && summary.contains("A line in this edit holds a hidden value."), "the hidden line was not refused");
     let (ok, summary) = e.hashline("app.conf", 3, shown.lines().nth(1).unwrap());
-    assert!(!ok && summary.contains(hidden_values::REFUSAL), "the placeholder was not refused");
+    assert!(!ok && summary.contains(&hidden_values::refusal("app.conf")), "the placeholder was not refused");
     assert!(e.get("app.conf") == settings(), "the file changed");
     assert!(e.hashline("app.conf", 3, "size = 2").0);
     assert_eq!(e.get("app.conf"), settings().replace("size = 1", "size = 2"));
@@ -161,7 +161,7 @@ async fn file_search_shows_lines_as_the_whole_file_does() {
         key(),
     );
     e.put("app.conf", &text);
-    for (n, (query, matches)) in [("Qz7m", 2), ("token", 1)].into_iter().enumerate() {
+    for (n, (query, matches)) in [("Qz7m", 0), ("ghp_a1", 0), ("token", 1)].into_iter().enumerate() {
         let cmd = serde_json::json!({ "query": query, "root": null, "case_sensitive": false, "max_matches": null });
         let out = e.tool("file_search", &cmd.to_string()).await;
         assert!(out.status == "executed", "query {n} did not run");
@@ -234,9 +234,9 @@ async fn text_with_a_placeholder_keeps_every_hidden_value() {
     let moved = "shown as a mark in logs\ntoken = [REDACTED_SECRET]\n";
     e.put("app.conf", &text);
     let out = e.write("app.conf", moved).await;
-    assert!(out.stderr == hidden_values::REFUSAL, "file_write was not refused");
+    assert!(out.stderr == hidden_values::refusal("app.conf"), "file_write was not refused");
     let out = e.tool("file_edit", &edit_of("app.conf", text.trim_end(), moved.trim_end(), false)).await;
-    assert!(out.reason.contains(hidden_values::REFUSAL), "file_edit was not refused");
+    assert!(out.reason.contains(&hidden_values::refusal("app.conf")), "file_edit was not refused");
     assert!(e.get("app.conf") == text, "the file changed");
     // The value stays, so the rest can be written.
     let kept = text.replace("in logs", "here");
@@ -303,6 +303,20 @@ async fn a_value_that_also_stands_in_plain_sight_does_not_stop_edits() {
     assert!(e.get("app.conf") == text.replace("size = 1", "size = 2"), "the file is not as wanted");
 }
 
+#[test]
+fn an_edit_is_not_written_over_a_later_change() {
+    let e = env();
+    let path = e.ws.join("app.conf");
+    e.put("app.conf", "size = 2\n");
+    let refused = git_guard::write_edit(&path, b"size = 3\n", "size = 1\n", false, &[]).unwrap_err();
+    assert!(refused.to_string() == "app.conf changed while it was being edited. Read it again.", "another answer");
+    assert!(e.get("app.conf") == "size = 2\n", "the file changed");
+    // A file that has gone is not made again.
+    std::fs::remove_file(&path).unwrap();
+    assert!(git_guard::write_edit(&path, b"size = 3\n", "size = 2\n", false, &[]).is_err(), "written");
+    assert!(!path.exists(), "the file was made again");
+}
+
 #[tokio::test]
 async fn a_literal_placeholder_in_a_file_does_not_hold_its_values() {
     let e = env();
@@ -314,9 +328,9 @@ async fn a_literal_placeholder_in_a_file_does_not_hold_its_values() {
     // A typed placeholder over a value is refused by all three tools.
     let marked = text.replace(&key(), "[REDACTED_SECRET]");
     let out = e.write("app.conf", &marked).await;
-    assert!(out.stderr == hidden_values::REFUSAL, "file_write was not refused");
+    assert!(out.stderr == hidden_values::refusal("app.conf"), "file_write was not refused");
     let out = e.tool("file_edit", &edit_of("app.conf", &key(), "[REDACTED_SECRET]", false)).await;
-    assert!(out.reason.contains(hidden_values::REFUSAL), "file_edit was not refused");
+    assert!(out.reason.contains(&hidden_values::refusal("app.conf")), "file_edit was not refused");
     assert!(!e.hashline("app.conf", 2, "first = [REDACTED_SECRET]").0, "edit_hashline was not refused");
     assert!(e.get("app.conf") == text, "the file changed");
 
@@ -360,6 +374,77 @@ async fn an_answer_does_not_depend_on_the_typed_value() {
             "text {n}: edit_hashline"
         );
         assert!(e.get("app.conf") == settings(), "text {n}: the file changed");
+    }
+}
+
+#[test]
+fn values_that_overlap_are_marked_whole() {
+    // Made-up values that share their middle, and one inside a key block.
+    let first = ["zzleft-part-", "zzshared-middle"].concat();
+    let second = ["zzshared-middle", "-zzright-part"].concat();
+    let inner = "Zk4nW9qR".repeat(2);
+    for value in [&first, &second, &inner] {
+        register_secret_value(value);
+    }
+    let out = redact_persisted("a zzleft-part-zzshared-middle-zzright-part b");
+    assert!(out == "a [REDACTED_SECRET] b", "a part of a value is left");
+    let body = format!("{inner}{}", "Qz7mK2pX".repeat(5));
+    let block = format!(
+        "{}\n{body}\n{}",
+        ["-----BEGIN ", "PRIVATE KEY", "-----"].concat(),
+        ["-----END ", "PRIVATE KEY", "-----"].concat(),
+    );
+    let out = redact_persisted(&format!("before\n{block}\nafter"));
+    assert!(out == "before\n[REDACTED_SECRET]\nafter", "a part of the block is left");
+}
+
+#[test]
+fn a_value_that_the_output_cut_goes_through_is_marked() {
+    let value = ["zzmade-up-", "value-across-the-cut"].concat();
+    register_secret_value(&value);
+    for (n, secret) in [key(), value].into_iter().enumerate() {
+        let (before, after) = ("a ".repeat(50), "b".repeat(50));
+        // The cut falls inside the secret, in one push and byte by byte.
+        let text = format!("{before}{secret} {after}");
+        let mut whole = CappedBuf::new(64);
+        whole.push(text.as_bytes());
+        let mut pieces = CappedBuf::new(64);
+        for byte in text.as_bytes() {
+            pieces.push(std::slice::from_ref(byte));
+        }
+        let wanted = format!("[{} earlier bytes not kept]\n[REDACTED_SECRET] {after}", text.len() - 64);
+        for buf in [whole, pieces] {
+            assert!(buf.contents() == wanted.as_bytes(), "secret {n}: not as wanted");
+        }
+    }
+}
+
+#[test]
+fn the_output_cut_does_not_go_through_a_character() {
+    // Characters of one, three and two bytes, cut at every place among them.
+    let text = "a\u{20ac}\u{e9}".repeat(8);
+    for cap in 1..=12 {
+        let mut buf = CappedBuf::new(cap);
+        buf.push(text.as_bytes());
+        assert!(std::str::from_utf8(&buf.contents()).is_ok(), "cap {cap}");
+    }
+}
+
+/// Run by hand: the time it takes to mark 1 MB of command output.
+#[test]
+#[ignore]
+fn output_marking_timing() {
+    register_secret_value(&["zzmade-up-", "value-for-timing"].concat());
+    let mut plain = String::new();
+    while plain.len() < 1024 * 1024 {
+        plain.push_str("warning: an ordinary line of output, step 12 of 40\n");
+    }
+    let with_keys = plain.replace("step 12 of 40\n", &format!("token {}\n", key()));
+    for text in [&plain, &with_keys] {
+        let started = std::time::Instant::now();
+        let out = redact_persisted(text);
+        println!("TIME redact_persisted {} bytes {:?}", text.len(), started.elapsed());
+        assert!(!out.contains(&key()), "a key is left");
     }
 }
 
@@ -594,4 +679,189 @@ async fn file_search_timing() {
         assert_eq!(found["files_scanned"], 201, "files");
         assert!(out.stdout.contains("[REDACTED_SECRET]") && !out.stdout.contains(&key()), "the value is not shown marked");
     }
+}
+
+#[test]
+fn wherever_the_cut_falls_no_part_of_a_value_is_left() {
+    let value = ["zzmade-up-", "value-under-the-cut"].concat();
+    register_secret_value(&value);
+    let token = "Qz7mK2pX".repeat(4);
+    let pass = ["Wj4nR8sL", "c3Hd"].concat();
+    let body = "Ht5vB9yM".repeat(5);
+    let block = [
+        ["-----BEGIN ", "PRIVATE KEY", "-----"].concat(),
+        body.clone(),
+        ["-----END ", "PRIVATE KEY", "-----"].concat(),
+    ]
+    .join("\n");
+    let cases = [
+        (value.clone(), value),
+        (format!("Bearer {token}"), token),
+        (format!("postgres://admin:{pass}@db.example/app"), pass),
+        (block, body),
+    ];
+    for (n, (written, secret)) in cases.into_iter().enumerate() {
+        let text = format!("{}\u{fc}{written} {}", "a ".repeat(20), ".".repeat(20));
+        for cap in 1..text.len() {
+            let mut buf = CappedBuf::new(cap);
+            buf.push(text.as_bytes());
+            let out = String::from_utf8(buf.contents());
+            assert!(out.is_ok(), "case {n}, cap {cap}: not text");
+            let out = out.unwrap_or_default();
+            assert!(!out.contains(char::REPLACEMENT_CHARACTER), "case {n}, cap {cap}: a character was cut");
+            let left = secret.as_bytes().windows(5).any(|part| out.as_bytes().windows(5).any(|seen| seen == part));
+            assert!(!left, "case {n}, cap {cap}: a part of the value is left");
+        }
+    }
+}
+
+#[test]
+fn a_block_far_behind_the_cut_is_marked_too() {
+    let body = "Lp6cN2xQ".repeat(5);
+    let filler = |to: usize, text: &mut String| {
+        while text.len() < to {
+            text.push_str("a ");
+        }
+    };
+    let mut text = String::new();
+    filler(10_020, &mut text);
+    text.push_str(&key());
+    text.push(' ');
+    filler(26_300, &mut text);
+    let begins = text.len();
+    text.push_str(&["-----BEGIN ", "PRIVATE KEY", "-----\n"].concat());
+    for _ in 0..6 {
+        text.push_str(&body);
+        text.push('\n');
+    }
+    text.push_str(&["-----END ", "PRIVATE KEY", "-----"].concat());
+    let ends = text.len();
+    text.push('\n');
+    filler(30_000, &mut text);
+    text.truncate(30_000);
+    // The cut is at byte 10000.
+    let mut buf = CappedBuf::new(20_000);
+    buf.push(text.as_bytes());
+    let out = buf.contents();
+    let wanted = format!(
+        "[10000 earlier bytes not kept]\n{}[REDACTED_SECRET]{}[REDACTED_SECRET]{}",
+        &text[10_000..10_020],
+        &text[10_020 + key().len()..begins],
+        &text[ends..],
+    );
+    assert!(out == wanted.as_bytes(), "not as wanted, {} bytes", out.len());
+}
+
+/// Whether five bytes of `secret` in a row stand in `out`.
+fn part_left(out: &[u8], secret: &str) -> bool {
+    secret.as_bytes().windows(5).any(|part| out.windows(5).any(|seen| seen == part))
+}
+
+#[test]
+fn a_key_block_is_marked_wherever_it_stands_behind_the_cut() {
+    let body = "Ht5vB9yM".repeat(8);
+    // Five bytes of the body in a row. It repeats every eight bytes, so these
+    // are all there are.
+    let pieces: Vec<&str> = (0..8).map(|at| &body[at..at + 5]).collect();
+    let lines = [
+        ["-----BEGIN ", "PRIVATE KEY", "-----"].concat(),
+        body.clone(),
+        body.clone(),
+        ["-----END ", "PRIVATE KEY", "-----"].concat(),
+    ];
+    let forms = [("", "\n"), ("", "\r\n"), ("+ ", "\n"), ("12:34:56.789 ", "\n")];
+    for (n, (front, ending)) in forms.into_iter().enumerate() {
+        let block: String = lines.iter().map(|line| format!("{front}{line}{ending}")).collect();
+        let line = front.len() + body.len() + ending.len();
+        let (cap, cut) = (20_000, 1_000);
+        // Where the block starts, counted from the cut: from 15 KB to 17 KB,
+        // byte by byte over two line lengths.
+        for from in [15 * 1024, 16 * 1024 - line, 17 * 1024 - 2 * line] {
+            for step in 0..2 * line {
+                let starts = cut + from + step;
+                let mut text = ".".repeat(starts - 1);
+                text.push('\n');
+                text.push_str(&block);
+                text.push_str(&".".repeat(cap + cut - text.len()));
+                let mut buf = CappedBuf::new(cap);
+                buf.push(text.as_bytes());
+                let out = String::from_utf8_lossy(&buf.contents()).into_owned();
+                let left = pieces.iter().any(|piece| out.contains(piece));
+                assert!(!left, "form {n}, start {starts}: a part of the block is left");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_token_known_by_a_word_is_marked_where_it_stands_bare_further_on() {
+    let token = "Qz7mK2pX".repeat(4);
+    let cap = 30_000;
+    let mut text = ".".repeat(1_010);
+    text.push_str(&format!(" Bearer {token} "));
+    text.push_str(&".".repeat(20 * 1024));
+    text.push_str(&format!(" {token} "));
+    text.push_str(&".".repeat(cap + 1_000 - text.len()));
+    let mut buf = CappedBuf::new(cap);
+    buf.push(text.as_bytes());
+    assert!(!part_left(&buf.contents(), &token), "a part of the token is left");
+}
+
+/// Run by hand: the time it takes to cut 16 MB of output.
+#[test]
+#[ignore]
+fn output_cut_timing() {
+    let cap = 16 * 1024 * 1024;
+    let mut text = String::new();
+    while text.len() < cap + 64 * 1024 {
+        text.push_str("warning: an ordinary line of output, step 12 of 40\n");
+    }
+    let mut buf = CappedBuf::new(cap);
+    buf.push(text.as_bytes());
+    let started = std::time::Instant::now();
+    let out = buf.contents();
+    println!("TIME contents {} bytes {:?}", out.len(), started.elapsed());
+    assert!(out.len() > cap, "output is missing");
+}
+
+#[test]
+fn a_well_known_default_is_not_taken_for_a_secret() {
+    let words = [
+        "password", "Passw0rd", "POSTGRES", "changeme", "Change-Me", "localhost", "development", "production",
+        "administrator", "LM-Studio", "not-needed", "no-key-required", "sk-no-key-required", "your-api-key",
+        "placeholder", "anything",
+    ];
+    for (n, word) in words
+        .into_iter()
+        .enumerate()
+    {
+        assert!(is_well_known_default(word), "word {n}");
+    }
+    for (n, word) in ["postgres-of-ours", "zq8made4", "my password"].into_iter().enumerate() {
+        assert!(!is_well_known_default(word), "other word {n}");
+    }
+}
+
+/// Runs itself again with the variables set, so that no other test sees them.
+#[test]
+fn which_values_from_the_environment_are_marked() {
+    const NAME: &str = "sandbox::hidden_values::tests::which_values_from_the_environment_are_marked";
+    if std::env::var_os("HARNESS_TEST_KNOWN_VALUES").is_some() {
+        let out = redact_persisted("the postgres service, zq8made4 and zq7mad3, zq8gemin then zq8bedrk");
+        let wanted = "the postgres service, [REDACTED_SECRET] and zq7mad3, [REDACTED_SECRET] then [REDACTED_SECRET]";
+        assert!(out == wanted, "not as wanted");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME])
+        .env("HARNESS_TEST_KNOWN_VALUES", "1")
+        .env("DB_PASSWORD", "postgres")
+        .env("EIGHT_PASSWORD", "zq8made4")
+        .env("SEVEN_PASSWORD", "zq7mad3")
+        .env("GEMINI_API_KEY_V2", "zq8gemin")
+        .env("AWS_BEARER_TOKEN_BEDROCK", "zq8bedrk")
+        .output()
+        .unwrap();
+    let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+    assert!(out.status.success() && ran, "the run with the variables failed");
 }

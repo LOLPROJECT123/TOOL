@@ -59,7 +59,7 @@ pub fn check_write(as_written: &str, resolved: &Path) -> Result<(), String> {
 /// name: the count is read from the handle that is then written, and so is
 /// what `hidden_values` compares with.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
-    write_edit(path, bytes, super::hidden_values::must_read(bytes), &[])
+    write_over(path, bytes, None, super::hidden_values::must_read(bytes), &[])
 }
 
 /// Whether `text` holds a placeholder for a hidden value.
@@ -67,22 +67,37 @@ pub fn holds_placeholder(text: &str) -> bool {
     super::hidden_values::must_read(text.as_bytes())
 }
 
-/// `write_file` for an edit. `typed_mark` says whether the text typed for it
+/// `write_file` for an edit: `bytes` was worked out from the text `from`, which
+/// the file must still hold. `typed_mark` says whether the text typed for it
 /// holds a placeholder, and `carried` where `bytes` holds hidden text copied
 /// from the old file.
-pub fn write_edit(path: &Path, bytes: &[u8], typed_mark: bool, carried: &[(usize, usize)]) -> Result<(), NotWritten> {
+pub fn write_edit(path: &Path, bytes: &[u8], from: &str, typed_mark: bool, carried: &[(usize, usize)]) -> Result<(), NotWritten> {
+    write_over(path, bytes, Some(from), typed_mark, carried)
+}
+
+fn write_over(
+    path: &Path,
+    bytes: &[u8],
+    from: Option<&str>,
+    typed_mark: bool,
+    carried: &[(usize, usize)],
+) -> Result<(), NotWritten> {
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let mut file = std::fs::OpenOptions::new()
-        .read(typed_mark)
+        .read(from.is_some() || typed_mark)
         .write(true)
-        .create(true)
+        .create(from.is_none())
         .truncate(false)
         .open(path)
-        .map_err(NotWritten::Io)?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound if from.is_some() => NotWritten::Changed(name.clone()),
+            _ => NotWritten::Io(e),
+        })?;
     // Not being able to read the count is a refusal too.
     if !matches!(link_count(&file), Ok(0 | 1)) {
         return Err(NotWritten::Linked);
     }
-    if let Some(refused) = super::hidden_values::may_replace(&mut file, bytes, typed_mark, carried).map_err(NotWritten::Io)? {
+    if let Some(refused) = super::hidden_values::may_replace(&mut file, &name, bytes, from, typed_mark, carried).map_err(NotWritten::Io)? {
         return Err(refused);
     }
     file.set_len(0).and_then(|_| file.write_all(bytes)).map_err(NotWritten::Io)
@@ -92,8 +107,11 @@ pub fn write_edit(path: &Path, bytes: &[u8], typed_mark: bool, carried: &[(usize
 #[derive(Debug)]
 pub enum NotWritten {
     Linked,
-    HiddenValue,
+    /// The file's name.
+    HiddenValue(String),
     WouldShow,
+    /// The file's name.
+    Changed(String),
     Io(io::Error),
 }
 
@@ -101,8 +119,9 @@ impl std::fmt::Display for NotWritten {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NotWritten::Linked => f.write_str(LINKED_REFUSAL),
-            NotWritten::HiddenValue => f.write_str(super::hidden_values::REFUSAL),
+            NotWritten::HiddenValue(name) => f.write_str(&super::hidden_values::refusal(name)),
             NotWritten::WouldShow => f.write_str(super::hidden_values::WOULD_SHOW),
+            NotWritten::Changed(name) => write!(f, "{name} changed while it was being edited. Read it again."),
             NotWritten::Io(e) => e.fmt(f),
         }
     }

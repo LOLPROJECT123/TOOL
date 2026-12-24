@@ -1,4 +1,4 @@
-use crate::egress::{as_shown, carried_over, hidden_ranges, mark_matches, SECRET_MARK};
+use crate::egress::{as_shown, carried_over, hidden_ranges, SECRET_MARK};
 use crate::harness_engine::{
     build_edit_diff_feedback, evaluate_permission, hashline_apply, DiffTruncationContract, HashlineApplyResult,
     HashlineEdit, PermissionMode,
@@ -439,7 +439,6 @@ pub fn execute_code_mode(
                 };
                 match fast_search_no_links(&root_path, query, false, max_matches.unwrap_or(20)) {
                     Ok(mut res) => {
-                        mark_matches(&root_path, &mut res);
                         crate::sandbox::redact_search_result(&mut res);
                         let summary = format!(
                             "search '{}' -> {} matches across {} files ({}ms)",
@@ -551,7 +550,7 @@ pub fn execute_code_mode(
                         let copied = copied_lines(&src, &updated, edits);
                         let carried = carried_over(&hidden_ranges(&src), &copied);
                         let typed_mark = edits.iter().any(|e| crate::sandbox::git_guard::holds_placeholder(&e.replacement));
-                        crate::sandbox::git_guard::write_edit(&target, updated.as_bytes(), typed_mark, &carried)
+                        crate::sandbox::git_guard::write_edit(&target, updated.as_bytes(), &src, typed_mark, &carried)
                             .map_err(|e| anyhow!("{e}"))?;
                         Ok((src, applied))
                     }) {
@@ -1408,12 +1407,13 @@ mod tests {
                 assert!(on_disk() == lines, "range {n}: the file changed");
             }
 
-            // A search match inside a block, or beside a token.
-            for (n, query) in ["Qz7m", "token", "size"].into_iter().enumerate() {
+            // Text that is hidden is not found; a match beside a token is shown
+            // as the file is.
+            for (n, (query, found_any)) in [("Qz7m", false), (&token[..8], false), ("token", true), ("size", true)].into_iter().enumerate() {
                 let op = CodeModeOp::Search { query: query.into(), root: None, max_matches: Some(50) };
                 let batch = execute_code_mode(&dir, &[op], PermissionMode::Auto);
                 let matches = batch.results[0].data["matches"].as_array().unwrap();
-                assert!(!matches.is_empty(), "query {n}: no match");
+                assert!(matches.is_empty() != found_any, "query {n}: {} matches", matches.len());
                 for found in matches {
                     let line = found["line"].as_u64().unwrap() as usize;
                     assert!(found["text"] == shown[line - 1].2.as_str(), "query {n}, line {line}: not the shown text");

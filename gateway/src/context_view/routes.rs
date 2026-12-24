@@ -230,7 +230,7 @@ fn tucked_page(state: &AppState, sid: &str, before: i64) -> anyhow::Result<Value
 
 /// Bytes of a text as the egress gate would send it.
 fn sent_bytes(text: &str) -> i64 {
-    crate::egress::redact_secrets_and_pii(text).0.len() as i64
+    crate::sandbox::redact_persisted(text).len() as i64
 }
 
 /// The full text of the stored originals, and their size on disk.
