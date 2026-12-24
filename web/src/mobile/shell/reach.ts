@@ -12,6 +12,15 @@ export const problemText = (status: number, data: unknown, otherwise: string): s
   return typeof error === 'string' && error ? error : `${otherwise} (${status})`;
 };
 
+/** The statuses with which the gateway refuses before anything is saved. */
+const REFUSED = [400, 401, 403, 404, 409, 413, 415, 422];
+
+/**
+ * Whether a change may or may not have happened: so it is with every answer
+ * that does not prove a refusal. `null`: not an answer of the gateway at all.
+ */
+export const answerLost = (status: number | null): boolean => status === null || !REFUSED.includes(status);
+
 export class GatewayProblem extends Error {
   status: number;
   constructor(status: number, message: string) {

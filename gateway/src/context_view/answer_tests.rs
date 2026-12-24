@@ -420,7 +420,8 @@ async fn cost_uses_the_answering_models_price_when_it_is_on_file_and_says_which(
     for (model, named, cost, source) in [
         ("claude-sonnet-5-5-c1", Some("claude-opus-5-5"), opus, "price_row_answering_model"),
         ("claude-sonnet-5-5-c2", Some("claude-sonnet-5-5-20261101"), sonnet, "price_row"),
-        ("claude-sonnet-5-5-c3", Some("a-model-with-no-price"), sonnet, "price_row"),
+        // No price row fits this name, so the whole reservation is counted, not only the tokens used.
+        ("claude-sonnet-5-5-c3", Some("a-model-with-no-price"), (160.0 * 2.5 + 512.0 * 10.0) / 1e6, "price_row_other_model_unconfirmed"),
         ("claude-sonnet-5-5-c4", None, sonnet, "price_row"),
     ] {
         let s = serve(vec![json_reply(claude(named, said("ok"), "end_turn", Value::Null, usage()))]).await;
@@ -507,9 +508,9 @@ async fn a_dated_name_keeps_the_owners_price_and_a_sibling_model_does_not() {
     let opus55 = (400.0 * 4.0 + 7.0 * 20.0) / 1e6;
     assert_eq!((got.0, got.1.as_str(), got.2.as_str()), (opus55, "price_row_answering_model", "settled"));
 
-    // An answering model with no row at all: the reserved row, as before.
+    // An answering model with no row at all: its price is not known, so the whole reservation is counted.
     let got = priced(&e, "claude-opus-5", "a-model-with-no-price").await;
-    assert_eq!((got.0, got.1.as_str(), got.2.as_str()), ((400.0 * 5.0 + 7.0 * 25.0) / 1e6, "price_row", "settled"));
+    assert_eq!((got.0, got.1.as_str(), got.2.as_str()), ((157.0 * 6.25 + 512.0 * 25.0) / 1e6, "price_row_other_model_unconfirmed", "unconfirmed"));
 
     // Another model that only the shorter row matches: not a confirmed cost,
     // and the reservation stays counted.
