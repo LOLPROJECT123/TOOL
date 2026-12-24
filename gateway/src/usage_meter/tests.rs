@@ -465,6 +465,9 @@ fn this_chat_is_a_lower_bound_from_its_saved_replies() {
     assert_eq!(chat["spent"]["at_least"], true);
     unknown(&chat["reserved"]);
     unknown(&chat["unconfirmed"]);
+    // Saved replies don't say which calls are unconfirmed: null, not 0.
+    assert_eq!(by("claude").get("unconfirmed_calls"), Some(&Json::Null));
+    assert_eq!(chat.get("unconfirmed_calls"), Some(&Json::Null));
 }
 
 #[test]

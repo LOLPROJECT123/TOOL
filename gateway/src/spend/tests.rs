@@ -1393,7 +1393,7 @@ fn a_name_that_keeps_answering_without_a_row_is_named_with_the_way_out() {
     call(&mut answered("deploy-x", 10));
     sent(&db, "openai", "m-asked", None).settle_declined(&mut answered("deploy-x", 10));
     assert!((provider_spent(&db, "openai").unwrap() - 0.2).abs() < 1e-12);
-    for text in [note(), refused(0.25, 5.0), refused(5.0, 0.05)] {
+    for text in [note(), refused(0.25, 5.0)] {
         for part in PARTS {
             assert!(text.contains(part), "{text}");
         }
@@ -1407,4 +1407,90 @@ fn a_name_that_keeps_answering_without_a_row_is_named_with_the_way_out() {
     assert_eq!((m.cost_source.as_str(), last_row(&db).0.as_str()), ("price_row_answering_model", "settled"));
     assert!((provider_spent(&db, "openai").unwrap() - 0.201).abs() < 1e-12);
     assert!(!note().contains("deploy-x") && !refused(0.25, 5.0).contains("deploy-x"));
+}
+
+#[test]
+fn the_asked_name_without_its_path_or_host_is_the_asked_model() {
+    let (_d, db) = db();
+    for (asked, short) in [
+        ("accounts/fireworks/models/llama-v4-70b", "llama-v4-70b"),
+        ("@cf/meta/llama-4-8b-instruct", "llama-4-8b-instruct"),
+        ("api.example.com/some-model", "some-model"),
+    ] {
+        prices::upsert(&db, price("openai", asked, 0.0, 100.0)).unwrap();
+        // A cheaper row of the short name alone does not price the asked one.
+        prices::upsert(&db, price("openai", short, 0.0, 1.0)).unwrap();
+        for sent_back in [asked.to_string(), format!("{asked}-20260101")] {
+            let name = crate::providers::reported_model(&serde_json::Value::String(sent_back)).unwrap();
+            assert!(name.starts_with(short) && name != asked, "{name}");
+            let mut m = answered(&name, 10);
+            assert!((sent(&db, "openai", asked, None).settle(&mut m) - 0.001).abs() < 1e-12, "{name}");
+            assert_eq!((m.cost_source.as_str(), last_row(&db).0.as_str()), ("price_row", "settled"), "{name}");
+        }
+        let mut m = answered("another-model", 10);
+        sent(&db, "openai", asked, None).settle(&mut m);
+        assert_eq!(last_row(&db).0, "unconfirmed", "{asked}");
+    }
+}
+
+#[test]
+fn a_short_name_with_a_dearer_row_of_its_own_counts_at_that_row() {
+    let (_d, db) = db();
+    let asked = "accounts/fireworks/models/llama-v4-70b";
+    prices::upsert(&db, price("openai", asked, 0.0, 100.0)).unwrap();
+    let settle = |name: &str| {
+        let mut m = answered(name, 10);
+        let cost = sent(&db, "openai", asked, None).settle(&mut m);
+        (cost, m.cost_source, last_row(&db).0)
+    };
+    let expect = |name: &str, want: f64, source: &str| {
+        let got = settle(name);
+        assert!((got.0 - want).abs() < 1e-12, "{name}: {got:?}");
+        assert_eq!((got.1.as_str(), got.2.as_str()), (source, "settled"), "{name}");
+    };
+
+    // Without a row for the short name: the asked name's row.
+    expect("llama-v4-70b", 0.001, "price_row");
+
+    // With a dearer one, also for a dated answer.
+    prices::upsert(&db, price("openai", "llama-v4-70b", 0.0, 1_000.0)).unwrap();
+    for name in ["llama-v4-70b", "llama-v4-70b-20260101"] {
+        expect(name, 0.01, "price_row_answering_model");
+    }
+
+    // Dearer than what was held: the whole cost counts.
+    prices::upsert(&db, price("openai", "llama-v4-70b", 0.0, 100_000.0)).unwrap();
+    let before = provider_spent(&db, "openai").unwrap();
+    expect("llama-v4-70b", 1.0, "price_row_answering_model");
+    assert!((provider_spent(&db, "openai").unwrap() - before - 1.0).abs() < 1e-12);
+
+    // With a cheaper one: the asked name's row.
+    prices::upsert(&db, price("openai", "llama-v4-70b", 0.0, 1.0)).unwrap();
+    expect("llama-v4-70b", 0.001, "price_row");
+}
+
+#[test]
+fn a_run_cap_names_only_an_answer_of_that_run() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-asked", 0.0, 100.0)).unwrap();
+    sent(&db, "openai", "m-asked", None).settle(&mut answered("deploy-x", 10));
+    let run = Run::start("owner", limits(0.15, 8));
+    let ask = ask("openai", "m-asked", 1_000);
+    let first = reserve_ask(&db, &run, &ask, cap(5.0)).unwrap();
+    let text = reserve_ask(&db, &run, &ask, cap(5.0)).unwrap_err().to_string();
+    assert!(text.contains("This run's spending cap") && !text.contains("deploy-x"), "{text}");
+    first.mark_sent();
+    first.settle(&mut answered("deploy-y", 10));
+    let text = reserve_ask(&db, &run, &ask, cap(5.0)).unwrap_err().to_string();
+    assert!(text.contains("'deploy-y'") && !text.contains("deploy-x"), "{text}");
+}
+
+#[test]
+fn an_unreadable_ledger_gives_no_count_of_uncertain_prices() {
+    let (_d, db) = db();
+    assert_eq!(openai_budget(&db)["price_uncertain_calls"], 0);
+    db.with_conn(|c| Ok(c.execute_batch("DROP TABLE spend_ledger")?)).unwrap();
+    let row = openai_budget(&db);
+    assert_eq!(row.get("price_uncertain_calls"), Some(&serde_json::Value::Null), "{row}");
+    assert_eq!(row["state"], "refusing");
 }

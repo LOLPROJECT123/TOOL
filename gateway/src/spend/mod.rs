@@ -73,19 +73,21 @@ fn short(name: &str) -> String {
 /// Stored in a ledger row's `price_source` before the name that answered.
 const ANSWERED_WITHOUT_ROW: &str = "no price row for the answering name: ";
 
-/// The latest name that answered a call of `provider` and still has no price
-/// row of its own.
-fn name_without_a_row(conn: &Connection, provider: &str) -> Option<String> {
+/// The latest name that answered a call, of `provider` or of one run, and
+/// still has no price row of its own.
+fn name_without_a_row(conn: &Connection, provider: Option<&str>, run_id: Option<&str>) -> Option<String> {
     let mut stmt = conn
         .prepare(
-            "SELECT price_source FROM spend_ledger WHERE provider = ?1 AND paid = 1 AND status = 'unconfirmed' AND actual_usd IS NOT NULL ORDER BY rowid DESC LIMIT 50",
+            "SELECT provider, price_source FROM spend_ledger WHERE (?1 IS NULL OR provider = ?1) AND (?2 IS NULL OR run_id = ?2) AND paid = 1 AND status = 'unconfirmed' AND actual_usd IS NOT NULL ORDER BY rowid DESC LIMIT 50",
         )
         .ok()?;
-    let sources = stmt.query_map(params![provider], |r| r.get::<_, Option<String>>(0)).ok()?;
-    for source in sources.flatten().flatten() {
-        let Some((_, rest)) = source.split_once(ANSWERED_WITHOUT_ROW) else { continue };
+    let rows = stmt
+        .query_map(params![provider, run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+        .ok()?;
+    for (provider, source) in rows.flatten() {
+        let Some((_, rest)) = source.as_deref().and_then(|s| s.split_once(ANSWERED_WITHOUT_ROW)) else { continue };
         let name = rest.strip_suffix("; may not be billed").unwrap_or(rest);
-        let own = matches!(prices::lookup(conn, provider, name, Utc::now()), Ok(Ok(row)) if names_model(name, &row.model_pattern));
+        let own = matches!(prices::lookup(conn, &provider, name, Utc::now()), Ok(Ok(row)) if names_model(name, &row.model_pattern));
         if !own {
             return Some(name.to_string());
         }
@@ -450,7 +452,7 @@ pub(crate) fn reserve_ask(
                     match check_budget(provider_spent_conn(conn, ask.provider), cap, estimate) {
                         Ok(()) => {}
                         Err(BudgetMiss::Over { spent }) => {
-                            let no_row = name_without_a_row(conn, ask.provider);
+                            let no_row = name_without_a_row(conn, Some(ask.provider), None);
                             return Ok(Err(SpendError::ProviderCap { provider: ask.provider.into(), spent, cap, estimate, no_row }))
                         }
                         Err(BudgetMiss::Db(e)) => return Ok(Err(SpendError::Db(e))),
@@ -459,7 +461,7 @@ pub(crate) fn reserve_ask(
                     match check_budget(run_spent_conn(conn, &run.id), run.limits.max_usd, estimate) {
                         Ok(()) => {}
                         Err(BudgetMiss::Over { spent }) => {
-                            let no_row = name_without_a_row(conn, ask.provider);
+                            let no_row = name_without_a_row(conn, None, Some(&run.id));
                             return Ok(Err(SpendError::RunCap { spent, cap: run.limits.max_usd, estimate, no_row }))
                         }
                         Err(BudgetMiss::Db(e)) => return Ok(Err(SpendError::Db(e))),
@@ -671,7 +673,16 @@ impl Permit {
             return Answer::Reserved;
         }
         let asked = prices::normalize(&self.model);
-        let dated = dated_form(&name, &asked) || dated_form(&asked, &name);
+        let same_or_dated = |other: &str| name == other || dated_form(&name, other) || dated_form(other, &name);
+        // A reply's name has any path or host taken off (`clean_model`), so a
+        // name that is only that short form of the asked one may be either.
+        if let Some(short) = crate::trace_log::clean_model(&self.model) {
+            let form = prices::normalize(&short);
+            if form != asked && same_or_dated(&form) {
+                return self.short_name_price(db, answered, &short, metrics);
+            }
+        }
+        let dated = same_or_dated(&asked);
         let Ok(found) = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())) else {
             return Answer::Unreadable;
         };
@@ -713,6 +724,25 @@ impl Permit {
         }
         let own = names_model(answered, &row.model_pattern);
         Answer::Row(row, own)
+    }
+
+    /// The asked name's row, or the short name's own row when that is dearer,
+    /// so the answer is never counted too low.
+    fn short_name_price(&self, db: &Database, answered: &str, short: &str, metrics: &GenerationMetrics) -> Answer {
+        let Some(held) = self.price.as_ref() else { return Answer::Reserved };
+        for name in [answered, short] {
+            let Ok(found) = db.with_conn(|c| prices::lookup(c, &self.provider, name, Utc::now())) else {
+                return Answer::Unreadable;
+            };
+            match found {
+                Ok(row) if names_model(name, &row.model_pattern) => {
+                    let dearer = prices::cost_of(&row, metrics) > prices::cost_of(held, metrics);
+                    return if dearer { Answer::Row(row, true) } else { Answer::Reserved };
+                }
+                _ => {}
+            }
+        }
+        Answer::Reserved
     }
 
     fn record(&self, metrics: &mut GenerationMetrics, declined: bool) -> f64 {
@@ -862,9 +892,12 @@ impl Drop for Permit {
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             db.with_conn(|c| Ok(c.execute(sql, params![self.id])?))
         }));
-        if written.is_err() {
-            tracing::error!(spend = %self.id, "the spending ledger could not be updated; the amount stays reserved");
-        }
+        let failed = match written {
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the database lock is unusable".to_string(),
+        };
+        tracing::error!(spend = %self.id, error = %failed, "the spending ledger could not be updated; the amount stays reserved");
     }
 }
 
@@ -961,16 +994,16 @@ pub fn budget_rows(db: &Database) -> serde_json::Value {
             let cap = provider_cap(p);
             // Calls answered by a model whose price is not certain: only they
             // are unconfirmed with a cost on record.
-            let uncertain: i64 = db
+            let uncertain: Option<i64> = db
                 .with_conn(|c| {
                     Ok(c.query_row(
                         "SELECT COUNT(*) FROM spend_ledger WHERE provider = ?1 AND paid = 1 AND status = 'unconfirmed' AND actual_usd IS NOT NULL",
                         params![p],
-                        |r| r.get(0),
+                        |r| r.get::<_, i64>(0),
                     )?)
                 })
-                // Unreadable: `spent` says so.
-                .unwrap_or(0);
+                // Unreadable: no count, and `spent` says why.
+                .ok();
             let (state, mut note) = match (&spent, &cap) {
                 (Err(e), _) => ("refusing", format!("Ledger unreadable: {}", e)),
                 (_, Err(e)) => ("refusing", e.to_string()),
@@ -978,10 +1011,13 @@ pub fn budget_rows(db: &Database) -> serde_json::Value {
                 (Ok(s), Ok(c)) if s >= c => ("cap_reached", "Cap reached.".to_string()),
                 _ => ("ok", String::new()),
             };
-            if uncertain > 0 {
-                let calls = if uncertain == 1 { "1 call".to_string() } else { format!("{} calls", uncertain) };
-                let no_row = db.with_conn(|c| Ok(name_without_a_row(c, p))).unwrap_or_default();
-                let more = format!("No certain price for {calls} answered by another model than asked for.{}", way_out(&no_row));
+            if let Some(n) = uncertain.filter(|n| *n > 0) {
+                let calls = if n == 1 { "1 call".to_string() } else { format!("{n} calls") };
+                let no_row = db.with_conn(|c| Ok(name_without_a_row(c, Some(p), None))).unwrap_or_default();
+                let more = format!(
+                    "No certain price for {calls} answered by another model than asked for, so more may have been spent.{}",
+                    way_out(&no_row)
+                );
                 note = if note.is_empty() { more } else { format!("{} {}", note, more) };
             }
             serde_json::json!({
