@@ -15,7 +15,7 @@ const OPEN_WAIT: Duration = Duration::from_secs(30);
 /// How long a statement waits for the write lock once the database is open.
 const RUNNING_WAIT: Duration = Duration::from_secs(5);
 /// What is said when the database cannot be prepared.
-const NOT_STARTED: &str = "TOOL didn't start: its database could not be prepared, and nothing in it was changed";
+const NOT_PREPARED: &str = "TOOL's database could not be prepared, and nothing in it was changed";
 
 /// Statements that happen together or not at all. On its own this is a
 /// transaction that holds the write lock from the start; inside a caller's
@@ -285,14 +285,20 @@ impl Database {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create db directory {:?}", parent))?;
         }
-        Self::prepare(path).with_context(|| format!("{NOT_STARTED} ({})", path.display()))
+        Self::prepare(path).with_context(|| format!("{NOT_PREPARED} ({})", path.display()))
+    }
+
+    /// A connection that waits for others from its first statement: they may
+    /// be opening the file too.
+    fn connect(path: &Path) -> Result<Connection> {
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite DB at {:?}", path))?;
+        conn.busy_timeout(OPEN_WAIT)?;
+        Ok(conn)
     }
 
     fn prepare(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)
-            .with_context(|| format!("Failed to open SQLite DB at {:?}", path))?;
-        // Before the first statement: others may be opening the file too.
-        conn.busy_timeout(OPEN_WAIT)?;
+        let conn = Self::connect(path)?;
 
         // WAL mode for durability, concurrent reads, and crash resilience.
         // These three cannot be changed inside a transaction.
@@ -2466,7 +2472,7 @@ mod tests {
             .unwrap();
         let before = dump(&path);
         let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
-        assert!(said.starts_with(NOT_STARTED), "{said}");
+        assert!(said.starts_with(NOT_PREPARED), "{said}");
         assert!(said.contains("usage_meter_balances"), "{said}");
         assert_eq!(dump(&path), before);
 
@@ -2487,7 +2493,7 @@ mod tests {
             .unwrap();
         let before = dump(&path);
         let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
-        assert!(said.starts_with(NOT_STARTED) && said.contains("stopped here"), "{said}");
+        assert!(said.starts_with(NOT_PREPARED) && said.contains("stopped here"), "{said}");
         assert_eq!(dump(&path), before);
     }
 
@@ -2542,6 +2548,33 @@ mod tests {
         drop(Database::open(&path).unwrap());
         assert!(recorded(&c));
         assert_eq!(approvals(&path)[0].1, "pending");
+    }
+
+    #[test]
+    fn opening_waits_longer_from_the_first_statement() {
+        let dir = tempdir().unwrap();
+        let conn = Database::connect(&dir.path().join("db.db")).unwrap();
+        let wait: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(wait, 30_000);
+    }
+
+    /// A mark that cannot be read is not taken as absent.
+    #[test]
+    fn a_read_that_fails_stops_the_upgrade() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.db");
+        drop(Database::open(&path).unwrap());
+        // Reading it fails; writing to it would do nothing.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE spend_meta;
+                 CREATE VIEW spend_meta (key, value) AS SELECT CAST(abs(-9223372036854775807 - 1) AS TEXT), '';
+                 CREATE TRIGGER kept_nowhere INSTEAD OF INSERT ON spend_meta BEGIN SELECT 1; END;",
+            )
+            .unwrap();
+        let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
+        assert!(said.starts_with(NOT_PREPARED) && said.contains("integer overflow"), "{said}");
     }
 
     /// The longer wait is for opening only.
