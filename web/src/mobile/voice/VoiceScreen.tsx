@@ -55,6 +55,7 @@ export default function VoiceScreen(_props: ScreenProps) {
   // Monotonic guards for concurrent loads and settings saves
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const localOnlySeqRef = useRef(0);
   const eventSeqRef = useRef(0);
   const settingsSeqRef = useRef(0);
 
@@ -90,9 +91,10 @@ export default function VoiceScreen(_props: ScreenProps) {
   );
 
   const refreshLocalOnly = useCallback(async () => {
+    const seq = ++localOnlySeqRef.current;
     try {
       const value = await getJson<unknown>('/api/settings/local-only', 'Could not read Local Only setting');
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== localOnlySeqRef.current) return;
       const parsedLocalOnly = parseLocalOnlyStatus(value);
       if (parsedLocalOnly === null) {
         setLocalOnly(null);
@@ -102,7 +104,7 @@ export default function VoiceScreen(_props: ScreenProps) {
         setLocalOnlyError(null);
       }
     } catch (e) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== localOnlySeqRef.current) return;
       setLocalOnly(null);
       setLocalOnlyError(messageOf(e, 'Could not read the Local Only setting.'));
     }
@@ -111,6 +113,7 @@ export default function VoiceScreen(_props: ScreenProps) {
   const fetchVoiceStatus = useCallback(async () => {
     const readSeq = ++loadSeqRef.current;
     const readEventSeq = ++eventSeqRef.current;
+    const readLocalOnlySeq = ++localOnlySeqRef.current;
 
     try {
       const [providersRes, localOnlyRes] = await Promise.allSettled([
@@ -136,18 +139,20 @@ export default function VoiceScreen(_props: ScreenProps) {
         setLoadError(messageOf(providersRes.reason, 'Could not read voice engines.'));
       }
 
-      if (localOnlyRes.status === 'fulfilled') {
-        const parsedLocalOnly = parseLocalOnlyStatus(localOnlyRes.value);
-        if (parsedLocalOnly === null) {
-          setLocalOnly(null);
-          setLocalOnlyError('Could not read the Local Only setting.');
+      if (readLocalOnlySeq === localOnlySeqRef.current) {
+        if (localOnlyRes.status === 'fulfilled') {
+          const parsedLocalOnly = parseLocalOnlyStatus(localOnlyRes.value);
+          if (parsedLocalOnly === null) {
+            setLocalOnly(null);
+            setLocalOnlyError('Could not read the Local Only setting.');
+          } else {
+            setLocalOnly(parsedLocalOnly);
+            setLocalOnlyError(null);
+          }
         } else {
-          setLocalOnly(parsedLocalOnly);
-          setLocalOnlyError(null);
+          setLocalOnly(null);
+          setLocalOnlyError(messageOf(localOnlyRes.reason, 'Could not read the Local Only setting.'));
         }
-      } else {
-        setLocalOnly(null);
-        setLocalOnlyError(messageOf(localOnlyRes.reason, 'Could not read the Local Only setting.'));
       }
     } finally {
       if (mountedRef.current && readSeq === loadSeqRef.current) {
@@ -170,6 +175,8 @@ export default function VoiceScreen(_props: ScreenProps) {
     });
     return () => {
       mountedRef.current = false;
+      loadSeqRef.current += 1;
+      localOnlySeqRef.current += 1;
     };
   }, [fetchVoiceStatus]);
 
@@ -186,6 +193,7 @@ export default function VoiceScreen(_props: ScreenProps) {
     setTranscribing(true);
     try {
       const raw = await getJson<unknown>('/api/voice/stt', 'Could not transcribe audio', postJson(built.req));
+      if (!mountedRef.current) return;
       const parsed = parseSttResult(raw);
       if (!parsed) {
         setSttError('The gateway returned an unreadable transcript result.');
@@ -193,9 +201,10 @@ export default function VoiceScreen(_props: ScreenProps) {
       }
       setSttResult(parsed);
     } catch (e) {
+      if (!mountedRef.current) return;
       setSttError(messageOf(e, 'Could not transcribe audio.'));
     } finally {
-      setTranscribing(false);
+      if (mountedRef.current) setTranscribing(false);
     }
   }, [modelPath, settings?.stt_provider_id, wavPath]);
 
@@ -209,8 +218,10 @@ export default function VoiceScreen(_props: ScreenProps) {
     }
     try {
       await navigator.clipboard.writeText(sttResult.transcript);
+      if (!mountedRef.current) return;
       setCopyStatus('Copied.');
     } catch {
+      if (!mountedRef.current) return;
       setCopyError('Could not copy the transcript.');
     }
   }, [sttResult]);
@@ -230,6 +241,7 @@ export default function VoiceScreen(_props: ScreenProps) {
     try {
       const endpoint = useExplicitPath ? '/api/voice/tts' : '/api/voice/demo';
       const raw = await getJson<unknown>(endpoint, 'Could not make the audio file', postJson(built.req));
+      if (!mountedRef.current) return;
       const parsed = parseTtsResult(raw);
       if (!parsed) {
         setTtsError('The gateway returned an unreadable audio file result.');
@@ -237,9 +249,10 @@ export default function VoiceScreen(_props: ScreenProps) {
       }
       setTtsResult(parsed);
     } catch (e) {
+      if (!mountedRef.current) return;
       setTtsError(messageOf(e, 'Could not make the audio file.'));
     } finally {
-      setMakingFile(false);
+      if (mountedRef.current) setMakingFile(false);
     }
   }, [settings?.tts_provider_id, ttsOutputPath, ttsText]);
 
@@ -254,6 +267,7 @@ export default function VoiceScreen(_props: ScreenProps) {
     setMakingFile(true);
     try {
       const raw = await getJson<unknown>('/api/voice/demo', 'Local voice check failed', postJson(built.req));
+      if (!mountedRef.current) return;
       const parsed = parseTtsResult(raw);
       if (!parsed) {
         setTtsError('The gateway returned an unreadable check response.');
@@ -261,9 +275,10 @@ export default function VoiceScreen(_props: ScreenProps) {
       }
       setTtsResult(parsed);
     } catch (e) {
+      if (!mountedRef.current) return;
       setTtsError(messageOf(e, 'Local voice check failed.'));
     } finally {
-      setMakingFile(false);
+      if (mountedRef.current) setMakingFile(false);
     }
   }, [settings?.tts_provider_id, ttsText]);
 
@@ -294,10 +309,13 @@ export default function VoiceScreen(_props: ScreenProps) {
       try {
         res = await fetch('/api/voice/settings', postJson(payload, 'PUT'));
       } catch {
+        if (!mountedRef.current) return;
         setSettingsErr(UNREACHABLE);
         return;
       }
+      if (!mountedRef.current) return;
       const raw = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
       if (!res.ok) {
         setSettingsErr(settingsSaveErrorText(res.status, raw, 'Could not save voice settings'));
         if (res.status === 403) {
@@ -316,7 +334,7 @@ export default function VoiceScreen(_props: ScreenProps) {
       updateDraftDirty(false);
       setSettingsMsg(SAVED_SETTINGS_MESSAGE);
     } finally {
-      setSavingSettings(false);
+      if (mountedRef.current) setSavingSettings(false);
     }
   }, [draft, localOnly, providers, refreshLocalOnly, updateDraftDirty]);
 

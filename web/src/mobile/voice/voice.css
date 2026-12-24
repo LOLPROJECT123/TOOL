@@ -26,6 +26,8 @@
 .m-voice-badge {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 0.25rem 0.625rem;
   border-radius: 999px;
   background: var(--bg-surface-subtle);
@@ -180,6 +182,8 @@
 .m-voice-provider-name {
   font-weight: 600;
   font-size: 0.9375rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .m-voice-provider-notes {
@@ -200,6 +204,8 @@
 
 .m-voice-toggle span {
   font-size: 0.9375rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .m-voice-toggle input:disabled {

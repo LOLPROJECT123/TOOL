@@ -213,6 +213,11 @@ button.ms-item:active:not(:disabled) {
   flex-wrap: wrap;
 }
 
+.ms-budget-head > *,
+.ms-principal-top > * {
+  min-width: 0;
+}
+
 .ms-budget-nums {
   display: flex;
   flex-wrap: wrap;
