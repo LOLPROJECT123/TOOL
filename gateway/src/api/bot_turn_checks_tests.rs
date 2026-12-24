@@ -53,7 +53,7 @@ async fn an_owner_task_made_from_an_action_repeats_none_of_it() {
     assert!(HELD_BACK.contains(" PIN,") && OWNER_STEP_REASON.contains(" PIN,"));
     assert_eq!(answer["owner_task"]["reason"], json!(OWNER_STEP_REASON));
     let (_, tasks) = call(&e.app, "GET", "/api/owner-tasks", None).await;
-    assert!(tasks.to_string().contains(OWNER_STEP_REASON), "{tasks}");
+    assert!(tasks.to_string().contains(OWNER_STEP_REASON), "the task does not give the reason");
     assert!(!format!("{tasks}{}", answer["owner_task"]).contains(SECRET));
 }
 

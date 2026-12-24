@@ -1332,35 +1332,40 @@ mod tests {
         classify_action_reversibility(text) == ActionReversibility::OwnerOnlySecret
     }
 
+    /// Each case counts as `wanted` says. A failure names the case by its place
+    /// in the list and never shows it.
+    #[track_caller]
+    fn check<T: AsRef<str>>(cases: &[T], wanted: bool) {
+        for (n, text) in cases.iter().enumerate() {
+            let text = text.as_ref();
+            assert!(owner_only(text) == wanted, "case {n}, {} bytes: owner only should be {wanted}", text.len());
+        }
+    }
+
     #[test]
     fn short_markers_count_only_as_whole_words() {
-        for text in ["otp123456", "your OTP: 1", "2FA please", "the cvv, then", "my_ssn", "otp_code", "Password123", "solve the captchas",
-            "send the OTPs", "two SSNs", "the CVVs.", "both 2FAs", "otps1"] {
-            assert!(owner_only(text), "{text}");
-        }
-        for text in ["check the footprint", "rename className", "hotpath notes", "advise2fast", "nightly ssnapshot"] {
-            assert_eq!(classify_action_reversibility(text), ActionReversibility::Reversible, "{text}");
+        check(&["otp123456", "your OTP: 1", "2FA please", "the cvv, then", "my_ssn", "otp_code", "Password123", "solve the captchas",
+            "send the OTPs", "two SSNs", "the CVVs.", "both 2FAs", "otps1"], true);
+        let names = ["check the footprint", "rename className", "hotpath notes", "advise2fast", "nightly ssnapshot"];
+        for (n, text) in names.into_iter().enumerate() {
+            assert_eq!(classify_action_reversibility(text), ActionReversibility::Reversible, "case {n}");
         }
         assert_eq!(classify_action_reversibility("post the footprint"), ActionReversibility::Irreversible);
     }
 
     #[test]
     fn pin_counts_only_with_digits_after_it() {
-        for text in ["pin 1234", "PIN: 1234", "my pin is 482913", "pin=0000", "pin1234", "the card pin is: 9021",
-            "PIN code 1234", "pin number 1234", "PIN is 1234", "pin number is 4321", "PIN code: 9876"] {
-            assert!(owner_only(text), "{text}");
-        }
-        for text in ["pin this message", "pin 3 chats", "spin 1234 times", "pin issue 1234", "pinned 2024 notes", "pin is1 thing", "the pin isle",
-            "pin codes 1234", "pin the code, 1234 lines", "pin number 12"] {
-            assert!(!owner_only(text), "{text}");
-        }
+        check(&["pin 1234", "PIN: 1234", "my pin is 482913", "pin=0000", "pin1234", "the card pin is: 9021",
+            "PIN code 1234", "pin number 1234", "PIN is 1234", "pin number is 4321", "PIN code: 9876"], true);
+        check(&["pin this message", "pin 3 chats", "spin 1234 times", "pin issue 1234", "pinned 2024 notes", "pin is1 thing", "the pin isle",
+            "pin codes 1234", "pin the code, 1234 lines", "pin number 12"], false);
     }
 
     #[test]
     fn a_card_number_with_a_valid_check_digit_counts() {
         let four = "1111";
         let whole = ["4111", four, four, four].concat();
-        for text in [
+        check(&[
             whole.clone(),
             ["use ", &["4111", four, four, four].join(" "), " today"].concat(),
             ["4111", four, four, four].join("-"),
@@ -1369,10 +1374,8 @@ mod tests {
             ["3782", "822463", "10005"].join(" "),
             ["4222", "222222", "222"].concat(),
             ["card:", &whole, "."].concat(),
-        ] {
-            assert!(owner_only(&text), "{text}");
-        }
-        for text in [
+        ], true);
+        check(&[
             ["4111", four, four, "1112"].concat(),
             ["4111", four, four].concat(),
             [&whole, "00000"].concat(),
@@ -1381,9 +1384,7 @@ mod tests {
             ["3.", &whole].concat(),
             ["4111", four, four, four].join("  "),
             "550e8400-e29b-41d4-a716-446655440000".to_string(),
-        ] {
-            assert!(!owner_only(&text), "{text}");
-        }
+        ], false);
     }
 
     /// `start` filled out to `len` digits, the last one chosen so that the
@@ -1408,7 +1409,7 @@ mod tests {
             ("644", 16), ("65", 16), ("50", 16), ("67", 16),
         ] {
             let number = numbered(start, len);
-            assert!(owner_only(&number), "{number}");
+            assert!(owner_only(&number), "{len} digits that begin {start}");
         }
         for (start, len) in [
             // Times in milliseconds, and ids that begin like no card.
@@ -1418,27 +1419,23 @@ mod tests {
             ("59", 16), ("2220", 16), ("2721", 16), ("306", 14), ("31", 15), ("3527", 16), ("3590", 16), ("61", 16), ("69", 16),
         ] {
             let number = numbered(start, len);
-            assert!(!owner_only(&number), "{number}");
+            assert!(!owner_only(&number), "{len} digits that begin {start}");
         }
     }
 
     #[test]
     fn a_code_word_counts_in_any_script_and_written_together() {
-        for text in [
+        check(&[
             "enter the TOTP code", "HOTP", "enterOtp", "sendOTP", "userOtp=1", "cardCVV", "mySSN", "enable2FA", "OTPCode",
             "otpInput", "OTPsSent", "\u{8f93}\u{5165}otp\u{9a8c}\u{8bc1}\u{7801}", "OTP\u{3092}\u{5165}\u{529b}",
             "\u{432}\u{432}\u{435}\u{434}\u{438}OTP", "otpcode", "sendotpcode", "cvvnumber", "pinnumber", "pincode", "ssnvalue",
             "mfatoken", "cvccodes", "totpnummer", "2fadigits", "cardPIN 1234", "verifyotp", "getotp", "otpinput", "cardcvv", "MYOTP",
             "entercvc", "send2fa", "inputssn", "mypin", "getpincode", "pininput",
-        ] {
-            assert!(owner_only(text), "{text}");
-        }
-        for text in [
+        ], true);
+        check(&[
             "footprint", "className", "classname", "spinner", "opinion", "spinValue", "spinnumber", "hotpath",
             "advise2fast", "lessnumbers", "classnumber", "sendping", "getpinned", "centerpin", "spininput", "forgetpins2", "caf\u{e9}otp", "mfa", "cvc", "spin 1234",
-        ] {
-            assert!(!owner_only(text), "{text}");
-        }
+        ], false);
     }
 
     #[test]

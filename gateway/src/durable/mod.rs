@@ -1030,7 +1030,7 @@ mod tests {
     fn read_numbered(dir: &std::path::Path, file: &std::path::Path) -> Vec<(usize, String, String)> {
         let op = CodeModeOp::ReadLines { path: file.to_string_lossy().into(), start_line: None, end_line: None };
         let batch = execute_code_mode(dir, &[op], PermissionMode::Auto);
-        assert!(batch.ok, "{}", batch.reduced_summary);
+        assert!(batch.ok, "read_lines failed");
         batch.results[0].data["annotated"]
             .as_str()
             .unwrap()
@@ -1075,9 +1075,9 @@ mod tests {
             for (at, (number, hash, text)) in shown.iter().enumerate() {
                 assert_eq!(*number, at + 1, "{case}");
                 if inside.contains(&at) {
-                    assert_eq!(text, MARK, "{case} line {number}");
+                    assert!(text == MARK, "{case} line {number}: {} bytes, not the mark", text.len());
                 } else {
-                    assert_eq!(text, &lines[at], "{case} line {number}");
+                    assert!(text == &lines[at], "{case} line {number}: {} bytes, wanted {}", text.len(), lines[at].len());
                 }
                 std::fs::write(&file, &source).unwrap();
                 let edit = CodeModeOp::EditHashline {
@@ -1094,12 +1094,12 @@ mod tests {
                 let now = std::fs::read_to_string(&file).unwrap();
                 if inside.contains(&at) {
                     assert!(!batch.ok, "{case} line {number} is inside a block");
-                    assert_eq!(now, source, "{case} line {number}");
+                    assert!(now == source, "{case} line {number}: the file changed");
                 } else {
-                    assert!(batch.ok, "{case} line {number}: {}", batch.reduced_summary);
+                    assert!(batch.ok, "{case} line {number}: the edit failed");
                     let mut wanted = lines.clone();
                     wanted[at] = "changed".into();
-                    assert_eq!(now.lines().collect::<Vec<_>>(), wanted, "{case} line {number}");
+                    assert!(now.lines().eq(wanted.iter().map(String::as_str)), "{case} line {number}: the file is not as wanted");
                 }
             }
         }
@@ -1173,16 +1173,16 @@ mod tests {
 
             // Nothing plain redaction hides is visible.
             let plain = crate::sandbox::redact_persisted(&text);
-            for word in text.split_whitespace().filter(|w| !plain.contains(w)) {
-                assert!(!all.contains(word), "{round}: {word:?} in {all:?}");
+            for (n, word) in text.split_whitespace().filter(|w| !plain.contains(w)).enumerate() {
+                assert!(!all.contains(word), "round {round}: hidden word {n}, of {} bytes, is shown", word.len());
             }
-            for part in ["zz", &token[..], "Qz7mK2pX"] {
-                assert!(!all.contains(part), "{round}: {part} in {all:?} from {text:?}");
+            for (n, part) in ["zz", &token[..], "Qz7mK2pX"].into_iter().enumerate() {
+                assert!(!all.contains(part), "round {round}: secret part {n} is shown at byte {:?}", all.find(part));
             }
             // The same number of lines, and no other line changed.
-            assert_eq!(shown.len(), text.lines().count(), "{round}: {text:?}");
-            for ((line, plain_line), is) in lines.iter().zip(&shown) {
-                assert!(!plain_line || line == is, "{round}: {line:?} became {is:?}");
+            assert_eq!(shown.len(), text.lines().count(), "round {round}");
+            for (n, ((line, plain_line), is)) in lines.iter().zip(&shown).enumerate() {
+                assert!(!plain_line || line == is, "round {round}: line {n} changed, {} bytes to {}", line.len(), is.len());
             }
         }
         std::env::remove_var("ZZ_EMPTY_TEST_SECRET");
@@ -1195,8 +1195,8 @@ mod tests {
                 let shown: Vec<String> = read_numbered(&dir, &file).into_iter().map(|(_, _, t)| t).collect();
                 assert_eq!(shown.len(), text.lines().count(), "value {n}");
                 let all = shown.join("\n");
-                for part in ["zz", &token[..], "Qz7mK2pX"] {
-                    assert!(!all.contains(part), "value {n}: {all}");
+                for (m, part) in ["zz", &token[..], "Qz7mK2pX"].into_iter().enumerate() {
+                    assert!(!all.contains(part), "value {n}: secret part {m} is shown at byte {:?}", all.find(part));
                 }
             }
         }
@@ -1240,10 +1240,11 @@ mod tests {
                 file.push_str(newline);
             }
             let out = crate::sandbox::redact_persisted(&crate::egress::mark_each_line(&file));
-            assert_eq!(out.lines().count(), file.lines().count(), "{round}: {file:?}");
-            assert!(!out.contains(&key_line) && !out.contains(&token), "{round}: {out}");
-            for (was, is) in file.lines().zip(out.lines()) {
-                assert!(was == is || is.contains("[REDACTED"), "{round}: {was:?} became {is:?}");
+            assert_eq!(out.lines().count(), file.lines().count(), "round {round}");
+            assert!(!out.contains(&key_line), "round {round}: key text is left at byte {:?}", out.find(&key_line));
+            assert!(!out.contains(&token), "round {round}: the token is left at byte {:?}", out.find(&token));
+            for (n, (was, is)) in file.lines().zip(out.lines()).enumerate() {
+                assert!(was == is || is.contains("[REDACTED"), "round {round}: line {n} changed, {} bytes to {}", was.len(), is.len());
             }
         }
     }

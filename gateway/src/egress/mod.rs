@@ -364,7 +364,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(checked.reason.ends_with("1 place(s) redacted."), "{}", checked.reason);
+        assert!(checked.reason.ends_with("1 place(s) redacted."), "the count in the reason");
         assert!(report.all_passed, "{:?}", report.probes);
         assert_eq!(report.outbound_connections_in_airplane_test, 0);
         assert!(report.telemetry_off);

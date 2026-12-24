@@ -948,8 +948,8 @@ fn background_command_secrets_are_redacted_before_persisting() {
     // Precondition: each argument has to be redacted on its own.
     assert!(redact_persisted(&req.command).contains(key));
     let stored = crate::sandbox::persisted_command(&req);
-    assert!(!stored.contains(key), "{stored}");
-    assert_eq!(stored.matches("[REDACTED").count(), 2, "{stored}");
+    assert!(!stored.contains(key), "the key is in the stored command");
+    assert_eq!(stored.matches("[REDACTED").count(), 2, "marks in the stored command");
 }
 
 /// Phone tokens (#99 `Device`) are refused on every background route, even
