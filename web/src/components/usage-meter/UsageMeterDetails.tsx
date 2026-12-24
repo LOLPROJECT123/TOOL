@@ -26,7 +26,11 @@ import {
   remainingTokensValue,
   ringPercent,
   UNKNOWN_NOT_CONNECTED,
+  unconfirmedText,
   validateBalanceInput,
+  balanceFailure,
+  settleBalanceWrite,
+  type BalanceFailure,
 } from './format';
 import type {
   BalanceEntry,
@@ -47,8 +51,26 @@ export interface UsageMeterDetailsProps {
   selectedProvider?: string;
   triggerRef?: RefObject<HTMLButtonElement | null>;
   onRetry: () => void;
-  onUpdated: () => void;
+  /** A balance for this provider was saved or cleared. */
+  onUpdated: (provider: string) => void;
+  /** A save or clear that failed after its editor was closed or left. */
+  writeFailure: BalanceFailure | null;
+  onWriteFailed: (failure: BalanceFailure) => void;
+  onDismissFailure: () => void;
   onClose: () => void;
+}
+
+export function WriteFailureNote({ failure, onDismiss }: { failure: BalanceFailure; onDismiss: () => void }) {
+  return (
+    <div className="um-warn-note">
+      <p className="um-warn-text" role="alert">
+        {failure.message}
+      </p>
+      <button type="button" className="um-btn" onClick={onDismiss}>
+        Dismiss
+      </button>
+    </div>
+  );
 }
 
 function KindBadge({ kind }: { kind: Kind }) {
@@ -78,7 +100,7 @@ function MoneyCard({
   const headline = formatMoneyPeriodHeadline(period, currency);
   const note = moneyPeriodNote(period);
   const showReserved = isKnown(period.reserved) && period.reserved.value > 0;
-  const showUnconfirmed = isKnown(period.unconfirmed) && period.unconfirmed.value > 0;
+  const unconfirmed = unconfirmedText(period, currency);
 
   return (
     <div className="um-money-card">
@@ -101,12 +123,12 @@ function MoneyCard({
           </span>
         </div>
       )}
-      {showUnconfirmed && period.unconfirmed && (
+      {unconfirmed && (
         <div className="um-money-sub">
           <span>Unconfirmed</span>
           <span className="um-row-right">
-            <span className="um-mono">{formatMoney(period.unconfirmed, currency)}</span>
-            <KindBadge kind={period.unconfirmed.kind} />
+            <span className="um-mono">{unconfirmed}</span>
+            <KindBadge kind={period.unconfirmed?.kind ?? 'unknown'} />
           </span>
         </div>
       )}
@@ -141,12 +163,14 @@ function BalanceEditor({
   initialAmount,
   hasEntered,
   onSaved,
+  onFailedAway,
 }: {
   provider: string;
   currency: string;
   initialAmount?: number;
   hasEntered: boolean;
   onSaved: () => void;
+  onFailedAway: (failure: BalanceFailure) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [confirmingClear, setConfirmingClear] = useState(false);
@@ -165,6 +189,16 @@ function BalanceEditor({
   const amountInputRef = useRef<HTMLInputElement>(null);
   const confirmClearBtnRef = useRef<HTMLButtonElement>(null);
   const shouldRestoreFocusRef = useRef(false);
+  const saveBtnRef = useRef<HTMLButtonElement>(null);
+  const retryFocusRef = useRef(false);
+
+  // The button was disabled while busy and lost the focus: put it back once
+  // it can take it again.
+  useEffect(() => {
+    if (busy || !retryFocusRef.current) return;
+    retryFocusRef.current = false;
+    (confirmingClear ? confirmClearBtnRef : saveBtnRef).current?.focus();
+  }, [busy, confirmingClear]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -201,43 +235,34 @@ function BalanceEditor({
       setFormError(check.error);
       return;
     }
-    setBusy(true);
-    setFormError(null);
-    try {
-      await saveBalance(provider, check.value);
-      if (!mountedRef.current) return;
-      shouldRestoreFocusRef.current = true;
-      setEditing(false);
-      setConfirmingClear(false);
-      onSaved();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setFormError(err instanceof Error ? err.message : 'Could not save balance.');
-    } finally {
-      if (mountedRef.current) {
-        setBusy(false);
-      }
-    }
+    await write('save', () => saveBalance(provider, check.value));
   };
 
-  const handleClear = async () => {
+  const handleClear = () => write('clear', () => clearBalance(provider));
+
+  const write = async (action: 'save' | 'clear', run: () => Promise<void>) => {
     setBusy(true);
     setFormError(null);
-    try {
-      await clearBalance(provider);
-      if (!mountedRef.current) return;
-      shouldRestoreFocusRef.current = true;
-      setEditing(false);
-      setConfirmingClear(false);
-      onSaved();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setFormError(err instanceof Error ? err.message : 'Could not clear balance.');
-    } finally {
-      if (mountedRef.current) {
-        setBusy(false);
-      }
-    }
+    await settleBalanceWrite(
+      run,
+      {
+        stillOpen: () => mountedRef.current,
+        saved: onSaved,
+        succeeded: () => {
+          shouldRestoreFocusRef.current = true;
+          setEditing(false);
+          setConfirmingClear(false);
+          setBusy(false);
+        },
+        failed: (reason) => {
+          retryFocusRef.current = true;
+          setFormError(reason);
+          setBusy(false);
+        },
+        failedAway: (reason) => onFailedAway(balanceFailure(action, provider, reason)),
+      },
+      `Could not ${action} balance.`,
+    );
   };
 
   if (confirmingClear) {
@@ -361,6 +386,7 @@ function BalanceEditor({
       )}
       <div className="um-balance-actions">
         <button
+          ref={saveBtnRef}
           type="submit"
           className="um-btn um-btn-primary"
           disabled={busy}
@@ -400,10 +426,12 @@ function BalanceRow({
   entry,
   ledgerCurrency,
   onSaved,
+  onFailedAway,
 }: {
   entry: BalanceEntry;
   ledgerCurrency: string;
-  onSaved: () => void;
+  onSaved: (provider: string) => void;
+  onFailedAway: (failure: BalanceFailure) => void;
 }) {
   const entryCurrency = balanceCurrency(entry, ledgerCurrency);
   const main = balanceDisplayValue(entry);
@@ -451,7 +479,8 @@ function BalanceRow({
         currency={entryCurrency}
         initialAmount={enteredAmount}
         hasEntered={Boolean(entry.entered)}
-        onSaved={onSaved}
+        onSaved={() => onSaved(entry.provider)}
+        onFailedAway={onFailedAway}
       />
     </div>
   );
@@ -534,7 +563,7 @@ function HistoryTab({ fallbackCurrency }: { fallbackCurrency: string }) {
           const spentKind: Kind = row.no_cost ? 'exact' : row.spent ? row.spent.kind : 'unknown';
           const spentText = row.no_cost ? 'No cost' : row.spent ? formatMoney(row.spent, currency) : 'Unknown';
           const hasReserved = !row.no_cost && isKnown(row.reserved) && row.reserved.value > 0;
-          const hasUnconfirmed = !row.no_cost && isKnown(row.unconfirmed) && row.unconfirmed.value > 0;
+          const unconfirmed = row.no_cost ? null : unconfirmedText(row, currency);
           return (
             <li key={`${row.date}-${row.provider}-${index}`} className="um-history-item">
               <div className="um-row-top">
@@ -555,12 +584,12 @@ function HistoryTab({ fallbackCurrency }: { fallbackCurrency: string }) {
                   </span>
                 </div>
               )}
-              {hasUnconfirmed && row.unconfirmed && (
+              {unconfirmed && (
                 <div className="um-detail-line">
                   <span>Unconfirmed</span>
                   <span className="um-row-right">
-                    <span className="um-mono">{formatMoney(row.unconfirmed, currency)}</span>
-                    <KindBadge kind={row.unconfirmed.kind} />
+                    <span className="um-mono">{unconfirmed}</span>
+                    <KindBadge kind={row.unconfirmed?.kind ?? 'unknown'} />
                   </span>
                 </div>
               )}
@@ -581,6 +610,9 @@ function MeterContent({
   selectedProvider,
   onRetry,
   onUpdated,
+  writeFailure,
+  onWriteFailed,
+  onDismissFailure,
 }: Omit<UsageMeterDetailsProps, 'mode' | 'onClose' | 'triggerRef'>) {
   const [tab, setTab] = useState<'overview' | 'history'>('overview');
   const tabsId = useId();
@@ -699,6 +731,8 @@ function MeterContent({
         </div>
       )}
 
+      {writeFailure && <WriteFailureNote failure={writeFailure} onDismiss={onDismissFailure} />}
+
       {tab === 'history' ? (
         <div id={historyPanelId} role="tabpanel" aria-labelledby={historyTabId}>
           <HistoryTab fallbackCurrency={currency} />
@@ -794,6 +828,7 @@ function MeterContent({
                     entry={entry}
                     ledgerCurrency={currency}
                     onSaved={onUpdated}
+                    onFailedAway={onWriteFailed}
                   />
                 ))}
               </div>
@@ -808,7 +843,8 @@ function MeterContent({
                   provider={fallbackProvider}
                   currency={currency}
                   hasEntered={false}
-                  onSaved={onUpdated}
+                  onSaved={() => onUpdated(fallbackProvider)}
+                  onFailedAway={onWriteFailed}
                 />
               </div>
             ) : (

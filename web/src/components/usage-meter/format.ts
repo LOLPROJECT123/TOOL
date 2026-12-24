@@ -61,6 +61,11 @@ function normalizeMeterValue(raw: unknown, fallbackUnit: string): MeterValue {
   return unknownValue(unit);
 }
 
+/** How many calls have no confirmed cost. Anything but a whole count is left out. */
+function unconfirmedCalls(raw: unknown): { unconfirmed_calls?: number } {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? { unconfirmed_calls: raw } : {};
+}
+
 function normalizeMoneyProviderLine(raw: unknown, currency: string): MoneyProviderLine | null {
   if (!isRecord(raw) || typeof raw.provider !== 'string' || !raw.provider.trim()) {
     return null;
@@ -68,9 +73,11 @@ function normalizeMoneyProviderLine(raw: unknown, currency: string): MoneyProvid
   return {
     provider: raw.provider,
     no_cost: raw.no_cost === true,
-    spent: normalizeMeterValue(raw.spent, currency),
+    // A local model's line has no amounts at all.
+    ...(raw.spent !== undefined ? { spent: normalizeMeterValue(raw.spent, currency) } : {}),
     ...(raw.reserved !== undefined ? { reserved: normalizeMeterValue(raw.reserved, currency) } : {}),
     ...(raw.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(raw.unconfirmed, currency) } : {}),
+    ...unconfirmedCalls(raw.unconfirmed_calls),
   };
 }
 
@@ -88,6 +95,7 @@ function normalizeMoneyPeriod(raw: unknown, currency: string): MoneyPeriod {
     spent: normalizeMeterValue(raw.spent, currency),
     ...(raw.reserved !== undefined ? { reserved: normalizeMeterValue(raw.reserved, currency) } : {}),
     ...(raw.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(raw.unconfirmed, currency) } : {}),
+    ...unconfirmedCalls(raw.unconfirmed_calls),
     ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
     providers,
   };
@@ -183,27 +191,32 @@ export function parseUsageHistoryResponse(raw: unknown): UsageHistoryResponse | 
   }
   const currency =
     typeof raw.currency === 'string' && raw.currency.trim() ? raw.currency.trim() : 'USD';
-  const rows: UsageHistoryRow[] = raw.rows
-    .map((row): UsageHistoryRow | null => {
-      if (
-        !isRecord(row) ||
-        typeof row.date !== 'string' ||
-        !row.date.trim() ||
-        typeof row.provider !== 'string' ||
-        !row.provider.trim()
-      ) {
-        return null;
-      }
-      return {
-        date: row.date,
-        provider: row.provider,
-        no_cost: row.no_cost === true,
-        ...(row.spent !== undefined ? { spent: normalizeMeterValue(row.spent, currency) } : {}),
-        ...(row.reserved !== undefined ? { reserved: normalizeMeterValue(row.reserved, currency) } : {}),
-        ...(row.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(row.unconfirmed, currency) } : {}),
-      };
-    })
-    .filter((row): row is UsageHistoryRow => row !== null);
+  // A row left out would leave its day saying "no paid calls", so one row that
+  // cannot be read refuses the whole answer.
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  const ranged = day.test(raw.from) && day.test(raw.to);
+  const rows: UsageHistoryRow[] = [];
+  for (const row of raw.rows) {
+    if (
+      !isRecord(row) ||
+      typeof row.date !== 'string' ||
+      !day.test(row.date) ||
+      (ranged && (row.date < raw.from || row.date > raw.to)) ||
+      typeof row.provider !== 'string' ||
+      !row.provider.trim()
+    ) {
+      return null;
+    }
+    rows.push({
+      date: row.date,
+      provider: row.provider,
+      no_cost: row.no_cost === true,
+      ...(row.spent !== undefined ? { spent: normalizeMeterValue(row.spent, currency) } : {}),
+      ...(row.reserved !== undefined ? { reserved: normalizeMeterValue(row.reserved, currency) } : {}),
+      ...(row.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(row.unconfirmed, currency) } : {}),
+      ...unconfirmedCalls(row.unconfirmed_calls),
+    });
+  }
 
   return {
     from: raw.from,
@@ -259,10 +272,16 @@ export function formatTokenCount(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
+/** A lower limit is rounded down, so the figure shown is never above the real one. */
+function roundDown(amount: number, decimals: number): number {
+  const scale = 10 ** decimals;
+  return Math.floor(amount * scale * (1 + 1e-12)) / scale;
+}
+
 export function formatTokens(value: MeterValue | null | undefined): string {
   if (!isKnown(value)) return 'Unknown';
   const prefix = value.at_least ? '≥ ' : '';
-  return `${prefix}${formatTokenCount(value.value)}`;
+  return `${prefix}${formatTokenCount(value.at_least ? roundDown(value.value, 0) : value.value)}`;
 }
 
 export function remainingTokensValue(
@@ -279,7 +298,9 @@ export function remainingTokensValue(
 
 export function formatPercent(value: MeterValue | null | undefined): string {
   if (!isKnown(value)) return 'Unknown';
-  const rounded = value.value < 10 && value.value > 0 ? value.value.toFixed(1) : String(Math.round(value.value));
+  const decimals = value.value < 10 && value.value > 0 ? 1 : 0;
+  const shown = value.at_least ? roundDown(value.value, decimals) : value.value;
+  const rounded = shown.toFixed(decimals);
   const prefix = value.at_least ? '≥ ' : '';
   return `${prefix}${rounded}%`;
 }
@@ -292,7 +313,7 @@ export function ringPercent(value: MeterValue | null | undefined): number | null
 export function formatSpeed(value: MeterValue | null | undefined): string {
   if (!isKnown(value)) return 'Unknown';
   const prefix = value.at_least ? '≥ ' : '';
-  return `${prefix}${value.value.toFixed(1)} tok/s`;
+  return `${prefix}${(value.at_least ? roundDown(value.value, 1) : value.value).toFixed(1)} tok/s`;
 }
 
 /**
@@ -320,8 +341,7 @@ export function formatCurrencyAmount(amount: number, currency = 'USD'): string {
 function tinyLowerLimit(amount: number, currency: string): string {
   // The gateway rounds to nine decimals; two digits of the amount are shown.
   const decimals = Math.min(12, 1 - Math.floor(Math.log10(amount)));
-  const scale = 10 ** decimals;
-  const digits = (Math.floor(amount * scale * (1 + 1e-12)) / scale).toFixed(decimals).replace(/0+$/, '');
+  const digits = roundDown(amount, decimals).toFixed(decimals).replace(/0+$/, '');
   const code = currency.trim().toUpperCase();
   return code === 'USD' ? `≥ $${digits}` : `≥ ${digits} ${code}`;
 }
@@ -331,12 +351,71 @@ export function formatMoney(value: MeterValue | null | undefined, currency = 'US
   const fallback = typeof currency === 'string' && currency.trim() ? currency.trim() : 'USD';
   const code = typeof value.unit === 'string' && value.unit.trim().length === 3 ? value.unit.trim() : fallback;
   if (value.at_least && value.value >= 1e-12 && value.value < 0.0001) return tinyLowerLimit(value.value, code);
-  const formatted = formatCurrencyAmount(value.value, code);
+  // The same number of decimals as formatCurrencyAmount shows.
+  const amount = value.at_least
+    ? roundDown(value.value, value.value > 0 && value.value < 0.01 ? 4 : 2)
+    : value.value;
+  const formatted = formatCurrencyAmount(amount, code);
   if (formatted.startsWith('less than ')) {
     return formatted;
   }
   const prefix = value.at_least ? '≥ ' : '';
   return `${prefix}${formatted}`;
+}
+
+/**
+ * The "Unconfirmed" figure of a period or a history row, or null to show none.
+ * An unknown amount still shows when calls are counted as unconfirmed.
+ */
+export function unconfirmedText(
+  item: { unconfirmed?: MeterValue; unconfirmed_calls?: number },
+  currency: string,
+): string | null {
+  if (isKnown(item.unconfirmed)) {
+    return item.unconfirmed.value > 0 ? formatMoney(item.unconfirmed, currency) : null;
+  }
+  const calls = item.unconfirmed_calls ?? 0;
+  return calls > 0 ? `unknown (${calls} ${calls === 1 ? 'call' : 'calls'})` : null;
+}
+
+export interface BalanceWriteHandlers {
+  /** False once the editor that started the write is gone. */
+  stillOpen: () => boolean;
+  saved: () => void;
+  succeeded: () => void;
+  failed: (reason: string) => void;
+  /** A write that failed after its editor was closed or left. */
+  failedAway: (reason: string) => void;
+}
+
+/**
+ * What follows a balance being saved or cleared. Closing the editor does not
+ * stop the write, so the meter is told of the result either way.
+ */
+export async function settleBalanceWrite(
+  write: () => Promise<void>,
+  on: BalanceWriteHandlers,
+  fallback: string,
+): Promise<void> {
+  try {
+    await write();
+  } catch (error) {
+    const reason = error instanceof Error && error.message ? error.message : fallback;
+    if (on.stillOpen()) on.failed(reason);
+    else on.failedAway(reason);
+    return;
+  }
+  on.saved();
+  if (on.stillOpen()) on.succeeded();
+}
+
+export interface BalanceFailure {
+  provider: string;
+  message: string;
+}
+
+export function balanceFailure(action: 'save' | 'clear', provider: string, reason: string): BalanceFailure {
+  return { provider, message: `Could not ${action} the balance for ${providerLabel(provider)}. ${reason}` };
 }
 
 export function moneyPeriodNote(period: MoneyPeriod | null | undefined): string | null {
