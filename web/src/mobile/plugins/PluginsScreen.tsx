@@ -11,8 +11,11 @@ import {
   formatBudget,
   formatNumber,
   formatRank,
+  actionFailedText,
+  failedPackMessages,
   formatTokens,
   importFailureText,
+  packSays,
   importKey,
   isCurrentDetailRequest,
   resultBelongsInSheet,
@@ -43,6 +46,8 @@ import type {
   AdapterItem,
   Failures,
   ImportFormInput,
+  PackMessage,
+  PackMessages,
   LockCheckResult,
   Lockfile,
   McpTool,
@@ -83,8 +88,8 @@ export default function PluginsScreen() {
   const [toolsError, setToolsError] = useState<string | null>(null);
   const [toolsLoading, setToolsLoading] = useState(true);
 
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  // One message per pack on the page, so no pack speaks with old words.
+  const [packMessages, setPackMessages] = useState<PackMessages>({});
   const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({});
   const busyKeysRef = useRef<Set<string>>(new Set());
 
@@ -287,8 +292,7 @@ export default function PluginsScreen() {
   };
 
   const refreshActiveTab = () => {
-    setActionError(null);
-    setActionNotice(null);
+    setPackMessages(failedPackMessages);
     if (tab === 'skills') void loadSkills();
     else if (tab === 'adapters') void loadAdapters();
     else void loadTools();
@@ -298,11 +302,26 @@ export default function PluginsScreen() {
   // a version keeps it the same thing.
   const inSheet = (versionId: string | null) => resultBelongsInSheet(versionId, openVersionRef.current);
 
-  const reportError = (msg: string, versionId: string | null, packName: string) => {
+  const sayOnPage = (packName: string, message: PackMessage | null) =>
+    setPackMessages((prev) => packSays(prev, packName, message));
+
+  // A result goes to the open sheet of its version, else to the page. Either
+  // way it replaces what the page said about that pack before.
+  const reportDone = (text: string, versionId: string, packName: string) => {
     if (inSheet(versionId)) {
-      setDetailError(msg);
+      sayOnPage(packName, null);
+      setDetailNotice(text);
     } else {
-      setActionError(`${packName}: ${msg}`);
+      sayOnPage(packName, { text, failed: false });
+    }
+  };
+
+  const reportError = (text: string, versionId: string, packName: string) => {
+    if (inSheet(versionId)) {
+      sayOnPage(packName, null);
+      setDetailError(text);
+    } else {
+      sayOnPage(packName, { text, failed: true });
     }
   };
 
@@ -311,12 +330,10 @@ export default function PluginsScreen() {
     if (busyKeysRef.current.has(key)) return;
     busyKeysRef.current.add(key);
     setBusyKeys((prev) => ({ ...prev, [key]: true }));
+    sayOnPage(name, null);
     if (inSheet(versionId)) {
       setDetailError(null);
       setDetailNotice(null);
-    } else {
-      setActionError(null);
-      setActionNotice(null);
     }
     try {
       await getJson<unknown>(
@@ -327,18 +344,15 @@ export default function PluginsScreen() {
       if (!mountedRef.current) return;
       const label = versionNo !== null ? `version ${versionNo}` : 'the selected version';
       const msg = `Now using ${label} of "${name}". You still need to switch it on in each chat where you want it.`;
-      if (inSheet(versionId)) {
-        setDetailNotice(msg);
-      } else {
-        setActionNotice(msg);
-      }
+      reportDone(msg, versionId, name);
       await loadSkills();
       if (mountedRef.current && inSheet(versionId)) {
         await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, 'Could not use this skill pack version.'), versionId, name);
+      const what = `Could not use ${versionNo !== null ? `version ${versionNo}` : 'the selected version'} of ${name}`;
+      reportError(actionFailedText(what, messageOf(e, 'Please try again.')), versionId, name);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -358,12 +372,10 @@ export default function PluginsScreen() {
     if (busyKeysRef.current.has(key)) return;
     busyKeysRef.current.add(key);
     setBusyKeys((prev) => ({ ...prev, [key]: true }));
+    sayOnPage(name, null);
     if (inSheet(versionId)) {
       setDetailError(null);
       setDetailNotice(null);
-    } else {
-      setActionError(null);
-      setActionNotice(null);
     }
     try {
       await getJson<unknown>(
@@ -373,18 +385,14 @@ export default function PluginsScreen() {
       );
       if (!mountedRef.current) return;
       const msg = `Disabled "${name}" in every chat.`;
-      if (inSheet(versionId)) {
-        setDetailNotice(msg);
-      } else {
-        setActionNotice(msg);
-      }
+      reportDone(msg, versionId, name);
       await loadSkills();
       if (mountedRef.current && inSheet(versionId)) {
         await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, 'Could not disable skill pack.'), versionId, name);
+      reportError(actionFailedText(`Could not disable ${name}`, messageOf(e, 'Please try again.')), versionId, name);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -405,6 +413,7 @@ export default function PluginsScreen() {
     if (busyKeysRef.current.has(key)) return;
     busyKeysRef.current.add(key);
     setBusyKeys((prev) => ({ ...prev, [key]: true }));
+    sayOnPage(version.name, null);
     setDetailError(null);
     setDetailNotice(null);
     try {
@@ -422,18 +431,15 @@ export default function PluginsScreen() {
         decision === 'approve'
           ? `Approved "${version.name}". You can choose to use this version now.`
           : `Rejected "${version.name}".`;
-      if (inSheet(version.id)) {
-        setDetailNotice(msg);
-      } else {
-        setActionNotice(msg);
-      }
+      reportDone(msg, version.id, version.name);
       await loadSkills();
       if (mountedRef.current && inSheet(version.id)) {
         await openVersionDetail(version.id, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, `Could not ${decision} skill pack.`), version.id, version.name);
+      const what = `Could not ${decision} ${version.name}`;
+      reportError(actionFailedText(what, messageOf(e, 'Please try again.')), version.id, version.name);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -589,11 +595,12 @@ export default function PluginsScreen() {
       }
       // Clear only the draft that was imported.
       setImportForm((prev) => (importKey(prev) === key ? EMPTY_IMPORT_FORM : prev));
-      setActionNotice(
-        parsed.value.existing
+      sayOnPage(parsed.value.name, {
+        failed: false,
+        text: parsed.value.existing
           ? `"${parsed.value.name}" was already imported at this commit.`
           : `Imported "${parsed.value.name}" waiting for review. Read it before approving.`,
-      );
+      });
       await loadSkills();
       if (
         isCurrentImportSheet &&
@@ -698,11 +705,23 @@ export default function PluginsScreen() {
         </div>
       </div>
 
-      {actionError && !detailVersionId && !lockOpen && !importOpen && (
-        <p className="m-problem" role="alert">
-          {actionError}
-        </p>
-      )}
+      {!detailVersionId &&
+        !lockOpen &&
+        !importOpen &&
+        Object.entries(packMessages).map(([name, message]) =>
+          message.failed ? (
+            <p key={name} className="m-problem" role="alert">
+              {message.text}{' '}
+              <button type="button" className="m-text-button" onClick={() => sayOnPage(name, null)}>
+                Dismiss
+              </button>
+            </p>
+          ) : (
+            <p key={name} className="pl-notice" role="status">
+              {message.text}
+            </p>
+          ),
+        )}
       {!detailVersionId && !lockOpen && !importOpen &&
         Object.entries(importFailures).map(([key, text]) => (
           <p key={key} className="m-problem" role="alert">
@@ -718,11 +737,6 @@ export default function PluginsScreen() {
             </button>
           </p>
         ))}
-      {actionNotice && !detailVersionId && (
-        <p className="pl-notice" role="status">
-          {actionNotice}
-        </p>
-      )}
 
       {tab === 'skills' && (
         <>

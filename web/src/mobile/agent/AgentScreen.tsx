@@ -27,15 +27,17 @@ import {
   statusBadgeForBgState,
   statusBadgeForLifecycle,
   statusBadgeForOwnerTask,
+  afterFailedBgRead,
+  settleStopFailures,
   stopFailureText,
   withFailure,
   withoutFailure,
+  type BgList,
   type AdaptersResult,
-  type Failures,
+  type StopFailures,
   type AgentLifecycle,
   type AgentTabSegment,
   type BgJob,
-  type BgJobsResult,
   type ExternalAdapterEntry,
   type InboxSummary,
   type LifecyclesResult,
@@ -90,7 +92,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   const [inbox, setInbox] = useState<Loadable<InboxSummary>>({ kind: 'loading' });
   const [ownerTasks, setOwnerTasks] = useState<Loadable<OwnerTask[]>>({ kind: 'loading' });
   const [lifecycles, setLifecycles] = useState<Loadable<LifecyclesResult>>({ kind: 'loading' });
-  const [bgJobs, setBgJobs] = useState<Loadable<BgJobsResult>>({ kind: 'loading' });
+  const [bgJobs, setBgJobs] = useState<BgList>({ kind: 'loading' });
   const [adapters, setAdapters] = useState<Loadable<AdaptersResult>>({ kind: 'loading' });
   const [lastReadAt, setLastReadAt] = useState<string | null>(null);
 
@@ -98,11 +100,12 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   const [prevItemId, setPrevItemId] = useState<string | null>(itemId);
   const [dismissedItemId, setDismissedItemId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  // Failed stops, by command id. Only Dismiss or a later success clears one.
-  const [stopFailures, setStopFailures] = useState<Failures>({});
+  // Failed stops, by command id: until dismissed, stopped again, or the list
+  // shows that the command ended.
+  const [stopFailures, setStopFailures] = useState<StopFailures>({});
+  const stopFailuresRef = useRef<StopFailures>({});
 
   const [confirmStop, setConfirmStop] = useState<BgJob | null>(null);
-  const [stopError, setStopError] = useState<string | null>(null);
   // Busy belongs to the command, so closing and reopening the sheet keeps it.
   const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
 
@@ -132,6 +135,11 @@ export default function AgentScreen({ itemId }: ScreenProps) {
       bgJobsSeqRef.current += 1;
       adaptersSeqRef.current += 1;
     };
+  }, []);
+
+  const keepStopFailures = useCallback((next: StopFailures) => {
+    stopFailuresRef.current = next;
+    setStopFailures(next);
   }, []);
 
   const markRead = useCallback(() => {
@@ -194,16 +202,23 @@ export default function AgentScreen({ itemId }: ScreenProps) {
       if (mountedRef.current && bgJobsSeqRef.current === seq) {
         setBgJobs({ kind: 'ready', data });
         markRead();
+        const settled = settleStopFailures(stopFailuresRef.current, data.commands);
+        keepStopFailures(settled.failures);
+        for (const job of settled.ended) {
+          setNotice(describeStopBgOutcome(job));
+          if (openStopIdRef.current === job.id) {
+            openStopIdRef.current = null;
+            setConfirmStop(null);
+          }
+        }
       }
     } catch (e) {
       if (mountedRef.current && bgJobsSeqRef.current === seq) {
-        setBgJobs({
-          kind: 'error',
-          message: messageOf(e, 'Could not load background commands.'),
-        });
+        const message = messageOf(e, 'Could not load background commands.');
+        setBgJobs((prev) => afterFailedBgRead(prev, message));
       }
     }
-  }, [markRead]);
+  }, [markRead, keepStopFailures]);
 
   const [bgGate] = useState(makePollGate);
   const loadBgJobs = useCallback(() => bgGate.run(readBgJobs), [bgGate, readBgJobs]);
@@ -249,13 +264,15 @@ export default function AgentScreen({ itemId }: ScreenProps) {
 
   // Poll background commands every few seconds while any command is stopping.
   const anyStopping = bgJobs.kind === 'ready' && hasStoppingBgJob(bgJobs.data.commands);
+  // Also while a Stop is unsettled, so that it gets settled.
+  const unsettled = Object.values(stopFailures).some((f) => !f.stillRunning);
   useEffect(() => {
-    if (!anyStopping) return;
+    if (!anyStopping && !unsettled) return;
     const timer = window.setInterval(() => {
       void bgGate.poll(readBgJobs);
     }, STOPPING_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [anyStopping, bgGate, readBgJobs]);
+  }, [anyStopping, unsettled, bgGate, readBgJobs]);
 
   // Derive detail/error for an incoming `itemId` from the shell's Recent sheet.
   let recentDetail: DetailSelection | null = null;
@@ -282,13 +299,11 @@ export default function AgentScreen({ itemId }: ScreenProps) {
 
   const openStopSheet = (job: BgJob) => {
     openStopIdRef.current = job.id;
-    setStopError(null);
     setConfirmStop(job);
   };
 
   const closeStopSheet = () => {
     openStopIdRef.current = null;
-    setStopError(null);
     setConfirmStop(null);
   };
 
@@ -298,7 +313,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
     const targetArgv = confirmStop.argv;
     stoppingRef.current.add(targetId);
     setStoppingIds((prev) => ({ ...prev, [targetId]: true }));
-    setStopError(null);
+    keepStopFailures(withoutFailure(stopFailuresRef.current, targetId));
     try {
       const raw = await getJson<unknown>(
         '/api/sandbox/bg/stop',
@@ -309,7 +324,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
       if (!mountedRef.current) return;
       if (openStopIdRef.current === targetId) closeStopSheet();
       setDetail((prev) => (prev?.kind === 'bg' && prev.job.id === targetId ? null : prev));
-      setStopFailures((prev) => withoutFailure(prev, targetId));
+      keepStopFailures(withoutFailure(stopFailuresRef.current, targetId));
       setNotice(describeStopBgOutcome(command));
       bgJobsSeqRef.current += 1;
       setBgJobs((prev) => {
@@ -326,11 +341,10 @@ export default function AgentScreen({ itemId }: ScreenProps) {
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = messageOf(err, 'Could not stop the command.');
-      if (openStopIdRef.current === targetId) {
-        setStopError(msg);
-      } else {
-        setStopFailures((prev) => withFailure(prev, targetId, stopFailureText(targetArgv, msg)));
-      }
+      const failure = { argv: targetArgv, message: msg, stillRunning: false };
+      keepStopFailures(withFailure(stopFailuresRef.current, targetId, failure));
+      // Only the answer may be lost: look what became of the command.
+      void loadBgJobs();
     } finally {
       stoppingRef.current.delete(targetId);
       if (mountedRef.current) {
@@ -382,15 +396,15 @@ export default function AgentScreen({ itemId }: ScreenProps) {
         {lastReadAt && <span>Last read {formatTimestamp(lastReadAt)}</span>}
       </div>
 
-      {Object.entries(stopFailures).map(([id, text]) => (
+      {Object.entries(stopFailures).map(([id, failure]) => (
         <div key={id} className="m-agent-note">
           <span className="m-problem" role="alert">
-            {text}
+            {stopFailureText(failure)}
           </span>{' '}
           <button
             type="button"
             className="m-text-button"
-            onClick={() => setStopFailures((prev) => withoutFailure(prev, id))}
+            onClick={() => keepStopFailures(withoutFailure(stopFailuresRef.current, id))}
           >
             Dismiss
           </button>
@@ -557,6 +571,11 @@ export default function AgentScreen({ itemId }: ScreenProps) {
           )}
           {bgJobs.kind === 'ready' && (
             <>
+              {bgJobs.oldBecause && (
+                <p className="m-problem" role="alert">
+                  {bgJobs.oldBecause} This list is old.
+                </p>
+              )}
               {bgJobs.data.note && <p className="m-agent-note">{bgJobs.data.note}</p>}
               {bgJobs.data.commands.length === 0 ? (
                 <p className="m-agent-empty">No background commands are running or recorded.</p>
@@ -674,9 +693,9 @@ export default function AgentScreen({ itemId }: ScreenProps) {
           <div className="m-scroll">
             <p>This will request stopping this command and everything it started.</p>
             <pre className="m-agent-pre">{formatCommand(confirmStop.argv)}</pre>
-            {stopError && (
+            {stopFailures[confirmStop.id] && (
               <p className="m-problem" role="alert">
-                {stopError}
+                {stopFailureText(stopFailures[confirmStop.id])}
               </p>
             )}
             <div className="m-agent-sheet-actions">

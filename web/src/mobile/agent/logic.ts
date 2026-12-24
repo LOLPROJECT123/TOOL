@@ -521,23 +521,73 @@ export function makePollGate() {
   return { run, poll };
 }
 
-/** Failures that stay on the page until dismissed, one per thing. */
-export type Failures = Record<string, string>;
-
-export function withFailure(failures: Failures, id: string, text: string): Failures {
-  return { ...failures, [id]: text };
+/** A Stop that did not answer with success, until the list settles it. */
+export interface StopFailure {
+  argv: string[];
+  message: string;
+  /** A list read after the failure showed the command still running. */
+  stillRunning: boolean;
 }
 
-export function withoutFailure(failures: Failures, id: string): Failures {
+/** One per command, until dismissed or settled. */
+export type StopFailures = Record<string, StopFailure>;
+
+export function withFailure(failures: StopFailures, id: string, failure: StopFailure): StopFailures {
+  return { ...failures, [id]: failure };
+}
+
+export function withoutFailure(failures: StopFailures, id: string): StopFailures {
   if (!(id in failures)) return failures;
   const next = { ...failures };
   delete next[id];
   return next;
 }
 
-/** A failed Stop shown away from its sheet says which command it was. */
-export function stopFailureText(argv: string[], message: string): string {
-  return `Could not stop ${formatCommand(argv)}: ${message}`;
+export function hasEnded(state: string): boolean {
+  return state === 'stopped' || state === 'exited' || state === 'timed_out' || state === 'failed';
+}
+
+/**
+ * The answer to a Stop may be all that was lost. A list read after the failure
+ * settles it: an ended command drops its failure, a running one was not stopped.
+ */
+export function settleStopFailures(
+  failures: StopFailures,
+  commands: BgJob[],
+): { failures: StopFailures; ended: BgJob[] } {
+  let next = failures;
+  const ended: BgJob[] = [];
+  for (const job of commands) {
+    const failure = next[job.id];
+    if (!failure) continue;
+    if (hasEnded(job.state)) {
+      next = withoutFailure(next, job.id);
+      ended.push(job);
+    } else if (failure.stillRunning !== (job.state === 'running')) {
+      next = withFailure(next, job.id, { ...failure, stillRunning: job.state === 'running' });
+    }
+  }
+  return { failures: next, ended };
+}
+
+/** Names the command, and claims no more than is known. */
+export function stopFailureText(failure: StopFailure): string {
+  const command = formatCommand(failure.argv);
+  return failure.stillRunning
+    ? `Could not stop ${command}: ${failure.message}`
+    : `Could not confirm that ${command} stopped: ${failure.message}`;
+}
+
+export type BgList =
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string }
+  | { kind: 'ready'; data: BgJobsResult; oldBecause?: string };
+
+/** A failed read keeps the last list, marked as old. */
+export function afterFailedBgRead(previous: BgList, message: string): BgList {
+  return previous.kind === 'ready'
+    ? { kind: 'ready', data: previous.data, oldBecause: message }
+    : { kind: 'error', message };
 }
 
 export function formatTimestamp(iso: string | null): string {

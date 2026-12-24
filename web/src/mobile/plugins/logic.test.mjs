@@ -33,7 +33,30 @@ import {
   importFailureText,
   withFailure,
   withoutRepoFailures,
+  packSays,
+  failedPackMessages,
+  actionFailedText,
 } from './logic.ts';
+
+describe('messages of a pack on the page', () => {
+  const ok = (text) => ({ text, failed: false });
+  const bad = (text) => ({ text, failed: true });
+
+  it('replaces only that pack\'s message', () => {
+    let all = packSays(packSays({}, 'docs', ok('Disabled "docs" in every chat.')), 'web', bad('w'));
+    // A new action takes the old words away, a result replaces them.
+    assert.deepEqual(Object.keys(packSays(all, 'docs', null)), ['web']);
+    all = packSays(all, 'docs', bad(actionFailedText('Could not approve docs', 'disk full')));
+    assert.equal(all.docs.text, 'Could not approve docs: disk full');
+    assert.equal(all.web.text, 'w');
+    all = packSays(all, 'docs', ok('Approved "docs".'));
+    assert.deepEqual(all.docs, ok('Approved "docs".'));
+  });
+
+  it('keeps failures over a refresh', () => {
+    assert.deepEqual(failedPackMessages({ a: ok('x'), b: bad('y') }), { b: bad('y') });
+  });
+});
 
 describe('results of actions', () => {
   it('belong in the sheet that shows the same version, also after reopening', () => {

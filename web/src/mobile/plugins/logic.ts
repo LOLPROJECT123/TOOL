@@ -401,6 +401,31 @@ export function withoutRepoFailures(failures: Failures, repoPath: string): Failu
   return Object.fromEntries(Object.entries(failures).filter(([key]) => !key.startsWith(prefix)));
 }
 
+/** What the page says about a pack: at most one message each. */
+export interface PackMessage {
+  text: string;
+  failed: boolean;
+}
+export type PackMessages = Record<string, PackMessage>;
+
+/** A new action or result replaces the pack's message; `null` only takes it away. */
+export function packSays(all: PackMessages, name: string, message: PackMessage | null): PackMessages {
+  if (message === null && !(name in all)) return all;
+  const next = { ...all };
+  delete next[name];
+  if (message) next[name] = message;
+  return next;
+}
+
+/** Refresh takes away what worked and keeps what failed. */
+export function failedPackMessages(all: PackMessages): PackMessages {
+  return Object.fromEntries(Object.entries(all).filter(([, m]) => m.failed));
+}
+
+export function actionFailedText(what: string, message: string): string {
+  return `${what}: ${message}`;
+}
+
 export function canAutoOpenImported(openVersionId: string | null, lockOpen: boolean): boolean {
   return openVersionId === null && !lockOpen;
 }
