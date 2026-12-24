@@ -33,6 +33,8 @@ folders as they are; the message says why. Cases you can fix yourself:
 - `core.hooksPath` names a folder in the project that does not exist (husky
   before its install, for example): create it (empty), or run the hook tool's
   own install in a normal terminal.
+- A link on the way to TOOL's data folder lies in the project (commands that
+  may write): open another folder. This holds on Windows too.
 
 Commands also stay refused in these cases until you repair them:
 
@@ -55,8 +57,15 @@ So that hook tools do not try to install hooks, sandboxed commands get
 
 ## Linux (bubblewrap)
 
+- A sandboxed command does not see TOOL's own data folder; where the project
+  holds it, the folder is empty and read-only for the command. The data folder
+  itself cannot be opened as the project. For a command that may write, each
+  folder above it is its own mount: a move across it says "cross-device".
 - A settings file in the project that `.git/config` includes (`include.path`)
-  stops commands: move it into `.git` or out of the project.
+  stops commands that may write: move it into `.git` or out of the project.
+- A git settings file of yours that lies in the project (for example
+  `~/.gitconfig` linked into a dotfiles repository you opened) stops commands
+  that may write: keep a copy outside the project instead of the link.
 - A new repository that a command makes in the project is part of the command's
   work: look at it before you run git in it.
 - Each folder above a git or hooks folder is its own mount for the command: a
@@ -69,6 +78,9 @@ installed but user namespaces turned off, commands are not run.
 
 ## macOS (Seatbelt)
 
+- A project that holds TOOL's data folder, or is it, starts no command: open
+  another folder. A project inside the data folder works.
+
 - A new repository cannot be made in the project: `git init`, `git clone` and
   `git worktree add` into it fail. Run them in a normal terminal. TOOL's own
   worktrees are not affected.
@@ -76,6 +88,8 @@ installed but user namespaces turned off, commands are not run.
   the disk uses.
 - On a macOS version that does not accept a rule TOOL needs for this, commands
   are not run.
+- A git settings file of yours that lies in the project is read-only for the
+  command.
 
 ## If TOOL says the hooks folder is a link
 

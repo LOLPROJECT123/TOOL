@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { meetsWcagAA } from '../../i18n/a11yAudit.ts';
+import { ICONS } from './iconPaths.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,6 +13,11 @@ const SRC_DIR = path.resolve(MOBILE_DIR, '..');
 const WEB_DIR = path.resolve(SRC_DIR, '..');
 const REPO_ROOT = path.resolve(WEB_DIR, '..');
 const ONBOARDING_DIR = path.join(SRC_DIR, 'components', 'onboarding');
+const DESKTOP_PARITY_DIR = path.join(SRC_DIR, 'components', 'desktop-parity');
+const QUOTE_SIDE_DIR = path.join(SRC_DIR, 'components', 'quote-side');
+const USAGE_METER_DIR = path.join(SRC_DIR, 'components', 'usage-meter');
+const I18N_DIR = path.join(SRC_DIR, 'i18n');
+const THEME_CSS_PATH = path.join(MOBILE_DIR, 'theme.css');
 const MANIFEST_PATH = path.join(REPO_ROOT, 'mobile-shell', 'manifest.json');
 
 const EXPECTED_TABS = new Set(['agent', 'images']);
@@ -59,18 +66,21 @@ describe('mobile screen entry.tsx contract', () => {
   const entries = getEntryFiles();
 
   it('discovers all merged mobile screen entries', () => {
-    assert.ok(entries.length >= 9, `expected at least 9 entries, found ${entries.length}`);
+    assert.ok(entries.length >= 12, `expected at least 12 entries, found ${entries.length}`);
     const folders = entries.map((e) => e.folder);
     for (const expected of [
       'agent',
       'artifacts',
+      'code',
       'images',
       'library',
       'os',
       'plugins',
       'projects',
+      'scheduled',
       'settings',
       'temp',
+      'voice',
     ]) {
       assert.ok(folders.includes(expected), `missing entry.tsx for "${expected}"`);
     }
@@ -145,17 +155,28 @@ describe('mobile screen entry.tsx contract', () => {
   });
 });
 
-describe('mobile and onboarding UI security checks', () => {
-  const sourceFiles = [
-    ...listFilesRecursive(MOBILE_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
-    ...listFilesRecursive(ONBOARDING_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
+describe('mobile, onboarding, desktop-parity, quote-side, usage-meter, and i18n UI security checks', () => {
+  const scannedDirs = [
+    ['mobile', MOBILE_DIR],
+    ['onboarding', ONBOARDING_DIR],
+    ['desktop-parity', DESKTOP_PARITY_DIR],
+    ['quote-side', QUOTE_SIDE_DIR],
+    ['usage-meter', USAGE_METER_DIR],
+    ['i18n', I18N_DIR],
   ];
-  const mobileTsFiles = listFilesRecursive(
-    MOBILE_DIR,
-    (f) => f.endsWith('.ts') || f.endsWith('.tsx'),
-  );
+  const filesByDir = scannedDirs.map(([name, dir]) => ({
+    name,
+    files: listFilesRecursive(dir, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
+  }));
+  const sourceFiles = filesByDir.flatMap((entry) => entry.files);
 
-  it('avoids dangerous HTML injection and eval( in mobile and onboarding TS/TSX', () => {
+  it('finds TS/TSX files in every scanned UI directory', () => {
+    for (const { name, files } of filesByDir) {
+      assert.ok(files.length > 0, `expected TS/TSX files to scan in "${name}"`);
+    }
+  });
+
+  it('avoids dangerous HTML injection and eval( across UI modules', () => {
     assert.ok(sourceFiles.length > 0, 'expected TS/TSX files to scan');
     const forbidden = [
       { label: 'dangerouslySetInnerHTML', re: /\bdangerouslySetInnerHTML\b/ },
@@ -175,13 +196,13 @@ describe('mobile and onboarding UI security checks', () => {
   });
 
   it('keeps auth tokens out of query strings and uses relative /api/... fetch URLs', () => {
-    assert.ok(mobileTsFiles.length > 0, 'expected mobile TS/TSX files to scan');
+    assert.ok(sourceFiles.length > 0, 'expected TS/TSX files to scan');
     const queryTokenRe =
       /[?&](?:token|auth_token|access_token|session_token|api_key|apikey|key|bearer)=/i;
     const externalFetchRe =
       /\b(?:fetch|getJson)(?:\s*<[^>]*>)?\s*\(\s*['"`]https?:\/\//i;
 
-    for (const file of mobileTsFiles) {
+    for (const file of sourceFiles) {
       const content = fs.readFileSync(file, 'utf8');
       const rel = path.relative(REPO_ROOT, file);
       // Exclude the intentional sanitizer demo fixture in OsIntegrationScreen.tsx.
@@ -197,6 +218,112 @@ describe('mobile and onboarding UI security checks', () => {
         !externalFetchRe.test(content),
         `${rel} appears to call fetch/getJson with a hardcoded external http(s) URL`,
       );
+    }
+  });
+});
+
+describe('mobile shell iconPaths.ts contract', () => {
+  it('exports non-empty valid SVG path strings for every icon key', () => {
+    const keys = Object.keys(ICONS);
+    assert.ok(keys.length > 0, 'expected ICONS to contain at least one icon');
+    const svgPathRe = /^[MLHVCSQTAZmlhvcsqtaz0-9.,\s-]+$/;
+    for (const key of keys) {
+      const value = ICONS[key];
+      assert.equal(typeof value, 'string', `ICONS.${key} must be a string`);
+      assert.ok(value.trim().length > 0, `ICONS.${key} must be non-empty`);
+      assert.match(value, svgPathRe, `ICONS.${key} contains invalid SVG path characters`);
+    }
+  });
+});
+
+function stripCssComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractCssBlockVars(css, selector) {
+  const re = new RegExp(`(?:^|[}\\s])${escapeRegExp(selector)}\\s*\\{([^}]*)\\}`);
+  const matchBlock = re.exec(css);
+  assert.ok(matchBlock, `theme.css missing exact selector block "${selector}"`);
+  const body = matchBlock[1];
+  const vars = {};
+  const varRe = /(--[a-z0-9-]+)\s*:\s*([^;}\n]+?)\s*(?:;|$)/gm;
+  let match;
+  while ((match = varRe.exec(body)) !== null) {
+    vars[match[1]] = match[2].trim();
+  }
+  return vars;
+}
+
+describe('mobile theme.css & WCAG AA contrast contract', () => {
+  const css = stripCssComments(fs.readFileSync(THEME_CSS_PATH, 'utf8'));
+
+  it('defines light/dark themes, reduced-motion override, and 44px touch targets', () => {
+    assert.match(
+      css,
+      /(?:^|[}\s]):root\[data-shell='mobile'\]\s*\{/,
+      'missing light theme block',
+    );
+    assert.match(
+      css,
+      /(?:^|[}\s]):root\[data-shell='mobile'\]\[data-theme='dark'\]\s*\{/,
+      'missing dark theme block',
+    );
+    assert.match(
+      css,
+      /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/,
+      'missing prefers-reduced-motion media query',
+    );
+    assert.match(css, /min-height\s*:\s*44px\s*[;}]/, 'missing 44px minimum touch target rule');
+  });
+
+  it('meets WCAG AA normal-text contrast (>= 4.5:1) in both light and dark themes', () => {
+    const light = extractCssBlockVars(css, ":root[data-shell='mobile']");
+    const dark = {
+      ...light,
+      ...extractCssBlockVars(css, ":root[data-shell='mobile'][data-theme='dark']"),
+    };
+
+    const textTokens = [
+      '--text-primary',
+      '--text-secondary',
+      '--text-muted',
+      '--accent-text',
+      '--danger-text',
+    ];
+    const bgTokens = ['--bg-app', '--bg-surface'];
+
+    for (const [themeName, vars] of [
+      ['light', light],
+      ['dark', dark],
+    ]) {
+      for (const fg of textTokens) {
+        for (const bg of bgTokens) {
+          assert.ok(vars[fg], `${themeName} theme missing hex var ${fg}`);
+          assert.ok(vars[bg], `${themeName} theme missing hex var ${bg}`);
+          assert.ok(
+            meetsWcagAA(vars[fg], vars[bg]),
+            `${themeName} theme fails WCAG AA for ${fg} (${vars[fg]}) on ${bg} (${vars[bg]})`,
+          );
+        }
+      }
+
+      const pairs = [
+        ['--m-bar-text', '--m-bar'],
+        ['--m-bar-on', '--m-bar-on-bg'],
+        ['--m-on-accent', '--accent'],
+      ];
+      for (const [fg, bg] of pairs) {
+        assert.ok(vars[fg], `${themeName} theme missing hex var ${fg}`);
+        assert.ok(vars[bg], `${themeName} theme missing hex var ${bg}`);
+        assert.ok(
+          meetsWcagAA(vars[fg], vars[bg]),
+          `${themeName} theme fails WCAG AA for ${fg} (${vars[fg]}) on ${bg} (${vars[bg]})`,
+        );
+      }
     }
   });
 });

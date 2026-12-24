@@ -352,7 +352,7 @@ async fn an_included_file_in_the_work_tree() {
         assert!(ws.join("ran").exists());
     } else {
         let why = done.expect_err("must not run");
-        assert!(why.contains("shared.cfg is included"), "{why}");
+        assert!(why.contains("shared.cfg is a git settings file in the project"), "{why}");
         assert!(!ws.join("ran").exists());
     }
     assert_eq!(std::fs::read_to_string(ws.join("shared.cfg")).unwrap(), SETTINGS);
