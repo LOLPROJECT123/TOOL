@@ -1346,3 +1346,34 @@ fn a_refusal_says_what_helps() {
     let text = row_in_the_way(&rows);
     assert!(text.contains(&format!("'{}\u{2026}'", "l".repeat(100))) && text.contains(&format!("'{}'", "s".repeat(100))), "{text}");
 }
+#[test]
+fn a_permit_dropped_after_the_database_lock_is_poisoned_stays_reserved() {
+    let (dir, db) = db();
+    prices::upsert(&db, price("openai", "m-held", 0.0, 100.0)).unwrap();
+    let was_sent = sent(&db, "openai", "m-held", None);
+    let run = Run::start("owner", limits(5.0, 8));
+    let not_sent = reserve_ask(&db, &run, &ask("openai", "m-held", 1_000), cap(5.0)).unwrap();
+    let unwinding = sent(&db, "openai", "m-held", None);
+
+    let other = db.clone();
+    assert!(std::thread::spawn(move || other.with_conn::<()>(|_| panic!("while the database is held"))).join().is_err());
+
+    drop(was_sent);
+    drop(not_sent);
+    // Also while another panic is already unwinding.
+    let ended = std::thread::spawn(move || {
+        let _permit = unwinding;
+        panic!("a task that holds a permit");
+    })
+    .join();
+    assert!(ended.is_err());
+
+    let conn = Connection::open(dir.path().join("spend.db")).unwrap();
+    let held: (i64, f64) = conn
+        .query_row("SELECT COUNT(*), TOTAL(reserved_usd) FROM spend_ledger WHERE status = 'reserved'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(held.0, 3);
+    assert!((held.1 - 0.3).abs() < 1e-12, "{held:?}");
+}

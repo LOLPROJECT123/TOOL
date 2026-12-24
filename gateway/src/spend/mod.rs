@@ -807,7 +807,16 @@ impl Drop for Permit {
             // Refused by a local gate before sending: nothing was spent.
             "UPDATE spend_ledger SET status = 'settled', actual_usd = 0.0, price_source = 'not sent' WHERE id = ?1 AND status = 'reserved'"
         };
-        let _ = db.with_conn(|c| Ok(c.execute(sql, params![self.id])?));
+        // A panic while the database was held leaves its lock unusable, and
+        // `with_conn` then panics. A panic leaving a drop during another one
+        // ends the process, so it stops here: the row stays `reserved`, which
+        // the caps count.
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.with_conn(|c| Ok(c.execute(sql, params![self.id])?))
+        }));
+        if written.is_err() {
+            tracing::error!(spend = %self.id, "the spending ledger could not be updated; the amount stays reserved");
+        }
     }
 }
 
