@@ -115,6 +115,8 @@ export default function ScheduledScreen() {
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const historySeqRef = useRef(0);
+  const formGenRef = useRef(0);
+  const deleteGenRef = useRef(0);
 
   // History Sheet state (with ref guard so stale responses never show under another task)
   const [historyTask, setHistoryTask] = useState<ScheduledTask | null>(null);
@@ -134,7 +136,11 @@ export default function ScheduledScreen() {
     try {
       const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks');
       if (seq !== loadSeqRef.current || !mountedRef.current) return;
-      setTasks(Array.isArray(data.tasks) ? data.tasks : []);
+      if (!Array.isArray(data?.tasks)) {
+        setError('Could not read scheduled tasks.');
+        return;
+      }
+      setTasks(data.tasks);
     } catch (e) {
       if (seq !== loadSeqRef.current || !mountedRef.current) return;
       setError(messageOf(e, 'Could not load scheduled tasks.'));
@@ -182,7 +188,11 @@ export default function ScheduledScreen() {
         'Could not load run history',
       );
       if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
-      setHistoryRuns(Array.isArray(data.history) ? data.history : []);
+      if (!Array.isArray(data?.history)) {
+        setHistoryError('Could not read run history.');
+        return;
+      }
+      setHistoryRuns(data.history);
     } catch (e) {
       if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
       setHistoryError(messageOf(e, 'Could not load run history.'));
@@ -194,7 +204,9 @@ export default function ScheduledScreen() {
   };
 
   const openNew = () => {
+    formGenRef.current += 1;
     const fresh = emptyDraft();
+    setSaving(false);
     setFormError(null);
     setConfirmDiscard(false);
     setInitialDraft(fresh);
@@ -203,7 +215,9 @@ export default function ScheduledScreen() {
   };
 
   const openEdit = (task: ScheduledTask) => {
+    formGenRef.current += 1;
     const fromTask = draftFromTask(task);
+    setSaving(false);
     setFormError(null);
     setConfirmDiscard(false);
     setInitialDraft(fromTask);
@@ -211,14 +225,20 @@ export default function ScheduledScreen() {
     setEditingTask(task);
   };
 
+  const closeForm = () => {
+    formGenRef.current += 1;
+    setSaving(false);
+    setFormError(null);
+    setConfirmDiscard(false);
+    setEditingTask(null);
+  };
+
   const requestCloseForm = () => {
-    if (saving) return;
-    if (!draftsEqual(draft, initialDraft)) {
+    if (!saving && !draftsEqual(draft, initialDraft)) {
       setConfirmDiscard(true);
       return;
     }
-    setConfirmDiscard(false);
-    setEditingTask(null);
+    closeForm();
   };
 
   const saveTask = async (e: React.FormEvent) => {
@@ -231,6 +251,7 @@ export default function ScheduledScreen() {
       setFormError(built.error);
       return;
     }
+    const gen = formGenRef.current;
     setSaving(true);
     try {
       if (editingTask === 'new') {
@@ -241,7 +262,7 @@ export default function ScheduledScreen() {
         );
         if (!mountedRef.current) return;
         if (!res?.task || typeof res.task !== 'object' || typeof res.task.id !== 'string') {
-          setFormError('Could not save task.');
+          if (formGenRef.current === gen) setFormError('Could not save task.');
           return;
         }
         setTasks((prev) => [res.task, ...prev]);
@@ -253,18 +274,22 @@ export default function ScheduledScreen() {
         );
         if (!mountedRef.current) return;
         if (!res?.task || typeof res.task !== 'object' || typeof res.task.id !== 'string') {
-          setFormError('Could not save task.');
+          if (formGenRef.current === gen) setFormError('Could not save task.');
           return;
         }
         setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
       }
-      setConfirmDiscard(false);
-      setEditingTask(null);
+      if (formGenRef.current === gen) {
+        setConfirmDiscard(false);
+        setEditingTask(null);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
-      setFormError(messageOf(err, 'Could not save task.'));
+      if (formGenRef.current === gen) {
+        setFormError(messageOf(err, 'Could not save task.'));
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && formGenRef.current === gen) {
         setSaving(false);
       }
     }
@@ -295,18 +320,18 @@ export default function ScheduledScreen() {
     try {
       const res = await getJson<{ task: ScheduledTask }>(
         `/api/scheduled/${encodeURIComponent(task.id)}/${action}`,
-        `Could not ${action} task`,
+        `Could not ${action} "${task.title}"`,
         { method: 'POST' },
       );
       if (!mountedRef.current) return;
       if (!res?.task || typeof res.task !== 'object' || typeof res.task.id !== 'string') {
-        setActionError(`Could not ${action} task.`);
+        setActionError(`Could not ${action} "${task.title}".`);
         return;
       }
       setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
     } catch (err) {
       if (!mountedRef.current) return;
-      setActionError(messageOf(err, `Could not ${action} task.`));
+      setActionError(messageOf(err, `Could not ${action} "${task.title}".`));
     } finally {
       if (mountedRef.current) {
         removeBusy(task.id);
@@ -314,9 +339,20 @@ export default function ScheduledScreen() {
     }
   };
 
+  const openDelete = (task: ScheduledTask) => {
+    deleteGenRef.current += 1;
+    setDeleteTarget(task);
+  };
+
+  const closeDelete = () => {
+    deleteGenRef.current += 1;
+    setDeleteTarget(null);
+  };
+
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     const id = deleteTarget.id;
+    const gen = deleteGenRef.current;
     addBusy(id);
     setActionError(null);
     try {
@@ -327,11 +363,15 @@ export default function ScheduledScreen() {
       );
       if (!mountedRef.current) return;
       setTasks((prev) => prev.filter((t) => t.id !== id));
-      setDeleteTarget(null);
+      if (deleteGenRef.current === gen) {
+        setDeleteTarget(null);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setActionError(messageOf(err, 'Could not delete task.'));
-      setDeleteTarget(null);
+      if (deleteGenRef.current === gen) {
+        setDeleteTarget(null);
+      }
     } finally {
       if (mountedRef.current) {
         removeBusy(id);
@@ -463,7 +503,7 @@ export default function ScheduledScreen() {
                     disabled={isBusy}
                     aria-label={`Delete ${task.title}`}
                     style={{ color: 'var(--danger-text)' }}
-                    onClick={() => setDeleteTarget(task)}
+                    onClick={() => openDelete(task)}
                   >
                     <Icon path={TRASH_ICON} size={16} />
                     <span>Delete</span>
@@ -500,10 +540,7 @@ export default function ScheduledScreen() {
                     type="button"
                     className="m-pill"
                     style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-text)', fontWeight: 600 }}
-                    onClick={() => {
-                      setConfirmDiscard(false);
-                      setEditingTask(null);
-                    }}
+                    onClick={closeForm}
                   >
                     Discard
                   </button>
@@ -742,9 +779,7 @@ export default function ScheduledScreen() {
       {deleteTarget && (
         <Sheet
           title="Delete task?"
-          onClose={() => {
-            if (!busyIds.has(deleteTarget.id)) setDeleteTarget(null);
-          }}
+          onClose={closeDelete}
         >
           <div className="m-scroll">
             <p style={{ overflowWrap: 'anywhere' }}>
@@ -754,8 +789,7 @@ export default function ScheduledScreen() {
               <button
                 type="button"
                 className="m-pill"
-                disabled={busyIds.has(deleteTarget.id)}
-                onClick={() => setDeleteTarget(null)}
+                onClick={closeDelete}
               >
                 Cancel
               </button>

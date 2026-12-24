@@ -445,7 +445,17 @@ describe('reach.ts', () => {
     );
   });
 
+  async function withKeepAlive(fn) {
+    const keep = setInterval(() => {}, 10);
+    try {
+      return await fn();
+    } finally {
+      clearInterval(keep);
+    }
+  }
+
   function mockAbortableFetch(fallbackName = 'AbortError', missingMessage = 'missing combined signal') {
+    let abortedBySignal = false;
     stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
       const sig = init?.signal;
       if (!sig) {
@@ -453,20 +463,48 @@ describe('reach.ts', () => {
         return;
       }
       if (sig.aborted) {
+        abortedBySignal = true;
         reject(sig.reason ?? new DOMException(fallbackName, fallbackName));
         return;
       }
-      const guard = setTimeout(() => reject(new Error('Expected abort signal to fire')), 2000);
       sig.addEventListener('abort', () => {
-        clearTimeout(guard);
+        abortedBySignal = true;
         reject(sig.reason ?? new DOMException(fallbackName, fallbackName));
       }, { once: true });
     }));
+    return { aborted: () => abortedBySignal };
+  }
+
+  function mockHangingJsonFetch(fallbackName = 'AbortError') {
+    let abortedBySignal = false;
+    stubGlobal('fetch', async (_url, init) => {
+      const sig = init?.signal;
+      return {
+        ok: true,
+        status: 200,
+        json: () => new Promise((_resolve, reject) => {
+          if (!sig) {
+            reject(new Error('missing combined signal'));
+            return;
+          }
+          if (sig.aborted) {
+            abortedBySignal = true;
+            reject(sig.reason ?? new DOMException(fallbackName, fallbackName));
+            return;
+          }
+          sig.addEventListener('abort', () => {
+            abortedBySignal = true;
+            reject(sig.reason ?? new DOMException(fallbackName, fallbackName));
+          }, { once: true });
+        }),
+      };
+    });
+    return { aborted: () => abortedBySignal };
   }
 
   it('aborts in-flight read when caller signal aborts without misclassifying as timeout', async () => {
     const controller = new AbortController();
-    mockAbortableFetch('AbortError');
+    const probe = mockAbortableFetch('AbortError');
 
     const pending = getJson('/api/library/search?q=a', 'Search failed', { signal: controller.signal }, 5000);
     controller.abort(new DOMException('Caller cancelled', 'AbortError'));
@@ -475,16 +513,22 @@ describe('reach.ts', () => {
       pending,
       (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
     );
+    assert.equal(probe.aborted(), true);
   });
 
   it('preserves readMs timeout when caller signal does not abort', async () => {
     const controller = new AbortController();
-    mockAbortableFetch('TimeoutError');
+    const probe = mockAbortableFetch('TimeoutError');
+    const started = performance.now();
 
-    await assert.rejects(
-      getJson('/api/library/search?q=slow', 'Search failed', { signal: controller.signal }, 25),
-      (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
-    );
+    await withKeepAlive(async () => {
+      await assert.rejects(
+        getJson('/api/library/search?q=slow', 'Search failed', { signal: controller.signal }, 25),
+        (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+      );
+    });
+    assert.equal(probe.aborted(), true);
+    assert.ok(performance.now() - started < 1000, 'timeout should fire well under 1s');
     assert.equal(controller.signal.aborted, false);
   });
 
@@ -492,24 +536,99 @@ describe('reach.ts', () => {
     const origAnyDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
     Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
     try {
-      mockAbortableFetch('AbortError', 'missing fallback combined signal');
-
       // Timeout path still fires without aborting caller
       const slowCtrl = new AbortController();
-      await assert.rejects(
-        getJson('/api/library/search?q=slow', 'Search failed', { signal: slowCtrl.signal }, 25),
-        (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
-      );
+      const slowProbe = mockAbortableFetch('AbortError', 'missing fallback combined signal');
+      const started = performance.now();
+      await withKeepAlive(async () => {
+        await assert.rejects(
+          getJson('/api/library/search?q=slow', 'Search failed', { signal: slowCtrl.signal }, 25),
+          (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+        );
+      });
+      assert.equal(slowProbe.aborted(), true);
+      assert.ok(performance.now() - started < 1000, 'fallback timeout should fire well under 1s');
       assert.equal(slowCtrl.signal.aborted, false);
 
       // Caller abort path rejects with abort error, not GatewayProblem
       const cancelCtrl = new AbortController();
+      const cancelProbe = mockAbortableFetch('AbortError', 'missing fallback combined signal');
       const pending = getJson('/api/library/search?q=cancel', 'Search failed', { signal: cancelCtrl.signal }, 5000);
       cancelCtrl.abort(new DOMException('Caller cancelled', 'AbortError'));
       await assert.rejects(
         pending,
         (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
       );
+      assert.equal(cancelProbe.aborted(), true);
+    } finally {
+      if (origAnyDesc) {
+        Object.defineProperty(AbortSignal, 'any', origAnyDesc);
+      } else {
+        delete AbortSignal.any;
+      }
+    }
+  });
+
+  it('handles caller abort and readMs timeout while reading res.json() body', async () => {
+    // Caller abort while body hangs
+    const cancelCtrl = new AbortController();
+    mockHangingJsonFetch('AbortError');
+    const pendingCancel = getJson('/api/library/search?q=body-cancel', 'Search failed', { signal: cancelCtrl.signal }, 5000);
+    await Promise.resolve();
+    cancelCtrl.abort(new DOMException('Body cancelled', 'AbortError'));
+    await assert.rejects(
+      pendingCancel,
+      (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
+    );
+
+    // Timeout while body hangs
+    const slowCtrl = new AbortController();
+    const probe = mockHangingJsonFetch('TimeoutError');
+    const started = performance.now();
+    await withKeepAlive(async () => {
+      await assert.rejects(
+        getJson('/api/library/search?q=body-slow', 'Search failed', { signal: slowCtrl.signal }, 25),
+        (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+      );
+    });
+    assert.equal(probe.aborted(), true);
+    assert.ok(performance.now() - started < 1000, 'body timeout should fire well under 1s');
+    assert.equal(slowCtrl.signal.aborted, false);
+  });
+
+  it('cleans up abort listeners and handles pre-aborted caller signal in AbortController fallback', async () => {
+    const origAnyDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
+    try {
+      // Listener cleanup on normal completion
+      const okCtrl = new AbortController();
+      let added = 0;
+      let removed = 0;
+      const origAdd = okCtrl.signal.addEventListener.bind(okCtrl.signal);
+      const origRemove = okCtrl.signal.removeEventListener.bind(okCtrl.signal);
+      okCtrl.signal.addEventListener = (...args) => {
+        added += 1;
+        return origAdd(...args);
+      };
+      okCtrl.signal.removeEventListener = (...args) => {
+        removed += 1;
+        return origRemove(...args);
+      };
+      stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      const data = await getJson('/api/status', 'Failed', { signal: okCtrl.signal }, 5000);
+      assert.deepEqual(data, { ok: true });
+      assert.equal(added, 1);
+      assert.equal(removed, 1);
+
+      // Pre-aborted caller signal under fallback
+      const preCtrl = new AbortController();
+      preCtrl.abort(new DOMException('Already aborted', 'AbortError'));
+      const preProbe = mockAbortableFetch('AbortError', 'missing fallback combined signal');
+      await assert.rejects(
+        getJson('/api/library/search?q=pre', 'Search failed', { signal: preCtrl.signal }, 5000),
+        (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
+      );
+      assert.equal(preProbe.aborted(), true);
     } finally {
       if (origAnyDesc) {
         Object.defineProperty(AbortSignal, 'any', origAnyDesc);

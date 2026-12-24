@@ -26,6 +26,14 @@ interface ScreenProps {
 
 type ViewTab = 'yours' | 'discover';
 
+const isImageRecord = (v: unknown): v is ImageRecord =>
+  Boolean(
+    v &&
+      typeof v === 'object' &&
+      typeof (v as ImageRecord).id === 'string' &&
+      typeof (v as ImageRecord).svg === 'string',
+  );
+
 export default function ImagesScreen({ itemId }: ScreenProps) {
   const [tab, setTab] = useState<ViewTab>('yours');
   const [images, setImages] = useState<ImageRecord[]>([]);
@@ -52,9 +60,14 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const mountedRef = useRef(true);
   const gallerySeqRef = useRef(0);
   const templatesSeqRef = useRef(0);
+  const createGenRef = useRef(0);
+  const viewerGenRef = useRef(0);
   const selectedIdRef = useRef<string | null>(selectedId);
 
   useEffect(() => {
+    if (selectedIdRef.current !== selectedId) {
+      viewerGenRef.current += 1;
+    }
     selectedIdRef.current = selectedId;
   }, [selectedId]);
 
@@ -66,7 +79,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     try {
       const data = await getJson<ImagesResponse>('/api/images', 'Could not read patterns.');
       if (seq !== gallerySeqRef.current || !mountedRef.current) return;
-      if (!data || !Array.isArray(data.images)) {
+      if (!data || !Array.isArray(data.images) || !data.images.every(isImageRecord)) {
         setError('Could not read patterns.');
         return;
       }
@@ -147,11 +160,36 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const [leftCol, rightCol] = useMemo(() => splitMasonry(images), [images]);
 
   function openCreateWith(nextPrompt = '', nextAspect: ImageAspect = '1:1', nextStyle: ImageStyle = 'minimal') {
+    createGenRef.current += 1;
     setPrompt(nextPrompt);
     setAspect(nextAspect);
     setStyle(nextStyle);
+    setCreateBusy(false);
     setCreateError(null);
     setCreateOpen(true);
+  }
+
+  function closeCreate() {
+    createGenRef.current += 1;
+    setCreateBusy(false);
+    setCreateError(null);
+    setCreateOpen(false);
+  }
+
+  function openViewer(id: string) {
+    viewerGenRef.current += 1;
+    setViewerBusy(false);
+    setViewerError(null);
+    setConfirmDelete(false);
+    setSelectedId(id);
+  }
+
+  function closeViewer() {
+    viewerGenRef.current += 1;
+    setViewerBusy(false);
+    setViewerError(null);
+    setConfirmDelete(false);
+    setSelectedId(null);
   }
 
   async function handleCreate() {
@@ -160,6 +198,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       setCreateError(promptIssue);
       return;
     }
+    const gen = createGenRef.current;
     setCreateBusy(true);
     setCreateError(null);
     try {
@@ -169,19 +208,21 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         postJson({ prompt: prompt.trim(), aspect, style, backend: 'local' }),
       );
       if (!mountedRef.current) return;
-      if (!res?.image || typeof res.image !== 'object') {
-        setCreateError('Could not make pattern.');
+      if (!isImageRecord(res?.image)) {
+        if (createGenRef.current === gen) setCreateError('Could not make pattern.');
         return;
       }
       setImages((prev) => [res.image, ...prev]);
-      setCreateOpen(false);
-      setTab('yours');
-      setSelectedId(res.image.id);
+      if (createGenRef.current === gen) {
+        setCreateOpen(false);
+        setTab('yours');
+        openViewer(res.image.id);
+      }
     } catch (e) {
       if (!mountedRef.current) return;
-      setCreateError(messageOf(e, 'Could not make pattern.'));
+      if (createGenRef.current === gen) setCreateError(messageOf(e, 'Could not make pattern.'));
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && createGenRef.current === gen) {
         setCreateBusy(false);
       }
     }
@@ -195,6 +236,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       return;
     }
     const targetId = selected.id;
+    const gen = viewerGenRef.current;
     setViewerBusy(true);
     setViewerError(null);
     try {
@@ -204,16 +246,18 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         postJson({ prompt: editPrompt.trim(), aspect: editAspect, style: editStyle }),
       );
       if (!mountedRef.current) return;
-      if (!res?.image || typeof res.image !== 'object') {
-        if (selectedIdRef.current === targetId) setViewerError('Could not save edit.');
+      if (!isImageRecord(res?.image)) {
+        if (viewerGenRef.current === gen && selectedIdRef.current === targetId) setViewerError('Could not save edit.');
         return;
       }
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
     } catch (e) {
       if (!mountedRef.current) return;
-      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not save edit.'));
+      if (viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+        setViewerError(messageOf(e, 'Could not save edit.'));
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && viewerGenRef.current === gen && selectedIdRef.current === targetId) {
         setViewerBusy(false);
       }
     }
@@ -222,6 +266,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   async function handleVariations() {
     if (!selected) return;
     const targetId = selected.id;
+    const gen = viewerGenRef.current;
     setViewerBusy(true);
     setViewerError(null);
     try {
@@ -231,19 +276,23 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         postJson({ count: 2 }),
       );
       if (!mountedRef.current) return;
-      if (!res || !Array.isArray(res.variations)) {
-        if (selectedIdRef.current === targetId) setViewerError('Could not make variations.');
+      if (!res || !Array.isArray(res.variations) || !res.variations.every(isImageRecord)) {
+        if (viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+          setViewerError('Could not make variations.');
+        }
         return;
       }
       setImages((prev) => [...res.variations, ...prev]);
-      if (res.variations[0] && selectedIdRef.current === targetId) {
-        setSelectedId(res.variations[0].id);
+      if (res.variations[0] && viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+        openViewer(res.variations[0].id);
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not make variations.'));
+      if (viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+        setViewerError(messageOf(e, 'Could not make variations.'));
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && viewerGenRef.current === gen && selectedIdRef.current === targetId) {
         setViewerBusy(false);
       }
     }
@@ -252,6 +301,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   async function handleRegenerate() {
     if (!selected) return;
     const targetId = selected.id;
+    const gen = viewerGenRef.current;
     setViewerBusy(true);
     setViewerError(null);
     try {
@@ -261,16 +311,20 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         postJson({ prompt: selected.prompt, aspect: selected.aspect, style: selected.style }),
       );
       if (!mountedRef.current) return;
-      if (!res?.image || typeof res.image !== 'object') {
-        if (selectedIdRef.current === targetId) setViewerError('Could not redraw pattern.');
+      if (!isImageRecord(res?.image)) {
+        if (viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+          setViewerError('Could not redraw pattern.');
+        }
         return;
       }
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
     } catch (e) {
       if (!mountedRef.current) return;
-      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not redraw pattern.'));
+      if (viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+        setViewerError(messageOf(e, 'Could not redraw pattern.'));
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && viewerGenRef.current === gen && selectedIdRef.current === targetId) {
         setViewerBusy(false);
       }
     }
@@ -279,6 +333,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   async function handleDelete() {
     if (!selected) return;
     const targetId = selected.id;
+    const gen = viewerGenRef.current;
     setViewerBusy(true);
     setViewerError(null);
     try {
@@ -289,15 +344,16 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       );
       if (!mountedRef.current) return;
       setImages((prev) => prev.filter((img) => img.id !== targetId));
-      if (selectedIdRef.current === targetId) {
-        setSelectedId(null);
-        setConfirmDelete(false);
+      if (viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+        closeViewer();
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      if (selectedIdRef.current === targetId) setViewerError(messageOf(e, 'Could not delete pattern.'));
+      if (viewerGenRef.current === gen && selectedIdRef.current === targetId) {
+        setViewerError(messageOf(e, 'Could not delete pattern.'));
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && viewerGenRef.current === gen && selectedIdRef.current === targetId) {
         setViewerBusy(false);
       }
     }
@@ -307,7 +363,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     <button
       key={img.id}
       type="button"
-      onClick={() => setSelectedId(img.id)}
+      onClick={() => openViewer(img.id)}
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -453,7 +509,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       )}
 
       {createOpen && (
-        <Sheet title="Make a pattern" onClose={() => { if (!createBusy) setCreateOpen(false); }}>
+        <Sheet title="Make a pattern" onClose={closeCreate}>
           <div className="m-scroll" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <div className="m-strip" style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
               <span>{NO_IMAGE_MODEL_NOTE}</span>
@@ -537,7 +593,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       )}
 
       {selected && (
-        <Sheet title="Pattern" onClose={() => { if (!viewerBusy) setSelectedId(null); }}>
+        <Sheet title="Pattern" onClose={closeViewer}>
           <div className="m-scroll" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <img
               src={svgToDataUrl(selected.svg)}
