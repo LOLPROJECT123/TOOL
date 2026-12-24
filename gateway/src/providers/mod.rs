@@ -5,6 +5,8 @@ pub mod net;
 pub mod prefix;
 pub mod replay;
 #[cfg(test)]
+mod known_value_tests;
+#[cfg(test)]
 pub(crate) mod limits_tests;
 #[cfg(test)]
 mod prefix_tests;
@@ -842,6 +844,7 @@ pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<
 /// secret redaction on the actual payload. Returns a redacted request clone.
 fn egress_gate(req: &GenerationRequest) -> Result<GenerationRequest> {
     let mut out = req.clone();
+    let known = crate::sandbox::secret_values();
     for m in &mut out.messages {
         if crate::egress::contains_canary(&m.content) {
             return Err(anyhow!(
@@ -849,8 +852,8 @@ fn egress_gate(req: &GenerationRequest) -> Result<GenerationRequest> {
                 req.provider
             ));
         }
-        let (redacted, _) = crate::egress::redact_secrets_and_pii(&m.content);
-        m.content = redacted;
+        // Known values as well as the shapes.
+        m.content = crate::sandbox::redact_known(&m.content, &known);
     }
     Ok(out)
 }

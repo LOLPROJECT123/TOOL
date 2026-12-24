@@ -103,8 +103,9 @@ fn for_each_string<'a>(v: &'a Value, f: &mut dyn FnMut(&'a str) -> bool) -> bool
 /// unchanged: no canary, nothing the secret/PII redactor would rewrite.
 /// Signed blocks cannot be edited, so "unclean" means "drop", never "fix".
 pub fn native_is_clean(native: &Value) -> bool {
+    let known = crate::sandbox::secret_values();
     for_each_string(native, &mut |s| {
-        !crate::egress::contains_canary(s) && crate::egress::redact_secrets_and_pii(s).0 == s
+        !crate::egress::contains_canary(s) && crate::sandbox::redact_known(s, &known) == s
     })
 }
 
