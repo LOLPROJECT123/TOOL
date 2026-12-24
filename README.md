@@ -76,6 +76,16 @@ Not included in this archive (the AppImage/.deb/APK binaries were omitted to kee
 
 ---
 
+## Phone Layout, Usage Meter & Side Questions
+
+- **Phone layout ([docs/mobile-shell.md](docs/mobile-shell.md)):** Tabs (`Home`, `Agent`, `Images`) and tiles under `More` (`Temporary chat`, `Library`, `Projects`, `Artifacts`, `Plugins`, `Voice`, `Settings`, `Device & OS`). Honest limits: the Images tab makes local geometric patterns only (no image model yet), agents cannot be started from the phone, Watch Later is kept on this phone only and is not encrypted, and remote chat from a real phone is not wired yet. Native OS integration contracts live in [mobile-shell/README.md](mobile-shell/README.md) (not wired yet; no iOS target in this repo).
+- **Temporary chat ([docs/temporary-chat.md](docs/temporary-chat.md)):** In-memory only (`POST /api/temp-chat/reply`). The messages are kept only in the open page and are gone when you close or leave it. Spending and usage figures and one audit line are kept, without chat text. If you pick a cloud model, its provider receives the messages and may keep them.
+- **Usage meter API ([docs/usage-meter.md](docs/usage-meter.md)) & provider balances ([docs/provider-balances.md](docs/provider-balances.md)):** Owner-only gateway routes (`GET /api/usage-meter`, `GET /api/usage-meter/history`, `PUT/DELETE /api/usage-meter/balance/<provider>`) with `exact` / `estimated` / `unknown` certainty labels — unknown values are never shown as `0`. The composer meter UI is not merged yet.
+- **Slash commands & `/btw` side questions ([docs/commands.md](docs/commands.md)):** Context-aware side questions (`gateway/src/btw/`, `web/src/components/BtwPanel.tsx`) with citations and a local-model default. Side questions are stored with the chat on the computer (read-only against main chat history).
+- **Onboarding, Desktop Parity Hub, and Accessibility/i18n (on `main`, pending wiring):** Reusable `FirstLaunchFlow`, `EmptyStateCard`, and `ErrorStateCard` live in `web/src/components/onboarding/`; Desktop Parity Hub components live in `web/src/components/desktop-parity/`; and accessibility & i18n helpers live in `web/src/i18n/` ([docs/accessibility-i18n.md](docs/accessibility-i18n.md)). All are pending wiring into `App.tsx`.
+
+---
+
 ## Running the Automated Test Suite
 
 ```bash
