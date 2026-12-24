@@ -123,6 +123,15 @@ test('where main shows text after a block, so do we', () => {
   }
 });
 
+test('a shorter fence does not end a longer block that never closes', () => {
+  for (const inner of [[F], [`${F}bash`, 'x', F], [`ls ${F}`]]) {
+    const source = lines(`${F}\`md`, ...inner, 'After', '');
+    assert.deepEqual(splitMarkdownFences(source), [
+      { type: 'code', lang: 'md', body: [...inner, 'After'].join('\n'), unclosed: true },
+    ]);
+  }
+});
+
 test('only a whole block with something in it can be copied', () => {
   const [stray] = codeOf(lines('rm -rf build', F, WARNING, ''));
   assert.ok(stray.body.includes(WARNING));
