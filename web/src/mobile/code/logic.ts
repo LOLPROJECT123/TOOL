@@ -169,6 +169,26 @@ export function isCurrentRequest(
   return activeId === expectedId && activeGen === expectedGen;
 }
 
+/** Failures that stay on the page, one per worktree and action. */
+export type Failures = Record<string, string>;
+
+export function withFailure(failures: Failures, key: string, text: string): Failures {
+  return { ...failures, [key]: text };
+}
+
+export function withoutFailure(failures: Failures, key: string): Failures {
+  if (!(key in failures)) return failures;
+  const next = { ...failures };
+  delete next[key];
+  return next;
+}
+
+/** The name a Create request is busy under: what the gateway will be asked to make. */
+export function createPendingName(input: string): string {
+  const check = validateWorktreeTaskId(input);
+  return check.ok ? check.value : '';
+}
+
 /** Format the user-facing banner message after deleting a worktree. */
 export function formatDeleteResultMessage(taskId: string, force: boolean, notice?: string): string {
   const trimmedNotice = typeof notice === 'string' ? notice.trim() : '';

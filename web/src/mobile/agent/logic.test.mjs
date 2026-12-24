@@ -12,8 +12,14 @@ import {
   formatSandboxTierName,
   hasStoppingBgJob,
   isBgJobStoppable,
-  isRequestCurrent,
   isVisibleAgent,
+  makePollGate,
+  stopFailureText,
+  settleStopFailures,
+  awaitsList,
+  afterFailedBgRead,
+  withFailure,
+  withoutFailure,
   normalizeAdapters,
   normalizeBgJobs,
   normalizeInboxSummary,
@@ -189,9 +195,83 @@ describe('normalizeBgJobs and stop handling', () => {
     assert.equal(formatExitCode('running', null), null);
   });
 
-  it('ignores stale responses after sheet close', () => {
-    assert.equal(isRequestCurrent(2, 2), true);
-    assert.equal(isRequestCurrent(3, 2), false);
+  it('skips a poll while the previous read is still waiting', async () => {
+    let started = 0;
+    const releases = [];
+    const gate = makePollGate();
+    const load = () => {
+      started += 1;
+      return new Promise((resolve) => releases.push(resolve));
+    };
+    const first = gate.poll(load);
+    const skipped = gate.poll(load);
+    assert.equal(started, 1);
+    releases.shift()();
+    await Promise.all([first, skipped]);
+    const second = gate.poll(load);
+    assert.equal(started, 2);
+    releases.shift()();
+    await second;
+  });
+
+  it('still reads on request, and polls again after a failed read', async () => {
+    let started = 0;
+    let fail = true;
+    const gate = makePollGate();
+    const load = async () => {
+      started += 1;
+      if (fail) throw new Error('no');
+    };
+    await assert.rejects(gate.run(load));
+    fail = false;
+    await gate.poll(load);
+    assert.equal(started, 2);
+  });
+
+  const lost = { argv: ['npm', 'run', 'dev'], message: 'Nope.', stillRunning: false };
+
+  it('keeps one failure from replacing another', () => {
+    const two = withFailure(withFailure({}, 'a', lost), 'b', lost);
+    assert.deepEqual(Object.keys(two), ['a', 'b']);
+    assert.deepEqual(Object.keys(withoutFailure(two, 'b')), ['a']);
+  });
+
+  it('claims no more than is known about a failed stop', () => {
+    assert.equal(stopFailureText(lost), 'Could not confirm that npm run dev stopped: Nope.');
+    assert.equal(stopFailureText({ ...lost, stillRunning: true }), 'Could not stop npm run dev: Nope.');
+  });
+
+  it('settles a failed stop from the list read afterwards', () => {
+    const failures = { a: lost, b: lost };
+    const job = (id, state) => ({ id, state, argv: [] });
+    for (const state of ['stopped', 'exited', 'timed_out', 'failed']) {
+      const out = settleStopFailures(failures, [job('a', state)]);
+      assert.deepEqual(Object.keys(out.failures), ['b']);
+      assert.deepEqual(out.ended.map((j) => j.id), ['a']);
+    }
+    assert.equal(settleStopFailures(failures, [job('a', 'running')]).failures.a.stillRunning, true);
+    for (const state of ['stopping', 'starting']) {
+      const out = settleStopFailures(failures, [job('a', state), job('b', state)]);
+      assert.equal(out.failures, failures);
+      assert.equal(awaitsList(out.failures.a), true);
+    }
+  });
+
+  it('keeps the words but stops asking when a list can no longer tell', () => {
+    for (const commands of [[], [{ id: 'a', state: 'unknown', argv: [] }]]) {
+      const { failures } = settleStopFailures({ a: lost }, commands);
+      assert.equal(stopFailureText(failures.a), stopFailureText(lost));
+      assert.equal(awaitsList(failures.a), false);
+    }
+    assert.equal(awaitsList({ ...lost, stillRunning: true }), false);
+    assert.equal(awaitsList(lost), true);
+  });
+
+  it('keeps the last list, marked old, when a read fails', () => {
+    const data = { commands: [], note: null };
+    const old = afterFailedBgRead({ kind: 'ready', data }, 'Gone.');
+    assert.deepEqual(old, { kind: 'ready', data, oldBecause: 'Gone.' });
+    assert.deepEqual(afterFailedBgRead({ kind: 'loading' }, 'Gone.'), { kind: 'error', message: 'Gone.' });
   });
 });
 
