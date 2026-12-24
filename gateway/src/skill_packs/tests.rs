@@ -1265,7 +1265,8 @@ fn an_answer_must_be_the_one_asked_for() {
     let info = |text: String| read_answer(&mut std::io::Cursor::new(text.into_bytes()), &id, &Want::Info);
     assert!(matches!(info(format!("{id} missing\n")), Ok(Answer::Info(None))));
     assert!(matches!(info(format!("{id} blob 7\n")), Ok(Answer::Info(Some((k, 7)))) if k == "blob"));
-    assert!(info(format!("{other} blob 7\n")).is_err());
+    // Another id: nothing is known about the one asked for.
+    assert!(matches!(info(format!("{other} blob 7\n")), Ok(Answer::Info(None))));
 }
 
 fn cat_file(repo: &Repo, args: &[&str]) -> super::source::Batch {
@@ -1309,6 +1310,91 @@ fn a_git_that_does_not_answer_is_ended_at_the_deadline() {
     assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
     drop(git);
     assert_eq!(super::source::probe::take(&repo.path).ended, 1);
+}
+
+/// git reads the first 40 characters of a longer commit id as a short id.
+#[tokio::test]
+async fn a_shortened_sha256_commit_id_is_not_a_commit() {
+    let e = env();
+    let path = e.dir.path().join("workspace").join("long");
+    std::fs::create_dir_all(&path).unwrap();
+    let made = Command::new("git").arg("-C").arg(&path).args(["init", "-q", "--object-format=sha256"]).output().unwrap();
+    assert!(
+        made.status.success(),
+        "this test needs a git that can create SHA-256 repositories: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let repo = Repo { path };
+    let commit = repo.commit(&[("skill/SKILL.md", &skill_md("long", "Steps.")), ("LICENSE", MIT)]);
+    assert_eq!(commit.len(), 64);
+    super::source::probe::take(&repo.path);
+    assert_eq!(
+        refused(&e, "long", &commit[..40], "skill").await,
+        "Pin an exact commit: that id is not a commit in this repository."
+    );
+    processes(&repo);
+    import_ok(&e, "long", &commit, "skill").await;
+}
+
+fn reader(repo: &Repo) -> super::source::Git {
+    super::source::Git::new(&repo.path, std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("{}", e.message()))
+}
+
+#[test]
+fn a_git_that_gave_a_wrong_answer_is_not_asked_again() {
+    use super::source::{Answer, Want};
+    let e = env();
+    let repo = Repo::new(&e, "failed");
+    let blob = repo.blob(b"abc");
+    let git = reader(&repo);
+    let ask = |size| git.ask(&git.content, "--batch", &blob, Want::Content { kind: "blob".into(), size });
+    // The wrong size: the answer's bytes are left unread.
+    assert!(ask(2).is_err());
+    assert!(matches!(ask(3), Ok(Answer::Content(b)) if b == b"abc"));
+}
+
+#[test]
+fn only_a_full_id_is_put_to_git() {
+    use super::source::Want;
+    let e = env();
+    let (repo, commit) = good_repo(&e, "full", "Steps.");
+    let git = reader(&repo);
+    for name in ["HEAD", &commit[..12], ""] {
+        assert!(git.ask(&git.check, "--batch-check", name, Want::Info).is_err(), "{name:?}");
+    }
+    assert!(git.check.lock().unwrap().is_none(), "git was started");
+}
+
+#[test]
+fn closing_its_input_ends_git() {
+    use super::source::Want;
+    let e = env();
+    let repo = Repo::new(&e, "closed");
+    let blob = repo.blob(b"abc");
+    super::source::probe::take(&repo.path);
+    let mut git = cat_file(&repo, &["--batch-check"]).counted(&repo.path);
+    assert!(git.ask(&blob, Want::Info, later(60)).is_ok());
+    drop(git);
+    let seen = super::source::probe::take(&repo.path);
+    assert_eq!((seen.ended, seen.by_itself), (1, 1), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_commit_or_folder_over_one_mebibyte_is_refused() {
+    let e = env();
+    let repo = Repo::new(&e, "large");
+    let md = repo.blob(skill_md("large", "Steps.").as_bytes());
+    let skill = mktree(&repo, &[("100644", "blob", &md, "SKILL.md".into())]);
+    let root = mktree(&repo, &[("040000", "tree", &skill, "s".into())]);
+    let message = "a line of a long message\n".repeat(50_000);
+    let commit = git_in(&repo.path, &["commit-tree", &root, "-F", "-"], message.as_bytes());
+    assert_eq!(refused(&e, "large", &commit, "s").await, "The commit is larger than 1 MiB.");
+
+    let entries: Vec<_> = (0..6000).map(|i| ("100644", "blob", md.as_str(), format!("{i:0>180}"))).collect();
+    let root = mktree(&repo, &[("040000", "tree", &mktree(&repo, &entries), "s".into())]);
+    let commit = commit_of(&repo, &root);
+    assert_eq!(refused(&e, "large", &commit, "s").await, "A folder in this commit is larger than 1 MiB.");
+    assert_eq!(stored_versions(&e).await, 0);
 }
 
 fn loose_object(repo: &Repo, oid: &str) -> PathBuf {

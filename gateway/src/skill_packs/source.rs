@@ -141,22 +141,22 @@ pub fn is_license_like(name: &str) -> bool {
 
 /// The repository's hardened git command, built once, then copied for each
 /// call, with one deadline over all of them.
-struct Git {
+pub(super) struct Git {
     program: OsString,
     args: Vec<OsString>,
     envs: Vec<(OsString, Option<OsString>)>,
     dir: Option<PathBuf>,
     deadline: Instant,
     /// `cat-file --batch-check`, started at the first question.
-    check: Mutex<Option<Batch>>,
+    pub(super) check: Mutex<Option<Batch>>,
     /// `cat-file --batch`, started at the first object read.
-    content: Mutex<Option<Batch>>,
+    pub(super) content: Mutex<Option<Batch>>,
     #[cfg(test)]
     repo: PathBuf,
 }
 
 impl Git {
-    fn new(repo: &Path, budget: Duration) -> Result<Git, Refusal> {
+    pub(super) fn new(repo: &Path, budget: Duration) -> Result<Git, Refusal> {
         let deadline = Instant::now() + budget;
         let base = hardened_git(&GitAt::repo(repo)).map_err(|e| bad(e.to_string()))?;
         Ok(Git {
@@ -266,7 +266,7 @@ impl Git {
     /// Ask the long-running `git cat-file` in `slot` about one object,
     /// starting it at the first question. It is ended after any failure, so an
     /// answer is never read as the answer to a later question.
-    fn ask(&self, slot: &Mutex<Option<Batch>>, mode: &str, oid: &str, want: Want) -> Result<Answer, Refusal> {
+    pub(super) fn ask(&self, slot: &Mutex<Option<Batch>>, mode: &str, oid: &str, want: Want) -> Result<Answer, Refusal> {
         // Only a full id goes to git: anything else could name something else.
         if !is_commit_id(oid) {
             return Err(bad(MISMATCH));
@@ -394,7 +394,12 @@ pub(super) fn read_answer(from: &mut impl BufRead, oid: &str, want: &Want) -> Re
     let line = String::from_utf8_lossy(&line);
     let mut words = line.trim_end_matches('\r').split(' ');
     if words.next() != Some(oid) {
-        return Err(bad(MISMATCH));
+        // git answers about another object when it reads the id as the short
+        // form of a longer one, so for type and size there is no such object.
+        return match want {
+            Want::Info => Ok(Answer::Info(None)),
+            Want::Content { .. } => Err(bad(MISMATCH)),
+        };
     }
     let header = match (words.next(), words.next(), words.next()) {
         (Some("missing"), None, None) => None,
@@ -503,11 +508,16 @@ impl Drop for Batch {
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(2));
         }
+        #[cfg(test)]
+        let by_itself = matches!(self.child.try_wait(), Ok(Some(status)) if status.success());
         let _ = self.child.kill();
         let _ended = self.child.wait().is_ok();
         #[cfg(test)]
         if let Some(repo) = self.repo.as_ref().filter(|_| _ended) {
-            probe::update(repo, |s| s.ended += 1);
+            probe::update(repo, |s| {
+                s.ended += 1;
+                s.by_itself += usize::from(by_itself);
+            });
         }
     }
 }
@@ -526,6 +536,8 @@ pub(super) mod probe {
         /// `git cat-file` processes started, and those waited for.
         pub batches: usize,
         pub ended: usize,
+        /// Those that had ended on their own before anything was killed.
+        pub by_itself: usize,
     }
 
     static SEEN: LazyLock<Mutex<HashMap<PathBuf, Stats>>> = LazyLock::new(Default::default);
