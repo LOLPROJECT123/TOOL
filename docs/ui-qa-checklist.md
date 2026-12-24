@@ -165,7 +165,7 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 - [ ] *Not wired yet:* the full desktop layout (`web/src/App.tsx`) still uses the existing `.context-meter` bar and does not mount `UsageMeterStrip` yet.
 
 ### 13. Context Tuck Chip (`web/src/components/ContextTuckChip.tsx`)
-- [ ] Rendered inline in desktop chat threads (`web/src/App.tsx`) when earlier messages are tucked away by `/compact` or automatic compaction.
+- [ ] Rendered inline in desktop (`web/src/App.tsx`) and mobile (`web/src/mobile/home/Messages.tsx`) chat threads when earlier messages are tucked away by `/compact` or automatic compaction.
 - [ ] **Show them** / **Hide them** opens stored originals after hash verification (showing `✓ verified` or `not verified`); **Put back** restores the snapshot without mutating data on error.
 - [ ] Displays message range, before/after token counts, bytes kept on this computer, and the **Short version** summary note.
 - [ ] *Backend only for settings:* automatic compaction routes live on the gateway (see [auto-compact.md](auto-compact.md)), while dedicated auto-compact settings controls are not wired into the UI yet.
