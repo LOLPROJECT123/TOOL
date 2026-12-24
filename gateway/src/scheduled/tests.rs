@@ -1,12 +1,22 @@
 use super::*;
 use crate::db::Database;
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, TimeZone, Utc};
 use tempfile::TempDir;
 
 fn temp_db() -> (TempDir, Database) {
     let dir = TempDir::new().unwrap();
     let db = Database::open(&dir.path().join("test.db")).unwrap();
     (dir, db)
+}
+
+/// Noon (UTC) in `days` days: one-time dates have to be in the future.
+fn noon_in(days: i64) -> DateTime<Utc> {
+    (Utc::now() + Duration::days(days)).date_naive().and_hms_opt(12, 0, 0).unwrap().and_utc()
+}
+
+/// As the page sends it, such as `2027-02-01T12:00:00Z`.
+fn sent(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 #[test]
@@ -78,7 +88,7 @@ fn lifecycle_crud_pause_resume_and_delete() {
             title: "Morning digest".into(),
             prompt: "Summarize open PRs".into(),
             schedule_kind: ScheduleKind::OneTime,
-            run_at: Some("2027-01-01T09:00:00Z".into()),
+            run_at: Some(sent(noon_in(10))),
             interval: None,
             cron_expr: None,
             event_trigger: None,
@@ -219,13 +229,14 @@ fn history_records_and_redacts_secrets() {
 #[test]
 fn one_time_task_clears_next_run_after_running() {
     let (_dir, db) = temp_db();
+    let first = noon_in(30);
     let task = create_task(
         &db,
         TaskInput {
             title: "One shot".into(),
             prompt: "Run once".into(),
             schedule_kind: ScheduleKind::OneTime,
-            run_at: Some("2027-02-01T12:00:00Z".into()),
+            run_at: Some(sent(first)),
             interval: None,
             cron_expr: None,
             event_trigger: None,
@@ -239,8 +250,8 @@ fn one_time_task_clears_next_run_after_running() {
         &db,
         &task.id,
         RunStatus::Succeeded,
-        "2027-02-01T12:00:01Z",
-        Some("2027-02-01T12:00:03Z"),
+        &sent(first + Duration::seconds(1)),
+        Some(sent(first + Duration::seconds(3)).as_str()),
         "Done",
     )
     .unwrap();
@@ -274,6 +285,7 @@ fn no_artificial_task_count_cap() {
 #[test]
 fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
     let (_dir, db) = temp_db();
+    let (first, second, third) = (noon_in(30), noon_in(60), noon_in(90));
 
     // 1. One-time task that already ran -> reschedule to a new run_at.
     let one_time = create_task(
@@ -282,7 +294,7 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
             title: "One shot".into(),
             prompt: "Run once".into(),
             schedule_kind: ScheduleKind::OneTime,
-            run_at: Some("2027-02-01T12:00:00Z".into()),
+            run_at: Some(sent(first)),
             interval: None,
             cron_expr: None,
             event_trigger: None,
@@ -294,8 +306,8 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
         &db,
         &one_time.id,
         RunStatus::Succeeded,
-        "2027-02-01T12:00:01Z",
-        Some("2027-02-01T12:00:02Z"),
+        &sent(first + Duration::seconds(1)),
+        Some(sent(first + Duration::seconds(2)).as_str()),
         "Initial run",
     )
     .unwrap();
@@ -309,7 +321,7 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
             title: "One shot renamed".into(),
             prompt: "Run once".into(),
             schedule_kind: ScheduleKind::OneTime,
-            run_at: Some("2027-02-01T12:00:00Z".into()),
+            run_at: Some(sent(first)),
             interval: None,
             cron_expr: None,
             event_trigger: None,
@@ -328,7 +340,7 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
             title: "One shot rescheduled".into(),
             prompt: "Run again".into(),
             schedule_kind: ScheduleKind::OneTime,
-            run_at: Some("2027-03-01T12:00:00Z".into()),
+            run_at: Some(sent(second)),
             interval: None,
             cron_expr: None,
             event_trigger: None,
@@ -337,7 +349,7 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
     )
     .unwrap();
     assert!(rescheduled.last_run_at.is_none());
-    assert_eq!(rescheduled.next_run_at.as_deref(), Some("2027-03-01T12:00:00+00:00"));
+    assert_eq!(rescheduled.next_run_at, Some(second.to_rfc3339()));
 
     // 2. Recurring task that already ran -> convert to OneTime.
     let recurring = create_task(
@@ -372,7 +384,7 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
             title: "Now one-time".into(),
             prompt: "Check once".into(),
             schedule_kind: ScheduleKind::OneTime,
-            run_at: Some("2027-04-01T10:00:00Z".into()),
+            run_at: Some(sent(third)),
             interval: None,
             cron_expr: None,
             event_trigger: None,
@@ -381,7 +393,7 @@ fn rescheduling_or_converting_to_one_time_clears_last_run_at() {
     )
     .unwrap();
     assert!(converted.last_run_at.is_none());
-    assert_eq!(converted.next_run_at.as_deref(), Some("2027-04-01T10:00:00+00:00"));
+    assert_eq!(converted.next_run_at, Some(third.to_rfc3339()));
 }
 
 #[test]
@@ -427,7 +439,7 @@ fn rejects_impossible_cron_date_and_past_one_time_dates() {
             title: "Future".into(),
             prompt: "Check".into(),
             schedule_kind: ScheduleKind::OneTime,
-            run_at: Some("2030-01-01T00:00:00Z".into()),
+            run_at: Some(sent(noon_in(30))),
             interval: None,
             cron_expr: None,
             event_trigger: None,
