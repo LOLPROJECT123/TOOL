@@ -46,7 +46,9 @@ pub enum SpendError {
     /// `local_label_host`: set when a local-engine label (ollama, …) points at
     /// a host that is not recognised as local, so it counted as paid. Holds
     /// the host only (never a path or credentials), or `None` if unparseable.
-    NoPrice { provider: String, model: String, local_label_host: Option<Option<String>> },
+    /// `in_the_way`: a longer row that begins the name, and the shorter row it
+    /// keeps from pricing it.
+    NoPrice { provider: String, model: String, local_label_host: Option<Option<String>>, in_the_way: Option<(String, String)> },
     PriceExpired { provider: String, model: String, expired_on: String },
     BadEstimate { detail: String },
     Db(String),
@@ -54,6 +56,19 @@ pub enum SpendError {
 
 /// How to add a missing price row. Settings only lists the rows.
 const ADD_A_PRICE: &str = "To add a price row, send it to PUT /api/spend/prices (Settings only lists the rows). A row for several versions of a model has match_kind \"prefix\" and a model_pattern that ends in \"-\". Such a row does not cover the name without the \"-\", which needs its own row.";
+
+/// A sentence naming the row that stops a shorter one from pricing a name.
+fn row_in_the_way(rows: &Option<(String, String)>) -> String {
+    let short = |p: &str| p.chars().take(100).collect::<String>();
+    match rows {
+        Some((longer, shorter)) => format!(
+            " The name begins with the price row '{}', so the shorter row '{}' does not price it.",
+            short(longer),
+            short(shorter)
+        ),
+        None => String::new(),
+    }
+}
 
 impl std::fmt::Display for SpendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -81,19 +96,20 @@ impl std::fmt::Display for SpendError {
             SpendError::StepCap { steps, max } => {
                 write!(f, "This run already made {} of its {} model calls. Start a new run.", steps, max)
             }
-            SpendError::NoPrice { provider, model, local_label_host: Some(host) } => write!(
+            SpendError::NoPrice { provider, model, local_label_host: Some(host), in_the_way } => write!(
                 f,
-                "'{}' is a local engine, but its address {} is not recognised as this computer or your local network, so it counts as a paid service. No price is on file for {} / {}, so nothing was sent. Plain names like 'ollama', 'host.docker.internal' or Tailscale names are not recognised; use localhost, a .local name, or the machine's IP address on your network. {}",
+                "'{}' is a local engine, but its address {} is not recognised as this computer or your local network, so it counts as a paid service. No price is on file for {} / {}, so nothing was sent. Plain names like 'ollama', 'host.docker.internal' or Tailscale names are not recognised; use localhost, a .local name, or the machine's IP address on your network.{} {}",
                 provider,
                 host.as_deref().map(|h| format!("'{}'", h)).unwrap_or_else(|| "(not shown)".into()),
                 provider,
                 model,
+                row_in_the_way(in_the_way),
                 ADD_A_PRICE
             ),
-            SpendError::NoPrice { provider, model, local_label_host: None } => write!(
+            SpendError::NoPrice { provider, model, local_label_host: None, in_the_way } => write!(
                 f,
-                "No price is on file for {} / {}, so the cost cannot be capped and nothing was sent. {} Or use a local model.",
-                provider, model, ADD_A_PRICE
+                "No price is on file for {} / {}, so the cost cannot be capped and nothing was sent.{} {} Or use a local model.",
+                provider, model, row_in_the_way(in_the_way), ADD_A_PRICE
             ),
             SpendError::PriceExpired { provider, model, expired_on } => write!(
                 f,
@@ -368,13 +384,13 @@ pub(crate) fn reserve_ask(
                 Some(cap) => {
                     let price = match prices::lookup(conn, ask.provider, ask.model, now)? {
                         Ok(p) => p,
-                        Err(SpendError::NoPrice { provider, model, .. }) if crate::providers::is_local_engine(ask.provider) => {
+                        Err(SpendError::NoPrice { provider, model, in_the_way, .. }) if crate::providers::is_local_engine(ask.provider) => {
                             // Host only: never the path or credentials.
                             let host = ask
                                 .endpoint
                                 .and_then(|e| crate::providers::parse_endpoint(e).ok())
                                 .and_then(|u| u.host_str().map(str::to_string));
-                            return Ok(Err(SpendError::NoPrice { provider, model, local_label_host: Some(host) }));
+                            return Ok(Err(SpendError::NoPrice { provider, model, local_label_host: Some(host), in_the_way }));
                         }
                         Err(e) => return Ok(Err(e)),
                     };
@@ -586,7 +602,7 @@ impl Permit {
         let dated = dated_form(&name, &asked) || dated_form(&asked, &name);
         let row = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())).ok().and_then(Result::ok);
         let Some(row) = row else {
-            // No price for the answering name. If a row's pattern begins it, it
+            // No price for the answering name. If a row's name begins it, it
             // is another version of something priced: the dearer of that row
             // and the reserved one, unconfirmed. Otherwise the reserved row.
             if dated {
@@ -594,6 +610,12 @@ impl Permit {
             }
             let held = self.price.as_ref()?;
             let begun = db.with_conn(|c| Ok(prices::begun_by(c, &self.provider, answered)?)).ok().flatten();
+            // Only a date or a number after the reserved row's own name, and no
+            // longer row begins it: that row's model.
+            let longer = begun.as_ref().is_some_and(|b| b.model_pattern.len() > held.model_pattern.len());
+            if !longer && names_model(answered, &held.model_pattern) {
+                return None;
+            }
             let another = name.starts_with(&held.model_pattern) && !prices::covers(&held.model_pattern, answered);
             if begun.is_none() && !another {
                 return None;

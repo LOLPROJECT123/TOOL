@@ -68,6 +68,10 @@ struct Slot {
     sender: Option<u64>,
     /// Who last asked for something to be sent.
     principal: Option<Principal>,
+    /// How often Stop was pressed.
+    stops: u64,
+    /// A send held itself back for a Stop that has not answered yet.
+    held_back: bool,
 }
 
 type Key = (PathBuf, String);
@@ -81,9 +85,27 @@ fn key(state: &AppState, session_id: &str) -> Key {
     (state.config.db_path.clone(), session_id.to_string())
 }
 
-async fn lock(state: &AppState, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn lock(state: &AppState, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let gate = slots().entry(key(state, session_id)).or_default().gate.clone();
     gate.lock_owned().await
+}
+
+/// Noted by a send before it prepares a message, for `hold_back`.
+pub(crate) fn stops(state: &AppState, session_id: &str) -> u64 {
+    let mut all = slots();
+    let slot = all.entry(key(state, session_id)).or_default();
+    slot.held_back = false;
+    slot.stops
+}
+
+/// Whether Stop was pressed since `seen`. The send then keeps the message and
+/// sends nothing to the model, and Stop answers that it stopped something.
+pub(crate) fn hold_back(state: &AppState, session_id: &str, seen: u64) -> bool {
+    let mut all = slots();
+    let slot = all.entry(key(state, session_id)).or_default();
+    let stopped = slot.stops != seen;
+    slot.held_back |= stopped;
+    stopped
 }
 
 fn has_sender(state: &AppState, session_id: &str) -> bool {
@@ -447,6 +469,8 @@ fn cancel_keeping_partial(state: &AppState, session_id: &str) -> (CancelOutcome,
 
 /// The Stop button: pause the queue, then stop the reply.
 pub async fn stop(state: &AppState, session_id: &str) -> (CancelOutcome, bool) {
+    // Noted before waiting: a send that holds the lock must see it.
+    slots().entry(key(state, session_id)).or_default().stops += 1;
     let _gate = lock(state, session_id).await;
     let paused = settle(state, session_id).and_then(|()| {
         if store::pending(&state.db, session_id)?.is_empty() {
@@ -460,7 +484,12 @@ pub async fn stop(state: &AppState, session_id: &str) -> (CancelOutcome, bool) {
             s.sender = None;
         }
     }
-    cancel_keeping_partial(state, session_id)
+    let (outcome, saved) = cancel_keeping_partial(state, session_id);
+    let held = slots().get_mut(&key(state, session_id)).is_some_and(|s| std::mem::take(&mut s.held_back));
+    match outcome {
+        CancelOutcome::NotRunning if held => (CancelOutcome::Cancelled, saved),
+        outcome => (outcome, saved),
+    }
 }
 
 // ---- routes: owner only ----
