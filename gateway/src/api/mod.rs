@@ -4006,6 +4006,10 @@ struct ClassifyActionReq {
     action: String,
 }
 
+/// Why an owner task was made from an action. Fixed words: the task is listed
+/// and shown on the phone, so none of the action is repeated.
+const OWNER_STEP_REASON: &str = "Optimus guardrail paused an action that seems to hold a password, PIN, one-time code, key or token, card detail, social security number or captcha. It never types these.";
+
 async fn classify_action_handler(
     State(state): State<AppState>,
     Json(req): Json<ClassifyActionReq>,
@@ -4016,7 +4020,7 @@ async fn classify_action_handler(
         let task = crate::harness_engine::OwnerTask {
             id: Uuid::new_v4().to_string(),
             title: "Human-only sensitive step required".into(),
-            reason: format!("Optimus guardrail paused '{}': never types passwords/2FA/cards", req.action),
+            reason: OWNER_STEP_REASON.into(),
             status: "waiting_for_owner".into(),
             created_at: Utc::now().to_rfc3339(),
         };
@@ -4217,7 +4221,7 @@ struct SendBotMessageReq {
 }
 
 /// What is said instead of a message that the owner-only word list matches. Fixed words: none of the message is repeated.
-const HELD_BACK: &str = "A message was held back because it seems to contain a password, one-time code, card detail, social security number or captcha. It was not saved or sent to a model.";
+const HELD_BACK: &str = "A message was held back because it seems to contain a password, PIN, one-time code, key or token, card detail, social security number or captcha. It was not saved or sent to a model.";
 const HELD_BACK_NEXT: &str = "Take it out and send again.";
 const PAUSED: &str = "I stopped before doing anything.";
 

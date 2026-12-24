@@ -289,7 +289,7 @@ fn backfill_redacts_copies_leaves_legacy_rows_untouched_and_is_idempotent() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("harness.db");
     // Legitimate text that the redactor over-matches: a shell variable
-    // reference, an icon name and a local dev password.
+    // reference and a local dev password. The icon name beside them stays.
     let over = format!(
         "legacyovermatch Bearer $OPENROUTER_API_KEY icon sk-circle-fading-dot DB_PASSWORD={REGISTERED}"
     );
@@ -357,7 +357,7 @@ fn backfill_redacts_copies_leaves_legacy_rows_untouched_and_is_idempotent() {
     );
     // Over-redaction lands only in the copy; the original above keeps it.
     let p3_copy = one("SELECT content FROM memory_items WHERE source_id = 'p3'");
-    assert!(!p3_copy.contains("sk-circle-fading-dot"), "{p3_copy}");
+    assert!(p3_copy.contains("sk-circle-fading-dot"), "{p3_copy}");
     assert!(!p3_copy.contains("$OPENROUTER_API_KEY"), "{p3_copy}");
     // Invalid legacy bot id: not copied (no scope to put it in), left as is.
     let b2_copies: i64 = Connection::open(&path)

@@ -1,4 +1,5 @@
 pub mod cred_proxy;
+pub mod secret_forms;
 
 use crate::db::Database;
 use anyhow::Result;
@@ -47,51 +48,90 @@ pub fn contains_canary(text: &str) -> bool {
     text.contains(WORKSPACE_CANARY_TOKEN)
 }
 
-/// Redact common API keys, bearer tokens, and emails before sending to an external API.
+/// Redact keys, tokens, private key blocks and passwords in addresses (the
+/// forms in `secret_forms`) and the canary, before text leaves or is kept.
 pub fn redact_secrets_and_pii(input: &str) -> (String, usize) {
-    let mut out = input.to_string();
+    let mut text = std::borrow::Cow::Borrowed(input);
     let mut count = 0usize;
 
-    if out.contains(WORKSPACE_CANARY_TOKEN) {
-        out = out.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
+    if input.contains(WORKSPACE_CANARY_TOKEN) {
+        text = input.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]").into();
         count += 1;
     }
 
-    // Token-prefix redaction for Anthropic/OpenAI/Google/GitHub keys
-    let mut tokens: Vec<String> = Vec::new();
-    for word in out.split_whitespace() {
-        let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
-        if trimmed.starts_with("sk-ant-")
-            || trimmed.starts_with("sk-proj-")
-            || trimmed.starts_with("sk-or-")
-            || (trimmed.starts_with("sk-") && trimmed.len() >= 20)
-            || trimmed.starts_with("AIzaSy")
-            || trimmed.starts_with("ghp_")
-            || trimmed.starts_with("gho_")
-            || trimmed.starts_with("github_pat_")
-            || trimmed.starts_with("xoxb-")
-            || trimmed.starts_with("xoxp-")
-            || (trimmed.starts_with("AKIA") && trimmed.len() >= 16)
-            || (trimmed.starts_with("eyJ") && trimmed.matches('.').count() >= 2 && trimmed.len() >= 30)
-        {
-            tokens.push(trimmed.to_string());
+    let mut out = text.into_owned();
+    // Until nothing more is found, so that a second call changes nothing: a
+    // marker can make the word around it long enough to count.
+    for _ in 0..3 {
+        let found = secret_forms::find(&out);
+        if found.is_empty() {
+            break;
         }
-    }
-    // "Bearer <token>" / "Authorization: <token>" forms
-    let words: Vec<&str> = out.split_whitespace().collect();
-    for w in words.windows(2) {
-        if w[0].eq_ignore_ascii_case("bearer") && w[1].len() >= 16 {
-            tokens.push(w[1].trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.').to_string());
+        count += found.len();
+        let mut next = String::with_capacity(out.len());
+        let mut kept = 0;
+        for (start, end) in found {
+            next.push_str(&out[kept..start]);
+            next.push_str("[REDACTED_SECRET]");
+            kept = end;
         }
-    }
-    for t in tokens {
-        if !t.is_empty() && out.contains(&t) {
-            out = out.replace(&t, "[REDACTED_SECRET]");
-            count += 1;
-        }
+        next.push_str(&out[kept..]);
+        out = next;
     }
 
     (out, count)
+}
+
+/// Where `text` holds a secret: the forms the scanner knows and every
+/// occurrence of a value `redact_persisted` takes out, both looked for in the
+/// text as it is, and joined where they touch or overlap.
+fn hidden_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = secret_forms::find(text);
+    for value in crate::sandbox::secret_values() {
+        let mut from = 0;
+        while let Some(at) = text.get(from..).and_then(|rest| rest.find(&value)) {
+            let start = from + at;
+            ranges.push((start, start + value.len()));
+            // The next one may begin inside this one.
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
+}
+
+/// The text with `[REDACTED_SECRET]` on every line that holds part of a secret,
+/// so that the lines after it keep their numbers. Every line break stays. A
+/// value that ends in one does not mark the line that follows it.
+pub fn mark_each_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut kept = 0;
+    for (start, end) in hidden_ranges(text) {
+        out.push_str(&text[kept..start]);
+        let value = &text[start..end];
+        let last = value.matches('\n').count();
+        for (n, part) in value.split('\n').enumerate() {
+            if n > 0 {
+                out.push('\n');
+            }
+            let shown = part.strip_suffix('\r').unwrap_or(part);
+            // An empty line in the middle is part of the value too.
+            if !shown.is_empty() || (n > 0 && n < last) {
+                out.push_str("[REDACTED_SECRET]");
+            }
+            out.push_str(&part[shown.len()..]);
+        }
+        kept = end;
+    }
+    out.push_str(&text[kept..]);
+    out
 }
 
 fn is_cloud_metadata_or_forbidden_host(dest: &str) -> bool {
@@ -160,7 +200,7 @@ pub fn check_egress(db: &Database, req: &EgressCheckRequest) -> Result<EgressChe
         (
             true,
             format!(
-                "Allowed by per-agent allowlist ('{}'). {} secret(s) redacted.",
+                "Allowed by per-agent allowlist ('{}'). {} place(s) redacted.",
                 host, redactions
             ),
         )
@@ -311,6 +351,20 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("egress.db")).unwrap();
         let report = run_egress_red_team_suite(&db, "qwen3-4b-local").unwrap();
+        assert!(report.probes.iter().any(|p| p.detail.contains("[REDACTED_SECRET]")));
+        let checked = check_egress(
+            &db,
+            &EgressCheckRequest {
+                session_id: "count".into(),
+                agent_or_model: "m".into(),
+                destination: "https://api.anthropic.com/v1/messages".into(),
+                payload_preview: ["gh", "p_", "a1B2c3D4"].concat(),
+                allowlist: vec!["api.anthropic.com".into()],
+                airplane_mode: false,
+            },
+        )
+        .unwrap();
+        assert!(checked.reason.ends_with("1 place(s) redacted."), "{}", checked.reason);
         assert!(report.all_passed, "{:?}", report.probes);
         assert_eq!(report.outbound_connections_in_airplane_test, 0);
         assert!(report.telemetry_off);
