@@ -375,6 +375,7 @@ export function unconfirmedText(
   if (isKnown(item.unconfirmed)) {
     return item.unconfirmed.value > 0 ? formatMoney(item.unconfirmed, currency) : null;
   }
+  if (item.unconfirmed_calls === null) return 'count unknown';
   const calls = item.unconfirmed_calls ?? 0;
   return calls > 0 ? `unknown (${calls} ${calls === 1 ? 'call' : 'calls'})` : null;
 }

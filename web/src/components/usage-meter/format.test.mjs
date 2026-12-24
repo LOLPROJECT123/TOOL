@@ -677,6 +677,7 @@ test('an unknown unconfirmed amount with a count says how many calls', () => {
   assert.equal(unconfirmedText({ unconfirmed: unknown, unconfirmed_calls: 0 }, 'USD'), null);
   assert.equal(unconfirmedText({ unconfirmed: unknown }, 'USD'), null);
   assert.equal(unconfirmedText({}, 'USD'), null);
+  assert.equal(unconfirmedText({ unconfirmed: unknown, unconfirmed_calls: null }, 'USD'), 'count unknown');
   const known = { kind: 'exact', value: 0.5, unit: 'USD' };
   assert.equal(unconfirmedText({ unconfirmed: known, unconfirmed_calls: 3 }, 'USD'), '$0.50');
   assert.equal(unconfirmedText({ unconfirmed: { ...known, value: 0 } }, 'USD'), null);

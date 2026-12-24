@@ -931,8 +931,18 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
       popover.style.maxHeight = popoverMaxHeight(anchor.getBoundingClientRect().top) ?? '';
     };
     fit();
+    // The phone layout takes its new height a moment after the window does, so
+    // the room is measured when the layout's own box changes size, too.
+    const root = popoverRef.current?.closest('.m-root');
+    const resized = root ? new ResizeObserver(fit) : null;
+    if (root) resized?.observe(root);
     window.addEventListener('resize', fit);
-    return () => window.removeEventListener('resize', fit);
+    window.visualViewport?.addEventListener('resize', fit);
+    return () => {
+      resized?.disconnect();
+      window.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('resize', fit);
+    };
   });
 
   useEffect(() => {

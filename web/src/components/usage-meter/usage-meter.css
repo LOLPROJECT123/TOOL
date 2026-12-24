@@ -29,8 +29,8 @@
 .m-root[data-tiny] .um-strip,
 .m-root .m-home-dock[data-short]:has(> .m-problem) .um-strip,
 .m-root .m-home-dock[data-short] .um-anchor:has(> .um-warn-note) > .um-strip,
-/* Looking for models failed: that message has the room. */
-.m-root .m-main:has(> .m-problem) .um-strip {
+/* Looking for models failed: with little height that message has the room. */
+.m-root .m-main:has(> .m-problem) .m-home-dock[data-short] .um-strip {
   display: none;
 }
 
@@ -49,11 +49,6 @@
   overscroll-behavior: contain;
 }
 
-/* With little height the chat makes all the room it can, as for a message. */
-.m-root .m-main:has(.m-home-dock[data-short] .um-anchor > .um-warn-note) > .m-scroll {
-  min-height: 0;
-}
-
 .um-anchor > .um-warn-note > .um-btn {
   order: -1;
   flex: none;
@@ -63,6 +58,18 @@
    down to about a line. */
 .m-root .m-main:has(.m-home-dock[data-short] .um-strip):not(:has(.m-home-dock > .m-problem)) > .m-scroll {
   min-height: 1.5rem;
+}
+
+/* While the notice about a failed save shows, the chat makes all the room it
+   can, as for a message. After the rule above, and heavier, so that it wins. */
+.m-root .m-main.m-main:has(.m-home-dock[data-short] .um-anchor > .um-warn-note) > .m-scroll {
+  min-height: 0;
+}
+
+/* The model and privacy buttons make way too, as for the page's other
+   messages. The line about the computer's lock stays. */
+.m-root .m-main:has(.m-home-dock[data-short] .um-anchor > .um-warn-note) > .m-chips {
+  display: none;
 }
 
 .um-strip {
