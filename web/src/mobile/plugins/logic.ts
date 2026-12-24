@@ -1,5 +1,7 @@
 // Pure normalization, filtering, and validation helpers for the mobile Plugins screen.
 
+import { answerLost } from '../shell/reach.ts';
+
 export type PluginTab = 'skills' | 'adapters' | 'tools';
 
 export interface SkillVersionSummary {
@@ -435,13 +437,6 @@ export function claim(busy: Set<string>, key: string): boolean {
   return true;
 }
 
-/**
- * No usable answer came (nothing, or one that cannot be read): the change may
- * or may not have happened. `null`: not an answer of the gateway at all.
- */
-export const answerLost = (status: number | null): boolean =>
-  status === null || status === 0 || (status >= 200 && status < 300);
-
 /** What a failed Use or Disable says; `version` is null for Disable. */
 export function packChangeFailed(name: string, version: string | null, lost: boolean): string {
   if (version === null) return lost ? `Could not confirm that ${name} is disabled` : `Could not disable ${name}`;
@@ -450,6 +445,46 @@ export function packChangeFailed(name: string, version: string | null, lost: boo
 
 export function actionFailedText(what: string, message: string): string {
   return `${what}: ${message}`;
+}
+
+/**
+ * After a Use or Disable that failed. If it may have happened all the same, the
+ * list and the open version are read first, so that one message says all that
+ * is known.
+ */
+export async function sayFailedSwitch(
+  failure: { name: string; version: string | null; status: number | null; said: string },
+  calls: {
+    /** Whether the screen is still there. */
+    here: () => boolean;
+    /** False: the list could not be read. */
+    readList: () => Promise<boolean>;
+    reopen: () => Promise<void>;
+    say: (text: string) => void;
+  },
+): Promise<void> {
+  if (!calls.here()) return;
+  const lost = answerLost(failure.status);
+  let listRead = true;
+  if (lost) {
+    listRead = await calls.readList();
+    if (!calls.here()) return;
+    await calls.reopen();
+    if (!calls.here()) return;
+  }
+  const text = actionFailedText(packChangeFailed(failure.name, failure.version, lost), failure.said);
+  calls.say(listRead ? text : `${text.replace(/\.?$/, '.')} The list could not be read again.`);
+}
+
+/** A read overtaken by a newer one answers what the newer one answers. */
+export function newestRead() {
+  let count = 0;
+  let latest = Promise.resolve(false);
+  return (read: () => Promise<boolean>): Promise<boolean> => {
+    const mine = ++count;
+    latest = read().then((ok) => (mine === count ? ok : latest));
+    return latest;
+  };
 }
 
 export function canAutoOpenImported(openVersionId: string | null, lockOpen: boolean): boolean {

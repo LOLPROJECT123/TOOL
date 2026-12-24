@@ -12,8 +12,8 @@ import {
   formatNumber,
   formatRank,
   actionFailedText,
-  answerLost,
-  packChangeFailed,
+  newestRead,
+  sayFailedSwitch,
   claim,
   packBusyKey,
   failedPackMessages,
@@ -130,6 +130,16 @@ export default function PluginsScreen() {
     };
   }, []);
 
+  // A busy button and a reread take the focused control away. In a sheet the
+  // focus then goes to its Close button, not to the page behind it.
+  useEffect(() => {
+    const sheet = document.querySelector('dialog[open]');
+    const at = document.activeElement;
+    if (sheet && (!sheet.contains(at) || at?.matches(':disabled'))) {
+      sheet.querySelector<HTMLElement>('.m-sheet-head button')?.focus();
+    }
+  }, [busyKeys, detailLoading]);
+
   const [lockOpen, setLockOpen] = useState(false);
   const [lockText, setLockText] = useState('');
   const [lockLoading, setLockLoading] = useState(false);
@@ -148,13 +158,15 @@ export default function PluginsScreen() {
     importFormRef.current = importForm;
   }, [importForm]);
 
-  const loadSkills = useCallback(async () => {
+  const [skillsRead] = useState(newestRead);
+  /** True once the list on the screen is the one just read. */
+  const loadSkills = useCallback(() => skillsRead(async () => {
     const seq = ++skillsSeqRef.current;
     setSkillsLoading(true);
     setSkillsError(null);
     try {
       const raw = await getJson<unknown>('/api/skill-packs', 'Could not load skill packs.');
-      if (!mountedRef.current || skillsSeqRef.current !== seq) return;
+      if (!mountedRef.current || skillsSeqRef.current !== seq) return false;
       const parsed = parseSkillPacks(raw);
       if (!parsed.ok) {
         setSkills(null);
@@ -165,17 +177,19 @@ export default function PluginsScreen() {
         setSkillsEval(parsed.value.evalStatus);
         setSkillsUnreadable(parsed.value.unreadableCount);
       }
+      return parsed.ok;
     } catch (e) {
-      if (!mountedRef.current || skillsSeqRef.current !== seq) return;
+      if (!mountedRef.current || skillsSeqRef.current !== seq) return false;
       setSkills(null);
       setSkillsUnreadable(0);
       setSkillsError(messageOf(e, 'Could not load skill packs.'));
+      return false;
     } finally {
       if (mountedRef.current && skillsSeqRef.current === seq) {
         setSkillsLoading(false);
       }
     }
-  }, []);
+  }), [skillsRead]);
 
   const loadAdapters = useCallback(async () => {
     const seq = ++adaptersSeqRef.current;
@@ -249,12 +263,14 @@ export default function PluginsScreen() {
     };
   }, [loadSkills, loadAdapters, loadTools]);
 
-  const openVersionDetail = useCallback(async (versionId: string, opts?: { preserveNotice?: boolean }) => {
+  const openVersionDetail = useCallback(async (versionId: string, opts?: { preserveNotice?: boolean; preserveError?: boolean }) => {
     const seq = ++detailSeqRef.current;
     openVersionRef.current = versionId;
     setDetailVersionId(versionId);
     setDetail(null);
-    setDetailError(null);
+    if (!opts?.preserveError) {
+      setDetailError(null);
+    }
     if (!opts?.preserveNotice) {
       setDetailNotice(null);
     }
@@ -323,16 +339,31 @@ export default function PluginsScreen() {
   const reportError = (text: string, versionId: string, packName: string) => {
     if (inSheet(versionId)) {
       sayOnPage(packName, null);
-      setDetailError(text);
+      // What stands there came after the action began: it stays.
+      setDetailError((before) => (before ? `${before} ${text}` : text));
     } else {
       sayOnPage(packName, { text, failed: true });
     }
   };
 
-  const readAgain = async (versionId: string) => {
-    await loadSkills();
-    if (mountedRef.current && inSheet(versionId)) await openVersionDetail(versionId);
-  };
+  const switchFailed = (e: unknown, name: string, versionId: string, version: string | null) =>
+    sayFailedSwitch(
+      {
+        name,
+        version,
+        status: e instanceof GatewayProblem ? e.status : null,
+        said: messageOf(e, 'Please try again.'),
+      },
+      {
+        here: () => mountedRef.current,
+        readList: loadSkills,
+        // Whatever was said in the sheet meanwhile stays.
+        reopen: async () => {
+          if (inSheet(versionId)) await openVersionDetail(versionId, { preserveNotice: true, preserveError: true });
+        },
+        say: (text) => reportError(text, versionId, name),
+      },
+    );
 
   const runActivate = async (name: string, versionId: string, versionNo: number | null) => {
     const key = packBusyKey(name);
@@ -358,14 +389,8 @@ export default function PluginsScreen() {
         await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
-      if (!mountedRef.current) return;
-      const lost = answerLost(e instanceof GatewayProblem ? e.status : null);
-      // Show how it is now, then say what is not known.
-      if (lost) await readAgain(versionId);
-      if (!mountedRef.current) return;
       const label = versionNo !== null ? `version ${versionNo}` : 'the selected version';
-      const what = packChangeFailed(name, label, lost);
-      reportError(actionFailedText(what, messageOf(e, 'Please try again.')), versionId, name);
+      await switchFailed(e, name, versionId, label);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -403,12 +428,7 @@ export default function PluginsScreen() {
         await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
-      if (!mountedRef.current) return;
-      const lost = answerLost(e instanceof GatewayProblem ? e.status : null);
-      if (lost) await readAgain(versionId);
-      if (!mountedRef.current) return;
-      const what = packChangeFailed(name, null, lost);
-      reportError(actionFailedText(what, messageOf(e, 'Please try again.')), versionId, name);
+      await switchFailed(e, name, versionId, null);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
