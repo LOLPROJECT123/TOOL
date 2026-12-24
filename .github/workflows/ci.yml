@@ -78,7 +78,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           "image git: $(git --version)"
           $exe = Join-Path $env:RUNNER_TEMP $env:GFW_FILE
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/git-for-windows/git/releases/download/$env:GFW_TAG/$env:GFW_FILE" -OutFile $exe
+          $url = "https://github.com/git-for-windows/git/releases/download/$env:GFW_TAG/$env:GFW_FILE"
+          # Up to four tries; a try may take 300 s. The checksum is checked
+          # after the loop, and a wrong one is not tried again.
+          $waits = 5, 15, 30
+          $errors = "$exe.errors"
+          for ($try = 1; ; $try++) {
+            curl.exe --fail --location --silent --show-error --connect-timeout 30 --max-time 300 --stderr $errors --output $exe $url
+            if ($LASTEXITCODE -eq 0) { break }
+            $why = "curl exit $LASTEXITCODE $(Get-Content $errors -ErrorAction SilentlyContinue)"
+            if ($try -gt $waits.Count) { throw "download failed after $try tries: $url`: $why" }
+            "download try $try failed: $why; next try in $($waits[$try - 1]) s"
+            Start-Sleep -Seconds $waits[$try - 1]
+          }
           $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
           if ($hash -ne $env:GFW_SHA256) { throw "checksum mismatch for $env:GFW_FILE`: $hash" }
           "sha256 ok: $hash"
@@ -106,7 +118,19 @@ jobs:
           $ProgressPreference = 'SilentlyContinue'
           $file = "python-$env:PY_VERSION-embed-amd64.zip"
           $zip = Join-Path $env:RUNNER_TEMP $file
-          Invoke-WebRequest -UseBasicParsing -Uri "https://www.python.org/ftp/python/$env:PY_VERSION/$file" -OutFile $zip
+          $url = "https://www.python.org/ftp/python/$env:PY_VERSION/$file"
+          # Up to four tries; a try may take 300 s. The checksum is checked
+          # after the loop, and a wrong one is not tried again.
+          $waits = 5, 15, 30
+          $errors = "$zip.errors"
+          for ($try = 1; ; $try++) {
+            curl.exe --fail --location --silent --show-error --connect-timeout 30 --max-time 300 --stderr $errors --output $zip $url
+            if ($LASTEXITCODE -eq 0) { break }
+            $why = "curl exit $LASTEXITCODE $(Get-Content $errors -ErrorAction SilentlyContinue)"
+            if ($try -gt $waits.Count) { throw "download failed after $try tries: $url`: $why" }
+            "download try $try failed: $why; next try in $($waits[$try - 1]) s"
+            Start-Sleep -Seconds $waits[$try - 1]
+          }
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
           if ($hash -ne $env:PY_SHA256) { throw "checksum mismatch for $file`: $hash" }
           "sha256 ok: $hash"
@@ -192,24 +216,27 @@ jobs:
           & ./.github/scripts/grant-appcontainer-devices.ps1
 
       - name: Sandbox evidence (must run, never skip)
+        id: evidence
         run: bash .github/scripts/sandbox-evidence.sh 2>&1 | tee sandbox-evidence.log
 
       # The next steps also run when the evidence step failed, so one run
-      # reports every failure (the job still fails).
+      # reports every failure (the job still fails). They do not run when a
+      # step before it failed: the evidence step was then skipped, and tests
+      # without their tools would report failures that are not there.
       - name: cargo test (full suite)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: gateway
         run: cargo test --locked -- --nocapture 2>&1 | tee ../test.log
 
       - name: npm ci + build
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: web
         run: |
           npm ci
           npm run build
 
       - name: npm test
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: web
         run: npm test
 
@@ -267,24 +294,27 @@ jobs:
           echo "sandbox-exec works"
 
       - name: Sandbox evidence (must run, never skip)
+        id: evidence
         run: bash .github/scripts/sandbox-evidence.sh 2>&1 | tee sandbox-evidence.log
 
       # The next steps also run when the evidence step failed, so one run
-      # reports every failure (the job still fails).
+      # reports every failure (the job still fails). They do not run when a
+      # step before it failed: the evidence step was then skipped, and tests
+      # without their tools would report failures that are not there.
       - name: cargo test (full suite)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: gateway
         run: cargo test --locked -- --nocapture 2>&1 | tee ../test.log
 
       - name: npm ci + build
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: web
         run: |
           npm ci
           npm run build
 
       - name: npm test
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: web
         run: npm test
 
