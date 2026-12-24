@@ -132,7 +132,8 @@ export function parseInboxNeedsYou(raw: unknown): InboxCard[] | null {
       typeof rec.session_id === 'string' &&
       typeof rec.title === 'string' &&
       typeof rec.status === 'string' &&
-      typeof rec.kind === 'string'
+      typeof rec.kind === 'string' &&
+      (rec.summary === undefined || rec.summary === null || typeof rec.summary === 'string')
     );
   });
   return ok ? (raw as InboxCard[]) : null;
@@ -267,6 +268,7 @@ export function cardKindLabel(kind: InboxCard['kind']): string {
 }
 
 export function privacyLabel(privacyClass: string): string {
+  if (typeof privacyClass !== 'string') return 'Unknown';
   return PRIVACY_NAMES[privacyClass] ?? (privacyClass || 'Unknown');
 }
 

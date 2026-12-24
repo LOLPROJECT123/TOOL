@@ -108,6 +108,14 @@ test('parseInboxNeedsYou validates array and required card string fields', () =>
   assert.equal(parseInboxNeedsYou([null]), null);
   assert.equal(parseInboxNeedsYou(['bad']), null);
   assert.equal(parseInboxNeedsYou([{ id: 'c1', session_id: 's1', title: 'Missing status', kind: 'approval' }]), null);
+  assert.equal(
+    parseInboxNeedsYou([{ id: 'c1', session_id: 's1', title: 'Bad summary', status: 'open', kind: 'approval', summary: { nested: true } }]),
+    null,
+  );
+  assert.equal(
+    parseInboxNeedsYou([{ id: 'c1', session_id: 's1', title: 'Bad summary', status: 'open', kind: 'approval', summary: ['a'] }]),
+    null,
+  );
 
   const valid = [
     { id: 'c1', session_id: 's1', title: 'Approve', status: 'open', kind: 'approval', summary: '', bucket: 'needs_you', created_at: '2026-12-23T08:00:00Z' },
@@ -137,6 +145,8 @@ test('privacyLabel matches Home names and modelLabel reports unknown when empty'
   assert.equal(privacyLabel('fleet'), 'Fleet only');
   assert.equal(privacyLabel('self_hosted'), 'Self-hosted only');
   assert.equal(privacyLabel('api_ok'), 'API allowed');
+  assert.equal(privacyLabel(null), 'Unknown');
+  assert.equal(privacyLabel(42), 'Unknown');
   assert.equal(modelLabel(''), 'unknown');
   assert.equal(modelLabel(null), 'unknown');
   assert.equal(modelLabel('qwen3-4b-local'), 'qwen3-4b-local');

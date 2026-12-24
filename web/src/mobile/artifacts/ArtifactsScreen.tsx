@@ -223,12 +223,9 @@ export default function ArtifactsScreen() {
     // Do not close, overwrite, or leak errors into a newly opened/closed sheet.
     if (createGenRef.current === gen) {
       setCreating(false);
-      if (chatError) {
-        setComposerProblem(chatError);
-      } else {
-        setComposerOpen(false);
-        openEditor(created);
-      }
+      if (chatError) setNotice(chatError);
+      setComposerOpen(false);
+      openEditor(created);
     } else if (chatError) {
       setNotice(chatError);
     }
@@ -281,6 +278,7 @@ export default function ArtifactsScreen() {
       const contentToCopy = activeDraftDirty ? editText : undefined;
       await navigator.clipboard.writeText(buildExportMarkdown(activeArtifact, contentToCopy));
       if (!mountedRef.current) return;
+      clearCopyTimer();
       setCopyState('copied');
       copyTimerRef.current = window.setTimeout(() => {
         copyTimerRef.current = null;
@@ -417,7 +415,7 @@ export default function ArtifactsScreen() {
             {composerDirty && (
               <div className="m-art-badges">
                 <span className="m-art-badge">Unsaved changes</span>
-                <button type="button" className="m-text-button" onClick={discardComposer}>
+                <button type="button" className="m-text-button" onClick={discardComposer} disabled={creating}>
                   Discard draft
                 </button>
               </div>
@@ -428,6 +426,7 @@ export default function ArtifactsScreen() {
               <select
                 id="m-art-tpl"
                 value={composer.templateId}
+                disabled={creating}
                 onChange={(e) => {
                   const next = applyTemplateToComposer(composer, e.target.value);
                   setComposer(next);
@@ -449,6 +448,7 @@ export default function ArtifactsScreen() {
                 <select
                   id="m-art-kind"
                   value={composer.kind}
+                  disabled={creating}
                   onChange={(e) => updateComposer({ kind: e.target.value as ArtifactKind })}
                 >
                   <option value="doc">Doc</option>
@@ -464,6 +464,7 @@ export default function ArtifactsScreen() {
                 id="m-art-title"
                 type="text"
                 value={composer.title}
+                disabled={creating}
                 onChange={(e) => updateComposer({ title: e.target.value, titleEdited: e.target.value.trim().length > 0 })}
                 placeholder="e.g. Q1 roadmap"
               />
@@ -474,6 +475,7 @@ export default function ArtifactsScreen() {
               <textarea
                 id="m-art-outline"
                 value={composer.outline}
+                disabled={creating}
                 onChange={(e) => updateComposer({ outline: e.target.value })}
                 placeholder="Optional key points to seed the draft"
               />
@@ -483,6 +485,7 @@ export default function ArtifactsScreen() {
               <input
                 type="checkbox"
                 checked={composer.alsoStartChat}
+                disabled={creating}
                 onChange={(e) => updateComposer({ alsoStartChat: e.target.checked })}
               />
               <span>Also create an empty Local Only chat with this title</span>
@@ -499,7 +502,7 @@ export default function ArtifactsScreen() {
                 {creating ? 'Creating…' : 'Create artifact'}
               </button>
               <button type="button" className="m-pill" onClick={closeComposer}>
-                Close
+                {creating ? 'Close' : 'Cancel'}
               </button>
             </div>
           </form>
@@ -507,7 +510,13 @@ export default function ArtifactsScreen() {
       )}
 
       {activeArtifact && (
-        <Sheet title={activeArtifact.title} onClose={() => setActiveId(null)}>
+        <Sheet
+          title={activeArtifact.title}
+          onClose={() => {
+            clearCopyTimer();
+            setActiveId(null);
+          }}
+        >
           <div className="m-scroll">
             <p className="m-note">{UNSAVED_WARNING_COPY}</p>
             {notice && (

@@ -375,7 +375,9 @@ export default function ProjectsScreen() {
               const cards = selectedProject.waitingBySessionId[thread.id] ?? [];
               return (
                 <article key={thread.id} className="m-proj-thread">
-                  <span className="m-proj-thread-title">{thread.title || 'Untitled chat'}</span>
+                  <span className="m-proj-thread-title">
+                    {typeof thread.title === 'string' && thread.title ? thread.title : 'Untitled chat'}
+                  </span>
                   <div className="m-proj-meta">
                     <span>{privacyLabel(thread.privacy_class)}</span>
                     <span>{modelLabel(thread.model_id)}</span>

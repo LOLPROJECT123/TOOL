@@ -132,7 +132,7 @@ describe('askTemporary', () => {
     );
   });
 
-  it('normalizes missing, null, string, and NaN telemetry fields to null instead of 0', async () => {
+  it('normalizes missing, null, and string telemetry fields to null instead of 0', async () => {
     globalThis.fetch = async () =>
       new Response(
         JSON.stringify({
@@ -143,8 +143,7 @@ describe('askTemporary', () => {
           input_tokens: '12',
           output_tokens: null,
           response_ms: 'fast',
-          // cost_usd omitted; NaN serializes as null in JSON
-          cost_usd: Number.NaN,
+          // cost_usd intentionally omitted to exercise undefined -> null
           cost_source: 42,
           cut: 'yes',
           cut_off: 1,

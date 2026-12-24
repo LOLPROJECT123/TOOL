@@ -114,6 +114,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   const [where, setWhere] = useState<{ key: string; leaves: boolean } | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const controller = useRef<AbortController | null>(null);
+  const waitingCloudRef = useRef(false);
   const end = useRef<HTMLDivElement>(null);
   const stay = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -209,7 +210,9 @@ function Chat({ onLeft }: { onLeft: () => void }) {
     const text = draft.trim();
     if (!text || !model || !known || selection?.problem || waiting !== null) return;
     const stop = new AbortController();
+    const wasCloud = cloud;
     controller.current = stop;
+    waitingCloudRef.current = wasCloud;
     setProblem('');
     setSaid('');
     setDraft('');
@@ -229,24 +232,27 @@ function Chat({ onLeft }: { onLeft: () => void }) {
     // Stopped or left: the words are already back in the box.
     if (stop.signal.aborted) return;
     controller.current = null;
+    waitingCloudRef.current = false;
     setWaiting(null);
     if ('reply' in answer) {
       setTurns((all) => [...all, { role: 'user', content: text }, { role: 'assistant', content: answer.reply.text, reply: answer.reply }]);
       setSaid('Reply received.');
     } else {
       setDraft((now) => (now ? `${text}\n\n${now}` : text));
-      setProblem(answer.sent && cloud ? `${answer.problem} A paid provider may still count it.` : answer.problem);
+      setProblem(answer.sent && wasCloud ? `${answer.problem} A paid provider may still count it.` : answer.problem);
     }
   };
 
   const stopWaiting = () => {
     const text = waiting;
+    const wasCloud = waitingCloudRef.current;
     controller.current?.abort();
     controller.current = null;
+    waitingCloudRef.current = false;
     setWaiting(null);
     if (text !== null) setDraft((now) => (now ? `${text}\n\n${now}` : text));
     setProblem(
-      cloud
+      wasCloud
         ? 'Stopped waiting. Your message is back in the box. A paid provider may still count it.'
         : 'Stopped waiting. Your message is back in the box.',
     );
