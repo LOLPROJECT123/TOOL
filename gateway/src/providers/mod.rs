@@ -7,6 +7,8 @@ pub mod replay;
 #[cfg(test)]
 mod known_value_tests;
 #[cfg(test)]
+mod saved_key_tests;
+#[cfg(test)]
 pub(crate) mod limits_tests;
 #[cfg(test)]
 mod prefix_tests;
@@ -316,18 +318,29 @@ impl SecretVault {
         self.backend.is_persistent()
     }
 
-    pub fn set_key(&self, provider: &str, key: String) {
+    /// A saved key is made known to the gateway, so that it is marked in what a
+    /// model is sent. It stays known until the gateway restarts, also after it
+    /// is changed or removed, since copies of it may still be around.
+    ///
+    /// Says whether the system's key store kept the key, so that it is there
+    /// after a restart.
+    pub fn set_key(&self, provider: &str, key: String) -> bool {
+        // Before it goes anywhere.
+        crate::sandbox::register_secret_value(key.trim());
         let mut map = self.keys.write().unwrap();
         if key.trim().is_empty() {
             map.remove(provider);
             if let Err(e) = self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider) {
                 tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to delete key from keychain backend");
             }
+            false
         } else {
-            if let Err(e) = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key) {
+            let stored = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key);
+            if let Err(e) = &stored {
                 tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to persist key in keychain backend; keeping in memory only");
             }
             map.insert(provider.to_string(), key);
+            stored.is_ok() && self.backend.is_persistent()
         }
     }
 
@@ -339,6 +352,9 @@ impl SecretVault {
         }
         if let Ok(Some(k)) = self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
             if !k.trim().is_empty() {
+                // Known from its first use on. Nothing is read at start, since
+                // a read can make the system ask the owner.
+                crate::sandbox::register_secret_value(k.trim());
                 self.keys.write().unwrap().insert(provider.to_string(), k.clone());
                 return Some(k);
             }
@@ -1123,12 +1139,15 @@ async fn dispatch_untraced(
     if let Some(ep) = req.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
         validate_endpoint(&req.provider, ep, local_only)?;
     }
+    // The key is read before the gate, so that the gate knows it already in the
+    // first message after a start.
+    let key_missing = is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none();
     let redacted = egress_gate(req)?;
     let req = &redacted;
 
     // A paid provider without a key fails here, before the permit counts
     // the call as sent (so its reservation is released, not kept).
-    if is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none() {
+    if key_missing {
         return Err(anyhow!(
             "{} API key not configured. Add your BYOK key in Settings -> Providers.",
             req.provider

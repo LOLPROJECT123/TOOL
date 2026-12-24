@@ -627,6 +627,18 @@ fn is_well_known_default(value: &str) -> bool {
     DEFAULTS.iter().any(|known| value.eq_ignore_ascii_case(known))
 }
 
+/// Why a saved key is not marked in messages, in words for the page.
+pub(crate) fn why_not_hidden(key: &str) -> Option<&'static str> {
+    let key = key.trim();
+    if is_well_known_default(key) {
+        Some("This key is a common word, so TOOL does not hide it in messages.")
+    } else if !key.is_empty() && key.len() < 8 {
+        Some("This key is too short for TOOL to hide it in messages.")
+    } else {
+        None
+    }
+}
+
 /// The known secret values, longest first: secret-named env vars such as
 /// provider keys and HARNESS_TOKEN, plus registered values, without the
 /// well-known defaults. These are the real values, for the code that marks
