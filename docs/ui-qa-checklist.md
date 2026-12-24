@@ -1,7 +1,7 @@
 # UI & Screenshot QA Checklist
 
 Release verification checklist for the **Desktop** and **Mobile** web layouts.
-Baseline: `main` (`3b28284`).
+Baseline: `main` (`f08fa6a`).
 
 Items marked **Once merged** or **Once wired** track pending PRs or unmounted components and are not expected to be active on `main` yet.
 
@@ -174,17 +174,22 @@ These components exist on `main`, but nothing mounts them in `web/src/App.tsx`, 
 - [ ] `useFocusTrap` traps `Tab`/`Shift+Tab` inside sheets/dialogs, closes only the topmost trap on `Escape`, ignores hidden/inert elements, and restores focus on close; `rovingTabIndexKeyDown` is RTL-aware for horizontal arrows.
 - [ ] Pure WCAG 2.2 AA audit helpers in `src/i18n/a11yAudit.ts` verify contrast (`>= 4.5:1` normal, `>= 3.0:1` large), heading order, `44×44 px` touch targets, and accessible names.
 
+### Quote + Side Question (`src/components/quote-side`, PR #178)
+- [ ] `SelectionToolbar` tracks text selections inside `[data-message-id]` elements, clamps the floating toolbar to the viewport, supports `Ctrl+L` / `Cmd+L` (Quote) and `Ctrl+E` / `Cmd+E` (Side Question) plus `Escape`, and adapts touch/long-press handling on coarse pointers.
+- [ ] `QuoteChipsBar` displays attached quotes with editable text (`MAX_QUOTE_CHARS`), `"Edited"` / `"Shortened to fit"` indicators, remove / clear-all controls, and jump-to-source message links.
+- [ ] `SideQuestionPanel` supports dockable desktop `panel` mode and mobile `sheet` mode, `/btw <question>` auto-ask, optional `"Promote to main"` (prefills main composer without auto-sending), and `ephemeral` temporary-chat mode (no `/api/btw/history` or `/api/btw/ask` persistence calls).
+- [ ] Paid-model selection is blocked when `ephemeral` or restricted by `privacyClass` (Local Only); 403 and gateway errors display plain-language messages via `problemText`.
+
 ---
 
 ## Pending PRs — Once merged
 
-These rows are placeholders for PRs not yet merged on `main` (`3b28284`). Run them after each PR lands.
+These rows are placeholders for PRs not yet merged on `main` (`f08fa6a`). Run them after each PR lands.
 
 | PR | Feature / Screen | Status | QA Check (Once merged) |
 | --- | --- | --- | --- |
 | #158 | Scheduled tasks | Once merged | [ ] Create, pause, edit, and run-history states on desktop + mobile; empty & error states. |
 | #161 | Meter UI (composer) | Once merged | [ ] Usage/context meter displays honestly beside composer; unknown stays unknown (never `0`). |
-| #178 | Quote + Side Question | Once merged | [ ] Selecting message text offers Quote / Side Question cleanly on desktop and touch devices. |
 
 ---
 
