@@ -89,11 +89,30 @@ export default function PluginsScreen() {
   const [detailNotice, setDetailNotice] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  // Track open sheets and latest detail request sequence so late answers never swap or reopen sheets.
+  // Track open sheets and latest request sequences so late answers never swap, reopen, or leak into sheets.
+  const mountedRef = useRef(true);
+  const skillsSeqRef = useRef(0);
+  const adaptersSeqRef = useRef(0);
+  const toolsSeqRef = useRef(0);
   const openVersionRef = useRef<string | null>(null);
   const lockOpenRef = useRef(false);
   const importOpenRef = useRef(false);
   const detailSeqRef = useRef(0);
+  const lockSeqRef = useRef(0);
+  const importSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      skillsSeqRef.current += 1;
+      adaptersSeqRef.current += 1;
+      toolsSeqRef.current += 1;
+      detailSeqRef.current += 1;
+      lockSeqRef.current += 1;
+      importSeqRef.current += 1;
+    };
+  }, []);
 
   const [lockOpen, setLockOpen] = useState(false);
   const [lockText, setLockText] = useState('');
@@ -107,10 +126,12 @@ export default function PluginsScreen() {
   const [importBusy, setImportBusy] = useState(false);
 
   const loadSkills = useCallback(async () => {
+    const seq = ++skillsSeqRef.current;
     setSkillsLoading(true);
     setSkillsError(null);
     try {
       const raw = await getJson<unknown>('/api/skill-packs', 'Could not load skill packs.');
+      if (!mountedRef.current || skillsSeqRef.current !== seq) return;
       const parsed = parseSkillPacks(raw);
       if (!parsed.ok) {
         setSkills(null);
@@ -122,19 +143,24 @@ export default function PluginsScreen() {
         setSkillsUnreadable(parsed.value.unreadableCount);
       }
     } catch (e) {
+      if (!mountedRef.current || skillsSeqRef.current !== seq) return;
       setSkills(null);
       setSkillsUnreadable(0);
       setSkillsError(messageOf(e, 'Could not load skill packs.'));
     } finally {
-      setSkillsLoading(false);
+      if (mountedRef.current && skillsSeqRef.current === seq) {
+        setSkillsLoading(false);
+      }
     }
   }, []);
 
   const loadAdapters = useCallback(async () => {
+    const seq = ++adaptersSeqRef.current;
     setAdaptersLoading(true);
     setAdaptersError(null);
     try {
       const raw = await getJson<unknown>('/api/lora-adapters', 'Could not load LoRA adapters.');
+      if (!mountedRef.current || adaptersSeqRef.current !== seq) return;
       const parsed = parseAdapters(raw);
       if (!parsed.ok) {
         setAdapters(null);
@@ -146,19 +172,24 @@ export default function PluginsScreen() {
         setAdaptersUnreadable(parsed.value.unreadableCount);
       }
     } catch (e) {
+      if (!mountedRef.current || adaptersSeqRef.current !== seq) return;
       setAdapters(null);
       setAdaptersUnreadable(0);
       setAdaptersError(messageOf(e, 'Could not load LoRA adapters.'));
     } finally {
-      setAdaptersLoading(false);
+      if (mountedRef.current && adaptersSeqRef.current === seq) {
+        setAdaptersLoading(false);
+      }
     }
   }, []);
 
   const loadTools = useCallback(async () => {
+    const seq = ++toolsSeqRef.current;
     setToolsLoading(true);
     setToolsError(null);
     try {
       const raw = await getJson<unknown>('/api/aop/tools', 'Could not load agent descriptions.');
+      if (!mountedRef.current || toolsSeqRef.current !== seq) return;
       const parsed = parseMcpTools(raw);
       if (!parsed.ok) {
         setTools(null);
@@ -171,87 +202,29 @@ export default function PluginsScreen() {
         setToolsUnreadable(parsed.value.unreadableCount);
       }
     } catch (e) {
+      if (!mountedRef.current || toolsSeqRef.current !== seq) return;
       setTools(null);
       setToolsUnreadable(0);
       setToolsError(messageOf(e, 'Could not load agent descriptions.'));
     } finally {
-      setToolsLoading(false);
+      if (mountedRef.current && toolsSeqRef.current === seq) {
+        setToolsLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    let active = true;
-    const init = async () => {
-      const [skillsRes, adaptersRes, toolsRes] = await Promise.allSettled([
-        getJson<unknown>('/api/skill-packs', 'Could not load skill packs.'),
-        getJson<unknown>('/api/lora-adapters', 'Could not load LoRA adapters.'),
-        getJson<unknown>('/api/aop/tools', 'Could not load agent descriptions.'),
-      ]);
-      if (!active) return;
-
-      if (skillsRes.status === 'fulfilled') {
-        const parsed = parseSkillPacks(skillsRes.value);
-        if (parsed.ok) {
-          setSkills(parsed.value.packs);
-          setSkillsEval(parsed.value.evalStatus);
-          setSkillsUnreadable(parsed.value.unreadableCount);
-          setSkillsError(null);
-        } else {
-          setSkills(null);
-          setSkillsUnreadable(0);
-          setSkillsError(parsed.error);
-        }
-      } else {
-        setSkills(null);
-        setSkillsUnreadable(0);
-        setSkillsError(messageOf(skillsRes.reason, 'Could not load skill packs.'));
-      }
-      setSkillsLoading(false);
-
-      if (adaptersRes.status === 'fulfilled') {
-        const parsed = parseAdapters(adaptersRes.value);
-        if (parsed.ok) {
-          setAdapters(parsed.value.adapters);
-          setAdaptersEval(parsed.value.evalStatus);
-          setAdaptersUnreadable(parsed.value.unreadableCount);
-          setAdaptersError(null);
-        } else {
-          setAdapters(null);
-          setAdaptersUnreadable(0);
-          setAdaptersError(parsed.error);
-        }
-      } else {
-        setAdapters(null);
-        setAdaptersUnreadable(0);
-        setAdaptersError(messageOf(adaptersRes.reason, 'Could not load LoRA adapters.'));
-      }
-      setAdaptersLoading(false);
-
-      if (toolsRes.status === 'fulfilled') {
-        const parsed = parseMcpTools(toolsRes.value);
-        if (parsed.ok) {
-          setTools(parsed.value.tools);
-          setToolsProtocol(parsed.value.protocol);
-          setToolsCount(parsed.value.toolCount);
-          setToolsUnreadable(parsed.value.unreadableCount);
-          setToolsError(null);
-        } else {
-          setTools(null);
-          setToolsUnreadable(0);
-          setToolsError(parsed.error);
-        }
-      } else {
-        setTools(null);
-        setToolsUnreadable(0);
-        setToolsError(messageOf(toolsRes.reason, 'Could not load agent descriptions.'));
-      }
-      setToolsLoading(false);
-    };
-    void init();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || !mountedRef.current) return;
+      void loadSkills();
+      void loadAdapters();
+      void loadTools();
+    });
     return () => {
-      active = false;
+      cancelled = true;
     };
-  }, []);
+  }, [loadSkills, loadAdapters, loadTools]);
 
   const openVersionDetail = useCallback(async (versionId: string, opts?: { preserveNotice?: boolean }) => {
     const seq = ++detailSeqRef.current;
@@ -268,7 +241,7 @@ export default function PluginsScreen() {
         `/api/skill-packs/versions/${encodeURIComponent(versionId)}`,
         'Could not load skill pack details.',
       );
-      if (!isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
+      if (!mountedRef.current || !isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
         return;
       }
       const parsed = parseSkillVersionDetail(raw);
@@ -278,12 +251,12 @@ export default function PluginsScreen() {
         setDetail(parsed.value);
       }
     } catch (e) {
-      if (!isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
+      if (!mountedRef.current || !isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
         return;
       }
       setDetailError(messageOf(e, 'Could not load skill pack details.'));
     } finally {
-      if (isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
+      if (mountedRef.current && isCurrentDetailRequest(seq, detailSeqRef.current, versionId, openVersionRef.current)) {
         setDetailLoading(false);
       }
     }
@@ -317,7 +290,8 @@ export default function PluginsScreen() {
 
   const runActivate = async (name: string, versionId: string, versionNo: number | null, fromDetail: boolean) => {
     const targetVersionId = fromDetail ? versionId : null;
-    setBusyKey(`activate:${name}:${versionId}`);
+    const key = `activate:${name}:${versionId}`;
+    setBusyKey(key);
     if (fromDetail && openVersionRef.current === versionId) {
       setDetailError(null);
       setDetailNotice(null);
@@ -331,6 +305,7 @@ export default function PluginsScreen() {
         'Could not use this skill pack version.',
         postJson({ version_id: versionId }),
       );
+      if (!mountedRef.current) return;
       const label = versionNo !== null ? `version ${versionNo}` : 'the selected version';
       const msg = `Now using ${label} of "${name}". You still need to switch it on in each chat where you want it.`;
       if (fromDetail && openVersionRef.current === versionId) {
@@ -339,19 +314,23 @@ export default function PluginsScreen() {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (openVersionRef.current === versionId) {
+      if (mountedRef.current && openVersionRef.current === versionId) {
         await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
+      if (!mountedRef.current) return;
       reportError(messageOf(e, 'Could not use this skill pack version.'), targetVersionId, name);
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) {
+        setBusyKey((cur) => (cur === key ? null : cur));
+      }
     }
   };
 
   const runDisable = async (name: string, fromDetail: boolean) => {
     const requestedVersionId = fromDetail ? openVersionRef.current : null;
-    setBusyKey(`disable:${name}`);
+    const key = `disable:${name}`;
+    setBusyKey(key);
     if (fromDetail && requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
       setDetailError(null);
       setDetailNotice(null);
@@ -365,6 +344,7 @@ export default function PluginsScreen() {
         'Could not disable skill pack.',
         postJson({}),
       );
+      if (!mountedRef.current) return;
       const msg = `Disabled "${name}" in every chat.`;
       if (requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
         setDetailNotice(msg);
@@ -372,20 +352,24 @@ export default function PluginsScreen() {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
+      if (mountedRef.current && requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
         await openVersionDetail(requestedVersionId, { preserveNotice: true });
       }
     } catch (e) {
+      if (!mountedRef.current) return;
       reportError(messageOf(e, 'Could not disable skill pack.'), requestedVersionId, name);
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) {
+        setBusyKey((cur) => (cur === key ? null : cur));
+      }
     }
   };
 
   const runDecide = async (version: SkillVersionDetail, decision: 'approve' | 'reject') => {
     // Guard against stale sheet state.
     if (openVersionRef.current !== version.id) return;
-    setBusyKey(`decide:${version.id}`);
+    const key = `decide:${version.id}`;
+    setBusyKey(key);
     setDetailError(null);
     setDetailNotice(null);
     try {
@@ -398,6 +382,7 @@ export default function PluginsScreen() {
           findings_sha256: version.findings_sha256,
         }),
       );
+      if (!mountedRef.current) return;
       const msg =
         decision === 'approve'
           ? `Approved "${version.name}". You can choose to use this version now.`
@@ -408,40 +393,51 @@ export default function PluginsScreen() {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (openVersionRef.current === version.id) {
+      if (mountedRef.current && openVersionRef.current === version.id) {
         await openVersionDetail(version.id, { preserveNotice: true });
       }
     } catch (e) {
+      if (!mountedRef.current) return;
       reportError(messageOf(e, `Could not ${decision} skill pack.`), version.id, version.name);
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) {
+        setBusyKey((cur) => (cur === key ? null : cur));
+      }
     }
   };
 
   const openLockCheck = () => {
+    lockSeqRef.current += 1;
     lockOpenRef.current = true;
     setLockOpen(true);
+    setLockLoading(false);
     setLockError(null);
     setLockResult(null);
     setLockText('');
   };
 
   const closeLockCheck = () => {
+    lockSeqRef.current += 1;
     lockOpenRef.current = false;
+    setLockLoading(false);
     setLockOpen(false);
   };
 
   const closeImport = () => {
+    importSeqRef.current += 1;
     importOpenRef.current = false;
+    setImportBusy(false);
     setImportOpen(false);
   };
 
   const loadCurrentLockfile = async () => {
+    const seq = ++lockSeqRef.current;
     setLockError(null);
     setLockResult(null);
     setLockLoading(true);
     try {
       const raw = await getJson<unknown>('/api/skill-packs/lock', 'Could not read current lockfile.');
+      if (!mountedRef.current || !lockOpenRef.current || lockSeqRef.current !== seq) return;
       const parsed = parseLockfile(raw);
       if (!parsed.ok) {
         setLockError(parsed.error);
@@ -449,9 +445,12 @@ export default function PluginsScreen() {
         setLockText(JSON.stringify(parsed.value, null, 2));
       }
     } catch (e) {
+      if (!mountedRef.current || !lockOpenRef.current || lockSeqRef.current !== seq) return;
       setLockError(messageOf(e, 'Could not read current lockfile.'));
     } finally {
-      setLockLoading(false);
+      if (mountedRef.current && lockOpenRef.current && lockSeqRef.current === seq) {
+        setLockLoading(false);
+      }
     }
   };
 
@@ -470,6 +469,7 @@ export default function PluginsScreen() {
       setLockError(parsedLock.error);
       return;
     }
+    const seq = ++lockSeqRef.current;
     const lock: Lockfile = parsedLock.value;
     setLockLoading(true);
     try {
@@ -478,6 +478,7 @@ export default function PluginsScreen() {
         'Could not check lockfile.',
         postJson({ lock }),
       );
+      if (!mountedRef.current || !lockOpenRef.current || lockSeqRef.current !== seq) return;
       const parsedResult = parseLockCheckResult(raw);
       if (!parsedResult.ok) {
         setLockError(parsedResult.error);
@@ -485,20 +486,25 @@ export default function PluginsScreen() {
         setLockResult(parsedResult.value);
       }
     } catch (e) {
+      if (!mountedRef.current || !lockOpenRef.current || lockSeqRef.current !== seq) return;
       setLockError(messageOf(e, 'Could not check lockfile.'));
     } finally {
-      setLockLoading(false);
+      if (mountedRef.current && lockOpenRef.current && lockSeqRef.current === seq) {
+        setLockLoading(false);
+      }
     }
   };
 
   const submitImport = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (importBusy) return;
     setImportError(null);
     const validated = validateImportForm(importForm);
     if (!validated.ok) {
       setImportError(validated.error);
       return;
     }
+    const seq = ++importSeqRef.current;
     setImportBusy(true);
     try {
       const raw = await getJson<unknown>(
@@ -506,34 +512,51 @@ export default function PluginsScreen() {
         'Could not import skill pack.',
         postJson(validated.value),
       );
+      if (!mountedRef.current) return;
       const parsed = parseImportResult(raw);
       if (!parsed.ok) {
-        setImportError(parsed.error);
+        if (importOpenRef.current && importSeqRef.current === seq) {
+          setImportError(parsed.error);
+        }
         return;
       }
       if (parsed.value.earlier_rejected) {
         setEarlierRejectedIds((prev) => ({ ...prev, [parsed.value.version_id]: true }));
       }
-      if (importOpenRef.current) {
+      const isCurrentImportSheet = importOpenRef.current && importSeqRef.current === seq;
+      if (isCurrentImportSheet) {
         importOpenRef.current = false;
         setImportOpen(false);
+        setImportForm(EMPTY_IMPORT_FORM);
       }
-      setImportForm(EMPTY_IMPORT_FORM);
       setActionNotice(
         parsed.value.existing
           ? `"${parsed.value.name}" was already imported at this commit.`
           : `Imported "${parsed.value.name}" waiting for review. Read it before approving.`,
       );
       await loadSkills();
-      if (canAutoOpenImported(openVersionRef.current, lockOpenRef.current)) {
+      if (
+        mountedRef.current &&
+        !importOpenRef.current &&
+        !lockOpenRef.current &&
+        canAutoOpenImported(openVersionRef.current, lockOpenRef.current)
+      ) {
         await openVersionDetail(parsed.value.version_id);
       }
     } catch (err) {
-      setImportError(messageOf(err, 'Could not import skill pack.'));
+      if (!mountedRef.current) return;
+      const msg = messageOf(err, 'Could not import skill pack.');
+      if (importOpenRef.current && importSeqRef.current === seq) {
+        setImportError(msg);
+      } else {
+        setActionError(msg);
+      }
     } finally {
-      // Clear own-work confirmation after every import attempt.
-      setImportForm((prev) => ({ ...prev, own_work: false }));
-      setImportBusy(false);
+      if (mountedRef.current && importOpenRef.current && importSeqRef.current === seq) {
+        // Clear own-work confirmation after every import attempt.
+        setImportForm((prev) => ({ ...prev, own_work: false }));
+        setImportBusy(false);
+      }
     }
   };
 
@@ -600,7 +623,9 @@ export default function PluginsScreen() {
                 type="button"
                 className="m-pill m-strong"
                 onClick={() => {
+                  importSeqRef.current += 1;
                   importOpenRef.current = true;
+                  setImportBusy(false);
                   setImportError(null);
                   setImportOpen(true);
                 }}

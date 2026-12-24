@@ -103,6 +103,11 @@ export default function AgentScreen({ itemId }: ScreenProps) {
 
   const mountedRef = useRef(true);
   const stopSeqRef = useRef(0);
+  const inboxSeqRef = useRef(0);
+  const tasksSeqRef = useRef(0);
+  const lifecyclesSeqRef = useRef(0);
+  const bgJobsSeqRef = useRef(0);
+  const adaptersSeqRef = useRef(0);
 
   if (prevItemId !== itemId) {
     setPrevItemId(itemId);
@@ -116,6 +121,11 @@ export default function AgentScreen({ itemId }: ScreenProps) {
     return () => {
       mountedRef.current = false;
       stopSeqRef.current += 1;
+      inboxSeqRef.current += 1;
+      tasksSeqRef.current += 1;
+      lifecyclesSeqRef.current += 1;
+      bgJobsSeqRef.current += 1;
+      adaptersSeqRef.current += 1;
     };
   }, []);
 
@@ -124,60 +134,64 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   }, []);
 
   const loadInbox = useCallback(async () => {
+    const seq = ++inboxSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/inbox', 'Could not check waiting approvals.');
       const data = normalizeInboxSummary(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && inboxSeqRef.current === seq) {
         setInbox({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && inboxSeqRef.current === seq) {
         setInbox({ kind: 'error', message: messageOf(e, 'Could not check waiting approvals.') });
       }
     }
   }, [markRead]);
 
   const loadOwnerTasks = useCallback(async () => {
+    const seq = ++tasksSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/owner-tasks', 'Could not load steps for you.');
       const data = normalizeOwnerTasks(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && tasksSeqRef.current === seq) {
         setOwnerTasks({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && tasksSeqRef.current === seq) {
         setOwnerTasks({ kind: 'error', message: messageOf(e, 'Could not load steps for you.') });
       }
     }
   }, [markRead]);
 
   const loadLifecycles = useCallback(async () => {
+    const seq = ++lifecyclesSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/agents/lifecycle', 'Could not load agents.');
       const data = normalizeLifecycles(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && lifecyclesSeqRef.current === seq) {
         setLifecycles({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && lifecyclesSeqRef.current === seq) {
         setLifecycles({ kind: 'error', message: messageOf(e, 'Could not load agents.') });
       }
     }
   }, [markRead]);
 
   const loadBgJobs = useCallback(async () => {
+    const seq = ++bgJobsSeqRef.current;
     try {
       const raw = await getJson<unknown>('/api/sandbox/bg', 'Could not load background commands.');
       const data = normalizeBgJobs(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && bgJobsSeqRef.current === seq) {
         setBgJobs({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && bgJobsSeqRef.current === seq) {
         setBgJobs({
           kind: 'error',
           message: messageOf(e, 'Could not load background commands.'),
@@ -187,18 +201,19 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   }, [markRead]);
 
   const loadAdapters = useCallback(async () => {
+    const seq = ++adaptersSeqRef.current;
     try {
       const raw = await getJson<unknown>(
         '/api/agents/external/adapters',
         'Could not load external agents.',
       );
       const data = normalizeAdapters(raw);
-      if (mountedRef.current) {
+      if (mountedRef.current && adaptersSeqRef.current === seq) {
         setAdapters({ kind: 'ready', data });
         markRead();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && adaptersSeqRef.current === seq) {
         setAdapters({ kind: 'error', message: messageOf(e, 'Could not load external agents.') });
       }
     }
@@ -214,10 +229,14 @@ export default function AgentScreen({ itemId }: ScreenProps) {
 
   // Initial load: reuse the exact `load*` functions so every throw (including normalize*) is caught.
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || !mountedRef.current) return;
       refreshAll();
-    }, 0);
-    return () => window.clearTimeout(timer);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAll]);
 
   // Poll background commands every few seconds while any command is stopping.
@@ -277,6 +296,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
       setConfirmStop(null);
       setDetail(null);
       setNotice(describeStopBgOutcome(command));
+      bgJobsSeqRef.current += 1;
       setBgJobs((prev) => {
         if (prev.kind !== 'ready') return prev;
         return {
@@ -335,8 +355,8 @@ export default function AgentScreen({ itemId }: ScreenProps) {
       </div>
 
       {notice && (
-        <div className="m-agent-note" role="status">
-          {notice}{' '}
+        <div className="m-agent-note">
+          <span role="status">{notice}</span>{' '}
           <button type="button" className="m-text-button" onClick={() => setNotice(null)}>
             Dismiss
           </button>
@@ -522,6 +542,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
                             <button
                               type="button"
                               className="m-agent-danger-btn"
+                              aria-label={`Stop ${formatCommand(job.argv)}`}
                               onClick={() => {
                                 setStopState({ busy: false, error: null });
                                 setConfirmStop(job);
