@@ -1,0 +1,948 @@
+//! Mobile Library universal search & honest storage summary (#138).
+//!
+//! - Searches local workspace files, saved mobile patterns, and chats.
+//! - Workspace-confined traversal: skips `.git`, `target`, `node_modules`,
+//!   `.next`, `dist`, `.harness-worktrees`, sensitive files via
+//!   `crate::search::is_sensitive_file_name`, and symlinks/junctions.
+//! - Redacts full text FIRST via `sandbox::redact_persisted` + delimiter-aware
+//!   token scrubbing BEFORE matching or snippet slicing.
+//! - Honest limits & errors: marks `truncated` when only the last 40 messages
+//!   of a chat are searched, when a file exceeds 256 KB, when the 4 MB total read
+//!   budget is hit, or when a result list is capped. One unreadable chat never
+//!   fails the rest of chat search.
+
+use crate::api::AppState;
+use crate::db::Database;
+use crate::images::redact_delimited_secrets;
+use crate::principal::OwnerOnly;
+use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".next",
+    "dist",
+    ".harness-worktrees",
+];
+const MAX_ENTRIES_VISITED: usize = 2_000;
+const MAX_FILE_READ_BYTES: u64 = 256 * 1024;
+const MAX_TOTAL_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DEPTH: usize = 8;
+const MAX_RESULTS: usize = 60;
+const PER_KIND_LIMIT: usize = 20;
+const MAX_SESSIONS_SCANNED: usize = 200;
+const MAX_EVENTS_PER_SESSION: usize = 40;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/library/search", get(search_handler))
+        .route("/library/storage", get(storage_handler))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub q: Option<String>,
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResultItem {
+    pub id: String,
+    pub kind: String, // files | images | chats
+    pub title: String,
+    pub subtitle: String,
+    pub snippet: String,
+    pub bytes: Option<u64>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageBucket {
+    pub readable: bool,
+    pub bytes: Option<u64>,
+    pub count: Option<usize>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+struct WalkStats {
+    truncated: bool,
+    unreadable_dirs: usize,
+}
+
+pub fn should_skip_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SKIP_DIRS.contains(&lower.as_str()) || crate::search::is_sensitive_file_name(name)
+}
+
+fn is_text_like(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "md" | "txt"
+                | "rs"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "css"
+                | "html"
+                | "svg"
+                | "py"
+                | "sql"
+                | "csv"
+        )
+    )
+}
+
+/// Slice a snippet from already-redacted text.
+fn make_snippet_from_redacted(redacted_text: &str, needle: &str) -> String {
+    let raw = if needle.is_empty() {
+        redacted_text.chars().take(160).collect::<String>()
+    } else {
+        let lower = redacted_text.to_ascii_lowercase();
+        let needle_lower = needle.to_ascii_lowercase();
+        if let Some(pos) = lower.find(&needle_lower) {
+            let start = pos.saturating_sub(48);
+            let slice_start = redacted_text
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|&i| i >= start)
+                .unwrap_or(0);
+            redacted_text[slice_start..].chars().take(160).collect::<String>()
+        } else {
+            redacted_text.chars().take(160).collect::<String>()
+        }
+    };
+    raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn walk_workspace(
+    root: &Path,
+    visit: &mut impl FnMut(&Path, &str, &fs::Metadata),
+) -> Result<WalkStats, String> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("Workspace folder could not be accessed: {e}"))?;
+    if root_meta.file_type().is_symlink() {
+        return Err("Refusing to traverse a symlinked workspace folder.".into());
+    }
+    if !root_meta.is_dir() {
+        return Err("Workspace path is not a directory.".into());
+    }
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("Could not resolve workspace folder: {e}"))?;
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canon_root.clone(), 0)];
+    let mut entries_seen = 0usize;
+    let mut truncated = false;
+    let mut unreadable_dirs = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if truncated {
+            break;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if depth == 0 {
+                    return Err(format!("Could not read workspace folder: {e}"));
+                }
+                unreadable_dirs += 1;
+                continue;
+            }
+        };
+        for entry in entries {
+            if entries_seen >= MAX_ENTRIES_VISITED {
+                truncated = true;
+                break;
+            }
+            entries_seen += 1;
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => {
+                    unreadable_dirs += 1;
+                    continue;
+                }
+            };
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if should_skip_name(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let canon_path = match path.canonicalize() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if !canon_path.starts_with(&canon_root) {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((canon_path, depth + 1));
+                }
+            } else if meta.is_file() {
+                let rel = canon_path
+                    .strip_prefix(&canon_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.to_string());
+                visit(&canon_path, &rel, &meta);
+            }
+        }
+    }
+    Ok(WalkStats {
+        truncated,
+        unreadable_dirs,
+    })
+}
+
+pub fn search_files(
+    workspace_root: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<(Vec<SearchResultItem>, bool), String> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let mut total_bytes_read = 0u64;
+
+    let stats = walk_workspace(workspace_root, &mut |path, rel, meta| {
+        if items.len() >= limit {
+            truncated = true;
+            return;
+        }
+        let redacted_rel = redact_delimited_secrets(rel);
+        let rel_match = q.is_empty() || redacted_rel.to_ascii_lowercase().contains(&q);
+        let mut snippet = String::new();
+        let mut content_match = false;
+
+        // Empty query never reads file contents.
+        if !q.is_empty() && is_text_like(path) {
+            if meta.len() > MAX_FILE_READ_BYTES {
+                truncated = true;
+            } else if total_bytes_read.saturating_add(meta.len()) > MAX_TOTAL_READ_BYTES {
+                truncated = true;
+            } else if let Ok(raw_text) = fs::read_to_string(path) {
+                total_bytes_read = total_bytes_read.saturating_add(meta.len());
+                // Redact FULL text BEFORE matching or slicing.
+                let redacted_text = redact_delimited_secrets(&raw_text);
+                if redacted_text.to_ascii_lowercase().contains(&q) {
+                    content_match = true;
+                }
+                if rel_match || content_match {
+                    snippet = make_snippet_from_redacted(&redacted_text, &q);
+                }
+            }
+        }
+        if rel_match || content_match {
+            let title = path
+                .file_name()
+                .map(|n| redact_delimited_secrets(&n.to_string_lossy()))
+                .unwrap_or_else(|| redacted_rel.clone());
+            items.push(SearchResultItem {
+                id: format!("file:{rel}"),
+                kind: "files".into(),
+                title,
+                subtitle: redacted_rel,
+                snippet,
+                bytes: Some(meta.len()),
+                updated_at: None,
+            });
+        }
+    })?;
+    Ok((items, truncated || stats.truncated || stats.unreadable_dirs > 0))
+}
+
+pub fn search_images(
+    db: &Database,
+    query: &str,
+    limit: usize,
+) -> Result<(Vec<SearchResultItem>, bool), String> {
+    let q = query.trim().to_ascii_lowercase();
+    let images = crate::images::list_images(db).map_err(|e| format!("Could not read images: {e}"))?;
+    let mut items = Vec::new();
+    let mut truncated = false;
+    for img in images {
+        let redacted_prompt = redact_delimited_secrets(&img.prompt);
+        let matched = q.is_empty()
+            || redacted_prompt.to_ascii_lowercase().contains(&q)
+            || img.style.to_ascii_lowercase().contains(&q);
+        if matched {
+            if items.len() >= limit {
+                truncated = true;
+                break;
+            }
+            items.push(SearchResultItem {
+                id: format!("image:{}", img.id),
+                kind: "images".into(),
+                title: redacted_prompt.clone(),
+                subtitle: format!("Pattern, made on this computer · {} · {}", img.aspect, img.style),
+                snippet: make_snippet_from_redacted(&redacted_prompt, &q),
+                bytes: Some(img.bytes),
+                updated_at: Some(img.updated_at),
+            });
+        }
+    }
+    Ok((items, truncated))
+}
+
+fn read_recent_event_texts(db: &Database, session_id: &str) -> Result<(Vec<String>, bool), String> {
+    let fetch_limit = (MAX_EVENTS_PER_SESSION + 1) as i64;
+    let mut payloads = db
+        .with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT payload_json FROM events
+                 WHERE session_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![session_id, fetch_limit], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .map_err(|e| format!("Could not read chat events: {e}"))?;
+    let hit_limit = payloads.len() > MAX_EVENTS_PER_SESSION;
+    if hit_limit {
+        payloads.truncate(MAX_EVENTS_PER_SESSION);
+    }
+    let redacted = payloads
+        .into_iter()
+        .map(|raw| {
+            let text = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("text")
+                        .or_else(|| v.get("content"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or(raw);
+            redact_delimited_secrets(&text)
+        })
+        .collect();
+    Ok((redacted, hit_limit))
+}
+
+pub fn search_chats(
+    db: &Database,
+    query: &str,
+    limit: usize,
+) -> Result<(Vec<SearchResultItem>, bool, Vec<String>), String> {
+    let q = query.trim().to_ascii_lowercase();
+    let sessions = db
+        .list_sessions()
+        .map_err(|e| format!("Could not read chats: {e}"))?;
+    let mut truncated = sessions.len() > MAX_SESSIONS_SCANNED;
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+
+    for s in sessions.into_iter().take(MAX_SESSIONS_SCANNED) {
+        let redacted_title = redact_delimited_secrets(&s.title);
+        let title_match = q.is_empty() || redacted_title.to_ascii_lowercase().contains(&q);
+        let mut snippet = String::new();
+        let mut event_match = false;
+
+        match read_recent_event_texts(db, &s.id) {
+            Ok((event_texts, hit_limit)) => {
+                if hit_limit {
+                    truncated = true;
+                }
+                for redacted_text in event_texts {
+                    if !q.is_empty() && redacted_text.to_ascii_lowercase().contains(&q) {
+                        event_match = true;
+                        snippet = make_snippet_from_redacted(&redacted_text, &q);
+                        break;
+                    }
+                    if snippet.is_empty() {
+                        snippet = make_snippet_from_redacted(&redacted_text, "");
+                    }
+                }
+            }
+            Err(e) => {
+                // One unreadable chat must not fail the entire chat search.
+                errors.push(format!("Chat \"{}\" could not be searched: {e}", redacted_title));
+            }
+        }
+
+        if title_match || event_match {
+            if items.len() >= limit {
+                truncated = true;
+                break;
+            }
+            items.push(SearchResultItem {
+                id: format!("chat:{}", s.id),
+                kind: "chats".into(),
+                title: redacted_title,
+                subtitle: format!("{} · {}", s.provider, s.model_id),
+                snippet,
+                bytes: None,
+                updated_at: Some(s.created_at),
+            });
+        }
+    }
+    Ok((items, truncated, errors))
+}
+
+pub fn measure_workspace(workspace_root: &Path) -> StorageBucket {
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+    match walk_workspace(workspace_root, &mut |_path, _rel, meta| {
+        total_bytes = total_bytes.saturating_add(meta.len());
+        count += 1;
+    }) {
+        Ok(stats) if stats.truncated || stats.unreadable_dirs > 0 => {
+            let reason = if stats.truncated {
+                format!(
+                    "Workspace scan reached limit ({MAX_ENTRIES_VISITED} entries); total is incomplete."
+                )
+            } else {
+                format!(
+                    "Could not read {} subfolder(s); workspace total is incomplete.",
+                    stats.unreadable_dirs
+                )
+            };
+            StorageBucket {
+                readable: false,
+                bytes: Some(total_bytes),
+                count: Some(count),
+                error: Some(reason),
+            }
+        }
+        Ok(_) => StorageBucket {
+            readable: true,
+            bytes: Some(total_bytes),
+            count: Some(count),
+            error: None,
+        },
+        Err(error) => StorageBucket {
+            readable: false,
+            bytes: None,
+            count: None,
+            error: Some(error),
+        },
+    }
+}
+
+pub fn measure_images(db: &Database) -> StorageBucket {
+    match crate::images::list_images(db) {
+        Ok(images) => {
+            let bytes = images
+                .iter()
+                .fold(0u64, |acc, img| acc.saturating_add(img.bytes));
+            StorageBucket {
+                readable: true,
+                bytes: Some(bytes),
+                count: Some(images.len()),
+                error: None,
+            }
+        }
+        Err(e) => StorageBucket {
+            readable: false,
+            bytes: None,
+            count: None,
+            error: Some(format!("Could not read images: {e}")),
+        },
+    }
+}
+
+pub fn measure_database(db_path: &Path) -> StorageBucket {
+    match fs::metadata(db_path) {
+        Ok(meta) => StorageBucket {
+            readable: true,
+            bytes: Some(meta.len()),
+            count: Some(1),
+            error: None,
+        },
+        Err(e) => StorageBucket {
+            readable: false,
+            bytes: None,
+            count: None,
+            error: Some(format!("Could not read database size: {e}")),
+        },
+    }
+}
+
+pub fn measure_chats(db: &Database) -> StorageBucket {
+    match db.list_sessions() {
+        Ok(sessions) => StorageBucket {
+            readable: true,
+            bytes: None,
+            count: Some(sessions.len()),
+            error: None,
+        },
+        Err(e) => StorageBucket {
+            readable: false,
+            bytes: None,
+            count: None,
+            error: Some(format!("Could not read chats: {e}")),
+        },
+    }
+}
+
+fn storage_total_bytes(
+    workspace: &StorageBucket,
+    images: &StorageBucket,
+    database: &StorageBucket,
+) -> Option<u64> {
+    if !(workspace.readable && images.readable && database.readable) {
+        return None;
+    }
+    Some(
+        workspace
+            .bytes?
+            .saturating_add(images.bytes?)
+            .saturating_add(database.bytes?),
+    )
+}
+
+async fn search_handler(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let q = query.q.unwrap_or_default();
+    let kind = match query
+        .kind
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "files" => "files",
+        "images" => "images",
+        "chats" => "chats",
+        _ => "all",
+    };
+    let per_kind_limit = if kind == "all" { PER_KIND_LIMIT } else { MAX_RESULTS };
+    let ws = state.config.data_dir.join("workspace");
+    let db = state.db.clone();
+    let q_clone = q.clone();
+    let kind_owned = kind.to_string();
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        let mut truncated = false;
+
+        if kind_owned == "all" || kind_owned == "files" {
+            match search_files(&ws, &q_clone, per_kind_limit) {
+                Ok((items, trunc)) => {
+                    truncated |= trunc;
+                    results.extend(items);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if kind_owned == "all" || kind_owned == "images" {
+            match search_images(&db, &q_clone, per_kind_limit) {
+                Ok((items, trunc)) => {
+                    truncated |= trunc;
+                    results.extend(items);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if kind_owned == "all" || kind_owned == "chats" {
+            match search_chats(&db, &q_clone, per_kind_limit) {
+                Ok((items, trunc, chat_errors)) => {
+                    truncated |= trunc;
+                    results.extend(items);
+                    errors.extend(chat_errors);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        (results, truncated, errors)
+    })
+    .await;
+
+    match outcome {
+        Ok((results, truncated, errors)) => Json(json!({
+            "query": q,
+            "kind": kind,
+            "results": results,
+            "truncated": truncated,
+            "errors": errors,
+        }))
+        .into_response(),
+        Err(e) => Json(json!({
+            "query": q,
+            "kind": kind,
+            "results": [],
+            "truncated": false,
+            "errors": [format!("Search failed: {e}")],
+        }))
+        .into_response(),
+    }
+}
+
+async fn storage_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
+    let ws = state.config.data_dir.join("workspace");
+    let workspace = tokio::task::spawn_blocking(move || measure_workspace(&ws))
+        .await
+        .unwrap_or_else(|e| StorageBucket {
+            readable: false,
+            bytes: None,
+            count: None,
+            error: Some(format!("Workspace scan failed: {e}")),
+        });
+    let images = measure_images(&state.db);
+    let database = measure_database(&state.config.db_path);
+    let chats = measure_chats(&state.db);
+    let total_bytes = storage_total_bytes(&workspace, &images, &database);
+
+    Json(json!({
+        "total_bytes": total_bytes,
+        "workspace": workspace,
+        "images": images,
+        "database": database,
+        "chats": chats,
+    }))
+    .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{build_router, AppState};
+    use crate::config::GatewayConfig;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    const TEST_OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123";
+
+    fn test_state(dir: &Path) -> AppState {
+        let mut cfg = GatewayConfig::default();
+        cfg.data_dir = dir.to_path_buf();
+        cfg.db_path = dir.join("test.db");
+        cfg.auth_token = TEST_OWNER_TOKEN.into();
+        let db = Database::open(&cfg.db_path).unwrap();
+        AppState {
+            durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+            superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+            collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+            inbox: crate::inbox::InboxState::open(&cfg.db_path, TEST_OWNER_TOKEN).unwrap(),
+            db,
+            config: cfg,
+            vault: crate::providers::SecretVault::default(),
+            warm_pool: crate::runtime::WarmPool::new(1),
+            discovery: Arc::new(RwLock::new(None)),
+            pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+            fleet: crate::fleet::FleetState::default(),
+            agents: crate::agents::AgentState::default(),
+            messaging: crate::messaging::MessagingState::default(),
+            blackboard: crate::blackboard::BlackboardState::default(),
+            offline: crate::offline::OfflineState::default(),
+            engine: crate::harness_engine::EngineRuntimeState::default(),
+            ecosystem: crate::local_engines::EcosystemState::default(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+        }
+    }
+
+    async fn call_status(app: &Router, uri: &str, token: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[test]
+    fn should_skip_name_uses_shared_sensitive_list_and_skip_dirs() {
+        assert!(should_skip_name(".git"));
+        assert!(should_skip_name(".GIT"));
+        assert!(should_skip_name("target"));
+        assert!(should_skip_name("node_modules"));
+        assert!(should_skip_name(".harness-worktrees"));
+        assert!(should_skip_name(".env"));
+        assert!(should_skip_name(".ENV.local"));
+        assert!(should_skip_name(".envrc"));
+        assert!(should_skip_name("credentials.json"));
+        assert!(should_skip_name("secrets.yaml"));
+        assert!(should_skip_name("id_rsa"));
+        assert!(should_skip_name("id_ed25519"));
+        assert!(should_skip_name("server.PEM"));
+        assert!(should_skip_name("private.key"));
+        assert!(should_skip_name("vault.kdbx"));
+        assert!(!should_skip_name("notes.md"));
+        assert!(!should_skip_name("env_helper.rs"));
+    }
+
+    #[test]
+    fn file_search_redacts_before_matching_and_skips_sensitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(ws.join("notes")).unwrap();
+        fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        fs::write(ws.join(".env"), "API_KEY=sk-ant-api03-abcdefghijklmnop12345").unwrap();
+        fs::write(ws.join("credentials.json"), "needle secret").unwrap();
+        fs::write(ws.join("node_modules/pkg/index.js"), "needle here").unwrap();
+        fs::write(
+            ws.join("notes/plan.md"),
+            "needle found with API_KEY=sk-proj-abcdefghijklmnop12345 and {\"k\":\"sk-ant-api03-abcdefghijklmnop12345\"}",
+        )
+        .unwrap();
+
+        let (secret_hits, _) = search_files(&ws, "sk-proj-abcdef", 20).unwrap();
+        assert!(secret_hits.is_empty());
+
+        let (items, _) = search_files(&ws, "needle", 20).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].subtitle, "notes/plan.md");
+        assert!(!items[0].snippet.contains("sk-proj-"));
+        assert!(!items[0].snippet.contains("sk-ant-"));
+        assert!(items[0].snippet.contains("[REDACTED_SECRET]"));
+    }
+
+    #[test]
+    fn empty_query_skips_file_reads_and_large_file_sets_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("big.txt"), "x".repeat((MAX_FILE_READ_BYTES + 64) as usize)).unwrap();
+
+        let (empty_items, empty_trunc) = search_files(&ws, "", 20).unwrap();
+        assert_eq!(empty_items.len(), 1);
+        assert!(empty_items[0].snippet.is_empty());
+        assert!(!empty_trunc);
+
+        let (_items, big_trunc) = search_files(&ws, "needle", 20).unwrap();
+        assert!(big_trunc);
+    }
+
+    #[test]
+    fn workspace_symlink_or_junction_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(outside.join("leak.txt"), "secret needle").unwrap();
+        fs::write(ws.join("ok.txt"), "safe needle").unwrap();
+
+        #[cfg(windows)]
+        let linked = {
+            let link = ws.join("escape_link");
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, ws.join("escape_link")).is_ok();
+
+        if linked {
+            let (items, _) = search_files(&ws, "needle", 20).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].subtitle, "ok.txt");
+        }
+    }
+
+    #[test]
+    fn missing_or_file_workspace_reports_unreadable_not_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = measure_workspace(&tmp.path().join("does-not-exist"));
+        assert!(!missing.readable);
+        assert!(missing.bytes.is_none());
+        assert!(missing.count.is_none());
+        assert!(missing.error.is_some());
+
+        let not_dir = tmp.path().join("plain.txt");
+        fs::write(&not_dir, "hello").unwrap();
+        let file_bucket = measure_workspace(&not_dir);
+        assert!(!file_bucket.readable);
+        assert!(file_bucket.error.is_some());
+    }
+
+    #[test]
+    fn incomplete_storage_scan_reports_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..=MAX_ENTRIES_VISITED {
+            fs::write(ws.join(format!("f{i}.txt")), "a").unwrap();
+        }
+        let bucket = measure_workspace(&ws);
+        assert!(!bucket.readable);
+        assert!(bucket.error.unwrap_or_default().contains("incomplete"));
+    }
+
+    #[test]
+    fn storage_total_bytes_is_none_when_any_bucket_unreadable() {
+        let ok = StorageBucket {
+            readable: true,
+            bytes: Some(10),
+            count: Some(1),
+            error: None,
+        };
+        let bad = StorageBucket {
+            readable: false,
+            bytes: Some(5),
+            count: Some(1),
+            error: Some("incomplete".into()),
+        };
+        assert_eq!(storage_total_bytes(&ok, &ok, &ok), Some(30));
+        assert_eq!(storage_total_bytes(&bad, &ok, &ok), None);
+        assert_eq!(storage_total_bytes(&ok, &bad, &ok), None);
+        assert_eq!(storage_total_bytes(&ok, &ok, &bad), None);
+    }
+
+    #[test]
+    fn search_chats_redacts_and_marks_truncated_over_40_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("chat.db")).unwrap();
+        let s = db
+            .create_session(
+                "Demo chat",
+                "local_only",
+                "test-model",
+                "local",
+                "Balanced",
+                "Standard",
+                "builtin",
+            )
+            .unwrap();
+        for i in 0..42 {
+            db.append_event(
+                &s.id,
+                "user",
+                "user",
+                "message",
+                serde_json::json!({ "text": format!("msg {i} hello key=sk-proj-abcdefghijklmnop12345") }),
+                false,
+            )
+            .unwrap();
+        }
+
+        let (secret_hits, _, _) = search_chats(&db, "sk-proj-abcdef", 10).unwrap();
+        assert!(secret_hits.is_empty());
+
+        let (hits, truncated, errors) = search_chats(&db, "hello", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(truncated);
+        assert!(errors.is_empty());
+        assert!(!hits[0].snippet.contains("sk-proj-"));
+        assert!(hits[0].snippet.contains("[REDACTED_SECRET]"));
+    }
+
+    #[tokio::test]
+    async fn all_kind_gives_each_kind_its_own_share_and_rejects_non_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..25 {
+            fs::write(ws.join(format!("item_{i}.txt")), "alpha").unwrap();
+        }
+        let s = state
+            .db
+            .create_session(
+                "Alpha chat",
+                "local_only",
+                "test-model",
+                "local",
+                "Balanced",
+                "Standard",
+                "builtin",
+            )
+            .unwrap();
+        state
+            .db
+            .append_event(
+                &s.id,
+                "user",
+                "user",
+                "message",
+                json!({ "text": "alpha" }),
+                false,
+            )
+            .unwrap();
+        crate::images::create_local_image(&state.db, "alpha pattern", None, None, None, 1).unwrap();
+
+        let (_, agent_token) = crate::principal::issue_agent(
+            &state.db,
+            &crate::principal::IssueAgent {
+                agent_id: "worker-1".into(),
+                session_id: "sess-1".into(),
+                caps: vec![],
+                max_sandbox_mode: None,
+                ttl_minutes: Some(10),
+                max_calls: None,
+                max_depth: None,
+            },
+        )
+        .unwrap();
+        let (_, phone_token) = crate::principal::issue_device(
+            &state.db,
+            &crate::principal::IssueDevice {
+                name: "phone-1".into(),
+                scopes: vec![crate::principal::DeviceScope::ReadApprovals],
+                ttl_days: Some(1),
+            },
+        )
+        .unwrap();
+        let app = build_router(state);
+
+        assert_eq!(
+            call_status(&app, "/api/library/search?q=alpha&kind=all", &agent_token).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_status(&app, "/api/library/storage", &phone_token).await,
+            StatusCode::FORBIDDEN
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/library/search?q=alpha&kind=all")
+            .header("authorization", format!("Bearer {TEST_OWNER_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["truncated"], true);
+        let items = body["results"].as_array().unwrap();
+        let files_n = items.iter().filter(|i| i["kind"] == "files").count();
+        let images_n = items.iter().filter(|i| i["kind"] == "images").count();
+        let chats_n = items.iter().filter(|i| i["kind"] == "chats").count();
+        assert_eq!(files_n, PER_KIND_LIMIT);
+        assert_eq!(images_n, 1);
+        assert_eq!(chats_n, 1);
+    }
+}
