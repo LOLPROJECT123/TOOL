@@ -717,6 +717,9 @@ textarea:focus-visible {
   font-size: 14.5px;
   line-height: 1.65;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
 }
 .md-p { margin: 0 0 10px; }
 .md-p:last-child { margin-bottom: 0; }
@@ -731,6 +734,8 @@ textarea:focus-visible {
   padding: 2px 5px;
   border-radius: 5px;
   background: rgba(127, 127, 127, 0.14);
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 .md-code-card {
   margin: 10px 0;
@@ -739,6 +744,7 @@ textarea:focus-visible {
   overflow: hidden;
   background: #141618;
   color: #e6edf3;
+  max-width: 100%;
 }
 .md-code-header {
   display: flex;
@@ -759,6 +765,7 @@ textarea:focus-visible {
   background: transparent;
   color: #e6edf3;
   font-size: 11.5px;
+  min-height: 24px;
   padding: 3px 9px;
   border-radius: 6px;
   cursor: pointer;
@@ -771,6 +778,24 @@ textarea:focus-visible {
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
+}
+
+.context-tuck-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  color: var(--text-primary);
+}
+.context-tuck-error {
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
 }
 
 /* ===== Integrated Codex Terminal Drawer ===== */

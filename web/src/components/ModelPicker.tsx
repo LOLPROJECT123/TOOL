@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { isValidModelPickerNeeds, parseOptionalPositiveInt } from './coreHelpers';
 import { modelKey } from './EngineHostPanel';
 
 // Model picker (#117). Owner-only. Shows what the gateway reports about each
@@ -327,6 +328,7 @@ function useLoads() {
   const [view, setView] = useState<LoadsView | null>(null);
   const [error, setError] = useState('');
   const [question, setQuestion] = useState<Question | null>(null);
+  const inFlightRef = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -355,17 +357,29 @@ function useLoads() {
   }, [refresh]);
 
   const send = async (url: string, body: Record<string, unknown>, method = 'POST') => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setError('');
     setQuestion(null);
     try {
-      const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
+      });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        if (typeof d.needs === 'string') setQuestion({ url, body, needs: d.needs, why: String(d.error), programs: d.programs });
-        else setError(typeof d.error === 'string' ? d.error : `Request failed (HTTP ${res.status}).`);
+        if (isValidModelPickerNeeds(d.needs)) {
+          setQuestion({ url, body, needs: d.needs, why: typeof d.error === 'string' ? d.error : 'Please confirm.', programs: d.programs });
+        } else {
+          setError(typeof d.error === 'string' ? d.error : 'Could not load model.');
+        }
       }
     } catch {
       setError('The gateway could not be reached.');
+    } finally {
+      inFlightRef.current = false;
     }
     await refresh();
   };
@@ -378,18 +392,34 @@ type Loading = ReturnType<typeof useLoads>;
 function Asking({ loading }: { loading: Loading }) {
   const q = loading.question;
   const box = useRef<HTMLDivElement>(null);
+  const descId = useId();
   // The question can appear far from the button: go to it, and back after.
   useEffect(() => {
     if (!q) return;
     const before = document.activeElement as HTMLElement | null;
     box.current?.focus();
-    return () => before?.focus();
+    return () => {
+      if (before?.isConnected) before.focus();
+    };
   }, [q]);
   if (!q) return null;
   const go = (extra: Record<string, unknown>) => void loading.send(q.url, { ...q.body, ...extra });
   return (
-    <div ref={box} tabIndex={-1} role="alertdialog" aria-label="Please confirm" className="card">
-      <p>{q.why}</p>
+    <div
+      ref={box}
+      tabIndex={-1}
+      role="alertdialog"
+      aria-label="Please confirm"
+      aria-describedby={descId}
+      className="card"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          loading.dismiss();
+        }
+      }}
+    >
+      <p id={descId}>{q.why}</p>
       {q.needs === 'program' ? (
         q.programs?.map((p) => (
           <button type="button" className="btn sm" key={p.path} style={{ overflowWrap: 'anywhere' }} onClick={() => go({ program: p.path })}>
@@ -397,9 +427,14 @@ function Asking({ loading }: { loading: Loading }) {
           </button>
         ))
       ) : (
-        <button type="button" className="btn sm" onClick={() => go({ [ANSWER[q.needs as keyof typeof ANSWER].field]: true })}>
-          {ANSWER[q.needs].label}
-        </button>
+        (() => {
+          const answer = ANSWER[q.needs];
+          return (
+            <button type="button" className="btn sm" onClick={() => go({ [answer.field]: true })}>
+              {answer.label}
+            </button>
+          );
+        })()
       )}
       <button type="button" className="btn sm" onClick={loading.dismiss}>
         Cancel
@@ -508,6 +543,7 @@ const KEEP = [
 function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
   const [keep, setKeep] = useState<string>('default');
   const [context, setContext] = useState('');
+  const [contextError, setContextError] = useState('');
   const view = loading.view;
   if (entry.provider === 'lmstudio') return <p className="muted-sm">Load it in LM Studio.</p>;
   if (entry.group !== 'device' || entry.not_for_chat || entry.file_check?.blocked || entry.file_check?.status === 'unreadable') return null;
@@ -527,7 +563,13 @@ function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
     return (
       <p className="muted-sm">
         In memory: {state}.{' '}
-        <select className="select-pill" aria-label={`Keep ${entry.name} loaded for`} value={keep} onChange={(e) => setKeep(e.target.value)}>
+        <select
+          className="select-pill"
+          style={{ maxWidth: '100%' }}
+          aria-label={`Keep ${entry.name} loaded for`}
+          value={keep}
+          onChange={(e) => setKeep(e.target.value)}
+        >
           {KEEP.map(([value, label]) => (
             <option key={value} value={value}>
               {label}
@@ -549,35 +591,49 @@ function LoadControls({ entry, loading }: { entry: Entry; loading: Loading }) {
   if (entry.provider !== 'llamacpp' || entry.hosted || entry.endpoint) return null;
   const suggested = entry.suggested_ctx?.tokens;
   const limit = entry.declared_ctx.value;
+  const trimmedContext = context.trim();
+  const parsedContext = trimmedContext === '' ? null : Number(trimmedContext);
+  const startLlama = () => {
+    if (trimmedContext !== '') {
+      if (parsedContext === null || !Number.isInteger(parsedContext) || parsedContext < 256 || parsedContext > 1048576) {
+        setContextError('Enter a whole number between 256 and 1,048,576 tokens, or leave blank for automatic.');
+        return;
+      }
+    }
+    setContextError('');
+    void loading.send('/api/model-picker/load', {
+      provider: 'llamacpp',
+      model_id: entry.model_id,
+      context: parsedContext,
+    });
+  };
   return (
     <p className="muted-sm">
       <label>
         Context size{' '}
         <input
           className="select-pill"
+          style={{ maxWidth: '100%' }}
           type="number"
           min="256"
           max="1048576"
           placeholder={suggested ? `${suggested} (suggested)` : 'automatic'}
           value={context}
-          onChange={(e) => setContext(e.target.value)}
+          onChange={(e) => {
+            setContext(e.target.value);
+            if (contextError) setContextError('');
+          }}
         />
       </label>{' '}
-      <button
-        type="button"
-        className="btn sm"
-        disabled={!!view?.llamacpp.busy}
-        onClick={() =>
-          void loading.send('/api/model-picker/load', {
-            provider: 'llamacpp',
-            model_id: entry.model_id,
-            context: context.trim() === '' ? null : Number(context),
-          })
-        }
-      >
+      <button type="button" className="btn sm" disabled={!!view?.llamacpp.busy} onClick={startLlama}>
         Start with llama.cpp
       </button>
-      {limit !== null && Number(context) > limit && (
+      {contextError && (
+        <span role="alert" style={{ display: 'block', color: 'var(--danger-text)' }}>
+          {contextError}
+        </span>
+      )}
+      {!contextError && limit !== null && parsedContext !== null && Number.isFinite(parsedContext) && parsedContext > limit && (
         <span role="status" style={{ display: 'block' }}>
           That is above the model's own limit of {limit} tokens. It may not start, or answer badly past the limit.
         </span>
@@ -612,11 +668,24 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
 
   // Only the newest request for the list may change the panel.
   const newest = useRef(0);
+  const promptRef = useRef(prompt);
+  const currentRef = useRef(current);
+  const actionBusyRef = useRef(false);
+
+  useEffect(() => {
+    promptRef.current = prompt;
+    currentRef.current = current;
+  }, [prompt, current]);
 
   const send = useCallback(async (url: string, method: string, body: unknown, wanted: () => boolean = () => true): Promise<unknown> => {
     setError('');
     try {
-      const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
+      });
       if (!res.ok) {
         const why = await errorText(res);
         if (wanted()) setError(why);
@@ -634,13 +703,11 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
     const mine = ++newest.current;
     const wanted = () => mine === newest.current;
     setBusy(true);
-    const request = { session_id: sessionId, privacy_class: privacyClass, prompt, current };
+    const request = { session_id: sessionId, privacy_class: privacyClass, prompt: promptRef.current, current: currentRef.current };
     const d = await send('/api/model-picker', 'POST', request, wanted);
     if (!wanted()) return;
     if (d) setLoaded({ chat: sessionId, list: d as PickerList });
     setBusy(false);
-    // The prompt and current model are read when asked, not on each keystroke.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [send, sessionId, privacyClass]);
 
   // The chat shown now and its loader, for replies that arrive after a switch.
@@ -668,26 +735,46 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
   };
 
   const pin = async (model: Key | null) => {
-    const request = { session_id: sessionId, privacy_class: privacyClass, model };
-    if (await send('/api/model-picker/pin', 'PUT', request, stillShown())) {
-      onPinChange?.();
-      await latestLoad.current();
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    try {
+      const request = { session_id: sessionId, privacy_class: privacyClass, model };
+      if (await send('/api/model-picker/pin', 'PUT', request, stillShown())) {
+        onPinChange?.();
+        await latestLoad.current();
+      }
+    } finally {
+      actionBusyRef.current = false;
     }
   };
 
   const use = async (model: Key) => {
-    const { provider, model_id, hosted } = model;
-    const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id, hosted };
-    const d = await send('/api/model-picker/use', 'POST', request, stillShown());
-    if (d) onChoose?.(d as PickedModel);
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    try {
+      const { provider, model_id, hosted } = model;
+      const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id, hosted };
+      const d = await send('/api/model-picker/use', 'POST', request, stillShown());
+      if (d) onChoose?.(d as PickedModel);
+    } finally {
+      actionBusyRef.current = false;
+    }
   };
 
   const allowPaid = async (allow: boolean) => {
-    if (await send('/api/model-picker/allow-paid', 'PUT', { allow })) await latestLoad.current();
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    try {
+      if (await send('/api/model-picker/allow-paid', 'PUT', { allow })) await latestLoad.current();
+    } finally {
+      actionBusyRef.current = false;
+    }
   };
 
   const entries = data?.entries ?? [];
   const options = (values: (string | null | undefined)[]) => [...new Set(values.filter((v): v is string => !!v))].sort();
+  const maxSizeGb = parseOptionalPositiveInt(maxSize);
+  const minContextTokens = parseOptionalPositiveInt(minContext);
   const visible = entries.filter((e) => {
     const ctx = e.loaded_ctx.value ?? e.declared_ctx.value;
     return (
@@ -695,15 +782,15 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
       (!quant || e.quant.value === quant) &&
       (!licence || e.licence.value === licence) &&
       (!capability || !!e.capabilities.value?.includes(capability)) &&
-      (!maxSize || (e.disk_gb.value !== null && e.disk_gb.value <= Number(maxSize))) &&
-      (!minContext || (ctx !== null && ctx >= Number(minContext))) &&
+      (maxSizeGb === null || (e.disk_gb.value !== null && e.disk_gb.value <= maxSizeGb)) &&
+      (minContextTokens === null || (ctx !== null && ctx >= minContextTokens)) &&
       (!onlyFits || e.fit.badge === 'fits')
     );
   });
   const nameOf = (k: Key) => entries.find((e) => same(k, e))?.name ?? k.model_id;
 
   const filter = (label: string, value: string, set: (v: string) => void, values: string[]) => (
-    <select className="select-pill" aria-label={label} value={value} onChange={(e) => set(e.target.value)}>
+    <select className="select-pill" style={{ maxWidth: '100%' }} aria-label={label} value={value} onChange={(e) => set(e.target.value)}>
       <option value="">{label}: any</option>
       {values.map((v) => (
         <option key={v} value={v}>
@@ -736,8 +823,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
               </strong>
             </p>
             <ul>
-              {data.choice.reasons.map((r) => (
-                <li key={r}>{r}</li>
+              {data.choice.reasons.map((r, i) => (
+                <li key={`${r}-${i}`}>{r}</li>
               ))}
             </ul>
             {data.choice.runners_up.map((r) => (
@@ -767,9 +854,9 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
           </section>
 
           <div className="control-group" style={{ flexWrap: 'wrap' }}>
-            <input className="select-pill" aria-label="Search models" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
-            <input className="select-pill" aria-label="Largest size in GB" type="number" min="0" placeholder="Max size GB" value={maxSize} onChange={(e) => setMaxSize(e.target.value)} />
-            <input className="select-pill" aria-label="Smallest context in tokens" type="number" min="0" placeholder="Min context" value={minContext} onChange={(e) => setMinContext(e.target.value)} />
+            <input className="select-pill" style={{ maxWidth: '100%' }} aria-label="Search models" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
+            <input className="select-pill" style={{ maxWidth: '100%' }} aria-label="Largest size in GB" type="number" min="0" placeholder="Max size GB" value={maxSize} onChange={(e) => setMaxSize(e.target.value)} />
+            <input className="select-pill" style={{ maxWidth: '100%' }} aria-label="Smallest context in tokens" type="number" min="0" placeholder="Min context" value={minContext} onChange={(e) => setMinContext(e.target.value)} />
             {filter('Quantisation', quant, setQuant, options(entries.map((e) => e.quant.value)))}
             {filter('Licence', licence, setLicence, options(entries.map((e) => e.licence.value)))}
             {filter('Capability', capability, setCapability, options(entries.flatMap((e) => e.capabilities.value ?? [])))}
@@ -778,8 +865,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
             </label>
           </div>
 
-          {data.notes.map((n) => (
-            <p className="muted-sm" key={n}>
+          {data.notes.map((n, i) => (
+            <p className="muted-sm" key={`${n}-${i}`}>
               {n}
             </p>
           ))}
