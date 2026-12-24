@@ -26,7 +26,7 @@ use crate::db::Database;
 use crate::providers::{GenerationMetrics, GenerationRequest};
 use axum::http::StatusCode;
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 /// Per paid provider, when `HARNESS_BUDGET_CAP_<PROVIDER>` is not set.
@@ -1073,7 +1073,7 @@ fn add_billed_column(conn: &Connection) -> rusqlite::Result<()> {
     if has(conn)? {
         return Ok(());
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_step(conn)?;
     if !has(&tx)? {
         match tx.execute_batch("ALTER TABLE spend_ledger ADD COLUMN billed_by_provider INTEGER;") {
             Err(e) if !e.to_string().contains("duplicate column name") => return Err(e),
@@ -1114,10 +1114,11 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     // into it, so upgrading does not reset anyone's caps.
     let done: bool = conn
         .query_row("SELECT 1 FROM spend_meta WHERE key = 'carryover_done'", [], |_| Ok(true))
-        .unwrap_or(false);
+        .optional()?
+        .is_some();
     if !done {
         let now = Utc::now().to_rfc3339();
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::db::begin_step(conn)?;
         for p in PAID_PROVIDERS {
             let total: f64 = tx.query_row(
                 "SELECT COALESCE(SUM(est_cost_usd), 0.0) FROM usage_ledger WHERE provider = ?1",
