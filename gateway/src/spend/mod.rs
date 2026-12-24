@@ -26,7 +26,7 @@ use crate::db::Database;
 use crate::providers::{GenerationMetrics, GenerationRequest};
 use axum::http::StatusCode;
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 /// Per paid provider, when `HARNESS_BUDGET_CAP_<PROVIDER>` is not set.
@@ -911,7 +911,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     // into it, so upgrading does not reset anyone's caps.
     let done: bool = conn
         .query_row("SELECT 1 FROM spend_meta WHERE key = 'carryover_done'", [], |_| Ok(true))
-        .unwrap_or(false);
+        .optional()?
+        .is_some();
     if !done {
         let now = Utc::now().to_rfc3339();
         let tx = crate::db::begin_step(conn)?;
