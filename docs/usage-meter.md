@@ -62,6 +62,13 @@ Amounts are in US dollars.
   including one still held when TOOL was restarted) are shown separately.
   While there are unconfirmed calls, spent is "at least", unless a price
   behind it may be too high.
+- `unconfirmed_calls` is the number of unconfirmed calls, on each provider's
+  line and on the period as a whole. It is 0 only when there are none, and
+  `null` for this chat's paid lines, where it is not known.
+- A call answered by a model whose price is not known can hold $0. Then that
+  provider's unconfirmed amount, and the period's, are unknown: what the other
+  calls hold is no limit either way. A really free call does not do this, and
+  spent is not affected.
 - A settled figure is an estimate when its price was typed in, is an upper
   bound or has no price for cached input, when the price row is gone, when the
   call may not have been billed, or when it was carried over from before the

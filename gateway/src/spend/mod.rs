@@ -49,17 +49,28 @@ pub enum SpendError {
     /// `in_the_way`: a longer row that begins the name, and the shorter row it
     /// keeps from pricing it.
     NoPrice { provider: String, model: String, local_label_host: Option<Option<String>>, in_the_way: Option<(String, String)> },
-    PriceExpired { provider: String, model: String, expired_on: String },
+    /// `pattern` and `match_kind` are those of the row that expired.
+    PriceExpired { provider: String, model: String, expired_on: String, pattern: String, match_kind: String },
+    /// The price rows could not be read, which is not the same as no row.
+    PricesUnreadable(String),
     BadEstimate { detail: String },
     Db(String),
 }
 
 /// How to add a missing price row. Settings only lists the rows.
-const ADD_A_PRICE: &str = "To add a price row, send it to PUT /api/spend/prices (Settings only lists the rows). A row for several versions of a model has match_kind \"prefix\" and a model_pattern that ends in \"-\". Such a row does not cover the name without the \"-\", which needs its own row.";
+const ADD_A_PRICE: &str = "To add a price row for this exact name, send it to PUT /api/spend/prices with the name as model_pattern and match_kind \"exact\" (Settings only lists the rows). A row for several versions of a model has match_kind \"prefix\" and a model_pattern that ends in \"-\". Such a row does not cover the name without the \"-\", which needs its own row.";
+
+/// A name from a row or a request as a message shows it: the first 100
+/// characters, with "…" when there is more.
+fn short(name: &str) -> String {
+    match name.char_indices().nth(100) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_string(),
+    }
+}
 
 /// A sentence naming the row that stops a shorter one from pricing a name.
 fn row_in_the_way(rows: &Option<(String, String)>) -> String {
-    let short = |p: &str| p.chars().take(100).collect::<String>();
     match rows {
         Some((longer, shorter)) => format!(
             " The name begins with the price row '{}', so the shorter row '{}' does not price it.",
@@ -99,23 +110,24 @@ impl std::fmt::Display for SpendError {
             SpendError::NoPrice { provider, model, local_label_host: Some(host), in_the_way } => write!(
                 f,
                 "'{}' is a local engine, but its address {} is not recognised as this computer or your local network, so it counts as a paid service. No price is on file for {} / {}, so nothing was sent. Plain names like 'ollama', 'host.docker.internal' or Tailscale names are not recognised; use localhost, a .local name, or the machine's IP address on your network.{} {}",
-                provider,
-                host.as_deref().map(|h| format!("'{}'", h)).unwrap_or_else(|| "(not shown)".into()),
-                provider,
-                model,
+                short(provider),
+                host.as_deref().map(|h| format!("'{}'", short(h))).unwrap_or_else(|| "(not shown)".into()),
+                short(provider),
+                short(model),
                 row_in_the_way(in_the_way),
                 ADD_A_PRICE
             ),
             SpendError::NoPrice { provider, model, local_label_host: None, in_the_way } => write!(
                 f,
                 "No price is on file for {} / {}, so the cost cannot be capped and nothing was sent.{} {} Or use a local model.",
-                provider, model, row_in_the_way(in_the_way), ADD_A_PRICE
+                short(provider), short(model), row_in_the_way(in_the_way), ADD_A_PRICE
             ),
-            SpendError::PriceExpired { provider, model, expired_on } => write!(
+            SpendError::PriceExpired { provider, model, expired_on, pattern, match_kind } => write!(
                 f,
-                "The price on file for {} / {} expired on {}. Check the provider's price page and update the row in Settings.",
-                provider, model, expired_on
+                "The price on file for {} / {} expired on {}, so nothing was sent. Check the provider's price page, then send the row again to PUT /api/spend/prices with model_pattern '{}', match_kind \"{}\" and a new expires_on (Settings only lists the rows).",
+                short(provider), short(model), expired_on, short(pattern), match_kind
             ),
+            SpendError::PricesUnreadable(e) => write!(f, "The prices couldn't be read ({}), so the call was not sent.", e),
             SpendError::BadEstimate { detail } => write!(f, "The cost could not be estimated ({}), so the call was not sent.", detail),
             SpendError::Db(e) => write!(f, "The spending ledger could not be read ({}), so the call was not sent.", e),
         }
@@ -132,6 +144,7 @@ impl SpendError {
             SpendError::StepCap { .. } => "step_cap",
             SpendError::NoPrice { .. } => "no_price",
             SpendError::PriceExpired { .. } => "price_expired",
+            SpendError::PricesUnreadable(_) => "prices_unreadable",
             SpendError::BadEstimate { .. } => "bad_estimate",
             SpendError::Db(_) => "ledger_unavailable",
         }
@@ -139,7 +152,7 @@ impl SpendError {
 
     pub fn status(&self) -> StatusCode {
         match self {
-            SpendError::Db(_) => StatusCode::SERVICE_UNAVAILABLE,
+            SpendError::Db(_) | SpendError::PricesUnreadable(_) => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::PAYMENT_REQUIRED,
         }
     }
@@ -382,7 +395,11 @@ pub(crate) fn reserve_ask(
             let (estimate, price) = match cap {
                 None => (0.0, None),
                 Some(cap) => {
-                    let price = match prices::lookup(conn, ask.provider, ask.model, now)? {
+                    let found = match prices::lookup(conn, ask.provider, ask.model, now) {
+                        Ok(found) => found,
+                        Err(e) => return Ok(Err(SpendError::PricesUnreadable(e.to_string()))),
+                    };
+                    let price = match found {
                         Ok(p) => p,
                         Err(SpendError::NoPrice { provider, model, in_the_way, .. }) if crate::providers::is_local_engine(ask.provider) => {
                             // Host only: never the path or credentials.
@@ -458,6 +475,16 @@ pub(crate) fn reserve_ask(
         done: false.into(),
         state: std::sync::atomic::AtomicU8::new(UNUSED),
     })
+}
+
+/// What prices the model that answered a call.
+enum Answer {
+    /// The reserved row: the same model, or no name was reported.
+    Reserved,
+    /// Another row, and whether it is that model's own.
+    Row(prices::PriceRow, bool),
+    /// No row fits the name, or the rows could not be read.
+    Unknown,
 }
 
 const UNUSED: u8 = 0;
@@ -589,39 +616,44 @@ impl Permit {
         self.record(metrics, true)
     }
 
-    /// The row to price the answering model with when the reserved row is not
-    /// the right one, and whether that row is that model's own. `None`: keep
-    /// the reserved row (same model, nothing reported, or no row on file).
-    fn answering_price(&self, metrics: &GenerationMetrics) -> Option<(prices::PriceRow, bool)> {
-        let (db, answered) = (self.db.as_ref()?, metrics.model_answered.as_deref()?);
+    /// What prices the model that answered.
+    fn answering_price(&self, metrics: &GenerationMetrics) -> Answer {
+        let (Some(db), Some(answered)) = (self.db.as_ref(), metrics.model_answered.as_deref()) else {
+            return Answer::Reserved;
+        };
         let name = prices::normalize(answered);
-        if name == prices::normalize(&self.model) {
-            return None;
+        if name.is_empty() || name == prices::normalize(&self.model) {
+            return Answer::Reserved;
         }
         let asked = prices::normalize(&self.model);
         let dated = dated_form(&name, &asked) || dated_form(&asked, &name);
-        let row = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())).ok().and_then(Result::ok);
-        let Some(row) = row else {
+        let Ok(found) = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())) else {
+            return Answer::Unknown;
+        };
+        let Ok(row) = found else {
             // No price for the answering name. If a row's name begins it, it
             // is another version of something priced: the dearer of that row
-            // and the reserved one, unconfirmed. Otherwise the reserved row.
+            // and the reserved one, unconfirmed. If none does, the price is
+            // not known.
             if dated {
-                return None;
+                return Answer::Reserved;
             }
-            let held = self.price.as_ref()?;
-            let begun = db.with_conn(|c| Ok(prices::begun_by(c, &self.provider, answered)?)).ok().flatten();
+            let Some(held) = self.price.as_ref() else { return Answer::Reserved };
+            let Ok(begun) = db.with_conn(|c| Ok(prices::begun_by(c, &self.provider, answered)?)) else {
+                return Answer::Unknown;
+            };
             // Only a date or a number after the reserved row's own name, and no
             // longer row begins it: that row's model.
             let longer = begun.as_ref().is_some_and(|b| b.model_pattern.len() > held.model_pattern.len());
             if !longer && names_model(answered, &held.model_pattern) {
-                return None;
+                return Answer::Reserved;
             }
             let another = name.starts_with(&held.model_pattern) && !prices::covers(&held.model_pattern, answered);
             if begun.is_none() && !another {
-                return None;
+                return Answer::Unknown;
             }
             let dearer = begun.filter(|b| prices::cost_of(b, metrics) > prices::cost_of(held, metrics));
-            return Some((dearer.unwrap_or_else(|| held.clone()), false));
+            return Answer::Row(dearer.unwrap_or_else(|| held.clone()), false);
         };
         // A dated name of the asked model, or of the reserved row (an owner's
         // exact price), stays on the reserved row unless a longer row is that
@@ -632,10 +664,10 @@ impl Permit {
         let reserved = self.price.as_ref().map(|p| p.model_pattern.as_str());
         let longer_own = |p: &str| row.model_pattern.len() > p.len() && names_model(answered, &row.model_pattern);
         if reserved.is_some_and(|p| !longer_own(p) && same(p)) {
-            return None;
+            return Answer::Reserved;
         }
         let own = names_model(answered, &row.model_pattern);
-        Some((row, own))
+        Answer::Row(row, own)
     }
 
     fn record(&self, metrics: &mut GenerationMetrics, declined: bool) -> f64 {
@@ -668,29 +700,43 @@ impl Permit {
             // self-reported cost is ignored in favour of the price row.
             billed = Some(true);
             metrics.est_cost_usd
-        } else if let Some((p, own)) = self.answering_price(metrics) {
-            let c = prices::cost_of(&p, metrics);
-            metrics.est_cost_usd = c;
-            unsure = !own;
-            billed = Some(false);
-            metrics.cost_source = if own {
-                "price_row_answering_model".into()
-            } else {
-                // Another model answered and has no row of its own.
-                "price_row_other_model_unconfirmed".into()
-            };
-            source = Some(p.source);
-            c
-        } else if let Some(p) = &self.price {
-            let c = prices::cost_of(p, metrics);
-            metrics.est_cost_usd = c;
-            metrics.cost_source = "price_row".into();
-            billed = Some(false);
-            c
         } else {
-            f64::NAN
+            match (self.answering_price(metrics), &self.price) {
+                (Answer::Row(p, own), _) => {
+                    let c = prices::cost_of(&p, metrics);
+                    metrics.est_cost_usd = c;
+                    unsure = !own;
+                    billed = Some(false);
+                    metrics.cost_source = if own {
+                        "price_row_answering_model".into()
+                    } else {
+                        // Another model answered and has no row of its own.
+                        "price_row_other_model_unconfirmed".into()
+                    };
+                    source = Some(p.source);
+                    c
+                }
+                (Answer::Unknown, Some(p)) => {
+                    // No row says what this cost: what was held stays held,
+                    // unconfirmed, and it is never counted as less.
+                    let c = prices::cost_of(p, metrics).max(self.reserved_usd);
+                    metrics.est_cost_usd = c;
+                    unsure = true;
+                    metrics.cost_source = "price_row_other_model_unconfirmed".into();
+                    c
+                }
+                (_, Some(p)) => {
+                    let c = prices::cost_of(p, metrics);
+                    metrics.est_cost_usd = c;
+                    metrics.cost_source = "price_row".into();
+                    billed = Some(false);
+                    c
+                }
+                (_, None) => f64::NAN,
+            }
         };
-        if declined && self.paid && actual.is_finite() {
+        // An unconfirmed cost keeps saying so, also for a declined call.
+        if declined && self.paid && !unsure && actual.is_finite() {
             metrics.cost_source = "declined_may_not_be_billed".into();
         }
         if !actual.is_finite() || actual < 0.0 {
@@ -856,13 +902,32 @@ pub fn budget_rows(db: &Database) -> serde_json::Value {
         .map(|p| {
             let spent = provider_spent(db, p);
             let cap = provider_cap(p);
-            let (state, note) = match (&spent, &cap) {
+            // Calls answered by a model whose price is not certain: only they
+            // are unconfirmed with a cost on record.
+            let uncertain: i64 = db
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM spend_ledger WHERE provider = ?1 AND paid = 1 AND status = 'unconfirmed' AND actual_usd IS NOT NULL",
+                        params![p],
+                        |r| r.get(0),
+                    )?)
+                })
+                // Unreadable: `spent` says so.
+                .unwrap_or(0);
+            let (state, mut note) = match (&spent, &cap) {
                 (Err(e), _) => ("refusing", format!("Ledger unreadable: {}", e)),
                 (_, Err(e)) => ("refusing", e.to_string()),
                 (Ok(_), Ok(c)) if *c <= 0.0 => ("off", format!("{} is 0: paid calls are off.", cap_env_var(p))),
                 (Ok(s), Ok(c)) if s >= c => ("cap_reached", "Cap reached.".to_string()),
                 _ => ("ok", String::new()),
             };
+            if uncertain > 0 {
+                let more = format!(
+                    "The price of {} answered by another model than asked for isn't known for certain, so more may have been spent.",
+                    if uncertain == 1 { "1 call".to_string() } else { format!("{} calls", uncertain) }
+                );
+                note = if note.is_empty() { more } else { format!("{} {}", note, more) };
+            }
             serde_json::json!({
                 "provider": p,
                 "spent_usd": spent.as_ref().ok().map(|s| round(*s)),
@@ -870,6 +935,7 @@ pub fn budget_rows(db: &Database) -> serde_json::Value {
                 "remaining_usd": match (&spent, &cap) { (Ok(s), Ok(c)) => Some(round((c - s).max(0.0))), _ => None },
                 "state": state,
                 "note": note,
+                "price_uncertain_calls": uncertain,
                 "cap_setting": cap_env_var(p),
             })
         })
