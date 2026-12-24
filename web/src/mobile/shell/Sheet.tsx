@@ -12,8 +12,10 @@ export function Sheet({ title, onClose, side, children }: { title: string; onClo
     const before = document.activeElement as HTMLElement | null;
     if (dialog && !dialog.open) dialog.showModal();
     return () => {
-      dialog?.close();
-      before?.focus();
+      const active = document.activeElement;
+      const wasInside = !active || active === document.body || !!dialog?.contains(active);
+      if (dialog?.open) dialog.close();
+      if (wasInside && before && before.isConnected && typeof before.focus === 'function') before.focus();
     };
   }, []);
   return (

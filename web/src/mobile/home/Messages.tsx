@@ -8,10 +8,14 @@ import type { Chat } from './useChat';
 function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: string) => Promise<void> }) {
   const [copied, setCopied] = useState(false);
   const p = event.payload;
+  const text = typeof p?.text === 'string' ? p.text : '';
   const tucked = event.event_type === 'compaction_summary' && p?.snapshot_id && !event.compacted;
   const mine = event.actor_kind === 'user';
-  if (!tucked && !p?.text) return null;
-  const metrics = p?.metrics;
+  if (!tucked && !text) return null;
+  const metrics = p?.metrics && typeof p.metrics === 'object' ? p.metrics : null;
+  const hasTok = metrics !== null && typeof metrics.tok_per_sec === 'number' && Number.isFinite(metrics.tok_per_sec);
+  const hasTtft = metrics !== null && typeof metrics.ttft_ms === 'number' && Number.isFinite(metrics.ttft_ms);
+  const hasCost = metrics !== null && typeof metrics.est_cost_usd === 'number' && Number.isFinite(metrics.est_cost_usd);
   return (
     <li className={mine ? 'm-msg m-mine' : 'm-msg'}>
       <span className="m-hidden">{mine ? 'You:' : `${event.actor_kind}:`}</span>
@@ -19,9 +23,9 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
         {tucked ? (
           <ContextTuckChip event={event} onPutBack={onPutBack} />
         ) : event.actor_kind === 'assistant' ? (
-          <MarkdownRenderer content={p.text ?? ''} />
+          <MarkdownRenderer content={text} />
         ) : (
-          p.text
+          text
         )}
       </div>
       {!mine && !tucked && (
@@ -29,8 +33,10 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
           {(p as { stopped_early?: boolean }).stopped_early && <span>Stopped early · tokens and cost not reported</span>}
           {metrics && (
             <span>
-              {metrics.tok_per_sec} tok/s (reported) · TTFT {metrics.ttft_ms}ms (reported) · {cacheLabel(metrics)}
-              {prefixLabel(metrics.prefix) && ` · ${prefixLabel(metrics.prefix)}`} · ${metrics.est_cost_usd.toFixed(5)}
+              {hasTok ? `${metrics.tok_per_sec} tok/s (reported)` : '— tok/s'} · {hasTtft ? `TTFT ${metrics.ttft_ms}ms (reported)` : 'TTFT n/a'} ·{' '}
+              {cacheLabel(metrics)}
+              {prefixLabel(metrics.prefix) && ` · ${prefixLabel(metrics.prefix)}`}
+              {hasCost ? ` · $${metrics.est_cost_usd.toFixed(5)}` : ''}
             </span>
           )}
           <button
@@ -38,7 +44,7 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
             className="m-text-button"
             onClick={async () => {
               try {
-                await navigator.clipboard.writeText(p.text ?? '');
+                await navigator.clipboard.writeText(text);
                 setCopied(true);
               } catch {
                 /* clipboard unavailable */
