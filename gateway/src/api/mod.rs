@@ -1030,11 +1030,32 @@ pub(crate) struct EndOnPanic {
 
 impl Drop for EndOnPanic {
     fn drop(&mut self) {
-        if std::thread::panicking() && self.hub.is_working(&self.session_id) {
-            let _ = self.db.update_session_status(&self.session_id, "error");
+        if !std::thread::panicking() {
+            return;
+        }
+        // Only this run: a newer one of the chat is left as it is.
+        let mine = self.hub.snapshot(&self.session_id);
+        if mine.is_some_and(|r| r.epoch == self.epoch && r.state == RunState::Working) {
+            // The database may be what panicked. A second panic here would
+            // end the gateway, so it is caught.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.db.update_session_status(&self.session_id, "error")
+            }));
             let data = serde_json::json!({ "error": "Something went wrong while writing the reply." });
             self.hub.finish(&self.session_id, &self.epoch, RunState::Failed, "error", data);
         }
+    }
+}
+
+/// Chats whose next streamed send panics at the named step.
+#[cfg(test)]
+pub(crate) static PANIC_AT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn panic_at(session_id: &str, step: &'static str) {
+    if PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()).remove(&(session_id.to_string(), step)) {
+        panic!("a test's panic: {step}");
     }
 }
 
@@ -1707,6 +1728,15 @@ pub(crate) async fn stream_message(
                 .into_response()
         }
     };
+    // From here on a panic ends the run; moved into the task that writes.
+    let writing = EndOnPanic {
+        hub: hub.clone(),
+        db: state.db.clone(),
+        session_id: session_id.clone(),
+        epoch: epoch.clone(),
+    };
+    #[cfg(test)]
+    panic_at(&session_id, "reserved");
 
     let user_event = match crate::chat_queue::user_event(
         &state.db,
@@ -1727,14 +1757,6 @@ pub(crate) async fn stream_message(
     };
 
     let _ = state.db.update_session_status(&session_id, "running");
-    let end_on_panic = || EndOnPanic {
-        hub: hub.clone(),
-        db: state.db.clone(),
-        session_id: session_id.clone(),
-        epoch: epoch.clone(),
-    };
-    let _preparing = end_on_panic();
-    let writing = end_on_panic();
 
     // Only when the client stated its window or the provider is local: the 16384 fallback is a
     // guess and must not truncate ordinary cloud chats.
@@ -1860,6 +1882,9 @@ pub(crate) async fn stream_message(
                 "privacy_class": gen_req.privacy_class,
             }),
         );
+
+        #[cfg(test)]
+        panic_at(&sid_bg, "writing");
 
         // Stop pressed while the message was being prepared: nothing is sent.
         if crate::chat_queue::hold_back(&state_bg, &sid_bg, stops) {
