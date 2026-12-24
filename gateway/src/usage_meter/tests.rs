@@ -460,11 +460,14 @@ fn this_chat_is_a_lower_bound_from_its_saved_replies() {
     is(&by("openrouter")["spent"], "estimated", 1.0, "provider reported");
     // A reply with no reported usage is not money spent.
     unknown(&by("gemini")["spent"]);
-    assert_eq!(by("ollama"), json!({ "provider": "ollama", "no_cost": true }));
+    assert_eq!(by("ollama"), json!({ "provider": "ollama", "no_cost": true, "unconfirmed_calls": 0 }));
     is(&chat["spent"], "estimated", 1.75, "TOOL's estimate");
     assert_eq!(chat["spent"]["at_least"], true);
     unknown(&chat["reserved"]);
     unknown(&chat["unconfirmed"]);
+    // Saved replies don't say which calls are unconfirmed: null, not 0.
+    assert_eq!(by("claude").get("unconfirmed_calls"), Some(&Json::Null));
+    assert_eq!(chat.get("unconfirmed_calls"), Some(&Json::Null));
 }
 
 #[test]
@@ -476,7 +479,8 @@ fn a_local_only_chat_has_no_cost() {
     let v = answer(&e, &sid, "2026-06-01T13:00:00Z");
     for period in ["chat", "today", "all_time"] {
         assert_eq!(v["money"][period]["no_cost"], true, "{period} {v}");
-        assert_eq!(v["money"][period]["providers"], json!([{ "provider": "ollama", "no_cost": true }]));
+        let local = json!([{ "provider": "ollama", "no_cost": true, "unconfirmed_calls": 0 }]);
+        assert_eq!(v["money"][period]["providers"], local);
     }
 }
 
@@ -830,6 +834,57 @@ fn replies_by_an_answering_model_and_declined_ones_are_counted_apart() {
 }
 
 #[test]
+fn an_unconfirmed_call_with_no_known_price_makes_the_figure_unknown() {
+    let e = env();
+    let sid = chat(&e);
+    let at = "2026-06-01T11:00:00+00:00";
+    let now = "2026-06-01T13:00:00Z";
+    // A free price that failed: nothing is held and nothing was owed.
+    row(&e.db, "claude", true, "unconfirmed", 0.0, None, "price table", at);
+    row(&e.db, "claude", true, "unconfirmed", 0.02, None, "price table", at);
+    for period in ["today", "all_time"] {
+        let v = answer(&e, &sid, now);
+        is(&v["money"][period]["unconfirmed"], "estimated", 0.02, "spend ledger");
+        assert_eq!(v["money"][period]["unconfirmed_calls"], 2);
+    }
+    // One whose price is not known: $0.02 is then no limit either way. The
+    // other provider's figure stays, the total does not.
+    row(&e.db, "claude", true, "unconfirmed", 0.0, Some(0.0), "price table", at);
+    row(&e.db, "openai", true, "unconfirmed", 0.5, None, "price table", at);
+    settled(&e.db, "openai", 1.0, at);
+    let v = answer(&e, &sid, now);
+    for period in ["today", "all_time"] {
+        unknown(&v["money"][period]["unconfirmed"]);
+        unknown(&v["money"][period]["providers"][0]["unconfirmed"]);
+        is(&v["money"][period]["providers"][1]["unconfirmed"], "estimated", 0.5, "spend ledger");
+        assert_eq!(v["money"][period]["unconfirmed_calls"], 4);
+        assert_eq!(v["money"][period]["providers"][0]["unconfirmed_calls"], 3);
+        assert_eq!(v["money"][period]["providers"][1]["unconfirmed_calls"], 1);
+        is(&v["money"][period]["spent"], "estimated", 1.0, "spend ledger");
+        // A call still held with a free price is not an unconfirmed one.
+        is(&v["money"][period]["reserved"], "exact", 0.0, "spend ledger");
+    }
+    // A chat's saved replies say nothing about unconfirmed calls: no count.
+    assert!(v["money"]["chat"]["unconfirmed_calls"].is_null(), "{v}");
+    let conn = store::open_read(&e.state.config.db_path).unwrap();
+    let h = history(&conn, &e.cache, &clock(now), 3).unwrap();
+    unknown(&h["rows"][0]["unconfirmed"]);
+    assert_eq!(h["rows"][0]["unconfirmed_calls"], 3);
+}
+
+#[test]
+fn a_period_with_no_unconfirmed_call_counts_none() {
+    let e = env();
+    let sid = chat(&e);
+    let now = "2026-06-01T13:00:00Z";
+    assert_eq!(answer(&e, &sid, now)["money"]["today"]["unconfirmed_calls"], 0);
+    settled(&e.db, "claude", 1.0, "2026-06-01T11:00:00+00:00");
+    let v = answer(&e, &sid, now);
+    assert_eq!(v["money"]["today"]["unconfirmed_calls"], 0);
+    assert_eq!(v["money"]["today"]["providers"][0]["unconfirmed_calls"], 0);
+}
+
+#[test]
 fn a_call_held_since_before_this_start_is_unconfirmed() {
     let e = env();
     let sid = chat(&e);
@@ -945,7 +1000,7 @@ fn assert_same(kept: &[store::Totals], plain: &[store::Totals], what: &str) {
     let key = |t: &store::Totals| {
         let micro = |v: f64| (v * 1e6).round() as i64;
         (
-            (t.provider.clone(), t.paid_rows, t.rough, t.reserved, t.unconfirmed, t.latest.clone()),
+            (t.provider.clone(), t.paid_rows, t.rough, t.reserved, t.unconfirmed, t.unpriced, t.latest.clone()),
             (micro(t.settled_usd), micro(t.reserved_usd), micro(t.unconfirmed_usd)),
         )
     };

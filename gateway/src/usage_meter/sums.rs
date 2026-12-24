@@ -117,7 +117,10 @@ fn read<P: Params>(
                     t.rough = i64::from(r.get::<_, bool>(7)?);
                 }
                 "reserved" if at.as_str() >= started => (t.reserved, t.reserved_usd) = (1, reserved),
-                _ => (t.unconfirmed, t.unconfirmed_usd) = (1, reserved),
+                _ => {
+                    (t.unconfirmed, t.unconfirmed_usd) = (1, reserved);
+                    t.unpriced = i64::from(status == "unconfirmed" && reserved == 0.0 && actual.is_some());
+                }
             }
         }
         each(Entry { rowid: r.get(0)?, carried: r.get(2)?, reserved: status == "reserved", sums: t });
@@ -142,8 +145,8 @@ fn same(a: &[Totals], b: &[Totals]) -> bool {
     let close = |x: f64, y: f64| (x - y).abs() < 1e-6;
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
-            (&a.provider, a.paid_rows, a.rough, a.reserved, a.unconfirmed, &a.latest)
-                == (&b.provider, b.paid_rows, b.rough, b.reserved, b.unconfirmed, &b.latest)
+            (&a.provider, a.paid_rows, a.rough, a.reserved, a.unconfirmed, a.unpriced, &a.latest)
+                == (&b.provider, b.paid_rows, b.rough, b.reserved, b.unconfirmed, b.unpriced, &b.latest)
                 && close(a.settled_usd, b.settled_usd)
                 && close(a.reserved_usd, b.reserved_usd)
                 && close(a.unconfirmed_usd, b.unconfirmed_usd)
