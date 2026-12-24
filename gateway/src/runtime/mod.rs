@@ -160,12 +160,19 @@ pub struct History {
     pub pinned: i64,
     pub last_summary_seq: Option<i64>,
     events: Vec<(i64, i64)>,
+    /// Tokens of each event that a small window cuts off.
+    cut_away: Vec<(i64, i64)>,
 }
 
 impl History {
     /// Tokens of the events stored after `seq`.
     pub fn tokens_after(&self, seq: i64) -> i64 {
         self.events.iter().filter(|(s, _)| *s > seq).map(|(_, t)| *t).sum()
+    }
+
+    /// Tokens of the event at `seq` that are not sent.
+    pub fn cut_away(&self, seq: i64) -> i64 {
+        self.cut_away.iter().filter(|(s, _)| *s == seq).map(|(_, t)| *t).sum()
     }
 
     /// Tokens a compaction would free, counting what the new summary takes.
@@ -202,15 +209,18 @@ pub fn history(
     session_id: &str,
     limit: Option<SummaryLimit>,
     cut: Option<&small_window::TruncationContract>,
+    current_stored: bool,
 ) -> Result<History> {
     let all = db.list_events_since(session_id, 0)?;
     let active = active_events(&all);
     let none = HashMap::new();
-    // A small window cuts every message but the user's current one.
+    // A small window cuts every message but the user's current one. Before
+    // that one is stored, the latest stored message is cut like the others.
     let current = active.iter().rev().find(|e| render_event(e, &none, limit).0 == "user").map(|e| &e.id);
-    let size = |e: &EventRecord| {
+    let current = current.filter(|_| current_stored);
+    let counted = |e: &EventRecord, cut: Option<&small_window::TruncationContract>| {
         let mut sent = render_event(e, &none, limit).1;
-        if let Some(cut) = cut.filter(|_| current != Some(&e.id)) {
+        if let Some(cut) = cut {
             sent = small_window::truncate_for_small_window(&sent, cut).content;
         }
         let tokens = approx_tokens(&sent);
@@ -221,7 +231,9 @@ pub fn history(
             tokens
         }
     };
+    let size = |e: &EventRecord| counted(e, cut.filter(|_| current != Some(&e.id)));
     let events: Vec<(i64, i64)> = active.iter().map(|e| (e.seq, size(e))).collect();
+    let cut_away = active.iter().map(|e| (e.seq, counted(e, None) - size(e))).collect();
     let pinned = active.iter().filter(|e| e.pinned).map(|e| size(e)).sum();
     let (candidates, _) = foldable(&active);
     let folded: Vec<i64> =
@@ -245,6 +257,7 @@ pub fn history(
         pinned,
         last_summary_seq: all.iter().filter(|e| e.event_type == "compaction_summary").map(|e| e.seq).max(),
         events,
+        cut_away,
     })
 }
 

@@ -1,7 +1,7 @@
 # Harness — Fresh-Machine Quickstart & 3-Mode Verification (Apache-2.0, $0 Local-First)
 
 ## Prerequisites
-- Rust toolchain (`cargo`), Node.js 20+, and (optional) a local LLM runner (`llama.cpp` `llama-server`, `ollama`, or `mlx-lm`).
+- Rust toolchain (`cargo`), Node.js 22+ (required for `npm test` native TypeScript stripping), and (optional) a local LLM runner (`llama.cpp` `llama-server`, `ollama`, or `mlx-lm`).
 - Zero paid subscriptions or accounts required. Optional BYOK keys supported for Claude, Gemini, OpenAI, OpenRouter, or any OpenAI-compatible API.
 
 ## 1. Build & Start
@@ -12,7 +12,7 @@ cd web && npm install && npm run build
 # Build & test Rust core gateway (binds 127.0.0.1:7700 only)
 cd ../gateway && cargo test && cargo run
 ```
-Open `http://127.0.0.1:7700` in your browser (or launch via Tauri 2 shell on Windows/macOS/Linux/iOS/Android).
+Open the one-time owner pairing link printed by the gateway on first start (`http://127.0.0.1:7700/#pair=...`). To pair another window later, run `harnessd pair` (or `cargo run --release -- pair` from `gateway/`) and open the link it prints. Opening bare `http://127.0.0.1:7700` without signing in first displays an unsigned-in alert banner. (You can also launch via Tauri 2 shell on Windows/macOS/Linux/iOS/Android.)
 
 Optional Node/TS sidecar (for JS/TS plugins, Playwright, Yjs, MCP servers):
 ```bash

@@ -295,11 +295,14 @@ async fn pinned_and_recent_messages_over_the_threshold_are_left_alone() {
     let sid = chat(&e);
     bulk(&e, &sid, "user", 6_500, true);
     seed(&e, &sid, 8, 100);
-    for _ in 0..2 {
-        let v = send(&e, &sid, Some(8_000)).await;
+    let mut said = Vec::new();
+    for window in [8_000, 8_000, 200_000, 8_000] {
+        let v = send(&e, &sid, Some(window)).await;
         assert!(v["compaction"].is_null(), "{v}");
-        assert_eq!(v["auto_compaction_notice"], CANNOT_HELP);
+        said.push(v["auto_compaction_notice"].clone());
     }
+    // Once, and again after the chat was back under the threshold.
+    assert_eq!(said, [json!(CANNOT_HELP), Json::Null, Json::Null, json!(CANNOT_HELP)]);
     assert!(summaries(&e, &sid).is_empty());
     // Where folding frees a good part of the window it is done, although
     // the chat stays over.
@@ -789,7 +792,7 @@ async fn large_pins_compact_only_to_fit_and_are_spoken_of_once() {
         let e = env();
         let sid = chat(&e);
         bulk(&e, &sid, "user", pins, true);
-        let (mut compactions, mut over, mut told) = (0, 0, 0);
+        let (mut compactions, mut over, mut told, mut no_room) = (0, 0, 0, 0);
         for turn in 0..200 {
             say(&e, &sid, turn * 2, 120);
             let (used, compacted, notice) = decided(&e, &sid, 8_000, cut).await;
@@ -799,9 +802,11 @@ async fn large_pins_compact_only_to_fit_and_are_spoken_of_once() {
             }
             over += usize::from(used >= 8_000);
             told += usize::from(notice.contains(PINNED_TOO_MUCH));
+            no_room += usize::from(notice.contains(CANNOT_HELP));
             say(&e, &sid, turn * 2 + 1, 120);
         }
-        println!("{pins}/{cut}: {compactions} compactions, {over} over, told {told} times");
+        println!("{pins}/{cut}: {compactions} compactions, {over} over, told {told} times, no room {no_room} times");
+        assert!(no_room <= 1, "{pins}/{cut}: no room said {no_room} times");
         assert!(compactions > 0 && told <= 1, "{pins}/{cut}: {compactions} compactions, {over} over, told {told} times");
         assert!(told == 1 || over == 0, "{pins}/{cut}: {over} over and not told");
     }
@@ -834,15 +839,61 @@ async fn a_pin_counts_as_no_more_than_a_small_window_sends_of_it() {
 }
 
 #[tokio::test]
-async fn a_run_whose_task_panics_is_ended() {
+async fn settings_count_the_last_message_as_the_next_send_cuts_it() {
+    for reported in [false, true] {
+        let e = env();
+        let sid = chat(&e);
+        let long = add(&e, &sid, "user", 9_000, false);
+        if reported {
+            report(&e, &sid, long.seq, 9_100);
+        }
+        add(&e, &sid, "assistant", 420, false);
+        let now = look(&e, &sid, Some(8_000)).await;
+        assert!(now.next_message_tokens < 2_000, "{reported}: {}", now.next_message_tokens);
+        assert_eq!(now.state, State::Ok, "{reported}: {}", now.message);
+        add(&e, &sid, "user", 10, false);
+        let (_, compacted, notice) = decided(&e, &sid, 8_000, true).await;
+        assert!(!compacted && notice.is_empty(), "{reported}: {notice}");
+    }
+}
+
+#[tokio::test]
+async fn the_message_being_sent_counts_whole() {
     let e = env();
     let sid = chat(&e);
-    let epoch = e.state.agents.runs.begin(&sid).unwrap();
-    e.db.update_session_status(&sid, "running").unwrap();
+    seed(&e, &sid, 2, 10);
+    add(&e, &sid, "user", 9_000, false);
+    let (_, _, notice) = decided(&e, &sid, 8_000, true).await;
+    assert_eq!(notice, CANNOT_HELP);
+}
+
+#[tokio::test]
+async fn a_panic_in_a_streamed_send_ends_its_run() {
+    for step in ["reserved", "writing"] {
+        let e = env();
+        let sid = chat(&e);
+        crate::api::PANIC_AT.lock().unwrap().insert((sid.clone(), step));
+        let uri = format!("/sessions/{sid}/messages/stream");
+        let call = call_as(&e, ROOT, "POST", &uri, Some(json!({ "text": "hi" })));
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .unwrap_or_else(|_| panic!("{step}: the answer never ended"));
+        if step == "reserved" {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        } else {
+            assert!(body.contains("Something went wrong while writing the reply."), "{body}");
+        }
+        free(&e, &sid, step);
+        assert_eq!(e.db.get_session(&sid).unwrap().unwrap().status, "error", "{step}");
+    }
+}
+
+/// A task that holds the guard of the run `epoch` and panics.
+async fn panics_holding(e: &Env, sid: &str, epoch: String) {
     let guard = crate::api::EndOnPanic {
         hub: e.state.agents.runs.clone(),
         db: e.db.clone(),
-        session_id: sid.clone(),
+        session_id: sid.to_string(),
         epoch,
     };
     let task = tokio::spawn(async move {
@@ -851,7 +902,31 @@ async fn a_run_whose_task_panics_is_ended() {
         panic!("a panic in a reply's task");
     });
     assert!(task.await.is_err());
-    free(&e, &sid, "panic");
+}
+
+#[tokio::test]
+async fn an_old_runs_panic_leaves_a_newer_run_alone() {
+    let e = env();
+    let sid = chat(&e);
+    let old = e.state.agents.runs.begin(&sid).unwrap();
+    e.state.agents.runs.abandon(&sid, &old);
+    e.state.agents.runs.begin(&sid).unwrap();
+    e.db.update_session_status(&sid, "running").unwrap();
+    panics_holding(&e, &sid, old).await;
+    assert!(e.state.agents.runs.is_working(&sid));
+    assert_eq!(e.db.get_session(&sid).unwrap().unwrap().status, "running");
+}
+
+#[tokio::test]
+async fn a_run_is_ended_although_the_database_panics() {
+    let e = env();
+    let sid = chat(&e);
+    let epoch = e.state.agents.runs.begin(&sid).unwrap();
+    let db = e.db.clone();
+    let poison = std::thread::spawn(move || db.with_conn(|_| -> anyhow::Result<()> { panic!("a panic holding the database") }));
+    assert!(poison.join().is_err());
+    panics_holding(&e, &sid, epoch).await;
+    assert!(!e.state.agents.runs.is_working(&sid));
 }
 
 #[tokio::test]

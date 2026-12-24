@@ -1502,6 +1502,14 @@ async fn run_isolated_inner(
     opts: &RunOptions,
     home: Option<PathBuf>,
 ) -> std::result::Result<LaunchOutput, String> {
+    // Before anything is mounted or granted.
+    let given = PROTECTED_GIVEN.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+    check_data_folder_links(sandbox_mode, workspace_dir, &given)?;
+    // In every mode, and before the profile is written.
+    if *tier == SandboxTier::MacosSeatbelt {
+        let protected = PROTECTED_DIRS.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+        check_workspace_holds_no_data_folder(workspace_dir, &protected)?;
+    }
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
         // git is not started when Windows denies it a device it needs.
@@ -1531,6 +1539,13 @@ async fn run_isolated_inner(
     // Git folders and hooks stay read-only for a confined command that may
     // write in the workspace.
     let mut env = opts.env.clone();
+    // In every mode: what the workspace holds of TOOL's own is empty.
+    let hidden = if *tier == SandboxTier::LinuxBubblewrap {
+        let protected = PROTECTED_DIRS.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+        hidden_in_workspace(workspace_dir, &protected)?
+    } else {
+        Vec::new()
+    };
     let mut git = GitKept::default();
     if matches!(tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt) {
         for (name, value) in git_map::HOOK_INSTALLER_ENV {
@@ -1545,7 +1560,7 @@ async fn run_isolated_inner(
                 .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
         }
     }
-    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git) else {
+    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git, &hidden)? else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
     // Own process group, so a stop or timeout can end everything the
@@ -1665,19 +1680,229 @@ fn appcontainer_journal_dir() -> PathBuf {
 }
 
 static PROTECTED_DIRS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+/// The same folders by the paths they were given as, made absolute: the
+/// gateway goes on using those.
+static PROTECTED_GIVEN: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
 
 /// Add a directory whose contents sandboxed commands must never read or
-/// write (the gateway data dir). Bubblewrap never mounts it and the Windows
-/// AppContainer has no access to it unless it is inside the workspace; the
-/// macOS Seatbelt profile denies it explicitly. The workspace itself stays
-/// allowed even when it lives inside a protected directory.
+/// write (the gateway data dir). Under bubblewrap it is not mounted, and is
+/// empty when the workspace holds it (`hidden_in_workspace`); Windows and
+/// macOS do not start a command in a workspace that holds it, and the macOS
+/// Seatbelt profile denies it explicitly. The workspace itself stays allowed
+/// when it lives inside a protected directory.
 pub fn register_protected_dir(dir: &Path) {
+    let given = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Ok(mut v) = PROTECTED_GIVEN.write() {
+        if !v.contains(&given) {
+            v.push(given);
+        }
+    }
     let d = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if let Ok(mut v) = PROTECTED_DIRS.write() {
         if !v.contains(&d) {
             v.push(d);
         }
     }
+}
+
+/// The most links followed on the way to one of TOOL's folders.
+const MAX_LINKS: usize = 40;
+
+/// A command that may write is not started when a link on the way to one of
+/// the `given` paths lies in the workspace: what it leads to could be changed
+/// with the workspace. The way is followed one link at a time, so a link that
+/// another link leads to counts as well.
+fn check_data_folder_links(mode: &SandboxMode, workspace: &Path, given: &[PathBuf]) -> std::result::Result<(), String> {
+    if *mode == SandboxMode::ReadOnly {
+        return Ok(());
+    }
+    let unknown = |p: &Path, e: String| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    // Folders are told apart by identity, whatever letters name them.
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e.to_string()))?;
+    let ws = dir_id(&ws).map_err(|e| unknown(workspace, e))?;
+    for path in given {
+        let mut todo = path.clone();
+        let mut followed = 0;
+        loop {
+            let parts: Vec<std::path::Component> = todo.components().collect();
+            // Holds no link: each one is replaced by where it leads.
+            let mut done = PathBuf::new();
+            let mut next = None;
+            for (i, part) in parts.iter().enumerate() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        done.pop();
+                    }
+                    std::path::Component::Normal(name) => {
+                        let here = done.join(name);
+                        let meta = match std::fs::symlink_metadata(&here) {
+                            Ok(m) => m,
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                                done = here;
+                                continue;
+                            }
+                            Err(e) => return Err(unknown(&here, e.to_string())),
+                        };
+                        // Symbolic links, and on Windows junctions too.
+                        if !meta.file_type().is_symlink() {
+                            done = here;
+                            continue;
+                        }
+                        if done.ancestors().any(|a| dir_id(a).is_ok_and(|id| id == ws)) {
+                            return Err(format!(
+                                "Not run: {} is a link on the way to TOOL's data folder and lies in the project. Open another folder.",
+                                here.display()
+                            ));
+                        }
+                        let mut to = done.join(std::fs::read_link(&here).map_err(|e| unknown(&here, e.to_string()))?);
+                        to.extend(&parts[i + 1..]);
+                        next = Some(to);
+                        break;
+                    }
+                    other => done.push(other.as_os_str()),
+                }
+            }
+            let Some(to) = next else { break };
+            followed += 1;
+            if followed > MAX_LINKS {
+                return Err(unknown(path, "it has too many links".into()));
+            }
+            todo = to;
+        }
+    }
+    Ok(())
+}
+
+/// The macOS profile lets a command read all of the workspace, and write it in
+/// the modes that write: a workspace that holds one of the `protected` folders,
+/// or is one, starts no command.
+fn check_workspace_holds_no_data_folder(workspace: &Path, protected: &[PathBuf]) -> std::result::Result<(), String> {
+    let unknown = |p: &Path, e: String| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    // Folders are told apart by identity, whatever path or letters name them.
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e.to_string()))?;
+    let ws = dir_id(&ws).map_err(|e| unknown(workspace, e))?;
+    for dir in protected {
+        // Parts that are not there are kept as written.
+        let real = resolved(dir).map_err(|e| unknown(dir, e.to_string()))?;
+        if real.ancestors().any(|a| dir_id(a).is_ok_and(|id| id == ws)) {
+            return Err(format!("Not run: Open a folder that does not hold TOOL's data folder {}.", real.display()));
+        }
+    }
+    Ok(())
+}
+
+/// The system folders a bubblewrap run mounts.
+const BWRAP_SYSTEM: [&str; 13] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime",
+    "/etc/ssl/certs",
+];
+
+/// Where `path` leads, also when its last parts are not there. An error when
+/// that cannot be decided.
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(strip_verbatim_prefix(&real)),
+        // A link that leads nowhere is there, but does not say where to.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(resolved(parent)?.join(name)),
+                _ => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The folders of `protected` that the workspace holds, as paths below
+/// `workspace`: bubblewrap shows each of them empty. `Err` means the command is
+/// not to be started.
+fn hidden_in_workspace(workspace: &Path, protected: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
+    let unknown = |p: &Path, e: std::io::Error| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e))?;
+    let mut inside = std::collections::BTreeSet::new();
+    for dir in protected {
+        let real = resolved(dir).map_err(|e| unknown(dir, e))?;
+        let system = BWRAP_SYSTEM.iter().filter_map(|s| std::fs::canonicalize(s).ok());
+        let mounted = system.into_iter().any(|s| real.starts_with(&s) || s.starts_with(&real));
+        if real == ws {
+            return Err(format!("Not run: Open a folder that does not hold TOOL's data folder {}.", real.display()));
+        }
+        if mounted {
+            return Err(format!(
+                "Not run: TOOL's data folder {} lies in a system folder that sandboxed commands can read: move it.",
+                real.display()
+            ));
+        }
+        if ws.starts_with(&real) {
+            continue;
+        }
+        if let Ok(below) = real.strip_prefix(&ws) {
+            if !real.is_dir() {
+                return Err(format!("Not run: TOOL's data folder {} is not a folder that is there.", real.display()));
+            }
+            inside.insert(below.to_path_buf());
+        }
+    }
+    let mut outer: Vec<PathBuf> = Vec::new();
+    // Sorted, a folder comes before what is inside it.
+    for below in inside {
+        if !outer.iter().any(|o| below.starts_with(o)) {
+            outer.push(below);
+        }
+    }
+    Ok(outer.iter().map(|below| workspace.join(below)).collect())
+}
+
+/// For a run that may write: each folder between the workspace and a hidden
+/// one is its own mount, so it keeps its name. These binds allow writing and
+/// so come before every read-only one.
+fn pin_args(hidden: &[PathBuf], workspace: &Path) -> Vec<PathBuf> {
+    let mut args = Vec::new();
+    for dir in hidden {
+        let mut above: Vec<&Path> = dir.ancestors().skip(1).take_while(|a| *a != workspace).collect();
+        above.reverse();
+        for a in above {
+            args.extend([PathBuf::from("--bind"), a.to_path_buf(), a.to_path_buf()]);
+        }
+    }
+    args
+}
+
+/// Arguments that follow every other bind: an empty folder over each hidden
+/// one, then the run's own home again (it lies in the data folder) with what
+/// `git` keeps in it, then the empty folders turned read-only. `git` has to be
+/// binds only, three words each.
+fn cover_args(hidden: &[PathBuf], home: Option<&Path>, home_flag: &str, git: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
+    let bind = |c: &[PathBuf]| c[0].as_os_str() == "--bind" || c[0].as_os_str() == "--ro-bind";
+    if git.len() % 3 != 0 || !git.chunks(3).all(bind) {
+        return Err("Not run: the binds that keep the git folders could not be read".into());
+    }
+    let mut args = Vec::new();
+    if hidden.is_empty() {
+        return Ok(args);
+    }
+    for dir in hidden {
+        args.extend([PathBuf::from("--tmpfs"), dir.clone()]);
+    }
+    if let Some(h) = home {
+        args.extend([PathBuf::from(home_flag), h.to_path_buf(), h.to_path_buf()]);
+        args.extend(git.chunks(3).filter(|c| c[2].starts_with(h)).flatten().cloned());
+    }
+    for dir in hidden {
+        args.extend([PathBuf::from("--remount-ro"), dir.clone()]);
+    }
+    Ok(args)
 }
 
 /// Data may be written to /dev/null: that one file, and nothing else about
@@ -1978,7 +2203,8 @@ fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Pat
 /// Returns `None` for tiers that are not launched through `Command`.
 ///
 /// `env` was checked by `validate_run_env`; `home` by `validate_home`; `git`
-/// comes from `keep_git_settings`.
+/// comes from `keep_git_settings`, `hidden` from `hidden_in_workspace`.
+#[allow(clippy::too_many_arguments)]
 fn build_isolated_command(
     tier: &SandboxTier,
     sandbox_mode: &SandboxMode,
@@ -1987,9 +2213,10 @@ fn build_isolated_command(
     env: &[(String, String)],
     home: Option<&Path>,
     git: &GitKept,
-) -> Option<Command> {
+    hidden: &[PathBuf],
+) -> std::result::Result<Option<Command>, String> {
     let home_dir: &Path = home.unwrap_or(workspace_dir);
-    Some(match tier {
+    Ok(Some(match tier {
         SandboxTier::LinuxBubblewrap => {
             let ws = workspace_dir.to_string_lossy().to_string();
             let mut cmd = Command::new("bwrap");
@@ -1997,25 +2224,16 @@ fn build_isolated_command(
             // and the workspace, instead of the whole root filesystem, so
             // home directories and other users' files are not visible.
             cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
-            cmd.args(["--ro-bind", "/usr", "/usr"]);
-            for p in ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"] {
-                cmd.args(["--ro-bind-try", p, p]);
-            }
-            for p in [
-                "/etc/ld.so.cache",
-                "/etc/ld.so.conf",
-                "/etc/ld.so.conf.d",
-                "/etc/alternatives",
-                "/etc/localtime",
-                "/etc/ssl/certs",
-            ] {
-                cmd.args(["--ro-bind-try", p, p]);
+            for p in BWRAP_SYSTEM {
+                let flag = if p == "/usr" { "--ro-bind" } else { "--ro-bind-try" };
+                cmd.args([flag, p, p]);
             }
             cmd.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
             if *sandbox_mode == SandboxMode::ReadOnly {
                 cmd.args(["--ro-bind", &ws, &ws]);
             } else {
                 cmd.args(["--bind", &ws, &ws]);
+                cmd.args(pin_args(hidden, workspace_dir));
             }
             // The gateway-owned home (never the user's): the only other
             // folder mounted, with the same access as the workspace.
@@ -2026,6 +2244,9 @@ fn build_isolated_command(
             }
             // After every other bind, so nothing makes these writable again.
             cmd.args(&git.bwrap);
+            // Over everything bound so far.
+            let home_flag = if *sandbox_mode == SandboxMode::ReadOnly { "--ro-bind" } else { "--bind" };
+            cmd.args(cover_args(hidden, home, home_flag, &git.bwrap)?);
             // Caller variables go to the sandboxed command only (bwrap's own
             // environment stays fixed, so nothing can be injected into bwrap).
             for (k, v) in env {
@@ -2104,7 +2325,7 @@ fn build_isolated_command(
                 .stderr(Stdio::piped());
             cmd
         }
-        SandboxTier::WindowsAppContainer => return None,
+        SandboxTier::WindowsAppContainer => return Ok(None),
         SandboxTier::PolicyOnlyFallback => {
             let mut cmd = Command::new(parts[0]);
             cmd.args(&parts[1..]).current_dir(workspace_dir).env_clear();
@@ -2126,7 +2347,7 @@ fn build_isolated_command(
                 .stderr(Stdio::piped());
             cmd
         }
-    })
+    }))
 }
 
 /// Execute a tool request under the two-axis safety model (SandboxMode x ApprovalPolicy),
@@ -3085,6 +3306,7 @@ mod tests {
     mod os_confinement;
     mod workspace_swap;
     mod git_rules_unix;
+    mod data_folder;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
