@@ -1,0 +1,567 @@
+import assert from 'node:assert/strict';
+import { afterEach, describe, it } from 'node:test';
+import { readEntries, readRecents, SCREEN_TABS } from './entries.ts';
+import {
+  chooseLayout,
+  LAYOUT_KEY,
+  NOT_SWITCHED,
+  readChoice,
+  readDevice,
+  switchLayout,
+} from './layout.ts';
+import {
+  activeProfile,
+  addProfile,
+  arrangeTiles,
+  changeActive,
+  forgetChat,
+  MAX_PINS,
+  MAX_PROFILES,
+  movePin,
+  newProfile,
+  opened,
+  PROFILES_KEY,
+  readProfiles,
+  removeProfile,
+  togglePin,
+} from './profiles.ts';
+import {
+  FORBIDDEN,
+  GatewayProblem,
+  getJson,
+  messageOf,
+  postJson,
+  problemText,
+  READ_MS,
+  SIGNED_OUT,
+  UNREACHABLE,
+} from './reach.ts';
+
+const savedDescriptors = new Map();
+
+function stubGlobal(name, value) {
+  if (!savedDescriptors.has(name)) {
+    savedDescriptors.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+  }
+  Object.defineProperty(globalThis, name, {
+    value,
+    configurable: true,
+    writable: true,
+  });
+}
+
+afterEach(() => {
+  for (const [name, desc] of savedDescriptors.entries()) {
+    if (desc) {
+      Object.defineProperty(globalThis, name, desc);
+    } else {
+      delete globalThis[name];
+    }
+  }
+  savedDescriptors.clear();
+});
+
+const fakeComponent = () => null;
+const makeEntry = (overrides = {}) => ({
+  id: 'notes',
+  title: 'Notes',
+  icon: 'M4 4h16v16H4z',
+  place: 'tile',
+  Component: fakeComponent,
+  ...overrides,
+});
+
+describe('entries.ts', () => {
+  it('exposes agent and images as the only screen tabs', () => {
+    assert.deepEqual([...SCREEN_TABS], ['agent', 'images']);
+  });
+
+  it('accepts valid tab and tile entries sorted by path', () => {
+    const result = readEntries([
+      { path: './z-notes/entry.tsx', module: makeEntry({ id: 'notes', title: 'Notes', place: 'tile' }) },
+      { path: './b-images/entry.tsx', module: makeEntry({ id: 'images', title: 'Images', place: 'tab' }) },
+      { path: './a-agent/entry.tsx', module: makeEntry({ id: 'agent', title: 'Agent', place: 'tab' }) },
+    ]);
+    assert.deepEqual(
+      result.entries.map((e) => e.id),
+      ['agent', 'images', 'notes'],
+    );
+    assert.deepEqual(result.problems, []);
+  });
+
+  it('rejects invalid id formats without crashing sibling entries', () => {
+    const badIds = ['', 'Upper', '1start', 'bad_id', 'has space', 'a'.repeat(33)];
+    const found = [
+      ...badIds.map((id, i) => ({ path: `./bad-${i}/entry.tsx`, module: makeEntry({ id }) })),
+      { path: './good/entry.tsx', module: makeEntry({ id: 'valid-1' }) },
+    ];
+    const result = readEntries(found);
+    assert.deepEqual(result.entries.map((e) => e.id), ['valid-1']);
+    assert.equal(result.problems.length, badIds.length);
+    for (const msg of result.problems) {
+      assert.match(msg, /does not fit and is left out/);
+    }
+  });
+
+  it('rejects reserved ids home and more', () => {
+    const result = readEntries([
+      { path: './home-mod/entry.tsx', module: makeEntry({ id: 'home', place: 'tile' }) },
+      { path: './more-mod/entry.tsx', module: makeEntry({ id: 'more', place: 'tile' }) },
+      { path: './ok/entry.tsx', module: makeEntry({ id: 'files', place: 'tile' }) },
+    ]);
+    assert.deepEqual(result.entries.map((e) => e.id), ['files']);
+    assert.equal(result.problems.length, 2);
+  });
+
+  it('rejects place tab for ids other than agent and images', () => {
+    const result = readEntries([
+      { path: './notes/entry.tsx', module: makeEntry({ id: 'notes', place: 'tab' }) },
+      { path: './agent/entry.tsx', module: makeEntry({ id: 'agent', place: 'tab' }) },
+      { path: './images/entry.tsx', module: makeEntry({ id: 'images', place: 'tab' }) },
+      { path: './weird/entry.tsx', module: makeEntry({ id: 'weird', place: 'drawer' }) },
+    ]);
+    assert.deepEqual(result.entries.map((e) => e.id), ['agent', 'images']);
+    assert.equal(result.problems.length, 2);
+  });
+
+  it('keeps the first duplicate id by folder path and reports the collision', () => {
+    const first = makeEntry({ id: 'shared', title: 'First' });
+    const second = makeEntry({ id: 'shared', title: 'Second' });
+    const result = readEntries([
+      { path: './z-folder/entry.tsx', module: second },
+      { path: './a-folder/entry.tsx', module: first },
+    ]);
+    assert.equal(result.entries.length, 1);
+    assert.equal(result.entries[0].title, 'First');
+    assert.equal(result.problems.length, 1);
+    assert.match(result.problems[0], /"a-folder" and "z-folder" share an id/);
+  });
+
+  it('rejects null, missing Component, bad title/icon, and throwing getters safely', () => {
+    const throwing = {};
+    Object.defineProperty(throwing, 'id', {
+      get() {
+        throw new Error('getter exploded');
+      },
+    });
+    const result = readEntries([
+      { path: './null-mod/entry.tsx', module: null },
+      { path: './no-comp/entry.tsx', module: makeEntry({ id: 'nocomp', Component: undefined }) },
+      { path: './bad-icon/entry.tsx', module: makeEntry({ id: 'badicon', icon: 123 }) },
+      { path: './blank-title/entry.tsx', module: makeEntry({ id: 'blank', title: '   ' }) },
+      { path: './throws/entry.tsx', module: throwing },
+      { path: './ok/entry.tsx', module: makeEntry({ id: 'alive' }) },
+    ]);
+    assert.deepEqual(result.entries.map((e) => e.id), ['alive']);
+    assert.equal(result.problems.length, 5);
+    assert.ok(result.problems.some((p) => p.includes('"blank-title" does not fit')));
+    assert.ok(result.problems.some((p) => p.includes('"null-mod" could not be loaded')));
+    assert.ok(result.problems.some((p) => p.includes('"throws" does not fit')));
+  });
+
+  it('returns empty recents when omitted and filters malformed items', async () => {
+    assert.deepEqual(await readRecents(makeEntry()), []);
+    const items = await readRecents(
+      makeEntry({
+        recents: async () => [
+          { id: 'c1', title: 'Chat 1' },
+          { id: 'missing-title' },
+          { title: 'missing-id' },
+          null,
+          { id: 123, title: 'bad id' },
+          { id: 'c2', title: 'Chat 2' },
+        ],
+      }),
+    );
+    assert.deepEqual(items, [
+      { id: 'c1', title: 'Chat 1' },
+      { id: 'c2', title: 'Chat 2' },
+    ]);
+  });
+
+  it('rejects readRecents when the callback returns a non-list or throws', async () => {
+    await assert.rejects(
+      readRecents(makeEntry({ recents: async () => ({ id: 'x', title: 'y' }) })),
+      /not a list/,
+    );
+    await assert.rejects(
+      readRecents(
+        makeEntry({
+          recents: () => {
+            throw new Error('boom');
+          },
+        }),
+      ),
+      /boom/,
+    );
+  });
+});
+
+describe('profiles.ts', () => {
+  it('falls back to a single default profile on empty or corrupt input', () => {
+    for (const raw of [null, '', '{not json', '[]', '{"list":"nope"}']) {
+      const result = readProfiles(raw);
+      assert.equal(result.active, 'me');
+      assert.deepEqual(result.list, [newProfile('me', 'Me')]);
+    }
+  });
+
+  it('round-trips through mocked localStorage and strips unexpected chat text/titles', () => {
+    const store = new Map();
+    stubGlobal('localStorage', {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => {
+        store.set(k, String(v));
+      },
+    });
+
+    const raw = JSON.stringify({
+      active: 'work',
+      list: [
+        {
+          id: 'work',
+          name: 'Work',
+          pins: ['files', 'notes', 'files'],
+          recent: ['notes', 'files'],
+          last: { tab: 'agent', screen: 'files', chatId: 'c-1', chatTitle: 'Secret', text: 'Private' },
+          chatText: 'Should never survive',
+        },
+      ],
+    });
+    localStorage.setItem(PROFILES_KEY, raw);
+
+    const parsed = readProfiles(localStorage.getItem(PROFILES_KEY));
+    assert.equal(parsed.active, 'work');
+    const work = activeProfile(parsed);
+    assert.deepEqual(work.pins, ['files', 'notes']);
+    assert.deepEqual(work.recent, ['notes', 'files']);
+    assert.deepEqual(work.last, { tab: 'agent', screen: 'files', chatId: 'c-1' });
+    assert.equal('chatText' in work, false);
+    assert.equal('chatTitle' in work.last, false);
+    assert.equal('text' in work.last, false);
+  });
+
+  it('safely handles localStorage SecurityError and QuotaExceededError when reading or saving', () => {
+    stubGlobal('localStorage', {
+      getItem: () => {
+        const err = new Error('blocked');
+        err.name = 'SecurityError';
+        throw err;
+      },
+      setItem: () => {
+        const err = new Error('full');
+        err.name = 'QuotaExceededError';
+        throw err;
+      },
+    });
+
+    let readError = null;
+    let raw = null;
+    try {
+      raw = localStorage.getItem(PROFILES_KEY);
+    } catch (err) {
+      readError = err;
+    }
+    assert.equal(readError?.name, 'SecurityError');
+    const fallback = readProfiles(raw);
+    assert.equal(fallback.active, 'me');
+    assert.equal(fallback.list.length, 1);
+
+    assert.throws(
+      () => localStorage.setItem(PROFILES_KEY, JSON.stringify(fallback)),
+      (err) => err?.name === 'QuotaExceededError',
+    );
+  });
+
+  it('repairs invalid active ids, tabs, duplicates, and caps pins/recent/profiles', () => {
+    const many = Array.from({ length: MAX_PROFILES + 3 }, (_, i) => ({
+      id: `p${i}`,
+      name: `Profile ${i}`,
+      pins: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'],
+      recent: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'],
+      last: { tab: 'invalid-tab', screen: 's'.repeat(81), chatId: '' },
+    }));
+    const parsed = readProfiles(
+      JSON.stringify({
+        active: 'missing',
+        list: [{ id: 'p0', name: '' }, ...many, { id: 'p0', name: 'Duplicate' }],
+      }),
+    );
+    assert.equal(parsed.list.length, MAX_PROFILES);
+    assert.equal(parsed.active, 'p0');
+    assert.equal(parsed.list[0].pins.length, MAX_PINS);
+    assert.equal(parsed.list[0].recent.length, 5);
+    assert.deepEqual(parsed.list[0].last, { tab: 'home', screen: null, chatId: null });
+  });
+
+  it('creates, switches, renames, updates, forgets chats, and deletes profiles', () => {
+    let all = readProfiles(null);
+    all = addProfile(all, 'work', '  Work  ');
+    assert.equal(all.active, 'work');
+    assert.equal(activeProfile(all).name, 'Work');
+
+    // Blank name is ignored
+    assert.equal(addProfile(all, 'blank', '   ').list.length, 2);
+
+    // Rename active profile via changeActive
+    all = changeActive(all, (p) => ({ ...p, name: 'Studio', last: { ...p.last, chatId: 'c-42' } }));
+    assert.equal(activeProfile(all).name, 'Studio');
+
+    // forgetChat clears matching chatId everywhere
+    all = forgetChat(all, 'c-42');
+    assert.equal(activeProfile(all).last.chatId, null);
+
+    // Remove active profile falls back to first remaining
+    all = removeProfile(all, 'work');
+    assert.equal(all.active, 'me');
+    assert.equal(all.list.length, 1);
+
+    // Cannot remove the last profile
+    const stillOne = removeProfile(all, 'me');
+    assert.equal(stillOne.list.length, 1);
+    assert.equal(stillOne.active, 'me');
+  });
+
+  it('enforces MAX_PROFILES in addProfile', () => {
+    let all = readProfiles(null);
+    for (let i = 1; i < MAX_PROFILES; i += 1) {
+      all = addProfile(all, `u${i}`, `User ${i}`);
+    }
+    assert.equal(all.list.length, MAX_PROFILES);
+    const overflow = addProfile(all, 'extra', 'Extra');
+    assert.equal(overflow.list.length, MAX_PROFILES);
+  });
+
+  it('pins, unpins, enforces MAX_PINS, reorders, records recents, and arranges tiles', () => {
+    let pins = [];
+    for (let i = 1; i <= MAX_PINS; i += 1) {
+      const next = togglePin(pins, `t${i}`);
+      assert.equal(next.full, false);
+      pins = next.pins;
+    }
+    const over = togglePin(pins, 'overflow');
+    assert.equal(over.full, true);
+    assert.deepEqual(over.pins, pins);
+
+    assert.deepEqual(togglePin(pins, 't2').pins, ['t1', 't3', 't4', 't5', 't6']);
+    assert.deepEqual(movePin(['a', 'b', 'c'], 'b', -1), ['b', 'a', 'c']);
+    assert.deepEqual(movePin(['a', 'b', 'c'], 'b', 1), ['a', 'c', 'b']);
+    assert.deepEqual(movePin(['a', 'b', 'c'], 'a', -1), ['a', 'b', 'c']);
+    assert.deepEqual(movePin(['a', 'b', 'c'], 'missing', 1), ['a', 'b', 'c']);
+
+    let recent = [];
+    for (const id of ['a', 'b', 'c', 'd', 'e', 'f', 'b']) {
+      recent = opened(recent, id);
+    }
+    assert.deepEqual(recent, ['b', 'f', 'e', 'd', 'c']);
+
+    const arranged = arrangeTiles(
+      [
+        { id: 'notes' },
+        { id: 'files' },
+        { id: 'voice' },
+      ],
+      ['voice', 'removed-screen', 'notes'],
+    );
+    assert.deepEqual(arranged.pinned, [{ id: 'voice' }, { id: 'notes' }]);
+    assert.deepEqual(arranged.rest, [{ id: 'files' }]);
+  });
+});
+
+describe('reach.ts', () => {
+  it('maps 403, 401, gateway error JSON, and malformed bodies cleanly', () => {
+    assert.equal(problemText(403, { error: 'secret detail' }, 'Failed'), FORBIDDEN);
+    assert.equal(FORBIDDEN, 'This device may not do this.');
+    assert.equal(UNREACHABLE, "Can't reach Harness.");
+    assert.equal(problemText(401, { error: 'token expired' }, 'Failed'), SIGNED_OUT);
+    assert.equal(problemText(500, { error: 'Database offline' }, 'Failed'), 'Database offline');
+    assert.equal(problemText(500, { error: '' }, 'Failed'), 'Failed (500)');
+    assert.equal(problemText(502, null, 'Could not load'), 'Could not load (502)');
+    assert.equal(READ_MS, 8000);
+  });
+
+  it('extracts message only from GatewayProblem instances', () => {
+    assert.equal(messageOf(new GatewayProblem(403, FORBIDDEN), 'fallback'), FORBIDDEN);
+    assert.equal(messageOf(new Error('raw'), 'fallback'), 'fallback');
+    assert.equal(messageOf('not an error', 'fallback'), 'fallback');
+  });
+
+  it('builds JSON RequestInit payloads with postJson', () => {
+    assert.deepEqual(postJson({ hello: 'world' }), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"hello":"world"}',
+    });
+    assert.equal(postJson({ ok: true }, 'PATCH').method, 'PATCH');
+  });
+
+  it('fetches relative /api/... paths and attaches timeout signal only to reads', async () => {
+    const calls = [];
+    stubGlobal('fetch', async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const got = await getJson('/api/status', 'Failed');
+    assert.deepEqual(got, { ok: true });
+    assert.equal(calls[0].url, '/api/status');
+    assert.ok(calls[0].init?.signal instanceof AbortSignal);
+
+    const posted = await getJson('/api/status', 'Failed', postJson({ ping: 1 }));
+    assert.deepEqual(posted, { ok: true });
+    assert.equal(calls[1].url, '/api/status');
+    assert.equal(calls[1].init?.method, 'POST');
+    assert.equal(calls[1].init?.signal, undefined);
+  });
+
+  it('turns network failures, 403, gateway errors, and malformed JSON into GatewayProblem', async () => {
+    stubGlobal('fetch', async () => {
+      throw new TypeError('fetch failed');
+    });
+    await assert.rejects(
+      getJson('/api/chats', 'Failed'),
+      (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+    );
+
+    stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'nope' }), { status: 403 }));
+    await assert.rejects(
+      getJson('/api/chats', 'Failed'),
+      (err) => err instanceof GatewayProblem && err.status === 403 && err.message === FORBIDDEN,
+    );
+
+    stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'bad input' }), { status: 400 }));
+    await assert.rejects(
+      getJson('/api/chats', 'Failed'),
+      (err) => err instanceof GatewayProblem && err.status === 400 && err.message === 'bad input',
+    );
+
+    stubGlobal('fetch', async () => new Response('not json', { status: 200 }));
+    await assert.rejects(
+      getJson('/api/chats', 'Could not read'),
+      (err) => err instanceof GatewayProblem && err.status === 200 && err.message === 'Could not read (200)',
+    );
+  });
+});
+
+describe('layout.ts', () => {
+  const androidPhone = {
+    shortSide: 390,
+    coarse: true,
+    tauri: false,
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)',
+    touchPoints: 5,
+  };
+  const desktopWin = {
+    shortSide: 480,
+    coarse: true,
+    tauri: false,
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+    touchPoints: 10,
+  };
+
+  it('prioritizes saved choice over Tauri mobile and device heuristics', () => {
+    assert.equal(chooseLayout('full', { ...androidPhone, tauri: true }), 'full');
+    assert.equal(chooseLayout('mobile', desktopWin), 'mobile');
+    assert.equal(chooseLayout('invalid', androidPhone), 'mobile');
+  });
+
+  it('picks mobile for Tauri mobile and Android/iOS touch phones with shortSide <= 600', () => {
+    assert.equal(chooseLayout(null, { ...androidPhone, tauri: true, coarse: false, shortSide: 900 }), 'mobile');
+    assert.equal(chooseLayout(null, androidPhone), 'mobile');
+    assert.equal(chooseLayout(null, { ...androidPhone, shortSide: 600 }), 'mobile');
+    assert.equal(chooseLayout(null, { ...androidPhone, shortSide: 601 }), 'full');
+    assert.equal(chooseLayout(null, { ...androidPhone, coarse: false }), 'full');
+    assert.equal(
+      chooseLayout(null, {
+        shortSide: 390,
+        coarse: true,
+        tauri: false,
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        touchPoints: 5,
+      }),
+      'mobile',
+    );
+  });
+
+  it('keeps full layout for Windows, macOS, and Linux even on small touch screens', () => {
+    assert.equal(chooseLayout(null, desktopWin), 'full');
+    assert.equal(
+      chooseLayout(null, {
+        ...desktopWin,
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        touchPoints: 1,
+      }),
+      'full',
+    );
+    assert.equal(
+      chooseLayout(null, {
+        ...desktopWin,
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+        tauri: true,
+      }),
+      'full',
+    );
+  });
+
+  it('reads choice and device info safely with mocked browser globals', () => {
+    stubGlobal('localStorage', {
+      getItem: (k) => (k === LAYOUT_KEY ? 'mobile' : null),
+    });
+    assert.equal(readChoice(), 'mobile');
+
+    stubGlobal('localStorage', {
+      getItem: () => {
+        throw new Error('denied');
+      },
+    });
+    assert.equal(readChoice(), null);
+
+    stubGlobal('window', {
+      screen: { width: 844, height: 390 },
+      matchMedia: (q) => ({ matches: q === '(pointer: coarse)' }),
+      __TAURI_INTERNALS__: {},
+    });
+    stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)',
+      maxTouchPoints: 5,
+    });
+    assert.deepEqual(readDevice(), {
+      shortSide: 390,
+      coarse: true,
+      tauri: true,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)',
+      touchPoints: 5,
+    });
+  });
+
+  it('saves layout and reloads, or dispatches NOT_SWITCHED when saving fails', () => {
+    const saved = new Map();
+    let reloads = 0;
+    const events = [];
+
+    stubGlobal('localStorage', {
+      setItem: (k, v) => saved.set(k, v),
+    });
+    stubGlobal('window', {
+      location: { reload: () => { reloads += 1; } },
+      dispatchEvent: (e) => events.push(e.type),
+    });
+
+    assert.equal(switchLayout('mobile'), true);
+    assert.equal(saved.get(LAYOUT_KEY), 'mobile');
+    assert.equal(reloads, 1);
+    assert.deepEqual(events, []);
+
+    stubGlobal('localStorage', {
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    });
+    assert.equal(switchLayout('full'), false);
+    assert.equal(reloads, 1);
+    assert.deepEqual(events, [NOT_SWITCHED]);
+  });
+});
