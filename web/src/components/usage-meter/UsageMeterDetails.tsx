@@ -27,12 +27,14 @@ import {
   ringPercent,
   UNKNOWN_NOT_CONNECTED,
   unconfirmedText,
+  CHAT_UNCONFIRMED_UNKNOWN,
   validateBalanceInput,
   balanceFailure,
   settleBalanceWrite,
   mayMoveFocus,
   balanceWarning,
-  popoverMaxHeight,
+  popoverBoxes,
+  popoverFit,
   type BalanceFailure,
 } from './format';
 import type {
@@ -126,14 +128,18 @@ function MoneyCard({
           </span>
         </div>
       )}
-      {unconfirmed && (
-        <div className="um-money-sub">
-          <span>Unconfirmed</span>
-          <span className="um-row-right">
-            <span className="um-mono">{unconfirmed}</span>
-            <KindBadge kind={period.unconfirmed?.kind ?? 'unknown'} />
-          </span>
-        </div>
+      {unconfirmed === CHAT_UNCONFIRMED_UNKNOWN ? (
+        <p className="um-meta">{unconfirmed}</p>
+      ) : (
+        unconfirmed && (
+          <div className="um-money-sub">
+            <span>Unconfirmed</span>
+            <span className="um-row-right">
+              <span className="um-mono">{unconfirmed}</span>
+              <KindBadge kind={period.unconfirmed?.kind ?? 'unknown'} />
+            </span>
+          </div>
+        )
       )}
       {Array.isArray(period.providers) && period.providers.length > 0 && (
         <ul className="um-breakdown">
@@ -194,6 +200,8 @@ function BalanceEditor({
   const shouldRestoreFocusRef = useRef(false);
   const saveBtnRef = useRef<HTMLButtonElement>(null);
   const retryFocusRef = useRef(false);
+  // Whether there was a press or a key since the last save or clear began.
+  const actedRef = useRef(false);
 
   // The button was disabled while busy and lost the focus: put it back once
   // it can take it again.
@@ -201,8 +209,20 @@ function BalanceEditor({
     if (busy || !retryFocusRef.current) return;
     retryFocusRef.current = false;
     const button = (confirmingClear ? confirmClearBtnRef : saveBtnRef).current;
-    if (mayMoveFocus<Element>(document.activeElement, document.body, button)) button?.focus();
+    if (mayMoveFocus<Element>(document.activeElement, document.body, button, actedRef.current)) button?.focus();
   }, [busy, confirmingClear]);
+
+  useEffect(() => {
+    const act = () => {
+      actedRef.current = true;
+    };
+    document.addEventListener('pointerdown', act, true);
+    document.addEventListener('keydown', act, true);
+    return () => {
+      document.removeEventListener('pointerdown', act, true);
+      document.removeEventListener('keydown', act, true);
+    };
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -220,7 +240,9 @@ function BalanceEditor({
       shouldRestoreFocusRef.current = false;
       // The button that was pressed is gone with the form, so only an idle
       // page takes the focus back.
-      if (mayMoveFocus<Element>(document.activeElement, document.body, null)) openerBtnRef.current?.focus();
+      if (mayMoveFocus<Element>(document.activeElement, document.body, null, actedRef.current)) {
+        openerBtnRef.current?.focus();
+      }
     }
   }, [editing, confirmingClear]);
 
@@ -247,6 +269,7 @@ function BalanceEditor({
   const handleClear = () => write('clear', () => clearBalance(provider));
 
   const write = async (action: 'save' | 'clear', run: () => Promise<void>) => {
+    actedRef.current = false;
     setBusy(true);
     setFormError(null);
     await settleBalanceWrite(
@@ -924,26 +947,36 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
   // The popover hangs above the strip and may be no taller than the room there.
   useLayoutEffect(() => {
     if (mode !== 'popover') return;
+    const popover = popoverRef.current;
+    const anchor = popover?.parentElement;
+    if (!popover || !anchor) return;
+    const root = popover.closest('.m-root');
+    let written = '';
     const fit = () => {
-      const popover = popoverRef.current;
-      const anchor = popover?.parentElement;
-      if (!popover || !anchor) return;
-      popover.style.maxHeight = popoverMaxHeight(anchor.getBoundingClientRect().top) ?? '';
+      const page = root?.getBoundingClientRect() ?? { top: 0, height: window.innerHeight };
+      const next = popoverFit(anchor.getBoundingClientRect().top, page);
+      // Written only when it changes, so that nothing here can set itself off.
+      const text = `${next.maxHeight}|${next.bottom}`;
+      if (text === written) return;
+      written = text;
+      popover.style.maxHeight = next.maxHeight;
+      popover.style.bottom = next.bottom;
     };
     fit();
-    // The phone layout takes its new height a moment after the window does, so
-    // the room is measured when the layout's own box changes size, too.
-    const root = popoverRef.current?.closest('.m-root');
-    const resized = root ? new ResizeObserver(fit) : null;
-    if (root) resized?.observe(root);
+    // The phone layout takes its new height a moment after the window does, and
+    // what is in it moves the strip, so its boxes are watched.
+    const resized = new ResizeObserver(fit);
+    for (const box of popoverBoxes(popover)) resized.observe(box);
     window.addEventListener('resize', fit);
     window.visualViewport?.addEventListener('resize', fit);
+    window.visualViewport?.addEventListener('scroll', fit);
     return () => {
-      resized?.disconnect();
+      resized.disconnect();
       window.removeEventListener('resize', fit);
       window.visualViewport?.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('scroll', fit);
     };
-  });
+  }, [mode]);
 
   useEffect(() => {
     if (mode !== 'popover') return;
