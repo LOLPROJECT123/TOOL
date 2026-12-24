@@ -9,6 +9,7 @@ import {
   extractUntrackedFiles,
   findMainWorktreePath,
   formatCount,
+  formatDeleteResultMessage,
   formatPlainLabel,
   formatTimestamp,
   isAgentWorktree,
@@ -66,6 +67,13 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [checkpoints, setCheckpoints] = useState<ListState<CheckpointItem[]>>({ ...INITIAL_LIST });
 
   const [worktreeBanner, setWorktreeBanner] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const bannerRef = useRef<HTMLParagraphElement | null>(null);
+
+  useEffect(() => {
+    if (worktreeBanner) {
+      bannerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [worktreeBanner]);
 
   const worktreesSeqRef = useRef(0);
   const changesSeqRef = useRef(0);
@@ -380,12 +388,6 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     setDeleteTarget(wt);
     setForceDelete(false);
     setDeleteError(null);
-    setDeletingIds((prev) => {
-      if (!prev[wt.task_id]) return prev;
-      const next = { ...prev };
-      delete next[wt.task_id];
-      return next;
-    });
   };
 
   const closeDelete = useCallback(() => {
@@ -403,10 +405,18 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     setDeleteError(null);
     setDeletingIds((prev) => ({ ...prev, [targetId]: true }));
     let succeeded = false;
+    let deleteNotice: string | undefined;
     try {
       const encoded = encodeURIComponent(targetId);
       const query = useForce ? '?force=true' : '';
-      await getJson<unknown>(`/api/worktrees/${encoded}${query}`, 'Could not delete worktree.', { method: 'DELETE' });
+      const res = await getJson<{ notice?: unknown }>(
+        `/api/worktrees/${encoded}${query}`,
+        'Could not delete worktree.',
+        { method: 'DELETE' },
+      );
+      if (res && typeof res === 'object' && typeof res.notice === 'string') {
+        deleteNotice = res.notice;
+      }
       succeeded = true;
     } catch (e) {
       const msg = messageOf(e, 'Could not delete worktree.');
@@ -434,7 +444,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       }
       setWorktreeBanner({
         kind: 'info',
-        text: useForce ? `Removed ${targetId} and its branch.` : `Removed ${targetId}. The branch was kept.`,
+        text: formatDeleteResultMessage(targetId, useForce, deleteNotice),
       });
       await loadWorktrees();
     }
@@ -486,7 +496,8 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
         <>
           {worktreeBanner && (
             <p
-              className={worktreeBanner.kind === 'error' ? 'm-problem' : 'm-code-notice'}
+              ref={bannerRef}
+              className={`m-code-banner ${worktreeBanner.kind === 'error' ? 'm-problem' : 'm-code-notice'}`}
               role={worktreeBanner.kind === 'error' ? 'alert' : 'status'}
             >
               {worktreeBanner.text}

@@ -169,11 +169,23 @@ export function isCurrentRequest(
   return activeId === expectedId && activeGen === expectedGen;
 }
 
+/** Format the user-facing banner message after deleting a worktree. */
+export function formatDeleteResultMessage(taskId: string, force: boolean, notice?: string): string {
+  const trimmedNotice = typeof notice === 'string' ? notice.trim() : '';
+  if (trimmedNotice) {
+    return `Removed ${taskId}. ${trimmedNotice}`;
+  }
+  if (force) {
+    return `Removed ${taskId} and its branch.`;
+  }
+  return `Removed ${taskId}. Its branch was deleted too, unless it has commits that aren't in the main folder's current branch.`;
+}
+
 /** Show force-delete when dirty, uncounted, or when git reports modified or untracked files. Never for locked worktrees. */
 export function shouldShowForceDelete(wt: WorktreeInfo, errorMessage: string | null): boolean {
   if (typeof errorMessage === 'string' && errorMessage.trim().length > 0) {
-    if (/is locked with git worktree lock/i.test(errorMessage)) return false;
-    return /modified or untracked files/i.test(errorMessage);
+    if (/is locked with `?git worktree lock`?/i.test(errorMessage)) return false;
+    if (/modified or untracked files/i.test(errorMessage)) return true;
   }
   if (wt.dirty_files !== null && wt.dirty_files > 0) return true;
   if (isNotCountedNotice(wt.notice)) return true;

@@ -7,6 +7,7 @@ import {
   extractUntrackedFiles,
   findMainWorktreePath,
   formatCount,
+  formatDeleteResultMessage,
   formatPlainLabel,
   isAgentWorktree,
   isCurrentRequest,
@@ -124,12 +125,28 @@ test('isCurrentRequest rejects stale generations or mismatched ids', () => {
   assert.equal(isCurrentRequest(null, 'wt-1', 3, 3), false);
 });
 
+test('formatDeleteResultMessage covers notice, force, and default delete results', () => {
+  assert.equal(
+    formatDeleteResultMessage('fix-auth', false, '  Branch kept because it has unmerged commits.  '),
+    'Removed fix-auth. Branch kept because it has unmerged commits.',
+  );
+  assert.equal(
+    formatDeleteResultMessage('fix-auth', true, ''),
+    'Removed fix-auth and its branch.',
+  );
+  assert.equal(
+    formatDeleteResultMessage('fix-auth', false),
+    "Removed fix-auth. Its branch was deleted too, unless it has commits that aren't in the main folder's current branch.",
+  );
+});
+
 test('shouldShowForceDelete enables force only for modified/untracked files, never locked worktrees', () => {
   const clean = { task_id: 'wt-1', path: '', branch: '', head: '', dirty_files: 0, is_main: false };
   assert.equal(shouldShowForceDelete(clean, null), false);
   assert.equal(shouldShowForceDelete(clean, 'contains modified or untracked files'), true);
-  assert.equal(shouldShowForceDelete({ ...clean, dirty_files: 2 }, 'is locked with git worktree lock'), false);
-  assert.equal(shouldShowForceDelete(clean, 'is locked with git worktree lock'), false);
+  assert.equal(shouldShowForceDelete({ ...clean, dirty_files: 2 }, 'is locked with `git worktree lock`'), false);
+  assert.equal(shouldShowForceDelete(clean, 'is locked with `git worktree lock`'), false);
+  assert.equal(shouldShowForceDelete({ ...clean, dirty_files: 2 }, 'worktree is in use'), true);
   assert.equal(shouldShowForceDelete({ ...clean, dirty_files: 2 }, null), true);
   assert.equal(shouldShowForceDelete({ ...clean, notice: 'Changed files were not counted: oops' }, null), true);
   assert.equal(shouldShowForceDelete(clean, 'some other refusal'), false);
