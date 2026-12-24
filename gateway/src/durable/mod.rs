@@ -1,11 +1,15 @@
-use crate::harness_engine::{evaluate_permission, hashline_apply, HashlineEdit, PermissionMode};
+use crate::egress::{as_shown, carried_over, hidden_ranges, mark_matches, SECRET_MARK};
+use crate::harness_engine::{
+    build_edit_diff_feedback, evaluate_permission, hashline_apply, DiffTruncationContract, HashlineApplyResult,
+    HashlineEdit, PermissionMode,
+};
 use crate::worktrees::{fast_search_no_links, hardened_git, GitAt};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -317,6 +321,90 @@ fn blocked_step(idx: usize, op: &str, reason: String) -> CodeModeStepResult {
     }
 }
 
+/// What an edit reports: the counts and a diff of the file as shown before
+/// and after. A line that was hidden before stays hidden, whatever stands
+/// around it now.
+fn edit_answer(old: &str, applied: &HashlineApplyResult) -> serde_json::Value {
+    let shown = as_shown(old);
+    let real: Vec<&str> = old.lines().collect();
+    let before: Vec<String> = shown.lines().map(str::to_string).collect();
+    let visible: HashSet<&str> = shown.lines().collect();
+    let hidden: HashMap<&str, &str> = real
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty() && !visible.contains(*line))
+        .map(|(i, line)| {
+            let mark = if before.len() == real.len() { before[i].as_str() } else { SECRET_MARK };
+            (*line, mark)
+        })
+        .collect();
+    let new: Vec<&str> = applied
+        .updated_content
+        .lines()
+        .map(|line| hidden.get(line).copied().unwrap_or(line))
+        .collect();
+    let after: Vec<String> = as_shown(&new.join("\n")).lines().map(str::to_string).collect();
+    serde_json::json!({
+        "edits_applied": applied.edits_applied,
+        "lines_before": applied.lines_before,
+        "lines_after": applied.lines_after,
+        "diff": build_edit_diff_feedback(&before, &after, DiffTruncationContract::default()),
+    })
+}
+
+/// `hashline_apply`, but never on a hidden line. That is asked before any
+/// anchor is tried, so that the answer is the same whether one fits or not.
+fn apply_to_file(src: &str, edits: &[HashlineEdit]) -> Result<HashlineApplyResult> {
+    // The first and last line each edit replaces.
+    let mut spans: Vec<(usize, usize)> = edits
+        .iter()
+        .map(|e| (e.start_line, e.end_line.unwrap_or(e.start_line).max(e.start_line)))
+        .collect();
+    spans.sort_unstable();
+    // Edits that share a line can move each other onto lines neither names.
+    if spans.windows(2).any(|two| two[1].0 <= two[0].1) {
+        return Err(anyhow!("Two edits share a line. Nothing was changed."));
+    }
+    let shown = as_shown(src);
+    let hidden = src.lines().count() != shown.lines().count()
+        || src.lines().zip(shown.lines()).enumerate().any(|(i, (real, marked))| {
+            real != marked && spans.iter().any(|&(first, last)| (first..=last).contains(&(i + 1)))
+        });
+    if hidden {
+        return Err(anyhow!("A line in this edit holds a hidden value. Change the text beside it with file_edit, or ask the owner to change the value. Nothing was changed."));
+    }
+    hashline_apply(src, edits)
+}
+
+/// The lines of `src` that `edits` leave as they are, which `new` therefore
+/// holds: where each starts in the one and in the other, and its length. For
+/// edits that `apply_to_file` has applied.
+fn copied_lines(src: &str, new: &str, edits: &[HashlineEdit]) -> Vec<(usize, usize, usize)> {
+    let starts: Vec<usize> = std::iter::once(0).chain(new.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let mut sorted: Vec<&HashlineEdit> = edits.iter().collect();
+    sorted.sort_by_key(|e| e.start_line);
+    let mut sorted = sorted.into_iter().peekable();
+    let mut copied = Vec::new();
+    // Where the line starts in `src`, and its number in `new`.
+    let (mut was, mut now) = (0, 0);
+    for (i, line) in src.split_inclusive('\n').enumerate() {
+        let number = i + 1;
+        if let Some(e) = sorted.peek().filter(|e| number >= e.start_line).copied() {
+            if number == e.start_line {
+                now += e.replacement.lines().count();
+            }
+            if number == e.end_line.unwrap_or(e.start_line) {
+                sorted.next();
+            }
+        } else {
+            copied.push((was, starts[now], line.lines().next().map_or(0, str::len)));
+            now += 1;
+        }
+        was += line.len();
+    }
+    copied
+}
+
 /// Execute a sequence of tool operations in one gateway call (Nanocode 1.0 Code Mode)
 /// so only the reduced summary enters the LLM context window.
 ///
@@ -351,6 +439,7 @@ pub fn execute_code_mode(
                 };
                 match fast_search_no_links(&root_path, query, false, max_matches.unwrap_or(20)) {
                     Ok(mut res) => {
+                        mark_matches(&root_path, &mut res);
                         crate::sandbox::redact_search_result(&mut res);
                         let summary = format!(
                             "search '{}' -> {} matches across {} files ({}ms)",
@@ -393,8 +482,7 @@ pub fn execute_code_mode(
                 }
                 Ok(content) => {
                     // Line by line, so that the numbers shown are the file's own.
-                    let content = crate::sandbox::redact_persisted(&crate::egress::mark_each_line(&content))
-                        .replace(crate::egress::WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
+                    let content = as_shown(&content);
                     let lines: Vec<&str> = content.lines().collect();
                     let s = start_line.unwrap_or(1).max(1);
                     let e = end_line.unwrap_or(lines.len()).min(lines.len());
@@ -457,13 +545,17 @@ pub fn execute_code_mode(
                 }
                 match std::fs::read_to_string(&target)
                     .map_err(|e| anyhow!(e))
-                    .and_then(|src| hashline_apply(&src, edits))
-                    .and_then(|applied| {
-                        crate::sandbox::git_guard::write_file(&target, format!("{}\n", applied.updated_content).as_bytes())
+                    .and_then(|src| {
+                        let applied = apply_to_file(&src, edits)?;
+                        let updated = format!("{}\n", applied.updated_content);
+                        let copied = copied_lines(&src, &updated, edits);
+                        let carried = carried_over(&hidden_ranges(&src), &copied);
+                        let typed_mark = edits.iter().any(|e| crate::sandbox::git_guard::holds_placeholder(&e.replacement));
+                        crate::sandbox::git_guard::write_edit(&target, updated.as_bytes(), typed_mark, &carried)
                             .map_err(|e| anyhow!("{e}"))?;
-                        Ok(applied)
+                        Ok((src, applied))
                     }) {
-                    Ok(applied) => {
+                    Ok((src, applied)) => {
                         let summary = format!(
                             "edited {} ({} edits applied, lines {}->{})",
                             path, applied.edits_applied, applied.lines_before, applied.lines_after
@@ -473,7 +565,7 @@ pub fn execute_code_mode(
                             op: "edit_hashline".into(),
                             ok: true,
                             summary,
-                            data: serde_json::to_value(applied).unwrap_or_default(),
+                            data: edit_answer(&src, &applied),
                         });
                     }
                     Err(e) => {
@@ -1106,6 +1198,235 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn replace_line(dir: &std::path::Path, file: &std::path::Path, line: usize, hash: &str, text: &str) -> CodeModeBatchResult {
+        let edit = HashlineEdit {
+            start_line: line,
+            start_hash: hash.into(),
+            end_line: None,
+            end_hash: None,
+            replacement: text.into(),
+        };
+        let op = CodeModeOp::EditHashline { path: file.to_string_lossy().into(), edits: vec![edit] };
+        execute_code_mode(dir, &[op], PermissionMode::Auto)
+    }
+
+    /// A made-up token and the lines of a file that holds it between two
+    /// made-up key blocks.
+    fn made_up_file() -> (String, Vec<String>) {
+        let token = ["gh", "p_", &"a1B2".repeat(9)].concat();
+        let mut lines = made_up_block(4, true);
+        lines.extend(["plain words".into(), format!("token = {token}"), "size = 1".into()]);
+        lines.extend(made_up_block(4, true));
+        (token, lines)
+    }
+
+    /// Whether `answer` holds the token or a line of a key block.
+    fn holds_hidden(answer: &CodeModeBatchResult, token: &str) -> bool {
+        let text = serde_json::to_string(answer).unwrap();
+        text.contains(token) || text.contains("Qz7mK2pX")
+    }
+
+    const HIDDEN_LINE: &str = "A line in this edit holds a hidden value. Change the text beside it with file_edit, or ask the owner to change the value. Nothing was changed.";
+
+    const WOULD_SHOW: &str = "This edit would show a hidden value. Nothing was changed.";
+
+    #[test]
+    fn a_hashline_edit_does_not_show_what_was_hidden() {
+        let dir = std::env::temp_dir().join(format!("harness_would_show_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        // A made-up token that only the line before it marks.
+        let token = ["Nx4qT7", "bLm2Rz9", "Kd5wVc8"].concat();
+        let lines = ["first words", "Authorization: Bearer", token.as_str(), "size = 1"];
+
+        for newline in ["\n", "\r\n"] {
+            let source = format!("{}{newline}", lines.join(newline));
+            std::fs::write(&file, &source).unwrap();
+            let shown = read_numbered(&dir, &file);
+            assert!(shown[2].2 == MARK, "the token line is not marked");
+
+            for (n, replacement) in ["Authorization: none", "", "Authorization: Bearer\nwords"].into_iter().enumerate() {
+                let batch = replace_line(&dir, &file, 2, &shown[1].1, replacement);
+                assert!(!batch.ok && batch.results[0].summary.contains(WOULD_SHOW), "edit {n} was not refused");
+                assert!(!holds_hidden(&batch, &token), "edit {n}: the answer holds the token");
+                assert!(std::fs::read_to_string(&file).unwrap() == source, "edit {n}: the file changed");
+            }
+            // Other lines, one of them beside the value, are edited as usual,
+            // also when lines are added above it.
+            for (n, (line, replacement)) in [(4, "size = 2"), (1, "more\nwords"), (1, "")].into_iter().enumerate() {
+                std::fs::write(&file, &source).unwrap();
+                let batch = replace_line(&dir, &file, line, &shown[line - 1].1, replacement);
+                assert!(batch.ok, "edit {n} beside the value failed");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn edit_of_line(line: usize, hash: &str, replacement: &str) -> HashlineEdit {
+        HashlineEdit { start_line: line, start_hash: hash.into(), end_line: None, end_hash: None, replacement: replacement.into() }
+    }
+
+    fn apply(dir: &std::path::Path, file: &std::path::Path, edits: Vec<HashlineEdit>) -> CodeModeBatchResult {
+        let op = CodeModeOp::EditHashline { path: file.to_string_lossy().into(), edits };
+        execute_code_mode(dir, &[op], PermissionMode::Auto)
+    }
+
+    #[test]
+    fn lines_added_above_do_not_hide_that_an_edit_would_show_a_value() {
+        let dir = std::env::temp_dir().join(format!("harness_two_edits_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let token = ["Nx4qT7", "bLm2Rz9", "Kd5wVc8"].concat();
+        let source = format!("first\nAuthorization: Bearer\n{token}\nlast\n");
+        std::fs::write(&file, &source).unwrap();
+        let shown = read_numbered(&dir, &file);
+
+        let edits = vec![edit_of_line(1, &shown[0].1, "a\nb\nc"), edit_of_line(2, &shown[1].1, "Authorization: none")];
+        let batch = apply(&dir, &file, edits);
+        assert!(!batch.ok && batch.results[0].summary.contains(WOULD_SHOW), "not refused");
+        assert!(std::fs::read_to_string(&file).unwrap() == source, "the file changed");
+
+        let edits = vec![edit_of_line(1, &shown[0].1, "a\nb\nc"), edit_of_line(4, &shown[3].1, "end")];
+        assert!(apply(&dir, &file, edits).ok, "edits away from the value failed");
+        let wanted = format!("a\nb\nc\nAuthorization: Bearer\n{token}\nend\n");
+        assert!(std::fs::read_to_string(&file).unwrap() == wanted, "the file is not as wanted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crlf_value_is_not_shown_by_rewriting_line_endings() {
+        let dir = std::env::temp_dir().join(format!("harness_crlf_value_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let value = ["zzcrlf-first-part", "zzcrlf-second-part"].join("\r\n");
+        crate::sandbox::register_secret_value(&value);
+        let source = format!("top\r\n{value}\r\nsize = 1\r\n");
+        std::fs::write(&file, &source).unwrap();
+        let shown = read_numbered(&dir, &file);
+
+        let batch = apply(&dir, &file, vec![edit_of_line(4, &shown[3].1, "size = 2")]);
+        assert!(!batch.ok && batch.results[0].summary.contains(WOULD_SHOW), "not refused");
+        assert!(std::fs::read_to_string(&file).unwrap() == source, "the file changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edits_that_share_a_line_are_refused() {
+        let dir = std::env::temp_dir().join(format!("harness_shared_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let mut lines: Vec<String> = vec!["one".into(), "two".into(), "three".into()];
+        lines.extend(made_up_block(4, true));
+        let source = format!("{}\n", lines.join("\n"));
+        std::fs::write(&file, &source).unwrap();
+
+        let edit = |first: usize, last: usize| HashlineEdit {
+            start_line: first,
+            start_hash: crate::harness_engine::line_hash(&lines[first - 1]),
+            end_line: Some(last),
+            end_hash: None,
+            replacement: String::new(),
+        };
+        let op = CodeModeOp::EditHashline { path: file.to_string_lossy().into(), edits: vec![edit(1, 3), edit(2, 2)] };
+        let batch = execute_code_mode(&dir, &[op], PermissionMode::Auto);
+        assert!(!batch.ok, "edits that share a line were applied");
+        assert!(std::fs::read_to_string(&file).unwrap() == source, "the file changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answers_of_code_mode_show_files_line_by_line_marked() {
+        let dir = std::env::temp_dir().join(format!("harness_answer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let (token, lines) = made_up_file();
+        let size = lines.iter().position(|l| l == "size = 1").unwrap();
+        let token_line = size - 1;
+
+        for newline in ["\n", "\r\n"] {
+            let source = format!("{}{newline}", lines.join(newline));
+            let put = || std::fs::write(&file, &source).unwrap();
+            let on_disk = || std::fs::read_to_string(&file).unwrap().lines().map(str::to_string).collect::<Vec<_>>();
+
+            // A harmless edit: the answer holds nothing hidden, the file is right.
+            put();
+            let shown = read_numbered(&dir, &file);
+            let batch = replace_line(&dir, &file, size + 1, &shown[size].1, "size = 2");
+            assert!(batch.ok, "the harmless edit failed");
+            assert!(!holds_hidden(&batch, &token), "the harmless edit's answer holds a hidden value");
+            let data = &batch.results[0].data;
+            assert!(data.get("updated_content").is_none(), "the answer holds the whole file");
+            let diff = data["diff"]["unified_diff"].as_str().unwrap();
+            assert!(diff.contains("-size = 1") && diff.contains("+size = 2"), "the diff lacks the changed line");
+            assert!(diff.contains(MARK), "the diff has no mark");
+            let mut wanted = lines.clone();
+            wanted[size] = "size = 2".into();
+            assert!(on_disk() == wanted, "the file on disk is not as wanted");
+
+            // The first line of a block is not replaced, even with its real
+            // hash, and the next read stays marked.
+            put();
+            let header = crate::harness_engine::line_hash(&lines[0]);
+            let batch = replace_line(&dir, &file, 1, &header, "no header");
+            assert!(!batch.ok, "the first line of a block was replaced");
+            assert!(batch.results[0].summary.contains(HIDDEN_LINE), "the refusal is another one");
+            assert!(!holds_hidden(&batch, &token), "first line of a block: a hidden value is in the answer");
+            assert!(on_disk() == lines, "first line of a block: the file changed");
+            let next = read_numbered(&dir, &file);
+            assert!(next[..6].iter().all(|line| line.2 == MARK), "the next read is not marked");
+
+            // Every hash there is gives the same answer on a hidden line.
+            put();
+            let answers: std::collections::HashSet<String> = (0..=u8::MAX)
+                .map(|hash| {
+                    let batch = replace_line(&dir, &file, token_line + 1, &format!("{hash:02x}"), "token = none");
+                    batch.results[0].summary.clone()
+                })
+                .collect();
+            assert_eq!(answers.len(), 1, "the answer depends on the hash");
+            assert!(answers.iter().all(|a| a.contains(HIDDEN_LINE) && !a.contains(&token)), "not the refusal");
+            assert!(on_disk() == lines, "a hidden line changed");
+
+            // A range that runs out of a block, or into one.
+            for (n, (first, last)) in [(6, 7), (size + 1, size + 2)].into_iter().enumerate() {
+                put();
+                let edit = HashlineEdit {
+                    start_line: first,
+                    start_hash: shown[first - 1].1.clone(),
+                    end_line: Some(last),
+                    end_hash: None,
+                    replacement: "gone".into(),
+                };
+                let op = CodeModeOp::EditHashline { path: file.to_string_lossy().into(), edits: vec![edit] };
+                let batch = execute_code_mode(&dir, &[op], PermissionMode::Auto);
+                assert!(!batch.ok && batch.results[0].summary.contains(HIDDEN_LINE), "range {n} was not refused");
+                assert!(on_disk() == lines, "range {n}: the file changed");
+            }
+
+            // A search match inside a block, or beside a token.
+            for (n, query) in ["Qz7m", "token", "size"].into_iter().enumerate() {
+                let op = CodeModeOp::Search { query: query.into(), root: None, max_matches: Some(50) };
+                let batch = execute_code_mode(&dir, &[op], PermissionMode::Auto);
+                let matches = batch.results[0].data["matches"].as_array().unwrap();
+                assert!(!matches.is_empty(), "query {n}: no match");
+                for found in matches {
+                    let line = found["line"].as_u64().unwrap() as usize;
+                    assert!(found["text"] == shown[line - 1].2.as_str(), "query {n}, line {line}: not the shown text");
+                    assert!(found["hash"] == shown[line - 1].1.as_str(), "query {n}, line {line}: not the shown hash");
+                }
+                // The query itself is echoed.
+                let answer = serde_json::to_string(matches).unwrap();
+                assert!(!answer.contains("Qz7mK2pX") && !answer.contains(&token), "query {n}: a hidden value is in the matches");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn registered_values_are_hidden_from_read_lines_line_by_line() {
         let dir = std::env::temp_dir().join(format!("harness_registered_{}", std::process::id()));
@@ -1199,6 +1520,36 @@ mod tests {
                     assert!(!all.contains(part), "value {n}: secret part {m} is shown at byte {:?}", all.find(part));
                 }
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_answer_holds_no_part_of_a_registered_value() {
+        let dir = std::env::temp_dir().join(format!("harness_answer_values_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let token = ["gh", "p_", &"e5F6".repeat(9)].concat();
+        // Made-up values. Every part that must not be shown starts "zz", or is
+        // the token.
+        for (n, value) in [
+            ["Url=postgres://app:", "zzPw5Rt8nL3", "@db.example.invalid/zzbase;zzend"].concat(),
+            format!("{{\"zzuser\":\"{token}\",\"zzlast\":1}}"),
+            format!("{token},zzfurther-part-of-it"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            crate::sandbox::register_secret_value(&value);
+            std::fs::write(&file, format!("{value}\nsize = 1\n")).unwrap();
+            let shown = read_numbered(&dir, &file);
+            let batch = replace_line(&dir, &file, 2, &shown[1].1, "size = 2");
+            assert!(batch.ok, "value {n}: the edit failed");
+            let answer = serde_json::to_string(&batch).unwrap();
+            assert!(!answer.contains("zz") && !answer.contains(&token), "value {n}: a part of it is in the answer");
+            let now = std::fs::read_to_string(&file).unwrap();
+            assert!(now == format!("{value}\nsize = 2\n"), "value {n}: the file is not as wanted");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
