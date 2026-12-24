@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
-import { isValidModelPickerNeeds, parseOptionalPositiveInt } from './coreHelpers';
+import {
+  bringIntoView,
+  isValidModelPickerNeeds,
+  parseOptionalPositiveInt,
+  pressCounter,
+  sendGate,
+  withControlHeld,
+} from './coreHelpers';
 import { modelKey } from './EngineHostPanel';
 
 // Model picker (#117). Owner-only. Shows what the gateway reports about each
@@ -218,7 +225,9 @@ function Split({ sum: s }: { sum: Sum }) {
 /** An error, brought into view: the button that caused it may be far away. */
 function Problem({ text }: { text: string }) {
   const line = useRef<HTMLParagraphElement>(null);
-  useEffect(() => line.current?.scrollIntoView({ block: 'nearest' }), [text]);
+  useEffect(() => {
+    bringIntoView(line.current);
+  }, [text]);
   return (
     <p ref={line} role="alert">
       {text}
@@ -329,7 +338,7 @@ function useLoads() {
   const [view, setView] = useState<LoadsView | null>(null);
   const [error, setError] = useState('');
   const [question, setQuestion] = useState<Question | null>(null);
-  const inFlightRef = useRef(false);
+  const [gate] = useState(sendGate);
 
   const refresh = useCallback(async () => {
     try {
@@ -358,8 +367,8 @@ function useLoads() {
   }, [refresh]);
 
   const send = async (url: string, body: Record<string, unknown>, method = 'POST') => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
+    const done = gate(url, body);
+    if (!done) return;
     setError('');
     setQuestion(null);
     try {
@@ -379,7 +388,7 @@ function useLoads() {
     } catch {
       setError('The gateway could not be reached.');
     } finally {
-      inFlightRef.current = false;
+      done();
     }
     await refresh();
   };
@@ -670,7 +679,9 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
   const newest = useRef(0);
   const promptRef = useRef(prompt);
   const currentRef = useRef(current);
-  const actionBusyRef = useRef(false);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [paidBusy, setPaidBusy] = useState(false);
+  const [pressUse] = useState(pressCounter);
 
   useEffect(() => {
     promptRef.current = prompt;
@@ -743,42 +754,45 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
     return () => shownChat.current === chat;
   };
 
-  const pin = async (model: Key | null) => {
-    if (actionBusyRef.current) return;
-    actionBusyRef.current = true;
-    try {
-      const request = { session_id: sessionId, privacy_class: privacyClass, model };
-      if (await send('/api/model-picker/pin', 'PUT', request, stillShown())) {
+  // What the gateway accepted shows at once: the control is free before the
+  // list has reloaded, and the next press must start from the new value.
+  const accepted = (change: Partial<PickerList>) =>
+    setLoaded((now) => now && { ...now, list: { ...now.list, ...change } });
+
+  const pin = (model: Key | null) =>
+    withControlHeld(
+      setPinBusy,
+      async () => {
+        const shown = stillShown();
+        const request = { session_id: sessionId, privacy_class: privacyClass, model };
+        if (!(await send('/api/model-picker/pin', 'PUT', request, shown))) return false;
+        accepted({ pin: model, pin_error: null });
         onPinChange?.();
-        await latestLoad.current();
-      }
-    } finally {
-      actionBusyRef.current = false;
-    }
-  };
+        return true;
+      },
+      () => latestLoad.current(),
+    );
 
+  // The newest press wins, also when the answers come back in the other order.
   const use = async (model: Key) => {
-    if (actionBusyRef.current) return;
-    actionBusyRef.current = true;
-    try {
-      const { provider, model_id, hosted } = model;
-      const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id, hosted };
-      const d = await send('/api/model-picker/use', 'POST', request, stillShown());
-      if (d) onChoose?.(d as PickedModel);
-    } finally {
-      actionBusyRef.current = false;
-    }
+    const newestPress = pressUse();
+    const shown = stillShown();
+    const { provider, model_id, hosted } = model;
+    const request = { session_id: sessionId, privacy_class: privacyClass, provider, model_id, hosted };
+    const d = await send('/api/model-picker/use', 'POST', request, () => newestPress() && shown());
+    if (d) onChoose?.(d as PickedModel);
   };
 
-  const allowPaid = async (allow: boolean) => {
-    if (actionBusyRef.current) return;
-    actionBusyRef.current = true;
-    try {
-      if (await send('/api/model-picker/allow-paid', 'PUT', { allow })) await latestLoad.current();
-    } finally {
-      actionBusyRef.current = false;
-    }
-  };
+  const allowPaid = (allow: boolean) =>
+    withControlHeld(
+      setPaidBusy,
+      async () => {
+        if (!(await send('/api/model-picker/allow-paid', 'PUT', { allow }))) return false;
+        accepted({ allow_paid: allow });
+        return true;
+      },
+      () => latestLoad.current(),
+    );
 
   const entries = data?.entries ?? [];
   const options = (values: (string | null | undefined)[]) => [...new Set(values.filter((v): v is string => !!v))].sort();
@@ -847,13 +861,13 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
               </button>
             )}
             {(data.pin || data.pin_error) && (
-              <button type="button" className="btn sm" onClick={() => pin(null)}>
+              <button type="button" className="btn sm" disabled={pinBusy} onClick={() => pin(null)}>
                 Remove the pin
               </button>
             )}
             <label className="kv-row">
               <span>Let the automatic choice pick paid models</span>
-              <input type="checkbox" checked={data.allow_paid} onChange={(e) => allowPaid(e.target.checked)} />
+              <input type="checkbox" checked={data.allow_paid} disabled={paidBusy} onChange={(e) => allowPaid(e.target.checked)} />
             </label>
           </section>
 
@@ -947,7 +961,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                         </button>
                       )}
                       {sessionId && (
-                        <button type="button" className="btn sm" disabled={!usable && !pinned} onClick={() => pin(pinned ? null : { provider: e.provider, model_id: e.model_id, hosted: e.hosted })}>
+                        <button type="button" className="btn sm" disabled={pinBusy || (!usable && !pinned)} onClick={() => pin(pinned ? null : { provider: e.provider, model_id: e.model_id, hosted: e.hosted })}>
                           {pinned ? 'Unpin' : 'Pin to this chat'}
                         </button>
                       )}

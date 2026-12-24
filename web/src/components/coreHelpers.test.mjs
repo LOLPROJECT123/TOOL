@@ -7,6 +7,10 @@ import {
   parseOptionalPositiveInt,
   reorderWaitingItems,
   splitMarkdownFences,
+  bringIntoView,
+  pressCounter,
+  sendGate,
+  withControlHeld,
 } from './coreHelpers.ts';
 
 test('reorderWaitingItems swaps only waiting items and skips sending items', () => {
@@ -192,6 +196,74 @@ test('splitting a huge text takes one pass', () => {
   const started = performance.now();
   for (const text of huge) splitMarkdownFences(`${text}\n`);
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+});
+
+const later = () => {
+  let answer;
+  const promise = new Promise((resolve) => (answer = resolve));
+  return { promise, answer };
+};
+
+test('the newest press of Use wins, whichever answer comes back first', async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const press = pressCounter();
+    const chosen = [];
+    const answers = [later(), later()];
+    const presses = ['paid', 'local'].map(async (model, i) => {
+      const newest = press();
+      await answers[i].promise;
+      if (newest()) chosen.push(model);
+    });
+    for (const i of order) answers[i].answer();
+    await Promise.all(presses);
+    assert.deepEqual(chosen, ['local'], `answers in order ${order}`);
+  }
+});
+
+test('Cancel and Unload are always sent; only the same load is held back', () => {
+  const gate = sendGate();
+  const load = '/api/model-picker/load';
+  const done = gate(load, { model_id: 'a' });
+  assert.ok(done);
+  assert.equal(gate(load, { model_id: 'a' }), null);
+  assert.ok(gate(load, { model_id: 'b' }));
+  assert.ok(gate(load, { model_id: 'a', confirm_too_large: true }));
+  for (const url of ['/api/model-picker/cancel', '/api/model-picker/unload', '/api/model-picker/predictive']) {
+    assert.ok(gate(url, { engine: 'ollama' }), url);
+    assert.ok(gate(url, { engine: 'ollama' }), url);
+  }
+  done();
+  assert.ok(gate(load, { model_id: 'a' }));
+});
+
+test('a held control is free again before the list reloads, also after a failure', async () => {
+  const seen = [];
+  const reload = later();
+  const change = withControlHeld(
+    (held) => seen.push(held ? 'held' : 'free'),
+    async () => (seen.push('change'), true),
+    () => (seen.push('reload'), reload.promise),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  // The reload has not answered, and the control is already free.
+  assert.deepEqual(seen, ['held', 'change', 'free', 'reload']);
+  reload.answer();
+  await change;
+
+  const failures = [async () => false, async () => Promise.reject(new Error('lost'))];
+  for (const failure of failures) {
+    const after = [];
+    await withControlHeld((held) => after.push(held), failure, async () => after.push('reload')).catch(() => {});
+    assert.deepEqual(after, [true, false]);
+  }
+});
+
+test('bringing an error into view returns nothing, though scrollIntoView may return a Promise', () => {
+  const asked = [];
+  const element = { scrollIntoView: (options) => (asked.push(options), Promise.resolve()) };
+  assert.equal(bringIntoView(element), undefined);
+  assert.equal(bringIntoView(null), undefined);
+  assert.deepEqual(asked, [{ block: 'nearest' }]);
 });
 
 test('parseOptionalPositiveInt handles whitespace, invalid values, and valid numbers', () => {

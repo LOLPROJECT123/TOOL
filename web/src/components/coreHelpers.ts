@@ -181,6 +181,63 @@ export function splitMarkdownFences(text: string): MarkdownSegment[] {
 }
 
 /**
+ * For a button where the last press counts. Each call is a press; what it
+ * returns says whether that press is still the newest, so an answer that comes
+ * back late for an earlier one is left alone.
+ */
+export function pressCounter(): () => () => boolean {
+  let newest = 0;
+  return () => {
+    const mine = ++newest;
+    return () => mine === newest;
+  };
+}
+
+/**
+ * Holds back a request only while the very same one is on its way, and only for
+ * a load: everything else, above all Cancel and Unload, is always sent.
+ * Returns what to call when the request is over, or null when it is held back.
+ */
+export function sendGate(): (url: string, body: unknown) => (() => void) | null {
+  const onTheWay = new Set<string>();
+  return (url, body) => {
+    if (url !== '/api/model-picker/load') return () => {};
+    const key = JSON.stringify(body);
+    if (onTheWay.has(key)) return null;
+    onTheWay.add(key);
+    return () => void onTheWay.delete(key);
+  };
+}
+
+/**
+ * One change with its control disabled. The control is free again before
+ * `after` (reloading the list, say) starts, however long that takes.
+ */
+export async function withControlHeld(
+  hold: (held: boolean) => void,
+  change: () => Promise<boolean>,
+  after: () => Promise<unknown>,
+): Promise<void> {
+  let changed = false;
+  hold(true);
+  try {
+    changed = await change();
+  } finally {
+    hold(false);
+  }
+  if (changed) await after();
+}
+
+/**
+ * Bring an element into view. Returns nothing on purpose: `scrollIntoView` is a
+ * Promise in some browsers, and an effect that returns it has it called as a
+ * clean-up, which empties the page.
+ */
+export function bringIntoView(element: { scrollIntoView(options: { block: 'nearest' }): unknown } | null): void {
+  element?.scrollIntoView({ block: 'nearest' });
+}
+
+/**
  * Parse an optional non-negative finite number from a filter input string.
  * Whitespace-only strings return `null` instead of coercing to `0`.
  */
