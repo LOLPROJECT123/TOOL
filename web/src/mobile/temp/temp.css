@@ -41,7 +41,7 @@
 }
 /* The model's name keeps room: with large text the privacy chip moves below. */
 .m-temp-chips .m-model { flex: 1 1 9rem; min-width: min(9rem, 100%); max-width: max-content; }
-.m-temp-chips .m-pill:last-child { flex: none; }
+.m-temp-chips .m-pill:last-child { flex: none; max-width: 100%; overflow-wrap: anywhere; }
 .m-temp > .m-scroll { min-height: 3rem; padding-left: 0; padding-right: 0; }
 /* The box is never squeezed: the banner and the messages give way first. */
 .m-temp > .m-dock { flex: none; padding: 0.25rem 0 0; }
