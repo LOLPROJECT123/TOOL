@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { ERROR_STATE_PRESETS, type ErrorStateKey } from './logic';
 import './onboarding.css';
 
@@ -40,22 +41,28 @@ export function ErrorStateCard({
   const resolvedNote = note ?? base?.note;
   const resolvedRole = role ?? base?.role ?? 'alert';
   const isAlert = resolvedRole === 'alert';
+  const headingId = useId();
 
   return (
     <section
       className={className ? `onb-error ${isAlert ? 'onb-error-alert' : 'onb-error-status'} ${className}` : `onb-error ${isAlert ? 'onb-error-alert' : 'onb-error-status'}`}
-      role={resolvedRole}
-      aria-live={isAlert ? 'assertive' : 'polite'}
+      aria-labelledby={headingId}
     >
       {resolvedIcon && (
         <div className="onb-error-icon" aria-hidden="true">
           {resolvedIcon}
         </div>
       )}
-      <h2 className="onb-error-title">{resolvedTitle}</h2>
-      {resolvedDescription && <p className="onb-error-desc">{resolvedDescription}</p>}
-      {detail && <p className="onb-error-detail">{detail}</p>}
-      {resolvedNote && <p className="onb-error-note">{resolvedNote}</p>}
+      <div
+        className="onb-error-copy"
+        role={resolvedRole}
+        aria-live={isAlert ? 'assertive' : 'polite'}
+      >
+        <h2 id={headingId} className="onb-error-title">{resolvedTitle}</h2>
+        {resolvedDescription && <p className="onb-error-desc">{resolvedDescription}</p>}
+        {detail && <p className="onb-error-detail">{detail}</p>}
+        {resolvedNote && <p className="onb-error-note">{resolvedNote}</p>}
+      </div>
       {(primaryAction || secondaryAction) && (
         <div className="onb-error-actions">
           {primaryAction && (

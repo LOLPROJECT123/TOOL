@@ -17,6 +17,7 @@ import {
   parseLocalOnlyResult,
   parseStartingModelResult,
   prevStep,
+  resolveReadinessError,
   setOnboardingDismissed,
 } from './logic.ts';
 
@@ -70,6 +71,12 @@ describe('parseHealthResult', () => {
     const res = parseHealthResult(401, false, null);
     assert.equal(res.status, 'unreachable');
     assert.match(res.detail, /signed in/i);
+  });
+
+  it('treats HTTP 200 with malformed JSON errorMessage as unreachable instead of ready', () => {
+    const res = parseHealthResult(200, true, null, 'Malformed JSON response');
+    assert.equal(res.status, 'unreachable');
+    assert.equal(res.detail, 'Could not read gateway health response.');
   });
 });
 
@@ -300,5 +307,70 @@ describe('classifyReadinessError', () => {
     assert.equal(classifyReadinessError(500), 'unreadable');
     assert.equal(classifyReadinessError(502, 'Bad gateway'), 'unreadable');
     assert.equal(classifyReadinessError(200, 'Malformed JSON response'), 'unreadable');
+  });
+});
+
+describe('resolveReadinessError', () => {
+  const okBase = {
+    health: { status: 'reachable' },
+    localOnly: { status: 'on' },
+    startingModel: { status: 'ready' },
+    healthRes: { status: 200 },
+    localOnlyRes: { status: 200 },
+    modelRes: { status: 200 },
+  };
+
+  it('returns null when all checks succeed', () => {
+    assert.equal(resolveReadinessError(okBase), null);
+  });
+
+  it('reports unreadable when health returns HTTP 200 with malformed JSON', () => {
+    assert.equal(
+      resolveReadinessError({
+        ...okBase,
+        health: { status: 'unreachable' },
+        healthRes: { status: 200, errorMessage: 'Malformed JSON response' },
+      }),
+      'unreadable',
+    );
+  });
+
+  it('prioritizes 403 forbidden across any endpoint', () => {
+    assert.equal(
+      resolveReadinessError({
+        ...okBase,
+        localOnly: { status: 'forbidden' },
+        healthRes: { status: 200, errorMessage: 'Malformed JSON response' },
+      }),
+      'forbidden',
+    );
+  });
+
+  it('maps health timeout to timeout even when errorMessage is present', () => {
+    assert.equal(
+      resolveReadinessError({
+        ...okBase,
+        health: { status: 'unreachable' },
+        healthRes: { status: 0, errorMessage: 'Request timed out' },
+      }),
+      'timeout',
+    );
+  });
+
+  it('preserves secondary-endpoint status 0 as offline instead of unreadable', () => {
+    assert.equal(
+      resolveReadinessError({
+        ...okBase,
+        localOnlyRes: { status: 0, errorMessage: 'Failed to fetch' },
+      }),
+      'offline',
+    );
+    assert.equal(
+      resolveReadinessError({
+        ...okBase,
+        modelRes: { status: 0, errorMessage: 'Failed to fetch' },
+      }),
+      'offline',
+    );
   });
 });

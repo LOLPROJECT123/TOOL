@@ -77,6 +77,7 @@
   gap: 0.25rem;
   min-height: max(2.75rem, 44px);
   min-width: max(2.75rem, 44px);
+  max-width: 100%;
   padding: 0.375rem 0.625rem;
   border-radius: 0.5rem;
   border: 1px solid var(--border);
@@ -84,6 +85,9 @@
   color: var(--text-primary);
   font: inherit;
   font-size: 0.875rem;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: anywhere;
   cursor: pointer;
   box-sizing: border-box;
 }
@@ -167,7 +171,7 @@
   padding: 0.5rem 0.625rem;
   border-radius: 0.5rem;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
+  border-inline-start: 3px solid var(--accent);
   background: var(--bg-surface-subtle);
   max-width: 100%;
   box-sizing: border-box;
@@ -201,7 +205,9 @@
 .qs-chip-controls {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.25rem;
+  max-width: 100%;
 }
 
 .qs-chip-preview {
@@ -281,7 +287,7 @@
   padding: 0.5rem 0.625rem;
   border-radius: 0.5rem;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
+  border-inline-start: 3px solid var(--accent);
   background: var(--bg-surface-subtle);
   overflow-wrap: anywhere;
 }
@@ -298,6 +304,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .qs-select {
@@ -347,7 +355,7 @@
 
 .qs-citations {
   margin: 0;
-  padding-left: 1.125rem;
+  padding-inline-start: 1.125rem;
   overflow-wrap: anywhere;
 }
 
