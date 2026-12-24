@@ -12,6 +12,8 @@ import {
   formatNumber,
   formatRank,
   actionFailedText,
+  claim,
+  packBusyKey,
   failedPackMessages,
   formatTokens,
   importFailureText,
@@ -326,9 +328,8 @@ export default function PluginsScreen() {
   };
 
   const runActivate = async (name: string, versionId: string, versionNo: number | null) => {
-    const key = `activate:${name}:${versionId}`;
-    if (busyKeysRef.current.has(key)) return;
-    busyKeysRef.current.add(key);
+    const key = packBusyKey(name);
+    if (!claim(busyKeysRef.current, key)) return;
     setBusyKeys((prev) => ({ ...prev, [key]: true }));
     sayOnPage(name, null);
     if (inSheet(versionId)) {
@@ -368,9 +369,8 @@ export default function PluginsScreen() {
 
   // `versionId` is the version being switched off (the one in use).
   const runDisable = async (name: string, versionId: string) => {
-    const key = `disable:${name}`;
-    if (busyKeysRef.current.has(key)) return;
-    busyKeysRef.current.add(key);
+    const key = packBusyKey(name);
+    if (!claim(busyKeysRef.current, key)) return;
     setBusyKeys((prev) => ({ ...prev, [key]: true }));
     sayOnPage(name, null);
     if (inSheet(versionId)) {
@@ -812,13 +812,18 @@ export default function PluginsScreen() {
                       {cardLicense && <span>License: {cardLicense}</span>}
                       {pack.eval_status && <span>{pack.eval_status}</span>}
                     </div>
+                    {busyKeys[packBusyKey(pack.name)] && (
+                      <p className="pl-note" role="status">
+                        Still working on {pack.name}
+                      </p>
+                    )}
                     <div className="pl-card-actions">
                       {pack.active_version_id ? (
                         <button
                           type="button"
                           className="m-pill"
                           aria-label={`Disable ${pack.name} in every chat`}
-                          disabled={Boolean(busyKeys[`disable:${pack.name}`])}
+                          disabled={Boolean(busyKeys[packBusyKey(pack.name)])}
                           onClick={() => void runDisable(pack.name, pack.active_version_id as string)}
                         >
                           Disable
@@ -828,7 +833,7 @@ export default function PluginsScreen() {
                           type="button"
                           className="m-pill m-strong"
                           aria-label={`${useLabel} of ${pack.name}`}
-                          disabled={Boolean(busyKeys[`activate:${pack.name}:${recommendedActivate.id}`])}
+                          disabled={Boolean(busyKeys[packBusyKey(pack.name)])}
                           onClick={() =>
                             void runActivate(
                               pack.name,
@@ -875,7 +880,7 @@ export default function PluginsScreen() {
                                     type="button"
                                     className="m-pill"
                                     aria-label={`Use ${verLabel} of ${pack.name}`}
-                                    disabled={Boolean(busyKeys[`activate:${pack.name}:${ver.id}`])}
+                                    disabled={Boolean(busyKeys[packBusyKey(pack.name)])}
                                     onClick={() =>
                                       void runActivate(pack.name, ver.id, ver.version_no)
                                     }
@@ -1172,6 +1177,11 @@ export default function PluginsScreen() {
                       {approvalGate.reason}
                     </p>
                   )}
+                  {busyKeys[packBusyKey(detail.name)] && (
+                    <p className="pl-note" role="status">
+                      Still working on {detail.name}
+                    </p>
+                  )}
                   <div className="pl-card-actions">
                     {detail.state === 'candidate' && (
                       <>
@@ -1202,7 +1212,7 @@ export default function PluginsScreen() {
                         type="button"
                         className="m-pill m-strong"
                         aria-label={`Use version ${formatNumber(detail.version_no)} of ${detail.name}`}
-                        disabled={Boolean(busyKeys[`activate:${detail.name}:${detail.id}`])}
+                        disabled={Boolean(busyKeys[packBusyKey(detail.name)])}
                         onClick={() =>
                           void runActivate(detail.name, detail.id, detail.version_no)
                         }
@@ -1217,7 +1227,7 @@ export default function PluginsScreen() {
                         type="button"
                         className="m-pill"
                         aria-label={`Disable ${detail.name} in every chat`}
-                        disabled={Boolean(busyKeys[`disable:${detail.name}`])}
+                        disabled={Boolean(busyKeys[packBusyKey(detail.name)])}
                         onClick={() => void runDisable(detail.name, detail.id)}
                       >
                         Disable

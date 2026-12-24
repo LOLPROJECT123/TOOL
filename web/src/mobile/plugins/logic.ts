@@ -422,6 +422,19 @@ export function failedPackMessages(all: PackMessages): PackMessages {
   return Object.fromEntries(Object.entries(all).filter(([, m]) => m.failed));
 }
 
+/**
+ * Use and Disable of one pack share this, whichever version and wherever
+ * started: a late answer must not speak over a newer action.
+ */
+export const packBusyKey = (name: string): string => `use:${name}`;
+
+/** Takes the thing if it is free. */
+export function claim(busy: Set<string>, key: string): boolean {
+  if (busy.has(key)) return false;
+  busy.add(key);
+  return true;
+}
+
 export function actionFailedText(what: string, message: string): string {
   return `${what}: ${message}`;
 }

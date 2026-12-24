@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   adapterStatus,
   canApproveVersion,
@@ -36,6 +37,8 @@ import {
   packSays,
   failedPackMessages,
   actionFailedText,
+  claim,
+  packBusyKey,
 } from './logic.ts';
 
 describe('messages of a pack on the page', () => {
@@ -55,6 +58,25 @@ describe('messages of a pack on the page', () => {
 
   it('keeps failures over a refresh', () => {
     assert.deepEqual(failedPackMessages({ a: ok('x'), b: bad('y') }), { b: bad('y') });
+  });
+});
+
+describe('one change of a pack at a time', () => {
+  it('refuses a second Use or Disable of the same pack, not of another', () => {
+    const busy = new Set();
+    assert.equal(claim(busy, packBusyKey('docs')), true);
+    assert.equal(claim(busy, packBusyKey('docs')), false);
+    assert.equal(claim(busy, packBusyKey('web')), true);
+    busy.delete(packBusyKey('docs'));
+    assert.equal(claim(busy, packBusyKey('docs')), true);
+  });
+
+  it('is what Use and Disable and all their buttons go by', () => {
+    const screen = readFileSync(new URL('./PluginsScreen.tsx', import.meta.url), 'utf8');
+    assert.doesNotMatch(screen, /`(activate|disable):/);
+    assert.equal(screen.match(/const key = packBusyKey\(name\);\s+if \(!claim\(busyKeysRef\.current, key\)\) return;/g)?.length, 2);
+    assert.equal(screen.match(/disabled=\{Boolean\(busyKeys\[packBusyKey\(/g)?.length, 5);
+    assert.equal(screen.match(/Still working on \{(pack|detail)\.name\}/g)?.length, 2);
   });
 });
 

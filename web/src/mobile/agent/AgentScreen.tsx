@@ -28,6 +28,7 @@ import {
   statusBadgeForLifecycle,
   statusBadgeForOwnerTask,
   afterFailedBgRead,
+  awaitsList,
   settleStopFailures,
   stopFailureText,
   withFailure,
@@ -265,7 +266,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   // Poll background commands every few seconds while any command is stopping.
   const anyStopping = bgJobs.kind === 'ready' && hasStoppingBgJob(bgJobs.data.commands);
   // Also while a Stop is unsettled, so that it gets settled.
-  const unsettled = Object.values(stopFailures).some((f) => !f.stillRunning);
+  const unsettled = Object.values(stopFailures).some(awaitsList);
   useEffect(() => {
     if (!anyStopping && !unsettled) return;
     const timer = window.setInterval(() => {

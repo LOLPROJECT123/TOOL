@@ -16,6 +16,7 @@ import {
   makePollGate,
   stopFailureText,
   settleStopFailures,
+  awaitsList,
   afterFailedBgRead,
   withFailure,
   withoutFailure,
@@ -249,10 +250,21 @@ describe('normalizeBgJobs and stop handling', () => {
       assert.deepEqual(out.ended.map((j) => j.id), ['a']);
     }
     assert.equal(settleStopFailures(failures, [job('a', 'running')]).failures.a.stillRunning, true);
-    for (const state of ['stopping', 'starting', 'unknown']) {
-      assert.equal(settleStopFailures(failures, [job('a', state)]).failures.a.stillRunning, false);
+    for (const state of ['stopping', 'starting']) {
+      const out = settleStopFailures(failures, [job('a', state), job('b', state)]);
+      assert.equal(out.failures, failures);
+      assert.equal(awaitsList(out.failures.a), true);
     }
-    assert.equal(settleStopFailures(failures, []).failures, failures);
+  });
+
+  it('keeps the words but stops asking when a list can no longer tell', () => {
+    for (const commands of [[], [{ id: 'a', state: 'unknown', argv: [] }]]) {
+      const { failures } = settleStopFailures({ a: lost }, commands);
+      assert.equal(stopFailureText(failures.a), stopFailureText(lost));
+      assert.equal(awaitsList(failures.a), false);
+    }
+    assert.equal(awaitsList({ ...lost, stillRunning: true }), false);
+    assert.equal(awaitsList(lost), true);
   });
 
   it('keeps the last list, marked old, when a read fails', () => {

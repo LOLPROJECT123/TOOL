@@ -527,6 +527,8 @@ export interface StopFailure {
   message: string;
   /** A list read after the failure showed the command still running. */
   stillRunning: boolean;
+  /** A list can no longer tell, so there is no more polling for it. */
+  cannotTell?: boolean;
 }
 
 /** One per command, until dismissed or settled. */
@@ -557,18 +559,25 @@ export function settleStopFailures(
 ): { failures: StopFailures; ended: BgJob[] } {
   let next = failures;
   const ended: BgJob[] = [];
-  for (const job of commands) {
-    const failure = next[job.id];
-    if (!failure) continue;
-    if (hasEnded(job.state)) {
-      next = withoutFailure(next, job.id);
+  for (const [id, failure] of Object.entries(failures)) {
+    const job = commands.find((c) => c.id === id);
+    if (job && hasEnded(job.state)) {
+      next = withoutFailure(next, id);
       ended.push(job);
-    } else if (failure.stillRunning !== (job.state === 'running')) {
-      next = withFailure(next, job.id, { ...failure, stillRunning: job.state === 'running' });
+      continue;
+    }
+    // The gateway forgets ended commands after a while.
+    const cannotTell = !job || job.state === 'unknown';
+    const stillRunning = cannotTell ? failure.stillRunning : job.state === 'running';
+    if (cannotTell !== Boolean(failure.cannotTell) || stillRunning !== failure.stillRunning) {
+      next = withFailure(next, id, { ...failure, stillRunning, cannotTell });
     }
   }
   return { failures: next, ended };
 }
+
+/** Whether to go on reading the list for this failure. */
+export const awaitsList = (f: StopFailure): boolean => !f.stillRunning && !f.cannotTell;
 
 /** Names the command, and claims no more than is known. */
 export function stopFailureText(failure: StopFailure): string {
