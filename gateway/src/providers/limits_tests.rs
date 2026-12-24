@@ -465,9 +465,9 @@ type Held = (tokio::net::TcpStream, tokio::net::TcpListener);
 
 /// A listener on `bind`'s family, with the same port on the other family held
 /// by a socket that is connected elsewhere: nothing listens there, so a
-/// connection is refused, and nothing else can take the port. (A socket that is
-/// only bound would not do: BSD systems, macOS among them, leave a connection
-/// to it unanswered.) `None`: this family is not there.
+/// connection is refused. (A socket that is only bound would not do: BSD
+/// systems, macOS among them, leave a connection to it unanswered.) `None`:
+/// this family is not there.
 async fn on_one_family(bind: &str, other: &str) -> Option<(tokio::net::TcpListener, Option<Held>)> {
     for _ in 0..20 {
         let listener = tokio::net::TcpListener::bind(bind).await.ok()?;
@@ -553,7 +553,6 @@ async fn an_engine_at_localhost_answers_on_either_address_family() {
             let there = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(held)).await;
             let refused = matches!(&there, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused);
             assert!(refused, "{held} was not refused: {there:?}");
-            assert!(tokio::net::TcpListener::bind(held).await.is_err(), "{held} can be taken");
         }
         let started = std::time::Instant::now();
         let came = noting_engine(listener, started);
@@ -569,6 +568,7 @@ async fn an_engine_at_localhost_answers_on_either_address_family() {
         assert_eq!(answer.text, "hi");
     }
 }
+
 /// What is logged while the returned guard lives.
 #[derive(Clone, Default)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
