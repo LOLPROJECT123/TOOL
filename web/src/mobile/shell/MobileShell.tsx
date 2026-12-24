@@ -53,6 +53,7 @@ export default function MobileShell() {
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [recentsFor, setRecentsFor] = useState<TabId | null>(null);
   const [itemId, setItemId] = useState<string | null>(null);
+  const [homeVisit, setHomeVisit] = useState(0);
   const [notice, setNotice] = useState<{ text: string; openFull?: boolean; isError?: boolean } | null>(null);
   useEffect(() => {
     const say = () =>
@@ -82,6 +83,7 @@ export default function MobileShell() {
   const openChat = (id: string) => {
     setListOpen(false);
     setRecentsFor(null);
+    setHomeVisit((v) => v + 1);
     go({ tab: 'home', chatId: id });
   };
   const chat = useChat({
@@ -98,6 +100,7 @@ export default function MobileShell() {
   const showTab = (next: TabId) => {
     setItemId(null);
     setNotice(null);
+    if (next === 'home' || tab === 'home') setHomeVisit((v) => v + 1);
     // Tapping More again goes back to the grid.
     go(next === 'more' && tab === 'more' ? { screen: null } : { tab: next });
   };
@@ -220,6 +223,7 @@ export default function MobileShell() {
           setModelsOpen={setModelsOpen}
           openTask={agent ? () => showTab('agent') : null}
           active={tab === 'home'}
+          homeVisit={homeVisit}
           reachable={reachable}
           signedOut={!!signIn}
         />

@@ -12,8 +12,8 @@ export function parseLocalOnlyPut(data: unknown): { enabled: boolean | null; sou
   if (!isRecord(data)) return { enabled: null, source: null, error: null };
   return {
     enabled: typeof data.enabled === 'boolean' ? data.enabled : null,
-    source: typeof data.source === 'string' ? data.source : null,
-    error: typeof data.error === 'string' ? data.error : null,
+    source: typeof data.source === 'string' && data.source.trim() ? data.source : null,
+    error: typeof data.error === 'string' && data.error.trim() ? data.error : null,
   };
 }
 

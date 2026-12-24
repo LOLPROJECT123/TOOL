@@ -24,6 +24,8 @@ interface Props {
   /** Goes to the Agent screen, when this build has one. */
   openTask: (() => void) | null;
   active: boolean;
+  /** Incremented whenever Home is visited or left, so transient UI resets cleanly. */
+  homeVisit: number;
   reachable: boolean;
   /** The sign-in notice is up: it says why nothing loads, once. */
   signedOut: boolean;
@@ -32,8 +34,8 @@ interface Props {
 const greeting = (hour: number) => (hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening');
 
 export function HomeScreen(props: Props) {
-  const { chat, chatId, sessions, sessionsProblem, modelsOpen, setModelsOpen, openTask } = props;
-  const [taskFor, setTaskFor] = useState<{ chatId: string | null } | null>(null);
+  const { chat, chatId, sessions, sessionsProblem, modelsOpen, setModelsOpen, openTask, homeVisit } = props;
+  const [taskFor, setTaskFor] = useState<{ chatId: string | null; visit: number } | null>(null);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelNote, setModelNote] = useState('');
@@ -47,7 +49,7 @@ export function HomeScreen(props: Props) {
     setModelNote('');
     setModelsOpen(true);
   };
-  const showTask = !openTask && props.active && taskFor !== null && taskFor.chatId === chatId;
+  const showTask = !openTask && taskFor !== null && taskFor.chatId === chatId && taskFor.visit === homeVisit;
   const [hello] = useState(() => greeting(new Date().getHours()));
   const fresh = !chatId && chat.streamingText === null;
   const known = chat.ready && !chat.lockUnknown;
@@ -93,7 +95,7 @@ export function HomeScreen(props: Props) {
           <button type="button" aria-pressed={!showTask} onClick={() => setTaskFor(null)}>
             Chat
           </button>
-          <button type="button" aria-pressed={showTask} onClick={() => (openTask ? openTask() : setTaskFor({ chatId }))}>
+          <button type="button" aria-pressed={showTask} onClick={() => (openTask ? openTask() : setTaskFor({ chatId, visit: homeVisit }))}>
             Task
           </button>
         </div>

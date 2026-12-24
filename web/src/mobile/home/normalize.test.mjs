@@ -30,8 +30,13 @@ describe('parseLocalOnlyPut', () => {
     }
   });
 
-  it('guards non-string source and error fields', () => {
+  it('guards non-string, empty, and whitespace source and error fields', () => {
     assert.deepEqual(parseLocalOnlyPut({ enabled: true, source: 123, error: { msg: 'x' } }), {
+      enabled: true,
+      source: null,
+      error: null,
+    });
+    assert.deepEqual(parseLocalOnlyPut({ enabled: true, source: '', error: '   ' }), {
       enabled: true,
       source: null,
       error: null,

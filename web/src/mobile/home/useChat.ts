@@ -5,7 +5,7 @@ import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } 
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
-import { getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
+import { GatewayProblem, getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
 import { normalizeDiscovery, normalizeEvents, parseLocalOnlyPut } from './normalize';
 import { beginsWith, cutTaken, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
@@ -51,9 +51,19 @@ async function readPin(sessionId: string): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal: AbortSignal.timeout(READ_MS) });
   if (!res.ok) throw new Error('pin');
   const data = await res.json();
-  const pin = data && typeof data === 'object' ? (data as { pin?: unknown }).pin : undefined;
-  if (pin == null) return null;
-  if (typeof pin !== 'object' || typeof (pin as { provider?: unknown }).provider !== 'string' || typeof (pin as { model_id?: unknown }).model_id !== 'string') {
+  if (data === null || typeof data !== 'object' || Array.isArray(data) || !('pin' in data)) {
+    throw new Error('pin');
+  }
+  const pin = (data as { pin: unknown }).pin;
+  if (pin === null) return null;
+  if (
+    pin === undefined ||
+    typeof pin !== 'object' ||
+    Array.isArray(pin) ||
+    typeof (pin as { provider?: unknown }).provider !== 'string' ||
+    typeof (pin as { model_id?: unknown }).model_id !== 'string' ||
+    ('hosted' in pin && (pin as { hosted?: unknown }).hosted !== undefined && typeof (pin as { hosted?: unknown }).hosted !== 'boolean')
+  ) {
     throw new Error('pin');
   }
   return pin as Key;
@@ -93,7 +103,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const lockChanges = useRef(0);
   const reads = useRef({ begun: 0, taken: 0 });
   const eventsReqRef = useRef(0);
-  const eventsAppliedRef = useRef(0);
+  const eventsAppliedRef = useRef<{ sid: string | null; req: number }>({ sid: null, req: 0 });
   /** The owner asked for Local Only here and no read has answered for it yet. */
   const askedLocal = useRef(false);
   const putting = useRef(false);
@@ -178,7 +188,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       const own = askedLocal.current;
       if (!putting.current) askedLocal.current = false;
       known(true);
-      setLockSource(lock.source ?? null);
+      setLockSource(typeof lock.source === 'string' && lock.source.trim() ? lock.source : null);
       if (!lock.enabled) setLockNote(null);
       else if (privacyRef.current === 'api_ok') {
         choose('local_only');
@@ -213,9 +223,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.'),
           getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.', undefined, DISCOVERY_MS),
         ]);
-        if (!lock || typeof lock !== 'object' || typeof lock.enabled !== 'boolean') throw new Error('Could not read the privacy level.');
+        if (!lock || typeof lock !== 'object' || typeof lock.enabled !== 'boolean') {
+          throw new GatewayProblem(200, 'Could not read the privacy level.');
+        }
         const found = normalizeDiscovery(rawFound);
-        if (!found) throw new Error('Could not look for models.');
+        if (!found) throw new GatewayProblem(200, 'Could not look for models.');
         const answer = await askStartingModel();
         const start = startingChoice(found, answer);
         if (stale) return;
@@ -223,7 +235,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setDiscovery(found);
         if (asked === lockChanges.current && read >= reads.current.taken) {
           reads.current.taken = read;
-          setLockSource(typeof lock.source === 'string' ? lock.source : null);
+          setLockSource(typeof lock.source === 'string' && lock.source.trim() ? lock.source : null);
           known(true);
         }
         setChosen(start);
@@ -249,10 +261,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     askedLocal.current = next === 'local_only';
     putting.current = true;
     /** Says why, and shows what the gateway has. */
-    const failed = async (why: string) => {
-      putting.current = false;
+    const failed = async (why: string, forceLocal = false) => {
+      putting.current = askedLocal.current = false;
       setError(why);
-      choose(was);
+      known(false);
+      if (forceLocal || next === 'local_only') choose('local_only');
+      else choose(was);
       await readLock();
     };
     try {
@@ -262,9 +276,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if (mine !== lockChanges.current) return;
       if (res.status === 409) {
         putting.current = askedLocal.current = false;
+        lockChanges.current += 1;
         choose('local_only');
         known(true);
-        setLockSource(parsed.source ?? 'env');
+        setLockSource(parsed.source || 'env');
         setError(parsed.error || 'Local Only is locked on by the computer running Harness.');
         return;
       }
@@ -273,7 +288,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         return;
       }
       if (parsed.enabled === null) {
-        await failed('Could not confirm the privacy level from Harness.');
+        await failed('Could not confirm the privacy level from Harness.', true);
         return;
       }
       putting.current = askedLocal.current = false;
@@ -372,7 +387,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       }),
     );
     if (!created || typeof created !== 'object' || typeof created.id !== 'string' || created.id.trim().length === 0) {
-      throw new Error('Could not start a chat.');
+      throw new GatewayProblem(200, 'Could not start a chat.');
     }
     onListChanged();
     return created;
@@ -404,12 +419,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const loadEvents = useCallback(
     (sid: string): Promise<EventRecord[] | null> => {
       const req = ++eventsReqRef.current;
-      return getJson<EventRecord[]>(`/api/sessions/${encodeURIComponent(sid)}/events?after_seq=0`, 'Could not load this chat.').then(
-        (raw) => {
+      return getJson<EventRecord[]>(`/api/sessions/${encodeURIComponent(sid)}/events?after_seq=0`, 'Could not load this chat.')
+        .then((raw) => {
           const list = normalizeEvents(raw);
-          if (!list) throw new Error('Could not load this chat.');
-          if (sid === activeRef.current && req >= eventsAppliedRef.current) {
-            eventsAppliedRef.current = req;
+          if (!list) throw new GatewayProblem(200, 'Could not load this chat.');
+          const canApply = eventsAppliedRef.current.sid !== sid || req >= eventsAppliedRef.current.req;
+          if (sid === activeRef.current && canApply) {
+            eventsAppliedRef.current = { sid, req };
             setLoadedEvents({ sid, list });
           }
           const open = doubtRef.current;
@@ -434,14 +450,14 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
             }
           }
           return list;
-        },
-        (e) => {
+        })
+        .catch((e) => {
           // After a lost reply or send, that message stays up while we retry.
           const waiting = lost.current || doubtRef.current?.sid === sid;
-          if (sid === activeRef.current && !waiting && req >= eventsAppliedRef.current) setError(messageOf(e, 'Could not load this chat.'));
+          const canApply = eventsAppliedRef.current.sid !== sid || req >= eventsAppliedRef.current.req;
+          if (sid === activeRef.current && !waiting && canApply) setError(messageOf(e, 'Could not load this chat.'));
           return null;
-        },
-      );
+        });
     },
     [setDoubt],
   );
@@ -800,7 +816,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       });
       answered = true;
       if (!res.ok || !res.body) {
-        const data = await res.json().catch(() => ({}));
+        const raw = await res.json().catch(() => null);
+        const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
         setStreamingText(null);
         // Another reply got there first: keep the words by queueing them.
         if (res.status === 409 && data.status === 'working') {
