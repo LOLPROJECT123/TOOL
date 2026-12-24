@@ -1,7 +1,7 @@
 # UI & Screenshot QA Checklist
 
 Release verification checklist for the **Desktop** and **Mobile** web layouts.
-Baseline: `main` (`c73d3e1`).
+Baseline: `main` (`7845d78`).
 
 Items marked **Once merged** or **Once wired** track pending PRs or unmounted components and are not expected to be active on `main` yet.
 
@@ -164,6 +164,18 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 - [ ] Does not fire requests when sending starts; refreshes when a reply finishes or when returning to a visible tab.
 - [ ] *Not wired yet:* the full desktop layout (`web/src/App.tsx`) still uses the existing `.context-meter` bar and does not mount `UsageMeterStrip` yet.
 
+### 13. Context Tuck Chip (`web/src/components/ContextTuckChip.tsx`)
+- [ ] Rendered inline in desktop (`web/src/App.tsx`) and mobile (`web/src/mobile/home/Messages.tsx`) chat threads when earlier messages are tucked away by `/compact` or automatic compaction.
+- [ ] **Show them** / **Hide them** opens stored originals after hash verification (showing `✓ verified` or `not verified`); **Put back** restores the snapshot without mutating data on error.
+- [ ] Displays message range, before/after token counts, bytes kept on this computer, and the **Short version** summary note.
+- [ ] *Backend only for settings:* automatic compaction routes live on the gateway (see [auto-compact.md](auto-compact.md)), while dedicated auto-compact settings controls are not wired into the UI yet.
+
+### 14. Core Desktop Shared Panels (`web/src/App.tsx`)
+- [ ] `ModelPicker`: opens beside the model list, reflects pin/availability state, and enforces owner/privacy checks.
+- [ ] `ChatQueue`: `/queue` shows the waiting-messages panel (including when empty), supporting edit, reorder, remove, **Continue** when paused, and **Send again** for unsure items.
+- [ ] `ContextPanel`: opens for the active session without stale data after switching chats.
+- [ ] `TracePanel`: opens for the active session and updates cleanly when switching chats.
+
 ---
 
 ## Once wired (not yet reachable on `main`)
@@ -197,7 +209,7 @@ These components exist on `main`, but nothing mounts them in `web/src/App.tsx`, 
 
 ## Pending PRs — Once merged
 
-None pending at `c73d3e1`. All previously tracked screen PRs are merged on `main` (see **Per-screen verification** above; unmounted components remain under **Once wired**).
+None pending at `7845d78`. All previously tracked screen PRs are merged on `main` (see **Per-screen verification** above; unmounted components remain under **Once wired**).
 
 ---
 
