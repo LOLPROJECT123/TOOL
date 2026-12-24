@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GatewayProblem } from '../../mobile/shell/reach';
 import { fetchUsageMeter } from './api';
 import { ContextRing } from './ContextRing';
-import { compactSummary, UNAVAILABLE_MESSAGE } from './format';
+import { compactSummary, UNAVAILABLE_MESSAGE, type BalanceFailure } from './format';
 import type { UsageMeterResponse } from './types';
-import { UsageMeterDetails } from './UsageMeterDetails';
+import { UsageMeterDetails, WriteFailureNote } from './UsageMeterDetails';
 import './usage-meter.css';
 
 export interface UsageMeterStripProps {
@@ -57,6 +57,8 @@ export function UsageMeterStrip({
   const [snapshot, setSnapshot] = useState<MeterSnapshot | null>(null);
   const [forbidden, setForbidden] = useState(false);
   const [open, setOpen] = useState(false);
+  // Kept here, so that it outlives the details it happened in.
+  const [writeFailure, setWriteFailure] = useState<BalanceFailure | null>(null);
   const mode = usePreferredMode(modeOverride);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -221,6 +223,8 @@ export function UsageMeterStrip({
         <span className="um-sr-only">. Open details.</span>
       </button>
 
+      {writeFailure && !open && <WriteFailureNote failure={writeFailure} onDismiss={() => setWriteFailure(null)} />}
+
       {open && (
         <UsageMeterDetails
           mode={mode}
@@ -231,8 +235,16 @@ export function UsageMeterStrip({
           selectedModel={selectedModel}
           selectedProvider={selectedProvider}
           triggerRef={triggerRef}
-          onRetry={() => requestMeter(chatId)}
-          onUpdated={() => requestMeter(chatId)}
+          onRetry={() => {
+            if (activeChatRef.current) requestMeter(activeChatRef.current);
+          }}
+          onUpdated={(provider) => {
+            setWriteFailure((failure) => (failure?.provider === provider ? null : failure));
+            if (activeChatRef.current) requestMeter(activeChatRef.current);
+          }}
+          writeFailure={writeFailure}
+          onWriteFailed={setWriteFailure}
+          onDismissFailure={() => setWriteFailure(null)}
           onClose={() => setOpen(false)}
         />
       )}

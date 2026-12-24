@@ -9,6 +9,8 @@
 //! command is not run. Scanning changes nothing; `create_missing_folders` is
 //! a separate step.
 
+use super::git_index;
+use super::git_trees;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::FileType;
@@ -41,6 +43,19 @@ const FROZEN_FILES: [&str; 7] =
     ["config", "config.worktree", "commondir", "gitdir", "info/exclude", "info/attributes", "objects/info/alternates"];
 
 /// Added to the output of a command whose change to them was turned down.
+/// How every line that says to run git begins and ends: git runs what a
+/// repository's settings and hooks say.
+const THEIRS: &str = "If this repository is yours, run";
+
+pub(super) fn if_yours(command: &str) -> String {
+    if_yours_in(command, "")
+}
+
+/// `for_what` follows the command.
+pub(super) fn if_yours_in(command: &str, for_what: &str) -> String {
+    format!("{THEIRS} `{command}`{for_what} in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.")
+}
+
 pub(crate) const NOT_SAVED_NOTE: &str = "Sandboxed commands cannot change a repository's git folder or settings. Commit from a normal terminal.";
 
 /// Set for every sandboxed command: hook installers that honor these do
@@ -54,6 +69,10 @@ pub(crate) const HOOK_INSTALLER_ENV: [(&str, &str); 4] = [
 
 /// The message for a command that is not started.
 pub(crate) fn refused(reason: &str) -> String {
+    // Some refusals are a whole line already.
+    if reason.starts_with("Not run: ") {
+        return reason.to_string();
+    }
     format!("Not run: TOOL could not keep this repository's git settings read-only for this command ({}).", reason)
 }
 
@@ -69,6 +88,9 @@ pub(crate) struct GitMap {
     /// Hooks folders whose whole content stays as it is. Some may not exist
     /// until `create_missing_folders` has run.
     pub hooks_dirs: Vec<PathBuf>,
+    /// Submodule folders (or files in their place) without a `.git`. Each
+    /// is kept as a whole. All of them exist.
+    pub submodule_dirs: Vec<PathBuf>,
     /// Links in those folders and where they point.
     #[allow(dead_code)]
     pub link_targets: Vec<(PathBuf, PathBuf)>,
@@ -167,6 +189,7 @@ fn scan_in(workspace: &Path, max_entries: usize, outer: &[PathBuf], homes: Vec<P
     }
     s.hooks_from_settings()?;
     s.hooks_from_outside(outer)?;
+    s.submodule_folders()?;
     s.finish()
 }
 
@@ -429,6 +452,9 @@ struct Scan {
     trees: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     files: BTreeSet<PathBuf>,
     hooks: BTreeSet<PathBuf>,
+    /// Repositories that hold the workspace: git folder and working folder.
+    above: Vec<(PathBuf, PathBuf)>,
+    submodules: BTreeSet<PathBuf>,
 }
 
 impl Scan {
@@ -734,6 +760,7 @@ impl Scan {
             for (value, file) in &found.hooks_paths {
                 self.hooks_path(&tree, value, file)?;
             }
+            self.above.push((git_dir, tree.clone()));
             trees.insert(tree);
         }
         for (value, file) in &shared.hooks_paths {
@@ -881,6 +908,148 @@ impl Scan {
         format!("{} {}; see {}", shown, what_to_do, MORE)
     }
 
+    /// The owner's git goes by itself into a folder that the index lists as
+    /// a submodule. While such a folder has no `.git`, nothing may be made
+    /// in it. The indexes are read without starting git.
+    fn submodule_folders(&mut self) -> Result<(), String> {
+        let mut pairs: Vec<(PathBuf, PathBuf)> =
+            self.trees.iter().flat_map(|(g, trees)| trees.iter().map(|w| (g.clone(), w.clone()))).collect();
+        pairs.append(&mut self.above);
+        for (git_dir, tree) in pairs {
+            let format = object_format(&git_dir)?;
+            let found = git_index::submodules(&git_dir, format)
+                .map_err(|u| {
+                    // Some reasons say themselves what helps.
+                    let advice = match u.why.contains(THEIRS) {
+                        true => String::new(),
+                        false => format!(". {}", if_yours(&self.git_in(&tree, "status"))),
+                    };
+                    format!("Not run: {} could not be read: {}{advice}", u.file.display(), u.why)
+                })?;
+            let advice = if_yours(&self.git_in(&tree, "status"));
+            let unusable = || format!("Not run: {} lists a path that is not usable. {advice}", git_dir.join("index").display());
+            // Folders folded into one entry, that lead into the workspace or
+            // lie in it: their trees say what is below.
+            let mut folded = Vec::new();
+            for entry in found {
+                match entry {
+                    git_index::Found::Submodule { path, skipped } => {
+                        let path = entry_path(&path).ok_or_else(unusable)?;
+                        self.submodule_folder(&tree, &path, skipped)?;
+                    }
+                    git_index::Found::SparseFolder { path, id } => {
+                        let path = entry_path(&path).ok_or_else(unusable)?;
+                        let full = tree.join(&path);
+                        if self.would_be_inside(&full) || self.ws.starts_with(&full) {
+                            folded.push((path, id));
+                        }
+                    }
+                }
+            }
+            if folded.is_empty() {
+                continue;
+            }
+            let ids: Vec<Vec<u8>> = folded.iter().map(|(_, id)| id.clone()).collect();
+            let below = git_trees::submodules_below(&tree, &common_dir(&git_dir)?, format, &ids).map_err(|why| {
+                let said = format!("what is below the folded folders of {} could not be listed: {why}", git_dir.join("index").display());
+                match git_trees::is_too_much(&why) {
+                    true => format!("Not run: {said}. {}", if_yours(&self.git_in(&tree, "sparse-checkout reapply --no-sparse-index"))),
+                    false => said,
+                }
+            })?;
+            for ((folder, _), paths) in folded.iter().zip(below) {
+                for path in paths.iter() {
+                    let path = entry_path(path).ok_or_else(unusable)?;
+                    self.submodule_folder(&tree, &folder.join(path), true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `left_out`: the entry is marked skip-worktree. git still goes into its
+    /// folder when that is there.
+    fn submodule_folder(&mut self, tree: &Path, path: &Path, left_out: bool) -> Result<(), String> {
+        // A link on the way that lies in the workspace could be replaced by a
+        // folder, wherever it leads now. git does not go through it.
+        let mut at = tree.to_path_buf();
+        for part in path.components() {
+            let above = at.clone();
+            at.push(part);
+            if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                return match self.would_be_inside(&above) {
+                    true => Err(self.submodule_missing(tree, path)),
+                    false => Ok(()),
+                };
+            }
+        }
+        let full = at;
+        if !self.would_be_inside(&full) {
+            return Ok(());
+        }
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound && left_out => return self.left_out_and_missing(tree, path),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(self.submodule_missing(tree, path)),
+            Err(e) => return Err(format!("{} could not be read: {}", full.display(), e)),
+        };
+        if meta.is_dir() {
+            // With a `.git` it is a repository, and kept as one.
+            match std::fs::symlink_metadata(full.join(".git")) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{} could not be read: {}", full.display(), e)),
+            }
+        }
+        let full = canonical(&full).map_err(|e| format!("{} could not be read: {}", full.display(), e))?;
+        if full == self.ws {
+            return Err(format!(
+                "Not run: this folder is a submodule that is not set up. {}",
+                if_yours_in("git submodule update --init", &format!(" for it, in {},", plain(tree)))
+            ));
+        }
+        self.submodules.insert(full);
+        Ok(())
+    }
+
+    /// A submodule folder that a sparse checkout leaves out, with nothing
+    /// there. macOS lets no `.git` be made in the project. Elsewhere the place
+    /// cannot be kept, and it is not made: git would then stop leaving it out.
+    fn left_out_and_missing(&self, tree: &Path, path: &Path) -> Result<(), String> {
+        if cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let command = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(folder) => format!("sparse-checkout add {}", plain(folder)),
+            None => format!("update-index --no-skip-worktree {}", plain(path)),
+        };
+        Err(format!(
+            "Not run: the submodule folder {} is left out of this checkout, so TOOL cannot keep it read-only. {}",
+            self.shown_place(tree, path),
+            if_yours(&self.git_in(tree, &command))
+        ))
+    }
+
+    fn shown_place(&self, tree: &Path, path: &Path) -> String {
+        let full = tree.join(path);
+        plain(full.strip_prefix(&self.ws).unwrap_or(&full))
+    }
+
+    /// A git command for the repository at `tree`, run from the workspace.
+    fn git_in(&self, tree: &Path, command: &str) -> String {
+        if tree == self.ws {
+            format!("git {command}")
+        } else {
+            format!("git -C {} {command}", plain(tree.strip_prefix(&self.ws).unwrap_or(tree)))
+        }
+    }
+
+    fn submodule_missing(&self, tree: &Path, path: &Path) -> String {
+        let shown = self.shown_place(tree, path);
+        let command = self.git_in(tree, &format!("submodule update --init {}", plain(path)));
+        format!("Not run: the submodule folder {shown} is missing. Make it again as an empty folder. {}", if_yours(&command))
+    }
+
     fn finish(mut self) -> Result<GitMap, String> {
         let hooks: Vec<PathBuf> = self.hooks.iter().filter(|h| h.starts_with(&self.ws)).cloned().collect();
         let mut content = HooksContent::default();
@@ -901,7 +1070,8 @@ impl Scan {
             }
         }
         let mut names = BTreeSet::new();
-        for item in self.git_dirs.iter().cloned().map(|g| g.join("_")).chain(self.files.iter().cloned()).chain(hooks.iter().cloned()) {
+        let kept = self.files.iter().chain(&hooks).chain(&self.submodules).cloned();
+        for item in self.git_dirs.iter().cloned().map(|g| g.join("_")).chain(kept) {
             for a in item.ancestors().skip(1) {
                 if a == self.ws || !a.starts_with(&self.ws) {
                     break;
@@ -915,6 +1085,7 @@ impl Scan {
             git_dirs: self.git_dirs.into_iter().collect(),
             files: self.files.into_iter().collect(),
             hooks_dirs: hooks,
+            submodule_dirs: self.submodules.into_iter().collect(),
             link_targets: content.links.into_iter().collect(),
             names,
             workspace: self.ws,
@@ -1022,7 +1193,7 @@ fn join(base: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(base.to_path_buf(), |p, part| p.join(part))
 }
 
-fn is_dot_git(name: &OsStr) -> bool {
+pub(super) fn is_dot_git(name: &OsStr) -> bool {
     if cfg!(any(windows, target_os = "macos")) {
         name.eq_ignore_ascii_case(".git")
     } else {
@@ -1191,6 +1362,48 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>, String> {
         return Err(format!("{} is too large", path.display()));
     }
     Ok(Some(out))
+}
+
+/// The git folder that holds the settings and refs of `git_dir`.
+fn common_dir(git_dir: &Path) -> Result<PathBuf, String> {
+    Ok(match read_small(&git_dir.join("commondir"))?.as_deref().and_then(path_text) {
+        Some(raw) => normalize(git_dir, &raw)?,
+        None => git_dir.to_path_buf(),
+    })
+}
+
+/// The object format of the repository whose git folder is `git_dir`.
+fn object_format(git_dir: &Path) -> Result<git_index::Hash, String> {
+    let file = common_dir(git_dir)?.join("config");
+    let mut format = Some(git_index::Hash::Sha1);
+    if let Some(text) = read_small(&file)? {
+        each_setting(&text, &mut |section, subsection, name, value| {
+            if (section, subsection, name) == ("extensions", false, "objectformat") {
+                format = match value {
+                    Some(b"sha1") => Some(git_index::Hash::Sha1),
+                    Some(b"sha256") => Some(git_index::Hash::Sha256),
+                    _ => None,
+                };
+            }
+        })
+        .ok_or_else(|| format!("{} could not be understood", file.display()))?;
+    }
+    format.ok_or_else(|| format!("{} names an object format TOOL does not know", file.display()))
+}
+
+/// An index entry's path, when every part of it is a plain name.
+fn entry_path(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let path = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(bytes).ok()?);
+    let plain = path.components().all(|c| matches!(c, Component::Normal(n) if !is_dot_git(n)));
+    (plain && !bytes.is_empty()).then_some(path)
+}
+
+/// A path for a message: `/` between names and no control characters.
+fn plain(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").chars().filter(|c| !c.is_control()).collect()
 }
 
 /// The path in a one-line pointer file.
@@ -1396,6 +1609,9 @@ pub(super) mod tests {
         (t, ws)
     }
 
+    /// Version 2 with no entries, and zeros in place of a checksum.
+    const EMPTY_INDEX: &str = "DIRC\0\0\0\u{2}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
     fn rel(map: &GitMap, list: &[PathBuf]) -> Vec<String> {
         list.iter().map(|p| p.strip_prefix(&map.workspace).unwrap().to_string_lossy().replace('\\', "/")).collect()
     }
@@ -1405,7 +1621,7 @@ pub(super) mod tests {
         let (_t, ws) = workspace();
         git_dir(&ws.join(".git"), "[core]\n\tbare = false\n");
         write(&ws.join(".git/info/attributes"), "");
-        write(&ws.join(".git/index"), "");
+        write(&ws.join(".git/index"), EMPTY_INDEX);
         let map = scan(&ws).unwrap();
         assert_eq!(rel(&map, &map.files), [".git/config", ".git/info/attributes"]);
         assert_eq!(rel(&map, &map.hooks_dirs), [".git/hooks"]);
@@ -1775,7 +1991,7 @@ pub(super) mod tests {
     #[test]
     fn a_link_or_a_twice_named_index_in_a_git_folder_is_refused() {
         let (t, ws) = repo();
-        write(&ws.join(".git/index"), "");
+        write(&ws.join(".git/index"), EMPTY_INDEX);
         assert!(scan(&ws).is_ok(), "{:?}", scan(&ws));
         std::fs::hard_link(ws.join(".git/index"), ws.join("second")).unwrap();
         let said = scan(&ws).unwrap_err();
@@ -2077,3 +2293,6 @@ pub(super) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod submodule_tests;

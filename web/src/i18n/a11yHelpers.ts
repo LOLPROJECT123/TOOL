@@ -106,6 +106,23 @@ export function dequeueAnnouncement(
 }
 
 /**
+ * Decides whether a Tab / Shift+Tab press inside a focus trap should wrap
+ * to the opposite end of the trap's focusable elements.
+ */
+export function shouldWrapFocusTrap(
+  direction: 'forward' | 'backward',
+  isAtEdge: boolean,
+  isContainer: boolean,
+  isInsideContainer: boolean,
+): boolean {
+  if (!isInsideContainer) return true;
+  if (direction === 'backward') {
+    return isAtEdge || isContainer;
+  }
+  return isAtEdge;
+}
+
+/**
  * Tracks a stack of active focus-trap identifiers so pressing Escape only closes
  * the topmost active panel.
  */
