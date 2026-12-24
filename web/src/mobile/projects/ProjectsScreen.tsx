@@ -3,18 +3,16 @@ import type { FormEvent } from 'react';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { getJson, messageOf, postJson } from '../shell/reach';
+import { changeBoard, getJson, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
   aggregateProjects,
   cardKindLabel,
-  chatSends,
   filterProjects,
   formatCheckedTime,
   formatRelativeTime,
   loadPinnedIds,
   modelLabel,
-  namedFailure,
   openRequestCount,
   parseInboxNeedsYou,
   parseSessionsResponse,
@@ -33,7 +31,7 @@ const COULD_NOT_INBOX = 'Could not check what needs you.';
 const THREAD_PAGE_SIZE = 50;
 
 // Lives as long as the page, so a request is not forgotten with the screen.
-const newChats = chatSends();
+const newChats = changeBoard<string>();
 
 export default function ProjectsScreen() {
   const [sessions, setSessions] = useState<SessionRecord[] | null>(null);
@@ -54,8 +52,11 @@ export default function ProjectsScreen() {
 
   const [newTitle, setNewTitle] = useState('');
   const [createProblem, setCreateProblem] = useState<string | null>(null);
-  const sends = useSyncExternalStore(newChats.subscribe, newChats.get);
-  const creating = sends.sending !== null;
+  const changes = useSyncExternalStore(newChats.subscribe, newChats.get);
+  const newChange = changes.running.new;
+  const creating = newChange !== undefined;
+  // This form's own request is running (not one left behind).
+  const creatingHere = creating && !newChange.left;
 
   const mountedRef = useRef(true);
   const snapshotSeqRef = useRef(0);
@@ -153,15 +154,25 @@ export default function ProjectsScreen() {
     setVisibleThreads(THREAD_PAGE_SIZE);
   };
 
+  useEffect(() => {
+    const unwatch = newChats.watch(() => void refresh());
+    return () => {
+      unwatch();
+      newChats.leaveScreen();
+    };
+  }, [refresh]);
+
   const openNewSheet = () => {
     createGenRef.current += 1;
+    // Words from a request that failed unseen come back.
+    setNewTitle((now) => now || (newChats.draft('new') ?? ''));
     setCreateProblem(null);
     setShowNew(true);
   };
 
   const closeNewSheet = () => {
     createGenRef.current += 1;
-    newChats.leave();
+    newChats.leave('new');
     setCreateProblem(null);
     setShowNew(false);
   };
@@ -176,11 +187,13 @@ export default function ProjectsScreen() {
     }
     const gen = ++createGenRef.current;
     setCreateProblem(null);
-    const what = `Could not create "${trimmed}"`;
-    const created = await newChats.send(
-      trimmed,
-      () =>
-        getJson<SessionRecord>(
+    const name = shortName(trimmed);
+    const what = `Could not create "${name}"`;
+    const created = await newChats.run(
+      'new',
+      { running: stillRunning('creating', name), failed: what, same: trimmed },
+      async () => {
+        await getJson<SessionRecord>(
           '/api/sessions',
           what,
           postJson({
@@ -192,9 +205,10 @@ export default function ProjectsScreen() {
             explanation_level: 'Simple',
             runtime_adapter: 'native',
           }),
-        ),
-      () => (mountedRef.current && createGenRef.current === gen ? setCreateProblem : null),
-      (err) => namedFailure(what, messageOf(err, '')),
+        );
+      },
+      () => (createGenRef.current === gen ? setCreateProblem : null),
+      trimmed,
     );
     if (!created || !mountedRef.current) return;
     // Only the words that were sent are cleared.
@@ -203,22 +217,19 @@ export default function ProjectsScreen() {
     await refresh();
   };
 
-  const sendNotes = (
-    <>
-      {sends.sending?.left && (
-        <p className="m-note" role="status">
-          Still creating &quot;{sends.sending.title}&quot;. Check the list before trying again.
-        </p>
-      )}
-      {sends.failed.map((message, i) => (
-        <p key={`${i}:${message}`} className="m-problem">
-          <span role="alert">{message}</span>{' '}
-          <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => newChats.dismiss(i)}>
-            Dismiss
-          </button>
-        </p>
-      ))}
-    </>
+  const failures = Object.entries(changes.failed).map(([key, message]) => (
+    <p key={key} className="m-problem">
+      <span role="alert">{message}</span>{' '}
+      <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => newChats.dismiss(key)}>
+        Dismiss
+      </button>
+    </p>
+  ));
+  // Always shown, so that a screen reader hears its words change.
+  const status = (
+    <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+      {statusText(changes)}
+    </p>
   );
 
   return (
@@ -277,7 +288,8 @@ export default function ProjectsScreen() {
         </p>
       )}
 
-      {sendNotes}
+      {status}
+      {failures}
 
       {sessionsProblem && (
         <p className="m-problem" role="alert">
@@ -451,7 +463,7 @@ export default function ProjectsScreen() {
                 onChange={(e) => setNewTitle(e.target.value)}
                 placeholder="e.g. Launch plan"
                 autoFocus
-                disabled={sends.sending !== null && !sends.sending.left}
+                disabled={creatingHere}
               />
             </div>
             {createProblem && (
@@ -459,10 +471,11 @@ export default function ProjectsScreen() {
                 {createProblem}
               </p>
             )}
-            {sendNotes}
+            {status}
+            {failures}
             <div className="m-proj-actions">
               <button type="submit" className="m-pill m-strong" disabled={creating}>
-                {creating && !sends.sending?.left ? 'Creating…' : 'Create chat'}
+                {creatingHere ? 'Creating…' : 'Create chat'}
               </button>
               <button type="button" className="m-pill" onClick={closeNewSheet}>
                 {creating ? 'Close' : 'Cancel'}

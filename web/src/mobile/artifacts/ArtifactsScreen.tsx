@@ -4,9 +4,8 @@ import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { getJson, messageOf, postJson } from '../shell/reach';
+import { changeBoard, getJson, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
-import { chatSends, namedFailure } from '../projects/projects';
 import {
   TEMPLATES,
   UNSAVED_WARNING_COPY,
@@ -14,7 +13,6 @@ import {
   addArtifactToSession,
   applyTemplateToComposer,
   buildExportMarkdown,
-  chatCreationFailureMessage,
   clearArtifactDraft,
   clearComposerDraft,
   computeLineDiff,
@@ -55,13 +53,17 @@ const EMPTY_COMPOSER: ComposerDraft = {
 
 ensureBeforeUnloadListener();
 
-// Chat failures live as long as the page, until they are dismissed.
-const chatFailures = chatSends();
+// Chats being made for artifacts, and their failures. It lives as long as the
+// page, not the screen.
+const chats = changeBoard();
 
 export default function ArtifactsScreen() {
   const [tab, setTab] = useState<Tab>('explore');
   const [artifacts, setArtifacts] = useState<Artifact[]>(() => getSessionArtifacts());
-  const { failed: notices } = useSyncExternalStore(chatFailures.subscribe, chatFailures.get);
+  const changes = useSyncExternalStore(chats.subscribe, chats.get);
+  // The artifact whose chat the open form is waiting for.
+  const chatForRef = useRef('');
+  useEffect(() => () => chats.leaveScreen(), []);
 
   const [composerOpen, setComposerOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
@@ -132,6 +134,7 @@ export default function ArtifactsScreen() {
   const closeComposer = () => {
     // Draft stays stored in memory and restores on reopen.
     createGenRef.current += 1;
+    chats.leave(chatForRef.current);
     setCreating(false);
     setComposerProblem(null);
     setComposerOpen(false);
@@ -201,10 +204,13 @@ export default function ArtifactsScreen() {
     }
 
     if (composer.alsoStartChat) {
-      try {
+      const name = shortName(created.title);
+      const failed = `"${name}": Artifact created, but the chat was not created`;
+      chatForRef.current = created.id;
+      await chats.run(created.id, { running: stillRunning('creating the chat for', name), failed }, async () => {
         await getJson<SessionRecord>(
           '/api/sessions',
-          'Could not create the chat.',
+          failed,
           postJson({
             title: created.title,
             privacy_class: 'local_only',
@@ -215,11 +221,7 @@ export default function ArtifactsScreen() {
             runtime_adapter: 'native',
           }),
         );
-      } catch (err) {
-        chatFailures.keep(
-          namedFailure(`"${created.title}"`, chatCreationFailureMessage(messageOf(err, 'Could not create the chat.'))),
-        );
-      }
+      });
     }
 
     if (!mountedRef.current) return;
@@ -232,14 +234,22 @@ export default function ArtifactsScreen() {
     }
   };
 
-  const chatNotes = notices.map((message, i) => (
-    <p key={`${i}:${message}`} className="m-problem">
-      <span role="alert">{message}</span>{' '}
-      <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => chatFailures.dismiss(i)}>
-        Dismiss
-      </button>
-    </p>
-  ));
+  const chatNotes = (
+    <>
+      {/* Always here, so that a screen reader hears its words change. */}
+      <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+        {statusText(changes)}
+      </p>
+      {Object.entries(changes.failed).map(([key, message]) => (
+        <p key={key} className="m-problem">
+          <span role="alert">{message}</span>{' '}
+          <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => chats.dismiss(key)}>
+            Dismiss
+          </button>
+        </p>
+      ))}
+    </>
+  );
 
   const handleSaveVersion = () => {
     if (!activeArtifact) return;

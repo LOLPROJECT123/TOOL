@@ -69,6 +69,7 @@ export async function getJson<T>(url: string, otherwise: string, init?: RequestI
       throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
     }
     if (limit?.aborted) throw new GatewayProblem(0, UNREACHABLE);
+    if (res.status === 401) signedOut();
     if (!res.ok || data === null) throw new GatewayProblem(res.status, problemText(res.status, data, otherwise));
     return data as T;
   } finally {
@@ -113,8 +114,26 @@ export const NO_CHANGES: Changes = { running: {}, failed: {} };
 export interface ChangeWords {
   running: string;
   failed: string;
-  /** A new thing each time: an older failure under the same key stays. */
-  fresh?: boolean;
+  /** For a new thing: what tells it apart from the others under this key. */
+  same?: string;
+}
+
+/** The text of the changes whose sheet was closed, for one status area. */
+export const statusText = (changes: Changes): string =>
+  Object.values(changes.running)
+    .filter((change) => change.left)
+    .map((change) => change.text)
+    .join(' ');
+
+/** The failures of a thing: under its key, or for new things under `key#…`. */
+export const failuresFor = (changes: Changes, key: string): [string, string][] =>
+  Object.entries(changes.failed).filter(([k]) => k === key || k.startsWith(`${key}#`));
+
+const boards = new Set<() => void>();
+
+/** Empties every board: what is in them belonged to the owner who signed in. */
+export function signedOut() {
+  for (const clear of boards) clear();
 }
 
 const without = <V>(all: Readonly<Record<string, V>>, key: string): Record<string, V> => {
@@ -124,50 +143,114 @@ const without = <V>(all: Readonly<Record<string, V>>, key: string): Record<strin
 };
 
 /**
- * Changes that are running or have failed, kept apart from any sheet: closing
- * a sheet does not stop a change, start it again or hide how it ended.
+ * Changes that are running or have failed, kept apart from any sheet or
+ * screen: closing or leaving one does not stop a change, start it again or
+ * hide how it ended. In memory only; a new page starts empty. `D` is what was
+ * typed for a change, kept when it fails unseen.
  */
-export function changeBoard(onChange: (now: Changes) => void) {
+export function changeBoard<D = never>() {
   let now = NO_CHANGES;
-  let attempt = 0;
+  // Raised on sign-out, so that an answer to an older change is not kept.
+  let era = 0;
+  const drafts = new Map<string, D>();
+  // Running changes whose screen is gone.
+  const gone = new Set<string>();
+  const listeners = new Set<() => void>();
+  const watchers = new Set<() => void>();
+  const listen = (all: Set<() => void>) => (listener: () => void) => {
+    all.add(listener);
+    return () => {
+      all.delete(listener);
+    };
+  };
   const set = (next: Changes) => {
     now = next;
-    onChange(next);
+    for (const listener of listeners) listener();
   };
+  boards.add(() => {
+    era += 1;
+    drafts.clear();
+    gone.clear();
+    set(NO_CHANGES);
+  });
+  const leave = (key: string) => {
+    const change = now.running[key];
+    if (change) set({ ...now, running: { ...now.running, [key]: { ...change, left: true } } });
+  };
+  // A function, so that the answer is read anew after the wait.
+  const isLeft = (key: string) => now.running[key]?.left === true;
+  /** The key of the last draft kept for a thing or, for new things, under it. */
+  const draftKey = (key: string) =>
+    [...drafts.keys()].reverse().find((k) => k === key || k.startsWith(`${key}#`));
   return {
+    get: () => now,
+    subscribe: listen(listeners),
+    /** Told when a change succeeds after its screen was left, to read again. */
+    watch: listen(watchers),
     /** The sheet of this thing was closed. */
-    leave(key: string) {
-      const change = now.running[key];
-      if (change) set({ ...now, running: { ...now.running, [key]: { ...change, left: true } } });
+    leave,
+    /** The screen was left, with all its sheets. */
+    leaveScreen() {
+      for (const key of Object.keys(now.running)) {
+        gone.add(key);
+        leave(key);
+      }
     },
     dismiss(key: string) {
       set({ ...now, failed: without(now.failed, key) });
     },
+    draft(key: string): D | undefined {
+      const found = draftKey(key);
+      return found === undefined ? undefined : drafts.get(found);
+    },
+    /** The owner threw the kept words away. */
+    forget(key: string) {
+      const found = draftKey(key);
+      if (found !== undefined) drafts.delete(found);
+    },
     /**
      * Sends, unless a change of this thing is running. `send` throws when it
      * fails. `sheet` gives the sheet that asked, if it is still open; else the
-     * failure stays on the page. True after a success.
+     * failure stays on the page, and `draft` is kept. True after a success.
      */
     async run(
       key: string,
       words: ChangeWords,
       send: () => Promise<void>,
       sheet?: () => ((text: string) => void) | null,
+      draft?: D,
     ): Promise<boolean> {
       if (now.running[key]) return false;
+      const mine = era;
+      const failedKey = words.same === undefined ? key : `${key}#${words.same}`;
       set({ ...now, running: { ...now.running, [key]: { text: words.running, left: false } } });
       try {
         await send();
-        set({ running: without(now.running, key), failed: without(now.failed, key) });
+        if (mine !== era) return true;
+        if (draft !== undefined) drafts.delete(failedKey);
+        set({ running: without(now.running, key), failed: without(now.failed, failedKey) });
+        if (gone.delete(key)) for (const watcher of watchers) watcher();
         return true;
       } catch (e) {
         const text = namedProblem(e, words.failed);
-        const show = sheet?.();
-        const failedKey = words.fresh ? `${key}#${(attempt += 1)}` : key;
-        set({
-          running: without(now.running, key),
-          failed: show ? without(now.failed, key) : { ...now.failed, [failedKey]: text },
-        });
+        const show = isLeft(key) ? null : sheet?.();
+        // After a sign-out nothing older is kept, except that this change did
+        // not happen because nobody is signed in.
+        if (mine !== era) {
+          if (!show && e instanceof GatewayProblem && e.status === 401) {
+            set({ ...now, failed: { ...now.failed, [failedKey]: text } });
+          }
+        } else {
+          gone.delete(key);
+          if (!show && draft !== undefined) {
+            drafts.delete(failedKey);
+            drafts.set(failedKey, draft);
+          }
+          set({
+            running: without(now.running, key),
+            failed: show ? without(now.failed, failedKey) : { ...now.failed, [failedKey]: text },
+          });
+        }
         show?.(text);
         return false;
       }

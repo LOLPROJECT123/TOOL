@@ -41,6 +41,8 @@ import {
   NO_CHANGES,
   shortName,
   stillRunning,
+  failuresFor,
+  statusText,
 } from './reach.ts';
 
 const savedDescriptors = new Map();
@@ -672,11 +674,11 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     return { send: () => promise, ...settle };
   };
   const board = () => {
-    let now = NO_CHANGES;
-    const it = changeBoard((next) => {
-      now = next;
-    });
-    return { it, now: () => now };
+    const it = changeBoard();
+    return { it, now: it.get };
+  };
+  const fail = async () => {
+    throw new Error('no');
   };
   const words = { running: 'Still saving "Digest".', failed: 'Could not save "Digest"' };
 
@@ -725,12 +727,9 @@ describe('changes that outlive their sheet (reach.ts)', () => {
 
   it('keeps earlier failures when another change starts, and drops one only when resolved', async () => {
     const { it: b, now } = board();
-    const fail = async () => {
-      throw new Error('no');
-    };
-    const create = { ...words, failed: 'Could not create "A"', fresh: true };
+    const create = { ...words, failed: 'Could not create "A"', same: 'A' };
     await b.run('new', create, fail);
-    await b.run('new', { ...create, failed: 'Could not create "B"' }, fail);
+    await b.run('new', { ...words, failed: 'Could not create "B"', same: 'B' }, fail);
     await b.run('t1', words, fail);
     const pending = b.run('t2', words, held().send);
     void pending;
@@ -743,6 +742,109 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     assert.equal(now().failed.t1, undefined);
     b.dismiss(Object.keys(now().failed)[0]);
     assert.deepEqual(Object.values(now().failed), ['Could not create "B".']);
+  });
+
+  it('clears the failure of a new thing when the same one later succeeds', async () => {
+    const { it: b, now } = board();
+    const create = { running: 'r', failed: 'Could not create "A"', same: 'A' };
+    await b.run('new', create, fail);
+    await b.run('new', { ...create, failed: 'Could not create "B"', same: 'B' }, fail);
+    assert.equal(failuresFor(now(), 'new').length, 2);
+    await b.run('new', create, async () => {});
+    assert.deepEqual(failuresFor(now(), 'new'), [['new#B', 'Could not create "B".']]);
+    assert.deepEqual(failuresFor(now(), 't1'), []);
+  });
+
+  it('keeps the typed words of a failure nobody saw, until that save succeeds', async () => {
+    const { it: b } = board();
+    await b.run('t1', words, fail, () => () => {}, { title: 'seen' });
+    assert.equal(b.draft('t1'), undefined);
+    await b.run('t1', words, fail, () => null, { title: 'typed' });
+    assert.deepEqual(b.draft('t1'), { title: 'typed' });
+    // A pause of the same task does not take the words away.
+    await b.run('t1', words, async () => {});
+    assert.deepEqual(b.draft('t1'), { title: 'typed' });
+    await b.run('t1', words, async () => {}, undefined, { title: 'typed' });
+    assert.equal(b.draft('t1'), undefined);
+
+    await b.run('new', { ...words, same: 'A' }, fail, undefined, 'first');
+    await b.run('new', { ...words, same: 'B' }, fail, undefined, 'second');
+    assert.equal(b.draft('new'), 'second');
+    b.forget('new');
+    assert.equal(b.draft('new'), 'first');
+  });
+
+  it('survives leaving the screen: no second send, and no sheet takes the failure', async () => {
+    const { it: b, now } = board();
+    const change = held();
+    let taken = 0;
+    const done = b.run('new', words, change.send, () => () => {
+      taken += 1;
+    });
+    b.leaveScreen();
+    assert.equal(statusText(now()), words.running);
+    assert.equal(await within(b.run('new', words, change.send)), false);
+    change.reject(new Error('no'));
+    await done;
+    assert.equal(taken, 0);
+    assert.deepEqual(now().failed, { new: 'Could not save "Digest".' });
+  });
+
+  it('tells the watching screen about a success after its screen was left', async () => {
+    const { it: b } = board();
+    let reads = 0;
+    const unwatch = b.watch(() => {
+      reads += 1;
+    });
+    const closed = held();
+    const first = b.run('t1', words, closed.send);
+    b.leave('t1');
+    closed.resolve();
+    await first;
+    assert.equal(reads, 0);
+    const change = held();
+    const second = b.run('t1', words, change.send);
+    b.leaveScreen();
+    change.resolve();
+    await second;
+    assert.equal(reads, 1);
+    unwatch();
+  });
+
+  it('empties on a 401, and an older answer does not come back', async () => {
+    const { it: b, now } = board();
+    await b.run('t1', words, fail, undefined, 'typed');
+    const change = held();
+    const done = b.run('t2', words, change.send, undefined, 'more');
+    b.leave('t2');
+    stubGlobal('fetch', async () => new Response('{}', { status: 401 }));
+    await assert.rejects(getJson('/api/scheduled', 'Failed'));
+    assert.deepEqual(now(), NO_CHANGES);
+    assert.equal(b.draft('t1'), undefined);
+    change.reject(new Error('no'));
+    await done;
+    assert.deepEqual(now(), NO_CHANGES);
+    assert.equal(b.draft('t2'), undefined);
+
+    // The sheet that asked still hears that it failed.
+    let said = '';
+    await b.run('t1', words, () => getJson('/api/scheduled', 'Could not save "Digest"'), () => (text) => {
+      said = text;
+    });
+    assert.equal(said, `Could not save "Digest". ${SIGNED_OUT}`);
+
+    // With no sheet (a pause), the page says it.
+    await b.run('t3', words, () => getJson('/api/scheduled', 'Could not pause "Digest"'));
+    assert.deepEqual(now().failed, { t3: `Could not save "Digest". ${SIGNED_OUT}` });
+  });
+
+  it('says only closed sheets in the status text', async () => {
+    const { it: b, now } = board();
+    void b.run('t1', { running: 'one', failed: 'f' }, held().send);
+    void b.run('t2', { running: 'two', failed: 'f' }, held().send);
+    assert.equal(statusText(now()), '');
+    b.leave('t2');
+    assert.equal(statusText(now()), 'two');
   });
 
   it('names the failed action once, and shortens long words', () => {
