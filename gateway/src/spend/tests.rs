@@ -1044,8 +1044,8 @@ fn an_answer_from_another_version_stays_unconfirmed() {
     // A date, or a version with a row of its own, is known.
     assert_eq!(settle("acme-4", "acme-4-20260101").0, "settled");
     assert_eq!(settle("acme-5", "acme-5.1"), ("settled".into(), 10.0, "price_row_answering_model".into()));
-    // An unrelated name keeps the reserved row's price.
-    assert_eq!(settle("acme-4", "other-model").0, "settled");
+    // A name no row fits keeps the reserved amount, unconfirmed.
+    assert_eq!(settle("acme-4", "other-model"), ("unconfirmed".into(), 10.0, "price_row_other_model_unconfirmed".into()));
 }
 
 #[test]
@@ -1141,8 +1141,8 @@ fn an_answer_with_no_price_of_its_own_is_counted_at_the_dearer_row() {
         }
     }
     assert_eq!(settle_answered(&db, "big", "acme-2.1"), ("unconfirmed".into(), 1.0));
-    // A name no row begins keeps the reserved price.
-    assert_eq!(settle_answered(&db, "acme", "other"), ("settled".into(), 0.001));
+    // A name no row begins keeps the reserved amount, unconfirmed.
+    assert_eq!(settle_answered(&db, "acme", "other"), ("unconfirmed".into(), 0.001));
     // The asked model with its date written after a dot.
     assert_eq!(settle_answered(&db, "acme-4", "acme-4.20260101"), ("settled".into(), 0.005));
     // Another version of an exact row.
@@ -1200,4 +1200,353 @@ fn a_refusal_names_the_row_that_is_in_the_way() {
     assert!(text.contains("local engine") && text.contains("the price row 'openai/gpt-4o'"), "{text}");
     let text = refusal("unknown", None, "openai_compat");
     assert!(!text.contains("begins with"), "{text}");
+}
+
+/// The last ledger row: status, what is held, the cost on record, paid.
+fn last_row(db: &Database) -> (String, f64, Option<f64>, bool) {
+    db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT status, reserved_usd, actual_usd, paid FROM spend_ledger ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
+    })
+    .unwrap()
+}
+
+/// Metrics of a reply with `output` tokens from a model that calls itself
+/// `answered`.
+fn answered(answered: &str, output: i64) -> GenerationMetrics {
+    GenerationMetrics { output_tokens: output, usage_reported: true, model_answered: Some(answered.into()), ..Default::default() }
+}
+
+fn sent(db: &Database, provider: &str, model: &str, endpoint: Option<&str>) -> Permit {
+    let run = Run::start("owner", limits(5.0, 8));
+    let ask = Ask { endpoint, ..ask(provider, model, 1_000) };
+    let permit = reserve_ask(db, &run, &ask, cap(5.0)).unwrap();
+    permit.mark_sent();
+    permit
+}
+
+fn openai_budget(db: &Database) -> serde_json::Value {
+    budget_rows(db)["budgets"].as_array().unwrap().iter().find(|r| r["provider"] == "openai").unwrap().clone()
+}
+
+#[test]
+fn an_answer_no_row_fits_is_never_a_confirmed_cost() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-free", 0.0, 0.0)).unwrap();
+    prices::upsert(&db, price("openai", "m-paid", 0.0, 100.0)).unwrap();
+    const UNCONFIRMED: &str = "price_row_other_model_unconfirmed";
+
+    // A free row reserved: nothing is held, and the price is not known.
+    let mut m = answered("another", 10);
+    assert_eq!(sent(&db, "openai", "m-free", None).settle(&mut m), 0.0);
+    assert_eq!(m.cost_source, UNCONFIRMED);
+    assert_eq!(last_row(&db), ("unconfirmed".into(), 0.0, Some(0.0), true));
+    let row = openai_budget(&db);
+    assert_eq!(row["price_uncertain_calls"], 1, "{row}");
+    assert!(row["note"].as_str().unwrap().contains("No certain price for 1 call answered by another model"), "{row}");
+
+    // Fewer tokens than reserved for: the whole amount stays held.
+    let mut m = answered("another", 10);
+    assert!((sent(&db, "openai", "m-paid", None).settle(&mut m) - 0.1).abs() < 1e-12);
+    assert!((m.est_cost_usd - 0.1).abs() < 1e-12, "{}", m.est_cost_usd);
+    assert_eq!(m.cost_source, UNCONFIRMED);
+    let row = last_row(&db);
+    assert_eq!(row.0, "unconfirmed");
+    assert!((row.1 - 0.1).abs() < 1e-12 && (row.2.unwrap() - 0.1).abs() < 1e-12, "{row:?}");
+    assert!((provider_spent(&db, "openai").unwrap() - 0.1).abs() < 1e-12);
+    assert_eq!(openai_budget(&db)["price_uncertain_calls"], 2);
+
+    // A declined call says the same.
+    let mut m = answered("another", 10);
+    sent(&db, "openai", "m-free", None).settle_declined(&mut m);
+    assert_eq!(m.cost_source, UNCONFIRMED);
+    assert_eq!(last_row(&db).0, "unconfirmed");
+
+    // No name reported: the reserved row's model.
+    let mut m = answered("", 10);
+    sent(&db, "openai", "m-paid", None).settle(&mut m);
+    assert_eq!((m.cost_source.as_str(), last_row(&db).0.as_str()), ("price_row", "settled"));
+
+    // A free destination stays free.
+    let mut m = answered("another", 10);
+    assert_eq!(sent(&db, "ollama", "q", None).settle(&mut m), 0.0);
+    assert_eq!(last_row(&db), ("settled".into(), 0.0, Some(0.0), false));
+}
+
+fn ledger_count(db: &Database) -> i64 {
+    db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM spend_ledger", [], |r| r.get(0))?)).unwrap()
+}
+
+#[test]
+fn unreadable_prices_are_not_a_missing_row() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-held", 0.0, 100.0)).unwrap();
+    let held = sent(&db, "openai", "m-held", None);
+    db.with_conn(|c| Ok(c.execute_batch("DROP TABLE model_prices")?)).unwrap();
+
+    let run = Run::start("owner", limits(5.0, 8));
+    let refused = reserve_ask(&db, &run, &ask("openai", "m-held", 10), cap(5.0)).unwrap_err();
+    assert_eq!((refused.code(), refused.status()), ("prices_unreadable", StatusCode::SERVICE_UNAVAILABLE));
+    assert!(refused.to_string().contains("prices couldn't be read"), "{refused}");
+    assert_eq!(ledger_count(&db), 1, "nothing is recorded for a refused call");
+
+    // Settled while the rows cannot be read: held and unconfirmed, also for a
+    // dated name that the reserved row would price.
+    let mut m = answered("m-held-20260101", 10);
+    assert!((held.settle(&mut m) - 0.1).abs() < 1e-12);
+    assert_eq!(m.cost_source, "price_row_other_model_unconfirmed");
+    let row = last_row(&db);
+    assert_eq!(row.0, "unconfirmed");
+    assert!((row.1 - 0.1).abs() < 1e-12, "{row:?}");
+}
+
+#[test]
+fn a_refusal_says_what_helps() {
+    let (_d, db) = db();
+    let refused = |db: &Database, model: &str| {
+        let run = Run::start("owner", limits(5.0, 8));
+        reserve_ask(db, &run, &ask("openai", model, 10), cap(5.0)).map(|_| ()).map_err(|e| e.to_string())
+    };
+
+    // No row: one for this exact name, and that does it.
+    let text = refused(&db, "new-model").unwrap_err();
+    for part in ["openai / new-model", "PUT /api/spend/prices", "match_kind \"exact\""] {
+        assert!(text.contains(part), "{text}");
+    }
+    prices::upsert(&db, price("openai", "new-model", 1.0, 1.0)).unwrap();
+    assert_eq!(refused(&db, "new-model"), Ok(()));
+
+    // A long name from the request is cut where it shows.
+    let long = "\u{e9}".repeat(150);
+    let text = refused(&db, &long).unwrap_err();
+    assert!(text.contains(&format!("openai / {}\u{2026},", "\u{e9}".repeat(100))), "{text}");
+    assert!(!text.contains(&"\u{e9}".repeat(101)), "{text}");
+
+    // Expired: the row to send again is named, and sending it does it.
+    let old = prices::PriceRow { match_kind: "prefix".into(), expires_on: "2026-02-01".into(), ..price("openai", "old-4", 1.0, 1.0) };
+    prices::upsert(&db, old.clone()).unwrap();
+    let text = refused(&db, "old-4-20260101").unwrap_err();
+    for part in ["expired on 2026-02-01", "PUT /api/spend/prices", "model_pattern 'old-4'", "match_kind \"prefix\"", "new expires_on"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("update the row in Settings"), "{text}");
+    prices::upsert(&db, prices::PriceRow { expires_on: "2099-01-01".into(), ..old }).unwrap();
+    assert_eq!(refused(&db, "old-4-20260101"), Ok(()));
+
+    // The names of rows are cut the same way.
+    let pattern = "p".repeat(150);
+    let old = prices::PriceRow { expires_on: "2026-02-01".into(), ..price("openai", &pattern, 1.0, 1.0) };
+    prices::upsert(&db, old).unwrap();
+    let text = refused(&db, &pattern).unwrap_err();
+    assert!(text.contains(&format!("model_pattern '{}\u{2026}'", "p".repeat(100))), "{text}");
+    let rows = Some(("l".repeat(101), "s".repeat(100)));
+    let text = row_in_the_way(&rows);
+    assert!(text.contains(&format!("'{}\u{2026}'", "l".repeat(100))) && text.contains(&format!("'{}'", "s".repeat(100))), "{text}");
+}
+#[test]
+fn a_permit_dropped_after_the_database_lock_is_poisoned_stays_reserved() {
+    let (dir, db) = db();
+    prices::upsert(&db, price("openai", "m-held", 0.0, 100.0)).unwrap();
+    let was_sent = sent(&db, "openai", "m-held", None);
+    let run = Run::start("owner", limits(5.0, 8));
+    let not_sent = reserve_ask(&db, &run, &ask("openai", "m-held", 1_000), cap(5.0)).unwrap();
+    let unwinding = sent(&db, "openai", "m-held", None);
+
+    let other = db.clone();
+    assert!(std::thread::spawn(move || other.with_conn::<()>(|_| panic!("while the database is held"))).join().is_err());
+
+    drop(was_sent);
+    drop(not_sent);
+    // Also while another panic is already unwinding.
+    let ended = std::thread::spawn(move || {
+        let _permit = unwinding;
+        panic!("a task that holds a permit");
+    })
+    .join();
+    assert!(ended.is_err());
+
+    let conn = Connection::open(dir.path().join("spend.db")).unwrap();
+    let held: (i64, f64) = conn
+        .query_row("SELECT COUNT(*), TOTAL(reserved_usd) FROM spend_ledger WHERE status = 'reserved'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(held.0, 3);
+    assert!((held.1 - 0.3).abs() < 1e-12, "{held:?}");
+}
+#[test]
+fn a_name_that_keeps_answering_without_a_row_is_named_with_the_way_out() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-asked", 0.0, 100.0)).unwrap();
+    let call = |m: &mut GenerationMetrics| sent(&db, "openai", "m-asked", None).settle(m);
+    let note = || openai_budget(&db)["note"].as_str().unwrap().to_string();
+    let refused = |cap_usd: f64, run_usd: f64| {
+        let run = Run::start("owner", limits(run_usd, 8));
+        reserve_ask(&db, &run, &ask("openai", "m-asked", 1_000), cap(cap_usd)).unwrap_err().to_string()
+    };
+    const PARTS: [&str; 3] = ["'deploy-x', which has no price row", "PUT /api/spend/prices", "match_kind \"exact\""];
+
+    // Each such call counts its whole reservation, also a declined one.
+    call(&mut answered("deploy-x", 10));
+    sent(&db, "openai", "m-asked", None).settle_declined(&mut answered("deploy-x", 10));
+    assert!((provider_spent(&db, "openai").unwrap() - 0.2).abs() < 1e-12);
+    for text in [note(), refused(0.25, 5.0)] {
+        for part in PARTS {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    // One row for that name: later calls are priced from it and confirmed,
+    // and what was counted stays counted.
+    prices::upsert(&db, price("openai", "deploy-x", 0.0, 100.0)).unwrap();
+    let mut m = answered("deploy-x", 10);
+    assert!((call(&mut m) - 0.001).abs() < 1e-12);
+    assert_eq!((m.cost_source.as_str(), last_row(&db).0.as_str()), ("price_row_answering_model", "settled"));
+    assert!((provider_spent(&db, "openai").unwrap() - 0.201).abs() < 1e-12);
+    assert!(!note().contains("deploy-x") && !refused(0.25, 5.0).contains("deploy-x"));
+}
+
+#[test]
+fn the_asked_name_without_its_path_or_host_is_the_asked_model() {
+    let (_d, db) = db();
+    for (asked, short) in [
+        ("accounts/fireworks/models/llama-v4-70b", "llama-v4-70b"),
+        ("@cf/meta/llama-4-8b-instruct", "llama-4-8b-instruct"),
+        ("api.example.com/some-model", "some-model"),
+    ] {
+        prices::upsert(&db, price("openai", asked, 0.0, 100.0)).unwrap();
+        // A cheaper row of the short name alone does not price the asked one.
+        prices::upsert(&db, price("openai", short, 0.0, 1.0)).unwrap();
+        for sent_back in [asked.to_string(), format!("{asked}-20260101")] {
+            let name = crate::providers::reported_model(&serde_json::Value::String(sent_back)).unwrap();
+            assert!(name.starts_with(short) && name != asked, "{name}");
+            let mut m = answered(&name, 10);
+            assert!((sent(&db, "openai", asked, None).settle(&mut m) - 0.001).abs() < 1e-12, "{name}");
+            assert_eq!((m.cost_source.as_str(), last_row(&db).0.as_str()), ("price_row", "settled"), "{name}");
+        }
+        let mut m = answered("another-model", 10);
+        sent(&db, "openai", asked, None).settle(&mut m);
+        assert_eq!(last_row(&db).0, "unconfirmed", "{asked}");
+    }
+}
+
+#[test]
+fn a_short_name_with_a_dearer_row_of_its_own_counts_at_that_row() {
+    let (_d, db) = db();
+    let asked = "accounts/fireworks/models/llama-v4-70b";
+    prices::upsert(&db, price("openai", asked, 0.0, 100.0)).unwrap();
+    let settle = |name: &str| {
+        let mut m = answered(name, 10);
+        let cost = sent(&db, "openai", asked, None).settle(&mut m);
+        (cost, m.cost_source, last_row(&db).0)
+    };
+    let expect = |name: &str, want: f64, source: &str| {
+        let got = settle(name);
+        assert!((got.0 - want).abs() < 1e-12, "{name}: {got:?}");
+        assert_eq!((got.1.as_str(), got.2.as_str()), (source, "settled"), "{name}");
+    };
+
+    // Without a row for the short name: the asked name's row.
+    expect("llama-v4-70b", 0.001, "price_row");
+
+    // With a dearer one, also for a dated answer.
+    prices::upsert(&db, price("openai", "llama-v4-70b", 0.0, 1_000.0)).unwrap();
+    for name in ["llama-v4-70b", "llama-v4-70b-20260101"] {
+        expect(name, 0.01, "price_row_answering_model");
+    }
+
+    // Dearer than what was held: the whole cost counts.
+    prices::upsert(&db, price("openai", "llama-v4-70b", 0.0, 100_000.0)).unwrap();
+    let before = provider_spent(&db, "openai").unwrap();
+    expect("llama-v4-70b", 1.0, "price_row_answering_model");
+    assert!((provider_spent(&db, "openai").unwrap() - before - 1.0).abs() < 1e-12);
+
+    // With a cheaper one: the asked name's row.
+    prices::upsert(&db, price("openai", "llama-v4-70b", 0.0, 1.0)).unwrap();
+    expect("llama-v4-70b", 0.001, "price_row");
+}
+
+#[test]
+fn a_run_cap_names_only_an_answer_of_that_run() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-asked", 0.0, 100.0)).unwrap();
+    sent(&db, "openai", "m-asked", None).settle(&mut answered("deploy-x", 10));
+    let run = Run::start("owner", limits(0.15, 8));
+    let ask = ask("openai", "m-asked", 1_000);
+    let first = reserve_ask(&db, &run, &ask, cap(5.0)).unwrap();
+    let text = reserve_ask(&db, &run, &ask, cap(5.0)).unwrap_err().to_string();
+    assert!(text.contains("This run's spending cap") && !text.contains("deploy-x"), "{text}");
+    first.mark_sent();
+    first.settle(&mut answered("deploy-y", 10));
+    let text = reserve_ask(&db, &run, &ask, cap(5.0)).unwrap_err().to_string();
+    assert!(text.contains("'deploy-y'") && !text.contains("deploy-x"), "{text}");
+}
+
+#[test]
+fn an_unreadable_ledger_gives_no_count_of_uncertain_prices() {
+    let (_d, db) = db();
+    assert_eq!(openai_budget(&db)["price_uncertain_calls"], 0);
+    db.with_conn(|c| Ok(c.execute_batch("DROP TABLE spend_ledger")?)).unwrap();
+    let row = openai_budget(&db);
+    assert_eq!(row.get("price_uncertain_calls"), Some(&serde_json::Value::Null), "{row}");
+    assert_eq!(row["state"], "refusing");
+}
+
+/// Every column of every ledger row, as one text.
+fn ledger_text(db: &Database) -> String {
+    db.with_conn(|c| {
+        let mut all = c.prepare("SELECT * FROM spend_ledger")?;
+        let columns = all.column_count();
+        let mut rows = all.query([])?;
+        let mut text = String::new();
+        while let Some(row) = rows.next()? {
+            for i in 0..columns {
+                text.push_str(&format!("{:?}|", row.get::<_, rusqlite::types::Value>(i)?));
+            }
+        }
+        Ok(text)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_permit_without_names_leaves_none_in_the_ledger() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("acme", 1.0), ("acme-2", 100.0)]);
+    prices::upsert(&db, price("openai_compat", "asked", 0.0, 100.0)).unwrap();
+    let quiet = |model: &str| {
+        let run = Run::start("owner", limits(50.0, 8));
+        let permit = reserve_ask(&db, &run, &ask("openai_compat", model, 1_000), cap(50.0)).unwrap().without_answer_names();
+        permit.mark_sent();
+        permit
+    };
+    // No row at all, a dearer row that is not its own, declined, no usage.
+    quiet("asked").settle(&mut answered("seen-a", 10));
+    quiet("acme").settle(&mut answered("acme-2.1-seen", 10));
+    quiet("asked").settle_declined(&mut answered("seen-c", 10));
+    quiet("asked").settle(&mut GenerationMetrics { usage_reported: false, ..answered("seen-d", 10) });
+    let text = ledger_text(&db);
+    assert!(!text.contains("seen"), "{text}");
+
+    // The messages still say what helps, without a name.
+    let run = Run::start("owner", limits(50.0, 8));
+    let text = reserve_ask(&db, &run, &ask("openai_compat", "asked", 1_000), cap(0.01)).unwrap_err().to_string();
+    assert!(text.contains("add a price row for the model name your provider reports") && !text.contains("seen"), "{text}");
+}
+
+#[test]
+fn a_stored_name_is_cleaned_first() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-asked", 0.0, 100.0)).unwrap();
+    let long = "l".repeat(10_000);
+    for name in ["hostile\nname", "hostile <b>name</b>", "hostile; may not be billed", long.as_str()] {
+        sent(&db, "openai", "m-asked", None).settle(&mut answered(name, 10));
+    }
+    let text = ledger_text(&db);
+    assert!(!text.contains("hostile") && !text.contains("llllllllll"), "{text}");
+    let note = openai_budget(&db)["note"].as_str().unwrap().to_string();
+    assert!(note.contains("the model name your provider reports") && !note.contains("hostile"), "{note}");
 }
