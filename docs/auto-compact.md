@@ -40,7 +40,8 @@ message shorter): the newest lines, and how many earlier ones are left out. If
 what stays fills the window and folding would free little, nothing is done and
 the answer says so. A request that does not fit the window is compacted
 whenever that makes it fit. If pinned messages keep it from fitting, the
-answer says so once.
+answer says so. Each of these two is said once, and again only after the chat
+was back under the threshold or the gateway restarted.
 
 Pin messages the model must always see.
 

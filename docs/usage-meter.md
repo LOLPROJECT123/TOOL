@@ -1,8 +1,11 @@
 # Usage meter
 
-One answer per chat about context, speed and money. It is what later meter
-screens read. Only the owner can ask; agents, helpers and phones get 403.
-Nothing here calls a provider, and no chat text is returned.
+One answer per chat about context, speed and money. `UsageMeterStrip` and
+`UsageMeterDetails` (`web/src/components/usage-meter/`) read these routes and
+are mounted in the phone composer (`web/src/mobile/home/Composer.tsx`); the
+full desktop layout (`web/src/App.tsx`) is not wired to them yet. Only the
+owner can ask; agents, helpers and phones get 403. Nothing here calls a
+provider, and no chat text is returned.
 
 ## Routes
 
@@ -101,8 +104,11 @@ moment of the database.
 
 ## Balances and plans
 
-No provider is asked for a balance yet, so `reported` is unknown, and so are
-the subscription plan slots. A balance you typed, minus the spend recorded
+`/api/usage-meter` itself never calls a provider, so its `reported` field is
+always unknown, and so are the subscription plan slots. Opt-in provider balance
+queries for DeepSeek, OpenRouter and Ollama Cloud live on separate
+`/api/provider-balances` routes (see [provider-balances.md](provider-balances.md)).
+A balance you typed, minus the spend recorded
 from then on, is an estimate. For a balance dated the day you typed it, spend
 is counted from the moment you typed it; for an earlier date, from the start of
 that day. Dates are from the year 2000 on. If a call written after you typed a
