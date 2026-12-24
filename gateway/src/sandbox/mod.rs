@@ -1505,6 +1505,11 @@ async fn run_isolated_inner(
     // Before anything is mounted or granted.
     let given = PROTECTED_GIVEN.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
     check_data_folder_links(sandbox_mode, workspace_dir, &given)?;
+    // In every mode, and before the profile is written.
+    if *tier == SandboxTier::MacosSeatbelt {
+        let protected = PROTECTED_DIRS.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+        check_workspace_holds_no_data_folder(workspace_dir, &protected)?;
+    }
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
         // git is not started when Windows denies it a device it needs.
@@ -1681,10 +1686,10 @@ static PROTECTED_GIVEN: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new
 
 /// Add a directory whose contents sandboxed commands must never read or
 /// write (the gateway data dir). Under bubblewrap it is not mounted, and is
-/// empty when the workspace holds it (`hidden_in_workspace`); Windows does not
-/// start a command in a workspace that holds it; the macOS Seatbelt profile
-/// denies it explicitly. The workspace itself stays allowed when it lives
-/// inside a protected directory.
+/// empty when the workspace holds it (`hidden_in_workspace`); Windows and
+/// macOS do not start a command in a workspace that holds it, and the macOS
+/// Seatbelt profile denies it explicitly. The workspace itself stays allowed
+/// when it lives inside a protected directory.
 pub fn register_protected_dir(dir: &Path) {
     let given = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     if let Ok(mut v) = PROTECTED_GIVEN.write() {
@@ -1763,6 +1768,24 @@ fn check_data_folder_links(mode: &SandboxMode, workspace: &Path, given: &[PathBu
                 return Err(unknown(path, "it has too many links".into()));
             }
             todo = to;
+        }
+    }
+    Ok(())
+}
+
+/// The macOS profile lets a command read all of the workspace, and write it in
+/// the modes that write: a workspace that holds one of the `protected` folders,
+/// or is one, starts no command.
+fn check_workspace_holds_no_data_folder(workspace: &Path, protected: &[PathBuf]) -> std::result::Result<(), String> {
+    let unknown = |p: &Path, e: String| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    // Folders are told apart by identity, whatever path or letters name them.
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e.to_string()))?;
+    let ws = dir_id(&ws).map_err(|e| unknown(workspace, e))?;
+    for dir in protected {
+        // Parts that are not there are kept as written.
+        let real = resolved(dir).map_err(|e| unknown(dir, e.to_string()))?;
+        if real.ancestors().any(|a| dir_id(a).is_ok_and(|id| id == ws)) {
+            return Err(format!("Not run: Open a folder that does not hold TOOL's data folder {}.", real.display()));
         }
     }
     Ok(())

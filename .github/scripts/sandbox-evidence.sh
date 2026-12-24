@@ -105,7 +105,20 @@ esac
 
 # TOOL's data folder in a workspace that holds it (bubblewrap).
 if [ "$os" = linux ]; then
-  run_group "data folder" "sandbox::tests::data_folder::" 9
+  run_group "data folder" "sandbox::tests::data_folder::" 10
+  # One line for a run that may write, one for a read-only run.
+  if [ "$(grep -c '^SANDBOX_EVIDENCE_DATA_FOLDER os=linux ' <<<"$evidence")" -ne 2 ]; then
+    echo "::error::expected two SANDBOX_EVIDENCE_DATA_FOLDER lines"
+    failed=1
+  fi
+fi
+# No command in a workspace that holds TOOL's data folder (Seatbelt).
+if [ "$os" = macos ]; then
+  run_group "data folder" "sandbox::tests::data_folder::macos_starts_no_command" 1
+  if ! grep -q '^SANDBOX_EVIDENCE_DATA_FOLDER os=macos ' <<<"$evidence"; then
+    echo "::error::no SANDBOX_EVIDENCE_DATA_FOLDER line"
+    failed=1
+  fi
 fi
 
 # Conditions the result depends on (Windows: the CI-only NUL and mount point

@@ -222,6 +222,73 @@ async fn the_path_given_at_start_is_the_one_checked() {
     assert!(said.contains("is a link on the way to TOOL's data folder"), "{said}");
 }
 
+#[test]
+fn a_workspace_that_holds_the_data_folder_or_is_it_is_told_apart() {
+    let t = tempfile::tempdir().unwrap();
+    let base = resolved(t.path()).unwrap();
+    let ws = base.join("Project");
+    let data = ws.join("share").join("harness");
+    std::fs::create_dir_all(data.join("workspace")).unwrap();
+    std::fs::create_dir_all(base.join("beside")).unwrap();
+    folder_link(&base.join("to-project"), &ws);
+    folder_link(&base.join("to-data"), &data);
+    let of = |ws: &Path, data: &Path| check_workspace_holds_no_data_folder(ws, &[data.to_path_buf()]);
+    let refused = |ws: &Path, data: &Path| {
+        let said = of(ws, data).expect_err(&format!("{ws:?} {data:?}"));
+        assert!(said.contains("Open a folder that does not hold TOOL's data folder"), "{said}");
+    };
+    // Holds it, is it, and both by a link.
+    refused(&ws, &data);
+    refused(&data, &data);
+    refused(&base.join("to-project"), &data);
+    refused(&ws, &base.join("to-data"));
+    // A folder of it that is not there yet counts as well.
+    refused(&ws, &ws.join("later").join("data"));
+    // Lies in it, beside it, and a folder that is not there elsewhere.
+    assert_eq!(of(&data.join("workspace"), &data), Ok(()));
+    assert_eq!(of(&base.join("beside"), &data), Ok(()));
+    assert_eq!(of(&ws, &base.join("gone").join("data")), Ok(()));
+    // Other letters for the same folder, where the file system takes them.
+    let other = base.join("PROJECT");
+    if other.is_dir() {
+        refused(&other, &data);
+    }
+    // A link that leads nowhere does not say where the folder is.
+    std::fs::remove_dir_all(&data).unwrap();
+    let said = of(&ws, &base.join("to-data")).unwrap_err();
+    assert!(said.contains("could not be resolved"), "{said}");
+}
+
+/// Through the real entry point, with Seatbelt.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_starts_no_command_in_a_workspace_that_holds_the_data_folder() {
+    if !real_sandbox_or_skip("macos_starts_no_command_in_a_workspace_that_holds_the_data_folder") {
+        return;
+    }
+    let tier = expected_os_tier_for_test().unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let ws = resolved(t.path()).unwrap().join("ws");
+    let data = ws.join("data");
+    let inside = data.join("workspace");
+    std::fs::create_dir_all(&inside).unwrap();
+    register_protected_dir(&data);
+    let opts = RunOptions::new(std::time::Duration::from_secs(60));
+    let parts = ["/bin/sh", "-c", "echo x > made; echo ran"];
+    for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+        for at in [&ws, &data] {
+            let said = run_isolated_opts(&tier, &mode, at, &parts, &opts).await.unwrap_err();
+            assert!(said.contains("Open a folder that does not hold TOOL's data folder"), "{said}");
+            assert!(!at.join("made").exists());
+        }
+    }
+    // The default setup: a workspace inside the data folder.
+    let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &inside, &parts, &opts).await.expect("launch");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n", "{out:?}");
+    assert!(inside.join("made").exists());
+    println!("SANDBOX_EVIDENCE_DATA_FOLDER os=macos holds=refused is=refused inside=runs");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_command_sees_an_empty_data_folder() {
@@ -233,16 +300,21 @@ async fn a_command_sees_an_empty_data_folder() {
         let (_t, ws, data, _) = layout();
         register_protected_dir(&data);
         let home = agent_home_dir(&data, "data-folder").unwrap();
+        // A repository in the run's own home: kept like any other.
+        git_dir(&home.join("repo").join(".git"), "");
+        let name = home.file_name().unwrap().to_string_lossy().into_owned();
         let mut opts = RunOptions::new(std::time::Duration::from_secs(60));
-        opts.home = Some(home);
+        opts.home = Some(home.clone());
         let script = "cat share/harness/auth-token share/harness/workspace/.git/config; echo x > share/harness/made && echo made; \
-                      mv share moved && echo moved; ls share/harness; echo y > \"$HOME/own\" && echo own; echo end";
+                      mv share moved && echo moved; echo z >> \"$HOME/repo/.git/config\" && echo changed; \
+                      ls share/harness; ls share/harness/agent-homes; echo y > \"$HOME/own\" && echo own; echo end";
         let out = run_isolated_opts(&tier, &mode, &ws, &["/bin/sh", "-c", script], &opts).await.expect("launch");
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         let writes = mode != SandboxMode::ReadOnly;
         // Only the way to the command's own home is in the empty folder.
-        let expected = if writes { "agent-homes\nown\nend\n" } else { "agent-homes\nend\n" };
-        assert_eq!(said, expected, "{out:?}");
+        let own = if writes { "own\n" } else { "" };
+        assert_eq!(said, format!("agent-homes\n{name}\n{own}end\n"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(home.join("repo").join(".git").join("config")).unwrap(), "");
         assert!(!data.join("made").exists() && data.join("auth-token").exists() && !ws.join("moved").exists());
         println!("SANDBOX_EVIDENCE_DATA_FOLDER os=linux mode={mode:?} seen=empty written=refused home=own");
     }

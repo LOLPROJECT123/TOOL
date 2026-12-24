@@ -78,6 +78,9 @@ installed but user namespaces turned off, commands are not run.
 
 ## macOS (Seatbelt)
 
+- A project that holds TOOL's data folder, or is it, starts no command: open
+  another folder. A project inside the data folder works.
+
 - A new repository cannot be made in the project: `git init`, `git clone` and
   `git worktree add` into it fail. Run them in a normal terminal. TOOL's own
   worktrees are not affected.
