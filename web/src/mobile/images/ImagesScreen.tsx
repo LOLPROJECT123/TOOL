@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { Sheet } from '../shell/Sheet';
@@ -49,44 +49,88 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const gallerySeqRef = useRef(0);
+  const templatesSeqRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(selectedId);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
   const loadGallery = useCallback(async () => {
+    const seq = gallerySeqRef.current + 1;
+    gallerySeqRef.current = seq;
     setLoading(true);
     setError(null);
     try {
       const data = await getJson<ImagesResponse>('/api/images', 'Could not read patterns.');
+      if (seq !== gallerySeqRef.current || !mountedRef.current) return;
+      if (!data || !Array.isArray(data.images)) {
+        setError('Could not read patterns.');
+        return;
+      }
       setImages(data.images);
     } catch (e) {
+      if (seq !== gallerySeqRef.current || !mountedRef.current) return;
       setError(messageOf(e, 'Could not read patterns.'));
     } finally {
-      setLoading(false);
+      if (seq === gallerySeqRef.current && mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   const loadTemplates = useCallback(async () => {
+    const seq = templatesSeqRef.current + 1;
+    templatesSeqRef.current = seq;
     setTemplatesError(null);
     try {
       const data = await getJson<TemplatesResponse>('/api/images/templates', 'Could not read starter words.');
+      if (seq !== templatesSeqRef.current || !mountedRef.current) return;
+      if (!data || !Array.isArray(data.templates)) {
+        setTemplatesError('Could not read starter words.');
+        return;
+      }
       setTemplates(data.templates);
     } catch (e) {
+      if (seq !== templatesSeqRef.current || !mountedRef.current) return;
       setTemplatesError(messageOf(e, 'Could not read starter words.'));
     }
   }, []);
 
   useEffect(() => {
-    void loadGallery();
-    void loadTemplates();
-  }, [loadGallery, loadTemplates]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      gallerySeqRef.current += 1;
+      templatesSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
+    void Promise.resolve().then(() => {
+      if (!mountedRef.current) return;
+      void loadGallery();
+      void loadTemplates();
+    });
+  }, [loadGallery, loadTemplates]);
+
+  const [prevItemId, setPrevItemId] = useState<string | null>(itemId);
+  if (itemId !== prevItemId) {
+    setPrevItemId(itemId);
     if (itemId) setSelectedId(itemId);
-  }, [itemId]);
+  }
 
   const selected = useMemo(
     () => images.find((img) => img.id === selectedId) ?? null,
     [images, selectedId],
   );
 
-  useEffect(() => {
+  const selectedKey = selected ? `${selected.id}:${selected.version}` : null;
+  const [prevSelectedKey, setPrevSelectedKey] = useState<string | null>(null);
+  if (selectedKey !== prevSelectedKey) {
+    setPrevSelectedKey(selectedKey);
     if (selected) {
       setEditPrompt(selected.prompt);
       setEditAspect((ASPECT_OPTIONS.includes(selected.aspect as ImageAspect) ? selected.aspect : '1:1') as ImageAspect);
@@ -94,7 +138,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       setViewerError(null);
       setConfirmDelete(false);
     }
-  }, [selected]);
+  }
 
   const [leftCol, rightCol] = useMemo(() => splitMasonry(images), [images]);
 
@@ -120,14 +164,22 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         'Could not make pattern.',
         postJson({ prompt: prompt.trim(), aspect, style, backend: 'local' }),
       );
+      if (!mountedRef.current) return;
+      if (!res?.image || typeof res.image !== 'object') {
+        setCreateError('Could not make pattern.');
+        return;
+      }
       setImages((prev) => [res.image, ...prev]);
       setCreateOpen(false);
       setTab('yours');
       setSelectedId(res.image.id);
     } catch (e) {
+      if (!mountedRef.current) return;
       setCreateError(messageOf(e, 'Could not make pattern.'));
     } finally {
-      setCreateBusy(false);
+      if (mountedRef.current) {
+        setCreateBusy(false);
+      }
     }
   }
 
@@ -138,76 +190,112 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       setViewerError(issue);
       return;
     }
+    const targetId = selected.id;
     setViewerBusy(true);
     setViewerError(null);
     try {
       const res = await getJson<{ image: ImageRecord }>(
-        `/api/images/${encodeURIComponent(selected.id)}/edit`,
+        `/api/images/${encodeURIComponent(targetId)}/edit`,
         'Could not save edit.',
         postJson({ prompt: editPrompt.trim(), aspect: editAspect, style: editStyle }),
       );
+      if (!mountedRef.current) return;
+      if (!res?.image || typeof res.image !== 'object') {
+        setViewerError('Could not save edit.');
+        return;
+      }
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
     } catch (e) {
+      if (!mountedRef.current) return;
       setViewerError(messageOf(e, 'Could not save edit.'));
     } finally {
-      setViewerBusy(false);
+      if (mountedRef.current) {
+        setViewerBusy(false);
+      }
     }
   }
 
   async function handleVariations() {
     if (!selected) return;
+    const targetId = selected.id;
     setViewerBusy(true);
     setViewerError(null);
     try {
       const res = await getJson<{ variations: ImageRecord[] }>(
-        `/api/images/${encodeURIComponent(selected.id)}/variations`,
+        `/api/images/${encodeURIComponent(targetId)}/variations`,
         'Could not make variations.',
         postJson({ count: 2 }),
       );
+      if (!mountedRef.current) return;
+      if (!res || !Array.isArray(res.variations)) {
+        setViewerError('Could not make variations.');
+        return;
+      }
       setImages((prev) => [...res.variations, ...prev]);
-      if (res.variations[0]) setSelectedId(res.variations[0].id);
+      if (res.variations[0] && selectedIdRef.current === targetId) {
+        setSelectedId(res.variations[0].id);
+      }
     } catch (e) {
+      if (!mountedRef.current) return;
       setViewerError(messageOf(e, 'Could not make variations.'));
     } finally {
-      setViewerBusy(false);
+      if (mountedRef.current) {
+        setViewerBusy(false);
+      }
     }
   }
 
   async function handleRegenerate() {
     if (!selected) return;
+    const targetId = selected.id;
     setViewerBusy(true);
     setViewerError(null);
     try {
       const res = await getJson<{ image: ImageRecord }>(
-        `/api/images/${encodeURIComponent(selected.id)}/edit`,
+        `/api/images/${encodeURIComponent(targetId)}/edit`,
         'Could not redraw pattern.',
         postJson({ prompt: selected.prompt, aspect: selected.aspect, style: selected.style }),
       );
+      if (!mountedRef.current) return;
+      if (!res?.image || typeof res.image !== 'object') {
+        setViewerError('Could not redraw pattern.');
+        return;
+      }
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
     } catch (e) {
+      if (!mountedRef.current) return;
       setViewerError(messageOf(e, 'Could not redraw pattern.'));
     } finally {
-      setViewerBusy(false);
+      if (mountedRef.current) {
+        setViewerBusy(false);
+      }
     }
   }
 
   async function handleDelete() {
     if (!selected) return;
+    const targetId = selected.id;
     setViewerBusy(true);
     setViewerError(null);
     try {
       await getJson<{ deleted: boolean }>(
-        `/api/images/${encodeURIComponent(selected.id)}`,
+        `/api/images/${encodeURIComponent(targetId)}`,
         'Could not delete pattern.',
         { method: 'DELETE' },
       );
-      setImages((prev) => prev.filter((img) => img.id !== selected.id));
-      setSelectedId(null);
-      setConfirmDelete(false);
+      if (!mountedRef.current) return;
+      setImages((prev) => prev.filter((img) => img.id !== targetId));
+      if (selectedIdRef.current === targetId) {
+        setSelectedId(null);
+        setConfirmDelete(false);
+      }
     } catch (e) {
+      if (!mountedRef.current) return;
       setViewerError(messageOf(e, 'Could not delete pattern.'));
     } finally {
-      setViewerBusy(false);
+      if (mountedRef.current) {
+        setViewerBusy(false);
+      }
     }
   }
 
@@ -239,9 +327,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
           style={{
             fontSize: '0.875rem',
             color: 'var(--text-primary)',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
+            overflowWrap: 'anywhere',
           }}
         >
           {img.prompt}
@@ -333,7 +419,14 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
           <div className="m-strip" style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
             <span>Local starter patterns only. Offline-friendly — no hosted feed or external image URLs.</span>
           </div>
-          {templatesError && <p className="m-problem">{templatesError}</p>}
+          {templatesError && (
+            <div className="m-strip" role="alert">
+              <span className="m-problem">{templatesError}</span>
+              <button type="button" className="m-pill" onClick={() => void loadTemplates()}>
+                Retry
+              </button>
+            </div>
+          )}
           <ul className="m-rows" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
             {templates.map((tpl) => (
               <li key={tpl.id}>
@@ -356,7 +449,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       )}
 
       {createOpen && (
-        <Sheet title="Make a pattern" onClose={() => setCreateOpen(false)}>
+        <Sheet title="Make a pattern" onClose={() => { if (!createBusy) setCreateOpen(false); }}>
           <div className="m-scroll" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <div className="m-strip" style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
               <span>{NO_IMAGE_MODEL_NOTE}</span>
@@ -380,13 +473,15 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               />
             </label>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.5rem' }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(8rem, 100%), 1fr))', gap: '0.5rem' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', minWidth: 0 }}>
                 <span className="m-meta">Shape</span>
                 <select
                   value={aspect}
                   onChange={(e) => setAspect(e.target.value as ImageAspect)}
                   style={{
+                    width: '100%',
+                    minWidth: 0,
                     border: '1px solid var(--border)',
                     borderRadius: '0.75rem',
                     background: 'var(--bg-surface-subtle)',
@@ -400,12 +495,14 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
                 </select>
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', minWidth: 0 }}>
                 <span className="m-meta">Style</span>
                 <select
                   value={style}
                   onChange={(e) => setStyle(e.target.value as ImageStyle)}
                   style={{
+                    width: '100%',
+                    minWidth: 0,
                     border: '1px solid var(--border)',
                     borderRadius: '0.75rem',
                     background: 'var(--bg-surface-subtle)',
@@ -420,7 +517,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               </label>
             </div>
 
-            {createError && <p className="m-problem">{createError}</p>}
+            {createError && <p className="m-problem" role="alert">{createError}</p>}
 
             <button
               type="button"
@@ -436,7 +533,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       )}
 
       {selected && (
-        <Sheet title="Pattern" onClose={() => setSelectedId(null)}>
+        <Sheet title="Pattern" onClose={() => { if (!viewerBusy) setSelectedId(null); }}>
           <div className="m-scroll" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <img
               src={svgToDataUrl(selected.svg)}
@@ -478,12 +575,14 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               />
             </label>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.5rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(8rem, 100%), 1fr))', gap: '0.5rem' }}>
               <select
                 aria-label="Edit shape"
                 value={editAspect}
                 onChange={(e) => setEditAspect(e.target.value as ImageAspect)}
                 style={{
+                  width: '100%',
+                  minWidth: 0,
                   border: '1px solid var(--border)',
                   borderRadius: '0.75rem',
                   background: 'var(--bg-surface-subtle)',
@@ -500,6 +599,8 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
                 value={editStyle}
                 onChange={(e) => setEditStyle(e.target.value as ImageStyle)}
                 style={{
+                  width: '100%',
+                  minWidth: 0,
                   border: '1px solid var(--border)',
                   borderRadius: '0.75rem',
                   background: 'var(--bg-surface-subtle)',
@@ -513,7 +614,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               </select>
             </div>
 
-            {viewerError && <p className="m-problem">{viewerError}</p>}
+            {viewerError && <p className="m-problem" role="alert">{viewerError}</p>}
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
               <button

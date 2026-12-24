@@ -48,10 +48,21 @@ export default function LibraryScreen(_props: ScreenProps) {
   const [storage, setStorage] = useState<StorageResponse | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
+  const storageSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const searchTimerRef = useRef<number | null>(null);
+
+  const clearSearchTimer = useCallback(() => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+  }, []);
 
   const runSearch = useCallback(async (q: string, k: LibraryKind) => {
+    clearSearchTimer();
     const seq = reqSeqRef.current + 1;
     reqSeqRef.current = seq;
     abortRef.current?.abort();
@@ -66,49 +77,79 @@ export default function LibraryScreen(_props: ScreenProps) {
         'Could not search library.',
         { signal: controller.signal },
       );
-      if (seq !== reqSeqRef.current) return;
+      if (controller.signal.aborted || seq !== reqSeqRef.current || !mountedRef.current) return;
+      if (!data || !Array.isArray(data.results) || !Array.isArray(data.errors)) {
+        setResults([]);
+        setSearchErrors([]);
+        setTruncated(false);
+        setError('Could not read search results.');
+        return;
+      }
       setResults(data.results);
       setSearchErrors(data.errors);
       setTruncated(Boolean(data.truncated));
     } catch (e) {
-      if (controller.signal.aborted || seq !== reqSeqRef.current) return;
+      if (controller.signal.aborted || seq !== reqSeqRef.current || !mountedRef.current) return;
+      setResults([]);
+      setSearchErrors([]);
+      setTruncated(false);
       setError(messageOf(e, 'Could not search library.'));
     } finally {
-      if (seq === reqSeqRef.current) {
+      if (!controller.signal.aborted && seq === reqSeqRef.current && mountedRef.current) {
         setSearching(false);
       }
     }
-  }, []);
+  }, [clearSearchTimer]);
 
   const loadStorage = useCallback(async () => {
+    const seq = storageSeqRef.current + 1;
+    storageSeqRef.current = seq;
     setStorageError(null);
     try {
       const data = await getJson<StorageResponse>('/api/library/storage', 'Could not read storage summary.');
+      if (seq !== storageSeqRef.current || !mountedRef.current) return;
       setStorage(data);
     } catch (e) {
+      if (seq !== storageSeqRef.current || !mountedRef.current) return;
       setStorageError(messageOf(e, 'Could not read storage summary.'));
     }
   }, []);
 
   useEffect(() => {
-    void loadStorage();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+      storageSeqRef.current += 1;
+      clearSearchTimer();
+      abortRef.current?.abort();
+    };
+  }, [clearSearchTimer]);
+
+  useEffect(() => {
+    void Promise.resolve().then(() => {
+      if (mountedRef.current) void loadStorage();
+    });
   }, [loadStorage]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    clearSearchTimer();
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
       void runSearch(query, kind);
     }, 180);
     return () => {
-      window.clearTimeout(timer);
+      clearSearchTimer();
       abortRef.current?.abort();
     };
-  }, [query, kind, runSearch]);
+  }, [query, kind, runSearch, clearSearchTimer]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', paddingBottom: '1rem' }}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          clearSearchTimer();
           void runSearch(query, kind);
         }}
         style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}
@@ -119,7 +160,7 @@ export default function LibraryScreen(_props: ScreenProps) {
           placeholder="Search files, patterns, chats…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          style={{ flex: 1, minWidth: 0 }}
+          style={{ flex: '1 1 10rem', minWidth: 0 }}
         />
         <button type="submit" className="m-pill m-strong">
           Search
@@ -152,10 +193,17 @@ export default function LibraryScreen(_props: ScreenProps) {
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: '0.5rem' }}>
           <strong style={{ fontSize: '0.9rem' }}>Storage</strong>
           <span style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>
-            {storage ? formatBytes(storage.total_bytes) : 'Loading…'}
+            {storage ? formatBytes(storage.total_bytes) : storageError ? 'Unavailable' : 'Loading…'}
           </span>
         </div>
-        {storageError && <p className="m-problem" style={{ margin: 0 }}>{storageError}</p>}
+        {storageError && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }} role="alert">
+            <p className="m-problem" style={{ margin: 0 }}>{storageError}</p>
+            <button type="button" className="m-pill" onClick={() => void loadStorage()}>
+              Retry
+            </button>
+          </div>
+        )}
         {storage && (
           <>
             <StorageRow label="Workspace" bucket={storage.workspace} />
@@ -173,7 +221,7 @@ export default function LibraryScreen(_props: ScreenProps) {
       )}
 
       {searchErrors.length > 0 && (
-        <div className="m-strip" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.25rem' }}>
+        <div className="m-strip" role="alert" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.25rem' }}>
           {searchErrors.map((msg, idx) => (
             <span key={idx} className="m-problem" style={{ fontSize: '0.875rem' }}>
               {msg}
@@ -205,8 +253,8 @@ export default function LibraryScreen(_props: ScreenProps) {
                 gap: '0.25rem',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', justifyContent: 'space-between' }}>
-                <strong style={{ overflowWrap: 'anywhere', fontSize: '0.95rem' }}>{item.title}</strong>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <strong style={{ overflowWrap: 'anywhere', fontSize: '0.95rem', minWidth: 0 }}>{item.title}</strong>
                 <span className="m-meta" style={{ flex: 'none' }}>{kindLabel(item.kind)}</span>
               </div>
               <span style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>

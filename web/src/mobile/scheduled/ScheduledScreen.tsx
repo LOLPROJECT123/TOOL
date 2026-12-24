@@ -80,6 +80,8 @@ const fieldStyle: React.CSSProperties = {
 
 const inputStyle: React.CSSProperties = {
   width: '100%',
+  minWidth: 0,
+  maxWidth: '100%',
   boxSizing: 'border-box',
   border: '1px solid var(--border)',
   borderRadius: '0.75rem',
@@ -110,6 +112,10 @@ export default function ScheduledScreen() {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
+
   // History Sheet state (with ref guard so stale responses never show under another task)
   const [historyTask, setHistoryTask] = useState<ScheduledTask | null>(null);
   const historyTaskIdRef = useRef<string | null>(null);
@@ -121,36 +127,38 @@ export default function ScheduledScreen() {
   const [deleteTarget, setDeleteTarget] = useState<ScheduledTask | null>(null);
 
   const loadTasks = useCallback(async () => {
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
     setLoading(true);
     setError(null);
     try {
       const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks');
+      if (seq !== loadSeqRef.current || !mountedRef.current) return;
       setTasks(Array.isArray(data.tasks) ? data.tasks : []);
     } catch (e) {
+      if (seq !== loadSeqRef.current || !mountedRef.current) return;
       setError(messageOf(e, 'Could not load scheduled tasks.'));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current && mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    let stale = false;
-    void getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks')
-      .then((data) => {
-        if (!stale) setTasks(Array.isArray(data.tasks) ? data.tasks : []);
-      })
-      .catch((e) => {
-        if (!stale) setError(messageOf(e, 'Could not load scheduled tasks.'));
-      })
-      .finally(() => {
-        if (!stale) setLoading(false);
-      });
+    mountedRef.current = true;
+    void Promise.resolve().then(() => {
+      if (mountedRef.current) void loadTasks();
+    });
     return () => {
-      stale = true;
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      historySeqRef.current += 1;
     };
-  }, []);
+  }, [loadTasks]);
 
   const closeHistory = () => {
+    historySeqRef.current += 1;
     historyTaskIdRef.current = null;
     setHistoryTask(null);
     setHistoryRuns([]);
@@ -159,6 +167,8 @@ export default function ScheduledScreen() {
   };
 
   const openHistory = async (task: ScheduledTask) => {
+    const seq = historySeqRef.current + 1;
+    historySeqRef.current = seq;
     historyTaskIdRef.current = task.id;
     setHistoryTask(task);
     setHistoryRuns([]);
@@ -169,13 +179,13 @@ export default function ScheduledScreen() {
         `/api/scheduled/${encodeURIComponent(task.id)}/history`,
         'Could not load run history',
       );
-      if (historyTaskIdRef.current !== task.id) return;
+      if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
       setHistoryRuns(Array.isArray(data.history) ? data.history : []);
     } catch (e) {
-      if (historyTaskIdRef.current !== task.id) return;
+      if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
       setHistoryError(messageOf(e, 'Could not load run history.'));
     } finally {
-      if (historyTaskIdRef.current === task.id) {
+      if (seq === historySeqRef.current && historyTaskIdRef.current === task.id && mountedRef.current) {
         setHistoryLoading(false);
       }
     }
@@ -200,7 +210,8 @@ export default function ScheduledScreen() {
   };
 
   const requestCloseForm = () => {
-    if (!saving && !draftsEqual(draft, initialDraft)) {
+    if (saving) return;
+    if (!draftsEqual(draft, initialDraft)) {
       setConfirmDiscard(true);
       return;
     }
@@ -226,6 +237,7 @@ export default function ScheduledScreen() {
           'Could not create task',
           postJson(built.payload, 'POST'),
         );
+        if (!mountedRef.current) return;
         setTasks((prev) => [res.task, ...prev]);
       } else if (editingTask) {
         const res = await getJson<{ task: ScheduledTask }>(
@@ -233,14 +245,18 @@ export default function ScheduledScreen() {
           'Could not update task',
           postJson(built.payload, 'PUT'),
         );
+        if (!mountedRef.current) return;
         setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
       }
       setConfirmDiscard(false);
       setEditingTask(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setFormError(messageOf(err, 'Could not save task.'));
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -254,11 +270,15 @@ export default function ScheduledScreen() {
         `Could not ${action} task`,
         { method: 'POST' },
       );
+      if (!mountedRef.current) return;
       setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
     } catch (err) {
+      if (!mountedRef.current) return;
       setActionError(messageOf(err, `Could not ${action} task.`));
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) {
+        setBusyId(null);
+      }
     }
   };
 
@@ -273,13 +293,17 @@ export default function ScheduledScreen() {
         'Could not delete task',
         { method: 'DELETE' },
       );
+      if (!mountedRef.current) return;
       setTasks((prev) => prev.filter((t) => t.id !== id));
       setDeleteTarget(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setActionError(messageOf(err, 'Could not delete task.'));
       setDeleteTarget(null);
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) {
+        setBusyId(null);
+      }
     }
   };
 
@@ -349,8 +373,8 @@ export default function ScheduledScreen() {
             const pauseLabel = task.status === 'active' ? `Pause ${task.title}` : `Resume ${task.title}`;
             return (
               <li key={task.id} style={cardStyle}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                  <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{task.title}</div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <div style={{ fontWeight: 600, overflowWrap: 'anywhere', minWidth: 0 }}>{task.title}</div>
                   <span style={badgeStyle(task.status)}>{STATUS_LABELS[task.status]}</span>
                 </div>
 
@@ -633,7 +657,7 @@ export default function ScheduledScreen() {
               </p>
             )}
 
-            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end' }}>
+            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               <button type="button" className="m-pill" onClick={requestCloseForm} disabled={saving}>
                 Cancel
               </button>
@@ -659,7 +683,7 @@ export default function ScheduledScreen() {
               <ul className="m-rows">
                 {historyRuns.map((run) => (
                   <li key={run.id} style={cardStyle}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                       <span style={badgeStyle(run.status === 'succeeded' ? 'active' : 'neutral')}>
                         {RUN_STATUS_LABELS[run.status]}
                       </span>
@@ -684,13 +708,23 @@ export default function ScheduledScreen() {
       )}
 
       {deleteTarget && (
-        <Sheet title="Delete task?" onClose={() => setDeleteTarget(null)}>
+        <Sheet
+          title="Delete task?"
+          onClose={() => {
+            if (busyId !== deleteTarget.id) setDeleteTarget(null);
+          }}
+        >
           <div className="m-scroll">
-            <p>
+            <p style={{ overflowWrap: 'anywhere' }}>
               Remove <strong>{deleteTarget.title}</strong> and its run history? This cannot be undone.
             </p>
-            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="m-pill" onClick={() => setDeleteTarget(null)}>
+            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="m-pill"
+                disabled={busyId === deleteTarget.id}
+                onClick={() => setDeleteTarget(null)}
+              >
                 Cancel
               </button>
               <button

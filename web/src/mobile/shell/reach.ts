@@ -30,13 +30,24 @@ export const READ_MS = 8000;
  */
 export async function getJson<T>(url: string, otherwise: string, init?: RequestInit, readMs = READ_MS): Promise<T> {
   const limit = init?.method ? undefined : AbortSignal.timeout(readMs);
+  const callerSignal = init?.signal ?? undefined;
+  const signal =
+    callerSignal && limit
+      ? typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([callerSignal, limit])
+        : callerSignal
+      : (callerSignal ?? limit);
   let res: Response;
   try {
-    res = await fetch(url, limit ? { ...init, signal: limit } : init);
-  } catch {
+    res = await fetch(url, signal ? { ...init, signal } : init);
+  } catch (e) {
+    if (callerSignal?.aborted && !limit?.aborted) throw e;
     throw new GatewayProblem(0, UNREACHABLE);
   }
   const data = await res.json().catch(() => null);
+  if (callerSignal?.aborted && !limit?.aborted) {
+    throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
   if (limit?.aborted) throw new GatewayProblem(0, UNREACHABLE);
   if (!res.ok || data === null) throw new GatewayProblem(res.status, problemText(res.status, data, otherwise));
   return data as T;

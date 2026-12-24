@@ -444,6 +444,56 @@ describe('reach.ts', () => {
       (err) => err instanceof GatewayProblem && err.status === 200 && err.message === 'Could not read (200)',
     );
   });
+
+  it('aborts in-flight read when caller signal aborts without misclassifying as timeout', async () => {
+    const controller = new AbortController();
+    stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
+      const sig = init?.signal;
+      if (!sig) {
+        reject(new Error('missing combined signal'));
+        return;
+      }
+      if (sig.aborted) {
+        reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      sig.addEventListener('abort', () => {
+        reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }));
+
+    const pending = getJson('/api/library/search?q=a', 'Search failed', { signal: controller.signal }, 5000);
+    controller.abort(new DOMException('Caller cancelled', 'AbortError'));
+
+    await assert.rejects(
+      pending,
+      (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
+    );
+  });
+
+  it('preserves readMs timeout when caller signal does not abort', async () => {
+    const controller = new AbortController();
+    stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
+      const sig = init?.signal;
+      if (!sig) {
+        reject(new Error('missing combined signal'));
+        return;
+      }
+      if (sig.aborted) {
+        reject(sig.reason ?? new DOMException('Timeout', 'TimeoutError'));
+        return;
+      }
+      sig.addEventListener('abort', () => {
+        reject(sig.reason ?? new DOMException('Timeout', 'TimeoutError'));
+      }, { once: true });
+    }));
+
+    await assert.rejects(
+      getJson('/api/library/search?q=slow', 'Search failed', { signal: controller.signal }, 25),
+      (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+    );
+    assert.equal(controller.signal.aborted, false);
+  });
 });
 
 describe('layout.ts', () => {
