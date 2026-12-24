@@ -186,14 +186,6 @@ export const chatCheck = (name: string, title: string): ListCheck =>
 /** Not sent: the owner is asked first. */
 class Held extends Error {}
 
-/** The request may have been carried out, but no usable answer came back. */
-const answerLost = (e: unknown) =>
-  !(e instanceof GatewayProblem) ||
-  e.status === 0 ||
-  (e.status >= 200 && e.status < 300) ||
-  e.status === 502 ||
-  e.status === 504;
-
 /** The text of the changes whose sheet was closed, for one status area. */
 export const statusText = (changes: Changes): string =>
   Object.values(changes.running)
@@ -379,7 +371,7 @@ export function changeBoard<D = never>() {
         if (draft !== undefined) drafts.delete(failedKey);
         doubts.delete(failedKey);
         spendShown();
-        set({ running: without(now.running, key), failed: without(now.failed, failedKey), done });
+        set({ running: without(now.running, key), failed: without(now.failed, failedKey), ...(done && { done }) });
         const left = gone.delete(key);
         if (left || done) for (const watcher of watchers) watcher();
       };
@@ -395,6 +387,7 @@ export function changeBoard<D = never>() {
             }
             // Not known whether it is there: ask once instead of sending.
             const same = list?.some((item) => item.content === check.content);
+
             if (!doubt.asked && (list === null || (doubt.before === null && same))) {
               doubt.asked = true;
               throw new Held(check.ask);
@@ -408,7 +401,7 @@ export function changeBoard<D = never>() {
         return true;
       } catch (e) {
         const held = e instanceof Held;
-        const unsure = !held && (check !== undefined || words.unsure !== undefined) && answerLost(e);
+        const unsure = !held && (check !== undefined || words.unsure !== undefined) && answerLost(e instanceof GatewayProblem ? e.status : null);
         const unreachable = e instanceof GatewayProblem && e.status === 0;
         let text = held ? e.message : namedProblem(e, words.failed);
         if (unsure && check) {

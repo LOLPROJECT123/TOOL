@@ -36,6 +36,8 @@ import {
   SIGNED_OUT,
   signedOut,
   openKept,
+  listCheck,
+  chatCheck,
   afterDismiss,
   UNREACHABLE,
   changeBoard,
@@ -911,6 +913,90 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     assert.equal(afterDismiss('Alpha ', 'new#create#Alpha'), '');
     assert.equal(afterDismiss('Other', 'new#create#Alpha'), 'Other');
     assert.deepEqual(openKept(b, 'new', ''), { words: '', fromKept: false });
+  });
+
+  describe('after a lost answer to a create', () => {
+    const lostSend = async () => {
+      throw new GatewayProblem(0, UNREACHABLE);
+    };
+    // `lists`: what each reading of the list gives; `null` cannot be read.
+    const made = (...lists) => {
+      const read = async () => {
+        const next = lists.length > 1 ? lists.shift() : lists[0];
+        if (next === null) throw new Error('unreadable');
+        return next;
+      };
+      return { ...words, action: 'create', same: 'A', check: listCheck('A', 'the list', 'A|x', read) };
+    };
+    const old = { id: '1', content: 'A|x' };
+    const fresh = { id: '2', content: 'A|x' };
+
+    it('says it was saved when a new item is in the list, and keeps nothing', async () => {
+      const { it: b, now } = board();
+      let closed = 0;
+      let reads = 0;
+      b.watch(() => (reads += 1));
+      const create = { ...made([old], [old, fresh]), lost: () => (closed += 1) };
+      assert.equal(await b.run('new', create, lostSend, () => () => assert.fail('no message'), 'A'), true);
+      assert.deepEqual(now(), { running: {}, failed: {}, done: '“A” is in the list now, so it was saved.' });
+      assert.equal(statusText(now()), now().done);
+      assert.deepEqual([b.draft('new'), closed, reads], [undefined, 1, 1]);
+    });
+
+    it('says it is not there, and keeps the words, when only the older one is', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], [old]), lostSend, () => null, 'A');
+      assert.deepEqual(Object.values(now().failed), ['“A” is not in the list. You can try again.']);
+      assert.equal(b.draft('new'), 'A');
+    });
+
+    it('reads the list again before the next Save, and does not send what is there', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], null), lostSend, () => null, 'A');
+      assert.deepEqual(Object.values(now().failed), [
+        'Could not confirm that “A” was created. Check the list before you try again.',
+      ]);
+      let sent = 0;
+      assert.equal(await b.run('new', made([old, fresh]), async () => (sent += 1), undefined, 'A'), true);
+      assert.deepEqual([sent, now().failed, b.draft('new')], [0, {}, undefined]);
+      // Made again on purpose: nothing holds it back now.
+      await b.run('new', made([old, fresh]), async () => (sent += 1));
+      assert.equal(sent, 1);
+    });
+
+    it('sends when the reread shows it is not there', async () => {
+      const { it: b } = board();
+      await b.run('new', made([old], null), lostSend, () => null, 'A');
+      let sent = 0;
+      await b.run('new', made([old]), async () => (sent += 1), undefined, 'A');
+      assert.equal(sent, 1);
+    });
+
+    it('asks once when the list cannot be read, then sends', async () => {
+      const { it: b } = board();
+      await b.run('new', made(null), lostSend, () => null, 'A');
+      let sent = 0;
+      let said = '';
+      const send = async () => (sent += 1);
+      assert.equal(await b.run('new', made(null), send, () => (text) => (said = text), 'A'), false);
+      assert.equal(sent, 0);
+      assert.match(said, /^Save anyway\? The list could not be read/);
+      await b.run('new', made(null), send, undefined, 'A');
+      assert.equal(sent, 1);
+    });
+
+    it('looks for a chat among the recent chats by title and content', async () => {
+      const chat = (id, title) => ({ id, title, privacy_class: 'local_only', model_id: 'qwen3-4b-local' });
+      let list = [chat('1', 'Alpha')];
+      stubGlobal('fetch', async () => new Response(JSON.stringify(list), { status: 200 }));
+      const { it: b, now } = board();
+      const send = async () => {
+        list = [chat('2', 'Alpha'), ...list];
+        throw new GatewayProblem(503, 'x');
+      };
+      await b.run('new', { ...words, action: 'create', same: 'Alpha', check: chatCheck('Alpha', 'Alpha') }, send);
+      assert.equal(now().done, '“Alpha” is in your recent chats now, so it was saved.');
+    });
   });
 
   it('closes the form of a lost answer and keeps its words for the next one', async () => {
