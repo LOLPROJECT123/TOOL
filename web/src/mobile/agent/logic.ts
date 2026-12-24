@@ -252,10 +252,6 @@ export function hasStoppingBgJob(commands: BgJob[]): boolean {
   return commands.some((c) => c.state === 'stopping');
 }
 
-export function isRequestCurrent(currentSeq: number, requestSeq: number): boolean {
-  return currentSeq === requestSeq;
-}
-
 function normalizeProbe(raw: unknown): ProbeReport | null {
   if (!isRecord(raw)) return null;
   return {
@@ -505,6 +501,102 @@ export function parseRecentItemId(itemId: string | null): { kind: 'task' | 'agen
 
 export function formatCommand(argv: string[]): string {
   return argv.length > 0 ? argv.join(' ') : '(empty command)';
+}
+
+/**
+ * For a read that is also polled. `run` always reads; `poll` reads only when no
+ * read is still waiting, so a slow answer is not thrown away by the next tick.
+ */
+export function makePollGate() {
+  let waiting = 0;
+  const run = async (load: () => Promise<void>) => {
+    waiting += 1;
+    try {
+      await load();
+    } finally {
+      waiting -= 1;
+    }
+  };
+  const poll = (load: () => Promise<void>) => (waiting === 0 ? run(load) : Promise.resolve());
+  return { run, poll };
+}
+
+/** A Stop that did not answer with success, until the list settles it. */
+export interface StopFailure {
+  argv: string[];
+  message: string;
+  /** A list read after the failure showed the command still running. */
+  stillRunning: boolean;
+  /** A list can no longer tell, so there is no more polling for it. */
+  cannotTell?: boolean;
+}
+
+/** One per command, until dismissed or settled. */
+export type StopFailures = Record<string, StopFailure>;
+
+export function withFailure(failures: StopFailures, id: string, failure: StopFailure): StopFailures {
+  return { ...failures, [id]: failure };
+}
+
+export function withoutFailure(failures: StopFailures, id: string): StopFailures {
+  if (!(id in failures)) return failures;
+  const next = { ...failures };
+  delete next[id];
+  return next;
+}
+
+export function hasEnded(state: string): boolean {
+  return state === 'stopped' || state === 'exited' || state === 'timed_out' || state === 'failed';
+}
+
+/**
+ * The answer to a Stop may be all that was lost. A list read after the failure
+ * settles it: an ended command drops its failure, a running one was not stopped.
+ */
+export function settleStopFailures(
+  failures: StopFailures,
+  commands: BgJob[],
+): { failures: StopFailures; ended: BgJob[] } {
+  let next = failures;
+  const ended: BgJob[] = [];
+  for (const [id, failure] of Object.entries(failures)) {
+    const job = commands.find((c) => c.id === id);
+    if (job && hasEnded(job.state)) {
+      next = withoutFailure(next, id);
+      ended.push(job);
+      continue;
+    }
+    // The gateway forgets ended commands after a while.
+    const cannotTell = !job || job.state === 'unknown';
+    const stillRunning = cannotTell ? failure.stillRunning : job.state === 'running';
+    if (cannotTell !== Boolean(failure.cannotTell) || stillRunning !== failure.stillRunning) {
+      next = withFailure(next, id, { ...failure, stillRunning, cannotTell });
+    }
+  }
+  return { failures: next, ended };
+}
+
+/** Whether to go on reading the list for this failure. */
+export const awaitsList = (f: StopFailure): boolean => !f.stillRunning && !f.cannotTell;
+
+/** Names the command, and claims no more than is known. */
+export function stopFailureText(failure: StopFailure): string {
+  const command = formatCommand(failure.argv);
+  return failure.stillRunning
+    ? `Could not stop ${command}: ${failure.message}`
+    : `Could not confirm that ${command} stopped: ${failure.message}`;
+}
+
+export type BgList =
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string }
+  | { kind: 'ready'; data: BgJobsResult; oldBecause?: string };
+
+/** A failed read keeps the last list, marked as old. */
+export function afterFailedBgRead(previous: BgList, message: string): BgList {
+  return previous.kind === 'ready'
+    ? { kind: 'ready', data: previous.data, oldBecause: message }
+    : { kind: 'error', message };
 }
 
 export function formatTimestamp(iso: string | null): string {
