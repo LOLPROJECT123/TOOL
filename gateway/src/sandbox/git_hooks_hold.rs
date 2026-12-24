@@ -607,7 +607,7 @@ fn plan(ws: &Path, map: &GitMap) -> Result<Plan, String> {
         }
         if !f.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git")) {
             return Err(format!(
-                "{} is a settings file in the work tree: move it into .git or out of the project, from a normal terminal",
+                "{} is a git settings file in the project: keep it outside the project (a file that `.git/config` includes can go into .git), from a normal terminal",
                 shown(ws, &f)
             ));
         }
@@ -1988,7 +1988,7 @@ mod tests {
         git_folder(&r.ws.join(".git"), "[include]\n\tpath = ../shared\n");
         put(&r.ws.join("shared"), "[user]\n\tname = x\n");
         settle(&r);
-        assert_refused(&r, &git_map::scan(&r.ws).unwrap(), "shared is a settings file in the work tree");
+        assert_refused(&r, &git_map::scan(&r.ws).unwrap(), "shared is a git settings file in the project");
         let r = folder();
         git_folder(&r.ws, "[core]\n\tbare = true\n");
         settle(&r);

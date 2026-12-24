@@ -66,7 +66,8 @@ A command is not started when:
 - a hook, a settings file or the `index` has a second name (a hard link)
   elsewhere, or something directly in a git folder is a link;
 - a settings file of yours, or one that git includes, lies in the work tree
-  (move it into `.git` or out of the project);
+  (keep it outside the project; a file that `.git/config` includes can go into
+  `.git`);
 - a git settings file of yours or of an installed git cannot be read or
   understood;
 - something in a git folder has a permission of its own that lets sandboxed

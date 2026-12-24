@@ -136,8 +136,7 @@ pub(crate) fn note_for_output(map: &GitMap, macos: bool, stdout: &[u8], stderr: 
 ///
 /// A file outside those folders is bound alone, which lasts only as long as
 /// the file is not replaced. That is accepted for a `.git` file; a settings
-/// file that another one includes cannot be kept, and the command is not
-/// started.
+/// file in the project cannot be kept, and the command is not started.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn bwrap_args(map: &GitMap, ws: &Path) -> Result<Vec<PathBuf>, String> {
     let at = |p: &PathBuf| -> Result<PathBuf, String> {
@@ -148,7 +147,7 @@ pub(crate) fn bwrap_args(map: &GitMap, ws: &Path) -> Result<Vec<PathBuf>, String
     let kept = kept(map);
     if let Some(file) = kept.files.iter().find(|f| !f.file_name().is_some_and(|n| n == ".git")) {
         return Err(git_map::refused(&format!(
-            "{} is included by the git settings: move it into .git or out of the project",
+            "{} is a git settings file in the project: keep it outside the project (a file that `.git/config` includes can go into .git), from a normal terminal",
             file.strip_prefix(&map.workspace).unwrap_or(file).display()
         )));
     }
@@ -306,7 +305,7 @@ mod tests {
         let mut m = map();
         m.files.push(PathBuf::from("/w s/shared.cfg"));
         let said = bwrap_args(&m, Path::new("/bound")).unwrap_err();
-        assert!(said.starts_with("Not run:") && said.contains("shared.cfg is included"), "{said}");
+        assert!(said.starts_with("Not run:") && said.contains("shared.cfg is a git settings file in the project"), "{said}");
         // Seatbelt keeps it by its path.
         assert!(seatbelt_rules(&m).unwrap().contains(r#"(literal "/w s/shared.cfg")"#));
     }

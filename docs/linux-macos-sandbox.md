@@ -57,6 +57,9 @@ So that hook tools do not try to install hooks, sandboxed commands get
 
 - A settings file in the project that `.git/config` includes (`include.path`)
   stops commands: move it into `.git` or out of the project.
+- A git settings file of yours that lies in the project (for example
+  `~/.gitconfig` linked into a dotfiles repository you opened) stops commands
+  that may write: keep a copy outside the project instead of the link.
 - A new repository that a command makes in the project is part of the command's
   work: look at it before you run git in it.
 - Each folder above a git or hooks folder is its own mount for the command: a
@@ -76,6 +79,8 @@ installed but user namespaces turned off, commands are not run.
   the disk uses.
 - On a macOS version that does not accept a rule TOOL needs for this, commands
   are not run.
+- A git settings file of yours that lies in the project is read-only for the
+  command.
 
 ## If TOOL says the hooks folder is a link
 

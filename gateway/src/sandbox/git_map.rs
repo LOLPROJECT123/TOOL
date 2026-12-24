@@ -701,12 +701,12 @@ impl Scan {
         let mut shared = Found::default();
         for file in outer {
             self.no_links(file).map_err(|a| format!("{} is a link", a.display()))?;
-            let mut file = file.clone();
-            if self.would_be_inside(&file) {
-                file = canonical(&file).map_err(|e| format!("the settings file {} could not be read: {}", file.display(), e))?;
-                self.freeze_file(&file)?;
+            if self.would_be_inside(file) {
+                let real = canonical(file).map_err(|e| format!("the settings file {} could not be read: {}", file.display(), e))?;
+                self.freeze_file(&real)?;
             }
-            self.read_settings(&file, 0, &mut shared)?;
+            // Read by the name given: git counts a relative include from it.
+            self.read_settings(file, 0, &mut shared)?;
         }
         let mut trees: BTreeSet<PathBuf> = self.trees.values().flatten().cloned().collect();
         let above: Vec<PathBuf> = self.ws.ancestors().skip(1).map(Path::to_path_buf).collect();
@@ -769,12 +769,12 @@ impl Scan {
                 return Err(format!("{} includes too many levels of settings files", file.display()));
             }
             for expanded in expand_home(include, &self.homes).map_err(|e| in_file(e, file))? {
-                let mut target = normalize(folder, &expanded)?;
+                let target = normalize(folder, &expanded)?;
                 self.no_links(&target).map_err(|a| format!("{} is a link", a.display()))?;
                 if self.would_be_inside(&target) {
-                    target = canonical(&target)
+                    let real = canonical(&target)
                         .map_err(|e| format!("the included file {} could not be read: {}", target.display(), e))?;
-                    self.freeze_file(&target)?;
+                    self.freeze_file(&real)?;
                 }
                 self.read_settings(&target, level + 1, found)?;
             }
@@ -1545,6 +1545,41 @@ pub(super) mod tests {
         if file_link(&link, "ws/mine") {
             let map = scan_with(&ws, 100, &[link]).unwrap();
             assert_eq!(rel(&map, &map.files), [".git/config", "mine"]);
+        }
+    }
+
+    #[test]
+    fn a_relative_include_counts_from_the_name_a_settings_file_is_given_by() {
+        let (t, ws) = workspace();
+        git_dir(&ws.join(".git"), "");
+        let base = canonical(t.path()).unwrap();
+
+        // The file beside the link is read, not one beside what it leads to.
+        write(&ws.join("dot/settings"), "[include]\n\tpath = beside\n");
+        write(&base.join("dots/beside"), "[core]\n\thooksPath = h-beside\n");
+        let link = base.join("dots/settings");
+        if file_link(&link, "../ws/dot/settings") {
+            let map = scan_with(&ws, 100, std::slice::from_ref(&link)).unwrap();
+            assert_eq!(rel(&map, &map.files), [".git/config", "dot/settings"]);
+            assert_eq!(rel(&map, &map.hooks_dirs), [".git/hooks", "h-beside"]);
+
+            // The same for a file that is included.
+            let owners = base.join("owners");
+            write(&owners, "[include]\n\tpath = dots/settings\n");
+            let map = scan_with(&ws, 100, &[owners]).unwrap();
+            assert_eq!(rel(&map, &map.files), [".git/config", "dot/settings"]);
+            assert_eq!(rel(&map, &map.hooks_dirs), [".git/hooks", "h-beside"]);
+        }
+
+        // Through a folder link, a step back over the link is turned down.
+        write(&ws.join("set/config"), "[include]\n\tpath = ../up\n");
+        write(&ws.join("up"), "");
+        folder_link(&base.join("linked"), &ws.join("set"));
+        let owners = base.join("includes-linked");
+        write(&owners, "[include]\n\tpath = linked/config\n");
+        for outer in [base.join("linked/config"), owners] {
+            let message = scan_with(&ws, 100, &[outer]).unwrap_err();
+            assert!(message.contains("is a link"), "{message}");
         }
     }
 
