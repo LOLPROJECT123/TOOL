@@ -699,6 +699,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
       signal?: AbortSignal,
     ): Promise<unknown> => {
       setError('');
+      let answered = false;
       try {
         const res = await fetch(url, {
           method,
@@ -706,6 +707,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
           body: JSON.stringify(body),
           signal,
         });
+        answered = true;
         if (!res.ok) {
           const why = await errorText(res);
           if (wanted()) setError(why);
@@ -717,7 +719,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
         return wanted() ? (reply ?? false) : null;
       } catch {
         // Only the list request has a time limit.
-        if (wanted()) setError(listFailureText(signal));
+        if (wanted()) setError(listFailureText(signal, answered));
         return null;
       }
     },
@@ -778,6 +780,15 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
       },
       () => latestLoad.current(),
     );
+
+  // Closing the picker, or a model taken from the chat's own list, counts as a
+  // newer press: an older Use must not put the owner back on a model they left.
+  useEffect(
+    () => () => {
+      pressUse();
+    },
+    [pressUse, current?.provider, current?.model_id, current?.hosted],
+  );
 
   // The newest press wins, also when the answers come back in the other order.
   const use = async (model: Key) => {
