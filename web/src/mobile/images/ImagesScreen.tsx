@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { Sheet } from '../shell/Sheet';
-import { changeBoard, failuresFor, followDraft, getJson, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { changeBoard, failuresFor, followDraft, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import {
   ASPECT_OPTIONS,
   NO_IMAGE_MODEL_NOTE,
@@ -40,6 +40,10 @@ interface Words {
   aspect: ImageAspect;
   style: ImageStyle;
 }
+
+/** A pattern's words and shape, as sent and as listed. */
+const patternContent = (p: { prompt: string; aspect: string; style: string }) =>
+  JSON.stringify([p.prompt, p.aspect, p.style]);
 
 // Changes in flight and failed, by pattern ('new' is the one being made).
 // It lives as long as the page, not the screen.
@@ -255,7 +259,11 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         failed,
         action: 'create',
         same: prompt.trim(),
-        unsure: `Could not confirm that "${name}" was made`,
+        check: listCheck(name, 'the list', patternContent({ prompt: prompt.trim(), aspect, style }), async () => {
+          const data = await getJson<ImagesResponse>('/api/images', 'Could not read patterns.');
+          if (!Array.isArray(data?.images) || !data.images.every(isImageRecord)) throw new Error('unreadable patterns');
+          return data.images.map((image) => ({ id: image.id, content: patternContent(image) }));
+        }),
         lost: () => {
           if (createGenRef.current === gen) setCreateOpen(false);
         },

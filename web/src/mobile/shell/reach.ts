@@ -106,6 +106,8 @@ export interface Changes {
   /** By the thing being changed. `left`: its sheet was closed meanwhile. */
   running: Readonly<Record<string, { text: string; left: boolean }>>;
   failed: Readonly<Record<string, string>>;
+  /** A lost answer turned out fine: said until the next change starts. */
+  done?: string;
 }
 
 export const NO_CHANGES: Changes = { running: {}, failed: {} };
@@ -124,7 +126,56 @@ export interface ChangeWords {
    */
   unsure?: string;
   lost?: () => void;
+  /** For a create: how to find out from the list whether it was saved. */
+  check?: ListCheck;
 }
+
+export interface Listed {
+  id: string;
+  /** Title and content, comparable with what was sent. */
+  content: string;
+}
+
+export interface ListCheck {
+  /** What is sent. */
+  content: string;
+  read: () => Promise<Listed[]>;
+  found: string;
+  missing: string;
+  /** The list could not be read after a lost answer. */
+  unread: string;
+  /** It could not be read on the next Save either: asked once. */
+  ask: string;
+}
+
+/** The words of a `ListCheck` for a new thing. `where` names the list. */
+export const listCheck = (
+  name: string,
+  where: string,
+  content: string,
+  read: () => Promise<Listed[]>,
+): ListCheck => ({
+  content,
+  read,
+  found: `“${name}” is in ${where} now, so it was saved.`,
+  missing: `“${name}” is not in ${where}. You can try again.`,
+  unread: `Could not confirm that “${name}” was created. Check ${where} before you try again.`,
+  ask: `Save anyway? ${where.replace(/^./, (c) => c.toUpperCase())} could not be read, so “${name}” may be there twice. Press the button again to send it.`,
+});
+
+/** The content of a chat, as it is sent and as the list gives it back. */
+const chatContent = (title: unknown, privacy: unknown, model: unknown) => JSON.stringify([title, privacy, model]);
+
+/** A new chat is looked for among the gateway's chats. */
+export const chatCheck = (name: string, title: string): ListCheck =>
+  listCheck(name, 'your recent chats', chatContent(title, 'local_only', 'qwen3-4b-local'), async () => {
+    const chats = await getJson<unknown>('/api/sessions', 'Could not read your chats.');
+    if (!Array.isArray(chats) || !chats.every((c) => typeof c?.id === 'string')) throw new Error('unreadable chats');
+    return chats.map((c) => ({ id: c.id, content: chatContent(c.title, c.privacy_class, c.model_id) }));
+  });
+
+/** Not sent: the owner is asked first. */
+class Held extends Error {}
 
 /** The request may have been carried out, but no usable answer came back. */
 const answerLost = (e: unknown) =>
@@ -139,6 +190,7 @@ export const statusText = (changes: Changes): string =>
   Object.values(changes.running)
     .filter((change) => change.left)
     .map((change) => change.text)
+    .concat(changes.done ?? [])
     .join(' ');
 
 /** The failures of a thing: under its key, or for new things under `key#…`. */
@@ -213,6 +265,9 @@ export function changeBoard<D = never>() {
   const drafts = new Map<string, D>();
   // The draft last handed to a form, by thing.
   const lent = new Map<string, string>();
+  // Creates whose answer was lost, by failure: what was sent, and what was in
+  // the list before (`null`: not known).
+  const doubts = new Map<string, { content: string; before: Set<string> | null; asked: boolean }>();
   // Running changes whose screen is gone.
   const gone = new Set<string>();
   // Whether the sheet of a running change was closed. Each change holds its
@@ -234,6 +289,7 @@ export function changeBoard<D = never>() {
     era += 1;
     drafts.clear();
     lent.clear();
+    doubts.clear();
     gone.clear();
     set(NO_CHANGES);
   });
@@ -264,6 +320,7 @@ export function changeBoard<D = never>() {
     /** The owner has seen this failure and wants its words no more. */
     dismiss(key: string) {
       drafts.delete(key);
+      doubts.delete(key);
       set({ ...now, failed: without(now.failed, key) });
     },
     /** The words kept for a form that is about to show them. */
@@ -303,21 +360,61 @@ export function changeBoard<D = never>() {
         drafts.delete(shown);
         lent.delete(key);
       };
-      set({ ...now, running: { ...now.running, [key]: { text: words.running, left: false } } });
+      set({ running: { ...now.running, [key]: { text: words.running, left: false } }, failed: now.failed });
+      const check = words.check;
+      let before: Set<string> | null = null;
+      const newInList = (list: Listed[] | null, than: Set<string> | null) =>
+        than !== null && (list?.some((item) => item.content === check?.content && !than.has(item.id)) ?? false);
+      // Done, whether the answer said so or the list did.
+      const finished = (done?: string) => {
+        if (draft !== undefined) drafts.delete(failedKey);
+        doubts.delete(failedKey);
+        spendShown();
+        set({ running: without(now.running, key), failed: without(now.failed, failedKey), done });
+        const left = gone.delete(key);
+        if (left || done) for (const watcher of watchers) watcher();
+      };
       try {
+        if (check) {
+          const list = await check.read().catch(() => null);
+          const doubt = doubts.get(failedKey);
+          if (mine === era && doubt?.content === check.content) {
+            if (newInList(list, doubt.before)) {
+              words.lost?.();
+              finished(check.found);
+              return true;
+            }
+            // Not known whether it is there: ask once instead of sending.
+            const same = list?.some((item) => item.content === check.content);
+            if (!doubt.asked && (list === null || (doubt.before === null && same))) {
+              doubt.asked = true;
+              throw new Held(check.ask);
+            }
+          }
+          before = list && new Set(list.map((item) => item.id));
+        }
         await send();
         if (mine !== era) return true;
-        if (draft !== undefined) drafts.delete(failedKey);
-        spendShown();
-        set({ running: without(now.running, key), failed: without(now.failed, failedKey) });
-        if (gone.delete(key)) for (const watcher of watchers) watcher();
+        finished();
         return true;
       } catch (e) {
-        const unsure = words.unsure !== undefined && answerLost(e);
+        const held = e instanceof Held;
+        const unsure = !held && (check !== undefined || words.unsure !== undefined) && answerLost(e);
         const unreachable = e instanceof GatewayProblem && e.status === 0;
-        const text = unsure
-          ? `${words.unsure}.${unreachable ? ` ${UNREACHABLE}` : ''}`
-          : namedProblem(e, words.failed);
+        let text = held ? e.message : namedProblem(e, words.failed);
+        if (unsure && check) {
+          const list = mine === era ? await check.read().catch(() => null) : null;
+          if (mine === era && newInList(list, before)) {
+            words.lost?.();
+            finished(check.found);
+            return true;
+          }
+          if (mine === era) doubts.set(failedKey, { content: check.content, before, asked: false });
+          const absent = list !== null && (before !== null || !list.some((item) => item.content === check.content));
+          text = absent ? check.missing : check.unread;
+        } else if (unsure) {
+          text = `${words.unsure}.${unreachable ? ` ${UNREACHABLE}` : ''}`;
+        }
         // Also after a lost answer: the words are not lost with it.
         const kept = draft;
         // A sheet that was closed or left takes no message, also when the
@@ -345,7 +442,7 @@ export function changeBoard<D = never>() {
           });
           if (unsure) {
             words.lost?.();
-            // It may be there: read the list again.
+            // The list may have changed: show it as it is.
             for (const watcher of watchers) watcher();
           }
         }

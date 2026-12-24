@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { afterDismiss, changeBoard, getJson, messageOf, openKept, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { afterDismiss, changeBoard, chatCheck, getJson, messageOf, openKept, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
   aggregateProjects,
@@ -205,7 +205,7 @@ export default function ProjectsScreen() {
         failed: what,
         action: 'create',
         same: trimmed,
-        unsure: `Could not confirm that "${name}" was created`,
+        check: chatCheck(name, trimmed),
         lost: () => {
           setNewTitle((now) => (now.trim() === trimmed ? '' : now));
           if (createGenRef.current === gen) setShowNew(false);

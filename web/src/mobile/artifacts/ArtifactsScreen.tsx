@@ -4,7 +4,7 @@ import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { changeBoard, getJson, onPaired, onSignOut, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { changeBoard, chatCheck, getJson, onPaired, onSignOut, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
   TEMPLATES,
@@ -230,7 +230,13 @@ export default function ArtifactsScreen() {
         running: stillRunning('creating the chat for', name),
         failed,
         action: 'chat',
-        unsure: `"${name}": Artifact created, but could not confirm that the chat was created`,
+        // The artifact is here; only its chat is looked for on the gateway.
+        check: {
+          ...chatCheck(name, created.title),
+          found: `“${name}”: Artifact created, and its chat is in your recent chats now.`,
+          missing: `“${name}”: Artifact created. Its chat is not in your recent chats.`,
+          unread: `“${name}”: Artifact created, but could not confirm that the chat was created. Check your recent chats.`,
+        },
       };
       await chats.run(created.id, words, async () => {
         await getJson<SessionRecord>(

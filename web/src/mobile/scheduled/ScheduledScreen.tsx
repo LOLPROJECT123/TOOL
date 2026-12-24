@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { changeBoard, failuresFor, getJson, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { changeBoard, failuresFor, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import {
@@ -96,6 +96,10 @@ const actionsRowStyle: React.CSSProperties = {
   gap: '0.375rem',
   paddingTop: '0.25rem',
 };
+
+/** A task's title and content, as sent and as listed. */
+const taskContent = (t: { title: string; prompt: string; schedule_kind: string }) =>
+  JSON.stringify([t.title, t.prompt, t.schedule_kind]);
 
 // Changes in flight and failed, by task ('new' is the task being created).
 // It lives as long as the page, not the screen.
@@ -290,7 +294,13 @@ export default function ScheduledScreen() {
         failed,
         action: 'save',
         same: creating ? draft.title.trim() : undefined,
-        unsure: creating ? `Could not confirm that "${name}" was created` : undefined,
+        check: creating
+          ? listCheck(name, 'the list', taskContent(built.payload), async () => {
+              const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks');
+              if (!Array.isArray(data?.tasks)) throw new Error('unreadable tasks');
+              return data.tasks.map((t) => ({ id: t.id, content: taskContent(t) }));
+            })
+          : undefined,
         lost: () => {
           if (formGenRef.current === gen) setEditingTask(null);
         },
@@ -305,6 +315,8 @@ export default function ScheduledScreen() {
         setTasks((prev) =>
           creating ? [res.task, ...prev] : prev.map((t) => (t.id === res.task.id ? res.task : t)),
         );
+        // A list that never loaded would show this one task alone.
+        if (loading || error !== null) void loadTasks();
         if (formGenRef.current === gen) {
           setConfirmDiscard(false);
           setEditingTask(null);
