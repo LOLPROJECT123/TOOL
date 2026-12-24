@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { formatBtwCost } from './coreHelpers';
+import { formatBtwCost, isSideAnswer } from './coreHelpers';
 
 // Side questions (/btw, #110): asked about a chat without changing it. Answers
 // are shown as plain text with the recorded data they were given.
@@ -150,6 +150,10 @@ export const BtwPanel: React.FC<Props> = ({
         setError(data.error ?? `The question was not answered (${res.status}).`);
         return;
       }
+      if (!isSideAnswer(data)) {
+        setError(`TOOL could not read the answer.${picked ? ' The paid model may still have charged for it.' : ''}`);
+        return;
+      }
       setItems((prev) => [data as Item, ...prev.filter((i) => i.id !== data.id)].slice(0, limit));
       setDraft('');
       // A paid model is picked for one question only.
@@ -188,7 +192,8 @@ export const BtwPanel: React.FC<Props> = ({
         if (!res.ok) throw new Error(data.error);
         if (stale || !mountedRef.current || askedSessionRef.current !== sessionId) return;
         setLimit(typeof data.shown_limit === 'number' ? data.shown_limit : 20);
-        const historyItems: Item[] = Array.isArray(data.items) ? (data.items as Item[]) : [];
+        if (!Array.isArray(data.items) || !data.items.every(isSideAnswer)) throw new Error('unreadable');
+        const historyItems = data.items as Item[];
         // Keep an answer that arrived while the history was loading.
         setItems((prev) => [...prev, ...historyItems.filter((i) => !prev.some((p) => p.id === i.id))]);
       })

@@ -8,6 +8,10 @@ import {
   reorderWaitingItems,
   splitMarkdownFences,
   bringIntoView,
+  isModelList,
+  isQueueList,
+  isSideAnswer,
+  listFailureText,
   pressCounter,
   sendGate,
   withControlHeld,
@@ -189,7 +193,7 @@ test('splitting a huge text takes one pass', () => {
     `\`\`\`js ${' '.repeat(200_000)}x`,
     '```a``` '.repeat(30_000),
     'x\n```js\ny\n```\n'.repeat(20_000),
-    `${'\`\`\` '.repeat(30_000)}\n`,
+    `${'``` '.repeat(30_000)}\n`,
     `\`\`\`js\n${'"``` '.repeat(30_000)}\n`,
     `${' '.repeat(200_000)}x\n`,
   ];
@@ -264,6 +268,51 @@ test('bringing an error into view returns nothing, though scrollIntoView may ret
   assert.equal(bringIntoView(element), undefined);
   assert.equal(bringIntoView(null), undefined);
   assert.deepEqual(asked, [{ block: 'nearest' }]);
+});
+
+test('a model list without the expected fields is not an empty list', () => {
+  const field = { value: null, source: 'unknown' };
+  const names = 'disk_gb memory_gb quant declared_ctx loaded_ctx loaded licence tok_per_sec capabilities'.split(' ');
+  const entry = { provider: 'ollama', model_id: 'a', name: 'a', fit: {}, ...Object.fromEntries(names.map((n) => [n, field])) };
+  const list = { entries: [entry], notes: [], choice: { reasons: [], runners_up: [] } };
+  assert.equal(isModelList(list), true);
+  assert.equal(isModelList({ ...list, entries: [] }), true);
+  for (const bad of [
+    null,
+    {},
+    [],
+    { ...list, entries: undefined },
+    { ...list, notes: undefined },
+    { ...list, choice: undefined },
+    { ...list, choice: { reasons: [] } },
+    { ...list, entries: [null] },
+    { ...list, entries: [{ ...entry, fit: undefined }] },
+    { ...list, entries: [{ ...entry, licence: undefined }] },
+  ]) {
+    assert.equal(isModelList(bad), false, JSON.stringify(bad));
+  }
+});
+
+test('a queue list or side answer without the expected fields is refused', () => {
+  const item = { id: 'i', state: 'queued', text: 't' };
+  assert.equal(isQueueList({ items: [], running: false }), true);
+  assert.equal(isQueueList({ items: [item], running: true }), true);
+  for (const bad of [null, {}, { running: false }, { items: [] }, { items: [{}], running: false }]) {
+    assert.equal(isQueueList(bad), false, JSON.stringify(bad));
+  }
+  const answer = { id: 'i', question: 'q', answer: 'a', backed: false };
+  assert.equal(isSideAnswer(answer), true);
+  for (const bad of [null, {}, { ...answer, answer: undefined }, { ...answer, id: 1 }, { ...answer, backed: undefined }]) {
+    assert.equal(isSideAnswer(bad), false, JSON.stringify(bad));
+  }
+});
+
+test('a list that hit its time limit says it took too long', async () => {
+  const signal = AbortSignal.timeout(1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.match(listFailureText(signal), /took too long/);
+  assert.equal(listFailureText(new AbortController().signal), 'The gateway could not be reached.');
+  assert.equal(listFailureText(undefined), 'The gateway could not be reached.');
 });
 
 test('parseOptionalPositiveInt handles whitespace, invalid values, and valid numbers', () => {

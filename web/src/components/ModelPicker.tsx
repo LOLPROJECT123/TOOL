@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import {
   bringIntoView,
+  isModelList,
   isValidModelPickerNeeds,
+  listFailureText,
   parseOptionalPositiveInt,
   pressCounter,
   sendGate,
@@ -712,7 +714,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
         const reply = await res.json();
         return wanted() ? reply : null;
       } catch {
-        if (wanted()) setError('The gateway could not be reached.');
+        // Only the list request has a time limit.
+        if (wanted()) setError(listFailureText(signal));
         return null;
       }
     },
@@ -726,7 +729,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
     const request = { session_id: sessionId, privacy_class: privacyClass, prompt: promptRef.current, current: currentRef.current };
     const d = await send('/api/model-picker', 'POST', request, wanted, AbortSignal.timeout(DISCOVERY_MS));
     if (!wanted()) return;
-    if (d) setLoaded({ chat: sessionId, list: d as PickerList });
+    if (isModelList(d)) setLoaded({ chat: sessionId, list: d as PickerList });
+    else if (d !== null) setError('TOOL could not read the model list.');
     setBusy(false);
   }, [send, sessionId, privacyClass]);
 

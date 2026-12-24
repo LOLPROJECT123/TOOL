@@ -237,6 +237,58 @@ export function bringIntoView(element: { scrollIntoView(options: { block: 'neare
   element?.scrollIntoView({ block: 'nearest' });
 }
 
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const hasStrings = (value: Record<string, unknown>, keys: string[]) => keys.every((k) => typeof value[k] === 'string');
+
+/** The figures of a model, each with where it comes from. */
+const MODEL_FIELDS = [
+  'disk_gb',
+  'memory_gb',
+  'quant',
+  'declared_ctx',
+  'loaded_ctx',
+  'loaded',
+  'licence',
+  'tok_per_sec',
+  'capabilities',
+];
+
+/** A model list with what the picker reads from it. An empty list is one. */
+export function isModelList(data: unknown): boolean {
+  if (!isObject(data) || !Array.isArray(data.entries) || !Array.isArray(data.notes) || !isObject(data.choice)) {
+    return false;
+  }
+  if (!Array.isArray(data.choice.reasons) || !Array.isArray(data.choice.runners_up)) return false;
+  return data.entries.every(
+    (entry) =>
+      isObject(entry) &&
+      hasStrings(entry, ['provider', 'model_id', 'name']) &&
+      isObject(entry.fit) &&
+      MODEL_FIELDS.every((field) => isObject(entry[field])),
+  );
+}
+
+/** The queue of waiting messages. */
+export function isQueueList(data: unknown): boolean {
+  return (
+    isObject(data) &&
+    typeof data.running === 'boolean' &&
+    Array.isArray(data.items) &&
+    data.items.every((item) => isObject(item) && hasStrings(item, ['id', 'state', 'text']))
+  );
+}
+
+/** One answered side question. */
+export function isSideAnswer(data: unknown): boolean {
+  return isObject(data) && hasStrings(data, ['id', 'question', 'answer']) && typeof data.backed === 'boolean';
+}
+
+/** What to say when a request for the model list failed without an answer. */
+export function listFailureText(signal: { aborted: boolean } | undefined): string {
+  return signal?.aborted ? 'The list of models took too long. Press Refresh to try again.' : 'The gateway could not be reached.';
+}
+
 /**
  * Parse an optional non-negative finite number from a filter input string.
  * Whitespace-only strings return `null` instead of coercing to `0`.

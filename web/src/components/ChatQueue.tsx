@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { reorderWaitingItems } from './coreHelpers';
+import { isQueueList, reorderWaitingItems } from './coreHelpers';
 
 // Messages typed while a reply is being written (#110). The gateway holds the
 // queue and sends from it; this only shows it and asks for changes.
@@ -34,7 +34,9 @@ interface View {
 const NO_STEERING =
   "This reply can't be steered midway. TOOL keeps what is written and continues with your message.";
 
-const newKey = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+const UNREADABLE = 'TOOL could not read the list of waiting messages.';
+
+const newKey =() => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 interface Options {
   sessionId: string | null;
@@ -49,6 +51,8 @@ interface Options {
 export function useChatQueue({ sessionId, watching, currentModel, onSent }: Options) {
   const [loaded, setLoaded] = useState<{ sid: string; view: View } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Apart from `error`, so that the next good look clears it and nothing else.
+  const [unreadable, setUnreadable] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const [asked, setAsked] = useState(false);
   const view = loaded && loaded.sid === sessionId ? loaded.view : null;
@@ -94,15 +98,17 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) return data.error ?? `The message queue request failed (${res.status}).`;
+        const readable = isQueueList(data);
         if (mountedRef.current && sessionRef.current === sid) {
           if (isMutation) {
             if (mutSeq === latestMutSeqRef.current) {
               if (deleted && deleted.length > 0) {
                 for (const id of deleted) deletedIds.current.add(id);
               }
-              setLoaded({ sid, view: data as View });
+              if (readable) setLoaded({ sid, view: data as View });
             }
           } else if (
+            readable &&
             inFlightMutationsRef.current === 0 &&
             mutationEpochRef.current === epochBefore &&
             pollSeq === pollSeqRef.current
@@ -110,7 +116,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
             setLoaded({ sid, view: data as View });
           }
         }
-        return null;
+        return readable ? null : UNREADABLE;
       } catch {
         return 'Could not reach the gateway about the waiting messages.';
       } finally {
@@ -128,10 +134,12 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
   useEffect(() => {
     if (!sessionId) return;
     setError(null);
+    setUnreadable(null);
     let stopped = false;
     let timer: number | undefined;
     const tick = async () => {
-      await call(sessionId, '');
+      const problem = await call(sessionId, '');
+      if (!stopped) setUnreadable(problem === UNREADABLE ? problem : null);
       if (!stopped && busy) {
         timer = window.setTimeout(() => void tick(), 1000);
       }
@@ -198,7 +206,8 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
 
   const items = view?.items ?? [];
   const waiting = items.filter((i) => i.state !== 'sending');
-  const panel = sessionId && (waiting.length > 0 || asked || error) && (
+  const problem = error ?? unreadable;
+  const panel = sessionId && (waiting.length > 0 || asked || problem) && (
     <section
       ref={panelRef}
       tabIndex={-1}
@@ -206,7 +215,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
       style={{ marginBottom: 8, maxHeight: '35vh', overflow: 'auto' }}
     >
       <div className="control-group" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <strong>Waiting messages ({waiting.length})</strong>
+        <strong>Waiting messages{view ? ` (${waiting.length})` : ''}</strong>
         {view?.paused && <span role="status">Paused. {view.paused}</span>}
         {view?.paused && waiting.length > 0 && (
           <button type="button" className="btn sm primary" onClick={() => void act('/continue', 'POST')}>
@@ -229,12 +238,12 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
           </button>
         )}
       </div>
-      {error && (
+      {problem && (
         <div role="alert" style={{ color: 'var(--danger-text)' }}>
-          {error}
+          {problem}
         </div>
       )}
-      {waiting.length === 0 && <p>Nothing is waiting in this chat.</p>}
+      {view && !unreadable && waiting.length === 0 && <p>Nothing is waiting in this chat.</p>}
       <ol style={{ listStyle: 'none', padding: 0, margin: '6px 0 0' }}>
         {waiting.map((item, i) => {
           const name = `waiting message ${i + 1}`;
