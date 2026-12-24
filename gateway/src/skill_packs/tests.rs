@@ -1195,6 +1195,208 @@ async fn shared_subtrees_are_refused_quickly() {
     assert_eq!(stored_versions(&e).await, 0);
 }
 
+/// git processes of the import that just ran from `repo`, and none left over.
+fn processes(repo: &Repo) -> usize {
+    let seen = super::source::probe::take(&repo.path);
+    assert_eq!(seen.ended, seen.batches, "{seen:?}");
+    seen.processes
+}
+
+#[tokio::test]
+async fn an_import_starts_few_git_processes() {
+    let e = env();
+    // rev-parse and two `cat-file`, then one check of each object used.
+    let (repo, commit) = good_repo(&e, "few", "Steps.");
+    super::source::probe::take(&repo.path);
+    import_ok(&e, "few", &commit, "skill").await;
+    // The commit, the root, the skill folder, SKILL.md and the license.
+    assert_eq!(processes(&repo), 3 + 5);
+
+    // A folder reached by ten paths is read once, and counts ten times.
+    let repo = Repo::new(&e, "once");
+    let md = repo.blob(skill_md("once", "Steps.").as_bytes());
+    let file = repo.blob(b"x");
+    let leaf: Vec<_> = (0..10).map(|i| ("100644", "blob", file.as_str(), format!("f{i}"))).collect();
+    let tree = shared(&repo, mktree(&repo, &leaf), 6);
+    let skill = mktree(&repo, &[("100644", "blob", &md, "SKILL.md".into()), ("040000", "tree", &tree, "x".into())]);
+    let root = mktree(&repo, &[("040000", "tree", &skill, "s".into())]);
+    let commit = commit_of(&repo, &root);
+    super::source::probe::take(&repo.path);
+    assert!(refused(&e, "once", &commit, "s").await.contains("more than 64"));
+    // The commit, the root, `s`, `x` and the one folder below it.
+    assert_eq!(processes(&repo), 3 + 5);
+}
+
+#[tokio::test]
+async fn a_missing_object_refuses_the_import_and_leaves_no_process() {
+    let e = env();
+    let repo = Repo::new(&e, "gone");
+    let gone = "1".repeat(40);
+    let skill = mktree(&repo, &[("100644", "blob", &gone, "SKILL.md".into())]);
+    let root = mktree(&repo, &[("040000", "tree", &skill, "skill".into())]);
+    let commit = commit_of(&repo, &root);
+    super::source::probe::take(&repo.path);
+    let error = refused(&e, "gone", &commit, "skill").await;
+    assert!(error.contains("missing from the repository"), "{error}");
+    processes(&repo);
+}
+
+#[test]
+fn an_answer_must_be_the_one_asked_for() {
+    use super::source::{read_answer, Answer, Want};
+    let id = "a".repeat(40);
+    let other = "b".repeat(40);
+    let want = || Want::Content { kind: "blob".into(), size: 3 };
+    let content = |text: String| read_answer(&mut std::io::Cursor::new(text.into_bytes()), &id, &want());
+    assert!(matches!(content(format!("{id} blob 3\nabc\n")), Ok(Answer::Content(b)) if b == b"abc"));
+    for wrong in [
+        format!("{other} blob 3\nabc\n"),
+        format!("{id} tree 3\nabc\n"),
+        format!("{id} blob 4\nabcd\n"),
+        format!("{id} blob 2\nab\n"),
+        format!("{id} missing\n"),
+        format!("{id} blob 3\nab"),
+        format!("{id} blob 3\nabcd\n"),
+        format!("{id} blob 3 {}\nabc\n", "x".repeat(300)),
+        String::new(),
+    ] {
+        assert!(content(wrong.clone()).is_err(), "{wrong:?}");
+    }
+    let info = |text: String| read_answer(&mut std::io::Cursor::new(text.into_bytes()), &id, &Want::Info);
+    assert!(matches!(info(format!("{id} missing\n")), Ok(Answer::Info(None))));
+    assert!(matches!(info(format!("{id} blob 7\n")), Ok(Answer::Info(Some((k, 7)))) if k == "blob"));
+    // Another id: nothing is known about the one asked for.
+    assert!(matches!(info(format!("{other} blob 7\n")), Ok(Answer::Info(None))));
+}
+
+fn cat_file(repo: &Repo, args: &[&str]) -> super::source::Batch {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(&repo.path).arg("cat-file").args(args);
+    super::source::Batch::start(cmd).unwrap_or_else(|_| panic!("git starts"))
+}
+
+fn later(seconds: u64) -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(seconds)
+}
+
+#[test]
+fn a_git_that_ends_in_the_middle_is_an_error() {
+    use super::source::Want;
+    let e = env();
+    let repo = Repo::new(&e, "ends");
+    let blob = repo.blob(b"abc");
+    let want = || Want::Content { kind: "blob".into(), size: 3 };
+    let mut git = cat_file(&repo, &["--batch"]);
+    assert!(git.ask(&blob, want(), later(60)).is_ok());
+    // Its input closed, git ends; on Windows killing what was started may not
+    // end it.
+    drop(git.stdin.take());
+    git.child.wait().unwrap();
+    assert!(git.ask(&blob, want(), later(60)).is_err());
+}
+
+#[test]
+fn a_git_that_does_not_answer_is_ended_at_the_deadline() {
+    use super::source::Want;
+    let e = env();
+    let repo = Repo::new(&e, "silent");
+    let blob = repo.blob(b"abc");
+    super::source::probe::take(&repo.path);
+    // With --buffer git holds its answers back until its input ends.
+    let mut git = cat_file(&repo, &["--batch-check", "--buffer"]).counted(&repo.path);
+    let start = std::time::Instant::now();
+    let error = git.ask(&blob, Want::Info, later(1)).unwrap_err();
+    assert!(error.message().contains("took too long"), "{}", error.message());
+    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    drop(git);
+    assert_eq!(super::source::probe::take(&repo.path).ended, 1);
+}
+
+/// git reads the first 40 characters of a longer commit id as a short id.
+#[tokio::test]
+async fn a_shortened_sha256_commit_id_is_not_a_commit() {
+    let e = env();
+    let path = e.dir.path().join("workspace").join("long");
+    std::fs::create_dir_all(&path).unwrap();
+    let made = Command::new("git").arg("-C").arg(&path).args(["init", "-q", "--object-format=sha256"]).output().unwrap();
+    assert!(
+        made.status.success(),
+        "this test needs a git that can create SHA-256 repositories: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let repo = Repo { path };
+    let commit = repo.commit(&[("skill/SKILL.md", &skill_md("long", "Steps.")), ("LICENSE", MIT)]);
+    assert_eq!(commit.len(), 64);
+    super::source::probe::take(&repo.path);
+    assert_eq!(
+        refused(&e, "long", &commit[..40], "skill").await,
+        "Pin an exact commit: that id is not a commit in this repository."
+    );
+    processes(&repo);
+    import_ok(&e, "long", &commit, "skill").await;
+}
+
+fn reader(repo: &Repo) -> super::source::Git {
+    super::source::Git::new(&repo.path, std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("{}", e.message()))
+}
+
+#[test]
+fn a_git_that_gave_a_wrong_answer_is_not_asked_again() {
+    use super::source::{Answer, Want};
+    let e = env();
+    let repo = Repo::new(&e, "failed");
+    let blob = repo.blob(b"abc");
+    let git = reader(&repo);
+    let ask = |size| git.ask(&git.content, "--batch", &blob, Want::Content { kind: "blob".into(), size });
+    // The wrong size: the answer's bytes are left unread.
+    assert!(ask(2).is_err());
+    assert!(matches!(ask(3), Ok(Answer::Content(b)) if b == b"abc"));
+}
+
+#[test]
+fn only_a_full_id_is_put_to_git() {
+    use super::source::Want;
+    let e = env();
+    let (repo, commit) = good_repo(&e, "full", "Steps.");
+    let git = reader(&repo);
+    for name in ["HEAD", &commit[..12], ""] {
+        assert!(git.ask(&git.check, "--batch-check", name, Want::Info).is_err(), "{name:?}");
+    }
+    assert!(git.check.lock().unwrap().is_none(), "git was started");
+}
+
+#[test]
+fn closing_its_input_ends_git() {
+    use super::source::Want;
+    let e = env();
+    let repo = Repo::new(&e, "closed");
+    let blob = repo.blob(b"abc");
+    super::source::probe::take(&repo.path);
+    let mut git = cat_file(&repo, &["--batch-check"]).counted(&repo.path);
+    assert!(git.ask(&blob, Want::Info, later(60)).is_ok());
+    drop(git);
+    let seen = super::source::probe::take(&repo.path);
+    assert_eq!((seen.ended, seen.by_itself), (1, 1), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_commit_or_folder_over_one_mebibyte_is_refused() {
+    let e = env();
+    let repo = Repo::new(&e, "large");
+    let md = repo.blob(skill_md("large", "Steps.").as_bytes());
+    let skill = mktree(&repo, &[("100644", "blob", &md, "SKILL.md".into())]);
+    let root = mktree(&repo, &[("040000", "tree", &skill, "s".into())]);
+    let message = "a line of a long message\n".repeat(50_000);
+    let commit = git_in(&repo.path, &["commit-tree", &root, "-F", "-"], message.as_bytes());
+    assert_eq!(refused(&e, "large", &commit, "s").await, "The commit is larger than 1 MiB.");
+
+    let entries: Vec<_> = (0..6000).map(|i| ("100644", "blob", md.as_str(), format!("{i:0>180}"))).collect();
+    let root = mktree(&repo, &[("040000", "tree", &mktree(&repo, &entries), "s".into())]);
+    let commit = commit_of(&repo, &root);
+    assert_eq!(refused(&e, "large", &commit, "s").await, "A folder in this commit is larger than 1 MiB.");
+    assert_eq!(stored_versions(&e).await, 0);
+}
+
 fn loose_object(repo: &Repo, oid: &str) -> PathBuf {
     repo.path.join(".git/objects").join(&oid[..2]).join(&oid[2..])
 }
