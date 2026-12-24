@@ -270,13 +270,23 @@ fn settle_check(wt_path: &Path, admin: &Path, id: &str) -> Result<()> {
         // a single one without it.
         let record = format!("/worktrees/{id}");
         let mut named = None;
+        let mut own_git_folder = None;
         for p in &asides {
+            if std::fs::symlink_metadata(p.join(".git")).is_ok_and(|m| m.is_dir()) {
+                own_git_folder = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                continue;
+            }
             // Read as every git control file is: never through a network path.
             let text = read_git_file(&p.join(".git")).map_err(|e| anyhow!("{e}. Nothing was removed."))?;
             if text.is_some_and(|t| t.trim_end().ends_with(&record)) {
                 named = Some(p);
                 break;
             }
+        }
+        if let (None, Some(name)) = (named, own_git_folder) {
+            return Err(anyhow!(
+                "The folder .harness-worktrees/{name} has a `.git` folder where a worktree has a `.git` file. Nothing was removed. If it is your worktree, move that `.git` folder somewhere else (it may hold commits) and rename the folder to .harness-worktrees/{id}; if it is not, move it out of .harness-worktrees. Then try again."
+            ));
         }
         let aside = named.or_else(|| asides.first().filter(|_| ours && asides.len() == 1));
         match aside {
@@ -650,48 +660,161 @@ fn check_alternates(objects: &Path, own: &[&Path], depth: usize) -> std::result:
     Ok(())
 }
 
+/// A file system that has no id for a folder answers with zero (on Unix, and on
+/// Windows where it also means "not supported") or with all ones, in 64 or 128
+/// bits. None of these says which folder it is.
+fn usable_id(volume: u64, id: u128) -> Option<(u64, u128)> {
+    (id != 0 && id != u128::from(u64::MAX) && id != u128::MAX).then_some((volume, id))
+}
+
+/// Which folder a path leads to: its volume and file id, not its text.
+/// `None` when the file system does not tell.
+#[cfg(windows)]
+fn folder_id(path: &Path) -> Option<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+    extern "system" {
+        fn GetFileInformationByHandleEx(h: *mut std::ffi::c_void, class: i32, info: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
+    let mut info = FileIdInfo::default();
+    let size = std::mem::size_of::<FileIdInfo>() as u32;
+    // SAFETY: the handle is open and `info` has the size that is passed.
+    if unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FILE_ID_INFO_CLASS, (&mut info as *mut FileIdInfo).cast(), size) } == 0 {
+        return None;
+    }
+    usable_id(info.volume, u128::from_le_bytes(info.id))
+}
+
+#[cfg(unix)]
+fn folder_id(path: &Path) -> Option<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    usable_id(m.dev(), m.ino() as u128)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EntryKind {
+    /// Junctions count as links.
+    Link,
+    Folder,
+    Other,
+}
+
+type Listing = std::rc::Rc<Vec<(std::ffi::OsString, EntryKind)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Every folder the checks on this thread have read.
+    static FOLDERS_READ: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The folders one command's checks have read. Each is read once; nothing is
+/// kept for the next command.
+#[derive(Default)]
+struct Folders {
+    by_path: std::collections::HashMap<PathBuf, Listing>,
+    /// The listing of each folder id, and the folder it was read from.
+    by_id: std::collections::HashMap<(u64, u128), (PathBuf, Listing)>,
+    /// Folders that links lead to, already looked through for the repository
+    /// being checked.
+    looked_through: std::collections::HashSet<PathBuf>,
+}
+
+impl Folders {
+    /// The entries of `dir`; a folder that is not there has none.
+    fn list(&mut self, dir: &Path) -> std::result::Result<Listing, String> {
+        if let Some(listing) = self.by_path.get(dir) {
+            return Ok(listing.clone());
+        }
+        let id = folder_id(dir);
+        if let Some((read, listing)) = id.and_then(|id| self.by_id.get(&id)) {
+            // Some mapped drives and FUSE file systems may repeat an id, so
+            // the two paths must also lead to the same place.
+            if local_canonical(read).is_ok_and(|read| local_canonical(dir) == Ok(read)) {
+                let listing = listing.clone();
+                self.by_path.insert(dir.to_path_buf(), listing.clone());
+                return Ok(listing);
+            }
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Listing::default()),
+            Err(_) => return Err(UNREADABLE.into()),
+        };
+        #[cfg(test)]
+        FOLDERS_READ.with(|read| read.borrow_mut().push(dir.to_path_buf()));
+        let mut listing = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|_| UNREADABLE.to_string())?;
+            let kind = entry.file_type().map_err(|_| UNREADABLE.to_string())?;
+            let kind = if kind.is_symlink() {
+                EntryKind::Link
+            } else if kind.is_dir() {
+                EntryKind::Folder
+            } else {
+                EntryKind::Other
+            };
+            listing.push((entry.file_name(), kind));
+        }
+        let listing = Listing::new(listing);
+        self.by_path.insert(dir.to_path_buf(), listing.clone());
+        if let Some(id) = id {
+            self.by_id.entry(id).or_insert_with(|| (dir.to_path_buf(), listing.clone()));
+        }
+        Ok(listing)
+    }
+}
+
+const TOO_DEEP: &str = "the repository's git folder is nested too deep";
+
 /// A link directly in `dir` must lead into one of the repository's own git
-/// folders `own`. With `git_folder`, `hooks` is left alone: no hook is run.
-fn check_links(dir: &Path, own: &[&Path], git_folder: bool) -> std::result::Result<(), String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(UNREADABLE.into()),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|_| UNREADABLE.to_string())?;
-        // Junctions count as links.
-        if (git_folder && entry.file_name() == "hooks") || !entry.file_type().map_err(|_| UNREADABLE.to_string())?.is_symlink() {
+/// folders `own`, and a folder it leads to is looked through for the same.
+/// With `git_folder`, `hooks` is left alone: no hook is run. `depth` counts
+/// the folders and links gone through.
+fn check_links(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: bool, depth: usize) -> std::result::Result<(), String> {
+    for (name, kind) in folders.list(dir)?.iter() {
+        if (git_folder && name == "hooks") || *kind != EntryKind::Link {
             continue;
         }
-        let target = local_path(&entry.path())?;
+        let target = local_path(&dir.join(name))?;
         // A target that does not exist is judged by its path.
         let target = local_canonical(&target).unwrap_or(target);
         if !own.iter().any(|o| target.starts_with(o)) {
             return Err(LINKED_OUT.into());
+        }
+        // Each once, so links that lead in a circle end.
+        if target.is_dir() && folders.looked_through.insert(target.clone()) {
+            let git_folder = own.contains(&target.as_path());
+            check_links_below(folders, &target, own, git_folder, depth + 1)?;
         }
     }
     Ok(())
 }
 
 /// `check_links` for `dir` and every folder under it.
-fn check_links_below(dir: &Path, own: &[&Path], depth: usize) -> std::result::Result<(), String> {
-    check_links(dir, own, false)?;
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
+fn check_links_below(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: bool, depth: usize) -> std::result::Result<(), String> {
+    if depth > 32 {
+        return Err(TOO_DEEP.into());
+    }
+    check_links(folders, dir, own, git_folder, depth)?;
+    for (name, kind) in folders.list(dir)?.iter() {
         // Real folders only; links were judged above.
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if depth >= 32 {
-                return Err("the repository's refs are nested too deep".into());
-            }
-            check_links_below(&entry.path(), own, depth + 1)?;
+        if *kind == EntryKind::Folder && !(git_folder && name == "hooks") {
+            check_links_below(folders, &dir.join(name), own, false, depth + 1)?;
         }
     }
     Ok(())
 }
-
 /// What `check_repository` settled, then fixed for every git command.
 struct Checked {
     top: PathBuf,
@@ -701,7 +824,7 @@ struct Checked {
 }
 
 /// Checks made before git is started in a repository.
-fn check_repository(at: &GitAt) -> std::result::Result<Option<Checked>, String> {
+fn check_repository(at: &GitAt, folders: &mut Folders) -> std::result::Result<Option<Checked>, String> {
     let Some((top, git_dir)) = discover(at)? else {
         return Ok(None);
     };
@@ -718,25 +841,30 @@ fn check_repository(at: &GitAt) -> std::result::Result<Option<Checked>, String> 
     // Links inside the git folders that git would follow.
     let own_git = local_canonical(&git_dir)?;
     let own: [&Path; 2] = [&own_git, &common];
+    // What may be linked to differs between repositories.
+    folders.looked_through.clear();
     for dir in [own_git.clone(), common.clone()] {
-        check_links(&dir, &own, true)?;
+        check_links(folders, &dir, &own, true, 0)?;
     }
     // And one level further down, where git also reads.
     for name in ["objects", "objects/pack", "objects/info", "info"] {
-        check_links(&common.join(name), &own, false)?;
+        check_links(folders, &common.join(name), &own, false, 0)?;
     }
     for dir in [&own_git, &common] {
-        check_links_below(&dir.join("refs"), &own, 0)?;
+        check_links_below(folders, &dir.join("refs"), &own, false, 0)?;
+        check_links(folders, &dir.join("logs"), &own, false, 0)?;
+        check_links_below(folders, &dir.join("logs/refs"), &own, false, 0)?;
     }
     // git looks at every registered worktree (`worktree list`, `prune`).
     let registered = local_path(&common.join("worktrees"))?;
-    for entry in std::fs::read_dir(registered).into_iter().flatten().flatten() {
-        if let Some(text) = read_git_file(&entry.path().join("gitdir"))? {
+    for (name, _) in folders.list(&registered)?.iter() {
+        let record = registered.join(name);
+        if let Some(text) = read_git_file(&record.join("gitdir"))? {
             let target = text.trim_end_matches(['\n', '\r']);
             if is_network_path(target) {
                 return Err(NETWORK_PATH.into());
             }
-            local_path(&entry.path().join(target))?;
+            local_path(&record.join(target))?;
         }
     }
     let objects = local_path(&common.join("objects"))?;
@@ -911,7 +1039,7 @@ fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
 
 #[cfg(test)]
 fn repo_filter_drivers_at(at: &GitAt) -> std::result::Result<Vec<String>, String> {
-    let checked = check_repository(at)?;
+    let checked = check_repository(at, &mut Folders::default())?;
     read_filter_drivers(at, checked.as_ref(), &global_carryover().safe_directories, &hardened_git_env())
 }
 
@@ -1003,8 +1131,9 @@ fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
     read_env.extend_from_slice(extra_env);
     let mut filters = Vec::new();
     let mut of_run = None;
+    let mut folders = Folders::default();
     for d in ctx {
-        let checked = check_repository(d).map_err(not_run)?;
+        let checked = check_repository(d, &mut folders).map_err(not_run)?;
         filters.extend(read_filter_drivers(d, checked.as_ref(), safe, &read_env).map_err(not_run)?);
         if std::ptr::eq(*d, run) {
             of_run = Some(checked);
@@ -1012,7 +1141,7 @@ fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
     }
     let checked = match of_run {
         Some(checked) => checked,
-        None => check_repository(run).map_err(not_run)?,
+        None => check_repository(run, &mut folders).map_err(not_run)?,
     };
     filters.sort();
     filters.dedup();
@@ -1055,6 +1184,12 @@ pub(crate) fn hardened_git(at: &GitAt) -> Result<Command> {
     hardened_git_ctx(at, &[at]).map(|(c, _)| c)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once before `create_worktree` waits for the repository lock.
+    static BEFORE_REPO_LOCK: BeforeBranchDelete = BeforeBranchDelete::default();
+}
+
 /// Create an isolated git worktree on branch `harness/<task_id>` (T3 Code & Orca pattern).
 pub fn create_worktree(
     repo_path: &Path,
@@ -1064,11 +1199,19 @@ pub fn create_worktree(
     let safe_id = sanitize_task_id(task_id)?;
     let root = worktrees_root(repo_path);
     refuse_network(&root)?;
-    // Checked before anything is created, so a refusal leaves no folder.
+    let lock = repo_lock(repo_path);
+    #[cfg(test)]
+    if let Some(run) = BEFORE_REPO_LOCK.with(|w| w.borrow_mut().take()) {
+        run()
+    }
+    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // Checked once the lock is held, and before anything is created, so a
+    // refusal leaves no folder.
     let repo_at = GitAt::repo(repo_path);
     let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
-    let lock = repo_lock(repo_path);
-    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if discover(&repo_at).map_err(|e| anyhow!("Not run: {e}."))?.is_none() {
+        return Err(anyhow!("This folder is not a git repository, so no worktree was made. Run `git init` in it first."));
+    }
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
     let wt_path = root.join(&safe_id);
     settle_check(&wt_path, &repo_path.join(".git").join("worktrees").join(&safe_id), &safe_id)?;
@@ -1085,8 +1228,8 @@ pub fn create_worktree(
 
     let branch = format!("harness/{}", safe_id);
     let base = base_ref.unwrap_or("HEAD");
-    let left = hardened_git(&repo_at)?.args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).output();
-    if left.is_ok_and(|o| o.status.success()) {
+    let left = branch_commit(&repo_at, &branch).map_err(|e| anyhow!("{}. Nothing was created.", e.to_string().trim_end_matches('.')))?;
+    if left.is_some() {
         return Err(anyhow!(
             "The branch {branch} of an earlier worktree is still there. Keep any work on it that you need, then run `git branch -D {branch}` in the repository, or use another name. Nothing was created."
         ));
@@ -1388,14 +1531,34 @@ impl std::error::Error for UncommittedChanges {}
 #[derive(Debug, Clone)]
 pub struct KeptBranch {
     pub branch: String,
+    why: Kept,
+}
+
+#[derive(Debug, Clone)]
+enum Kept {
+    NotDeleted,
+    NotChecked,
+    Changed,
+    InUse,
+    /// Deleted, then written back: `in_use` is false when whether a worktree
+    /// uses it could not be told.
+    WrittenBack { in_use: bool },
+    /// Deleted, and writing it back could not be confirmed: the commit it had.
+    NotRestored(String),
 }
 
 impl KeptBranch {
     pub fn note(&self) -> String {
-        format!(
-            "The branch {b} could not be deleted and is still there. To delete it, run `git branch -D {b}` in the repository.",
-            b = self.branch
-        )
+        let b = &self.branch;
+        match &self.why {
+            Kept::NotDeleted => format!("The branch {b} could not be deleted and is still there. To delete it, run `git branch -D {b}` in the repository."),
+            Kept::NotChecked => format!("The branch {b} could not be checked, so it was not deleted. Look at it in the repository before you delete it."),
+            Kept::Changed => format!("The branch {b} changed while it was being removed, so it was kept. Look at its commits before you delete it."),
+            Kept::InUse => format!("The branch {b} is in use by a worktree, so it was kept."),
+            Kept::WrittenBack { in_use: true } => format!("The branch {b} is in use by a worktree, so it was kept. Its earlier history (reflog) is gone."),
+            Kept::WrittenBack { in_use: false } => format!("The branch {b} could not be checked, so it was kept. Its earlier history (reflog) is gone."),
+            Kept::NotRestored(commit) => format!("The branch {b} may be in use by a worktree. It was deleted, and writing it back could not be confirmed. If it is missing, run `git branch {b} {commit}` in the repository."),
+        }
     }
 }
 
@@ -1412,28 +1575,129 @@ impl std::fmt::Display for FailedCreate {
     }
 }
 
-/// The commit a local branch points at; `None` when there is no such branch
-/// or it could not be read.
-fn branch_commit(repo_at: &GitAt, branch: &str) -> Option<String> {
-    let out = hardened_git(repo_at).ok()?.args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", branch)]).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+/// The commit a local branch points at; `Ok(None)` only when git says there
+/// is no such branch.
+fn branch_commit(repo_at: &GitAt, branch: &str) -> Result<Option<String>> {
+    let out = hardened_git(repo_at)?
+        .args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .output()
+        .context("failed to execute git rev-parse")?;
+    if out.status.success() {
+        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    } else if out.status.code() == Some(1) && out.stderr.is_empty() {
+        Ok(None)
+    } else {
+        // git's own message can hold full paths.
+        Err(anyhow!("git could not look up the branch {branch}"))
+    }
+}
+
+/// Whether a worktree has `branch` checked out, or is rebasing or bisecting it.
+/// Letter case is ignored, so that more is kept rather than less.
+fn branch_in_use(repo_at: &GitAt, branch: &str) -> Result<bool> {
+    let full = format!("refs/heads/{branch}").to_lowercase();
+    let short = branch.to_lowercase();
+    let out = hardened_git(repo_at)?.args(["worktree", "list", "--porcelain"]).output().context("failed to execute git worktree list")?;
+    if !out.status.success() {
+        return Err(anyhow!("git could not list the worktrees"));
+    }
+    if String::from_utf8_lossy(&out.stdout).lines().any(|l| l.strip_prefix("branch ").is_some_and(|b| b.to_lowercase() == full)) {
+        return Ok(true);
+    }
+    // While it rebases or bisects, git lists a worktree as detached.
+    let common = check_repository(repo_at, &mut Folders::default())
+        .map_err(|e| anyhow!(e))?
+        .and_then(|c| c.common)
+        .ok_or_else(|| anyhow!("the repository's git folder was not found"))?;
+    let mut git_dirs = vec![common.clone()];
+    git_dirs.extend(Folders::default().list(&common.join("worktrees")).map_err(|e| anyhow!(e))?.iter().map(|(name, _)| common.join("worktrees").join(name)));
+    for dir in git_dirs {
+        for state in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs", "BISECT_START"] {
+            let text = read_git_file(&dir.join(state)).map_err(|e| anyhow!(e))?.unwrap_or_default();
+            // BISECT_START holds the short name.
+            if text.lines().map(str::to_lowercase).any(|l| l == full || (state == "BISECT_START" && l == short)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+type BeforeBranchDelete = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run once between looking up a branch and deleting it.
+    static BEFORE_BRANCH_DELETE: BeforeBranchDelete = BeforeBranchDelete::default();
+    /// Run once before a deleted branch is written back.
+    static BEFORE_BRANCH_RESTORE: BeforeBranchDelete = BeforeBranchDelete::default();
 }
 
 /// Delete `branch`; without `force` only if its commits are in HEAD, and it
-/// is otherwise kept on purpose. Returned when it should be gone and is not:
-/// git's exit code does not tell (a settings file it cannot write only warns).
+/// is otherwise kept on purpose. Returned when it is still there, or may be,
+/// and was meant to go.
 fn delete_branch(repo_at: &GitAt, branch: &str, force: bool) -> Option<KeptBranch> {
-    let commit = branch_commit(repo_at, branch)?;
-    let merged = || {
-        hardened_git(repo_at).ok().and_then(|mut c| c.args(["merge-base", "--is-ancestor", &commit, "HEAD"]).output().ok()).is_some_and(|o| o.status.success())
+    let kept = |why| Some(KeptBranch { branch: branch.to_string(), why });
+    let commit = match branch_commit(repo_at, branch) {
+        Ok(Some(commit)) => commit,
+        Ok(None) => return None,
+        Err(_) => return kept(Kept::NotChecked),
     };
-    if !force && !merged() {
-        return None;
+    if !force {
+        let merged = hardened_git(repo_at).ok().and_then(|mut c| c.args(["merge-base", "--is-ancestor", &commit, "HEAD"]).output().ok());
+        match merged.and_then(|o| o.status.code()) {
+            Some(0) => {}
+            Some(1) => return None,
+            _ => return kept(Kept::NotChecked),
+        }
     }
+    // `update-ref` does not look at this, unlike `git branch -D`.
+    match branch_in_use(repo_at, branch) {
+        Ok(false) => {}
+        Ok(true) => return kept(Kept::InUse),
+        Err(_) => return kept(Kept::NotChecked),
+    }
+    #[cfg(test)]
+    if let Some(run) = BEFORE_BRANCH_DELETE.with(|w| w.borrow_mut().take()) {
+        run()
+    }
+    // Only while it still points at the commit that was checked, and never
+    // through a symbolic ref to another branch.
     if let Ok(mut c) = hardened_git(repo_at) {
-        let _ = c.args(["branch", "-D", branch]).output();
+        let _ = c.args(["update-ref", "--no-deref", "-d", &format!("refs/heads/{branch}"), &commit]).output();
     }
-    branch_commit(repo_at, branch).map(|_| KeptBranch { branch: branch.to_string() })
+    match branch_commit(repo_at, branch) {
+        Ok(None) => {}
+        Ok(Some(now)) if now != commit => return kept(Kept::Changed),
+        Ok(Some(_)) => return kept(Kept::NotDeleted),
+        Err(_) => return kept(Kept::NotChecked),
+    }
+    // A worktree may have taken the branch up since it was checked.
+    let used = branch_in_use(repo_at, branch);
+    if !matches!(used, Ok(false)) {
+        #[cfg(test)]
+        if let Some(run) = BEFORE_BRANCH_RESTORE.with(|w| w.borrow_mut().take()) {
+            run()
+        }
+        // Only if there is still no branch of this name.
+        let wrote = hardened_git(repo_at)
+            .ok()
+            .and_then(|mut c| c.args(["update-ref", &format!("refs/heads/{branch}"), &commit, ""]).output().ok())
+            .is_some_and(|o| o.status.success());
+        return match (branch_commit(repo_at, branch), wrote) {
+            (Ok(Some(_)), true) => kept(Kept::WrittenBack { in_use: used.is_ok() }),
+            // Someone else made it again.
+            (Ok(Some(_)), false) => kept(Kept::Changed),
+            _ => kept(Kept::NotRestored(commit)),
+        };
+    }
+    // Its settings go too, as with `git branch -D`. git says so when there are
+    // none; settings it cannot write stay.
+    if let Ok(mut c) = hardened_git(repo_at) {
+        let _ = c.args(["config", "--remove-section", &format!("branch.{branch}")]).output();
+    }
+    None
 }
 
 /// Whether git's record `admin` is that of the worktree `id` in

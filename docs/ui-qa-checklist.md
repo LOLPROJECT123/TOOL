@@ -1,7 +1,7 @@
 # UI & Screenshot QA Checklist
 
 Release verification checklist for the **Desktop** and **Mobile** web layouts.
-Baseline: `main` (`f08fa6a`).
+Baseline: `main` (`7845d78`).
 
 Items marked **Once merged** or **Once wired** track pending PRs or unmounted components and are not expected to be active on `main` yet.
 
@@ -141,7 +141,7 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 - [ ] Phone mic recording isn't built yet; UI states this honestly rather than faking a recording state.
 - [ ] Error and denied/unavailable states use plain language.
 
-### 10. Code (`code`, PR #165)
+### 10. Code (`code`)
 - [ ] **Code** tile opens from the **More** tile grid (`web/src/mobile/code/entry.tsx`, `place = 'tile'`).
 - [ ] Three segmented views (**Worktrees**, **Changes**, **Reviews**) wrap cleanly at `320 px` / `390 px` and `200%` text zoom with no horizontal page scroll.
 - [ ] **Worktrees:** managed worktrees (directly under `<mainPath>/.harness-worktrees/<task_id>`) show **View diff** and **Delete**; agent-leased `agent-` copies hide **Delete**.
@@ -150,6 +150,31 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 - [ ] **Create & Delete sheets:** validates task id (`<= 64` chars) and base branch ref; delete warns about uncommitted changes and shows **Force delete** only when dirty, uncounted, or git reports modified/untracked files (never for locked worktrees).
 - [ ] Sticky banner (`.m-code-banner`) scrolls into view on worktree create/delete results; refresh failures keep the last loaded list visible.
 - [ ] **Changes** (OpenSpec) and **Reviews** (PR feedback + Checkpoints) handle empty, error, and 403 refusal states in plain language; PR feedback shows the untrusted-content notice.
+
+### 11. Scheduled (`scheduled`)
+- [ ] **Scheduled** tile opens from the **More** tile grid (`web/src/mobile/scheduled/entry.tsx`, `place = 'tile'`).
+- [ ] Top notice explicitly reads: `"TOOL can't run tasks yet. You can write them down here, but nothing starts by itself."` — verify no text anywhere on the screen suggests a task will start or run automatically.
+- [ ] Create, pause, edit, and view run history for saved task entries; empty, loading, error, and 403 refusal states render in plain language.
+- [ ] Form validation handles one-time, recurring (hourly / daily / weekly / 5-part cron), and event triggers cleanly without horizontal scroll at `320 px` or `200%` text zoom.
+
+### 12. Composer Usage Meter (`web/src/components/usage-meter`)
+- [ ] Mounted in the phone layout composer (`web/src/mobile/home/Composer.tsx`, rendering `UsageMeterStrip` above the message box).
+- [ ] Displays compact context ring and pills; opens the details sheet (`mode='sheet'` on mobile, `mode='popover'` at `>= 768px`).
+- [ ] Unknown or unreadable values stay unknown (never `0`), transient refresh errors preserve the last successful answer with a `"stale"` indicator, and `403` hides the meter cleanly.
+- [ ] Does not fire requests when sending starts; refreshes when a reply finishes or when returning to a visible tab.
+- [ ] *Not wired yet:* the full desktop layout (`web/src/App.tsx`) still uses the existing `.context-meter` bar and does not mount `UsageMeterStrip` yet.
+
+### 13. Context Tuck Chip (`web/src/components/ContextTuckChip.tsx`)
+- [ ] Rendered inline in desktop (`web/src/App.tsx`) and mobile (`web/src/mobile/home/Messages.tsx`) chat threads when earlier messages are tucked away by `/compact` or automatic compaction.
+- [ ] **Show them** / **Hide them** opens stored originals after hash verification (showing `✓ verified` or `not verified`); **Put back** restores the snapshot without mutating data on error.
+- [ ] Displays message range, before/after token counts, bytes kept on this computer, and the **Short version** summary note.
+- [ ] *Backend only for settings:* automatic compaction routes live on the gateway (see [auto-compact.md](auto-compact.md)), while dedicated auto-compact settings controls are not wired into the UI yet.
+
+### 14. Core Desktop Shared Panels (`web/src/App.tsx`)
+- [ ] `ModelPicker`: opens beside the model list, reflects pin/availability state, and enforces owner/privacy checks.
+- [ ] `ChatQueue`: `/queue` shows the waiting-messages panel (including when empty), supporting edit, reorder, remove, **Continue** when paused, and **Send again** for unsure items.
+- [ ] `ContextPanel`: opens for the active session without stale data after switching chats.
+- [ ] `TracePanel`: opens for the active session and updates cleanly when switching chats.
 
 ---
 
@@ -165,7 +190,7 @@ These components exist on `main`, but nothing mounts them in `web/src/App.tsx`, 
 
 ### Desktop/Mobile Parity Hub (`src/components/desktop-parity`, PR #173)
 - [ ] Auto-discovers mobile `entry.tsx` modules filtered by `DESKTOP_ALLOWED_IDS` (`temp-chat`, `images`, `library`, `artifacts`, `scheduled`, `plugins`); non-allowlisted screens (`agent`, `code`, `os-integration`, `voice`, `settings`, `projects`) stay excluded.
-- [ ] Missing canonical slots (e.g., `scheduled`) remain honestly marked `"Not in build"` / `"Not included in this build yet."`.
+- [ ] Any missing canonical slot remains honestly marked `"Not in build"` / `"Not included in this build yet."` (all six allowlisted screens, including `scheduled`, are now on `main`).
 - [ ] Filter box, availability summary (`X of Y screens available`), mobile drawer toggle (`Screens`), arrow-key / `Home` / `End` focus navigation (Enter/Space activates), `Recent` items panel (Escape/outside-click close + retry), and per-screen error boundary work as expected.
 
 ### Web/Mobile A11y & i18n (`src/i18n`, PR #174)
@@ -184,12 +209,7 @@ These components exist on `main`, but nothing mounts them in `web/src/App.tsx`, 
 
 ## Pending PRs — Once merged
 
-These rows are placeholders for PRs not yet merged on `main` (`f08fa6a`). Run them after each PR lands.
-
-| PR | Feature / Screen | Status | QA Check (Once merged) |
-| --- | --- | --- | --- |
-| #158 | Scheduled tasks | Once merged | [ ] Create, pause, edit, and run-history states on desktop + mobile; empty & error states. |
-| #161 | Meter UI (composer) | Once merged | [ ] Usage/context meter displays honestly beside composer; unknown stays unknown (never `0`). |
+None pending at `7845d78`. All previously tracked screen PRs are merged on `main` (see **Per-screen verification** above; unmounted components remain under **Once wired**).
 
 ---
 

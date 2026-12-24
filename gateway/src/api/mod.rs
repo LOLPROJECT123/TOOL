@@ -185,6 +185,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        // Automatic compaction (#145): owner only.
+        .merge(crate::autocompact::routes())
         // Provider balances (#145): owner only, off until turned on.
         .merge(crate::balances::routes())
         // Phase 2: Auto-router, Cross-provider teams
@@ -1019,12 +1021,83 @@ pub(crate) struct SendMessageReq {
     pub(crate) queued: Option<crate::chat_queue::Queued>,
 }
 
+/// Ends a streamed run whose task panics, so that the chat does not stay
+/// "working".
+pub(crate) struct EndOnPanic {
+    pub(crate) hub: RunHub,
+    pub(crate) db: crate::db::Database,
+    pub(crate) session_id: String,
+    pub(crate) epoch: String,
+}
+
+impl Drop for EndOnPanic {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // Only this run: a newer one of the chat is left as it is.
+        let mine = self.hub.snapshot(&self.session_id);
+        if mine.is_some_and(|r| r.epoch == self.epoch && r.state == RunState::Working) {
+            // The database may be what panicked. A second panic here would
+            // end the gateway, so it is caught.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.db.update_session_status(&self.session_id, "error")
+            }));
+            let data = serde_json::json!({ "error": "Something went wrong while writing the reply." });
+            self.hub.finish(&self.session_id, &self.epoch, RunState::Failed, "error", data);
+        }
+    }
+}
+
+/// Chats whose next streamed send panics at the named step.
+#[cfg(test)]
+pub(crate) static PANIC_AT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn panic_at(session_id: &str, step: &'static str) {
+    if PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()).remove(&(session_id.to_string(), step)) {
+        panic!("a test's panic: {step}");
+    }
+}
+
+/// The answer of a send that runs in its own task, so that a client that
+/// leaves does not lose the message.
+async fn own_task(task: tokio::task::JoinHandle<axum::response::Response>) -> axum::response::Response {
+    task.await.unwrap_or_else(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "Something went wrong while handling the message. Look at the chat before sending it again."
+            })),
+        )
+            .into_response()
+    })
+}
+
 async fn send_message(
     State(state): State<AppState>,
     principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
+    own_task(tokio::spawn(async move {
+        let gate = crate::chat_queue::lock(&state, &session_id).await;
+        answer_message(state, principal, session_id, req, gate).await
+    }))
+    .await
+}
+
+/// One chat turn without streaming. `gate`, the chat's lock, is held until the
+/// reply is being written, so that Stop does not wait for the whole reply.
+async fn answer_message(
+    state: AppState,
+    principal: crate::principal::Principal,
+    session_id: String,
+    req: SendMessageReq,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+) -> axum::response::Response {
+    let stops = crate::chat_queue::stops(&state, &session_id);
     let session = match state.db.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Session not found" }))).into_response(),
@@ -1047,6 +1120,17 @@ async fn send_message(
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
         return refusal;
     }
+    // Automatic compaction (#145): a local engine may be asked for its window.
+    // Waited for here, before anything is reserved or stored.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    // Read after the wait.
+    let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
     if state.agents.runs.is_working(&session_id) {
         return (
             StatusCode::CONFLICT,
@@ -1072,23 +1156,30 @@ async fn send_message(
     };
 
     let _ = state.db.update_session_status(&session_id, "running");
+    if crate::chat_queue::hold_back(&state, &session_id, stops) {
+        let _ = state.db.update_session_status(&session_id, "cancelled");
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "Stopped before anything was sent to the model.",
+                "status": "cancelled",
+                "user_event": user_event
+            })),
+        )
+            .into_response();
+    }
 
     // 2. Compile context & auto-compact using small-window profile when ctx <= 32k
     // Only when the client stated its window or the provider is local: the 16384 fallback is a
     // guess and must not truncate ordinary cloud chats.
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
-    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
+    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
-        match crate::runtime::compile_context_for_replay(
-            &state.db,
-            &session_id,
-            context_limit,
-            compaction_ratio,
-            false,
-        ) {
+        match auto.compile(&state.db, &session_id, context_limit) {
             Ok(v) => v,
             Err(e) => {
                 trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
@@ -1097,6 +1188,7 @@ async fn send_message(
             }
         };
     trace.prepared(compaction.is_some());
+    let auto_notice = auto.notice(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
@@ -1221,13 +1313,16 @@ async fn send_message(
             }
         }
     }));
+    // The reply is being written: Stop and the next message need not wait.
+    drop(gate);
 
     match handle.await {
         Ok(Ok((assistant_event, metrics))) => Json(serde_json::json!({
             "user_event": user_event,
             "assistant_event": assistant_event,
             "metrics": metrics,
-            "compaction": compaction
+            "compaction": compaction,
+            "auto_compaction_notice": auto_notice
         }))
         .into_response(),
         Ok(Err(e)) => match e.downcast_ref::<Declined>() {
@@ -1238,7 +1333,10 @@ async fn send_message(
                 .into_response(),
             None => (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string(), "user_event": user_event })),
+                Json(serde_json::json!({
+                    "error": crate::autocompact::explain_too_long(e.to_string()),
+                    "user_event": user_event
+                })),
             )
                 .into_response(),
         },
@@ -1552,7 +1650,13 @@ async fn send_message_stream(
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
-    stream_message(state, principal, session_id, req).await
+    // The queue holds the chat's lock when it calls `stream_message`; a typed
+    // message takes it here.
+    own_task(tokio::spawn(async move {
+        let _gate = crate::chat_queue::lock(&state, &session_id).await;
+        stream_message(state, principal, session_id, req).await
+    }))
+    .await
 }
 
 /// One streamed chat turn. A typed message and a queued one (#110) both go
@@ -1563,6 +1667,7 @@ pub(crate) async fn stream_message(
     session_id: String,
     req: SendMessageReq,
 ) -> axum::response::Response {
+    let stops = crate::chat_queue::stops(&state, &session_id);
     let session = match state.db.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -1597,6 +1702,18 @@ pub(crate) async fn stream_message(
         return refusal;
     }
 
+    // Automatic compaction (#145): a local engine may be asked for its window.
+    // Waited for here, before anything is reserved or stored.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    // Read after the wait.
+    let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
+
     // One run per session: reserve before the user message is stored.
     let hub = state.agents.runs.clone();
     let epoch = match hub.begin(&session_id) {
@@ -1613,6 +1730,15 @@ pub(crate) async fn stream_message(
                 .into_response()
         }
     };
+    // From here on a panic ends the run; moved into the task that writes.
+    let writing = EndOnPanic {
+        hub: hub.clone(),
+        db: state.db.clone(),
+        session_id: session_id.clone(),
+        epoch: epoch.clone(),
+    };
+    #[cfg(test)]
+    panic_at(&session_id, "reserved");
 
     let user_event = match crate::chat_queue::user_event(
         &state.db,
@@ -1638,17 +1764,12 @@ pub(crate) async fn stream_message(
     // guess and must not truncate ordinary cloud chats.
     let sw_profile =
         crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
-    let compaction_ratio = sw_profile.as_ref().map_or(0.75, |p| p.compaction_threshold_ratio);
+    let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
+    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
-        match crate::runtime::compile_context_for_replay(
-            &state.db,
-            &session_id,
-            context_limit,
-            compaction_ratio,
-            false,
-        ) {
+        match auto.compile(&state.db, &session_id, context_limit) {
             Ok(v) => v,
             Err(e) => {
                 hub.abandon(&session_id, &epoch);
@@ -1662,6 +1783,7 @@ pub(crate) async fn stream_message(
             }
         };
     trace.prepared(compaction.is_some());
+    let auto_notice = auto.notice(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
     crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
     // Owner-approved reference notes (#35), before the small-window budget.
@@ -1738,6 +1860,7 @@ pub(crate) async fn stream_message(
                 .into_response()
         }
     };
+    let state_bg = state.clone();
     let db_bg = state.db.clone();
     let vault_bg = state.vault.clone();
     let sid_bg = session_id.clone();
@@ -1745,6 +1868,7 @@ pub(crate) async fn stream_message(
     let epoch_bg = epoch.clone();
 
     let handle = tokio::spawn(trace.clone().scope(async move {
+      let _writing = writing;
       let emit = |event: &str, data: serde_json::Value| hub_bg.publish(&sid_bg, &epoch_bg, event, data);
       // Producer body keeps its previous indentation so the diff stays reviewable.
       let produce = async {
@@ -1754,11 +1878,23 @@ pub(crate) async fn stream_message(
                 "session_id": sid_bg,
                 "user_event": user_event,
                 "compaction": compaction,
+                "auto_compaction_notice": auto_notice,
                 "provider": gen_req.provider,
                 "model": gen_req.model_id,
                 "privacy_class": gen_req.privacy_class,
             }),
         );
+
+        #[cfg(test)]
+        panic_at(&sid_bg, "writing");
+
+        // Stop pressed while the message was being prepared: nothing is sent.
+        if crate::chat_queue::hold_back(&state_bg, &sid_bg, stops) {
+            // Nothing was written yet, so there is nothing to keep.
+            hub_bg.cancel_keeping(&sid_bg, |_, _, _| true);
+            let _ = db_bg.update_session_status(&sid_bg, "cancelled");
+            return RunOutcome::Cancelled;
+        }
 
         if gen_req.privacy_class == "local_only"
             && crate::providers::is_third_party_api(&gen_req.provider)
@@ -2087,11 +2223,12 @@ pub(crate) async fn stream_message(
                         "assistant_event": assistant_ev.ok(),
                         "metrics": gen_resp.metrics,
                         "compaction": compaction,
+                        "auto_compaction_notice": auto_notice,
                     }),
                 );
             }
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
-            RunOutcome::Failed(msg) => fail_run("error", msg),
+            RunOutcome::Failed(msg) => fail_run("error", crate::autocompact::explain_too_long(msg)),
             // No reply is stored; the text already shown is not kept (#48).
             RunOutcome::Declined(d) => {
                 let _ = db_bg.record_usage(&d.usage_record(&sid_bg));

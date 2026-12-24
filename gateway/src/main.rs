@@ -1,6 +1,7 @@
 mod agents;
 mod auth;
 mod api;
+mod autocompact;
 mod balances;
 mod benchmark;
 mod blackboard;
@@ -114,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
     sandbox::init_sandbox_cleanup(&cfg.data_dir);
     // Copies of the device checker left by a gateway that was killed.
     sandbox::device_probe::remove_leftovers_in_background();
-    let db = Database::open(&cfg.db_path)?;
+    let db = Database::open(&cfg.db_path).map_err(|e| anyhow::anyhow!("TOOL didn't start: {e:#}"))?;
     // Chat runs live in memory (#55); a row still `running` is from a
     // gateway that stopped mid-reply.
     match db.fail_stale_running_sessions() {

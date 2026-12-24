@@ -15,6 +15,7 @@ const REPO_ROOT = path.resolve(WEB_DIR, '..');
 const ONBOARDING_DIR = path.join(SRC_DIR, 'components', 'onboarding');
 const DESKTOP_PARITY_DIR = path.join(SRC_DIR, 'components', 'desktop-parity');
 const QUOTE_SIDE_DIR = path.join(SRC_DIR, 'components', 'quote-side');
+const USAGE_METER_DIR = path.join(SRC_DIR, 'components', 'usage-meter');
 const I18N_DIR = path.join(SRC_DIR, 'i18n');
 const THEME_CSS_PATH = path.join(MOBILE_DIR, 'theme.css');
 const MANIFEST_PATH = path.join(REPO_ROOT, 'mobile-shell', 'manifest.json');
@@ -65,7 +66,7 @@ describe('mobile screen entry.tsx contract', () => {
   const entries = getEntryFiles();
 
   it('discovers all merged mobile screen entries', () => {
-    assert.ok(entries.length >= 11, `expected at least 11 entries, found ${entries.length}`);
+    assert.ok(entries.length >= 12, `expected at least 12 entries, found ${entries.length}`);
     const folders = entries.map((e) => e.folder);
     for (const expected of [
       'agent',
@@ -76,6 +77,7 @@ describe('mobile screen entry.tsx contract', () => {
       'os',
       'plugins',
       'projects',
+      'scheduled',
       'settings',
       'temp',
       'voice',
@@ -153,12 +155,13 @@ describe('mobile screen entry.tsx contract', () => {
   });
 });
 
-describe('mobile, onboarding, desktop-parity, quote-side, and i18n UI security checks', () => {
+describe('mobile, onboarding, desktop-parity, quote-side, usage-meter, and i18n UI security checks', () => {
   const scannedDirs = [
     ['mobile', MOBILE_DIR],
     ['onboarding', ONBOARDING_DIR],
     ['desktop-parity', DESKTOP_PARITY_DIR],
     ['quote-side', QUOTE_SIDE_DIR],
+    ['usage-meter', USAGE_METER_DIR],
     ['i18n', I18N_DIR],
   ];
   const filesByDir = scannedDirs.map(([name, dir]) => ({
