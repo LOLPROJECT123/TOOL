@@ -15,13 +15,36 @@ export interface Reply {
   provider: string;
   model: string;
   residency: string;
-  input_tokens: number;
-  output_tokens: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
   tokens_reported: boolean;
-  response_ms: number;
-  cost_usd: number;
+  response_ms: number | null;
+  cost_usd: number | null;
   cost_source: string;
   usage_recorded: boolean;
+}
+
+/** A figure the gateway reported. A negative one is not a figure. */
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function normalizeReply(data: Record<string, unknown>, text: string): Reply {
+  return {
+    text,
+    cut: data.cut === true,
+    cut_off: data.cut_off === true,
+    provider: typeof data.provider === 'string' ? data.provider : 'unknown',
+    model: typeof data.model === 'string' ? data.model : 'unknown',
+    residency: typeof data.residency === 'string' ? data.residency : 'unknown',
+    input_tokens: finiteNumber(data.input_tokens),
+    output_tokens: finiteNumber(data.output_tokens),
+    tokens_reported: data.tokens_reported === true,
+    response_ms: finiteNumber(data.response_ms),
+    cost_usd: finiteNumber(data.cost_usd),
+    cost_source: typeof data.cost_source === 'string' ? data.cost_source : '',
+    usage_recorded: data.usage_recorded === true,
+  };
 }
 
 export interface Ask {
@@ -34,6 +57,35 @@ export interface Ask {
 }
 
 export type Answer = { reply: Reply } | { problem: string; sent: boolean };
+
+/** The request for one reply. Only a model the owner picked may cost money. */
+export function buildAsk(
+  model: { provider: string; model_id: string; endpoint?: string },
+  level: Ask['privacy_class'],
+  turns: Turn[],
+  text: string,
+  picked: boolean,
+): Ask {
+  return {
+    provider: model.provider,
+    model_id: model.model_id,
+    endpoint: model.endpoint,
+    privacy_class: level,
+    messages: [...turns.map(({ role, content }) => ({ role, content })), { role: 'user', content: text }],
+    allow_paid: picked,
+  };
+}
+
+/** Says that money may be spent when the words left for a provider. */
+export function problemAfterSending(problem: string, sent: boolean, wasCloud: boolean): string {
+  return sent && wasCloud ? `${problem} A paid provider may still count it.` : problem;
+}
+
+/** The Local Only lock. Anything but a plain "off" is locked; no record at all is an error. */
+export function localOnlyLock(data: unknown): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Could not read the privacy level.');
+  return (data as { enabled?: unknown }).enabled !== false;
+}
 
 export async function askTemporary(ask: Ask, signal: AbortSignal): Promise<Answer> {
   let res: Response;
@@ -50,7 +102,9 @@ export async function askTemporary(ask: Ask, signal: AbortSignal): Promise<Answe
     return { problem: UNREACHABLE, sent: true };
   }
   const data = await res.json().catch(() => null);
-  if (res.ok && typeof data?.text === 'string') return { reply: data as Reply };
+  if (res.ok && typeof data?.text === 'string') {
+    return { reply: normalizeReply(data as Record<string, unknown>, data.text) };
+  }
   // The connection broke while the gateway's answer was arriving.
   if (data === null && (res.ok || res.status === 422 || res.status === 502)) {
     return { problem: 'The reply was lost on the way.', sent: true };

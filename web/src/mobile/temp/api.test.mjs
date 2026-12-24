@@ -22,7 +22,7 @@ registerHooks({
   },
 });
 
-const { askLeaves, askTemporary } = await import('./api.ts');
+const { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending } = await import('./api.ts');
 
 const originalFetch = globalThis.fetch;
 
@@ -129,6 +129,93 @@ describe('askTemporary', () => {
     assert.deepEqual(
       await askTemporary(sampleAsk, new AbortController().signal),
       { problem: 'No reply. (500)', sent: false },
+    );
+  });
+
+  it('normalizes missing, null, and string telemetry fields to null instead of 0', async () => {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          text: 'hello',
+          provider: 123,
+          model: null,
+          residency: false,
+          input_tokens: '12',
+          output_tokens: null,
+          response_ms: 'fast',
+          // cost_usd intentionally omitted to exercise undefined -> null
+          cost_source: 42,
+          cut: 'yes',
+          cut_off: 1,
+          tokens_reported: 'true',
+          usage_recorded: 1,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const result = await askTemporary(sampleAsk, new AbortController().signal);
+    assert.deepEqual(result, {
+      reply: {
+        text: 'hello',
+        cut: false,
+        cut_off: false,
+        provider: 'unknown',
+        model: 'unknown',
+        residency: 'unknown',
+        input_tokens: null,
+        output_tokens: null,
+        tokens_reported: false,
+        response_ms: null,
+        cost_usd: null,
+        cost_source: '',
+        usage_recorded: false,
+      },
+    });
+  });
+});
+
+describe('temporary chat decisions', () => {
+  it('builds every field of the request, paid only for a picked model', () => {
+    const model = { provider: 'openai', model_id: 'm1', endpoint: 'http://h:1' };
+    const turns = [{ role: 'assistant', content: 'a', reply: { model: 'x' } }];
+    assert.deepEqual(buildAsk(model, 'api_ok', turns, 'next', true), {
+      provider: 'openai',
+      model_id: 'm1',
+      endpoint: 'http://h:1',
+      privacy_class: 'api_ok',
+      messages: [
+        { role: 'assistant', content: 'a' },
+        { role: 'user', content: 'next' },
+      ],
+      allow_paid: true,
+    });
+    assert.equal(buildAsk(model, 'local_only', [], 'x', false).allow_paid, false);
+  });
+
+  it('mentions a paid provider only for words that were sent out', () => {
+    assert.equal(problemAfterSending('No.', true, true), 'No. A paid provider may still count it.');
+    assert.equal(problemAfterSending('No.', false, true), 'No.');
+    assert.equal(problemAfterSending('No.', true, false), 'No.');
+  });
+
+  it('stays locked unless the gateway plainly says off', () => {
+    assert.equal(localOnlyLock({ enabled: false }), false);
+    for (const odd of [{ enabled: true }, {}, { enabled: 'false' }, { enabled: 0 }]) {
+      assert.equal(localOnlyLock(odd), true, JSON.stringify(odd));
+    }
+    for (const none of [null, [], 'off']) assert.throws(() => localOnlyLock(none));
+  });
+
+  it('reads a negative figure as unavailable', async () => {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ text: 'x', input_tokens: -1, output_tokens: -5, response_ms: -2, cost_usd: -0.1 }),
+        { status: 200 },
+      );
+    const { reply } = await askTemporary(sampleAsk, new AbortController().signal);
+    assert.deepEqual(
+      [reply.input_tokens, reply.output_tokens, reply.response_ms, reply.cost_usd],
+      [null, null, null, null],
     );
   });
 });
