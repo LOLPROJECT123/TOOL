@@ -2,6 +2,8 @@ pub mod device_probe;
 pub mod git_guard;
 mod hidden_values;
 pub mod lifecycle;
+/// Private git folders for sandboxed runs. Nothing calls it yet.
+mod git_private;
 #[cfg(target_os = "windows")]
 mod git_hooks_hold;
 
