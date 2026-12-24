@@ -8,6 +8,10 @@ import {
   reorderWaitingItems,
   splitMarkdownFences,
   bringIntoView,
+  checks,
+  isLoadsView,
+  isPickedModel,
+  readLoads,
   isModelList,
   isQueueList,
   isSideAnswer,
@@ -294,6 +298,105 @@ test('a queue list or side answer without the expected fields is refused', () =>
   for (const bad of [null, {}, { ...answer, answer: undefined }, { ...answer, id: 1 }, { ...answer, backed: undefined }]) {
     assert.equal(isSideAnswer(bad), false, JSON.stringify(bad));
   }
+});
+
+test('only the newest press shows as being checked, until it ends or is dropped', () => {
+  const shown = [];
+  const uses = checks((at) => shown.push(at));
+  const first = uses.start('a');
+  const second = uses.start('b');
+  assert.equal(first.newest(), false);
+  // The older one ends late: the newer one stays shown.
+  first.done();
+  assert.deepEqual(shown, ['a', 'b']);
+  second.done();
+  assert.deepEqual(shown, ['a', 'b', null]);
+  // A change of model drops the press: nothing shown, and its answer does not count.
+  const third = uses.start('a');
+  uses.drop();
+  assert.equal(third.newest(), false);
+  assert.equal(shown.at(-1), null);
+});
+
+test('only an answer that names the model lets the chat use it', () => {
+  const picked = { provider: 'ollama', model_id: 'm', hosted: false, endpoint: null, name: 'M' };
+  assert.equal(isPickedModel(picked), true);
+  assert.equal(isPickedModel({ ...picked, endpoint: 'x' }), true);
+  for (const bad of [
+    false,
+    null,
+    'ok',
+    {},
+    [],
+    { error: 'no' },
+    { ...picked, provider: '' },
+    { ...picked, model_id: undefined },
+    { ...picked, name: 1 },
+    { ...picked, hosted: 'no' },
+    { ...picked, endpoint: 1 },
+  ]) {
+    assert.equal(isPickedModel(bad), false, JSON.stringify(bad));
+  }
+});
+
+const engine = { busy: null, last: null };
+const resident = { model: 'm', memory_gb: null, gpu_memory_gb: 1, until: null, in_use: 'no' };
+const loads = {
+  predictive: false,
+  ollama: { ...engine, loaded: [resident] },
+  llamacpp: { ...engine, server: { state: 'stopped', model: null, reason: null, in_use: 'no' } },
+};
+
+test('what is loaded is read whole or not at all', () => {
+  assert.equal(isLoadsView(loads), true);
+  // Ollama did not answer, and nothing loaded, are both answers.
+  for (const loaded of [null, []]) assert.equal(isLoadsView({ ...loads, ollama: { ...engine, loaded } }), true);
+  const busy = { model: 'm', action: 'load' };
+  const last = { model: 'm', action: 'load', result: 'loaded', message: 'ok' };
+  assert.equal(isLoadsView({ ...loads, ollama: { busy, last, loaded: [] } }), true);
+  const { server } = loads.llamacpp;
+  for (const bad of [
+    null,
+    {},
+    [],
+    { ...loads, predictive: undefined },
+    { ...loads, ollama: undefined },
+    { ...loads, ollama: engine },
+    { ...loads, ollama: { ...engine, loaded: {} } },
+    { ...loads, ollama: { ...engine, loaded: [null] } },
+    { ...loads, ollama: { ...engine, loaded: [{ ...resident, memory_gb: undefined }] } },
+    { ...loads, ollama: { ...engine, loaded: [{ ...resident, in_use: true }] } },
+    { ...loads, ollama: { ...engine, loaded: [], busy: {} } },
+    { ...loads, ollama: { ...engine, loaded: [], last: { model: 'm' } } },
+    { ...loads, llamacpp: engine },
+    { ...loads, llamacpp: { ...engine, server: { ...server, state: undefined } } },
+    { ...loads, llamacpp: { ...engine, server: { ...server, model: 1 } } },
+    { ...loads, llamacpp: { ...engine, server: { ...server, in_use: undefined } } },
+  ]) {
+    assert.equal(isLoadsView(bad), false, JSON.stringify(bad));
+  }
+});
+
+test('an unreadable or missing answer about what is loaded is an error', async () => {
+  const reply = (ok, body, status = ok ? 200 : 500) => async () => ({
+    ok,
+    status,
+    json: async () => {
+      if (body === undefined) throw new SyntaxError('not JSON');
+      return body;
+    },
+  });
+  assert.deepEqual(await readLoads(reply(true, loads)), { view: loads, problem: '' });
+  const could = 'TOOL could not tell what is loaded. ';
+  const cases = [
+    [reply(true, {}), 'TOOL could not read the answer.'],
+    [reply(true, null), 'TOOL could not read the answer.'],
+    [reply(true, undefined), 'TOOL could not read the answer.'],
+    [reply(false, { error: 'Owner only.' }, 403), 'Owner only.'],
+    [reply(false, undefined, 502), 'Request failed (HTTP 502).'],
+    [async () => Promise.reject(new TypeError('offline')), 'The gateway could not be reached.'],
+  ];
+  for (const [ask, why] of cases) assert.deepEqual(await readLoads(ask), { view: null, problem: could + why });
 });
 
 test('a list that hit its time limit says it took too long', async () => {
