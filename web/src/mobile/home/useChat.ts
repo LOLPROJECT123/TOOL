@@ -12,12 +12,13 @@ import {
   isPickedModel,
   lockWord,
   normalizeEvents,
-  parseLocalOnlyPut,
   parseLockRead,
   parsePin,
   parseSetup,
   switchFailure,
+  switchResult,
   type GatewayLock,
+  type SwitchResult,
 } from './normalize';
 import { beginsWith, cutTaken, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
@@ -111,7 +112,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** What the gateway last said about its lock, apart from this page's level. */
   const [gatewayLock, setGatewayLock] = useState<GatewayLock>('unknown');
   const gatewayLockRef = useRef<GatewayLock>('unknown');
+  /** The owner asked for Local Only here, or the lock was seen to go off. */
+  const [lockWarn, setLockWarn] = useState(false);
+  const lastKnownLock = useRef<GatewayLock>('unknown');
   const heard = useCallback((lock: GatewayLock) => {
+    if (lock === 'off' && lastKnownLock.current === 'on') setLockWarn(true);
+    if (lock !== 'unknown') lastKnownLock.current = lock;
     gatewayLockRef.current = lock;
     setGatewayLock(lock);
     lockUnknownRef.current = lock === 'unknown';
@@ -256,53 +262,37 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const was = privacyRef.current;
     // Stricter counts at once, also for a send made while the gateway answers.
     if (next === 'local_only') choose(next);
+    setLockWarn(next === 'local_only');
     askedLocal.current = next === 'local_only';
     putting.current = true;
-    /** Says why, and shows what the gateway has. */
-    const failed = async (why: string, forceLocal = false) => {
-      putting.current = askedLocal.current = false;
-      heard('unknown');
-      if (forceLocal || next === 'local_only') choose('local_only');
-      else choose(was);
-      await readLock();
-      // Worded after the read: the lock may be on if only the answer was lost.
-      if (mine === lockChanges.current) setError(switchFailure(next, why, gatewayLockRef.current));
-    };
+    let status = 0;
+    let data: unknown = {};
     try {
       const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
-      const data = await res.json().catch(() => ({}));
-      const parsed = parseLocalOnlyPut(data);
-      if (mine !== lockChanges.current) return;
-      if (res.status === 409) {
-        putting.current = askedLocal.current = false;
-        lockChanges.current += 1;
-        choose('local_only');
-        heard('on');
-        setLockSource(parsed.source || 'env');
-        setError(parsed.error || 'Local Only is locked on by the computer running Harness.');
-        return;
-      }
-      if (!res.ok) {
-        await failed(problemText(res.status, data, 'Could not change the privacy level.'));
-        return;
-      }
-      if (parsed.enabled === null) {
-        await failed('Could not confirm the privacy level from Harness.', true);
-        return;
-      }
-      // Asked for Local Only and told it is off: the page stays strict.
-      if (next === 'local_only' && !parsed.enabled) {
-        await failed('Harness answered that the lock is still off.');
-        return;
-      }
-      putting.current = askedLocal.current = false;
-      // Reads begun meanwhile may hold the level from before.
-      lockChanges.current += 1;
-      choose(parsed.enabled ? 'local_only' : 'api_ok');
-      heard(lockWord(parsed.enabled));
-      setLockSource(parsed.source);
+      status = res.status;
+      data = await res.json().catch(() => ({}));
     } catch {
-      if (mine === lockChanges.current) await failed('Could not reach Harness to change the privacy level.');
+      status = 0;
+    }
+    if (mine === lockChanges.current) await take(next, mine, switchResult(next, was, status, data));
+  };
+
+  /** Shows what the answer to a change of the lock means. */
+  const take = async (next: Privacy, mine: number, result: SwitchResult) => {
+    putting.current = askedLocal.current = false;
+    // Reads begun meanwhile may hold the level from before.
+    if (!result.unsure) lockChanges.current += 1;
+    choose(result.level);
+    heard(result.lock);
+    if (result.source !== undefined) setLockSource(result.source);
+    if (!result.unsure) {
+      setError(result.error);
+      return;
+    }
+    await readLock();
+    // Worded after the read: the lock may be on if only the answer was lost.
+    if (mine === lockChanges.current && result.error) {
+      setError(switchFailure(next, result.error, gatewayLockRef.current, privacyRef.current));
     }
   };
 
@@ -1078,6 +1068,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     lockSource,
     lockUnknown,
     gatewayLock,
+    lockWarn,
     lockNote,
     closeLockNote: () => setLockNote(null),
     readLock,
