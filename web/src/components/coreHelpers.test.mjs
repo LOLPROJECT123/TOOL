@@ -93,6 +93,107 @@ test('splitMarkdownFences handles LF, CRLF, trailing spaces, and unclosed fences
   ]);
 });
 
+const t = (body) => ({ type: 'text', body });
+const c = (lang, body) => ({ type: 'code', lang, body });
+
+test('a fence that shares its line with text opens a block', () => {
+  for (const [opener, before, lang] of [
+    ['1. ```bash', '1. ', 'bash'],
+    ['- ```js', '- ', 'js'],
+    ['* ```', '* ', 'code'],
+    ['2) ```sh', '2) ', 'sh'],
+    ['Run this: ```bash', 'Run this: ', 'bash'],
+    ['Run `ls`, then: ```bash', 'Run `ls`, then: ', 'bash'],
+    ['> ```py', '> ', 'py'],
+    ['Then: ```js title="a"', 'Then: ', 'js'],
+  ]) {
+    assert.deepEqual(
+      splitMarkdownFences(`${opener}\necho hi\n\`\`\`\nAfter`),
+      [t(before), c(lang, 'echo hi'), t('After')],
+      opener,
+    );
+  }
+});
+
+test('c# and info strings after the language are read', () => {
+  for (const [info, lang] of [
+    ['c#', 'c#'],
+    ['c++', 'c++'],
+    ['js title="a"', 'js'],
+    ['js {1,3}', 'js'],
+    ['bash filename.sh', 'bash'],
+    [' python', 'python'],
+    ['{.python}', 'code'],
+  ]) {
+    assert.deepEqual(splitMarkdownFences(`\`\`\`${info}\nx\n\`\`\``), [c(lang, 'x')], info);
+  }
+  // Anything else written there is kept as code, not dropped.
+  assert.deepEqual(splitMarkdownFences('```bash ls -la\ncd /\n```'), [c('bash', 'ls -la\ncd /')]);
+});
+
+test('a closing fence that shares its line keeps code and text apart', () => {
+  for (const [name, source, expected] of [
+    ['after code', '```sh\necho hi```\nAfter', [c('sh', 'echo hi'), t('After')]],
+    ['after code and a space', '```sh\necho hi ```\nAfter', [c('sh', 'echo hi '), t('After')]],
+    ['after a quoted string', '```sh\necho "hi"```\nAfter', [c('sh', 'echo "hi"'), t('After')]],
+    ['between code and text', '```sh\nls``` Then look.\nAfter', [c('sh', 'ls'), t(' Then look.\nAfter')]],
+    ['stuck to the next sentence', '```sh\nls```Then look.\nAfter', [c('sh', 'ls'), t('Then look.\nAfter')]],
+    ['before a full stop', '```sh\nls```.\nAfter', [c('sh', 'ls'), t('.\nAfter')]],
+    ['before text','```sh\nls\n``` Then look.\nAfter', [c('sh', 'ls'), t(' Then look.\nAfter')]],
+    ['before glued text', '```sh\nls\n```Then look.\nAfter', [c('sh', 'ls'), t('Then look.\nAfter')]],
+    [
+      'before another opening',
+      '```sh\nls\n``` Or: ```js\n1\n```',
+      [c('sh', 'ls'), t(' Or: '), c('js', '1')],
+    ],
+    ['CRLF', '```sh\r\nls``` Done.\r\n', [c('sh', 'ls'), t(' Done.\r\n')]],
+  ]) {
+    assert.deepEqual(splitMarkdownFences(source), expected, name);
+  }
+});
+
+test('backticks that belong to the code or a sentence are not fences', () => {
+  for (const body of [
+    's = "```"',
+    "s.split('```')",
+    'start = "```python"',
+    'print("use ``` here")',
+    '// use ``` to fence',
+    'x = "\\```"',
+    '```bash',
+    'const fence = /```(\\w+)/g;',
+  ]) {
+    assert.deepEqual(splitMarkdownFences(`\`\`\`js\n${body}\n\`\`\`\nAfter`).at(0), c('js', body), body);
+  }
+  // A longer fence holds a shorter one.
+  assert.deepEqual(splitMarkdownFences('````md\n```\ninner\n```\n````'), [c('md', '```\ninner\n```')]);
+  for (const sentence of [
+    'Use ```inline``` here\n',
+    'Write ```inline```\n',
+    '``` is how a block starts\n',
+    'Type ``` to start\n',
+  ]) {
+    assert.deepEqual(splitMarkdownFences(sentence), [t(sentence)], sentence);
+  }
+  // The language may still be arriving.
+  assert.deepEqual(splitMarkdownFences('Run: ```ba'), [t('Run: ```ba')]);
+});
+
+test('splitting a huge text takes one pass', () => {
+  const huge = [
+    `\`\`\`${'a'.repeat(200_000)} !`,
+    `\`\`\`js ${' '.repeat(200_000)}x`,
+    '```a``` '.repeat(30_000),
+    'x\n```js\ny\n```\n'.repeat(20_000),
+    `${'\`\`\` '.repeat(30_000)}\n`,
+    `\`\`\`js\n${'"``` '.repeat(30_000)}\n`,
+    `${' '.repeat(200_000)}x\n`,
+  ];
+  const started = performance.now();
+  for (const text of huge) splitMarkdownFences(`${text}\n`);
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+});
+
 test('parseOptionalPositiveInt handles whitespace, invalid values, and valid numbers', () => {
   assert.equal(parseOptionalPositiveInt(''), null);
   assert.equal(parseOptionalPositiveInt('   '), null);

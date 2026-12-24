@@ -45,56 +45,138 @@ export function reorderWaitingItems<T extends { id: string; state: string }>(
   return ids;
 }
 
+// Attributes after a language, as in `js title="a"` or `js {1,3}`. Every part
+// starts with a space or a brace, so a long line is still read in one pass.
+const FENCE_INFO =
+  /^[a-zA-Z0-9_+#.-]*(?:[ \t]*\{[^{}`]*\}|[ \t]+[\w.-]+=(?:"[^"`]*"|'[^'`]*'|[^\s`"']+))*$/;
+const FENCE_LANG = /^[a-zA-Z0-9_+#.-]*/;
+/** What may stand before a fence that starts its line: indent and a list marker. */
+const LINE_START = /^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?$/;
+
+interface Opening {
+  /** Where the backticks start, within the line. */
+  at: number;
+  ticks: number;
+  lang: string;
+  /** Words after the language that are not attributes: shown, never dropped. */
+  extra?: string;
+}
+
+/** The fence a line outside code opens, if it opens one. */
+function openingFence(line: string, atLineStart: boolean): Opening | null {
+  const runs = [...line.matchAll(/`{3,}/g)];
+  if (runs.length === 0) return null;
+  const langOf = (info: string) => FENCE_LANG.exec(info)![0] || 'code';
+  const first = runs[0];
+  if (atLineStart && LINE_START.test(line.slice(0, first.index))) {
+    const rest = line.slice(first.index + first[0].length);
+    const info = rest.trim();
+    // A language right after the backticks may be followed by anything;
+    // after a space, only a language and attributes, so that a sentence
+    // about ``` stays a sentence.
+    if (!rest.includes('`') && (/^[a-zA-Z0-9_+#.-]+($|[ \t{])/.test(rest) || FENCE_INFO.test(info))) {
+      const words = info.slice(FENCE_LANG.exec(info)![0].length).trim();
+      // A file name is a label; a command written there is code.
+      const extra = FENCE_INFO.test(info) || /^\S*[./]\S*$/.test(words) ? undefined : words || undefined;
+      return { at: first.index, ticks: first[0].length, lang: langOf(info), extra };
+    }
+  }
+  // At the end of a line with text before it. An even number of runs before
+  // it means it is not the second half of ```a pair``` on this line.
+  const last = runs[runs.length - 1];
+  if (runs.length % 2 === 0) return null;
+  const info = line.slice(last.index + last[0].length).trimEnd();
+  if (!FENCE_INFO.test(info) || /^[ \t]/.test(info)) return null;
+  return { at: last.index, ticks: last[0].length, lang: langOf(info) };
+}
+
+/** Where in a line of code the fence that closes it stands, if it does. */
+function closingFence(line: string, ticks: number): { at: number; end: number; ownLine: boolean } | null {
+  const lastInk = line.trimEnd().length;
+  for (const run of line.matchAll(/`{3,}/g)) {
+    if (run[0].length < ticks) continue;
+    const at = run.index;
+    const end = at + run[0].length;
+    const before = line.slice(Math.max(0, at - 1), at);
+    const after = line.charAt(end);
+    const spaceAfter = after === ' ' || after === '\t';
+    const atEnd = end >= lastInk;
+    if (line.slice(0, at).trim() === '') {
+      // ```bash inside a block is part of it; ```Then run. ends it.
+      const rest = line.slice(end);
+      const opensAnother = !atEnd && !spaceAfter && !/[.!?:,]\s*$/.test(rest) && FENCE_INFO.test(rest.trimEnd());
+      if (!opensAnother) return { at, end, ownLine: true };
+      return null;
+    }
+    // Backticks in quotes are part of the code. A quote just before them
+    // counts only if it opens a string, so `echo "hi"` can still be closed.
+    const opensString = (before === '"' || before === "'") && line.slice(0, at).split(before).length % 2 === 0;
+    if (opensString || before === '\\' || after === '"' || after === "'") continue;
+    // Before the end of the line it closes only when it is stuck to the code
+    // and followed by something that reads as a sentence.
+    const glued = before !== ' ' && before !== '\t';
+    if (atEnd || (glued && (spaceAfter || /^(\p{Lu}|[.!?:,]+$)/u.test(line.slice(end).trimEnd())))) {
+      return { at, end, ownLine: false };
+    }
+  }
+  return null;
+}
+
 /**
- * Split markdown into plain text and fenced code segments.
- * Handles LF, CRLF, trailing spaces on fence lines, and unclosed trailing streaming fences.
+ * Split markdown into plain text and fenced code segments. A fence may share
+ * its line with text or code. An unclosed fence (a reply still being written)
+ * is code to the end. Each line is read once.
  */
 export function splitMarkdownFences(text: string): MarkdownSegment[] {
   if (!text) return [];
   const segments: MarkdownSegment[] = [];
-  const openFenceRegex = /^[ \t]*```([a-zA-Z0-9_+-]*)[ \t]*\r?\n/gm;
-  const closeFenceRegex = /^[ \t]*```[ \t]*(?=\r?\n|$)/gm;
+  let textStart = 0;
+  let code: { ticks: number; lang: string; extra?: string; start: number } | null = null;
+  const withExtra = (extra: string | undefined, body: string) =>
+    extra === undefined ? body : body ? `${extra}\n${body}` : extra;
+  let pos = 0;
 
-  let cursor = 0;
-  let openMatch: RegExpExecArray | null;
+  while (pos < text.length) {
+    const newline = text.indexOf('\n', pos);
+    const next = newline < 0 ? text.length : newline + 1;
+    const end = newline < 0 ? text.length : text[newline - 1] === '\r' ? newline - 1 : newline;
+    const line = text.slice(pos, Math.max(pos, end));
+    const atLineStart = pos === 0 || text[pos - 1] === '\n';
 
-  while (cursor < text.length) {
-    openFenceRegex.lastIndex = cursor;
-    openMatch = openFenceRegex.exec(text);
-    if (!openMatch) {
-      segments.push({ type: 'text', body: text.slice(cursor) });
-      break;
+    if (code) {
+      const close = closingFence(line, code.ticks);
+      if (!close) {
+        pos = next;
+        continue;
+      }
+      let body = text.slice(code.start, close.ownLine ? pos : pos + close.at);
+      if (close.ownLine) body = body.replace(/\r?\n$/, '');
+      segments.push({ type: 'code', lang: code.lang, body: withExtra(code.extra, body) });
+      code = null;
+      // What follows the fence on its line is text, and may open a block again.
+      pos = line.slice(close.end).trim() === '' ? next : pos + close.end;
+      textStart = pos;
+      continue;
     }
 
-    if (openMatch.index > cursor) {
-      segments.push({ type: 'text', body: text.slice(cursor, openMatch.index) });
+    // Only a finished line opens a block: its language may still be arriving.
+    const open = newline < 0 ? null : openingFence(line, atLineStart);
+    if (open) {
+      const fenceAt = pos + open.at;
+      const before = text.slice(textStart, fenceAt);
+      // Words and list markers before the fence stay; indent and blank lines go.
+      if (before.trim() !== '') segments.push({ type: 'text', body: before });
+      code = { ticks: open.ticks, lang: open.lang, extra: open.extra, start: next };
     }
-
-    const lang = openMatch[1] || 'code';
-    const bodyStart = openFenceRegex.lastIndex;
-
-    closeFenceRegex.lastIndex = bodyStart;
-    const closeMatch = closeFenceRegex.exec(text);
-
-    if (!closeMatch) {
-      // Unclosed trailing fence (e.g., streaming response in progress).
-      segments.push({
-        type: 'code',
-        lang,
-        body: text.slice(bodyStart).replace(/\r?\n$/, ''),
-        unclosed: true,
-      });
-      break;
-    }
-
-    const body = text.slice(bodyStart, closeMatch.index).replace(/\r?\n$/, '');
-    segments.push({ type: 'code', lang, body });
-    cursor = closeMatch.index + closeMatch[0].length;
-    // Consume the newline right after a closing fence line when present.
-    if (text.startsWith('\r\n', cursor)) cursor += 2;
-    else if (text[cursor] === '\n') cursor += 1;
+    pos = next;
   }
 
+  if (code) {
+    const body = withExtra(code.extra, text.slice(code.start).replace(/\r?\n$/, ''));
+    segments.push({ type: 'code', lang: code.lang, body, unclosed: true });
+  } else if (textStart < text.length) {
+    segments.push({ type: 'text', body: text.slice(textStart) });
+  }
   return segments;
 }
 
