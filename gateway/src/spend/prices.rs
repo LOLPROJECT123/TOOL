@@ -209,13 +209,13 @@ fn rows_of(conn: &Connection, provider: &str) -> rusqlite::Result<Vec<PriceRow>>
     rows
 }
 
-/// The longest prefix row whose pattern `model` begins with, whether or not it
-/// covers the name.
+/// The longest row, prefix or exact, whose pattern `model` begins with, whether
+/// or not it covers the name.
 pub(crate) fn begun_by(conn: &Connection, provider: &str, model: &str) -> rusqlite::Result<Option<PriceRow>> {
     let norm = normalize(model);
     Ok(rows_of(conn, provider)?
         .into_iter()
-        .filter(|r| r.match_kind == "prefix" && norm.starts_with(&r.model_pattern))
+        .filter(|r| norm.starts_with(&r.model_pattern))
         .max_by_key(|r| r.model_pattern.len()))
 }
 
@@ -238,20 +238,32 @@ pub fn lookup(
             row_from,
         )
         .optional()?;
+    let mut in_the_way = None;
     let row = match exact {
         Some(r) => Some(r),
         None => {
             let begun: Vec<PriceRow> =
                 rows_of(conn, provider)?.into_iter().filter(|r| norm.starts_with(&r.model_pattern)).collect();
-            let longest = begun.iter().map(|r| r.model_pattern.len()).max();
-            begun
+            let longest = begun.iter().max_by_key(|r| r.model_pattern.len()).map(|r| r.model_pattern.clone());
+            let covering = begun
                 .into_iter()
                 .filter(|r| r.match_kind == "prefix" && covers(&r.model_pattern, model))
-                .max_by_key(|r| r.model_pattern.len())
-                .filter(|r| Some(r.model_pattern.len()) == longest || dated_after(&r.model_pattern, model))
+                .max_by_key(|r| r.model_pattern.len());
+            match (covering, longest) {
+                (Some(r), Some(longer)) if longer.len() > r.model_pattern.len() && !dated_after(&r.model_pattern, model) => {
+                    in_the_way = Some((longer, r.model_pattern));
+                    None
+                }
+                (covering, _) => covering,
+            }
         }
     };
-    let missing = || SpendError::NoPrice { provider: provider.into(), model: model.into(), local_label_host: None };
+    let missing = || SpendError::NoPrice {
+        provider: provider.into(),
+        model: model.into(),
+        local_label_host: None,
+        in_the_way: in_the_way.clone(),
+    };
     let Some(row) = row else { return Ok(Err(missing())) };
     let today = now.date_naive();
     let (Ok(from), Ok(until)) = (

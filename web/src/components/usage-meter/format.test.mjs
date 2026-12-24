@@ -1,0 +1,467 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  balanceCurrency,
+  balanceDisplayValue,
+  buildHistoryDays,
+  compactSummary,
+  effectiveContext,
+  FORBIDDEN_MESSAGE,
+  formatCurrencyAmount,
+  formatMeterError,
+  formatMoney,
+  formatMoneyPeriodHeadline,
+  formatPercent,
+  formatResetAt,
+  formatSince,
+  formatSpeed,
+  formatTokens,
+  KIND_LABEL,
+  moneyPeriodNote,
+  providerLabel,
+  remainingTokensValue,
+  ringPercent,
+  UNAVAILABLE_MESSAGE,
+  validateBalanceInput,
+} from './format.ts';
+
+/** Matches the exact JSON shape returned by gateway/src/usage_meter/routes.rs. */
+function makeRealResponse(overrides = {}) {
+  return {
+    session_id: 'chat-1',
+    generated_at: '2026-12-23T09:00:00Z',
+    context: {
+      provider: 'anthropic',
+      model: 'claude-sonnet-4',
+      model_is_last_request: true,
+      used: {
+        kind: 'exact',
+        value: 12000,
+        source: 'provider reported',
+        measured_at: '2026-12-23T08:59:00Z',
+        unit: 'tokens',
+      },
+      total: {
+        kind: 'estimated',
+        value: 200000,
+        source: 'price table',
+        measured_at: '2026-12-23T08:59:00Z',
+        unit: 'tokens',
+      },
+      percent: {
+        kind: 'estimated',
+        value: 6.0,
+        source: "TOOL's estimate",
+        measured_at: '2026-12-23T08:59:00Z',
+        unit: 'percent',
+      },
+    },
+    speed: {
+      last_reply: {
+        kind: 'estimated',
+        value: 42.34,
+        source: "TOOL's estimate",
+        measured_at: '2026-12-23T08:59:00Z',
+        unit: 'tokens_per_second',
+      },
+    },
+    money: {
+      currency: 'USD',
+      chat: {
+        no_cost: false,
+        spent: {
+          kind: 'estimated',
+          value: 0.42,
+          source: 'price table',
+          measured_at: '2026-12-23T08:59:00Z',
+          unit: 'USD',
+          at_least: true,
+        },
+        reserved: { kind: 'unknown', unit: 'USD' },
+        unconfirmed: { kind: 'unknown', unit: 'USD' },
+        providers: [
+          {
+            provider: 'anthropic',
+            no_cost: false,
+            spent: {
+              kind: 'estimated',
+              value: 0.42,
+              source: 'price table',
+              measured_at: '2026-12-23T08:59:00Z',
+              unit: 'USD',
+              at_least: true,
+            },
+            reserved: { kind: 'unknown', unit: 'USD' },
+            unconfirmed: { kind: 'unknown', unit: 'USD' },
+          },
+        ],
+      },
+      today: {
+        date: '2026-12-23',
+        no_cost: false,
+        spent: {
+          kind: 'exact',
+          value: 1.5,
+          source: 'spend ledger',
+          measured_at: '2026-12-23T08:59:00Z',
+          unit: 'USD',
+        },
+        reserved: {
+          kind: 'exact',
+          value: 0,
+          source: 'spend ledger',
+          measured_at: '2026-12-23T09:00:00Z',
+          unit: 'USD',
+        },
+        unconfirmed: {
+          kind: 'exact',
+          value: 0,
+          source: 'spend ledger',
+          measured_at: '2026-12-23T09:00:00Z',
+          unit: 'USD',
+        },
+        providers: [
+          {
+            provider: 'anthropic',
+            no_cost: false,
+            spent: {
+              kind: 'exact',
+              value: 1.5,
+              source: 'spend ledger',
+              measured_at: '2026-12-23T08:59:00Z',
+              unit: 'USD',
+            },
+            reserved: { kind: 'exact', value: 0, source: 'spend ledger', measured_at: '2026-12-23T09:00:00Z', unit: 'USD' },
+            unconfirmed: { kind: 'exact', value: 0, source: 'spend ledger', measured_at: '2026-12-23T09:00:00Z', unit: 'USD' },
+          },
+        ],
+      },
+      all_time: {
+        since: '2026-12-01',
+        no_cost: false,
+        spent: {
+          kind: 'exact',
+          value: 18.25,
+          source: 'spend ledger',
+          measured_at: '2026-12-23T08:59:00Z',
+          unit: 'USD',
+          at_least: true,
+        },
+        reserved: { kind: 'exact', value: 0, source: 'spend ledger', measured_at: '2026-12-23T09:00:00Z', unit: 'USD' },
+        unconfirmed: { kind: 'estimated', value: 0.12, source: 'spend ledger', measured_at: '2026-12-23T08:59:00Z', unit: 'USD' },
+        providers: [],
+      },
+    },
+    balances: [],
+    plans: [
+      { provider: 'claude', used: { kind: 'unknown', unit: 'percent' }, resets_at: { kind: 'unknown', unit: 'unix_seconds' } },
+      { provider: 'openai', used: { kind: 'unknown', unit: 'percent' }, resets_at: { kind: 'unknown', unit: 'unix_seconds' } },
+      { provider: 'gemini', used: { kind: 'unknown', unit: 'percent' }, resets_at: { kind: 'unknown', unit: 'unix_seconds' } },
+    ],
+    ...overrides,
+  };
+}
+
+test('KIND_LABEL exposes Exact, Estimated, and Unknown', () => {
+  assert.deepEqual(KIND_LABEL, {
+    exact: 'Exact',
+    estimated: 'Estimated',
+    unknown: 'Unknown',
+  });
+});
+
+test('unknown values are never formatted as zero', () => {
+  assert.equal(formatTokens({ kind: 'unknown', unit: 'tokens' }), 'Unknown');
+  assert.equal(formatTokens({ kind: 'unknown', value: 0, unit: 'tokens' }), 'Unknown');
+  assert.equal(formatPercent({ kind: 'unknown', value: 0, unit: 'percent' }), 'Unknown');
+  assert.equal(ringPercent({ kind: 'unknown', value: 0, unit: 'percent' }), null);
+  assert.equal(formatSpeed({ kind: 'unknown', value: 0, unit: 'tokens_per_second' }), 'Unknown');
+  assert.equal(formatMoney({ kind: 'unknown', value: 0, unit: 'USD' }, 'USD'), 'Unknown');
+  assert.equal(formatResetAt({ kind: 'unknown', value: 0, unit: 'unix_seconds' }), 'Unknown');
+
+  const remaining = remainingTokensValue(
+    { kind: 'exact', value: 1000, unit: 'tokens' },
+    { kind: 'unknown', unit: 'tokens' },
+  );
+  assert.deepEqual(remaining, { text: 'Unknown', kind: 'unknown' });
+});
+
+test('remainingTokensValue computes its own kind from used and total', () => {
+  assert.deepEqual(
+    remainingTokensValue(
+      { kind: 'exact', value: 12000, unit: 'tokens' },
+      { kind: 'exact', value: 200000, unit: 'tokens' },
+    ),
+    { text: '188,000', kind: 'exact' },
+  );
+  assert.deepEqual(
+    remainingTokensValue(
+      { kind: 'exact', value: 12000, unit: 'tokens' },
+      { kind: 'estimated', value: 200000, unit: 'tokens' },
+    ),
+    { text: '188,000', kind: 'estimated' },
+  );
+});
+
+test('tiny positive cost never rounds to zero', () => {
+  assert.equal(formatCurrencyAmount(0.000018, 'USD'), 'less than $0.0001');
+  assert.equal(formatCurrencyAmount(0.00005, 'EUR'), 'less than 0.0001 EUR');
+  assert.equal(formatMoney({ kind: 'exact', value: 0, unit: 'USD' }, 'USD'), '$0.00');
+});
+
+test('at_least values are prefixed with >= symbol', () => {
+  assert.equal(formatMoney({ kind: 'exact', value: 1.25, unit: 'USD', at_least: true }, 'USD'), '≥ $1.25');
+  assert.equal(formatMoney({ kind: 'estimated', value: 0.0042, unit: 'USD', at_least: true }, 'USD'), '≥ $0.0042');
+  assert.equal(formatTokens({ kind: 'estimated', value: 5000, unit: 'tokens', at_least: true }), '≥ 5,000');
+  assert.equal(formatPercent({ kind: 'estimated', value: 25, unit: 'percent', at_least: true }), '≥ 25%');
+  assert.equal(formatSpeed({ kind: 'exact', value: 30, unit: 'tokens_per_second', at_least: true }), '≥ 30.0 tok/s');
+});
+
+test('EUR balance preserves EUR currency instead of defaulting to USD', () => {
+  const eurEntry = {
+    provider: 'anthropic',
+    reported: { kind: 'unknown', unit: 'USD' },
+    entered: {
+      amount: { kind: 'exact', value: 50, source: 'owner entered', measured_at: '2026-12-23T09:00:00Z', unit: 'EUR' },
+      date: '2026-12-01',
+    },
+    remaining: { kind: 'unknown', unit: 'EUR' },
+    note: 'Spending is recorded in US dollars, so it is not taken from a balance in EUR.',
+  };
+  assert.equal(balanceCurrency(eurEntry, 'USD'), 'EUR');
+  assert.equal(formatMoney(eurEntry.entered.amount, 'USD'), '50.00 EUR');
+
+});
+
+/** A balance row as gateway/src/usage_meter/routes.rs writes it. */
+function balanceRow(extra = {}, entered = { amount: 10, currency: 'USD' }) {
+  return {
+    provider: 'claude',
+    reported: { kind: 'unknown', unit: 'USD' },
+    entered: entered && {
+      amount: { kind: 'exact', value: entered.amount, source: 'owner entered', measured_at: '2026-12-20T09:00:00Z', unit: entered.currency },
+      date: '2026-12-20',
+    },
+    remaining: { kind: 'unknown', unit: entered ? entered.currency : 'USD' },
+    ...extra,
+  };
+}
+
+const NOT_LEFT = {
+  'more was used than entered': balanceRow({
+    used_more_than_entered: true,
+    note: 'More was used than the balance you entered. Enter the current balance.',
+  }),
+  'the clock was moved': balanceRow({
+    note: "A call was recorded with an earlier time than the balance, so the remaining amount isn't certain. Enter the balance again.",
+  }),
+  'another currency': balanceRow(
+    { note: 'Spending is recorded in US dollars, so it is not taken from a balance in EUR.' },
+    { amount: 50, currency: 'EUR' },
+  ),
+  'nothing typed': balanceRow({}, null),
+};
+
+for (const [name, entry] of Object.entries(NOT_LEFT)) {
+  test(`a balance is unknown, not the typed amount, when ${name}`, () => {
+    const main = balanceDisplayValue(entry);
+    assert.equal(main.kind, 'unknown');
+    assert.equal(formatMoney(main, balanceCurrency(entry)), 'Unknown');
+    const summary = compactSummary(makeRealResponse({ balances: [entry] }), { selectedProvider: 'claude' });
+    assert.equal(summary.pills.some((p) => p.id === 'balance'), false);
+  });
+}
+
+test('left comes from remaining, or from a known reported balance', () => {
+  const remaining = { kind: 'estimated', value: 7.5, source: "TOOL's estimate", unit: 'USD' };
+  const reported = { kind: 'exact', value: 8, source: 'provider reported', unit: 'USD' };
+  assert.equal(balanceDisplayValue(balanceRow({ remaining, reported })), remaining);
+  assert.equal(balanceDisplayValue(balanceRow({ reported })), reported);
+  const summary = compactSummary(makeRealResponse({ balances: [balanceRow({ reported })] }));
+  assert.equal(summary.pills.find((p) => p.id === 'balance')?.text, 'Claude: $8.00 left');
+});
+
+test('a tiny lower limit stays a lower limit', () => {
+  const atLeast = (value, unit = 'USD') => formatMoney({ kind: 'estimated', value, unit, at_least: true }, unit);
+  assert.equal(atLeast(0.00002), '≥ $0.00002');
+  assert.equal(atLeast(0.000018), '≥ $0.000018');
+  assert.equal(atLeast(0.0000999999), '≥ $0.000099');
+  assert.equal(atLeast(0.000000001), '≥ $0.000000001');
+  assert.equal(atLeast(0.00005, 'EUR'), '≥ 0.00005 EUR');
+  assert.equal(formatMoney({ kind: 'estimated', value: 0.000018, unit: 'USD' }, 'USD'), 'less than $0.0001');
+});
+
+test('dates and provider names are in plain words', () => {
+  assert.equal(formatSince('2026-12-01'), 'December 1, 2026');
+  assert.equal(formatSince('2026-06-01T12:00:00+00:00'), 'June 1, 2026');
+  assert.equal(formatSince(null), null);
+  assert.equal(formatSince('soon'), null);
+  assert.equal(providerLabel('local_builtin'), 'Built into Harness');
+});
+
+test('money headline reads spent field and handles no_cost', () => {
+  const paid = formatMoneyPeriodHeadline({
+    no_cost: false,
+    spent: { kind: 'exact', value: 1.5, unit: 'USD' },
+    providers: [],
+  });
+  assert.deepEqual(paid, { text: '$1.50', kind: 'exact', isNoCost: false });
+
+  const local = formatMoneyPeriodHeadline({
+    no_cost: true,
+    spent: { kind: 'unknown', unit: 'USD' },
+    providers: [{ provider: 'ollama', no_cost: true }],
+  });
+  assert.deepEqual(local, { text: 'No cost', kind: 'exact', isNoCost: true });
+});
+
+test('compactSummary hides unknown items and prefixes estimated values with "est."', () => {
+  const empty = makeRealResponse({
+    context: {
+      provider: 'ollama',
+      model: 'qwen2.5:7b',
+      model_is_last_request: true,
+      used: { kind: 'unknown', unit: 'tokens' },
+      total: { kind: 'unknown', unit: 'tokens' },
+      percent: { kind: 'unknown', unit: 'percent' },
+    },
+    speed: { last_reply: { kind: 'unknown', unit: 'tokens_per_second' } },
+    money: {
+      currency: 'USD',
+      chat: { no_cost: false, spent: { kind: 'unknown', unit: 'USD' }, providers: [] },
+      today: { no_cost: false, spent: { kind: 'unknown', unit: 'USD' }, providers: [] },
+      all_time: { no_cost: false, spent: { kind: 'unknown', unit: 'USD' }, providers: [] },
+    },
+    balances: [],
+  });
+
+  const emptySummary = compactSummary(empty);
+  assert.equal(emptySummary.ring, null);
+  assert.equal(emptySummary.pills.length, 0);
+  assert.equal(emptySummary.hasAnyKnown, false);
+
+  const populated = makeRealResponse({
+    balances: [
+      {
+        provider: 'openai',
+        reported: { kind: 'unknown', unit: 'USD' },
+        entered: { amount: { kind: 'exact', value: 20, unit: 'USD' }, date: '2026-12-20' },
+        remaining: { kind: 'estimated', value: 12.5, source: "TOOL's estimate", unit: 'USD' },
+      },
+      {
+        provider: 'anthropic',
+        reported: { kind: 'unknown', unit: 'USD' },
+        entered: { amount: { kind: 'exact', value: 40, unit: 'USD' }, date: '2026-12-20' },
+        remaining: { kind: 'estimated', value: 30, source: "TOOL's estimate", unit: 'USD' },
+      },
+    ],
+    plans: [
+      {
+        provider: 'openai',
+        used: { kind: 'exact', value: 38, source: 'provider reported', unit: 'percent' },
+        resets_at: { kind: 'exact', value: 1798020000, unit: 'unix_seconds' },
+      },
+    ],
+  });
+
+  const summary = compactSummary(populated, { selectedProvider: 'anthropic' });
+  assert.equal(summary.ring, 6);
+  assert.equal(summary.hasAnyKnown, true);
+  assert.deepEqual(
+    summary.pills.map((p) => [p.id, p.text]),
+    [
+      ['context', 'est. 6.0%'],
+      ['speed', 'est. 42.3 tok/s'],
+      ['money', 'est. ≥ $0.42'],
+      ['balance', 'Anthropic: est. $30.00 left'],
+      ['plan', '38% plan'],
+    ],
+  );
+});
+
+test('switching model invalidates last-request context metrics', () => {
+  const data = makeRealResponse();
+  const same = effectiveContext(data.context, 'claude-sonnet-4', 'anthropic');
+  assert.equal(same.staleForSelectedModel, false);
+  assert.equal(same.percent.kind, 'estimated');
+
+  const switched = effectiveContext(data.context, 'gpt-4.1', 'openai');
+  assert.equal(switched.staleForSelectedModel, true);
+  assert.equal(switched.previousModel, 'claude-sonnet-4');
+  assert.equal(switched.used.kind, 'unknown');
+  assert.equal(switched.total.kind, 'unknown');
+  assert.equal(switched.percent.kind, 'unknown');
+
+  const summary = compactSummary(data, { selectedModel: 'gpt-4.1', selectedProvider: 'openai' });
+  assert.equal(summary.ring, null);
+  assert.equal(summary.pills.some((p) => p.id === 'context'), false);
+});
+
+test('buildHistoryDays fills empty dates between from and to newest-first', () => {
+  const items = buildHistoryDays({
+    from: '2026-12-20',
+    to: '2026-12-23',
+    currency: 'USD',
+    rows: [
+      {
+        date: '2026-12-22',
+        provider: 'anthropic',
+        no_cost: false,
+        spent: { kind: 'exact', value: 0.75, source: 'spend ledger', unit: 'USD' },
+      },
+    ],
+  });
+  assert.deepEqual(
+    items.map((item) => [item.kind, item.date]),
+    [
+      ['empty', '2026-12-23'],
+      ['row', '2026-12-22'],
+      ['empty', '2026-12-21'],
+      ['empty', '2026-12-20'],
+    ],
+  );
+});
+
+test('providerLabel formats azure_foundry, openai_compat, and claude plainly', () => {
+  assert.equal(providerLabel('azure_foundry'), 'Azure Foundry');
+  assert.equal(providerLabel('openai_compat'), 'OpenAI-compatible');
+  assert.equal(providerLabel('claude'), 'Claude');
+  assert.equal(providerLabel('anthropic'), 'Anthropic');
+});
+
+test('moneyPeriodNote returns non-empty note and ignores missing/empty values', () => {
+  const base = {
+    no_cost: false,
+    spent: { kind: 'estimated', value: 0.42, unit: 'USD' },
+    providers: [],
+  };
+  assert.equal(moneyPeriodNote(base), null);
+  assert.equal(moneyPeriodNote({ ...base, note: '' }), null);
+  assert.equal(moneyPeriodNote({ ...base, note: '   ' }), null);
+  assert.equal(
+    moneyPeriodNote({ ...base, note: 'Some replies may be missing or priced roughly.' }),
+    'Some replies may be missing or priced roughly.',
+  );
+});
+
+test('validateBalanceInput validates amount, date, and currency strictly', () => {
+  assert.deepEqual(validateBalanceInput('25.5', '2026-12-23', 'eur'), {
+    ok: true,
+    value: { amount: 25.5, currency: 'EUR', date: '2026-12-23' },
+  });
+  assert.equal(validateBalanceInput('', '2026-12-23', 'USD').ok, false);
+  assert.equal(validateBalanceInput('-5', '2026-12-23', 'USD').ok, false);
+  assert.equal(validateBalanceInput('abc', '2026-12-23', 'USD').ok, false);
+  assert.equal(validateBalanceInput('10', '2026-02-31', 'USD').ok, false);
+  assert.equal(validateBalanceInput('10', '23-12-2026', 'USD').ok, false);
+  assert.equal(validateBalanceInput('10', '2026-12-23', 'US').ok, false);
+});
+
+test('formatMeterError returns honest 403 and 404 messages', () => {
+  assert.equal(formatMeterError(403), FORBIDDEN_MESSAGE);
+  assert.equal(formatMeterError(403), 'This device may not do this.');
+  assert.equal(formatMeterError(404), UNAVAILABLE_MESSAGE);
+  assert.equal(formatMeterError(401), 'Not signed in.');
+  assert.equal(formatMeterError(0), "Can't reach Harness.");
+  assert.equal(formatMeterError(500, 'Server busy'), 'Server busy');
+});
