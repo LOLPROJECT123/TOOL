@@ -2,9 +2,19 @@
 //! hooks folders are read-only for a sandboxed command, each as a whole.
 //! `git_map` says where they are. The rules bind the command only: nothing
 //! is opened, held or changed for anyone else.
+//!
+//! On Linux a command that may write gets a private git folder in place of the
+//! project's `.git`, so that it can commit (`git_private`); what it made is
+//! taken over when it has ended (`git_takeover`). The settings and hooks of
+//! the repository stay as they are.
 
 use super::git_map::{self, GitMap};
+use super::git_private::{self, Seen, Settings};
+use super::git_takeover::{self, Outcome, Why};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// What a run that may write in `workspace` keeps read-only, or why it is
 /// not started. `home` is the gateway folder the command may also write to.
@@ -139,6 +149,16 @@ pub(crate) fn note_for_output(map: &GitMap, macos: bool, stdout: &[u8], stderr: 
 /// file in the project cannot be kept, and the command is not started.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn bwrap_args(map: &GitMap, ws: &Path) -> Result<Vec<PathBuf>, String> {
+    bwrap_args_with(map, ws, None)
+}
+
+/// The same, for a run that has a private git folder. That folder is bound over
+/// `.git`, after every bind for writing and before every read-only one. Of the
+/// repository's own git folder the command then sees only the objects, at
+/// `OBJECTS_AT`, and the hooks, `worktrees` and `modules` in their places,
+/// all read-only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn bwrap_args_with(map: &GitMap, ws: &Path, private: Option<&PrivateRun>) -> Result<Vec<PathBuf>, String> {
     let at = |p: &PathBuf| -> Result<PathBuf, String> {
         p.strip_prefix(&map.workspace)
             .map(|rel| ws.join(rel))
@@ -152,13 +172,369 @@ pub(crate) fn bwrap_args(map: &GitMap, ws: &Path) -> Result<Vec<PathBuf>, String
         )));
     }
     let mut args = Vec::new();
-    for (flag, paths) in [("--bind", &kept.names), ("--ro-bind", &kept.folders), ("--ro-bind", &kept.files)] {
-        for p in paths {
-            let p = at(p)?;
-            args.extend([PathBuf::from(flag), p.clone(), p]);
+    let mut bind = |flag: &str, from: PathBuf, to: PathBuf| args.extend([PathBuf::from(flag), from, to]);
+    for p in &kept.names {
+        bind("--bind", at(p)?, at(p)?);
+    }
+    if let Some(run) = private {
+        let real = &run.git_dir;
+        bind("--bind", run.private.clone(), at(real)?);
+        bind("--ro-bind", real.join("objects"), PathBuf::from(OBJECTS_AT));
+        let mut inside: Vec<PathBuf> = ["hooks", "worktrees", "modules"].iter().map(|n| real.join(n)).collect();
+        for dir in map.hooks_dirs.iter().filter(|d| d.starts_with(real)) {
+            if !inside.iter().any(|have| dir.starts_with(have)) {
+                inside.push(dir.clone());
+            }
+        }
+        for dir in inside.iter().filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())) {
+            bind("--ro-bind", at(dir)?, at(dir)?);
         }
     }
+    let own = private.map(|run| &run.git_dir);
+    for p in kept.folders.iter().filter(|p| Some(**p) != own).chain(&kept.files) {
+        bind("--ro-bind", at(p)?, at(p)?);
+    }
     Ok(args)
+}
+
+/// Where a run with a private folder reads the repository's objects.
+pub(crate) const OBJECTS_AT: &str = "/run/tool-git/0/objects";
+/// How long a private folder is kept when something in it was not taken over.
+const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Most bytes all kept private folders take together.
+const KEPT_CAP: u64 = 2 << 30;
+/// What a command that writes to a protected part is told in a run with a
+/// private folder, in place of `git_map::NOT_SAVED_NOTE`.
+pub(crate) const PRIVATE_RUN_NOTE: &str = "Sandboxed commands cannot change a repository's settings or hooks, or another repository in this folder. Use a normal terminal for those.";
+
+/// Which git folders can get a private folder, over the runs of this gateway.
+/// A git folder gets one only when no command that is still running could have
+/// made it: it was there at the launch of every such run that may write it.
+#[derive(Default)]
+pub(crate) struct Launches {
+    next: u64,
+    /// The runs that are not over: workspace, and its git folders at launch.
+    alive: Vec<(u64, PathBuf, BTreeSet<PathBuf>)>,
+    /// Git folders that the look after a run has named.
+    named: BTreeSet<PathBuf>,
+}
+
+impl Launches {
+    fn start(&mut self, workspace: &Path, git_dirs: &[PathBuf]) -> u64 {
+        self.next += 1;
+        self.alive.push((self.next, workspace.to_path_buf(), git_dirs.iter().cloned().collect()));
+        self.next
+    }
+
+    fn end(&mut self, run: u64) {
+        self.alive.retain(|(id, ..)| *id != run);
+    }
+
+    fn refusal(&self, git_dir: &Path) -> Option<&'static str> {
+        if self.named.contains(git_dir) {
+            return Some("the look after an earlier run named its git folder");
+        }
+        let newer = self.alive.iter().any(|(_, ws, had)| git_dir.starts_with(ws) && !had.contains(git_dir));
+        newer.then_some("its git folder was made while a command that is still running could write there")
+    }
+}
+
+static LAUNCHES: LazyLock<Mutex<Launches>> = LazyLock::new(Mutex::default);
+
+fn launches() -> std::sync::MutexGuard<'static, Launches> {
+    LAUNCHES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A run that may write, from its launch until it is dropped.
+pub(crate) struct Launched(u64);
+
+/// Call for every run that may write, before it is started.
+pub(crate) fn launched(map: &GitMap) -> Launched {
+    Launched(launches().start(&map.workspace, &map.git_dirs))
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        launches().end(self.0);
+    }
+}
+
+/// For the look after a run: `git_dir` gets no private folder from now on.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn name_git_folder(git_dir: &Path) {
+    launches().named.insert(git_dir.to_path_buf());
+}
+
+/// Whether a run gets a private folder. `None`: the project has no `.git` of
+/// its own, and nothing is said. `Some(Err)` says why there is none. `root`
+/// holds the run folders.
+pub(crate) fn private_git_dir(map: &GitMap, root: &Path, home: Option<&Path>) -> Option<Result<PathBuf, String>> {
+    let git_dir = map.workspace.join(".git");
+    let meta = std::fs::symlink_metadata(&git_dir).ok()?;
+    if !meta.is_dir() {
+        return Some(Err("its .git is a file, as in a linked worktree".into()));
+    }
+    if root.starts_with(&map.workspace) || home.is_some_and(|h| root.starts_with(h)) {
+        return Some(Err("TOOL's data folder is inside a folder the command can write".into()));
+    }
+    let alternates = std::fs::read_to_string(git_dir.join("objects/info/alternates")).unwrap_or_default();
+    let relative = alternates.lines().any(|l| !l.is_empty() && !l.starts_with('#') && !Path::new(l).is_absolute());
+    if relative {
+        return Some(Err("objects/info/alternates has a relative path".into()));
+    }
+    if let Some(why) = launches().refusal(&git_dir) {
+        return Some(Err(why.into()));
+    }
+    Some(Ok(git_dir))
+}
+
+/// The private folder of one run. One that is dropped before `end` is kept.
+pub(crate) struct PrivateRun {
+    root: PathBuf,
+    name: String,
+    /// The repository's own git folder.
+    git_dir: PathBuf,
+    /// The private git folder.
+    private: PathBuf,
+    done: bool,
+}
+
+impl PrivateRun {
+    /// `ws` is the path the workspace is bound at.
+    pub(crate) fn start(root: &Path, map: &GitMap, ws: &Path, git_dir: PathBuf) -> Result<Self, String> {
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        let seen = Seen { settings: Settings::Copy, objects: PathBuf::from(OBJECTS_AT), hooks: ws.join(".git/hooks") };
+        let private = git_private::snapshot(root, &name, &map.workspace, &git_dir, &seen)?;
+        Ok(PrivateRun { root: root.to_path_buf(), name, git_dir, private: private.git_dir, done: false })
+    }
+
+    /// The folder of this run.
+    pub(crate) fn folder(&self) -> PathBuf {
+        self.root.join(&self.name)
+    }
+
+    /// The private git folder.
+    #[cfg(test)]
+    pub(crate) fn private_git_folder(&self) -> &Path {
+        &self.private
+    }
+
+    /// The command was never started.
+    pub(crate) fn discard(mut self) {
+        self.done = true;
+        if let Err(e) = git_private::discard(&self.root, &self.name) {
+            tracing::warn!(error = %e, "A private git folder could not be deleted");
+        }
+    }
+
+    /// Call when the run is over. Gives the line for the owner, when there is
+    /// something to say.
+    /// `exit_code` is `None` when the run did not end with one, as when the
+    /// launcher was ended by a signal: its processes may not be gone yet.
+    pub(crate) fn end(mut self, timed_out: bool, cancelled: bool, exit_code: Option<i32>) -> Option<String> {
+        let folder = self.folder();
+        let line = match not_taken_over(timed_out, cancelled, exit_code) {
+            Some(why) => {
+                if let Err(e) = git_private::keep(&self.root, &self.name) {
+                    tracing::warn!(error = %e, "A private git folder could not be marked as kept");
+                }
+                Some(one_line(&format!("Git: nothing was taken over because {why}; kept in {}.", folder.display())))
+            }
+            None => outcome_line(&git_takeover::take_over(&folder, &self.git_dir)),
+        };
+        self.done = true;
+        git_private::sweep(&self.root, SystemTime::now(), KEPT_FOR, KEPT_CAP);
+        line
+    }
+}
+
+impl Drop for PrivateRun {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Err(e) = git_private::keep(&self.root, &self.name) {
+                tracing::warn!(error = %e, "A private git folder could not be marked as kept");
+            }
+        }
+    }
+}
+
+/// Why a run that is over is not taken over.
+fn not_taken_over(timed_out: bool, cancelled: bool, exit_code: Option<i32>) -> Option<&'static str> {
+    if cancelled {
+        Some("the command was stopped")
+    } else if timed_out {
+        Some("the command ran out of time")
+    } else if exit_code.is_none() {
+        Some("the command did not end with an exit code")
+    } else {
+        None
+    }
+}
+
+/// The run folders that no run of an earlier gateway process finished with.
+/// Call before the first run starts.
+pub(crate) fn unfinished_runs(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let folders = entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path());
+    folders.filter(|f| std::fs::symlink_metadata(f.join("kept")).is_err()).collect()
+}
+
+/// At the start of the gateway: hold the commits of the unfinished runs, delete
+/// or mark their folders, and delete what was kept long enough. Gives the
+/// lines for the log.
+pub(crate) fn end_unfinished_runs(root: &Path, folders: Vec<PathBuf>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for folder in folders {
+        let Some(name) = folder.file_name().and_then(|n| n.to_str()) else { continue };
+        let done = match git_private::read_record(&folder) {
+            Ok(record) => {
+                lines.extend(outcome_line(&git_takeover::recover(&folder, &record.git_dir)));
+                Ok(())
+            }
+            // Without a record the command was never started.
+            Err(_) if std::fs::symlink_metadata(folder.join("record.json")).is_err() => git_private::discard(root, name),
+            Err(_) => git_private::keep(root, name),
+        };
+        if let Err(e) = done {
+            tracing::warn!(error = %e, "A private git folder could not be ended");
+        }
+    }
+    git_private::sweep(root, SystemTime::now(), KEPT_FOR, KEPT_CAP);
+    lines
+}
+
+/// The line for a run that has no private folder.
+pub(crate) fn no_private_line(why: &str) -> String {
+    one_line(&format!("Git: no private git folder for this run ({why}), so this command cannot commit. Commit from a normal terminal."))
+}
+
+/// Text on one line, whatever it was made of.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect()
+}
+
+fn short(text: &str) -> String {
+    match text.char_indices().nth(200) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// The first of a list, and how many more there are.
+fn first_of(all: &[String]) -> Option<String> {
+    let first = short(all.first()?);
+    Some(match all.len() {
+        1 => first,
+        n => format!("{first} (and {} more)", n - 1),
+    })
+}
+
+fn reason(why: Why) -> &'static str {
+    match why {
+        Why::OwnerMoved => "you changed it meanwhile",
+        Why::IndexLocked => "another program holds the index lock",
+        Why::MarksOrSparse => "your staging area has marks or sparse checkout",
+        Why::InProgress => "a merge, rebase or the like is not finished",
+        Why::OtherWorktree => "the branch is checked out in another worktree",
+        Why::BadIndex => "the command's staging area cannot be used",
+        Why::TagExists => "the tag exists already",
+        Why::Stash => "a stash entry",
+        Why::Refused => "git did not accept it",
+        Why::Recovered => "the gateway stopped during the run",
+        Why::Submodules => "it adds or changes a submodule entry",
+        // A case added to the take-over without words of its own.
+        #[allow(unreachable_patterns)]
+        _ => "it could not be applied",
+    }
+}
+
+/// What the owner is told about a take-over, on one line. `None` when there
+/// was nothing to take over.
+pub(crate) fn outcome_line(out: &Outcome) -> Option<String> {
+    let kept_in = out.folder_kept.as_ref().map(|f| format!(" Kept in {}.", f.display())).unwrap_or_default();
+    if let Some(why) = &out.nothing_taken {
+        return Some(one_line(&format!("Git: nothing was taken over: {}.{kept_in}", short(why))));
+    }
+    let mut taken: Vec<String> = out
+        .created
+        .iter()
+        .chain(&out.moved)
+        .map(|r| {
+            let name = r.name.strip_prefix("refs/heads/").or_else(|| r.name.strip_prefix("refs/")).unwrap_or(&r.name);
+            if r.rewound {
+                format!("{name} (moved back)")
+            } else {
+                name.to_string()
+            }
+        })
+        .collect();
+    if out.head.is_some() {
+        taken.push("HEAD".into());
+    }
+    if out.index_updated {
+        taken.push("the staging area".into());
+    }
+    let mut left = Vec::new();
+    let held: Vec<String> = out
+        .kept
+        .iter()
+        .map(|k| {
+            let command = k.command.as_ref().map(|c| format!(", to use it: `{c}`")).unwrap_or_default();
+            format!("{} holds what was not applied ({}{command})", k.ref_name, reason(k.why))
+        })
+        .collect();
+    left.extend(first_of(&held));
+    if let Some(why) = out.index_left {
+        left.push(format!("your staging area stayed as it was ({})", reason(why)));
+    }
+    let named: Vec<String> = out
+        .not_applied
+        .iter()
+        .map(|n| match &n.command {
+            Some(c) => format!("{}: `{c}`", n.what),
+            None => n.what.clone(),
+        })
+        .collect();
+    // The take-over names only so many; `unlisted` says how many more.
+    left.extend(named.first().map(|first| match named.len() - 1 + out.unlisted {
+        0 => format!("not applied: {}", short(first)),
+        more => format!("not applied: {} (and {more} more)", short(first)),
+    }));
+    left.extend(first_of(&out.left_behind).map(|b| format!("left in the private folder: {b}")));
+    // Kept for something that has no words of its own here.
+    if left.is_empty() && out.folder_kept.is_some() {
+        left.push("not everything was taken over".to_string());
+    }
+
+    if taken.is_empty() && left.is_empty() && out.unsigned_commits == 0 {
+        return None;
+    }
+    let mut line = match taken.len() {
+        0 => "Git: nothing was taken over.".to_string(),
+        n if n > 5 => format!("Git: taken over: {} and {} more.", taken[..5].join(", "), n - 5),
+        _ => format!("Git: taken over: {}.", taken.join(", ")),
+    };
+    if !left.is_empty() {
+        line.push_str(&format!(" {}.", left.join("; ")));
+    }
+    if let Some(held) = &out.index_before {
+        line.push_str(&format!(" Your staging area from before is held as {}.", short(held)));
+    }
+    line.push_str(&kept_in);
+    if out.unsigned_commits > 0 {
+        line.push_str(&format!(" New commits without a signature: {}.", out.unsigned_commits));
+    }
+    Some(one_line(&line))
+}
+
+/// The command as it is started. In a run with a private folder a shell is the
+/// first process of the sandbox and runs the command as its child: with
+/// `exec`, so that a name is a program's as without the shell, never one of the
+/// shell's own commands.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn command_line<'a>(parts: &[&'a str], private: bool) -> Vec<&'a str> {
+    let first: &[&str] = if private { &["/bin/sh", "-c", "(exec \"$@\"); exit $?", "sh"] } else { &[] };
+    first.iter().chain(parts).copied().collect()
 }
 
 /// A string literal of the Seatbelt profile language.

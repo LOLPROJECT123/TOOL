@@ -526,8 +526,9 @@ fn write_settings(p: &Path, git_dir: &Path, seen: &Seen, settings: &Own) -> Resu
 }
 
 /// Last in the private settings, so that these count. The command has no
-/// signing key.
-const LAST_LINES: &[u8] = b"\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[core]\n\tsplitIndex = false\n\
+/// signing key. Two line ends first: a file may end in a backslash, which
+/// joins the next line to its last one.
+const LAST_LINES: &[u8] = b"\n\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[core]\n\tsplitIndex = false\n\
     [commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n\tforceSignAnnotated = false\n";
 
 /// The repository's own settings.
@@ -1244,6 +1245,17 @@ mod tests {
         let (_t, ws, root) = repository();
         std::fs::write(ws.join(".gitattributes"), "*.txt -filter\n*.md filter\n").unwrap();
         snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Copy)).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_ending_in_a_backslash_takes_none_of_the_last_lines() {
+        let (_t, ws, root) = repository();
+        let file = ws.join(".git/config");
+        let mut settings = std::fs::read(&file).unwrap();
+        settings.extend_from_slice(b"[user]\n\tnickname = a\\");
+        std::fs::write(&file, settings).unwrap();
+        let private = snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Copy)).unwrap();
+        assert_eq!(setting(&private, &ws, "gc.auto"), "0");
     }
 
     /// The second read of a snapshot sees a change of each of these.
