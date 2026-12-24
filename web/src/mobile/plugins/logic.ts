@@ -371,6 +371,36 @@ export function isCurrentDetailRequest(
   return requestSeq === activeSeq && openVersionId !== null && requestVersionId === openVersionId;
 }
 
+/**
+ * The result of an action belongs in the open sheet when that sheet shows the
+ * same version, even if it was closed and opened again in the meantime.
+ */
+export function resultBelongsInSheet(actionVersionId: string | null, openVersionId: string | null): boolean {
+  return actionVersionId !== null && actionVersionId === openVersionId;
+}
+
+/** Names one import request: the thing that is busy. */
+export function importKey(input: Pick<ImportFormInput, 'repo_path' | 'commit' | 'path'>): string {
+  return [input.repo_path.trim(), input.commit.trim().toLowerCase(), input.path.trim()].join('\n');
+}
+
+/** Failures that stay on the page, one per thing. */
+export type Failures = Record<string, string>;
+
+export function withFailure(failures: Failures, key: string, text: string): Failures {
+  return { ...failures, [key]: text };
+}
+
+export function importFailureText(repoPath: string, message: string): string {
+  return `Could not import from ${repoPath.trim()}: ${message}`;
+}
+
+/** A successful import settles the failures of that repository, not of others. */
+export function withoutRepoFailures(failures: Failures, repoPath: string): Failures {
+  const prefix = `${repoPath.trim()}\n`;
+  return Object.fromEntries(Object.entries(failures).filter(([key]) => !key.startsWith(prefix)));
+}
+
 export function canAutoOpenImported(openVersionId: string | null, lockOpen: boolean): boolean {
   return openVersionId === null && !lockOpen;
 }

@@ -127,6 +127,10 @@
   position: sticky;
   top: 0;
   z-index: 5;
+  max-height: 40dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  background: var(--bg-app);
 }
 
 .m-code-notice {

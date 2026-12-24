@@ -12,7 +12,12 @@ import {
   formatNumber,
   formatRank,
   formatTokens,
+  importFailureText,
+  importKey,
   isCurrentDetailRequest,
+  resultBelongsInSheet,
+  withFailure,
+  withoutRepoFailures,
   needsFullLayoutHint,
   originLabel,
   parseAdapters,
@@ -36,6 +41,7 @@ import {
 } from './logic';
 import type {
   AdapterItem,
+  Failures,
   ImportFormInput,
   LockCheckResult,
   Lockfile,
@@ -101,7 +107,6 @@ export default function PluginsScreen() {
   const detailSeqRef = useRef(0);
   const lockSeqRef = useRef(0);
   const importSeqRef = useRef(0);
-  const importBusyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -125,7 +130,14 @@ export default function PluginsScreen() {
   const [importOpen, setImportOpen] = useState(false);
   const [importForm, setImportForm] = useState<ImportFormInput>(EMPTY_IMPORT_FORM);
   const [importError, setImportError] = useState<string | null>(null);
-  const [importBusy, setImportBusy] = useState(false);
+  // Busy belongs to the import itself, so reopening the sheet keeps it.
+  const [importingKeys, setImportingKeys] = useState<Record<string, boolean>>({});
+  const [importFailures, setImportFailures] = useState<Failures>({});
+  const importingRef = useRef<Set<string>>(new Set());
+  const importFormRef = useRef(importForm);
+  useEffect(() => {
+    importFormRef.current = importForm;
+  }, [importForm]);
 
   const loadSkills = useCallback(async () => {
     const seq = ++skillsSeqRef.current;
@@ -282,34 +294,24 @@ export default function PluginsScreen() {
     else void loadTools();
   };
 
-  const reportError = (
-    msg: string,
-    targetVersionId: string | null,
-    targetDetailSeq: number | null,
-    packName: string,
-  ) => {
-    if (
-      targetVersionId !== null &&
-      targetDetailSeq !== null &&
-      isCurrentDetailRequest(targetDetailSeq, detailSeqRef.current, targetVersionId, openVersionRef.current)
-    ) {
+  // Results of actions go by the open version's id only: closing and reopening
+  // a version keeps it the same thing.
+  const inSheet = (versionId: string | null) => resultBelongsInSheet(versionId, openVersionRef.current);
+
+  const reportError = (msg: string, versionId: string | null, packName: string) => {
+    if (inSheet(versionId)) {
       setDetailError(msg);
     } else {
       setActionError(`${packName}: ${msg}`);
     }
   };
 
-  const runActivate = async (name: string, versionId: string, versionNo: number | null, fromDetail: boolean) => {
-    const targetVersionId = fromDetail ? versionId : null;
-    const detailSeq = fromDetail ? detailSeqRef.current : null;
+  const runActivate = async (name: string, versionId: string, versionNo: number | null) => {
     const key = `activate:${name}:${versionId}`;
     if (busyKeysRef.current.has(key)) return;
     busyKeysRef.current.add(key);
     setBusyKeys((prev) => ({ ...prev, [key]: true }));
-    if (
-      detailSeq !== null &&
-      isCurrentDetailRequest(detailSeq, detailSeqRef.current, versionId, openVersionRef.current)
-    ) {
+    if (inSheet(versionId)) {
       setDetailError(null);
       setDetailNotice(null);
     } else {
@@ -325,25 +327,18 @@ export default function PluginsScreen() {
       if (!mountedRef.current) return;
       const label = versionNo !== null ? `version ${versionNo}` : 'the selected version';
       const msg = `Now using ${label} of "${name}". You still need to switch it on in each chat where you want it.`;
-      const stillCurrentDetail =
-        detailSeq !== null &&
-        isCurrentDetailRequest(detailSeq, detailSeqRef.current, versionId, openVersionRef.current);
-      if (stillCurrentDetail) {
+      if (inSheet(versionId)) {
         setDetailNotice(msg);
       } else {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (
-        mountedRef.current &&
-        detailSeq !== null &&
-        isCurrentDetailRequest(detailSeq, detailSeqRef.current, versionId, openVersionRef.current)
-      ) {
+      if (mountedRef.current && inSheet(versionId)) {
         await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, 'Could not use this skill pack version.'), targetVersionId, detailSeq, name);
+      reportError(messageOf(e, 'Could not use this skill pack version.'), versionId, name);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -357,18 +352,13 @@ export default function PluginsScreen() {
     }
   };
 
-  const runDisable = async (name: string, fromDetail: boolean) => {
-    const requestedVersionId = fromDetail ? openVersionRef.current : null;
-    const detailSeq = fromDetail ? detailSeqRef.current : null;
+  // `versionId` is the version being switched off (the one in use).
+  const runDisable = async (name: string, versionId: string) => {
     const key = `disable:${name}`;
     if (busyKeysRef.current.has(key)) return;
     busyKeysRef.current.add(key);
     setBusyKeys((prev) => ({ ...prev, [key]: true }));
-    if (
-      requestedVersionId !== null &&
-      detailSeq !== null &&
-      isCurrentDetailRequest(detailSeq, detailSeqRef.current, requestedVersionId, openVersionRef.current)
-    ) {
+    if (inSheet(versionId)) {
       setDetailError(null);
       setDetailNotice(null);
     } else {
@@ -383,27 +373,18 @@ export default function PluginsScreen() {
       );
       if (!mountedRef.current) return;
       const msg = `Disabled "${name}" in every chat.`;
-      const stillCurrentDetail =
-        requestedVersionId !== null &&
-        detailSeq !== null &&
-        isCurrentDetailRequest(detailSeq, detailSeqRef.current, requestedVersionId, openVersionRef.current);
-      if (stillCurrentDetail) {
+      if (inSheet(versionId)) {
         setDetailNotice(msg);
       } else {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (
-        mountedRef.current &&
-        requestedVersionId !== null &&
-        detailSeq !== null &&
-        isCurrentDetailRequest(detailSeq, detailSeqRef.current, requestedVersionId, openVersionRef.current)
-      ) {
-        await openVersionDetail(requestedVersionId, { preserveNotice: true });
+      if (mountedRef.current && inSheet(versionId)) {
+        await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, 'Could not disable skill pack.'), requestedVersionId, detailSeq, name);
+      reportError(messageOf(e, 'Could not disable skill pack.'), versionId, name);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -420,7 +401,6 @@ export default function PluginsScreen() {
   const runDecide = async (version: SkillVersionDetail, decision: 'approve' | 'reject') => {
     // Guard against stale sheet state.
     if (openVersionRef.current !== version.id) return;
-    const detailSeq = detailSeqRef.current;
     const key = `decide:${version.id}`;
     if (busyKeysRef.current.has(key)) return;
     busyKeysRef.current.add(key);
@@ -442,21 +422,18 @@ export default function PluginsScreen() {
         decision === 'approve'
           ? `Approved "${version.name}". You can choose to use this version now.`
           : `Rejected "${version.name}".`;
-      if (isCurrentDetailRequest(detailSeq, detailSeqRef.current, version.id, openVersionRef.current)) {
+      if (inSheet(version.id)) {
         setDetailNotice(msg);
       } else {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (
-        mountedRef.current &&
-        isCurrentDetailRequest(detailSeq, detailSeqRef.current, version.id, openVersionRef.current)
-      ) {
+      if (mountedRef.current && inSheet(version.id)) {
         await openVersionDetail(version.id, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, `Could not ${decision} skill pack.`), version.id, detailSeq, version.name);
+      reportError(messageOf(e, `Could not ${decision} skill pack.`), version.id, version.name);
     } finally {
       busyKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -490,8 +467,6 @@ export default function PluginsScreen() {
   const openImport = () => {
     importSeqRef.current += 1;
     importOpenRef.current = true;
-    importBusyRef.current = false;
-    setImportBusy(false);
     setImportError(null);
     setImportForm((prev) => ({ ...prev, own_work: false }));
     setImportOpen(true);
@@ -500,8 +475,6 @@ export default function PluginsScreen() {
   const closeImport = () => {
     importSeqRef.current += 1;
     importOpenRef.current = false;
-    importBusyRef.current = false;
-    setImportBusy(false);
     setImportForm((prev) => ({ ...prev, own_work: false }));
     setImportOpen(false);
   };
@@ -573,16 +546,26 @@ export default function PluginsScreen() {
 
   const submitImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (importBusyRef.current) return;
+    const key = importKey(importForm);
+    if (importingRef.current.has(key)) return;
     setImportError(null);
     const validated = validateImportForm(importForm);
     if (!validated.ok) {
       setImportError(validated.error);
       return;
     }
-    const seq = ++importSeqRef.current;
-    importBusyRef.current = true;
-    setImportBusy(true);
+    const seq = importSeqRef.current;
+    const repoPath = importForm.repo_path;
+    const showsThisImport = () => importOpenRef.current && importKey(importFormRef.current) === key;
+    const reportImportError = (msg: string) => {
+      if (showsThisImport()) {
+        setImportError(msg);
+      } else {
+        setImportFailures((prev) => withFailure(prev, key, importFailureText(repoPath, msg)));
+      }
+    };
+    importingRef.current.add(key);
+    setImportingKeys((prev) => ({ ...prev, [key]: true }));
     try {
       const raw = await getJson<unknown>(
         '/api/skill-packs/import',
@@ -592,22 +575,20 @@ export default function PluginsScreen() {
       if (!mountedRef.current) return;
       const parsed = parseImportResult(raw);
       if (!parsed.ok) {
-        if (importOpenRef.current && importSeqRef.current === seq) {
-          setImportError(parsed.error);
-        } else {
-          setActionError(parsed.error);
-        }
+        reportImportError(parsed.error);
         return;
       }
       if (parsed.value.earlier_rejected) {
         setEarlierRejectedIds((prev) => ({ ...prev, [parsed.value.version_id]: true }));
       }
-      const isCurrentImportSheet = importOpenRef.current && importSeqRef.current === seq;
-      if (isCurrentImportSheet) {
+      setImportFailures((prev) => withoutRepoFailures(prev, repoPath));
+      const isCurrentImportSheet = showsThisImport() && importSeqRef.current === seq;
+      if (showsThisImport()) {
         importOpenRef.current = false;
         setImportOpen(false);
-        setImportForm(EMPTY_IMPORT_FORM);
       }
+      // Clear only the draft that was imported.
+      setImportForm((prev) => (importKey(prev) === key ? EMPTY_IMPORT_FORM : prev));
       setActionNotice(
         parsed.value.existing
           ? `"${parsed.value.name}" was already imported at this commit.`
@@ -626,25 +607,22 @@ export default function PluginsScreen() {
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = messageOf(err, 'Could not import skill pack.');
-      if (importOpenRef.current && importSeqRef.current === seq) {
-        setImportError(msg);
-      } else {
-        setActionError(msg);
-      }
+      reportImportError(messageOf(err, 'Could not import skill pack.'));
     } finally {
-      if (importSeqRef.current === seq) {
-        importBusyRef.current = false;
-        if (mountedRef.current) {
-          setImportBusy(false);
-          if (importOpenRef.current) {
-            // Clear own-work confirmation after every import attempt.
-            setImportForm((prev) => ({ ...prev, own_work: false }));
-          }
-        }
+      importingRef.current.delete(key);
+      if (mountedRef.current) {
+        setImportingKeys((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        // Clear own-work confirmation after every import attempt.
+        setImportForm((prev) => (importKey(prev) === key ? { ...prev, own_work: false } : prev));
       }
     }
   };
+
+  const importBusy = Boolean(importingKeys[importKey(importForm)]);
 
   const filteredSkills = useMemo(() => {
     if (!skills) return [];
@@ -725,6 +703,21 @@ export default function PluginsScreen() {
           {actionError}
         </p>
       )}
+      {!detailVersionId && !lockOpen && !importOpen &&
+        Object.entries(importFailures).map(([key, text]) => (
+          <p key={key} className="m-problem" role="alert">
+            {text}{' '}
+            <button
+              type="button"
+              className="m-text-button"
+              onClick={() =>
+                setImportFailures((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => k !== key)))
+              }
+            >
+              Dismiss
+            </button>
+          </p>
+        ))}
       {actionNotice && !detailVersionId && (
         <p className="pl-notice" role="status">
           {actionNotice}
@@ -812,7 +805,7 @@ export default function PluginsScreen() {
                           className="m-pill"
                           aria-label={`Disable ${pack.name} in every chat`}
                           disabled={Boolean(busyKeys[`disable:${pack.name}`])}
-                          onClick={() => void runDisable(pack.name, false)}
+                          onClick={() => void runDisable(pack.name, pack.active_version_id as string)}
                         >
                           Disable
                         </button>
@@ -827,7 +820,6 @@ export default function PluginsScreen() {
                               pack.name,
                               recommendedActivate.id,
                               recommendedActivate.version_no,
-                              false,
                             )
                           }
                         >
@@ -871,7 +863,7 @@ export default function PluginsScreen() {
                                     aria-label={`Use ${verLabel} of ${pack.name}`}
                                     disabled={Boolean(busyKeys[`activate:${pack.name}:${ver.id}`])}
                                     onClick={() =>
-                                      void runActivate(pack.name, ver.id, ver.version_no, false)
+                                      void runActivate(pack.name, ver.id, ver.version_no)
                                     }
                                   >
                                     {ver.version_no !== null
@@ -1198,7 +1190,7 @@ export default function PluginsScreen() {
                         aria-label={`Use version ${formatNumber(detail.version_no)} of ${detail.name}`}
                         disabled={Boolean(busyKeys[`activate:${detail.name}:${detail.id}`])}
                         onClick={() =>
-                          void runActivate(detail.name, detail.id, detail.version_no, true)
+                          void runActivate(detail.name, detail.id, detail.version_no)
                         }
                       >
                         {detail.version_no !== null
@@ -1212,7 +1204,7 @@ export default function PluginsScreen() {
                         className="m-pill"
                         aria-label={`Disable ${detail.name} in every chat`}
                         disabled={Boolean(busyKeys[`disable:${detail.name}`])}
-                        onClick={() => void runDisable(detail.name, true)}
+                        onClick={() => void runDisable(detail.name, detail.id)}
                       >
                         Disable
                       </button>

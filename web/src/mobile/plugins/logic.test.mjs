@@ -28,7 +28,30 @@ import {
   skillPackStatus,
   updateImportField,
   validateImportForm,
+  resultBelongsInSheet,
+  importKey,
+  importFailureText,
+  withFailure,
+  withoutRepoFailures,
 } from './logic.ts';
+
+describe('results of actions', () => {
+  it('belong in the sheet that shows the same version, also after reopening', () => {
+    assert.equal(resultBelongsInSheet('v2', 'v2'), true);
+    assert.equal(resultBelongsInSheet('v2', 'v3'), false);
+    assert.equal(resultBelongsInSheet('v2', null), false);
+    assert.equal(resultBelongsInSheet(null, null), false);
+  });
+
+  it('names the repository and clears only that repository after a later import', () => {
+    const a = importKey({ repo_path: ' one ', commit: 'AB', path: 'x' });
+    assert.equal(a, importKey({ repo_path: 'one', commit: 'ab', path: 'x' }));
+    const text = importFailureText(' one ', 'Nope.');
+    assert.equal(text, 'Could not import from one: Nope.');
+    const failures = withFailure(withFailure({}, a, text), importKey({ repo_path: 'two', commit: 'ab', path: '' }), 'two');
+    assert.deepEqual(Object.values(withoutRepoFailures(failures, 'one')), ['two']);
+  });
+});
 
 const baseDetail = {
   id: 'v2',

@@ -5,6 +5,7 @@ import { Sheet } from '../shell/Sheet';
 import {
   DIFF_PAGE_SIZE,
   classifyDiffLines,
+  createPendingName,
   diffEmptyState,
   extractUntrackedFiles,
   findMainWorktreePath,
@@ -25,9 +26,12 @@ import {
   shouldShowForceDelete,
   validateBaseRef,
   validateWorktreeTaskId,
+  withFailure,
+  withoutFailure,
   worktreeStatusBadge,
   type CheckpointItem,
   type CodeSegment,
+  type Failures,
   type OpenSpecChangeEntry,
   type PrFeedbackItem,
   type WorktreeDiff,
@@ -66,14 +70,17 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [prItems, setPrItems] = useState<ListState<PrFeedbackItem[]>>({ ...INITIAL_LIST });
   const [checkpoints, setCheckpoints] = useState<ListState<CheckpointItem[]>>({ ...INITIAL_LIST });
 
-  const [worktreeBanner, setWorktreeBanner] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
-  const bannerRef = useRef<HTMLParagraphElement | null>(null);
+  const [worktreeBanner, setWorktreeBanner] = useState<string | null>(null);
+  // Failed creates and deletes, one per worktree. Only Dismiss or a later
+  // success of the same one clears it.
+  const [failures, setFailures] = useState<Failures>({});
+  const bannerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (worktreeBanner) {
+    if (worktreeBanner || Object.keys(failures).length > 0) {
       bannerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [worktreeBanner]);
+  }, [worktreeBanner, failures]);
 
   const mountedRef = useRef(true);
   const worktreesSeqRef = useRef(0);
@@ -94,14 +101,15 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [creating, setCreating] = useState(false);
   const createGenRef = useRef(0);
   const createOpenRef = useRef(false);
-  const creatingRef = useRef(false);
+  // Busy belongs to the worktree being made, so reopening the sheet keeps it.
+  const creatingRef = useRef<Set<string>>(new Set());
+  const [creatingNames, setCreatingNames] = useState<Record<string, boolean>>({});
 
   const [deleteTarget, setDeleteTarget] = useState<WorktreeInfo | null>(null);
   const [forceDelete, setForceDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
   const deletingIdsRef = useRef<Set<string>>(new Set());
-  const deleteGenRef = useRef(0);
   const deleteTargetIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -113,7 +121,6 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       reviewsSeqRef.current += 1;
       diffGenRef.current += 1;
       createGenRef.current += 1;
-      deleteGenRef.current += 1;
     };
   }, []);
 
@@ -268,7 +275,6 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const openCreate = () => {
     createGenRef.current += 1;
     createOpenRef.current = true;
-    creatingRef.current = false;
     setTaskInput('');
     setBaseRefInput('');
     setCreateError(null);
@@ -279,14 +285,13 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const closeCreate = useCallback(() => {
     createGenRef.current += 1;
     createOpenRef.current = false;
-    creatingRef.current = false;
     setCreating(false);
     setCreateOpen(false);
   }, []);
 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
-    if (creatingRef.current) return;
+    if (creatingRef.current.has(createPendingName(taskInput))) return;
     setCreateError(null);
 
     const taskCheck = validateWorktreeTaskId(taskInput);
@@ -302,7 +307,8 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
 
     const gen = ++createGenRef.current;
     const targetName = taskCheck.value;
-    creatingRef.current = true;
+    creatingRef.current.add(targetName);
+    setCreatingNames((prev) => ({ ...prev, [targetName]: true }));
     setCreating(true);
     let succeeded = false;
     try {
@@ -316,12 +322,19 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       if (createGenRef.current === gen && createOpenRef.current) {
         setCreateError(msg);
       } else {
-        setWorktreeBanner({ kind: 'error', text: `Could not create ${targetName}: ${msg}` });
+        setFailures((prev) =>
+          withFailure(prev, `create:${targetName}`, `Could not create ${targetName}: ${msg}`),
+        );
       }
     } finally {
-      if (createGenRef.current === gen) {
-        creatingRef.current = false;
-        if (mountedRef.current) setCreating(false);
+      creatingRef.current.delete(targetName);
+      if (mountedRef.current) {
+        setCreatingNames((prev) => {
+          const next = { ...prev };
+          delete next[targetName];
+          return next;
+        });
+        if (createGenRef.current === gen) setCreating(false);
       }
     }
 
@@ -330,14 +343,13 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
         createOpenRef.current = false;
         setCreateOpen(false);
       }
-      setWorktreeBanner({ kind: 'info', text: `Created worktree ${targetName}.` });
+      setFailures((prev) => withoutFailure(prev, `create:${targetName}`));
+      setWorktreeBanner(`Created worktree ${targetName}.`);
       await loadWorktrees();
     }
   };
 
   const openDelete = (wt: WorktreeInfo) => {
-    const gen = deleteGenRef.current + 1;
-    deleteGenRef.current = gen;
     deleteTargetIdRef.current = wt.task_id;
     setDeleteTarget(wt);
     setForceDelete(false);
@@ -345,7 +357,6 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   };
 
   const closeDelete = useCallback(() => {
-    deleteGenRef.current += 1;
     deleteTargetIdRef.current = null;
     setDeleteTarget(null);
   }, []);
@@ -355,7 +366,6 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     const target = deleteTarget;
     const targetId = target.task_id;
     if (deletingIdsRef.current.has(targetId)) return;
-    const gen = ++deleteGenRef.current;
     const useForce = forceDelete;
     setDeleteError(null);
     deletingIdsRef.current.add(targetId);
@@ -377,13 +387,13 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     } catch (e) {
       if (!mountedRef.current) return;
       const msg = messageOf(e, 'Could not delete worktree.');
-      if (isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) {
+      if (deleteTargetIdRef.current === targetId) {
         setDeleteError(msg);
         if (!shouldShowForceDelete(target, msg)) {
           setForceDelete(false);
         }
       } else {
-        setWorktreeBanner({ kind: 'error', text: `Could not delete ${targetId}: ${msg}` });
+        setFailures((prev) => withFailure(prev, `delete:${targetId}`, `Could not delete ${targetId}: ${msg}`));
       }
     } finally {
       deletingIdsRef.current.delete(targetId);
@@ -398,14 +408,12 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     }
 
     if (succeeded && mountedRef.current) {
-      if (isCurrentRequest(deleteTargetIdRef.current, targetId, deleteGenRef.current, gen)) {
+      if (deleteTargetIdRef.current === targetId) {
         deleteTargetIdRef.current = null;
         setDeleteTarget(null);
       }
-      setWorktreeBanner({
-        kind: 'info',
-        text: formatDeleteResultMessage(targetId, useForce, deleteNotice),
-      });
+      setFailures((prev) => withoutFailure(prev, `delete:${targetId}`));
+      setWorktreeBanner(formatDeleteResultMessage(targetId, useForce, deleteNotice));
       await loadWorktrees();
     }
   };
@@ -423,6 +431,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const emptyDiffKind = diffState.status === 'ready' ? diffEmptyState(diffState.data) : 'empty';
   const untrackedFiles = diffState.status === 'ready' ? extractUntrackedFiles(diffState.data.changed_files) : [];
   const isDeletingCurrent = deleteTarget ? Boolean(deletingIds[deleteTarget.task_id]) : false;
+  const createPending = Boolean(creatingNames[createPendingName(taskInput)]);
 
   return (
     <div className="m-code">
@@ -452,17 +461,30 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
         </button>
       </div>
 
-      {segment === 'worktrees' && (
-        <>
+      {(worktreeBanner || Object.keys(failures).length > 0) && (
+        <div ref={bannerRef} className="m-code-banner">
+          {Object.entries(failures).map(([key, text]) => (
+            <p key={key} className="m-problem" role="alert">
+              {revealHiddenChars(text)}{' '}
+              <button
+                type="button"
+                className="m-text-button"
+                onClick={() => setFailures((prev) => withoutFailure(prev, key))}
+              >
+                Dismiss
+              </button>
+            </p>
+          ))}
           {worktreeBanner && (
-            <p
-              ref={bannerRef}
-              className={`m-code-banner ${worktreeBanner.kind === 'error' ? 'm-problem' : 'm-code-notice'}`}
-              role={worktreeBanner.kind === 'error' ? 'alert' : 'status'}
-            >
-              {worktreeBanner.text}
+            <p className="m-code-notice" role="status">
+              {worktreeBanner}
             </p>
           )}
+        </div>
+      )}
+
+      {segment === 'worktrees' && (
+        <>
           {worktrees.loading && !worktrees.data && <p className="m-note">Loading worktrees…</p>}
           {worktrees.error && (
             <p className={worktrees.data ? 'm-code-stale' : 'm-problem'} role="alert">
@@ -778,8 +800,12 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                 </p>
               )}
               <div className="m-code-card-actions">
-                <button type="submit" className="m-code-btn m-code-btn-primary" disabled={creating}>
-                  {creating ? 'Creating…' : 'Create'}
+                <button
+                  type="submit"
+                  className="m-code-btn m-code-btn-primary"
+                  disabled={creating || createPending}
+                >
+                  {creating || createPending ? 'Creating…' : 'Create'}
                 </button>
                 <button
                   type="button"

@@ -252,10 +252,6 @@ export function hasStoppingBgJob(commands: BgJob[]): boolean {
   return commands.some((c) => c.state === 'stopping');
 }
 
-export function isRequestCurrent(currentSeq: number, requestSeq: number): boolean {
-  return currentSeq === requestSeq;
-}
-
 function normalizeProbe(raw: unknown): ProbeReport | null {
   if (!isRecord(raw)) return null;
   return {
@@ -505,6 +501,43 @@ export function parseRecentItemId(itemId: string | null): { kind: 'task' | 'agen
 
 export function formatCommand(argv: string[]): string {
   return argv.length > 0 ? argv.join(' ') : '(empty command)';
+}
+
+/**
+ * For a read that is also polled. `run` always reads; `poll` reads only when no
+ * read is still waiting, so a slow answer is not thrown away by the next tick.
+ */
+export function makePollGate() {
+  let waiting = 0;
+  const run = async (load: () => Promise<void>) => {
+    waiting += 1;
+    try {
+      await load();
+    } finally {
+      waiting -= 1;
+    }
+  };
+  const poll = (load: () => Promise<void>) => (waiting === 0 ? run(load) : Promise.resolve());
+  return { run, poll };
+}
+
+/** Failures that stay on the page until dismissed, one per thing. */
+export type Failures = Record<string, string>;
+
+export function withFailure(failures: Failures, id: string, text: string): Failures {
+  return { ...failures, [id]: text };
+}
+
+export function withoutFailure(failures: Failures, id: string): Failures {
+  if (!(id in failures)) return failures;
+  const next = { ...failures };
+  delete next[id];
+  return next;
+}
+
+/** A failed Stop shown away from its sheet says which command it was. */
+export function stopFailureText(argv: string[], message: string): string {
+  return `Could not stop ${formatCommand(argv)}: ${message}`;
 }
 
 export function formatTimestamp(iso: string | null): string {

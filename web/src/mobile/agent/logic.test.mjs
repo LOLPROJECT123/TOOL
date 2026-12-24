@@ -12,8 +12,11 @@ import {
   formatSandboxTierName,
   hasStoppingBgJob,
   isBgJobStoppable,
-  isRequestCurrent,
   isVisibleAgent,
+  makePollGate,
+  stopFailureText,
+  withFailure,
+  withoutFailure,
   normalizeAdapters,
   normalizeBgJobs,
   normalizeInboxSummary,
@@ -189,9 +192,45 @@ describe('normalizeBgJobs and stop handling', () => {
     assert.equal(formatExitCode('running', null), null);
   });
 
-  it('ignores stale responses after sheet close', () => {
-    assert.equal(isRequestCurrent(2, 2), true);
-    assert.equal(isRequestCurrent(3, 2), false);
+  it('skips a poll while the previous read is still waiting', async () => {
+    let started = 0;
+    const releases = [];
+    const gate = makePollGate();
+    const load = () => {
+      started += 1;
+      return new Promise((resolve) => releases.push(resolve));
+    };
+    const first = gate.poll(load);
+    const skipped = gate.poll(load);
+    assert.equal(started, 1);
+    releases.shift()();
+    await Promise.all([first, skipped]);
+    const second = gate.poll(load);
+    assert.equal(started, 2);
+    releases.shift()();
+    await second;
+  });
+
+  it('still reads on request, and polls again after a failed read', async () => {
+    let started = 0;
+    let fail = true;
+    const gate = makePollGate();
+    const load = async () => {
+      started += 1;
+      if (fail) throw new Error('no');
+    };
+    await assert.rejects(gate.run(load));
+    fail = false;
+    await gate.poll(load);
+    assert.equal(started, 2);
+  });
+
+  it('names the command and keeps one failure from replacing another', () => {
+    const one = withFailure({}, 'a', stopFailureText(['npm', 'run', 'dev'], 'Nope.'));
+    assert.equal(one.a, 'Could not stop npm run dev: Nope.');
+    const two = withFailure(one, 'b', stopFailureText(['node', 'x.js'], 'No.'));
+    assert.deepEqual(Object.keys(two), ['a', 'b']);
+    assert.deepEqual(Object.keys(withoutFailure(two, 'b')), ['a']);
   });
 });
 
