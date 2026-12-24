@@ -69,6 +69,28 @@ test('splitMarkdownFences handles LF, CRLF, trailing spaces, and unclosed fences
   assert.deepEqual(splitMarkdownFences(noLang), [
     { type: 'code', lang: 'code', body: 'echo hi' },
   ]);
+
+  const emptyBlock = '```ts\n```\nAfter';
+  assert.deepEqual(splitMarkdownFences(emptyBlock), [
+    { type: 'code', lang: 'ts', body: '' },
+    { type: 'text', body: 'After' },
+  ]);
+
+  const trailingBlank = '```ts\na\n\n```';
+  assert.deepEqual(splitMarkdownFences(trailingBlank), [
+    { type: 'code', lang: 'ts', body: 'a\n' },
+  ]);
+
+  const indented = '  ```ts\nx\n  ```';
+  assert.deepEqual(splitMarkdownFences(indented), [
+    { type: 'code', lang: 'ts', body: 'x' },
+  ]);
+
+  const midLine = 'Use ```inline``` here\n```js\nconst y = 2;\n```';
+  assert.deepEqual(splitMarkdownFences(midLine), [
+    { type: 'text', body: 'Use ```inline``` here\n' },
+    { type: 'code', lang: 'js', body: 'const y = 2;' },
+  ]);
 });
 
 test('parseOptionalPositiveInt handles whitespace, invalid values, and valid numbers', () => {
@@ -121,6 +143,7 @@ test('formatBtwCost formats finite numbers to 5 decimals and returns null otherw
   assert.equal(formatBtwCost(1.5), '1.50000');
 
   assert.equal(formatBtwCost(Number.NaN), null);
+  assert.equal(formatBtwCost(-0.001), null);
   assert.equal(formatBtwCost(Number.POSITIVE_INFINITY), null);
   assert.equal(formatBtwCost('0.01'), null);
   assert.equal(formatBtwCost(null), null);

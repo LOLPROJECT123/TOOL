@@ -77,10 +77,16 @@ export const BtwPanel: React.FC<Props> = ({
   const [limit, setLimit] = useState(20);
   const [shown, setShown] = useState<string | null>(null);
   const askedSessionRef = useRef(sessionId);
+  const inFlightSessionRef = useRef<string | null>(null);
+  const privacyRef = useRef(privacyClass);
   const mountedRef = useRef(true);
   const lastAutoQuestionRef = useRef('');
   const openerRef = useRef<HTMLElement | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    privacyRef.current = privacyClass;
+  }, [privacyClass]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -92,8 +98,9 @@ export const BtwPanel: React.FC<Props> = ({
     };
   }, []);
 
+  const paidAllowed = privacyClass === 'api_ok';
   const paidModels = models.filter((m) => !isLocal(m) && m.provider !== 'local_builtin');
-  const paid = privacyClass === 'local_only' ? undefined : paidModels.find((m) => keyOf(m) === choice);
+  const paid = paidAllowed ? paidModels.find((m) => keyOf(m) === choice) : undefined;
 
   const body = (text: string, model: BtwModel | undefined, sid: string = sessionId) => ({
     session_id: sid,
@@ -106,8 +113,15 @@ export const BtwPanel: React.FC<Props> = ({
     fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
 
   const ask = async (text: string, picked: BtwModel | undefined) => {
-    if (!text.trim() || busy) return;
     const askedSid = askedSessionRef.current;
+    if (!text.trim() || inFlightSessionRef.current === askedSid) return;
+    if (picked && privacyRef.current !== 'api_ok') {
+      setChoice('');
+      setQuote(null);
+      setError('Paid models are not allowed by the current privacy setting.');
+      return;
+    }
+    inFlightSessionRef.current = askedSid;
     setBusy(true);
     setError(null);
     try {
@@ -120,6 +134,11 @@ export const BtwPanel: React.FC<Props> = ({
           return;
         }
         if (isLocal(checked.model)) model = checked.model;
+      } else if (privacyRef.current !== 'api_ok') {
+        setChoice('');
+        setQuote(null);
+        setError('Paid models are not allowed by the current privacy setting.');
+        return;
       }
       const res = await post('/api/btw/ask', {
         ...body(text, model, askedSid),
@@ -140,6 +159,9 @@ export const BtwPanel: React.FC<Props> = ({
         setError('Could not reach the gateway. The question was not answered.');
       }
     } finally {
+      if (inFlightSessionRef.current === askedSid) {
+        inFlightSessionRef.current = null;
+      }
       if (mountedRef.current && askedSessionRef.current === askedSid) {
         setBusy(false);
       }
@@ -149,6 +171,7 @@ export const BtwPanel: React.FC<Props> = ({
   useEffect(() => {
     if (askedSessionRef.current !== sessionId) {
       askedSessionRef.current = sessionId;
+      inFlightSessionRef.current = null;
       setItems([]);
       setShown(null);
       setError(null);
@@ -164,9 +187,10 @@ export const BtwPanel: React.FC<Props> = ({
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error);
         if (stale || !mountedRef.current || askedSessionRef.current !== sessionId) return;
-        setLimit(data.shown_limit ?? 20);
+        setLimit(typeof data.shown_limit === 'number' ? data.shown_limit : 20);
+        const historyItems: Item[] = Array.isArray(data.items) ? (data.items as Item[]) : [];
         // Keep an answer that arrived while the history was loading.
-        setItems((prev) => [...prev, ...(data.items as Item[]).filter((i) => !prev.some((p) => p.id === i.id))]);
+        setItems((prev) => [...prev, ...historyItems.filter((i) => !prev.some((p) => p.id === i.id))]);
       })
       .catch(() => {
         if (!stale && mountedRef.current && askedSessionRef.current === sessionId) {
@@ -185,8 +209,9 @@ export const BtwPanel: React.FC<Props> = ({
       lastAutoQuestionRef.current = '';
       return;
     }
-    if (question === lastAutoQuestionRef.current) return;
-    lastAutoQuestionRef.current = question;
+    const autoKey = `${sessionId}::${question}`;
+    if (autoKey === lastAutoQuestionRef.current) return;
+    lastAutoQuestionRef.current = autoKey;
     onAsked();
     setDraft(question);
     void ask(question, undefined);
@@ -194,18 +219,18 @@ export const BtwPanel: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [question, sessionId]);
 
-  // Clear paid selection whenever privacy becomes local_only.
+  // Clear paid selection whenever privacy does not explicitly allow paid API calls.
   useEffect(() => {
-    if (privacyClass === 'local_only' && choice !== '') {
+    if (!paidAllowed && choice !== '') {
       setChoice('');
       setQuote(null);
     }
-  }, [privacyClass, choice]);
+  }, [paidAllowed, choice]);
 
   // Name and cost of a paid model, before it can be asked.
   useEffect(() => {
     setQuote(null);
-    if (!paid || privacyClass === 'local_only') return;
+    if (!paid || !paidAllowed) return;
     let stale = false;
     const sid = sessionId;
     const timer = window.setTimeout(() => {
@@ -286,7 +311,7 @@ export const BtwPanel: React.FC<Props> = ({
         >
           <option value="">{isLocal(current) ? `Local: ${current.label}` : 'My local model'}</option>
           {paidModels.map((m) => (
-            <option key={keyOf(m)} value={keyOf(m)} disabled={privacyClass === 'local_only'}>
+            <option key={keyOf(m)} value={keyOf(m)} disabled={!paidAllowed}>
               Paid: {m.label}
             </option>
           ))}
@@ -316,6 +341,9 @@ export const BtwPanel: React.FC<Props> = ({
       )}
       {items.map((item) => {
         const formattedCost = formatBtwCost(item.cost_usd);
+        const unknownCitations = item.unknown_citations ?? [];
+        const snapshot = item.snapshot ?? [];
+        const costSourceLabel = (item.cost_source ?? 'unknown').replaceAll('_', ' ');
         return (
           <article key={item.id} style={{ borderTop: '1px solid var(--border)', paddingTop: 8, marginTop: 8 }}>
             <strong style={{ overflowWrap: 'anywhere' }}>{item.question}</strong>
@@ -323,13 +351,13 @@ export const BtwPanel: React.FC<Props> = ({
             {!item.backed && (
               <p style={{ color: 'var(--warn-text)' }}>
                 {item.note}
-                {item.unknown_citations.length > 0 && ` (cited ${item.unknown_citations.join(', ')})`}
+                {unknownCitations.length > 0 && ` (cited ${unknownCitations.join(', ')})`}
               </p>
             )}
             {item.saved === false && <p style={{ color: 'var(--warn-text)' }}>{item.save_note}</p>}
             <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>
               {item.provider} {item.model} · {item.residency}
-              {formattedCost !== null ? ` · $${formattedCost}` : ''} ({item.cost_source.replaceAll('_', ' ')})
+              {formattedCost !== null ? ` · $${formattedCost}` : ''} ({costSourceLabel})
             </p>
             <div className="control-group" style={{ flexWrap: 'wrap' }}>
               <button
@@ -346,7 +374,7 @@ export const BtwPanel: React.FC<Props> = ({
             </div>
             {shown === item.id && (
               <ul style={{ paddingLeft: 16 }}>
-                {item.snapshot.map((p) => (
+                {snapshot.map((p) => (
                   <li key={p.id} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                     <strong>[{p.id}]</strong> {p.source}, {p.at}
                     <div>{p.text}</div>

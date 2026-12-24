@@ -11,27 +11,35 @@ interface Props {
   onPutBack: (snapshotId: string) => Promise<void>;
 }
 
+type BlobState = {
+  eventId: string;
+  items: { id: string; seq: number; text: string }[] | null;
+  verified: boolean;
+  error: string | null;
+};
+
 export function ContextTuckChip({ event, onPutBack }: Props) {
   const p = event.payload;
   const blobIds = p.blob_ids ?? [];
   const [open, setOpen] = useState(false);
-  const [items, setItems] = useState<{ id: string; seq: number; text: string }[] | null>(null);
-  const [verified, setVerified] = useState<boolean>(p.verified === true);
-  const [error, setError] = useState<string | null>(null);
+  const [blobState, setBlobState] = useState<BlobState | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
   const reqSeqRef = useRef(0);
 
-  useEffect(() => {
-    setVerified(p.verified === true);
-  }, [event.id, p.verified]);
+  const scoped = blobState?.eventId === event.id ? blobState : null;
+  const items = scoped?.items ?? null;
+  const verified = scoped ? scoped.verified : p.verified === true;
+  const error = scoped?.error ?? null;
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      abortRef.current = null;
     };
-  }, []);
+  }, [event.id]);
 
   const show = async () => {
     if (open) {
@@ -48,8 +56,9 @@ export function ContextTuckChip({ event, onPutBack }: Props) {
     const controller = new AbortController();
     abortRef.current = controller;
     const mySeq = ++reqSeqRef.current;
+    const targetEventId = event.id;
     setLoading(true);
-    setError(null);
+    setBlobState({ eventId: targetEventId, items: null, verified: p.verified === true, error: null });
     try {
       const out: { id: string; seq: number; text: string }[] = [];
       for (const id of blobIds) {
@@ -59,12 +68,15 @@ export function ContextTuckChip({ event, onPutBack }: Props) {
         out.push({ id, seq: d.blob?.seq ?? 0, text: d.payload?.text ?? '' });
       }
       if (mySeq !== reqSeqRef.current || controller.signal.aborted) return;
-      setItems(out);
-      setVerified(true);
+      setBlobState({ eventId: targetEventId, items: out, verified: true, error: null });
     } catch (e) {
       if (mySeq !== reqSeqRef.current || controller.signal.aborted) return;
-      setVerified(false);
-      setError(e instanceof Error ? e.message : String(e));
+      setBlobState({
+        eventId: targetEventId,
+        items: null,
+        verified: false,
+        error: e instanceof Error ? e.message : String(e),
+      });
     } finally {
       if (mySeq === reqSeqRef.current) {
         abortRef.current = null;
@@ -74,14 +86,26 @@ export function ContextTuckChip({ event, onPutBack }: Props) {
   };
 
   const putBack = async () => {
-    if (!p.snapshot_id) return;
+    if (!p.snapshot_id || busyRef.current) return;
+    busyRef.current = true;
+    const targetEventId = event.id;
     setBusy(true);
-    setError(null);
+    setBlobState((prev) =>
+      prev?.eventId === targetEventId
+        ? { ...prev, error: null }
+        : { eventId: targetEventId, items: null, verified: p.verified === true, error: null },
+    );
     try {
       await onPutBack(p.snapshot_id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setBlobState({
+        eventId: targetEventId,
+        items,
+        verified,
+        error: e instanceof Error ? e.message : String(e),
+      });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

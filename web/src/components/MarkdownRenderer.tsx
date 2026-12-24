@@ -14,9 +14,12 @@ interface MarkdownRendererProps {
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) => {
   const [copyState, setCopyState] = useState<{ idx: number; status: 'copied' | 'failed' } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -50,10 +53,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) =
     navigator.clipboard
       .writeText(code)
       .then(() => {
+        if (!mountedRef.current) return;
         setCopyState({ idx, status: 'copied' });
         scheduleReset(1600);
       })
       .catch(() => {
+        if (!mountedRef.current) return;
         setCopyState({ idx, status: 'failed' });
         scheduleReset(2000);
       });

@@ -125,7 +125,7 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   const sessionRef = useRef(sessionId);
   const textRef = useRef(text);
   const baseId = useId();
-  const menuId = `${baseId}-slash-menu`;
+  const menuId = 'slash-menu';
   const optionId = (i: number) => `${baseId}-slash-opt-${i}`;
   useEffect(() => {
     sessionRef.current = sessionId;
@@ -240,14 +240,18 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
     if (busy.current) return;
     busy.current = true;
     const asked = text;
-    const fail = (message: string) => setNotice({ for: asked, message });
+    const askedSessionId = sessionId;
+    const fail = (message: string) => {
+      if (sessionRef.current === askedSessionId) setNotice({ for: asked, message });
+    };
     try {
       const res = await fetch('/api/commands/parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: asked, session_id: sessionId }),
+        body: JSON.stringify({ text: asked, session_id: askedSessionId }),
       });
       const data = await res.json().catch(() => ({}));
+      if (sessionRef.current !== askedSessionId || textRef.current !== asked) return;
       if (!res.ok) {
         const msg =
           typeof data?.error === 'string' && data.error.trim()
@@ -256,7 +260,6 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
         fail(msg);
         return;
       }
-      if (textRef.current !== asked) return;
       if (data.kind === 'text') {
         if (running) {
           const problem = queue
@@ -343,8 +346,8 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   };
 
   useEffect(() => {
-    if (active >= 0) document.getElementById(optionId(active))?.scrollIntoView({ block: 'nearest' });
-  });
+    if (active >= 0) document.getElementById(`${baseId}-slash-opt-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [active, baseId]);
 
   const inputProps = {
     role: 'combobox' as const,

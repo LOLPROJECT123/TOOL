@@ -59,7 +59,10 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
   const panelRef = useRef<HTMLElement>(null);
   const mountedRef = useRef(true);
   const sessionRef = useRef(sessionId);
-  const seqRef = useRef(0);
+  const inFlightMutationsRef = useRef(0);
+  const mutationEpochRef = useRef(0);
+  const latestMutSeqRef = useRef(0);
+  const pollSeqRef = useRef(0);
   useEffect(() => {
     sent.current = onSent;
   });
@@ -76,24 +79,49 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
     deletedIds.current.clear();
   }, [sessionId]);
 
-  const call = useCallback(async (sid: string, tail: string, method = 'GET', body?: unknown): Promise<string | null> => {
-    const mySeq = ++seqRef.current;
-    try {
-      const res = await fetch(`/api/chat-queue/${encodeURIComponent(sid)}${tail}`, {
-        method,
-        headers: body ? { 'Content-Type': 'application/json' } : undefined,
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return data.error ?? `The message queue request failed (${res.status}).`;
-      if (mountedRef.current && sessionRef.current === sid && mySeq === seqRef.current) {
-        setLoaded({ sid, view: data as View });
+  const call = useCallback(
+    async (sid: string, tail: string, method = 'GET', body?: unknown, deleted?: string[]): Promise<string | null> => {
+      const isMutation = method !== 'GET';
+      const mutSeq = isMutation ? ++latestMutSeqRef.current : 0;
+      const epochBefore = mutationEpochRef.current;
+      const pollSeq = isMutation ? 0 : ++pollSeqRef.current;
+      if (isMutation) inFlightMutationsRef.current += 1;
+      try {
+        const res = await fetch(`/api/chat-queue/${encodeURIComponent(sid)}${tail}`, {
+          method,
+          headers: body ? { 'Content-Type': 'application/json' } : undefined,
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return data.error ?? `The message queue request failed (${res.status}).`;
+        if (mountedRef.current && sessionRef.current === sid) {
+          if (isMutation) {
+            if (mutSeq === latestMutSeqRef.current) {
+              if (deleted && deleted.length > 0) {
+                for (const id of deleted) deletedIds.current.add(id);
+              }
+              setLoaded({ sid, view: data as View });
+            }
+          } else if (
+            inFlightMutationsRef.current === 0 &&
+            mutationEpochRef.current === epochBefore &&
+            pollSeq === pollSeqRef.current
+          ) {
+            setLoaded({ sid, view: data as View });
+          }
+        }
+        return null;
+      } catch {
+        return 'Could not reach the gateway about the waiting messages.';
+      } finally {
+        if (isMutation) {
+          inFlightMutationsRef.current -= 1;
+          mutationEpochRef.current += 1;
+        }
       }
-      return null;
-    } catch {
-      return 'Could not reach the gateway about the waiting messages.';
-    }
-  }, []);
+    },
+    [],
+  );
 
   // Look again while there is something to watch, chained so slow responses never overlap.
   const busy = watching || asked || !!view?.items.length;
@@ -116,9 +144,14 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
   }, [sessionId, busy, watching, call]);
 
   useEffect(() => {
-    if (!view || !sessionId || watching) return;
+    if (!view || !sessionId) return;
     const ids = view.items.filter((i) => i.state === 'queued').map((i) => i.id);
     const before = seen.current;
+    if (watching) {
+      const merged = before.sid === sessionId ? [...new Set([...before.ids, ...ids])] : ids;
+      seen.current = { sid: sessionId, ids: merged };
+      return;
+    }
     seen.current = { sid: sessionId, ids };
     const left =
       before.sid === sessionId &&
@@ -141,13 +174,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
 
   const act = async (tail: string, method: string, body?: unknown, deleted?: string[]) => {
     if (!sessionId) return false;
-    if (deleted && deleted.length > 0) {
-      for (const id of deleted) deletedIds.current.add(id);
-    }
-    const problem = await call(sessionId, tail, method, body);
-    if (problem && deleted && deleted.length > 0) {
-      for (const id of deleted) deletedIds.current.delete(id);
-    }
+    const problem = await call(sessionId, tail, method, body, deleted);
     setError(problem);
     return !problem;
   };

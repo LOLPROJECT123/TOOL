@@ -269,6 +269,7 @@ const ANSWER: Record<Exclude<Question['needs'], 'program'>, { label: string; fie
 
 const LOADS_EVERY_MS = 3000;
 const SWITCH_EVERY_MS = 30000;
+const DISCOVERY_MS = 30000;
 
 // ---- Whether typing may load a model. Off until the gateway says otherwise. ----
 
@@ -366,14 +367,13 @@ function useLoads() {
         method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15000),
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
         if (isValidModelPickerNeeds(d.needs)) {
           setQuestion({ url, body, needs: d.needs, why: typeof d.error === 'string' ? d.error : 'Please confirm.', programs: d.programs });
         } else {
-          setError(typeof d.error === 'string' ? d.error : 'Could not load model.');
+          setError(typeof d.error === 'string' ? d.error : `Request failed (HTTP ${res.status}).`);
         }
       }
     } catch {
@@ -677,34 +677,43 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
     currentRef.current = current;
   }, [prompt, current]);
 
-  const send = useCallback(async (url: string, method: string, body: unknown, wanted: () => boolean = () => true): Promise<unknown> => {
-    setError('');
-    try {
-      const res = await fetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) {
-        const why = await errorText(res);
-        if (wanted()) setError(why);
+  const send = useCallback(
+    async (
+      url: string,
+      method: string,
+      body: unknown,
+      wanted: () => boolean = () => true,
+      signal?: AbortSignal,
+    ): Promise<unknown> => {
+      setError('');
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal,
+        });
+        if (!res.ok) {
+          const why = await errorText(res);
+          if (wanted()) setError(why);
+          return null;
+        }
+        const reply = await res.json();
+        return wanted() ? reply : null;
+      } catch {
+        if (wanted()) setError('The gateway could not be reached.');
         return null;
       }
-      const reply = await res.json();
-      return wanted() ? reply : null;
-    } catch {
-      if (wanted()) setError('The gateway could not be reached.');
-      return null;
-    }
-  }, []);
+    },
+    [],
+  );
 
   const load = useCallback(async () => {
     const mine = ++newest.current;
     const wanted = () => mine === newest.current;
     setBusy(true);
     const request = { session_id: sessionId, privacy_class: privacyClass, prompt: promptRef.current, current: currentRef.current };
-    const d = await send('/api/model-picker', 'POST', request, wanted);
+    const d = await send('/api/model-picker', 'POST', request, wanted, AbortSignal.timeout(DISCOVERY_MS));
     if (!wanted()) return;
     if (d) setLoaded({ chat: sessionId, list: d as PickerList });
     setBusy(false);

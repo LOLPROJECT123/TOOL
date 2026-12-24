@@ -52,8 +52,8 @@ export function reorderWaitingItems<T extends { id: string; state: string }>(
 export function splitMarkdownFences(text: string): MarkdownSegment[] {
   if (!text) return [];
   const segments: MarkdownSegment[] = [];
-  const openFenceRegex = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n/g;
-  const closeFenceRegex = /(?:^|\r?\n)[ \t]*```[ \t]*(?=\r?\n|$)/g;
+  const openFenceRegex = /^[ \t]*```([a-zA-Z0-9_+-]*)[ \t]*\r?\n/gm;
+  const closeFenceRegex = /^[ \t]*```[ \t]*(?=\r?\n|$)/gm;
 
   let cursor = 0;
   let openMatch: RegExpExecArray | null;
@@ -135,7 +135,7 @@ export function formatTuckBytes(bytes: unknown): string {
  * Format a `/btw` cost_usd value to 5 decimal places, or `null` if unavailable/invalid.
  */
 export function formatBtwCost(costUsd: unknown): string | null {
-  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd)) {
+  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd < 0) {
     return null;
   }
   return costUsd.toFixed(5);
