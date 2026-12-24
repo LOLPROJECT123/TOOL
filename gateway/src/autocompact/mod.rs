@@ -41,8 +41,9 @@ const CANNOT_HELP: &str = "The chat is near the model's window, and tucking away
 pub const PINNED_TOO_MUCH: &str = "Pinned messages take up too much of the model's window, \
      so the request does not fit it. Unpin something or start a new chat.";
 
-/// Chats that have been told so, until they are back under the threshold.
-static TOLD: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
+/// What chats have been told (by database, chat and notice), until they are
+/// back under the threshold.
+static TOLD: LazyLock<Mutex<HashSet<(PathBuf, String, &'static str)>>> = LazyLock::new(Mutex::default);
 
 /// The owner's limit, when it and not the window decides where compaction
 /// starts.
@@ -148,7 +149,8 @@ fn next_tokens(state: &AppState, sid: &str, history: &History) -> anyhow::Result
     })?;
     let since = reported
         .filter(|(seq, _)| history.last_summary_seq.is_none_or(|s| s < *seq))
-        .map(|(seq, n)| n.saturating_add(history.tokens_after(seq)));
+        // That request's message was sent whole; from now on it is cut.
+        .map(|(seq, n)| (n - history.cut_away(seq)).saturating_add(history.tokens_after(seq)));
     Ok(history.total.max(since.unwrap_or(0)))
 }
 
@@ -185,13 +187,20 @@ pub async fn outlook(state: &AppState, sid: &str, target: &Target<'_>) -> anyhow
     let window = window(state, target).await;
     // The same cut as a send makes, with the send's fallback for no window.
     let profile = profile_for_request(target.stated, target.provider, target.stated.unwrap_or(16384));
-    assess(state, sid, window, profile.as_ref().filter(|p| p.active).map(|p| &p.truncation))
+    assess(state, sid, window, profile.as_ref().filter(|p| p.active).map(|p| &p.truncation), false)
 }
 
-fn assess(state: &AppState, sid: &str, window: Value, cut: Option<&TruncationContract>) -> anyhow::Result<Outlook> {
+/// `current_stored`: the message about to be sent is already in the history.
+fn assess(
+    state: &AppState,
+    sid: &str,
+    window: Value,
+    cut: Option<&TruncationContract>,
+    current_stored: bool,
+) -> anyhow::Result<Outlook> {
     let setting = state.db.with_conn(|c| Ok(store::effective(c, sid)?))?;
     let size = window.value.map(|w| w as i64);
-    let history = crate::runtime::history(&state.db, sid, SummaryLimit::of(size, cut), cut)?;
+    let history = crate::runtime::history(&state.db, sid, SummaryLimit::of(size, cut), cut, current_stored)?;
     let used = next_tokens(state, sid, &history)?;
     let at = size.map(|w| threshold(w, setting.limit_tokens));
     let limit = size.and_then(|w| own_limit(w, setting.limit_tokens));
@@ -238,9 +247,8 @@ pub type Compiled = (Vec<ChatMessage>, Option<CompactionResult>, i64, ReplayHist
 /// What a send does about compaction.
 pub struct Plan {
     compact: bool,
-    cannot_help: bool,
-    pinned_too_much: bool,
-    /// The first send of this chat that finds it so.
+    /// The first send of this chat that finds each of these so.
+    tell_cannot_help: bool,
     tell_pinned: bool,
     /// The owner's limit, when that is what decided.
     limit: Option<i64>,
@@ -257,12 +265,7 @@ impl Plan {
 
     /// The sentences for the answer, if there is anything to say.
     pub fn notice(&self, compacted: bool) -> Option<String> {
-        let first = if compacted {
-            Some(COMPACTED)
-        } else {
-            // Pinned messages that fill the window are spoken of once.
-            (self.cannot_help && !self.pinned_too_much).then_some(CANNOT_HELP)
-        };
+        let first = if compacted { Some(COMPACTED) } else { self.tell_cannot_help.then_some(CANNOT_HELP) };
         let mut said: Vec<String> = first.map(|t| worded(t, self.limit)).into_iter().collect();
         said.extend(self.tell_pinned.then(|| PINNED_TOO_MUCH.to_string()));
         (!said.is_empty()).then(|| said.join(" "))
@@ -279,7 +282,7 @@ fn worth_asking(state: &AppState, sid: &str, new_text: &str) -> anyhow::Result<b
     if !setting.enabled || setting.paused {
         return Ok(false);
     }
-    let history = crate::runtime::history(&state.db, sid, None, None)?;
+    let history = crate::runtime::history(&state.db, sid, None, None, false)?;
     let used = next_tokens(state, sid, &history)?.saturating_add(approx_tokens(new_text));
     Ok(used >= threshold(SMALLEST_WINDOW, setting.limit_tokens))
 }
@@ -314,8 +317,7 @@ pub fn decide(
     let size = asked.as_ref().and_then(|w| w.value).map(|w| w as i64).or(stated.filter(|n| *n > 0));
     let mut plan = Plan {
         compact: false,
-        cannot_help: false,
-        pinned_too_much: false,
+        tell_cannot_help: false,
         tell_pinned: false,
         limit: None,
         summary: SummaryLimit::of(size, cut),
@@ -325,19 +327,22 @@ pub fn decide(
     };
     let decided = state.db.with_conn(|c| Ok(store::effective(c, sid)?)).and_then(|setting| {
         plan.limit = size.and_then(|w| own_limit(w, setting.limit_tokens));
-        assess(state, sid, window, cut)
+        assess(state, sid, window, cut, true)
     });
     match decided {
         Ok(o) => {
             plan.compact = o.state == State::NextMessage;
-            plan.cannot_help = o.state == State::CannotHelp;
-            plan.pinned_too_much = o.pinned_too_much;
-            let chat = (state.config.db_path.clone(), sid.to_string());
+            let chat = |notice| (state.config.db_path.clone(), sid.to_string(), notice);
             let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+            if o.back_under {
+                told.remove(&chat("pinned"));
+                told.remove(&chat("cannot_help"));
+            }
+            // Pinned messages that fill the window say more than the other.
             if o.pinned_too_much {
-                plan.tell_pinned = told.insert(chat);
-            } else if o.back_under {
-                told.remove(&chat);
+                plan.tell_pinned = told.insert(chat("pinned"));
+            } else if o.state == State::CannotHelp {
+                plan.tell_cannot_help = told.insert(chat("cannot_help"));
             }
         }
         Err(e) => tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged"),
