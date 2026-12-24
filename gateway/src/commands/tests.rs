@@ -53,7 +53,7 @@ async fn each_command_says_whether_it_is_available_and_why() {
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(list["commands"].as_array().unwrap().len(), COMMANDS.len());
     for c in list["commands"].as_array().unwrap() {
-        let needs_chat = ["compact", "stop", "btw"].contains(&c["name"].as_str().unwrap());
+        let needs_chat = ["compact", "stop", "btw", "branch"].contains(&c["name"].as_str().unwrap());
         assert_eq!(c["available"], !needs_chat, "{c}");
         assert_eq!(c["reason"].as_str(), needs_chat.then_some("Open or start a chat first."), "{c}");
     }

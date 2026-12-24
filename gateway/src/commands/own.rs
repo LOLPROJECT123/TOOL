@@ -106,7 +106,7 @@ fn is_emoji(c: char) -> bool {
 
 /// The two invisible characters ordinary emoji are written with: U+FE0F after
 /// an emoji or inside a keycap, and U+200D between two emoji.
-fn part_of_emoji(all: &[char], i: usize) -> bool {
+pub(crate) fn part_of_emoji(all: &[char], i: usize) -> bool {
     let back = |n: usize| i.checked_sub(n).map(|k| all[k]);
     let next = all.get(i + 1).copied();
     match all[i] {
