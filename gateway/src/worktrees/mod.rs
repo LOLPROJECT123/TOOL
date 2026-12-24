@@ -723,6 +723,9 @@ thread_local! {
 struct Folders {
     by_path: std::collections::HashMap<PathBuf, Listing>,
     by_id: std::collections::HashMap<(u64, u128), Listing>,
+    /// Folders that links lead to, already looked through for the repository
+    /// being checked.
+    looked_through: std::collections::HashSet<PathBuf>,
 }
 
 impl Folders {
@@ -765,9 +768,13 @@ impl Folders {
     }
 }
 
+const TOO_DEEP: &str = "the repository's git folder is nested too deep";
+
 /// A link directly in `dir` must lead into one of the repository's own git
-/// folders `own`. With `git_folder`, `hooks` is left alone: no hook is run.
-fn check_links(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: bool) -> std::result::Result<(), String> {
+/// folders `own`, and a folder it leads to is looked through for the same.
+/// With `git_folder`, `hooks` is left alone: no hook is run. `depth` counts
+/// the folders and links gone through.
+fn check_links(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: bool, depth: usize) -> std::result::Result<(), String> {
     for (name, kind) in folders.list(dir)?.iter() {
         if (git_folder && name == "hooks") || *kind != EntryKind::Link {
             continue;
@@ -778,25 +785,29 @@ fn check_links(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: boo
         if !own.iter().any(|o| target.starts_with(o)) {
             return Err(LINKED_OUT.into());
         }
-    }
-    Ok(())
-}
-
-/// `check_links` for `dir` and every folder under it.
-fn check_links_below(folders: &mut Folders, dir: &Path, own: &[&Path], depth: usize) -> std::result::Result<(), String> {
-    check_links(folders, dir, own, false)?;
-    for (name, kind) in folders.list(dir)?.iter() {
-        // Real folders only; links were judged above.
-        if *kind == EntryKind::Folder {
-            if depth >= 32 {
-                return Err("the repository's refs are nested too deep".into());
-            }
-            check_links_below(folders, &dir.join(name), own, depth + 1)?;
+        // Each once, so links that lead in a circle end.
+        if target.is_dir() && folders.looked_through.insert(target.clone()) {
+            let git_folder = own.contains(&target.as_path());
+            check_links_below(folders, &target, own, git_folder, depth + 1)?;
         }
     }
     Ok(())
 }
 
+/// `check_links` for `dir` and every folder under it.
+fn check_links_below(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: bool, depth: usize) -> std::result::Result<(), String> {
+    if depth > 32 {
+        return Err(TOO_DEEP.into());
+    }
+    check_links(folders, dir, own, git_folder, depth)?;
+    for (name, kind) in folders.list(dir)?.iter() {
+        // Real folders only; links were judged above.
+        if *kind == EntryKind::Folder && !(git_folder && name == "hooks") {
+            check_links_below(folders, &dir.join(name), own, false, depth + 1)?;
+        }
+    }
+    Ok(())
+}
 /// What `check_repository` settled, then fixed for every git command.
 struct Checked {
     top: PathBuf,
@@ -823,15 +834,19 @@ fn check_repository(at: &GitAt, folders: &mut Folders) -> std::result::Result<Op
     // Links inside the git folders that git would follow.
     let own_git = local_canonical(&git_dir)?;
     let own: [&Path; 2] = [&own_git, &common];
+    // What may be linked to differs between repositories.
+    folders.looked_through.clear();
     for dir in [own_git.clone(), common.clone()] {
-        check_links(folders, &dir, &own, true)?;
+        check_links(folders, &dir, &own, true, 0)?;
     }
     // And one level further down, where git also reads.
     for name in ["objects", "objects/pack", "objects/info", "info"] {
-        check_links(folders, &common.join(name), &own, false)?;
+        check_links(folders, &common.join(name), &own, false, 0)?;
     }
     for dir in [&own_git, &common] {
-        check_links_below(folders, &dir.join("refs"), &own, 0)?;
+        check_links_below(folders, &dir.join("refs"), &own, false, 0)?;
+        check_links(folders, &dir.join("logs"), &own, false, 0)?;
+        check_links_below(folders, &dir.join("logs/refs"), &own, false, 0)?;
     }
     // git looks at every registered worktree (`worktree list`, `prune`).
     let registered = local_path(&common.join("worktrees"))?;
@@ -1162,6 +1177,12 @@ pub(crate) fn hardened_git(at: &GitAt) -> Result<Command> {
     hardened_git_ctx(at, &[at]).map(|(c, _)| c)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once before `create_worktree` waits for the repository lock.
+    static BEFORE_REPO_LOCK: BeforeBranchDelete = BeforeBranchDelete::default();
+}
+
 /// Create an isolated git worktree on branch `harness/<task_id>` (T3 Code & Orca pattern).
 pub fn create_worktree(
     repo_path: &Path,
@@ -1171,14 +1192,19 @@ pub fn create_worktree(
     let safe_id = sanitize_task_id(task_id)?;
     let root = worktrees_root(repo_path);
     refuse_network(&root)?;
-    // Checked before anything is created, so a refusal leaves no folder.
+    let lock = repo_lock(repo_path);
+    #[cfg(test)]
+    if let Some(run) = BEFORE_REPO_LOCK.with(|w| w.borrow_mut().take()) {
+        run()
+    }
+    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // Checked once the lock is held, and before anything is created, so a
+    // refusal leaves no folder.
     let repo_at = GitAt::repo(repo_path);
     let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
     if discover(&repo_at).map_err(|e| anyhow!("Not run: {e}."))?.is_none() {
         return Err(anyhow!("This folder is not a git repository, so no worktree was made. Run `git init` in it first."));
     }
-    let lock = repo_lock(repo_path);
-    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
     let wt_path = root.join(&safe_id);
     settle_check(&wt_path, &repo_path.join(".git").join("worktrees").join(&safe_id), &safe_id)?;

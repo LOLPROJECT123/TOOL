@@ -178,7 +178,7 @@ fn link_folder(link: &Path, target: &Path) {
 
 #[test]
 fn a_link_further_down_must_stay_in_the_git_folder() {
-    for at in ["refs/heads", "refs/heads/team/x", "refs/remotes", "objects/pack/sub", "objects/info/sub", "info/sub"] {
+    for at in ["refs/heads", "refs/heads/team/x", "refs/remotes", "objects/pack/sub", "objects/info/sub", "info/sub", "logs", "logs/refs", "logs/refs/heads", "logs/refs/heads/team/x"] {
         let root = tempfile::tempdir().unwrap();
         let r = repo(root.path(), "repo");
         let link = r.join(".git").join(at);
@@ -200,6 +200,90 @@ fn a_link_further_down_must_stay_in_the_git_folder() {
         let e = hardened_git(&GitAt::repo(&r)).unwrap_err().to_string();
         assert!(e.contains(LINKED_OUT), "{at}: {e}");
     }
+}
+
+#[test]
+fn a_folder_that_a_link_leads_to_is_looked_through() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let dot = r.join(".git");
+    for d in ["moved/deeper", "next"] {
+        std::fs::create_dir_all(dot.join(d)).unwrap();
+    }
+    link_folder(&dot.join("refs/heads/via"), &dot.join("moved"));
+    link_folder(&dot.join("moved/deeper/on"), &dot.join("next"));
+    // Links that lead in a circle, also back to the git folder itself.
+    link_folder(&dot.join("next/back"), &dot.join("moved"));
+    link_folder(&dot.join("next/all"), &dot);
+    let at = GitAt::repo(&r);
+    hardened_git(&at).unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    link_folder(&dot.join("next/out"), &outside);
+    let e = hardened_git(&at).unwrap_err().to_string();
+    assert!(e.contains(LINKED_OUT), "{e}");
+}
+
+#[test]
+fn links_are_followed_only_so_far() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let dot = r.join(".git");
+    for n in 0..40 {
+        std::fs::create_dir(dot.join(format!("hop{n}"))).unwrap();
+    }
+    for n in 0..39 {
+        link_folder(&dot.join(format!("hop{n}/next")), &dot.join(format!("hop{}", n + 1)));
+    }
+    link_folder(&dot.join("refs/heads/via"), &dot.join("hop0"));
+    let e = hardened_git(&GitAt::repo(&r)).unwrap_err().to_string();
+    assert!(e.contains(TOO_DEEP), "{e}");
+}
+
+#[test]
+fn a_linked_folder_is_looked_through_again_for_another_repository() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let lib = repo(root.path(), "lib");
+    git(&r, &["submodule", "add", "-q", &lib.to_string_lossy().replace('\\', "/"), "dep"]);
+    let module = r.join(".git/modules/dep");
+    std::fs::create_dir(module.join("moved")).unwrap();
+    std::fs::create_dir(r.join(".git/elsewhere")).unwrap();
+    // Inside the outer repository, outside the submodule's own git folder.
+    link_folder(&module.join("moved/out"), &r.join(".git/elsewhere"));
+    link_folder(&r.join(".git/refs/heads/via"), &module.join("moved"));
+    link_folder(&module.join("refs/heads/via"), &module.join("moved"));
+    let (outer, sub) = (GitAt::repo(&r), GitAt::repo(&r.join("dep")));
+    hardened_git(&outer).unwrap();
+    let e = hardened_git_with(&sub, &[&outer, &sub], &[], &[]).unwrap_err().to_string();
+    assert!(e.contains(LINKED_OUT), "{e}");
+}
+
+#[test]
+fn the_logs_of_a_worktrees_own_git_folder_are_checked() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let wt = PathBuf::from(create_worktree(&r, "t", None).unwrap().path);
+    let logs = r.join(".git/worktrees/t/logs/refs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    link_folder(&logs.join("x"), &outside);
+    let e = hardened_git(&worktree_git_at(&r, &wt).unwrap()).unwrap_err().to_string();
+    assert!(e.contains(LINKED_OUT), "{e}");
+}
+
+#[test]
+fn creating_a_worktree_checks_after_it_has_the_repository_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let link = r.join(".git/refs/out");
+    BEFORE_REPO_LOCK.with(|w| *w.borrow_mut() = Some(Box::new(move || link_folder(&link, &outside))));
+    let e = create_worktree(&r, "t", None).unwrap_err().to_string();
+    assert!(e.contains(LINKED_OUT), "{e}");
+    assert!(!worktrees_root(&r).exists() && !has_branch(&r, "harness/t"));
 }
 
 #[test]
