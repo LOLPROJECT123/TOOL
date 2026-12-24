@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { clearAcceptedInput, postMessage } from './botSend';
 
 interface Member {
   id: string;
@@ -43,30 +44,6 @@ interface Ticket {
   spent_usd: number;
 }
 
-export interface ChannelSendReply {
-  held_back?: boolean;
-  notice?: string | null;
-}
-
-export function isHeldBackChannelReply(data: unknown): { heldBack: boolean; notice: string } {
-  if (!data || typeof data !== 'object') {
-    return { heldBack: false, notice: '' };
-  }
-  const reply = data as ChannelSendReply;
-  if (reply.held_back === true) {
-    const notice =
-      typeof reply.notice === 'string' && reply.notice.trim()
-        ? reply.notice.trim()
-        : 'Message was held back and not sent.';
-    return { heldBack: true, notice };
-  }
-  return { heldBack: false, notice: '' };
-}
-
-export function clearAcceptedInput(current: string, sentText: string): string {
-  return current === sentText ? '' : current;
-}
-
 export const TeamWorkspacePanel: React.FC = () => {
   const [members, setMembers] = useState<Member[]>([]);
   const [poolBudget, setPoolBudget] = useState(0);
@@ -75,7 +52,10 @@ export const TeamWorkspacePanel: React.FC = () => {
   const [activeChannelId, setActiveChannelId] = useState<string>('');
   const [messages, setMessages] = useState<ChannelMsg[]>([]);
   const [msgInput, setMsgInput] = useState('Hey @developer and @researcher, summarize our release readiness.');
-  const [heldBackNotice, setHeldBackNotice] = useState('');
+  // Why a post to a channel did not go, by channel.
+  const [notices, setNotices] = useState<Record<string, string>>({});
+  // The channel on screen, for answers that arrive after it was left.
+  const shownChannel = useRef('');
   const [sending, setSending] = useState(false);
 
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -121,13 +101,24 @@ export const TeamWorkspacePanel: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    setHeldBackNotice('');
-    if (!activeChannelId) return;
-    fetch(`/api/channels/${encodeURIComponent(activeChannelId)}/messages`)
-      .then((r) => r.json())
-      .then((d) => setMessages(d.messages || []))
-      .catch(() => {});
+    shownChannel.current = activeChannelId;
+    setMessages([]);
+    if (activeChannelId) void loadMessages(activeChannelId);
   }, [activeChannelId]);
+
+  const loadMessages = async (cid: string) => {
+    try {
+      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
+      if (!r.ok) return;
+      const data = await r.json();
+      // Another channel was opened meanwhile: these are not its messages.
+      if (shownChannel.current === cid) setMessages(data.messages || []);
+    } catch {
+      // ignore offline
+    }
+  };
+
+  const setNotice = (cid: string, notice: string) => setNotices((all) => ({ ...all, [cid]: notice }));
 
   const ensureDefaultChannel = async (): Promise<string> => {
     if (activeChannelId) return activeChannelId;
@@ -142,7 +133,9 @@ export const TeamWorkspacePanel: React.FC = () => {
       }),
     });
     const created: Channel = await res.json();
+    if (!res.ok || !created.id) throw new Error('no channel');
     await loadAll();
+    shownChannel.current = created.id;
     setActiveChannelId(created.id);
     return created.id;
   };
@@ -151,29 +144,25 @@ export const TeamWorkspacePanel: React.FC = () => {
     e.preventDefault();
     const sentText = msgInput;
     if (!sentText.trim() || sending) return;
-    setHeldBackNotice('');
+    setNotice(activeChannelId, '');
     setSending(true);
     try {
-      const cid = await ensureDefaultChannel();
-      const postRes = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender_handle: 'you',
-          sender_kind: 'human',
-          content: sentText,
-        }),
-      });
-      const data = await postRes.json().catch(() => null);
-      const { heldBack, notice } = isHeldBackChannelReply(data);
-      if (heldBack) {
-        setHeldBackNotice(notice);
+      let cid: string;
+      try {
+        cid = await ensureDefaultChannel();
+      } catch {
+        setNotice(activeChannelId, 'Could not send: no channel could be opened.');
         return;
       }
-      setMsgInput((prev) => clearAcceptedInput(prev, sentText));
-      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
-      if (r.ok) setMessages((await r.json()).messages || []);
-      await loadAll();
+      const result = await postMessage(`/api/channels/${encodeURIComponent(cid)}/messages`, {
+        sender_handle: 'you',
+        sender_kind: 'human',
+        content: sentText,
+      });
+      // The box is emptied only of what was accepted.
+      if (result.sent) setMsgInput((prev) => clearAcceptedInput(prev, sentText));
+      else setNotice(cid, result.notice);
+      await Promise.all([loadMessages(cid), loadAll()]);
     } finally {
       setSending(false);
     }
@@ -279,12 +268,12 @@ export const TeamWorkspacePanel: React.FC = () => {
             )}
           </div>
 
-          {heldBackNotice && (
+          {notices[activeChannelId] && (
             <div
               role="alert"
               style={{
                 fontSize: 12.5,
-                color: '#b3261e',
+                color: 'var(--danger-text)',
                 background: 'rgba(217, 48, 37, 0.08)',
                 border: '1px solid rgba(217, 48, 37, 0.25)',
                 borderRadius: 10,
@@ -292,7 +281,7 @@ export const TeamWorkspacePanel: React.FC = () => {
                 marginBottom: 8,
               }}
             >
-              {heldBackNotice}
+              {notices[activeChannelId]}
             </div>
           )}
 

@@ -1,169 +1,243 @@
+// A message, hand-off or channel post that did not go, on the real components.
+
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
-import { dirname, join } from 'node:path';
+import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { elements, find, held, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
+// The components also import React itself, which the stand-in does not give.
+const react = 'export default {}; export const { useState, useRef, useEffect } = globalThis.standInReact;';
+registerHooks({
+  resolve: (specifier, context, next) =>
+    specifier === 'react' ? { url: `data:text/javascript,${encodeURIComponent(react)}`, shortCircuit: true } : next(specifier, context),
+});
 
-/**
- * Load the pure exported helper functions directly from a .tsx component file
- * (the section before the React component declaration) using Node's built-in
- * TypeScript type stripping so the tests run against the real production code.
- */
-async function loadComponentHelpers(filename, componentMarker) {
-  const fullPath = join(here, filename);
-  const source = readFileSync(fullPath, 'utf8');
-  const start = source.indexOf('export interface ');
-  const end = source.indexOf(componentMarker);
-  assert.ok(start >= 0 && end > start, `Could not locate helper section in ${filename}`);
-  const tsSlice = source.slice(start, end);
-  const jsCode = stripTypeScriptTypes(tsSlice);
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(jsCode, 'utf8').toString('base64')}`;
-  const exports = await import(dataUrl);
-  return { exports, source };
+const { AgentHubView } = await import('./AgentHubView.tsx');
+const { TeamWorkspacePanel } = await import('./TeamWorkspacePanel.tsx');
+const { HELD_BACK_NOTICE, UNCONFIRMED_NOTICE, postMessage } = await import('./botSend.ts');
+
+const json = (status, body) => new Response(JSON.stringify(body), { status });
+const event = (value) => ({ preventDefault() {}, target: { value } });
+const lost = () => Promise.reject(new TypeError('lost'));
+const heldBack = () => json(200, { held_back: true, notice: 'Looks like a key. Not sent.' });
+
+const bot = (id, name) => ({
+  id, name, job: 'Helps', shape: 'waddle', color: '#000000', harness_adapter: 'native_gateway',
+  provider: 'ollama', model: 'qwen3', status: 'idle', created_at: '2026-12-24T00:00:00Z', updated_at: '2026-12-24T00:00:00Z',
+});
+const line = (id, content) => ({ id, role: 'assistant', sender_handle: 'x', sender_kind: 'bot', content, created_at: '2026-12-24T00:00:00Z' });
+
+/** Two bots and two channels; what is posted waits for `post`, by default. */
+function gateway({ post, slow = {} } = {}) {
+  const seen = { posts: [], reads: [] };
+  const turn = held();
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'POST') {
+      seen.posts.push({ url, body: JSON.parse(init.body) });
+      return post ? post() : turn.promise;
+    }
+    seen.reads.push(url);
+    if (url === '/api/bots') return json(200, { bots: [bot('superbot', 'Alpha'), bot('b2', 'Beta')] });
+    if (url === '/api/channels') {
+      return json(200, { channels: ['c1', 'c2'].map((id) => ({ id, name: `room-${id}`, member_bot_ids: [] })) });
+    }
+    const of = /\/api\/(?:bots|channels)\/([^/]+)\/messages/.exec(url)?.[1];
+    if (of) {
+      await slow[of]?.promise;
+      return json(200, { messages: [line(`m-${of}`, `stored in ${of}`)] });
+    }
+    return json(200, {});
+  };
+  return { seen, give: turn.give };
 }
 
-const agentHub = await loadComponentHelpers('AgentHubView.tsx', 'export const AgentHubView:');
-const teamPanel = await loadComponentHelpers('TeamWorkspacePanel.tsx', 'export const TeamWorkspacePanel:');
+const box = (view) => find(view.tree, (e) => e.type === 'input' && /^Message /.test(e.props.placeholder));
+const alerts = (view) => elements(view.tree).filter((e) => e.props.role === 'alert').map(words);
+const shown = (view) => elements(view.tree).filter((e) => e.props.content !== undefined).map((e) => e.props.content);
+// A bot in the list, and the hand-off button to it, both carry its name.
+const botButton = (view, name, handOff) =>
+  find(view.tree, (e) => e.type === 'button' && words(e).includes(name) && 'disabled' in e.props === handOff);
+const open = async (view, name) => {
+  botButton(view, name, false).props.onClick();
+  await view.settle();
+};
+const type = async (view, text) => {
+  box(view).props.onChange(event(text));
+  await view.settle();
+};
+const submit = async (view, label) => {
+  find(view.tree, (e) => e.type === 'form' && words(e).includes(label)).props.onSubmit(event());
+  await view.settle();
+};
 
-const { isHeldBackReply, restoreHeldBackText } = agentHub.exports;
-const { isHeldBackChannelReply, clearAcceptedInput } = teamPanel.exports;
+async function chat(options) {
+  const g = gateway(options);
+  const view = mount(AgentHubView);
+  await view.settle();
+  return { ...g, view };
+}
 
-test('AgentHubView: isHeldBackReply handles held_back with notice, blank notice, and accepted answers', () => {
-  assert.deepEqual(
-    isHeldBackReply({ held_back: true, notice: 'Looks like a secret key. Not sent.' }),
-    { heldBack: true, notice: 'Looks like a secret key. Not sent.' },
-  );
-  assert.deepEqual(
-    isHeldBackReply({ held_back: true, notice: '   ' }),
-    { heldBack: true, notice: 'Message was held back and not sent.' },
-  );
-  assert.deepEqual(
-    isHeldBackReply({ held_back: true }),
-    { heldBack: true, notice: 'Message was held back and not sent.' },
-  );
-  for (const accepted of [
-    null,
-    undefined,
-    {},
-    { id: 'm1', content: 'ok' },
-    { held_back: false, notice: 'ignored' },
-    { held_back: 'true', notice: 'ignored' },
+test('what an answer means for a send', async () => {
+  for (const [reply, sent, notice] of [
+    [() => json(200, { id: 'm' }), true, ''],
+    [heldBack, false, 'Looks like a key. Not sent.'],
+    [() => json(200, { held_back: true, notice: ' ' }), false, HELD_BACK_NOTICE],
+    [() => json(200, { held_back: 'true' }), true, ''],
+    [() => json(403, { error: 'Only the owner can do that.' }), false, 'Could not send: Only the owner can do that.'],
+    [() => json(500, {}), false, 'Could not send: HTTP 500'],
+    [() => new Response('<html>', { status: 200 }), false, UNCONFIRMED_NOTICE],
+    [lost, false, UNCONFIRMED_NOTICE],
   ]) {
-    assert.deepEqual(isHeldBackReply(accepted), { heldBack: false, notice: '' });
+    globalThis.fetch = async () => reply();
+    const result = await postMessage('/api/x', {});
+    assert.deepEqual([result.sent, result.notice], [sent, notice]);
   }
 });
 
-test('AgentHubView: restoreHeldBackText puts words back and keeps newly typed words', () => {
-  assert.equal(restoreHeldBackText('', 'secret draft'), 'secret draft');
-  assert.equal(restoreHeldBackText('   ', 'secret draft'), 'secret draft');
-  assert.equal(restoreHeldBackText('follow up', 'secret draft'), 'secret draft follow up');
-  assert.equal(restoreHeldBackText('only new', ''), 'only new');
+for (const [how, reply, said] of [
+  ['held back', heldBack, 'Looks like a key. Not sent.'],
+  ['refused', () => json(500, { error: 'No model.' }), 'Could not send: No model.'],
+  ['lost', lost, UNCONFIRMED_NOTICE],
+]) {
+  test(`a bot's chat: a message ${how} puts the words back, says so and reads the chat again`, async () => {
+    const { view, seen } = await chat({ post: reply });
+    const before = seen.reads.length;
+    await type(view, 'my words');
+    await submit(view, 'Send');
+    assert.equal(box(view).props.value, 'my words');
+    assert.deepEqual(alerts(view), [said]);
+    const read = seen.reads.slice(before);
+    assert.ok(read.includes('/api/bots/superbot/messages') && read.includes('/api/bots'), read.join());
+  });
+}
+
+test("a bot's chat: an accepted message leaves the box empty, and the old notice goes", async () => {
+  let n = 0;
+  const { view } = await chat({ post: () => (n++ ? json(200, { id: 'm' }) : heldBack()) });
+  await type(view, 'first');
+  await submit(view, 'Send');
+  await submit(view, 'Send');
+  assert.equal(box(view).props.value, '');
+  assert.deepEqual(alerts(view), []);
 });
 
-test('TeamWorkspacePanel: isHeldBackChannelReply handles held_back and accepted answers', () => {
-  assert.deepEqual(
-    isHeldBackChannelReply({ held_back: true, notice: 'Message held back by safety check.' }),
-    { heldBack: true, notice: 'Message held back by safety check.' },
-  );
-  assert.deepEqual(
-    isHeldBackChannelReply({ held_back: true }),
-    { heldBack: true, notice: 'Message was held back and not sent.' },
-  );
-  for (const accepted of [null, undefined, {}, { id: 'c1' }, { held_back: false }]) {
-    assert.deepEqual(isHeldBackChannelReply(accepted), { heldBack: false, notice: '' });
+test("a bot's chat: words typed while waiting are kept", async () => {
+  const { view, give } = await chat();
+  await type(view, 'first');
+  await submit(view, 'Send');
+  await type(view, 'second');
+  give(heldBack());
+  await view.settle();
+  assert.equal(box(view).props.value, 'first second');
+});
+
+test('words that did not go stay with their bot', async () => {
+  const { view, give, seen } = await chat();
+  await type(view, 'for alpha');
+  await submit(view, 'Send');
+  await open(view, 'Beta');
+  const before = seen.reads.length;
+  give(heldBack());
+  await view.settle();
+  assert.equal(box(view).props.value, '');
+  assert.deepEqual(alerts(view), []);
+  // The other bot's conversation is not read over the one on screen.
+  assert.ok(!seen.reads.slice(before).some((url) => url.includes('superbot')));
+  assert.deepEqual(shown(view), ['stored in b2']);
+  await open(view, 'Alpha');
+  assert.equal(box(view).props.value, 'for alpha');
+  assert.deepEqual(alerts(view), ['Looks like a key. Not sent.']);
+  await open(view, 'Beta');
+  assert.equal(box(view).props.value, '');
+});
+
+test('a slow read of the bot that was left does not show under the next one', async () => {
+  const slow = { superbot: held() };
+  const { view } = await chat({ slow });
+  await open(view, 'Beta');
+  slow.superbot.give();
+  await view.settle();
+  assert.deepEqual(shown(view), ['stored in b2']);
+});
+
+test('a hand-off that is held back is said, until the next one', async () => {
+  let n = 0;
+  const { view, seen } = await chat({ post: () => (n++ ? json(200, {}) : heldBack()) });
+  const handOff = async () => {
+    botButton(view, 'Beta', true).props.onClick();
+    await view.settle();
+  };
+  await handOff();
+  assert.match(seen.posts[0].url, /superbot\/delegate$/);
+  assert.deepEqual(alerts(view), ['Looks like a key. Not sent.']);
+  await handOff();
+  assert.deepEqual(alerts(view), []);
+});
+
+async function channel(options) {
+  const g = gateway(options);
+  const view = mount(TeamWorkspacePanel);
+  await view.settle();
+  return { ...g, view };
+}
+const pick = async (view, id) => {
+  find(view.tree, (e) => e.type === 'select' && elements(e).some((o) => o.props.value === 'c2')).props.onChange(event(id));
+  await view.settle();
+};
+
+for (const [how, reply, said] of [
+  ['held back', heldBack, 'Looks like a key. Not sent.'],
+  ['refused', () => json(403, { error: 'Not allowed.' }), 'Could not send: Not allowed.'],
+  ['lost', lost, UNCONFIRMED_NOTICE],
+]) {
+  test(`a channel: a post ${how} leaves the box, says so and reads the channel again`, async () => {
+    const { view, seen } = await channel({ post: reply });
+    await type(view, 'my post');
+    const before = seen.reads.length;
+    await submit(view, 'Post to Channel');
+    assert.equal(box(view).props.value, 'my post');
+    assert.deepEqual(alerts(view), [said]);
+    assert.ok(seen.reads.slice(before).includes('/api/channels/c1/messages'));
+  });
+}
+
+test('a channel: the box is emptied of an accepted post, not of what was typed since', async () => {
+  for (const [typed, left] of [[null, ''], ['my post and more', 'my post and more']]) {
+    const { view, give } = await channel();
+    await type(view, 'my post');
+    await submit(view, 'Post to Channel');
+    if (typed) await type(view, typed);
+    give(json(200, { id: 'm' }));
+    await view.settle();
+    assert.equal(box(view).props.value, left);
   }
 });
 
-test('TeamWorkspacePanel: clearAcceptedInput clears unchanged text and keeps edits typed while waiting', () => {
-  assert.equal(clearAcceptedInput('hi @developer', 'hi @developer'), '');
-  assert.equal(clearAcceptedInput('hi @developer and more', 'hi @developer'), 'hi @developer and more');
+test('a channel: the notice and the messages stay with their channel', async () => {
+  const { view, give } = await channel();
+  await submit(view, 'Post to Channel');
+  await pick(view, 'c2');
+  give(heldBack());
+  await view.settle();
+  assert.deepEqual(alerts(view), []);
+  assert.deepEqual(shown(view), ['stored in c2']);
+  await pick(view, 'c1');
+  assert.deepEqual(alerts(view), ['Looks like a key. Not sent.']);
 });
 
-test('AgentHubView async send flow: held back, accepted, and typed on while waiting', async () => {
-  const simulateAgentHubSend = async (initial, typedWhileWaiting, reply) => {
-    let composer = initial;
-    let notice = '';
-    const text = composer.trim();
-    composer = '';
-    notice = '';
-    if (typedWhileWaiting !== null) {
-      composer = typedWhileWaiting;
-    }
-    const parsed = isHeldBackReply(reply);
-    if (parsed.heldBack) {
-      composer = restoreHeldBackText(composer, text);
-      notice = parsed.notice;
-    }
-    return { composer, notice };
-  };
-
-  // Held back, nothing typed while waiting -> words restored and notice shown.
-  assert.deepEqual(
-    await simulateAgentHubSend('my draft', null, { held_back: true, notice: 'Held back.' }),
-    { composer: 'my draft', notice: 'Held back.' },
-  );
-
-  // Held back, owner typed something new while waiting -> both kept and notice shown.
-  assert.deepEqual(
-    await simulateAgentHubSend('first draft', 'second thought', { held_back: true, notice: 'Held back.' }),
-    { composer: 'first draft second thought', notice: 'Held back.' },
-  );
-
-  // Accepted response -> box stays empty, no notice.
-  assert.deepEqual(
-    await simulateAgentHubSend('hello bot', null, { id: 'm1' }),
-    { composer: '', notice: '' },
-  );
+test('a slow read of the channel that was left does not show under the next one', async () => {
+  const slow = { c1: held() };
+  const { view } = await channel({ slow });
+  await pick(view, 'c2');
+  slow.c1.give();
+  await view.settle();
+  assert.deepEqual(shown(view), ['stored in c2']);
 });
 
-test('TeamWorkspacePanel async send flow: held back, accepted, and typed on while waiting', async () => {
-  const simulateChannelSend = async (initial, typedWhileWaiting, reply) => {
-    let msgInput = initial;
-    let notice = '';
-    const sentText = msgInput;
-    notice = '';
-    if (typedWhileWaiting !== null) {
-      msgInput = typedWhileWaiting;
-    }
-    const parsed = isHeldBackChannelReply(reply);
-    if (parsed.heldBack) {
-      notice = parsed.notice;
-      return { msgInput, notice };
-    }
-    msgInput = clearAcceptedInput(msgInput, sentText);
-    return { msgInput, notice };
-  };
-
-  // Held back -> words stay in box and notice shown.
-  assert.deepEqual(
-    await simulateChannelSend('hey @developer', null, { held_back: true, notice: 'Held back.' }),
-    { msgInput: 'hey @developer', notice: 'Held back.' },
-  );
-
-  // Accepted -> box cleared and no notice.
-  assert.deepEqual(
-    await simulateChannelSend('hey @developer', null, { id: 'c1' }),
-    { msgInput: '', notice: '' },
-  );
-
-  // Typed on while waiting + accepted -> newly edited text is kept.
-  assert.deepEqual(
-    await simulateChannelSend('hey @developer', 'hey @developer also check CI', { id: 'c1' }),
-    { msgInput: 'hey @developer also check CI', notice: '' },
-  );
-});
-
-test('held-back message words are never persisted to storage, URL, or console logs', () => {
-  for (const [name, { source }] of [
-    ['AgentHubView.tsx', agentHub],
-    ['TeamWorkspacePanel.tsx', teamPanel],
-  ]) {
-    assert.doesNotMatch(source, /\b(localStorage|sessionStorage|indexedDB)\b/, name);
-    assert.doesNotMatch(source, /\b(window\.location|history\.(push|replace)State)\b/, name);
-    assert.doesNotMatch(source, /\bconsole\.(log|warn|error|info|debug)\b/, name);
-    assert.match(source, /role="alert"/, name);
+test('the words are never put in storage, the address or the log', () => {
+  for (const name of ['AgentHubView.tsx', 'TeamWorkspacePanel.tsx', 'botSend.ts']) {
+    const source = readFileSync(new URL(name, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /\b(localStorage|sessionStorage|indexedDB|console\.\w+|window\.location|pushState|replaceState)\b/, name);
   }
 });

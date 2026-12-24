@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
+import { postMessage, restoreWords } from './botSend';
 
 interface BotProfile {
   id: string;
@@ -131,32 +132,6 @@ const RobotAvatar: React.FC<{ shape: string; color: string; size?: number }> = (
   );
 };
 
-export interface BotSendReply {
-  held_back?: boolean;
-  notice?: string | null;
-}
-
-export function isHeldBackReply(data: unknown): { heldBack: boolean; notice: string } {
-  if (!data || typeof data !== 'object') {
-    return { heldBack: false, notice: '' };
-  }
-  const reply = data as BotSendReply;
-  if (reply.held_back === true) {
-    const notice =
-      typeof reply.notice === 'string' && reply.notice.trim()
-        ? reply.notice.trim()
-        : 'Message was held back and not sent.';
-    return { heldBack: true, notice };
-  }
-  return { heldBack: false, notice: '' };
-}
-
-export function restoreHeldBackText(current: string, heldBackText: string): string {
-  if (!heldBackText) return current;
-  if (!current.trim()) return heldBackText;
-  return `${heldBackText} ${current}`;
-}
-
 export const AgentHubView: React.FC = () => {
   const [viewMode, setViewMode] = useState<'bots' | 'team'>('bots');
   const [bots, setBots] = useState<BotProfile[]>([]);
@@ -164,8 +139,11 @@ export const AgentHubView: React.FC = () => {
   const [messages, setMessages] = useState<BotMessage[]>([]);
   const [memories, setMemories] = useState<BotMemoryEntry[]>([]);
   const [routines, setRoutines] = useState<BotRoutine[]>([]);
-  const [composer, setComposer] = useState('');
-  const [heldBackNotice, setHeldBackNotice] = useState('');
+  // What is typed, and what did not go, belong to their bot. Memory only.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [notices, setNotices] = useState<Record<string, string>>({});
+  // The bot on screen, for answers that arrive after it was left.
+  const shownBot = useRef('superbot');
   const [sending, setSending] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(true);
   const [detailsTab, setDetailsTab] = useState<'overview' | 'memory' | 'routines' | 'screen'>('overview');
@@ -210,9 +188,14 @@ export const AgentHubView: React.FC = () => {
         fetch(`/api/bots/${encodeURIComponent(botId)}/memory`),
         fetch(`/api/bots/${encodeURIComponent(botId)}/routines`),
       ]);
-      if (mRes.ok) setMessages((await mRes.json()).messages || []);
-      if (memRes.ok) setMemories((await memRes.json()).memories || []);
-      if (rtRes.ok) setRoutines((await rtRes.json()).routines || []);
+      const [said, kept, planned] = await Promise.all(
+        [mRes, memRes, rtRes].map((r) => (r.ok ? r.json() : null)),
+      );
+      // Another bot was opened meanwhile: this is not its conversation.
+      if (shownBot.current !== botId) return;
+      if (said) setMessages(said.messages || []);
+      if (kept) setMemories(kept.memories || []);
+      if (planned) setRoutines(planned.routines || []);
     } catch {
       // ignore offline
     }
@@ -223,7 +206,10 @@ export const AgentHubView: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    setHeldBackNotice('');
+    shownBot.current = activeBotId;
+    setMessages([]);
+    setMemories([]);
+    setRoutines([]);
     if (activeBotId) loadActiveBotData(activeBotId);
   }, [activeBotId]);
 
@@ -233,27 +219,29 @@ export const AgentHubView: React.FC = () => {
 
   const activeBot = bots.find((b) => b.id === activeBotId) || bots[0];
 
+  const composer = drafts[activeBotId] ?? '';
+  const setDraft = (botId: string, change: (current: string) => string) =>
+    setDrafts((all) => ({ ...all, [botId]: change(all[botId] ?? '') }));
+  const setNotice = (botId: string, notice: string) => setNotices((all) => ({ ...all, [botId]: notice }));
+  // The open bot is read again, and the list, whatever became of the send.
+  const reread = (botId: string) =>
+    Promise.all([shownBot.current === botId ? loadActiveBotData(botId) : null, loadBots()]);
+
   const sendMessage = async (e?: React.FormEvent, overrideText?: string) => {
     if (e) e.preventDefault();
     const text = (overrideText ?? composer).trim();
     if (!text || !activeBot || sending) return;
-    setComposer('');
-    setHeldBackNotice('');
+    const botId = activeBot.id;
+    if (overrideText === undefined) setDraft(botId, () => '');
+    setNotice(botId, '');
     setSending(true);
     try {
-      const res = await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text }),
-      });
-      const data = await res.json().catch(() => null);
-      const { heldBack, notice } = isHeldBackReply(data);
-      if (heldBack) {
-        setComposer((prev) => restoreHeldBackText(prev, text));
-        setHeldBackNotice(notice);
-        return;
+      const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/messages`, { content: text });
+      if (!result.sent) {
+        setDraft(botId, (current) => restoreWords(current, text));
+        setNotice(botId, result.notice);
       }
-      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
+      await reread(botId);
     } finally {
       setSending(false);
     }
@@ -261,14 +249,16 @@ export const AgentHubView: React.FC = () => {
 
   const delegateToBot = async (targetBotId: string, task: string) => {
     if (!activeBot || sending) return;
+    const botId = activeBot.id;
+    setNotice(botId, '');
     setSending(true);
     try {
-      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/delegate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target_bot_id: targetBotId, task }),
+      const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/delegate`, {
+        target_bot_id: targetBotId,
+        task,
       });
-      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
+      if (!result.sent) setNotice(botId, result.notice);
+      await reread(botId);
     } finally {
       setSending(false);
     }
@@ -641,19 +631,19 @@ export const AgentHubView: React.FC = () => {
                     ))}
                 </div>
 
-                {heldBackNotice && (
+                {notices[activeBot.id] && (
                   <div
                     role="alert"
                     style={{
                       fontSize: 12.5,
-                      color: '#b3261e',
+                      color: 'var(--danger-text)',
                       background: 'rgba(217, 48, 37, 0.08)',
                       border: '1px solid rgba(217, 48, 37, 0.25)',
                       borderRadius: 12,
                       padding: '7px 12px',
                     }}
                   >
-                    {heldBackNotice}
+                    {notices[activeBot.id]}
                   </div>
                 )}
 
@@ -673,7 +663,7 @@ export const AgentHubView: React.FC = () => {
                   <input
                     type="text"
                     value={composer}
-                    onChange={(e) => setComposer(e.target.value)}
+                    onChange={(e) => setDraft(activeBotId, () => e.target.value)}
                     placeholder={`Message ${activeBot.name} like a teammate...`}
                     style={{
                       flex: 1,
