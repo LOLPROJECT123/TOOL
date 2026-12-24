@@ -72,7 +72,7 @@ class ScreenErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySta
     if (this.state.hasError) {
       return (
         <div className="dph-state-card">
-          <div role="alert">
+          <div className="dph-state-copy" role="alert">
             <h2 className="dph-state-title">{this.props.title} ran into a problem</h2>
             <p className="dph-state-body">
               This screen could not be displayed right now. The rest of the app is unaffected.

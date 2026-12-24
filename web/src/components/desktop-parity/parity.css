@@ -302,6 +302,15 @@
   background: var(--bg-surface-subtle);
 }
 
+.dph-state-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+  gap: inherit;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .dph-state-title {
   margin: 0;
   max-width: 100%;

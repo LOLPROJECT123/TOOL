@@ -162,6 +162,7 @@ export function AnnouncerProvider({ children }: AnnouncerProviderProps) {
 
   useEffect(() => {
     const timers = timersRef.current;
+    const queues = queuesRef.current;
     return () => {
       if (timers.polite !== null) {
         clearTimeout(timers.polite);
@@ -171,6 +172,8 @@ export function AnnouncerProvider({ children }: AnnouncerProviderProps) {
         clearTimeout(timers.assertive);
         timers.assertive = null;
       }
+      queues.polite = createAnnouncerQueueState();
+      queues.assertive = createAnnouncerQueueState();
     };
   }, []);
 

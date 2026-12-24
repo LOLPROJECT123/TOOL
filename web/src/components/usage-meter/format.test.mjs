@@ -545,13 +545,23 @@ test('parseUsageHistoryResponse rejects non-objects and filters malformed rows',
   assert.equal(parseUsageHistoryResponse([]), null);
   assert.equal(parseUsageHistoryResponse({ from: '2026-12-01' }), null);
 
-  const nonArray = parseUsageHistoryResponse({
-    from: '2026-12-01',
-    to: '2026-12-02',
-    currency: 'USD',
-    rows: 'bad',
-  });
-  assert.deepEqual(nonArray?.rows, []);
+  assert.equal(
+    parseUsageHistoryResponse({
+      from: '2026-12-01',
+      to: '2026-12-02',
+      currency: 'USD',
+      rows: 'bad',
+    }),
+    null,
+  );
+  assert.equal(
+    parseUsageHistoryResponse({
+      from: '2026-12-01',
+      to: '2026-12-02',
+      currency: 'USD',
+    }),
+    null,
+  );
 
   const filtered = parseUsageHistoryResponse({
     from: '2026-12-01',

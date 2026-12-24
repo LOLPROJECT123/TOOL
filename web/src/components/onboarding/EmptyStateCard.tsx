@@ -50,6 +50,7 @@ export function EmptyStateCard({
         </div>
       )}
       <div
+        className="onb-empty-copy"
         role={resolvedRole === 'status' ? 'status' : undefined}
         aria-live={resolvedRole === 'status' ? 'polite' : undefined}
       >

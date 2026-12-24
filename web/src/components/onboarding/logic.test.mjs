@@ -356,4 +356,21 @@ describe('resolveReadinessError', () => {
       'timeout',
     );
   });
+
+  it('preserves secondary-endpoint status 0 as offline instead of unreadable', () => {
+    assert.equal(
+      resolveReadinessError({
+        ...okBase,
+        localOnlyRes: { status: 0, errorMessage: 'Failed to fetch' },
+      }),
+      'offline',
+    );
+    assert.equal(
+      resolveReadinessError({
+        ...okBase,
+        modelRes: { status: 0, errorMessage: 'Failed to fetch' },
+      }),
+      'offline',
+    );
+  });
 });

@@ -54,6 +54,7 @@ export function ErrorStateCard({
         </div>
       )}
       <div
+        className="onb-error-copy"
         role={resolvedRole}
         aria-live={isAlert ? 'assertive' : 'polite'}
       >

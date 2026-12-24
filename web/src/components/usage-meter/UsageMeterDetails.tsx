@@ -206,6 +206,7 @@ function BalanceEditor({
     try {
       await saveBalance(provider, check.value);
       if (!mountedRef.current) return;
+      shouldRestoreFocusRef.current = true;
       setEditing(false);
       setConfirmingClear(false);
       onSaved();
@@ -225,6 +226,7 @@ function BalanceEditor({
     try {
       await clearBalance(provider);
       if (!mountedRef.current) return;
+      shouldRestoreFocusRef.current = true;
       setEditing(false);
       setConfirmingClear(false);
       onSaved();
@@ -620,7 +622,7 @@ function MeterContent({
   if (error && !data) {
     return (
       <div className="um-state-card">
-        <div role="alert">
+        <div className="um-alert-copy" role="alert">
           <p className="um-state-title">
             {errorStatus === 404 ? 'Usage meter unavailable' : 'Could not load usage details'}
           </p>
@@ -685,7 +687,7 @@ function MeterContent({
 
       {error && (
         <div className="um-warn-note">
-          <div role="alert">
+          <div className="um-alert-copy" role="alert">
             <p className="um-warn-text">{error}</p>
             <p className="um-meta">
               Showing last answer from {formatMeasuredAt(data.generated_at)}.

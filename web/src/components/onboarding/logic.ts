@@ -218,10 +218,11 @@ export function resolveReadinessError({
     localOnlyRes.status >= 500 ||
     modelRes.status >= 500
   ) {
-    return classifyReadinessError(
-      localOnlyRes.status >= 500 ? localOnlyRes.status : modelRes.status >= 500 ? modelRes.status : 500,
-      localOnlyRes.errorMessage ?? modelRes.errorMessage,
-    );
+    const failed =
+      localOnlyRes.status >= 500 || localOnlyRes.errorMessage
+        ? localOnlyRes
+        : modelRes;
+    return classifyReadinessError(failed.status, failed.errorMessage);
   }
   return null;
 }

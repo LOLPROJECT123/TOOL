@@ -380,6 +380,15 @@
   margin-bottom: 4px;
 }
 
+.onb-empty-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+  gap: inherit;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .onb-empty-title {
   margin: 0;
   font-size: 1.2rem;
@@ -474,6 +483,15 @@
   justify-content: center;
   font-size: 1.4rem;
   margin-bottom: 0.125rem;
+}
+
+.onb-error-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+  gap: inherit;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .onb-error-title {

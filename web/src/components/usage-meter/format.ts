@@ -178,34 +178,32 @@ export function parseUsageMeterResponse(raw: unknown): UsageMeterResponse | null
 }
 
 export function parseUsageHistoryResponse(raw: unknown): UsageHistoryResponse | null {
-  if (!isRecord(raw) || typeof raw.from !== 'string' || typeof raw.to !== 'string') {
+  if (!isRecord(raw) || typeof raw.from !== 'string' || typeof raw.to !== 'string' || !Array.isArray(raw.rows)) {
     return null;
   }
   const currency =
     typeof raw.currency === 'string' && raw.currency.trim() ? raw.currency.trim() : 'USD';
-  const rows: UsageHistoryRow[] = Array.isArray(raw.rows)
-    ? raw.rows
-        .map((row): UsageHistoryRow | null => {
-          if (
-            !isRecord(row) ||
-            typeof row.date !== 'string' ||
-            !row.date.trim() ||
-            typeof row.provider !== 'string' ||
-            !row.provider.trim()
-          ) {
-            return null;
-          }
-          return {
-            date: row.date,
-            provider: row.provider,
-            no_cost: row.no_cost === true,
-            ...(row.spent !== undefined ? { spent: normalizeMeterValue(row.spent, currency) } : {}),
-            ...(row.reserved !== undefined ? { reserved: normalizeMeterValue(row.reserved, currency) } : {}),
-            ...(row.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(row.unconfirmed, currency) } : {}),
-          };
-        })
-        .filter((row): row is UsageHistoryRow => row !== null)
-    : [];
+  const rows: UsageHistoryRow[] = raw.rows
+    .map((row): UsageHistoryRow | null => {
+      if (
+        !isRecord(row) ||
+        typeof row.date !== 'string' ||
+        !row.date.trim() ||
+        typeof row.provider !== 'string' ||
+        !row.provider.trim()
+      ) {
+        return null;
+      }
+      return {
+        date: row.date,
+        provider: row.provider,
+        no_cost: row.no_cost === true,
+        ...(row.spent !== undefined ? { spent: normalizeMeterValue(row.spent, currency) } : {}),
+        ...(row.reserved !== undefined ? { reserved: normalizeMeterValue(row.reserved, currency) } : {}),
+        ...(row.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(row.unconfirmed, currency) } : {}),
+      };
+    })
+    .filter((row): row is UsageHistoryRow => row !== null);
 
   return {
     from: raw.from,
