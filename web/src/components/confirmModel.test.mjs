@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import { askToUse } from './confirmModel.ts';
 
@@ -25,5 +26,15 @@ describe('askToUse', () => {
     for (const body of ['null', '<html>', '{"error":5}']) {
       assert.deepEqual(await askToUse({}, answer(body, 500)), { why: '' }, body);
     }
+  });
+});
+
+describe('the send path of the full layout', () => {
+  const app = fs.readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+
+  it('asks through this check and stops when the model is not confirmed', () => {
+    assert.match(app, /const answer = await askToUse\(/);
+    assert.match(app, /if \('unconfirmed' in answer\) return \{ error: MODEL_NOT_CONFIRMED \};/);
+    assert.doesNotMatch(app, /fetch\('\/api\/model-picker\/use'/);
   });
 });

@@ -22,7 +22,7 @@ import type { ChatOption, Key, PickedModel, Selected } from './components/ModelP
 import { ContextPanel } from './components/ContextPanel';
 import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
 import { DesktopMeter } from './components/DesktopMeter';
-import { contextNotKnown, gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
+import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
 import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
@@ -1713,7 +1713,6 @@ export default function App() {
                 selectedProvider={selectedModel.provider}
                 sending={sending}
                 refreshKey={events.length}
-                contextUnknown={contextNotKnown(events)}
               />
               <div className="context-meter">
                 <div className="control-group">

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GatewayProblem } from '../../mobile/shell/reach';
 import { fetchUsageMeter } from './api';
+import { ContextNote } from './contextNote';
 import { ContextRing } from './ContextRing';
 import {
   compactSummary,
+  contextUnknownText,
   focusAfterDismiss,
   lowForNotice,
   UNAVAILABLE_MESSAGE,
@@ -23,6 +25,8 @@ export interface UsageMeterStripProps {
   refreshKey?: number | string;
   /** Override presentation mode. Defaults to 'popover' on >=768px and 'sheet' on mobile. */
   mode?: 'sheet' | 'popover';
+  /** Say in words that the context percentage is not known. */
+  sayUnknownContext?: boolean;
 }
 
 function usePreferredMode(override?: 'sheet' | 'popover'): 'sheet' | 'popover' {
@@ -89,6 +93,7 @@ export function UsageMeterStrip({
   sending = false,
   refreshKey,
   mode: modeOverride,
+  sayUnknownContext = false,
 }: UsageMeterStripProps) {
   const [snapshot, setSnapshot] = useState<MeterSnapshot | null>(null);
   const [forbidden, setForbidden] = useState(false);
@@ -225,6 +230,7 @@ export function UsageMeterStrip({
   const loading = !sameSession || !snapshot.loaded;
 
   const summary = compactSummary(data, { selectedModel, selectedProvider });
+  const note = sayUnknownContext ? contextUnknownText(data, { selectedModel, selectedProvider }) : null;
   // One short word after a failed read: it must fit at 320px with large text.
   // Not "No usage", which would claim that nothing was used.
   const fallbackLabel = error ? 'Unknown' : loading ? 'Usage' : 'Usage details';
@@ -242,6 +248,8 @@ export function UsageMeterStrip({
         <ContextRing percent={summary.ring} size={18} strokeWidth={2.2} />
         <span className="um-strip-pills">
           <span className="um-sr-only">Usage and context: </span>
+          {/* First, so that it is never one of those dropped for room. */}
+          <ContextNote text={note} />
           {summary.pills.length > 0 ? (
             summary.pills.map((pill) => (
               <span
@@ -254,7 +262,7 @@ export function UsageMeterStrip({
               </span>
             ))
           ) : (
-            <span className="um-strip-muted">{fallbackLabel}</span>
+            !note && <span className="um-strip-muted">{fallbackLabel}</span>
           )}
         </span>
         {/* Outside the values, so it is never one of those dropped for room. */}

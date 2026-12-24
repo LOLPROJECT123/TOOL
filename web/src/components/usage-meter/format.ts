@@ -674,6 +674,20 @@ export function buildHistoryDays(history: UsageHistoryResponse): HistoryDisplayI
   return items;
 }
 
+/**
+ * What the strip says in words when the context percentage is not known. Null
+ * once it is known, and while this chat's figures have not been read.
+ */
+export function contextUnknownText(
+  data: UsageMeterResponse | null,
+  options?: { selectedModel?: string; selectedProvider?: string },
+): string | null {
+  if (!data) return null;
+  const ctx = effectiveContext(data.context, options?.selectedModel, options?.selectedProvider);
+  if (ringPercent(ctx.percent) !== null) return null;
+  return ctx.staleForSelectedModel ? 'Context: not known yet for this model' : 'Context: not known yet';
+}
+
 export interface CompactPill {
   id: 'context' | 'speed' | 'money' | 'balance' | 'plan';
   text: string;

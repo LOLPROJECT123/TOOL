@@ -52,11 +52,3 @@ export function gpuMemory(gpu: GpuFigures, source: string): string {
 export function gpuBandwidth(gpu: GpuFigures): string {
   return above(gpu.est_bandwidth_gbps) ? `${gpu.est_bandwidth_gbps} GB/s` : 'Unknown';
 }
-
-/**
- * A chat with messages but no reply that carries figures, as a copy made by
- * `/branch`: the meter has nothing to count the context from.
- */
-export function contextNotKnown(events: ReadonlyArray<{ event_type: string; payload?: { metrics?: unknown } }>): boolean {
-  return events.some((e) => e.event_type === 'message') && !events.some((e) => e.payload?.metrics);
-}
