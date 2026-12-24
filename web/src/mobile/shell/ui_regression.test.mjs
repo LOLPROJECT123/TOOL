@@ -153,12 +153,23 @@ describe('mobile screen entry.tsx contract', () => {
 });
 
 describe('mobile, onboarding, desktop-parity, and i18n UI security checks', () => {
-  const sourceFiles = [
-    ...listFilesRecursive(MOBILE_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
-    ...listFilesRecursive(ONBOARDING_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
-    ...listFilesRecursive(DESKTOP_PARITY_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
-    ...listFilesRecursive(I18N_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
+  const scannedDirs = [
+    ['mobile', MOBILE_DIR],
+    ['onboarding', ONBOARDING_DIR],
+    ['desktop-parity', DESKTOP_PARITY_DIR],
+    ['i18n', I18N_DIR],
   ];
+  const filesByDir = scannedDirs.map(([name, dir]) => ({
+    name,
+    files: listFilesRecursive(dir, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
+  }));
+  const sourceFiles = filesByDir.flatMap((entry) => entry.files);
+
+  it('finds TS/TSX files in every scanned UI directory', () => {
+    for (const { name, files } of filesByDir) {
+      assert.ok(files.length > 0, `expected TS/TSX files to scan in "${name}"`);
+    }
+  });
 
   it('avoids dangerous HTML injection and eval( across UI modules', () => {
     assert.ok(sourceFiles.length > 0, 'expected TS/TSX files to scan');
@@ -220,36 +231,48 @@ describe('mobile shell iconPaths.ts contract', () => {
   });
 });
 
+function stripCssComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function extractCssBlockVars(css, selector) {
-  const idx = css.indexOf(selector);
-  assert.ok(idx !== -1, `theme.css missing selector "${selector}"`);
-  const open = css.indexOf('{', idx + selector.length);
-  const close = css.indexOf('}', open);
-  assert.ok(open !== -1 && close !== -1, `unclosed CSS block for "${selector}"`);
-  const body = css.slice(open + 1, close);
+  const re = new RegExp(`(?:^|[}\\s])${escapeRegExp(selector)}\\s*\\{([^}]*)\\}`);
+  const matchBlock = re.exec(css);
+  assert.ok(matchBlock, `theme.css missing exact selector block "${selector}"`);
+  const body = matchBlock[1];
   const vars = {};
-  const varRe = /(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,6})\s*;/g;
+  const varRe = /(--[a-z0-9-]+)\s*:\s*([^;}\n]+?)\s*(?:;|$)/gm;
   let match;
   while ((match = varRe.exec(body)) !== null) {
-    vars[match[1]] = match[2];
+    vars[match[1]] = match[2].trim();
   }
   return vars;
 }
 
 describe('mobile theme.css & WCAG AA contrast contract', () => {
-  const css = fs.readFileSync(THEME_CSS_PATH, 'utf8');
+  const css = stripCssComments(fs.readFileSync(THEME_CSS_PATH, 'utf8'));
 
   it('defines light/dark themes, reduced-motion override, and 44px touch targets', () => {
-    assert.ok(css.includes(":root[data-shell='mobile'] {"), 'missing light theme block');
-    assert.ok(
-      css.includes(":root[data-shell='mobile'][data-theme='dark'] {"),
+    assert.match(
+      css,
+      /(?:^|[}\s]):root\[data-shell='mobile'\]\s*\{/,
+      'missing light theme block',
+    );
+    assert.match(
+      css,
+      /(?:^|[}\s]):root\[data-shell='mobile'\]\[data-theme='dark'\]\s*\{/,
       'missing dark theme block',
     );
-    assert.ok(
-      css.includes('@media (prefers-reduced-motion: reduce)'),
+    assert.match(
+      css,
+      /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/,
       'missing prefers-reduced-motion media query',
     );
-    assert.ok(css.includes('min-height: 44px;'), 'missing 44px minimum touch target rule');
+    assert.match(css, /min-height\s*:\s*44px\s*[;}]/, 'missing 44px minimum touch target rule');
   });
 
   it('meets WCAG AA normal-text contrast (>= 4.5:1) in both light and dark themes', () => {

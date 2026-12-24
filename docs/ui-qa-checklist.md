@@ -76,7 +76,7 @@ Capture screenshots for each state below and verify there is no clipping, horizo
 | Offline banner | Stop gateway; confirm `"Can't reach Harness."` and auto-retry | not applicable yet | [ ] | [ ] |
 | 403 refusal | Paired-phone / restricted token returns `"This device may not do this."` *(automated tests only unless using a paired phone token)* | not applicable yet | [ ] | [ ] |
 | Local Only unlocked | Privacy chip shows Local Only toggleable; owner can change level | [ ] | [ ] | [ ] |
-| Local Only locked (`env`) | Start gateway with `HARNESS_LOCAL_ONLY=1`; badge says `On` with `"Locked on by HARNESS_LOCAL_ONLY."` below it | [ ] | [ ] | [ ] |
+| Local Only locked (`env`) | Start gateway with `HARNESS_LOCAL_ONLY=1`; **Mobile Settings** badge says `On` with `"Locked on by HARNESS_LOCAL_ONLY."` below it; **Desktop** shows `"Local Only is locked by HARNESS_LOCAL_ONLY where the gateway was started. Remove it there and restart TOOL to change this."` | [ ] | [ ] | [ ] |
 
 Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen should require horizontal scrolling at `320 px` width.
 
@@ -160,11 +160,11 @@ These components exist on `main`, but nothing mounts them in `web/src/App.tsx`, 
 ### Onboarding, Empty & Error States (`src/components/onboarding`)
 - [ ] First-run readiness check starts as `Checking` (never `Off`/`False`).
 - [ ] Empty states display plain-language copy with no developer jargon.
-- [ ] Error states distinguish 403 (`"This device may not do this."`), 401 (`"Not signed in."`), offline (`"Can't reach Harness."`), timeout, and 5xx.
+- [ ] `parseHealthResult` distinguishes `403` (`"This device may not do this."`), `401` (`"Not signed in to this gateway."`), and `0`/`5xx` unreachable states; `classifyReadinessError` maps `403` (`forbidden`), `0` (`offline`), `408`/`504`/timeout (`timeout`), and `5xx`/malformed/`401` (`unreadable`, `"Could not read this right now."`).
 - [ ] Storage failures (blocked `localStorage`) degrade gracefully without crashing the shell.
 
 ### Desktop/Mobile Parity Hub (`src/components/desktop-parity`, PR #173)
-- [ ] Auto-discovers mobile `entry.tsx` modules filtered by `DESKTOP_ALLOWED_IDS` (`temp-chat`, `images`, `library`, `artifacts`, `scheduled`, `plugins`); phone-only screens (`agent`, `os-integration`, `voice`, `settings`, `projects`) stay excluded.
+- [ ] Auto-discovers mobile `entry.tsx` modules filtered by `DESKTOP_ALLOWED_IDS` (`temp-chat`, `images`, `library`, `artifacts`, `scheduled`, `plugins`); non-allowlisted screens (`agent`, `code`, `os-integration`, `voice`, `settings`, `projects`) stay excluded.
 - [ ] Missing canonical slots (e.g., `scheduled`) remain honestly marked `"Not in build"` / `"Not included in this build yet."`.
 - [ ] Filter box, availability summary (`X of Y screens available`), mobile drawer toggle (`Screens`), arrow-key / `Home` / `End` focus navigation (Enter/Space activates), `Recent` items panel (Escape/outside-click close + retry), and per-screen error boundary work as expected.
 
