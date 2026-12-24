@@ -422,12 +422,25 @@ mod tests {
         // Mock llama-server /props + /v1/models on 127.0.0.1:0
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // Each connection in a task of its own, at most 8 at a time. The probe
+        // asks for the next thing only after an answer, and a request is noted
+        // before it is answered, so `seen` is in the order asked.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
         let server = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            for _ in 0..2 {
-                if let Ok((mut sock, _)) = listener.accept().await {
+            let mut open = tokio::task::JoinSet::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                while open.try_join_next().is_some() {}
+                if open.len() >= 8 {
+                    continue;
+                }
+                let log = log.clone();
+                open.spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let body = if req.starts_with("GET /props") {
                         r#"{"default_generation_settings":{"n_ctx":8192},"n_ctx_train":131072}"#
@@ -439,17 +452,17 @@ mod tests {
                         body.len(),
                         body
                     );
+                    log.lock().unwrap().push(req.lines().next().unwrap_or("").to_string());
                     let _ = sock.write_all(resp.as_bytes()).await;
-                    seen.push(req.lines().next().unwrap_or("").to_string());
-                }
+                });
             }
-            seen
         });
 
         let live = probe_live_http_engine("llamacpp", &format!("http://{}/v1", addr))
             .await
             .unwrap();
-        let seen = server.await.unwrap();
+        server.abort();
+        let seen = seen.lock().unwrap().clone();
         assert!(seen[0].starts_with("GET /props "), "{seen:?}");
         assert!(seen[1].starts_with("GET /v1/models "), "{seen:?}");
         assert_eq!(live.availability, EngineAvailability::RunningHealthy);
