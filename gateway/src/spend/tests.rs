@@ -1246,7 +1246,7 @@ fn an_answer_no_row_fits_is_never_a_confirmed_cost() {
     assert_eq!(last_row(&db), ("unconfirmed".into(), 0.0, Some(0.0), true));
     let row = openai_budget(&db);
     assert_eq!(row["price_uncertain_calls"], 1, "{row}");
-    assert!(row["note"].as_str().unwrap().contains("1 call answered by another model"), "{row}");
+    assert!(row["note"].as_str().unwrap().contains("No certain price for 1 call answered by another model"), "{row}");
 
     // Fewer tokens than reserved for: the whole amount stays held.
     let mut m = answered("another", 10);
@@ -1376,4 +1376,35 @@ fn a_permit_dropped_after_the_database_lock_is_poisoned_stays_reserved() {
         .unwrap();
     assert_eq!(held.0, 3);
     assert!((held.1 - 0.3).abs() < 1e-12, "{held:?}");
+}
+#[test]
+fn a_name_that_keeps_answering_without_a_row_is_named_with_the_way_out() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-asked", 0.0, 100.0)).unwrap();
+    let call = |m: &mut GenerationMetrics| sent(&db, "openai", "m-asked", None).settle(m);
+    let note = || openai_budget(&db)["note"].as_str().unwrap().to_string();
+    let refused = |cap_usd: f64, run_usd: f64| {
+        let run = Run::start("owner", limits(run_usd, 8));
+        reserve_ask(&db, &run, &ask("openai", "m-asked", 1_000), cap(cap_usd)).unwrap_err().to_string()
+    };
+    const PARTS: [&str; 3] = ["'deploy-x', which has no price row", "PUT /api/spend/prices", "match_kind \"exact\""];
+
+    // Each such call counts its whole reservation, also a declined one.
+    call(&mut answered("deploy-x", 10));
+    sent(&db, "openai", "m-asked", None).settle_declined(&mut answered("deploy-x", 10));
+    assert!((provider_spent(&db, "openai").unwrap() - 0.2).abs() < 1e-12);
+    for text in [note(), refused(0.25, 5.0), refused(5.0, 0.05)] {
+        for part in PARTS {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    // One row for that name: later calls are priced from it and confirmed,
+    // and what was counted stays counted.
+    prices::upsert(&db, price("openai", "deploy-x", 0.0, 100.0)).unwrap();
+    let mut m = answered("deploy-x", 10);
+    assert!((call(&mut m) - 0.001).abs() < 1e-12);
+    assert_eq!((m.cost_source.as_str(), last_row(&db).0.as_str()), ("price_row_answering_model", "settled"));
+    assert!((provider_spent(&db, "openai").unwrap() - 0.201).abs() < 1e-12);
+    assert!(!note().contains("deploy-x") && !refused(0.25, 5.0).contains("deploy-x"));
 }

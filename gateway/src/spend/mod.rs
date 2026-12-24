@@ -40,8 +40,9 @@ pub const DEFAULT_RUN_MAX_STEPS: u32 = 8;
 pub enum SpendError {
     InvalidCap { var: String, value: String },
     PaidDisabled { provider: String, var: String },
-    ProviderCap { provider: String, spent: f64, cap: f64, estimate: f64 },
-    RunCap { spent: f64, cap: f64, estimate: f64 },
+    /// `no_row`: a name that answered and still has no price row of its own.
+    ProviderCap { provider: String, spent: f64, cap: f64, estimate: f64, no_row: Option<String> },
+    RunCap { spent: f64, cap: f64, estimate: f64, no_row: Option<String> },
     StepCap { steps: i64, max: u32 },
     /// `local_label_host`: set when a local-engine label (ollama, …) points at
     /// a host that is not recognised as local, so it counted as paid. Holds
@@ -66,6 +67,40 @@ fn short(name: &str) -> String {
     match name.char_indices().nth(100) {
         Some((end, _)) => format!("{}…", &name[..end]),
         None => name.to_string(),
+    }
+}
+
+/// Stored in a ledger row's `price_source` before the name that answered.
+const ANSWERED_WITHOUT_ROW: &str = "no price row for the answering name: ";
+
+/// The latest name that answered a call of `provider` and still has no price
+/// row of its own.
+fn name_without_a_row(conn: &Connection, provider: &str) -> Option<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT price_source FROM spend_ledger WHERE provider = ?1 AND paid = 1 AND status = 'unconfirmed' AND actual_usd IS NOT NULL ORDER BY rowid DESC LIMIT 50",
+        )
+        .ok()?;
+    let sources = stmt.query_map(params![provider], |r| r.get::<_, Option<String>>(0)).ok()?;
+    for source in sources.flatten().flatten() {
+        let Some((_, rest)) = source.split_once(ANSWERED_WITHOUT_ROW) else { continue };
+        let name = rest.strip_suffix("; may not be billed").unwrap_or(rest);
+        let own = matches!(prices::lookup(conn, provider, name, Utc::now()), Ok(Ok(row)) if names_model(name, &row.model_pattern));
+        if !own {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// What fills a limit faster than expected, and what to do about it.
+fn way_out(no_row: &Option<String>) -> String {
+    match no_row {
+        Some(name) => format!(
+            " Some answers came from '{0}', which has no price row of its own, so what was reserved for them stays counted. To price later calls, add a row for that name: PUT /api/spend/prices with model_pattern '{0}' and match_kind \"exact\".",
+            short(name)
+        ),
+        None => String::new(),
     }
 }
 
@@ -94,15 +129,15 @@ impl std::fmt::Display for SpendError {
                 "Paid calls to {} are off ({} is 0). Use a local model or raise the cap.",
                 provider, var
             ),
-            SpendError::ProviderCap { provider, spent, cap, estimate } => write!(
+            SpendError::ProviderCap { provider, spent, cap, estimate, no_row } => write!(
                 f,
-                "Spending cap for {} reached: ${:.4} used or reserved of ${:.2}; this call could cost up to ${:.4}. Use a local model or raise the cap.",
-                provider, spent, cap, estimate
+                "Spending cap for {} reached: ${:.4} used or reserved of ${:.2}; this call could cost up to ${:.4}. Use a local model or raise the cap.{}",
+                provider, spent, cap, estimate, way_out(no_row)
             ),
-            SpendError::RunCap { spent, cap, estimate } => write!(
+            SpendError::RunCap { spent, cap, estimate, no_row } => write!(
                 f,
-                "This run's spending cap is reached: ${:.4} used or reserved of ${:.2}; the next call could cost up to ${:.4}.",
-                spent, cap, estimate
+                "This run's spending cap is reached: ${:.4} used or reserved of ${:.2}; the next call could cost up to ${:.4}.{}",
+                spent, cap, estimate, way_out(no_row)
             ),
             SpendError::StepCap { steps, max } => {
                 write!(f, "This run already made {} of its {} model calls. Start a new run.", steps, max)
@@ -415,7 +450,8 @@ pub(crate) fn reserve_ask(
                     match check_budget(provider_spent_conn(conn, ask.provider), cap, estimate) {
                         Ok(()) => {}
                         Err(BudgetMiss::Over { spent }) => {
-                            return Ok(Err(SpendError::ProviderCap { provider: ask.provider.into(), spent, cap, estimate }))
+                            let no_row = name_without_a_row(conn, ask.provider);
+                            return Ok(Err(SpendError::ProviderCap { provider: ask.provider.into(), spent, cap, estimate, no_row }))
                         }
                         Err(BudgetMiss::Db(e)) => return Ok(Err(SpendError::Db(e))),
                         Err(BudgetMiss::Bad(d)) => return Ok(Err(SpendError::BadEstimate { detail: d })),
@@ -423,7 +459,8 @@ pub(crate) fn reserve_ask(
                     match check_budget(run_spent_conn(conn, &run.id), run.limits.max_usd, estimate) {
                         Ok(()) => {}
                         Err(BudgetMiss::Over { spent }) => {
-                            return Ok(Err(SpendError::RunCap { spent, cap: run.limits.max_usd, estimate }))
+                            let no_row = name_without_a_row(conn, ask.provider);
+                            return Ok(Err(SpendError::RunCap { spent, cap: run.limits.max_usd, estimate, no_row }))
                         }
                         Err(BudgetMiss::Db(e)) => return Ok(Err(SpendError::Db(e))),
                         Err(BudgetMiss::Bad(d)) => return Ok(Err(SpendError::BadEstimate { detail: d })),
@@ -483,8 +520,16 @@ enum Answer {
     Reserved,
     /// Another row, and whether it is that model's own.
     Row(prices::PriceRow, bool),
-    /// No row fits the name, or the rows could not be read.
+    /// No row fits the name.
     Unknown,
+    /// The rows could not be read.
+    Unreadable,
+}
+
+/// A price source that also says which name answered without a row.
+fn without_row(source: &str, metrics: &GenerationMetrics) -> String {
+    let name: String = metrics.model_answered.as_deref().unwrap_or_default().trim().chars().take(200).collect();
+    format!("{source}; {ANSWERED_WITHOUT_ROW}{name}")
 }
 
 const UNUSED: u8 = 0;
@@ -628,7 +673,7 @@ impl Permit {
         let asked = prices::normalize(&self.model);
         let dated = dated_form(&name, &asked) || dated_form(&asked, &name);
         let Ok(found) = db.with_conn(|c| prices::lookup(c, &self.provider, answered, Utc::now())) else {
-            return Answer::Unknown;
+            return Answer::Unreadable;
         };
         let Ok(row) = found else {
             // No price for the answering name. If a row's name begins it, it
@@ -640,7 +685,7 @@ impl Permit {
             }
             let Some(held) = self.price.as_ref() else { return Answer::Reserved };
             let Ok(begun) = db.with_conn(|c| Ok(prices::begun_by(c, &self.provider, answered)?)) else {
-                return Answer::Unknown;
+                return Answer::Unreadable;
             };
             // Only a date or a number after the reserved row's own name, and no
             // longer row begins it: that row's model.
@@ -713,10 +758,13 @@ impl Permit {
                         // Another model answered and has no row of its own.
                         "price_row_other_model_unconfirmed".into()
                     };
-                    source = Some(p.source);
+                    source = Some(if own { p.source } else { without_row(&p.source, metrics) });
                     c
                 }
-                (Answer::Unknown, Some(p)) => {
+                (found @ (Answer::Unknown | Answer::Unreadable), Some(p)) => {
+                    if matches!(found, Answer::Unknown) {
+                        source = Some(without_row(&p.source, metrics));
+                    }
                     // No row says what this cost: what was held stays held,
                     // unconfirmed, and it is never counted as less.
                     let c = prices::cost_of(p, metrics).max(self.reserved_usd);
@@ -931,10 +979,9 @@ pub fn budget_rows(db: &Database) -> serde_json::Value {
                 _ => ("ok", String::new()),
             };
             if uncertain > 0 {
-                let more = format!(
-                    "The price of {} answered by another model than asked for isn't known for certain, so more may have been spent.",
-                    if uncertain == 1 { "1 call".to_string() } else { format!("{} calls", uncertain) }
-                );
+                let calls = if uncertain == 1 { "1 call".to_string() } else { format!("{} calls", uncertain) };
+                let no_row = db.with_conn(|c| Ok(name_without_a_row(c, p))).unwrap_or_default();
+                let more = format!("No certain price for {calls} answered by another model than asked for.{}", way_out(&no_row));
                 note = if note.is_empty() { more } else { format!("{} {}", note, more) };
             }
             serde_json::json!({
