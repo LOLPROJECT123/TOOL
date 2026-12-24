@@ -159,7 +159,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function parseHealthResult(status: number, ok: boolean, body: unknown): { status: GatewayStatus; detail: string } {
+export function parseHealthResult(
+  status: number,
+  ok: boolean,
+  body: unknown,
+  errorMessage?: string,
+): { status: GatewayStatus; detail: string } {
   if (status === 403) {
     return { status: 'forbidden', detail: FORBIDDEN_TEXT };
   }
@@ -169,6 +174,9 @@ export function parseHealthResult(status: number, ok: boolean, body: unknown): {
   if (status === 0 || status >= 500 || !ok) {
     return { status: 'unreachable', detail: 'Could not reach the gateway on this computer.' };
   }
+  if (errorMessage && errorMessage.trim()) {
+    return { status: 'unreachable', detail: 'Could not read gateway health response.' };
+  }
   if (body !== null && typeof body === 'object' && 'status' in body && typeof (body as { status?: unknown }).status === 'string') {
     const reported = (body as { status: string }).status.trim();
     if (reported) {
@@ -176,6 +184,47 @@ export function parseHealthResult(status: number, ok: boolean, body: unknown): {
     }
   }
   return { status: 'reachable', detail: 'Reachable' };
+}
+
+export interface ReadinessErrorInput {
+  health: { status: GatewayStatus };
+  localOnly: { status: LocalOnlyStatus };
+  startingModel: { status: StartingModelStatus };
+  healthRes: { status: number; errorMessage?: string };
+  localOnlyRes: { status: number; errorMessage?: string };
+  modelRes: { status: number; errorMessage?: string };
+}
+
+export function resolveReadinessError({
+  health,
+  localOnly,
+  startingModel,
+  healthRes,
+  localOnlyRes,
+  modelRes,
+}: ReadinessErrorInput): ErrorStateKey | null {
+  if (health.status === 'forbidden' || localOnly.status === 'forbidden' || startingModel.status === 'forbidden') {
+    return classifyReadinessError(403);
+  }
+  if (healthRes.errorMessage) {
+    return classifyReadinessError(healthRes.status, healthRes.errorMessage);
+  }
+  if (health.status === 'unreachable') {
+    return classifyReadinessError(healthRes.status, healthRes.errorMessage);
+  }
+  if (
+    localOnlyRes.errorMessage ||
+    modelRes.errorMessage ||
+    localOnlyRes.status >= 500 ||
+    modelRes.status >= 500
+  ) {
+    const failed =
+      localOnlyRes.status >= 500 || localOnlyRes.errorMessage
+        ? localOnlyRes
+        : modelRes;
+    return classifyReadinessError(failed.status, failed.errorMessage);
+  }
+  return null;
 }
 
 export function parseLocalOnlyResult(status: number, body: unknown): { status: LocalOnlyStatus; label: string } {

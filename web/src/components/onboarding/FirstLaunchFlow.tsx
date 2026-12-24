@@ -4,7 +4,6 @@ import { ErrorStateCard } from './ErrorStateCard';
 import {
   ERROR_STATE_PRESETS,
   TOTAL_STEPS,
-  classifyReadinessError,
   createInitialReadiness,
   isOnboardingDismissed,
   nextStep,
@@ -12,6 +11,7 @@ import {
   parseLocalOnlyResult,
   parseStartingModelResult,
   prevStep,
+  resolveReadinessError,
   setOnboardingDismissed,
   type ErrorStateKey,
   type GatewayStatus,
@@ -122,8 +122,22 @@ export function FirstLaunchFlow({
   const [readinessError, setReadinessError] = useState<ErrorStateKey | null>(null);
   const [checking, setChecking] = useState<boolean>(() => forceOpen || !isOnboardingDismissed());
   const [refreshKey, setRefreshKey] = useState(0);
+  const [prevForceOpen, setPrevForceOpen] = useState(forceOpen);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const shouldFocusHeadingRef = useRef(false);
+
+  // Reopen cleanly when forceOpen transitions false -> true after mount.
+  if (forceOpen !== prevForceOpen) {
+    setPrevForceOpen(forceOpen);
+    if (forceOpen) {
+      setHidden(false);
+      setStep(0);
+      setChecking(true);
+      setReadiness(createInitialReadiness());
+      setReadinessError(null);
+      setRefreshKey((k) => k + 1);
+    }
+  }
 
   useEffect(() => {
     if (hidden || !shouldFocusHeadingRef.current) return;
@@ -147,28 +161,23 @@ export function FirstLaunchFlow({
 
         if (cancelled) return;
 
-        const health = parseHealthResult(healthRes.status, healthRes.ok, healthRes.body);
+        const health = parseHealthResult(
+          healthRes.status,
+          healthRes.ok,
+          healthRes.body,
+          healthRes.errorMessage,
+        );
         const localOnly = parseLocalOnlyResult(localOnlyRes.status, localOnlyRes.body);
         const startingModel = parseStartingModelResult(modelRes.status, modelRes.body);
 
-        let errorKind: ErrorStateKey | null = null;
-        if (health.status === 'forbidden' || localOnly.status === 'forbidden' || startingModel.status === 'forbidden') {
-          errorKind = classifyReadinessError(403);
-        } else if (healthRes.errorMessage && /timed out|abort/i.test(healthRes.errorMessage)) {
-          errorKind = classifyReadinessError(0, healthRes.errorMessage);
-        } else if (health.status === 'unreachable') {
-          errorKind = classifyReadinessError(healthRes.status, healthRes.errorMessage);
-        } else if (
-          localOnlyRes.errorMessage ||
-          modelRes.errorMessage ||
-          localOnlyRes.status >= 500 ||
-          modelRes.status >= 500
-        ) {
-          errorKind = classifyReadinessError(
-            localOnlyRes.status >= 500 ? localOnlyRes.status : modelRes.status >= 500 ? modelRes.status : 500,
-            localOnlyRes.errorMessage ?? modelRes.errorMessage,
-          );
-        }
+        const errorKind = resolveReadinessError({
+          health,
+          localOnly,
+          startingModel,
+          healthRes,
+          localOnlyRes,
+          modelRes,
+        });
 
         setReadinessError(errorKind);
         setReadiness({

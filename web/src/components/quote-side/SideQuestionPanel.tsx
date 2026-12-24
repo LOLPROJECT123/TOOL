@@ -171,19 +171,26 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
     };
   }, [sessionId, ephemeral, invalidateRequests]);
 
-  // Mount/unmount focus management (panel mode) and request teardown.
+  // True unmount teardown (decoupled from panel/sheet mode switches so crossing
+  // the desktop/mobile breakpoint mid-request never locks busy = true).
   useEffect(() => {
     activeRef.current = true;
-    const before = mode === 'panel' ? (document.activeElement as HTMLElement | null) : null;
-    inputRef.current?.focus();
     return () => {
       activeRef.current = false;
       invalidateRequests();
+    };
+  }, [invalidateRequests]);
+
+  // Panel-mode focus management only (never invalidates in-flight requests).
+  useEffect(() => {
+    const before = mode === 'panel' ? (document.activeElement as HTMLElement | null) : null;
+    inputRef.current?.focus();
+    return () => {
       if (mode === 'panel') {
         before?.focus?.();
       }
     };
-  }, [mode, invalidateRequests]);
+  }, [mode]);
 
   // Clear temporary-chat data on bfcache navigation (pagehide / persisted pageshow).
   useEffect(() => {
@@ -560,7 +567,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
         <section className="qs-quote-card" aria-label="Selected excerpt">
           <div className="qs-panel-head">
             <div className="qs-row">
-              {onJumpToSource ? (
+              {anchorQuote.messageId && onJumpToSource ? (
                 <button
                   type="button"
                   className="qs-btn qs-btn-link"
@@ -720,75 +727,85 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
         {error && <p className="qs-error">{error}</p>}
       </div>
 
-      {items.map((item) => (
-        <article key={item.id} className="qs-answer-card">
-          <strong className="qs-answer-q">{extractOwnBtwQuestion(item.question)}</strong>
-          {item.quote && (
-            <blockquote className="qs-quote-card-text">
-              <strong>{item.quote.messageLabel}</strong>
-              {item.quoteShortened && <span className="qs-chip-edited"> Shortened to fit</span>}
-              <div>{item.quote.text}</div>
-            </blockquote>
-          )}
-          <div className="qs-answer-body">{item.answer}</div>
-          {item.cut_off === true && (
-            <p className="qs-warn">This answer was cut off.</p>
-          )}
-          {!item.backed && (
-            <p className="qs-warn">
-              {item.note ?? 'Not backed by recorded data'}
-              {item.unknown_citations.length > 0 && ` (cited ${item.unknown_citations.join(', ')})`}
-            </p>
-          )}
-          {item.saved === false && item.save_note && <p className="qs-warn">{item.save_note}</p>}
-          {renderItemMeta(item)}
-          <div className="qs-row">
-            {item.snapshot.length > 0 && (
-              <button
-                type="button"
-                className="qs-btn"
-                aria-expanded={shownCitationsId === item.id}
-                onClick={() => setShownCitationsId(shownCitationsId === item.id ? null : item.id)}
-              >
-                {shownCitationsId === item.id ? 'Hide recorded data' : 'Show recorded data'}
-              </button>
-            )}
-            <button
-              type="button"
-              className="qs-btn"
-              onClick={() =>
-                onPromoteToMain(buildPromoteText('answer', item, null), null)
-              }
-            >
-              Add answer to composer
-            </button>
+      {items.map((item) => {
+        const shortQuestion = extractOwnBtwQuestion(item.question).trim().slice(0, 60);
+        const questionContext = shortQuestion ? ` for: ${shortQuestion}` : '';
+        const citationsId = `qs-citations-${item.id}`;
+        const isCitationsOpen = shownCitationsId === item.id;
+        return (
+          <article key={item.id} className="qs-answer-card">
+            <strong className="qs-answer-q">{extractOwnBtwQuestion(item.question)}</strong>
             {item.quote && (
+              <blockquote className="qs-quote-card-text">
+                <strong>{item.quote.messageLabel}</strong>
+                {item.quoteShortened && <span className="qs-chip-edited"> Shortened to fit</span>}
+                <div>{item.quote.text}</div>
+              </blockquote>
+            )}
+            <div className="qs-answer-body">{item.answer}</div>
+            {item.cut_off === true && (
+              <p className="qs-warn">This answer was cut off.</p>
+            )}
+            {!item.backed && (
+              <p className="qs-warn">
+                {item.note ?? 'Not backed by recorded data'}
+                {item.unknown_citations.length > 0 && ` (cited ${item.unknown_citations.join(', ')})`}
+              </p>
+            )}
+            {item.saved === false && item.save_note && <p className="qs-warn">{item.save_note}</p>}
+            {renderItemMeta(item)}
+            <div className="qs-row">
+              {item.snapshot.length > 0 && (
+                <button
+                  type="button"
+                  className="qs-btn"
+                  aria-expanded={isCitationsOpen}
+                  aria-controls={citationsId}
+                  aria-label={`${isCitationsOpen ? 'Hide recorded data' : 'Show recorded data'}${questionContext}`}
+                  onClick={() => setShownCitationsId(isCitationsOpen ? null : item.id)}
+                >
+                  {isCitationsOpen ? 'Hide recorded data' : 'Show recorded data'}
+                </button>
+              )}
               <button
                 type="button"
                 className="qs-btn"
+                aria-label={`Add answer to composer${questionContext}`}
                 onClick={() =>
-                  onPromoteToMain(
-                    buildPromoteText('quote_and_answer', item, item.quote),
-                    item.quote ?? null,
-                  )
+                  onPromoteToMain(buildPromoteText('answer', item, null), null)
                 }
               >
-                Add quote + answer
+                Add answer to composer
               </button>
+              {item.quote && (
+                <button
+                  type="button"
+                  className="qs-btn"
+                  aria-label={`Add quote and answer to composer${questionContext}`}
+                  onClick={() =>
+                    onPromoteToMain(
+                      buildPromoteText('quote_and_answer', item, item.quote),
+                      item.quote ?? null,
+                    )
+                  }
+                >
+                  Add quote + answer
+                </button>
+              )}
+            </div>
+            {isCitationsOpen && item.snapshot.length > 0 && (
+              <ul id={citationsId} className="qs-citations">
+                {item.snapshot.map((piece) => (
+                  <li key={piece.id}>
+                    <strong>[{piece.id}]</strong> {piece.source}, {piece.at}
+                    <div>{piece.text}</div>
+                  </li>
+                ))}
+              </ul>
             )}
-          </div>
-          {shownCitationsId === item.id && item.snapshot.length > 0 && (
-            <ul className="qs-citations">
-              {item.snapshot.map((piece) => (
-                <li key={piece.id}>
-                  <strong>[{piece.id}]</strong> {piece.source}, {piece.at}
-                  <div>{piece.text}</div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </article>
-      ))}
+          </article>
+        );
+      })}
 
       {!ephemeral && items.length > 0 && (
         <p className="qs-panel-note">Showing the last {limit}.</p>
