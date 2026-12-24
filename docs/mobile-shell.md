@@ -144,7 +144,8 @@ and unmounted when the owner leaves it.
 - **Temporary chat** (`web/src/mobile/temp/`, tile `temp-chat`): In-memory
   only, wiped on close or reload. See [temporary-chat.md](temporary-chat.md).
 - **Library** (`web/src/mobile/library/`, tile `library`): Search across
-  workspace files, images, and chats.
+  workspace files, images, and chats (searches the last 40 messages per chat,
+  and files up to 256 KB).
 - **Projects** (`web/src/mobile/projects/`, tile `projects`): Groups workspace
   chats and waiting-on-you requests.
 - **Artifacts** (`web/src/mobile/artifacts/`, tile `artifacts`): In-memory
@@ -153,6 +154,8 @@ and unmounted when the owner leaves it.
 - **Plugins** (`web/src/mobile/plugins/`, tile `plugins`): Review,
   approve/reject, activate/disable plugins and skill packs, lockfile check,
   LoRA adapters, and agent descriptions.
+- **Voice** (`web/src/mobile/voice/`, tile `voice`): Voice screen merged on
+  `main` (phone mic upload is not built yet).
 - **Settings** (`web/src/mobile/settings/`, tile `settings`): Read-only
   `Local Only` status, record-timing toggle, paired devices list, spending
   summary, and gateway info.
@@ -165,6 +168,9 @@ and unmounted when the owner leaves it.
 
 `localStorage` only:
 
+- `harness-owner-session` (from `web/src/authFetch.ts`) — owner session token;
+  this browser stays signed in until the session is removed or expires.
+- `harness-theme` — full layout theme preference.
 - `harness-layout` — the layout choice (phone or full layout).
 - `harness-mobile-theme` — the appearance choice.
 - `harness-mobile-profiles` — profiles (name, pinned tiles, recently opened
@@ -172,18 +178,18 @@ and unmounted when the owner leaves it.
   looks; they don't protect or separate chats.
 - `harness.mobile.projects.pinned.v1` — pinned project IDs only.
 - `harness-mobile-watch-later` — Watch Later titles and links saved on purpose
-  by the owner, **unencrypted on this phone** (anyone who can open the browser
-  can read them).
-- `harness.onboarding.dismissed.v1` — onboarding dismissal flag (used by the
-  reusable components in `web/src/components/onboarding/`, pending wiring into
-  `App.tsx`).
+  by the owner. Watch Later is kept on this phone only and is not encrypted.
+- `harness.onboarding.dismissed.v1` — onboarding dismissal flag; nothing writes
+  this key yet (onboarding components are on `main` in
+  `web/src/components/onboarding/`, pending wiring into `App.tsx`).
 
 The shell also writes and immediately removes `harness-mobile-check` to detect
 whether storage works. If the device refuses to store, More says so.
 
 ## Offline
 
-The shell opens from the files the service worker (or the app) holds, shows
+The service worker keeps the app's own files, but no API answers. The shell
+opens from the files the service worker (or the app) holds, shows
 "Can't reach Harness." and tries again by itself. Screens opened for the first
 time while offline cannot load.
 
@@ -193,13 +199,17 @@ time while offline cannot load.
 - A real image generation model (the Images tab makes local geometric patterns
   only).
 - Separate multi-workspace projects.
-- Scheduled tasks UI/runner (open PR #158; task execution is not built yet).
-- Voice screen (open PR #162; phone mic upload is not built yet).
-- Code / worktrees mobile screen (open PR #165).
-- Composer metrics meter UI (open PR #161; the owner-only gateway API is on
-  `main`, see [usage-meter.md](usage-meter.md)).
-- Desktop parity hub (open PR #173), accessibility/i18n helpers (open PR #174),
-  and text-selection Quote + Side Question toolbar (open PR #178).
+- Scheduled tasks UI/runner (task execution is not built yet).
+- Phone mic upload for the Voice screen.
+- Code / worktrees mobile screen.
+- Composer metrics meter UI (the owner-only gateway API is on `main`, see
+  [usage-meter.md](usage-meter.md) and [provider-balances.md](provider-balances.md)).
+- Wiring for the Desktop Parity Hub (`web/src/components/desktop-parity/`),
+  accessibility/i18n helpers (`web/src/i18n/`,
+  [accessibility-i18n.md](accessibility-i18n.md)), and onboarding components
+  (`web/src/components/onboarding/`), which are on `main` pending integration
+  into `App.tsx`.
+- Text-selection Quote + Side Question toolbar.
 - Native iOS/Android widgets, shortcuts, share sheet, and push notifications
   (contracts only in [../mobile-shell/README.md](../mobile-shell/README.md);
   there is no Xcode iOS target in the repository).
