@@ -594,19 +594,24 @@ fn is_secret_env_name(name: &str) -> bool {
         || n.contains("CREDENTIAL")
 }
 
-/// Redact secrets from text that will be persisted or returned: known
-/// secret values (secret-named env vars such as provider keys and
-/// HARNESS_TOKEN, plus registered values), then secret/PII shapes, then the
-/// workspace canary.
-pub fn redact_persisted(input: &str) -> String {
-    let mut out = input.to_string();
+/// The known secret values, longest first: secret-named env vars such as
+/// provider keys and HARNESS_TOKEN, plus registered values. These are the real
+/// values, for the code that marks them; never log or return them.
+pub(crate) fn secret_values() -> Vec<String> {
     let mut values: Vec<String> = std::env::vars()
         .filter(|(k, v)| is_secret_env_name(k) && v.len() >= 8)
         .map(|(_, v)| v)
         .collect();
     values.extend(secret_registry().lock().unwrap().iter().cloned());
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    for v in values {
+    values
+}
+
+/// Redact secrets from text that will be persisted or returned: the values
+/// above, then secret/PII shapes, then the workspace canary.
+pub fn redact_persisted(input: &str) -> String {
+    let mut out = input.to_string();
+    for v in secret_values() {
         if out.contains(&v) {
             out = out.replace(&v, "[REDACTED_SECRET]");
         }
