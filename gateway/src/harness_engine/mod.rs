@@ -875,10 +875,37 @@ fn ends_word(text: &str, end: usize) -> bool {
     }
 }
 
+/// Whether `at..end` sits inside a longer hex token (such as a UUID group
+/// `42fa`, a commit SHA `82fa4c1`, `#2fa804`, or `0x2fa8`), not standalone
+/// `"2FA"` or `"2FA123456"`.
+fn in_hex_token(text: &str, at: usize, end: usize) -> bool {
+    let b = text.as_bytes();
+    let start = b[..at].iter().rposition(|c| !c.is_ascii_alphanumeric()).map_or(0, |i| i + 1);
+    let stop = b[end..].iter().position(|c| !c.is_ascii_alphanumeric()).map_or(b.len(), |i| end + i);
+    let token = &b[start..stop];
+    if token.len() <= end - at {
+        return false;
+    }
+    let is_hex = token.iter().all(u8::is_ascii_hexdigit)
+        || (token.len() > 2 && token[..2].eq_ignore_ascii_case(b"0x") && token[2..].iter().all(u8::is_ascii_hexdigit));
+    if !is_hex {
+        return false;
+    }
+    // Keep uppercase "2FA" directly followed by 4+ decimal digits ("2FA123456").
+    let upper_code = start == at
+        && &text[at..end] == "2FA"
+        && stop - end >= 4
+        && b[end..stop].iter().all(u8::is_ascii_digit);
+    !upper_code
+}
+
 /// Whether `marker`, or its plural, stands in `text` as a word of its own.
 fn has_whole_word(text: &str, marker: &str) -> bool {
     text.to_ascii_lowercase().match_indices(marker).any(|(at, _)| {
         let end = at + marker.len();
+        if marker == "2fa" && in_hex_token(text, at, end) {
+            return false;
+        }
         let plural = text[end..].starts_with(['s', 'S']) && ends_word(text, end + 1);
         begins_word(text, at) && (plural || ends_word(text, end))
     })
@@ -1444,5 +1471,18 @@ mod tests {
         assert!(owner_only(&["here: ", &token].concat()));
         assert!(owner_only(&["open https://me:", "pw-4-test", "@example.com"].concat()));
         assert!(!owner_only("open https://example.com and the ghp notes"));
+    }
+
+    #[test]
+    fn hex_ids_containing_2fa_do_not_count() {
+        check(&[
+            "@550e8400-e29b-42fa-a716-446655440000 hello",
+            "@bot-2fa81c04 hello",
+            "@bot-32fa91b0 hello",
+            "commit 82fa4c1",
+            "color #2fa804",
+            "0x2fa8",
+        ], false);
+        check(&["2FA please", "both 2FAs", "enable2FA", "2FA123456"], true);
     }
 }
