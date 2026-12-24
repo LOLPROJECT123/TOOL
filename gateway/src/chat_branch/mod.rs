@@ -30,6 +30,7 @@ pub const NAME_MAX: usize = 200;
 
 pub const BEING_ANSWERED: &str = "The message being answered was not copied.";
 pub const NOTES_STAY: &str = "Notes kept only for the first chat stay there.";
+pub const SKILLS_OFF: &str = "Skills are off in the copy. Turn on the ones you need.";
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/sessions/{id}/branch", post(branch_handler))
@@ -363,6 +364,14 @@ fn copy_on(conn: &Connection, parent_id: &str, req: &BranchReq, working: bool) -
     )?;
     if has_notes {
         notes.push(NOTES_STAY.to_string());
+    }
+    let had_skills: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM skill_pack_sessions WHERE session_id = ?1)",
+        params![parent_id],
+        |r| r.get(0),
+    )?;
+    if had_skills {
+        notes.push(SKILLS_OFF.to_string());
     }
     let copied_through = take.last().map(|&i| events[i].seq).unwrap_or(0);
     tx.commit()?;

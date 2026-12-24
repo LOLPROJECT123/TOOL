@@ -71,7 +71,7 @@ as it is. Nothing is sent to a model. Without a name the copy is called
 - Copied: messages and tool results in order with their pins, tucked-away
   messages with their summaries (you can put them back in the copy), and the
   chat's privacy class, model, chosen model and automatic compaction setting.
-- Skills are off in the copy, also ones that were on. Turn them on again there.
+- Skills are off in the copy, also ones that were on. You are told so; turn on the ones you need there.
 - A message that is still being answered is not copied, and you are told so.
 - Not copied: waiting messages, approvals, side questions, running commands and
   agents, reasoning, notes kept only for the first chat, and records of cost or

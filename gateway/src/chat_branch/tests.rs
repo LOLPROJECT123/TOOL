@@ -452,3 +452,16 @@ async fn five_thousand_records_are_copied() {
     // it catches a copy whose time grows out of proportion.
     assert!(took < Duration::from_secs(60), "{took:?}");
 }
+
+#[tokio::test]
+async fn the_owner_is_told_that_skills_are_off_in_the_copy() {
+    let e = env();
+    let sid = talk(&e, 1);
+    let (_, v) = copy_of(&e, &sid).await;
+    assert_eq!(v["notes"], json!([]), "no skill was on");
+
+    run(&e, &format!("INSERT INTO skill_pack_sessions (session_id, name) VALUES ('{sid}', 'tidy')"));
+    let (bid, v) = copy_of(&e, &sid).await;
+    assert_eq!(v["notes"], json!([SKILLS_OFF]));
+    assert_eq!(count(&e, &format!("SELECT COUNT(*) FROM skill_pack_sessions WHERE session_id = '{bid}'")), 0);
+}
