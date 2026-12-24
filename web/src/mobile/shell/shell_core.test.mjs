@@ -445,22 +445,28 @@ describe('reach.ts', () => {
     );
   });
 
-  it('aborts in-flight read when caller signal aborts without misclassifying as timeout', async () => {
-    const controller = new AbortController();
+  function mockAbortableFetch(fallbackName = 'AbortError', missingMessage = 'missing combined signal') {
     stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
       const sig = init?.signal;
       if (!sig) {
-        reject(new Error('missing combined signal'));
+        reject(new Error(missingMessage));
         return;
       }
       if (sig.aborted) {
-        reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+        reject(sig.reason ?? new DOMException(fallbackName, fallbackName));
         return;
       }
+      const guard = setTimeout(() => reject(new Error('Expected abort signal to fire')), 2000);
       sig.addEventListener('abort', () => {
-        reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+        clearTimeout(guard);
+        reject(sig.reason ?? new DOMException(fallbackName, fallbackName));
       }, { once: true });
     }));
+  }
+
+  it('aborts in-flight read when caller signal aborts without misclassifying as timeout', async () => {
+    const controller = new AbortController();
+    mockAbortableFetch('AbortError');
 
     const pending = getJson('/api/library/search?q=a', 'Search failed', { signal: controller.signal }, 5000);
     controller.abort(new DOMException('Caller cancelled', 'AbortError'));
@@ -473,20 +479,7 @@ describe('reach.ts', () => {
 
   it('preserves readMs timeout when caller signal does not abort', async () => {
     const controller = new AbortController();
-    stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
-      const sig = init?.signal;
-      if (!sig) {
-        reject(new Error('missing combined signal'));
-        return;
-      }
-      if (sig.aborted) {
-        reject(sig.reason ?? new DOMException('Timeout', 'TimeoutError'));
-        return;
-      }
-      sig.addEventListener('abort', () => {
-        reject(sig.reason ?? new DOMException('Timeout', 'TimeoutError'));
-      }, { once: true });
-    }));
+    mockAbortableFetch('TimeoutError');
 
     await assert.rejects(
       getJson('/api/library/search?q=slow', 'Search failed', { signal: controller.signal }, 25),
@@ -499,16 +492,7 @@ describe('reach.ts', () => {
     const origAnyDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
     Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
     try {
-      stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
-        const sig = init?.signal;
-        if (!sig) {
-          reject(new Error('missing fallback combined signal'));
-          return;
-        }
-        sig.addEventListener('abort', () => {
-          reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
-        }, { once: true });
-      }));
+      mockAbortableFetch('AbortError', 'missing fallback combined signal');
 
       // Timeout path still fires without aborting caller
       const slowCtrl = new AbortController();
