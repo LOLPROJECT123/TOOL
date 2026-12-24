@@ -55,6 +55,7 @@ So that hook tools do not try to install hooks, sandboxed commands get
 
 ## Linux (bubblewrap)
 
+- TOOL's own data folder is empty for a sandboxed command.
 - A settings file in the project that `.git/config` includes (`include.path`)
   stops commands: move it into `.git` or out of the project.
 - A new repository that a command makes in the project is part of the command's

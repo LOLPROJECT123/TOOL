@@ -1528,6 +1528,13 @@ async fn run_isolated_inner(
     // Git folders and hooks stay read-only for a confined command that may
     // write in the workspace.
     let mut env = opts.env.clone();
+    // In every mode: what the workspace holds of TOOL's own is empty.
+    let hidden = if *tier == SandboxTier::LinuxBubblewrap {
+        let protected = PROTECTED_DIRS.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+        hidden_in_workspace(workspace_dir, &protected)?
+    } else {
+        Vec::new()
+    };
     let mut git = GitKept::default();
     if matches!(tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt) {
         for (name, value) in git_map::HOOK_INSTALLER_ENV {
@@ -1542,7 +1549,7 @@ async fn run_isolated_inner(
                 .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
         }
     }
-    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git) else {
+    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git, &hidden) else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
     // Own process group, so a stop or timeout can end everything the
@@ -1664,10 +1671,11 @@ fn appcontainer_journal_dir() -> PathBuf {
 static PROTECTED_DIRS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
 
 /// Add a directory whose contents sandboxed commands must never read or
-/// write (the gateway data dir). Bubblewrap never mounts it and the Windows
-/// AppContainer has no access to it unless it is inside the workspace; the
-/// macOS Seatbelt profile denies it explicitly. The workspace itself stays
-/// allowed even when it lives inside a protected directory.
+/// write (the gateway data dir). Under bubblewrap it is not mounted, and is
+/// empty when the workspace holds it (`hidden_in_workspace`); Windows does not
+/// start a command in a workspace that holds it; the macOS Seatbelt profile
+/// denies it explicitly. The workspace itself stays allowed when it lives
+/// inside a protected directory.
 pub fn register_protected_dir(dir: &Path) {
     let d = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if let Ok(mut v) = PROTECTED_DIRS.write() {
@@ -1675,6 +1683,109 @@ pub fn register_protected_dir(dir: &Path) {
             v.push(d);
         }
     }
+}
+
+/// The system folders a bubblewrap run mounts.
+const BWRAP_SYSTEM: [&str; 13] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime",
+    "/etc/ssl/certs",
+];
+
+/// Where `path` leads, also when its last parts are not there. An error when
+/// that cannot be decided.
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(strip_verbatim_prefix(&real)),
+        // A link that leads nowhere is there, but does not say where to.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(resolved(parent)?.join(name)),
+                _ => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The folders of `protected` that the workspace holds, as paths below
+/// `workspace`: bubblewrap shows each of them empty. `Err` means the command is
+/// not to be started.
+fn hidden_in_workspace(workspace: &Path, protected: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
+    let unknown = |p: &Path, e: std::io::Error| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e))?;
+    let mut inside = std::collections::BTreeSet::new();
+    for dir in protected {
+        let real = resolved(dir).map_err(|e| unknown(dir, e))?;
+        let system = BWRAP_SYSTEM.iter().filter_map(|s| std::fs::canonicalize(s).ok());
+        let mounted = system.into_iter().any(|s| real.starts_with(&s) || s.starts_with(&real));
+        if real == ws || mounted {
+            return Err(format!("Not run: Open a folder that does not hold TOOL's data folder {}.", real.display()));
+        }
+        if ws.starts_with(&real) {
+            continue;
+        }
+        if let Ok(below) = real.strip_prefix(&ws) {
+            if !real.is_dir() {
+                return Err(format!("Not run: TOOL's data folder {} is not a folder that is there.", real.display()));
+            }
+            inside.insert(below.to_path_buf());
+        }
+    }
+    let mut outer: Vec<PathBuf> = Vec::new();
+    // Sorted, a folder comes before what is inside it.
+    for below in inside {
+        if !outer.iter().any(|o| below.starts_with(o)) {
+            outer.push(below);
+        }
+    }
+    Ok(outer.iter().map(|below| workspace.join(below)).collect())
+}
+
+/// For a run that may write: each folder between the workspace and a hidden
+/// one is its own mount, so it keeps its name. These binds allow writing and
+/// so come before every read-only one.
+fn pin_args(hidden: &[PathBuf], workspace: &Path) -> Vec<PathBuf> {
+    let mut args = Vec::new();
+    for dir in hidden {
+        let mut above: Vec<&Path> = dir.ancestors().skip(1).take_while(|a| *a != workspace).collect();
+        above.reverse();
+        for a in above {
+            args.extend([PathBuf::from("--bind"), a.to_path_buf(), a.to_path_buf()]);
+        }
+    }
+    args
+}
+
+/// Arguments that follow every other bind: an empty folder over each hidden
+/// one, then the run's own home again (it lies in the data folder) with what
+/// `git` keeps in it, then the empty folders turned read-only.
+fn cover_args(hidden: &[PathBuf], home: Option<&Path>, home_flag: &str, git: &[PathBuf]) -> Vec<PathBuf> {
+    let mut args = Vec::new();
+    if hidden.is_empty() {
+        return args;
+    }
+    for dir in hidden {
+        args.extend([PathBuf::from("--tmpfs"), dir.clone()]);
+    }
+    if let Some(h) = home {
+        args.extend([PathBuf::from(home_flag), h.to_path_buf(), h.to_path_buf()]);
+        args.extend(git.chunks(3).filter(|c| c.len() == 3 && c[2].starts_with(h)).flatten().cloned());
+    }
+    for dir in hidden {
+        args.extend([PathBuf::from("--remount-ro"), dir.clone()]);
+    }
+    args
 }
 
 /// Data may be written to /dev/null: that one file, and nothing else about
@@ -1975,7 +2086,8 @@ fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Pat
 /// Returns `None` for tiers that are not launched through `Command`.
 ///
 /// `env` was checked by `validate_run_env`; `home` by `validate_home`; `git`
-/// comes from `keep_git_settings`.
+/// comes from `keep_git_settings`, `hidden` from `hidden_in_workspace`.
+#[allow(clippy::too_many_arguments)]
 fn build_isolated_command(
     tier: &SandboxTier,
     sandbox_mode: &SandboxMode,
@@ -1984,6 +2096,7 @@ fn build_isolated_command(
     env: &[(String, String)],
     home: Option<&Path>,
     git: &GitKept,
+    hidden: &[PathBuf],
 ) -> Option<Command> {
     let home_dir: &Path = home.unwrap_or(workspace_dir);
     Some(match tier {
@@ -2013,6 +2126,7 @@ fn build_isolated_command(
                 cmd.args(["--ro-bind", &ws, &ws]);
             } else {
                 cmd.args(["--bind", &ws, &ws]);
+                cmd.args(pin_args(hidden, workspace_dir));
             }
             // The gateway-owned home (never the user's): the only other
             // folder mounted, with the same access as the workspace.
@@ -2023,6 +2137,9 @@ fn build_isolated_command(
             }
             // After every other bind, so nothing makes these writable again.
             cmd.args(&git.bwrap);
+            // Over everything bound so far.
+            let home_flag = if *sandbox_mode == SandboxMode::ReadOnly { "--ro-bind" } else { "--bind" };
+            cmd.args(cover_args(hidden, home, home_flag, &git.bwrap));
             // Caller variables go to the sandboxed command only (bwrap's own
             // environment stays fixed, so nothing can be injected into bwrap).
             for (k, v) in env {
@@ -3082,6 +3199,7 @@ mod tests {
     mod os_confinement;
     mod workspace_swap;
     mod git_rules_unix;
+    mod data_folder;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
