@@ -11,6 +11,7 @@ import {
   clampToolbarPosition,
   codePointLength,
   extractOwnBtwQuestion,
+  formatCostLine,
   formatCostSource,
   formatPromptWithQuotes,
   isLocalBtwModel,
@@ -19,8 +20,10 @@ import {
   isValidShownLimit,
   normalizeBtwItem,
   parseQuoteShortcut,
+  parseSavedBtwQuestion,
   removeQuote,
   sanitizeQuoteText,
+  sanitizeQuoteWithMeta,
   sliceCodePoints,
   updateQuoteText,
   withSentNotice,
@@ -315,19 +318,40 @@ test('normalizeBtwItem safely handles malformed 200 payloads and preserves cut_o
   assert.equal(normalized.cut_off, true);
 });
 
-test('withSentNotice, formatCostSource, isValidShownLimit, isLocalBtwModel, and preferBelow', () => {
+test('withSentNotice, formatCostSource, formatCostLine, isValidShownLimit, isLocalBtwModel, and preferBelow', () => {
   assert.equal(
-    withSentNotice('Bad gateway.', { sent: true }),
+    withSentNotice('Bad gateway.', { sent: true }, true),
     'Bad gateway. The request was sent and may still be billed.',
   );
-  assert.equal(withSentNotice('Bad gateway.', { sent: false }), 'Bad gateway.');
-  assert.equal(withSentNotice('Bad gateway.', null), 'Bad gateway.');
+  assert.equal(withSentNotice('Bad gateway.', { sent: true }, false), 'Bad gateway.');
+  assert.equal(withSentNotice('Bad gateway.', { sent: false }, true), 'Bad gateway.');
+  assert.equal(withSentNotice('Bad gateway.', null, true), 'Bad gateway.');
 
-  assert.equal(formatCostSource('exact'), 'exact');
-  assert.equal(formatCostSource('provider_usage'), 'exact');
-  assert.equal(formatCostSource('estimated_table'), 'estimated');
+  // Exact fixed gateway cost_source values from gateway/src/usage_meter/store.rs
+  assert.equal(formatCostSource('openrouter_billed'), 'exact');
+  assert.equal(formatCostSource('free_destination'), 'free');
+  assert.equal(formatCostSource('local_free'), 'free');
+  assert.equal(formatCostSource('price_row'), 'estimated');
+  assert.equal(formatCostSource('price_row_answering_model'), 'estimated');
+  assert.equal(formatCostSource('reported_tokens_official_rate'), 'estimated');
+  assert.equal(formatCostSource('reserved_upper_bound_usage_not_reported'), 'unknown');
+  assert.equal(formatCostSource('price_row_other_model_unconfirmed'), 'unknown');
   assert.equal(formatCostSource('mystery_source'), 'unknown');
   assert.equal(formatCostSource(undefined), 'unknown');
+
+  assert.equal(formatCostLine(0.01234, 'openrouter_billed'), '$0.01234 (exact)');
+  assert.equal(formatCostLine(0, 'free_destination'), 'free');
+  assert.equal(formatCostLine(0, 'local_free'), 'free');
+  assert.equal(formatCostLine(0.005, 'price_row'), '$0.00500 (estimated)');
+  assert.equal(formatCostLine(0.005, 'price_row_answering_model'), '$0.00500 (estimated)');
+  assert.equal(formatCostLine(0.005, 'reported_tokens_official_rate'), '$0.00500 (estimated)');
+  assert.equal(
+    formatCostLine(0.025, 'reserved_upper_bound_usage_not_reported'),
+    "up to $0.02500, the provider didn't report the usage",
+  );
+  assert.equal(formatCostLine(0.005, 'price_row_other_model_unconfirmed'), 'cost unknown');
+  assert.equal(formatCostLine(0.005, 'unknown_new_source'), 'cost unknown');
+  assert.equal(formatCostLine(undefined, undefined), null);
 
   assert.equal(isValidShownLimit(20), true);
   assert.equal(isValidShownLimit(0), false);
@@ -337,7 +361,9 @@ test('withSentNotice, formatCostSource, isValidShownLimit, isLocalBtwModel, and 
 
   assert.equal(isLocalBtwModel({ provider: 'ollama', model_id: 'qwen', label: 'Qwen', residency: 'Local' }), true);
   assert.equal(isLocalBtwModel({ provider: 'ollama', model_id: 'qwen', label: 'Qwen', residency: '' }), true);
+  assert.equal(isLocalBtwModel({ provider: 'ollama', model_id: 'qwen', label: 'Qwen', residency: 'Cloud' }), false);
   assert.equal(isLocalBtwModel({ provider: 'openai', model_id: 'gpt', label: 'GPT', residency: 'Cloud' }), false);
+  assert.equal(isLocalBtwModel({ provider: 'local_builtin', model_id: 'builtin', label: 'Builtin', residency: 'Local' }), false);
 
   const below = clampToolbarPosition(
     { top: 200, left: 100, width: 120, height: 24 },
@@ -349,6 +375,86 @@ test('withSentNotice, formatCostSource, isValidShownLimit, isLocalBtwModel, and 
   );
   assert.equal(below.placement, 'below');
   assert.equal(below.top, 232);
+});
+
+test('sanitizeQuoteWithMeta sets shortened: true for 3000-char selection and propagates in addQuote/updateQuoteText', () => {
+  const longText = 'A'.repeat(3000);
+  const meta = sanitizeQuoteWithMeta(longText);
+  assert.equal(meta.shortened, true);
+  assert.equal(codePointLength(meta.text), MAX_QUOTE_CHARS);
+
+  const shortMeta = sanitizeQuoteWithMeta('short text');
+  assert.equal(shortMeta.shortened, false);
+  assert.equal(shortMeta.text, 'short text');
+
+  const added = addQuote([], {
+    id: 'q1',
+    messageId: 'm1',
+    messageLabel: 'Msg 1',
+    author: 'assistant',
+    text: longText,
+    createdAt: 1,
+  });
+  assert.equal(added[0].shortened, true);
+  assert.equal(codePointLength(added[0].text), MAX_QUOTE_CHARS);
+
+  const updated = updateQuoteText(added, 'q1', 'Short edited text');
+  assert.equal(updated[0].edited, true);
+  assert.equal(updated[0].shortened, false);
+});
+
+test('buildBtwQuestionWithQuote adds ellipsis suffix, parseSavedBtwQuestion round-trips, and buildPromoteText caps answer at 1500 codepoints', () => {
+  const built = buildBtwQuestionWithQuote('Why?', { messageLabel: 'Assistant reply 3', text: 'A'.repeat(400) }, 120);
+  assert.equal(built.quoteShortened, true);
+  assert.ok(built.question.includes('…\n\nQuestion: Why?'));
+
+  const full = buildBtwQuestionWithQuote('Explain this', {
+    messageLabel: 'Assistant reply 7',
+    text: 'Line 1\nLine 2',
+  });
+  const parsed = parseSavedBtwQuestion(full.question);
+  assert.deepEqual(parsed, {
+    quoteLabel: 'Assistant reply 7',
+    quoteText: 'Line 1\nLine 2',
+    question: 'Explain this',
+  });
+  assert.equal(parseSavedBtwQuestion('Plain question without quote'), null);
+
+  const promoted = buildPromoteText('answer', {
+    question: 'Q',
+    answer: '😀'.repeat(2000),
+    model: 'local',
+    backed: true,
+  });
+  const answerPrefix = 'Side question: Q\nAnswer (local): ';
+  assert.ok(promoted.startsWith(answerPrefix));
+  assert.equal(codePointLength(promoted.slice(answerPrefix.length)), 1500);
+});
+
+test('sanitizeQuoteText strips every hidden-character class', () => {
+  const allClasses = [
+    '\u0007', // C0
+    '\u0085', // C1
+    '\u00AD', // soft hyphen
+    '\u034F', // combining grapheme joiner
+    '\u061C', // Arabic letter mark
+    '\u115F', // Hangul choseong filler
+    '\u1160', // Hangul jungseong filler
+    '\u17B4', // Khmer vowel inherent Aq
+    '\u180B', // Mongolian variation selector
+    '\u200B', // zero-width space
+    '\u2028', // line separator
+    '\u202E', // bidi override
+    '\u2060', // word joiner
+    '\u3164', // Hangul filler
+    '\uFE00', // variation selector
+    '\uFEFF', // BOM
+    '\uFFA0', // halfwidth Hangul filler
+    '\uFFF9', // interlinear annotation anchor
+    '\u{1D173}', // musical symbol formatting
+    '\u{E0001}', // Unicode tag
+  ].join('');
+  assert.equal(sanitizeQuoteText(`A${allClasses}B`), 'AB');
 });
 
 test('parseQuoteShortcut rejects Ctrl+Meta pressed simultaneously', () => {

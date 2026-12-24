@@ -7,6 +7,7 @@ export interface QuoteItem {
   author: QuoteAuthor;
   text: string;
   edited?: boolean;
+  shortened?: boolean;
   createdAt: number;
 }
 
@@ -22,6 +23,7 @@ export interface SelectionSnapshot {
   messageLabel: string;
   author: QuoteAuthor;
   text: string;
+  shortened?: boolean;
   rect: SelectionRect;
 }
 

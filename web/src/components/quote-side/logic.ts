@@ -136,16 +136,27 @@ function stripHiddenAndControl(input: string): string {
   return out;
 }
 
+export function sanitizeQuoteWithMeta(
+  raw: string,
+  maxCodePoints = MAX_QUOTE_CHARS,
+): { text: string; shortened: boolean } {
+  if (typeof raw !== 'string' || maxCodePoints <= 0) return { text: '', shortened: false };
+  const cleaned = stripHiddenAndControl(raw).trim();
+  if (!cleaned) return { text: '', shortened: false };
+  const shortened = codePointLength(cleaned) > maxCodePoints;
+  return {
+    text: sliceCodePoints(cleaned, maxCodePoints).trim(),
+    shortened,
+  };
+}
+
 /**
  * Strip hidden/bidi/Unicode-tag/variation-selector/filler and control
  * characters FIRST, then trim and cap quote length by Unicode codepoints
  * (never splitting surrogate pairs). Returns '' if nothing remains.
  */
 export function sanitizeQuoteText(raw: string, maxChars = MAX_QUOTE_CHARS): string {
-  if (typeof raw !== 'string' || maxChars <= 0) return '';
-  const cleaned = stripHiddenAndControl(raw).trim();
-  if (!cleaned) return '';
-  return sliceCodePoints(cleaned, maxChars).trim();
+  return sanitizeQuoteWithMeta(raw, maxChars).text;
 }
 
 /**
@@ -215,7 +226,7 @@ export function addQuote(
   item: QuoteItem,
   maxQuotes = MAX_QUOTES,
 ): QuoteItem[] {
-  const text = sanitizeQuoteText(item.text);
+  const { text, shortened } = sanitizeQuoteWithMeta(item.text);
   if (!text) return [...quotes];
   if (quotes.some((q) => q.messageId === item.messageId && q.text === text)) {
     return [...quotes];
@@ -223,7 +234,14 @@ export function addQuote(
   if (quotes.length >= maxQuotes) {
     return [...quotes];
   }
-  return [...quotes, { ...item, text }];
+  return [
+    ...quotes,
+    {
+      ...item,
+      text,
+      ...(item.shortened || shortened ? { shortened: true } : {}),
+    },
+  ];
 }
 
 /**
@@ -235,13 +253,13 @@ export function updateQuoteText(
   id: string,
   rawText: string,
 ): QuoteItem[] {
-  const text = sanitizeQuoteText(rawText);
+  const { text, shortened } = sanitizeQuoteWithMeta(rawText);
   if (!text) return [...quotes];
   let changed = false;
   const next = quotes.map((q) => {
     if (q.id !== id) return q;
     changed = true;
-    return { ...q, text, edited: true };
+    return { ...q, text, edited: true, shortened };
   });
   return changed ? next : [...quotes];
 }
@@ -404,6 +422,42 @@ export function extractOwnBtwQuestion(rawQuestion: string): string {
   return rawQuestion.slice(idx + BTW_QUOTE_FOOTER.length);
 }
 
+export interface ParsedBtwQuestion {
+  quoteLabel: string;
+  quoteText: string;
+  question: string;
+}
+
+/**
+ * Parse a persisted `/btw` question formatted by `buildBtwQuestionWithQuote`
+ * back into its quoted excerpt and the user's own question words.
+ */
+export function parseSavedBtwQuestion(rawQuestion: string): ParsedBtwQuestion | null {
+  if (typeof rawQuestion !== 'string' || !rawQuestion.startsWith(BTW_QUOTE_HEADER_PREFIX)) {
+    return null;
+  }
+  const footerIdx = rawQuestion.indexOf(BTW_QUOTE_FOOTER);
+  if (footerIdx === -1) return null;
+
+  const headerAndQuote = rawQuestion.slice(BTW_QUOTE_HEADER_PREFIX.length, footerIdx);
+  const question = rawQuestion.slice(footerIdx + BTW_QUOTE_FOOTER.length);
+  const firstNewline = headerAndQuote.indexOf('\n');
+  if (firstNewline === -1) return null;
+
+  const sourceLine = headerAndQuote.slice(0, firstNewline);
+  if (!sourceLine.startsWith('Source: ')) return null;
+  const quoteLabel = sourceLine.slice('Source: '.length).trim() || 'chat message';
+
+  const quoteLines = headerAndQuote
+    .slice(firstNewline + 1)
+    .split('\n')
+    .map((line) => (line.startsWith('> ') ? line.slice(2) : line.startsWith('>') ? line.slice(1) : line));
+  const quoteText = quoteLines.join('\n').trim();
+  if (!quoteText) return null;
+
+  return { quoteLabel, quoteText, question };
+}
+
 /**
  * Format a side-question answer (and optionally its quote) as plain text for
  * composer prefill. Never auto-sends. Marks unbacked answers honestly.
@@ -431,40 +485,63 @@ export function buildPromoteText(
   return answerBlock;
 }
 
+export type CostSourceKind = 'exact' | 'free' | 'estimated' | 'unknown';
+
+const GATEWAY_COST_SOURCE_MAP: Readonly<Record<string, CostSourceKind>> = {
+  openrouter_billed: 'exact',
+  free_destination: 'free',
+  local_free: 'free',
+  price_row: 'estimated',
+  price_row_answering_model: 'estimated',
+  reported_tokens_official_rate: 'estimated',
+  reserved_upper_bound_usage_not_reported: 'unknown',
+  price_row_other_model_unconfirmed: 'unknown',
+};
+
 /**
- * Format a gateway `cost_source` string into plain words: `exact`,
- * `estimated`, or `unknown`.
+ * Format a gateway `cost_source` string into plain words using the exact
+ * fixed list from `gateway/src/usage_meter/store.rs`.
  */
-export function formatCostSource(source: string | undefined): string {
+export function formatCostSource(source: string | undefined): CostSourceKind {
   if (!source || typeof source !== 'string') return 'unknown';
-  const normalized = source.trim().toLowerCase();
-  if (!normalized) return 'unknown';
-  if (
-    normalized === 'exact' ||
-    normalized.includes('actual') ||
-    normalized.includes('provider_usage') ||
-    normalized.includes('reported')
-  ) {
-    return 'exact';
-  }
-  if (
-    normalized.includes('estimat') ||
-    normalized.includes('approx') ||
-    normalized.includes('heuristic') ||
-    normalized.includes('table') ||
-    normalized.includes('quote')
-  ) {
-    return 'estimated';
-  }
-  return 'unknown';
+  const normalized = source.trim();
+  return Object.hasOwn(GATEWAY_COST_SOURCE_MAP, normalized)
+    ? GATEWAY_COST_SOURCE_MAP[normalized]
+    : 'unknown';
 }
 
 /**
- * Append a billing warning when an error response indicates the request was
- * already sent upstream (`data.sent === true`).
+ * Format a gateway `(cost_usd, cost_source)` pair into a clear display string.
  */
-export function withSentNotice(message: string, data: unknown): string {
+export function formatCostLine(
+  costUsd: number | undefined,
+  costSource: string | undefined,
+): string | null {
+  const hasUsd = typeof costUsd === 'number' && Number.isFinite(costUsd);
+  const normalized = typeof costSource === 'string' ? costSource.trim() : '';
+  const kind = formatCostSource(normalized);
+
+  if (kind === 'free') return 'free';
+  if (kind === 'exact') {
+    return hasUsd ? `$${costUsd.toFixed(5)} (exact)` : 'cost unknown';
+  }
+  if (kind === 'estimated') {
+    return hasUsd ? `$${costUsd.toFixed(5)} (estimated)` : 'cost unknown';
+  }
+  if (normalized === 'reserved_upper_bound_usage_not_reported' && hasUsd) {
+    return `up to $${costUsd.toFixed(5)}, the provider didn't report the usage`;
+  }
+  if (normalized || hasUsd) return 'cost unknown';
+  return null;
+}
+
+/**
+ * Append a billing warning when an error response indicates a paid request was
+ * already sent upstream (`data.sent === true` and `isPaid === true`).
+ */
+export function withSentNotice(message: string, data: unknown, isPaid = true): string {
   if (
+    isPaid &&
     data &&
     typeof data === 'object' &&
     'sent' in data &&

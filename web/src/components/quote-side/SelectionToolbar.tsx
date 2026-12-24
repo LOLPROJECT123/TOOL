@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLongPress } from '../../mobile/shell/useLongPress.ts';
-import { clampToolbarPosition, parseQuoteShortcut, sanitizeQuoteText } from './logic.ts';
+import { clampToolbarPosition, parseQuoteShortcut, sanitizeQuoteWithMeta } from './logic.ts';
 import type { MessageRef, QuoteAuthor, SelectionSnapshot, ToolbarPosition } from './types.ts';
 import './quote-side.css';
 
@@ -66,7 +66,7 @@ function readSelectionSnapshot(container: HTMLElement): SelectionSnapshot | null
   const endMsg = findMessageElement(range.endContainer, container);
   if (!startMsg || !endMsg || startMsg !== endMsg) return null;
 
-  const text = sanitizeQuoteText(sel.toString());
+  const { text, shortened } = sanitizeQuoteWithMeta(sel.toString());
   if (!text) return null;
 
   const rect = range.getBoundingClientRect();
@@ -94,6 +94,7 @@ function readSelectionSnapshot(container: HTMLElement): SelectionSnapshot | null
     messageLabel,
     author,
     text,
+    ...(shortened ? { shortened: true } : {}),
     rect: {
       top: rect.top,
       left: rect.left,

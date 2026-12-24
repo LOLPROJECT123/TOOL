@@ -9,12 +9,13 @@ import {
   btwModelKey,
   canPersistBtwHistory,
   extractOwnBtwQuestion,
-  formatCostSource,
+  formatCostLine,
   isLocalBtwModel,
   isPaidBtwAllowed,
   isRequestCurrent,
   isValidShownLimit,
   normalizeBtwItem,
+  parseSavedBtwQuestion,
   sanitizeQuoteText,
   withSentNotice,
 } from './logic.ts';
@@ -232,13 +233,29 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
         const data = await res.json().catch(() => null);
         if (!isRequestCurrent(seq, historySeqRef.current, activeRef.current)) return;
         if (!res.ok) {
-          setError(withSentNotice(problemText(res.status, data, 'Could not load earlier side questions.'), data));
+          setError(withSentNotice(problemText(res.status, data, 'Could not load earlier side questions.'), data, false));
           return;
         }
-        const loaded = Array.isArray(data?.items)
+        const loaded: SideQuestionItem[] = Array.isArray(data?.items)
           ? data.items
               .map((raw: unknown) => normalizeBtwItem(raw))
               .filter((item: SideQuestionItem | null): item is SideQuestionItem => item !== null)
+              .map((item: SideQuestionItem) => {
+                const parsed = parseSavedBtwQuestion(item.question);
+                if (!parsed) return item;
+                return {
+                  ...item,
+                  question: parsed.question,
+                  quote: {
+                    id: `saved-${item.id}`,
+                    messageId: '',
+                    messageLabel: parsed.quoteLabel,
+                    author: 'assistant',
+                    text: parsed.quoteText,
+                    createdAt: 0,
+                  },
+                };
+              })
           : [];
         if (isValidShownLimit(data?.shown_limit)) {
           setLimit(data.shown_limit);
@@ -294,7 +311,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
           if (!isRequestCurrent(seq, quoteSeqRef.current, activeRef.current)) return;
           if (!res.ok) {
             setCostQuote(null);
-            setError(withSentNotice(problemText(res.status, data, 'No cost estimate'), data));
+            setError(withSentNotice(problemText(res.status, data, 'No cost estimate'), data, false));
             return;
           }
           const label = typeof data?.cost_label === 'string' ? data.cost_label.trim() : '';
@@ -414,7 +431,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
       const data = await res.json().catch(() => null);
       if (!isRequestCurrent(seq, askSeqRef.current, activeRef.current)) return;
       if (!res.ok || !data) {
-        setError(withSentNotice(problemText(res.status, data, 'The question was not answered'), data));
+        setError(withSentNotice(problemText(res.status, data, 'The question was not answered'), data, Boolean(picked)));
         return;
       }
       const normalized = normalizeBtwItem(data);
@@ -445,11 +462,21 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
   };
 
   // Match BtwPanel: when opened from "/btw <question>", ask once on mount.
+  // Schedule via setTimeout(0) so React StrictMode's immediate dev cleanup
+  // cancels the first mount cleanly before dispatching the fetch.
   useEffect(() => {
     if (!initialQuestion || askedInitialRef.current) return;
-    askedInitialRef.current = true;
-    onAsked?.();
-    void ask(initialQuestion, undefined);
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || askedInitialRef.current) return;
+      askedInitialRef.current = true;
+      onAsked?.();
+      void ask(initialQuestion, undefined);
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
     // Runs once for the question the panel was opened with.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -493,12 +520,8 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
     const modelLabel = [item.provider, item.model].filter(Boolean).join(' ');
     if (modelLabel) parts.push(modelLabel);
     if (item.residency) parts.push(item.residency);
-    if (typeof item.cost_usd === 'number') {
-      const source = item.cost_source ? ` (${formatCostSource(item.cost_source)})` : '';
-      parts.push(`$${item.cost_usd.toFixed(5)}${source}`);
-    } else if (item.cost_source) {
-      parts.push(formatCostSource(item.cost_source));
-    }
+    const costLine = formatCostLine(item.cost_usd, item.cost_source);
+    if (costLine) parts.push(costLine);
     if (parts.length === 0) return null;
     return <p className="qs-panel-note">{parts.join(' · ')}</p>;
   };
@@ -550,7 +573,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
                 <strong>{anchorQuote.messageLabel}</strong>
               )}
               {anchorQuote.edited && <span className="qs-chip-edited">Edited</span>}
-              {draftQuoteResult.quoteShortened && (
+              {(anchorQuote.shortened || draftQuoteResult.quoteShortened) && (
                 <span className="qs-chip-edited">Shortened to fit</span>
               )}
             </div>
@@ -700,6 +723,13 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
       {items.map((item) => (
         <article key={item.id} className="qs-answer-card">
           <strong className="qs-answer-q">{extractOwnBtwQuestion(item.question)}</strong>
+          {item.quote && (
+            <blockquote className="qs-quote-card-text">
+              <strong>{item.quote.messageLabel}</strong>
+              {item.quoteShortened && <span className="qs-chip-edited"> Shortened to fit</span>}
+              <div>{item.quote.text}</div>
+            </blockquote>
+          )}
           <div className="qs-answer-body">{item.answer}</div>
           {item.cut_off === true && (
             <p className="qs-warn">This answer was cut off.</p>

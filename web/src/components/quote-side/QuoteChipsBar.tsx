@@ -114,6 +114,7 @@ export const QuoteChipsBar: React.FC<QuoteChipsBarProps> = ({
                     {quote.messageLabel}
                   </button>
                   {quote.edited && <span className="qs-chip-edited">Edited</span>}
+                  {quote.shortened && <span className="qs-chip-edited">Shortened to fit</span>}
                 </div>
                 <div className="qs-chip-controls">
                   {!isEditing && (
