@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
@@ -60,10 +60,28 @@ export default function ArtifactsScreen() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [composerOpen, setComposerOpen] = useState(false);
-  const composerOpenRef = useRef(false);
   const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
   const [composerProblem, setComposerProblem] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+
+  const mountedRef = useRef(true);
+  const createGenRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const clearCopyTimer = () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearCopyTimer();
+    };
+  }, []);
 
   const [activeId, setActiveId] = useState<string | null>(null);
   const [editorMode, setEditorMode] = useState<EditorMode>('preview');
@@ -94,6 +112,7 @@ export default function ArtifactsScreen() {
   };
 
   const openComposer = (templateId?: string) => {
+    createGenRef.current += 1;
     const saved = getComposerDraft();
     let next = saved ?? { ...EMPTY_COMPOSER };
     if (templateId) {
@@ -101,14 +120,16 @@ export default function ArtifactsScreen() {
       setComposerDraft(next);
     }
     setComposer(next);
+    setCreating(false);
     setComposerProblem(null);
-    composerOpenRef.current = true;
     setComposerOpen(true);
   };
 
   const closeComposer = () => {
     // Draft stays stored in memory and restores on reopen.
-    composerOpenRef.current = false;
+    createGenRef.current += 1;
+    setCreating(false);
+    setComposerProblem(null);
     setComposerOpen(false);
   };
 
@@ -119,6 +140,7 @@ export default function ArtifactsScreen() {
   };
 
   const openEditor = (artifact: Artifact) => {
+    clearCopyTimer();
     const savedDraft = getArtifactDraft(artifact.id);
     setActiveId(artifact.id);
     setEditorMode(savedDraft && isArtifactDraftDirty(artifact, savedDraft) ? 'edit' : 'preview');
@@ -152,6 +174,8 @@ export default function ArtifactsScreen() {
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
+    if (creating) return;
+    const gen = ++createGenRef.current;
     setCreating(true);
     setComposerProblem(null);
     setNotice(null);
@@ -166,13 +190,15 @@ export default function ArtifactsScreen() {
 
     // Save the artifact FIRST using the latest session list so concurrent edits are never overwritten.
     const nextList = addArtifactToSession(created);
-    setArtifacts(nextList);
-    clearComposerDraft();
-    setComposer({ ...EMPTY_COMPOSER });
-    setTab('yours');
+    if (mountedRef.current) {
+      setArtifacts(nextList);
+      clearComposerDraft();
+      setComposer({ ...EMPTY_COMPOSER });
+      setTab('yours');
+    }
 
-    const wantsChat = composer.alsoStartChat;
-    if (wantsChat) {
+    let chatError: string | null = null;
+    if (composer.alsoStartChat) {
       try {
         await getJson<SessionRecord>(
           '/api/sessions',
@@ -188,20 +214,23 @@ export default function ArtifactsScreen() {
           }),
         );
       } catch (err) {
-        const msg = chatCreationFailureMessage(messageOf(err, 'Could not create the chat.'));
-        setNotice(msg);
-        if (composerOpenRef.current) {
-          setComposerProblem(msg);
-        }
+        chatError = chatCreationFailureMessage(messageOf(err, 'Could not create the chat.'));
       }
     }
 
-    setCreating(false);
-    // Do not reopen or hijack focus if the owner cancelled the sheet while waiting.
-    if (composerOpenRef.current) {
-      composerOpenRef.current = false;
-      setComposerOpen(false);
-      openEditor(created);
+    if (!mountedRef.current) return;
+
+    // Do not close, overwrite, or leak errors into a newly opened/closed sheet.
+    if (createGenRef.current === gen) {
+      setCreating(false);
+      if (chatError) {
+        setComposerProblem(chatError);
+      } else {
+        setComposerOpen(false);
+        openEditor(created);
+      }
+    } else if (chatError) {
+      setNotice(chatError);
     }
   };
 
@@ -247,13 +276,18 @@ export default function ArtifactsScreen() {
       setCopyState('failed');
       return;
     }
+    clearCopyTimer();
     try {
       const contentToCopy = activeDraftDirty ? editText : undefined;
       await navigator.clipboard.writeText(buildExportMarkdown(activeArtifact, contentToCopy));
+      if (!mountedRef.current) return;
       setCopyState('copied');
-      window.setTimeout(() => setCopyState('idle'), 1800);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopyState('idle');
+      }, 1800);
     } catch {
-      setCopyState('failed');
+      if (mountedRef.current) setCopyState('failed');
     }
   };
 
@@ -285,7 +319,7 @@ export default function ArtifactsScreen() {
   return (
     <section aria-label="Artifacts">
       <div className="m-art-top">
-        <div className="m-switch" role="group" aria-label="Artifact views">
+        <div className="m-switch m-art-switch" role="group" aria-label="Artifact views">
           <button type="button" aria-pressed={tab === 'explore'} onClick={() => setTab('explore')}>
             Explore
           </button>
@@ -299,9 +333,12 @@ export default function ArtifactsScreen() {
         </button>
       </div>
 
-      {notice && (
-        <p className="m-problem" role="alert">
-          {notice}
+      {notice && !composerOpen && !activeArtifact && (
+        <p className="m-problem">
+          <span role="alert">{notice}</span>{' '}
+          <button type="button" className="m-text-button" onClick={() => setNotice(null)}>
+            Dismiss
+          </button>
         </p>
       )}
 
@@ -319,7 +356,12 @@ export default function ArtifactsScreen() {
                 </div>
                 <span className="m-art-title">{tpl.name}</span>
                 <span className="m-art-desc">{tpl.summary}</span>
-                <button type="button" className="m-pill" onClick={() => openComposer(tpl.id)}>
+                <button
+                  type="button"
+                  className="m-pill"
+                  aria-label={`Use ${tpl.name} template`}
+                  onClick={() => openComposer(tpl.id)}
+                >
                   Use template
                 </button>
               </li>
@@ -469,8 +511,11 @@ export default function ArtifactsScreen() {
           <div className="m-scroll">
             <p className="m-note">{UNSAVED_WARNING_COPY}</p>
             {notice && (
-              <p className="m-problem" role="alert">
-                {notice}
+              <p className="m-problem">
+                <span role="alert">{notice}</span>{' '}
+                <button type="button" className="m-text-button" onClick={() => setNotice(null)}>
+                  Dismiss
+                </button>
               </p>
             )}
             <div className="m-art-badges">
@@ -488,7 +533,7 @@ export default function ArtifactsScreen() {
               {formatAttribution(activeArtifact.lastEditedBy)}
             </p>
 
-            <div className="m-switch" role="group" aria-label="Editor view">
+            <div className="m-switch m-art-switch" role="group" aria-label="Editor view">
               <button type="button" aria-pressed={editorMode === 'preview'} onClick={() => setEditorMode('preview')}>
                 Preview
               </button>
@@ -582,18 +627,30 @@ export default function ArtifactsScreen() {
                         <button
                           type="button"
                           className="m-pill"
+                          aria-label={
+                            diffVersion === ver.version
+                              ? `Hide diff for v${ver.version}`
+                              : `Diff v${ver.version} vs current`
+                          }
                           onClick={() => setDiffVersion(diffVersion === ver.version ? null : ver.version)}
                         >
                           {diffVersion === ver.version ? 'Hide diff' : 'Diff vs current'}
                         </button>
-                        <button type="button" className="m-pill m-strong" onClick={() => requestRestore(ver.version)}>
+                        <button
+                          type="button"
+                          className="m-pill m-strong"
+                          aria-label={`Restore v${ver.version} as v${activeArtifact.currentVersion + 1}`}
+                          onClick={() => requestRestore(ver.version)}
+                        >
                           Restore as v{activeArtifact.currentVersion + 1}
                         </button>
                       </div>
                     )}
                     {confirmRestoreVersion === ver.version && (
-                      <div className="m-art-actions" role="alert">
-                        <span className="m-problem">You have unsaved edits. Restore anyway?</span>
+                      <div className="m-art-actions">
+                        <span className="m-problem" role="alert">
+                          You have unsaved edits. Restore anyway?
+                        </span>
                         <button type="button" className="m-pill m-strong" onClick={() => handleRestore(ver.version)}>
                           Restore
                         </button>

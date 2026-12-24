@@ -38,6 +38,25 @@ function receiver(provider: string, endpoint?: string): string {
 
 const PRIVACY_NAMES: Record<Privacy, string> = { local_only: 'Local Only', api_ok: 'API allowed' };
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidLocalModel(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  if (typeof value.source_runtime !== 'string' || typeof value.name !== 'string') return false;
+  if (value.path_or_ref !== undefined && value.path_or_ref !== null && typeof value.path_or_ref !== 'string') return false;
+  if (value.quant !== undefined && value.quant !== null && typeof value.quant !== 'string') return false;
+  if (value.endpoint !== undefined && value.endpoint !== null && typeof value.endpoint !== 'string') return false;
+  return true;
+}
+
+function isValidDiscovery(value: unknown): value is SystemDiscoveryReport {
+  if (!isPlainRecord(value)) return false;
+  if (value.local_models === undefined) return true;
+  return Array.isArray(value.local_models) && value.local_models.every(isValidLocalModel);
+}
+
 function Message({ turn }: { turn: Shown }) {
   const [copied, setCopied] = useState<'' | 'Copied' | 'Could not copy'>('');
   const mine = turn.role === 'user';
@@ -51,8 +70,12 @@ function Message({ turn }: { turn: Shown }) {
           {r.cut_off && <span>Reply cut off at the length limit</span>}
           {r.cut && <span>Reply cut at 100,000 characters</span>}
           <span>
-            {r.model} · {r.residency} · {r.input_tokens} in / {r.output_tokens} out ({r.tokens_reported ? 'reported' : 'estimated'}) ·{' '}
-            {Math.round(r.response_ms)} ms · ${r.cost_usd.toFixed(5)}
+            {r.model} · {r.residency} ·{' '}
+            {r.input_tokens !== null && r.output_tokens !== null
+              ? `${r.input_tokens} in / ${r.output_tokens} out (${r.tokens_reported ? 'reported' : 'estimated'})`
+              : 'tokens unavailable'}{' '}
+            · {r.response_ms !== null ? `${Math.round(r.response_ms)} ms` : 'time unavailable'} ·{' '}
+            {r.cost_usd !== null ? `$${r.cost_usd.toFixed(5)}` : 'cost unavailable'}
           </span>
           {!r.usage_recorded && <span>Usage figures for this reply could not be recorded</span>}
           <button
@@ -101,9 +124,11 @@ function Chat({ onLeft }: { onLeft: () => void }) {
     (async () => {
       try {
         const [lock, discovery] = await Promise.all([
-          getJson<{ enabled?: boolean }>('/api/settings/local-only', 'Could not read the privacy level.'),
-          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.'),
+          getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.'),
+          getJson<unknown>('/api/discovery', 'Could not look for models.'),
         ]);
+        if (!isPlainRecord(lock)) throw new Error('Could not read the privacy level.');
+        if (!isValidDiscovery(discovery)) throw new Error('Could not look for models.');
         const start = startingChoice(discovery, await askStartingModel());
         if (stale) return;
         setSetupProblem('');
@@ -220,7 +245,11 @@ function Chat({ onLeft }: { onLeft: () => void }) {
     controller.current = null;
     setWaiting(null);
     if (text !== null) setDraft((now) => (now ? `${text}\n\n${now}` : text));
-    setProblem('Stopped waiting. Your message is back in the box. A paid provider may still count it.');
+    setProblem(
+      cloud
+        ? 'Stopped waiting. Your message is back in the box. A paid provider may still count it.'
+        : 'Stopped waiting. Your message is back in the box.',
+    );
   };
 
   const requestLeave = () => {
@@ -239,14 +268,18 @@ function Chat({ onLeft }: { onLeft: () => void }) {
               {cloud && <p>{receiver(model!.provider, model!.endpoint)} receives your messages and may keep them under its own terms.</p>}
             </div>
             {setupProblem && (
-              <p className="m-problem" role="alert">
-                {setupProblem}
+              <p className="m-problem">
+                <span role="alert">{setupProblem}</span>{' '}
                 <button type="button" className="m-text-button" onClick={() => setSetupTry((n) => n + 1)}>
                   Try again
                 </button>
               </p>
             )}
-            {selection?.problem && <p className="m-problem">This model is not available. Choose another one.</p>}
+            {selection?.problem && (
+              <p className="m-problem" role="alert">
+                This model is not available. Choose another one.
+              </p>
+            )}
           </div>
           <div className="m-temp-chips">
             <button type="button" className="m-pill m-model" onClick={() => setSheet('model')} disabled={!setup}>

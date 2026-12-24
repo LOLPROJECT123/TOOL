@@ -121,6 +121,23 @@ export function parseSessionsResponse(data: unknown): SessionRecord[] | null {
   return ok ? (data as SessionRecord[]) : null;
 }
 
+/** Validate `/api/inbox` `needs_you` array so malformed cards never crash rendering. */
+export function parseInboxNeedsYou(raw: unknown): InboxCard[] | null {
+  if (!Array.isArray(raw)) return null;
+  const ok = raw.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const rec = item as Record<string, unknown>;
+    return (
+      typeof rec.id === 'string' &&
+      typeof rec.session_id === 'string' &&
+      typeof rec.title === 'string' &&
+      typeof rec.status === 'string' &&
+      typeof rec.kind === 'string'
+    );
+  });
+  return ok ? (raw as InboxCard[]) : null;
+}
+
 function isoTime(value: string): number {
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : 0;
@@ -141,7 +158,7 @@ export function aggregateProjects(
 
   for (const session of sessions) {
     knownSessionIds.add(session.id);
-    const key = session.workspace_id?.trim() || 'default';
+    const key = typeof session.workspace_id === 'string' ? session.workspace_id.trim() || 'default' : 'default';
     const list = grouped.get(key);
     if (list) list.push(session);
     else grouped.set(key, [session]);
@@ -254,6 +271,6 @@ export function privacyLabel(privacyClass: string): string {
 }
 
 export function modelLabel(modelId: string | null | undefined): string {
-  const trimmed = modelId?.trim();
+  const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
   return trimmed ? trimmed : 'unknown';
 }

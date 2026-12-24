@@ -9,6 +9,7 @@ import {
   formatRelativeTime,
   loadPinnedIds,
   modelLabel,
+  parseInboxNeedsYou,
   parseSessionsResponse,
   privacyLabel,
   savePinnedIds,
@@ -99,6 +100,28 @@ test('parseSessionsResponse rejects malformed payloads', () => {
   assert.equal(parseSessionsResponse({ sessions: [] }), null);
   assert.equal(parseSessionsResponse([{ title: 'no id' }]), null);
   assert.equal(parseSessionsResponse([makeSession()]).length, 1);
+});
+
+test('parseInboxNeedsYou validates array and required card string fields', () => {
+  assert.equal(parseInboxNeedsYou(null), null);
+  assert.equal(parseInboxNeedsYou({}), null);
+  assert.equal(parseInboxNeedsYou([null]), null);
+  assert.equal(parseInboxNeedsYou(['bad']), null);
+  assert.equal(parseInboxNeedsYou([{ id: 'c1', session_id: 's1', title: 'Missing status', kind: 'approval' }]), null);
+
+  const valid = [
+    { id: 'c1', session_id: 's1', title: 'Approve', status: 'open', kind: 'approval', summary: '', bucket: 'needs_you', created_at: '2026-12-23T08:00:00Z' },
+  ];
+  assert.equal(parseInboxNeedsYou(valid)?.length, 1);
+});
+
+test('non-string workspace_id and model_id are handled safely', () => {
+  const sessions = [makeSession({ id: 's1', workspace_id: 42 })];
+  const agg = aggregateProjects(sessions, [], []);
+  assert.equal(agg.projects[0].id, 'default');
+  assert.equal(agg.projects[0].name, 'Default workspace');
+  assert.equal(modelLabel(123), 'unknown');
+  assert.equal(modelLabel({}), 'unknown');
 });
 
 test('buildProjects keeps waitingCount null when inbox could not be read', () => {

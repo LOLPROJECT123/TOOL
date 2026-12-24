@@ -7,6 +7,18 @@
   margin-bottom: 0.75rem;
 }
 
+.m-art-switch {
+  flex-wrap: wrap;
+  max-width: 100%;
+  border-radius: 1.25rem;
+}
+
+.m-art-switch button {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .m-art-grid {
   list-style: none;
   margin: 0;
@@ -20,10 +32,12 @@
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+  min-width: 0;
   padding: 0.875rem;
   border: 1px solid var(--border);
   border-radius: 1.25rem;
   background: var(--bg-surface-subtle);
+  overflow-wrap: anywhere;
 }
 
 .m-art-card-btn {
@@ -75,14 +89,18 @@
 }
 
 .m-art-desc {
+  min-width: 0;
   font-size: 0.875rem;
   color: var(--text-secondary);
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .m-art-meta {
+  min-width: 0;
   font-size: 0.8125rem;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .m-art-empty {
@@ -113,6 +131,9 @@
 .m-art-field input,
 .m-art-field select,
 .m-art-field textarea {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--border);
   border-radius: 0.875rem;
   background: var(--bg-surface-subtle);
@@ -146,11 +167,13 @@
   display: flex;
   flex-direction: column;
   gap: 0.375rem;
+  min-width: 0;
   padding: 0.75rem;
   border: 1px solid var(--border);
   border-radius: 1rem;
   background: var(--bg-surface-subtle);
   margin-bottom: 0.5rem;
+  overflow-wrap: anywhere;
 }
 
 .m-art-diff {

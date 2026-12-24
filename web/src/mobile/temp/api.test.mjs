@@ -131,6 +131,48 @@ describe('askTemporary', () => {
       { problem: 'No reply. (500)', sent: false },
     );
   });
+
+  it('normalizes missing, null, string, and NaN telemetry fields to null instead of 0', async () => {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          text: 'hello',
+          provider: 123,
+          model: null,
+          residency: false,
+          input_tokens: '12',
+          output_tokens: null,
+          response_ms: 'fast',
+          // cost_usd omitted; NaN serializes as null in JSON
+          cost_usd: Number.NaN,
+          cost_source: 42,
+          cut: 'yes',
+          cut_off: 1,
+          tokens_reported: 'true',
+          usage_recorded: 1,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const result = await askTemporary(sampleAsk, new AbortController().signal);
+    assert.deepEqual(result, {
+      reply: {
+        text: 'hello',
+        cut: false,
+        cut_off: false,
+        provider: 'unknown',
+        model: 'unknown',
+        residency: 'unknown',
+        input_tokens: null,
+        output_tokens: null,
+        tokens_reported: false,
+        response_ms: null,
+        cost_usd: null,
+        cost_source: '',
+        usage_recorded: false,
+      },
+    });
+  });
 });
 
 describe('askLeaves', () => {
