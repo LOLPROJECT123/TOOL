@@ -34,6 +34,13 @@
   display: none;
 }
 
+/* While the notice about a failed save shows, the strip gives it its room on
+   any page: a page can be low enough to cut the message and not count as short.
+   The strip is back after Dismiss. */
+.m-root .m-home-dock .um-anchor:has(> .um-warn-note) > .um-strip {
+  display: none;
+}
+
 /* The notice about a failed save never pushes the message box off the page: it
    shrinks and scrolls, and its button comes first, so that it is whole. */
 .um-anchor:has(> .um-warn-note) {
@@ -63,6 +70,11 @@
 /* While the notice about a failed save shows, the chat makes all the room it
    can, as for a message. After the rule above, and heavier, so that it wins. */
 .m-root .m-main.m-main:has(.m-home-dock[data-short] .um-anchor > .um-warn-note) > .m-scroll {
+  min-height: 0;
+}
+
+/* The same on a page that does not count as short. */
+.m-root .m-main.m-main:has(.m-home-dock .um-anchor > .um-warn-note) > .m-scroll {
   min-height: 0;
 }
 

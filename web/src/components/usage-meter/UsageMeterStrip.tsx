@@ -166,6 +166,15 @@ export function UsageMeterStrip({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [requestMeter]);
 
+  // The strip can be hidden while the notice shows, so it takes the focus once
+  // the notice has gone, not while Dismiss is pressed.
+  const dismissed = useRef(false);
+  useEffect(() => {
+    if (writeFailure || !dismissed.current) return;
+    dismissed.current = false;
+    triggerRef.current?.focus();
+  }, [writeFailure]);
+
   if (!chatId || forbidden) {
     return null;
   }
@@ -219,7 +228,15 @@ export function UsageMeterStrip({
         <span className="um-sr-only">. Open details.</span>
       </button>
 
-      {writeFailure && !open && <WriteFailureNote failure={writeFailure} onDismiss={() => setWriteFailure(null)} />}
+      {writeFailure && !open && (
+        <WriteFailureNote
+          failure={writeFailure}
+          onDismiss={() => {
+            dismissed.current = true;
+            setWriteFailure(null);
+          }}
+        />
+      )}
 
       {open && (
         <UsageMeterDetails
