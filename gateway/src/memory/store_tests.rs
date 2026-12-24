@@ -428,3 +428,136 @@ fn delegating_store_functions_keep_signatures_and_redact() {
     // Empty query lists newest project notes, as before.
     assert_eq!(durable.recall_memories("", 10).unwrap().len(), 1);
 }
+
+use super::curation::{CurationError, CurationState, Proposal, CurationTier};
+
+/// An approved note saying `old`, then a proposal to replace it. `None` for
+/// the old note's life means it never expires.
+fn replacing(store: &MemoryStore, old_ttl_days: Option<i64>, new_ttl_days: i64, at: i64) -> (String, String) {
+    let p = |content: &str, days: i64, supersedes: Option<String>| Proposal {
+        owner_id: "owner".into(),
+        proposed_by: "owner".into(),
+        source_session_id: "s1".into(),
+        tier: CurationTier::Accepted,
+        title: String::new(),
+        content: content.into(),
+        rationale: String::new(),
+        supersedes,
+        ttl_secs: Some(days * 86_400),
+        max_pending_for_session: None,
+        origin_privacy: "api_ok".into(),
+        supersede_own_chat_only: false,
+    };
+    let (old, _) = store.propose(p("OLDFACT", old_ttl_days.unwrap_or(1), None), at).unwrap();
+    store.decide(&old, true, None, "owner", at).unwrap();
+    if old_ttl_days.is_none() {
+        let conn = store.conn.lock().unwrap();
+        conn.execute("UPDATE memory_curation SET expires_at = NULL WHERE item_id = ?1", params![old]).unwrap();
+    }
+    let (new, _) = store.propose(p("NEWFACT", new_ttl_days, Some(old.clone())), at).unwrap();
+    (old, new)
+}
+
+fn state_of(store: &MemoryStore, id: &str) -> CurationState {
+    store.get_curated(id).unwrap().unwrap().state
+}
+
+#[test]
+fn a_note_that_expires_sooner_replaces_nothing() {
+    for (old_days, new_days) in [(None, 1), (None, 365), (Some(30), 29)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+        let now = Utc::now().timestamp();
+        let (old, new) = replacing(&store, old_days, new_days, now);
+        let refused = store.decide(&new, true, None, "owner", now).unwrap_err();
+        assert!(matches!(refused, CurationError::Conflict(ref m) if m.contains("expire")), "{refused}");
+        assert_eq!(state_of(&store, &old), CurationState::Approved);
+        assert_eq!(state_of(&store, &new), CurationState::Review);
+        // The owner can still say no to it.
+        store.decide(&new, false, None, "owner", now).unwrap();
+    }
+}
+
+#[test]
+fn a_note_that_lasts_as_long_or_longer_replaces() {
+    for (old_days, new_days) in [(Some(30), 30), (Some(30), 31)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+        let now = Utc::now().timestamp();
+        let (old, new) = replacing(&store, old_days, new_days, now);
+        store.decide(&new, true, None, "owner", now).unwrap();
+        assert_eq!(state_of(&store, &old), CurationState::Superseded);
+    }
+    // A note with no expiry replaces one that has one.
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+    let now = Utc::now().timestamp();
+    let (old, new) = replacing(&store, Some(30), 1, now);
+    let conn = store.conn.lock().unwrap();
+    // Approval always sets an expiry, so it is taken off as the row is approved.
+    conn.execute_batch(
+        "CREATE TRIGGER no_expiry AFTER UPDATE OF expires_at ON memory_curation WHEN NEW.expires_at IS NOT NULL
+         BEGIN UPDATE memory_curation SET expires_at = NULL WHERE item_id = NEW.item_id; END;",
+    )
+    .unwrap();
+    drop(conn);
+    store.decide(&new, true, None, "owner", now).unwrap();
+    assert_eq!(state_of(&store, &old), CurationState::Superseded);
+}
+
+#[test]
+fn a_permanent_note_is_still_found_after_a_refused_replacement_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+    // Approved ten days ago, for one day.
+    let then = Utc::now().timestamp() - 10 * 86_400;
+    let (old, new) = replacing(&store, None, 1, then);
+    assert!(store.decide(&new, true, None, "owner", then).is_err());
+    store.sweep_curated(Utc::now().timestamp()).unwrap();
+    store.prune_curated().unwrap();
+    let allow = ReadAllowList::only(MemoryScope::Global).unwrap();
+    let hits = store.recall(&allow, "OLDFACT", 5, false).unwrap();
+    assert!(format!("{hits:?}").contains("OLDFACT"), "{hits:?}");
+    let indexed: i64 = store
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_fts f JOIN memory_items m ON m.rid = f.rowid WHERE m.id = ?1 AND memory_fts MATCH 'oldfact'",
+            params![old],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 1);
+}
+
+#[test]
+fn only_an_old_note_that_is_still_approved_is_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+    let now = Utc::now().timestamp();
+    let (old, shorter) = replacing(&store, Some(30), 1, now);
+    let (longer, _) = store
+        .propose(
+            Proposal {
+                owner_id: "owner".into(),
+                proposed_by: "owner".into(),
+                source_session_id: "s1".into(),
+                tier: CurationTier::Accepted,
+                title: String::new(),
+                content: "LATERFACT".into(),
+                rationale: String::new(),
+                supersedes: Some(old.clone()),
+                ttl_secs: Some(31 * 86_400),
+                max_pending_for_session: None,
+                origin_privacy: "api_ok".into(),
+                supersede_own_chat_only: false,
+            },
+            now,
+        )
+        .unwrap();
+    store.decide(&longer, true, None, "owner", now).unwrap();
+    assert_eq!(state_of(&store, &old), CurationState::Superseded);
+    // Nothing is left to replace, so the shorter one can be approved.
+    store.decide(&shorter, true, None, "owner", now).unwrap();
+}
