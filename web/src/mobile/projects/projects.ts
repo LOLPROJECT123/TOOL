@@ -121,6 +121,24 @@ export function parseSessionsResponse(data: unknown): SessionRecord[] | null {
   return ok ? (data as SessionRecord[]) : null;
 }
 
+/** Validate `/api/inbox` `needs_you` array so malformed cards never crash rendering. */
+export function parseInboxNeedsYou(raw: unknown): InboxCard[] | null {
+  if (!Array.isArray(raw)) return null;
+  const ok = raw.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const rec = item as Record<string, unknown>;
+    return (
+      typeof rec.id === 'string' &&
+      typeof rec.session_id === 'string' &&
+      typeof rec.title === 'string' &&
+      typeof rec.status === 'string' &&
+      typeof rec.kind === 'string' &&
+      (rec.summary === undefined || rec.summary === null || typeof rec.summary === 'string')
+    );
+  });
+  return ok ? (raw as InboxCard[]) : null;
+}
+
 function isoTime(value: string): number {
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : 0;
@@ -141,7 +159,7 @@ export function aggregateProjects(
 
   for (const session of sessions) {
     knownSessionIds.add(session.id);
-    const key = session.workspace_id?.trim() || 'default';
+    const key = typeof session.workspace_id === 'string' ? session.workspace_id.trim() || 'default' : 'default';
     const list = grouped.get(key);
     if (list) list.push(session);
     else grouped.set(key, [session]);
@@ -250,10 +268,83 @@ export function cardKindLabel(kind: InboxCard['kind']): string {
 }
 
 export function privacyLabel(privacyClass: string): string {
+  if (typeof privacyClass !== 'string') return 'Unknown';
   return PRIVACY_NAMES[privacyClass] ?? (privacyClass || 'Unknown');
 }
 
 export function modelLabel(modelId: string | null | undefined): string {
-  const trimmed = modelId?.trim();
+  const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
   return trimmed ? trimmed : 'unknown';
+}
+
+export function openRequestCount(cards: InboxCard[]): number {
+  return cards.filter((card) => card.status === 'open').length;
+}
+
+/** What failed, with the name of the thing, then what the gateway said. */
+export function namedFailure(what: string, said: string): string {
+  if (!said) return `${what}.`;
+  return said.startsWith(what) ? said : `${what}. ${said}`;
+}
+
+export interface ChatSends {
+  /** The chat being created. `left`: its form was closed meanwhile. */
+  sending: { title: string; left: boolean } | null;
+  /** Failures that no open form took. Kept until dismissed. */
+  failed: readonly string[];
+}
+
+/**
+ * Chat requests and their failures, kept outside the screen: closing a form or
+ * leaving the screen does not stop a request, send it again or lose its end.
+ */
+export function chatSends() {
+  let now: ChatSends = { sending: null, failed: [] };
+  const listeners = new Set<() => void>();
+  const set = (next: ChatSends) => {
+    now = next;
+    for (const listener of listeners) listener();
+  };
+  const keep = (message: string) => set({ ...now, failed: [...now.failed, message] });
+  return {
+    get: () => now,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    keep,
+    dismiss(index: number) {
+      set({ ...now, failed: now.failed.filter((_, i) => i !== index) });
+    },
+    /** The form of the running request was closed. */
+    leave() {
+      if (now.sending) set({ ...now, sending: { ...now.sending, left: true } });
+    },
+    /**
+     * Sends, unless a request is running. `form` gives the form that asked, if
+     * it is still open; else the failure is kept. True after a success.
+     */
+    async send(
+      title: string,
+      create: () => Promise<unknown>,
+      form: () => ((message: string) => void) | null,
+      failure: (e: unknown) => string,
+    ): Promise<boolean> {
+      if (now.sending) return false;
+      set({ ...now, sending: { title, left: false } });
+      try {
+        await create();
+        set({ ...now, sending: null });
+        return true;
+      } catch (e) {
+        set({ ...now, sending: null });
+        const show = form();
+        if (show) show(failure(e));
+        else keep(failure(e));
+        return false;
+      }
+    },
+  };
 }

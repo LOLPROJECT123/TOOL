@@ -248,36 +248,97 @@ pub(crate) mod tests {
     use crate::providers::{generate_completion, start_local_stream, ChatMessage, LocalStreamStart, SecretVault};
     use crate::spend::Permit;
     use std::sync::{Arc, Mutex};
+    use std::task::Poll;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const PROMPT: &str = "PRIVATE-PROMPT-TEXT";
     const REMOTE: &str = r#"{"remote_model":"m","remote_host":"https://cloud.invalid"}"#;
     const CHAT: &str = r#"{"choices":[{"message":{"content":"hi"}}]}"#;
 
+    /// The most connections of one mock engine that are held while they have
+    /// sent nothing; past it the oldest is closed.
+    const MAX_WAITING: usize = 32;
+
+    type Accepted = (tokio::net::TcpStream, std::net::SocketAddr);
+
+    thread_local! {
+        /// Accepted connections that have sent nothing yet, by listener. A test
+        /// runs on a thread of its own, so they close when it ends.
+        static WAITING: std::cell::RefCell<std::collections::HashMap<std::net::SocketAddr, Vec<Accepted>>> = Default::default();
+    }
+
     /// `accept` for other tests' mock engines: the "where does this model run"
     /// request is answered with "a downloaded model" and not handed on, so
     /// those mocks see only the requests they are about. `/api/show` is not
     /// counted either: "0 hits" on such a mock means "no chat request".
-    pub(crate) async fn accept_chat(
-        listener: &tokio::net::TcpListener,
-    ) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    /// Connections are handed on in the order in which they first send, so one
+    /// that says nothing holds up no other. A client that waits for each
+    /// answer before its next request is answered in the order it asked.
+    pub(crate) async fn accept_chat(listener: &tokio::net::TcpListener) -> std::io::Result<Accepted> {
         const SHOW: &[u8] = b"POST /api/show ";
-        loop {
-            let (mut sock, addr) = listener.accept().await?;
-            let mut head = [0u8; SHOW.len()];
-            let mut n = sock.peek(&mut head).await?;
-            while n > 0 && n < head.len() && SHOW.starts_with(&head[..n]) {
-                tokio::task::yield_now().await;
-                n = sock.peek(&mut head).await?;
-            }
-            if &head[..n] != SHOW {
-                return Ok((sock, addr));
-            }
-            read_request(&mut sock).await;
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
-        }
+        // What is waiting is kept by thread.
+        assert_eq!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::CurrentThread);
+        let at = listener.local_addr()?;
+        std::future::poll_fn(|cx| {
+            WAITING.with(|waiting| {
+                let mut waiting = waiting.borrow_mut();
+                let waiting = waiting.entry(at).or_default();
+                while let Poll::Ready(accepted) = listener.poll_accept(cx)? {
+                    waiting.push(accepted);
+                    if waiting.len() > MAX_WAITING {
+                        waiting.remove(0);
+                    }
+                }
+                let mut i = 0;
+                while i < waiting.len() {
+                    let mut head = [0u8; SHOW.len()];
+                    let mut peeked = tokio::io::ReadBuf::new(&mut head);
+                    match waiting[i].0.poll_peek(cx, &mut peeked) {
+                        Poll::Pending => i += 1,
+                        // Broken: nothing to hand on.
+                        Poll::Ready(Err(_)) => drop(waiting.remove(i)),
+                        Poll::Ready(Ok(n)) if n > 0 && n < SHOW.len() && SHOW.starts_with(peeked.filled()) => {
+                            cx.waker().wake_by_ref();
+                            i += 1;
+                        }
+                        Poll::Ready(Ok(_)) if peeked.filled() == SHOW => {
+                            let (mut sock, _) = waiting.remove(i);
+                            tokio::spawn(async move {
+                                read_request(&mut sock).await;
+                                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+                            });
+                        }
+                        Poll::Ready(Ok(_)) => return Poll::Ready(Ok(waiting.remove(i))),
+                    }
+                }
+                Poll::Pending
+            })
+        })
+        .await
     }
 
+    #[tokio::test]
+    async fn a_silent_connection_holds_up_no_other_at_a_stand_in() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = accept_chat(&listener).await {
+                read_request(&mut sock).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").await;
+            }
+        });
+        let _silent = tokio::net::TcpStream::connect(at).await.unwrap();
+        for (request, body) in [("POST /api/show HTTP/1.1\r\n\r\n", "{}"), ("GET /other HTTP/1.1\r\n\r\n", "hi")] {
+            let answer = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut sock = tokio::net::TcpStream::connect(at).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut answer = String::new();
+                sock.read_to_string(&mut answer).await.unwrap();
+                answer
+            });
+            assert!(answer.await.expect(request).ends_with(body), "{request}");
+        }
+    }
     /// (request line without the HTTP version, body), once the body is complete.
     async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<(String, String)> {
         let mut raw = Vec::new();
