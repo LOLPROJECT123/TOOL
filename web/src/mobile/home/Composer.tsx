@@ -57,7 +57,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
               Look again
             </button>
           )}
-          <button type="button" className="m-text-button" aria-label="Dismiss error" onClick={chat.closeError}>
+          <button type="button" className="m-text-button" aria-label="Close error" onClick={chat.closeError}>
             Close
           </button>
         </div>
@@ -65,7 +65,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
       {chat.kept && !chat.asking && (
         <div className="m-problem m-error">
           <span role="alert">{chat.kept}</span>
-          <button type="button" className="m-text-button" aria-label="Dismiss message notice" onClick={chat.closeKept}>
+          <button type="button" className="m-text-button" aria-label="Close message notice" onClick={chat.closeKept}>
             Close
           </button>
         </div>
@@ -73,7 +73,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
       {chat.lockNote && !chat.asking && (
         <div className="m-problem m-error">
           <span role="alert">{chat.lockNote}</span>
-          <button type="button" className="m-text-button" aria-label="Dismiss privacy notice" onClick={chat.closeLockNote}>
+          <button type="button" className="m-text-button" aria-label="Close privacy notice" onClick={chat.closeLockNote}>
             Close
           </button>
         </div>

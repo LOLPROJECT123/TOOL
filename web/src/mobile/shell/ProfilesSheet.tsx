@@ -6,8 +6,9 @@ export function ProfilesSheet({ profiles, onChange, onClose }: { profiles: Profi
   const [name, setName] = useState('');
   return (
     <Sheet title="Profiles" onClose={onClose}>
-      <p>Profiles only change how the app looks. They don't protect or separate chats.</p>
+      {/* The explanation scrolls with the list, so large text leaves the list room. */}
       <div className="m-scroll">
+        <p>Profiles only change how the app looks. They don't protect or separate chats.</p>
         {profiles.list.map((p) => (
           <div className="m-profile" key={p.id}>
             <button type="button" className="m-row" aria-pressed={p.id === profiles.active} onClick={() => onChange({ ...profiles, active: p.id })}>

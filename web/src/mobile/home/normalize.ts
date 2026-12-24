@@ -1,3 +1,4 @@
+import type { Key } from '../../components/ModelPicker';
 import type { DetectedLocalModel, EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -19,15 +20,14 @@ export function parseLocalOnlyPut(data: unknown): { enabled: boolean | null; sou
 
 /**
  * Validates the discovery payload shape and keeps only valid local model rows
- * with string `name` and `source_runtime` fields.
+ * with string `name` and `source_runtime` fields. An answer without a list is
+ * unreadable, not "no models".
  */
 export function normalizeDiscovery(raw: unknown): SystemDiscoveryReport | null {
-  if (!isRecord(raw)) return null;
-  const localModels: DetectedLocalModel[] = Array.isArray(raw.local_models)
-    ? (raw.local_models.filter(
-        (m): m is DetectedLocalModel => isRecord(m) && typeof m.name === 'string' && typeof m.source_runtime === 'string',
-      ) as DetectedLocalModel[])
-    : [];
+  if (!isRecord(raw) || !Array.isArray(raw.local_models)) return null;
+  const localModels = raw.local_models.filter(
+    (m): m is DetectedLocalModel => isRecord(m) && typeof m.name === 'string' && typeof m.source_runtime === 'string',
+  ) as DetectedLocalModel[];
   return {
     ...(raw as unknown as SystemDiscoveryReport),
     local_models: localModels,
@@ -81,6 +81,73 @@ export function parseInboxLanes(data: unknown): { waiting: number; working: numb
   const working = count('working');
   if (!isFiniteNonNegative(waiting) || !isFiniteNonNegative(working)) return null;
   return { waiting, working };
+}
+
+/** What the gateway last said about its own Local Only lock. */
+export type GatewayLock = 'on' | 'off' | 'unknown';
+
+export const lockWord = (enabled: boolean): GatewayLock => (enabled ? 'on' : 'off');
+
+/** `GET /api/settings/local-only`, or null when it does not say on or off. */
+export function parseLockRead(raw: unknown): { enabled: boolean; source: string | null } | null {
+  const { enabled, source } = parseLocalOnlyPut(raw);
+  return enabled === null ? null : { enabled, source };
+}
+
+/** What the first look needs: the lock and the models, both readable. */
+export function parseSetup(
+  lockRaw: unknown,
+  foundRaw: unknown,
+):
+  | { ok: true; lock: { enabled: boolean; source: string | null }; found: SystemDiscoveryReport }
+  | { ok: false; error: string } {
+  const lock = parseLockRead(lockRaw);
+  if (!lock) return { ok: false, error: 'Could not read the privacy level.' };
+  const found = normalizeDiscovery(foundRaw);
+  if (!found) return { ok: false, error: 'Could not look for models.' };
+  return { ok: true, lock, found };
+}
+
+/** `GET /api/model-picker/pin`. Throws unless it clearly says a pin or none. */
+export function parsePin(data: unknown): Key | null {
+  if (!isRecord(data) || !('pin' in data)) throw new Error('pin');
+  const pin = data.pin;
+  if (pin === null) return null;
+  if (
+    !isRecord(pin) ||
+    typeof pin.provider !== 'string' ||
+    typeof pin.model_id !== 'string' ||
+    (pin.hosted !== undefined && typeof pin.hosted !== 'boolean')
+  ) {
+    throw new Error('pin');
+  }
+  return pin as unknown as Key;
+}
+
+/** The answer of `POST /api/model-picker/use` names a model. */
+export const isPickedModel = (data: unknown): boolean =>
+  isRecord(data) && typeof data.provider === 'string' && typeof data.model_id === 'string';
+
+/** A new chat that can be written to. */
+export const isCreatedChat = (data: unknown): boolean =>
+  isRecord(data) && typeof data.id === 'string' && data.id.trim().length > 0;
+
+/** The page sends as Local Only while the computer's lock is off. */
+export const lockLine = (page: string, gateway: GatewayLock): string | null =>
+  page === 'local_only' && gateway === 'off'
+    ? 'This page sends as Local Only, but the lock on the computer is off. Bots and other devices may still use online models.'
+    : null;
+
+/** Said when a change of the lock failed, after the lock was read again. */
+export function switchFailure(next: 'local_only' | 'api_ok', why: string, gateway: GatewayLock): string {
+  const what = next === 'local_only' ? 'Could not turn on Local Only' : 'Could not allow online models';
+  const now =
+    gateway === 'on'
+      ? 'The lock on the computer is on now.'
+      : gateway === 'off'
+        ? 'The lock on the computer is off.'
+        : 'It is not known whether the lock on the computer is on.';
+  return `${what}: ${why}${/[.!?]$/.test(why) ? '' : '.'} ${now}`;
 }
 
 /** Short label for a chat's privacy class in list rows. */

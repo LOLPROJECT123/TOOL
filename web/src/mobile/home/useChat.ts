@@ -7,7 +7,18 @@ import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { GatewayProblem, getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
-import { normalizeDiscovery, normalizeEvents, parseLocalOnlyPut } from './normalize';
+import {
+  isCreatedChat,
+  isPickedModel,
+  lockWord,
+  normalizeEvents,
+  parseLocalOnlyPut,
+  parseLockRead,
+  parsePin,
+  parseSetup,
+  switchFailure,
+  type GatewayLock,
+} from './normalize';
 import { beginsWith, cutTaken, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
 // The chat on the phone. The rules for sending, queueing, stopping, picking a
@@ -50,23 +61,7 @@ export interface LiveMetrics {
 async function readPin(sessionId: string): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal: AbortSignal.timeout(READ_MS) });
   if (!res.ok) throw new Error('pin');
-  const data = await res.json();
-  if (data === null || typeof data !== 'object' || Array.isArray(data) || !('pin' in data)) {
-    throw new Error('pin');
-  }
-  const pin = (data as { pin: unknown }).pin;
-  if (pin === null) return null;
-  if (
-    pin === undefined ||
-    typeof pin !== 'object' ||
-    Array.isArray(pin) ||
-    typeof (pin as { provider?: unknown }).provider !== 'string' ||
-    typeof (pin as { model_id?: unknown }).model_id !== 'string' ||
-    ('hosted' in pin && (pin as { hosted?: unknown }).hosted !== undefined && typeof (pin as { hosted?: unknown }).hosted !== 'boolean')
-  ) {
-    throw new Error('pin');
-  }
-  return pin as Key;
+  return parsePin(await res.json());
 }
 
 export interface ChatOptions {
@@ -113,9 +108,14 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     privacyRef.current = next;
     setPrivacy(next);
   }, []);
-  const known = useCallback((yes: boolean) => {
-    lockUnknownRef.current = !yes;
-    setLockUnknown(!yes);
+  /** What the gateway last said about its lock, apart from this page's level. */
+  const [gatewayLock, setGatewayLock] = useState<GatewayLock>('unknown');
+  const gatewayLockRef = useRef<GatewayLock>('unknown');
+  const heard = useCallback((lock: GatewayLock) => {
+    gatewayLockRef.current = lock;
+    setGatewayLock(lock);
+    lockUnknownRef.current = lock === 'unknown';
+    setLockUnknown(lock === 'unknown');
   }, []);
   const [ready, setReady] = useState(false);
   const [startNote, setStartNote] = useState<string | null>(null);
@@ -181,14 +181,14 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const read = ++reads.current.begun;
     const outdated = () => asked !== lockChanges.current || read < reads.current.taken;
     try {
-      const lock = await getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.');
-      if (typeof lock.enabled !== 'boolean') throw new Error('lock');
+      const lock = parseLockRead(await getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.'));
+      if (!lock) throw new Error('lock');
       if (outdated()) return;
       reads.current.taken = read;
       const own = askedLocal.current;
       if (!putting.current) askedLocal.current = false;
-      known(true);
-      setLockSource(typeof lock.source === 'string' && lock.source.trim() ? lock.source : null);
+      heard(lockWord(lock.enabled));
+      setLockSource(lock.source);
       if (!lock.enabled) setLockNote(null);
       else if (privacyRef.current === 'api_ok') {
         choose('local_only');
@@ -198,9 +198,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     } catch {
       if (outdated()) return;
       reads.current.taken = read;
-      known(false);
+      heard('unknown');
     }
-  }, [choose, known]);
+  }, [choose, heard]);
 
   /** Before words leave. True when the lock has been turned on meanwhile. */
   const lockedMeanwhile = async () => {
@@ -219,15 +219,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const read = ++reads.current.begun;
     (async () => {
       try {
-        const [lock, rawFound] = await Promise.all([
-          getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.'),
-          getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.', undefined, DISCOVERY_MS),
+        const [rawLock, rawFound] = await Promise.all([
+          getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.'),
+          getJson<unknown>('/api/discovery', 'Could not look for models.', undefined, DISCOVERY_MS),
         ]);
-        if (!lock || typeof lock !== 'object' || typeof lock.enabled !== 'boolean') {
-          throw new GatewayProblem(200, 'Could not read the privacy level.');
-        }
-        const found = normalizeDiscovery(rawFound);
-        if (!found) throw new GatewayProblem(200, 'Could not look for models.');
+        const setup = parseSetup(rawLock, rawFound);
+        if (!setup.ok) throw new GatewayProblem(200, setup.error);
+        const { lock, found } = setup;
         const answer = await askStartingModel();
         const start = startingChoice(found, answer);
         if (stale) return;
@@ -235,8 +233,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         setDiscovery(found);
         if (asked === lockChanges.current && read >= reads.current.taken) {
           reads.current.taken = read;
-          setLockSource(typeof lock.source === 'string' && lock.source.trim() ? lock.source : null);
-          known(true);
+          setLockSource(lock.source);
+          heard(lockWord(lock.enabled));
         }
         setChosen(start);
         // Local Only stays until the owner chooses otherwise.
@@ -249,7 +247,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     return () => {
       stale = true;
     };
-  }, [reachable, ready, setupTry, known]);
+  }, [reachable, ready, setupTry, heard]);
 
   const changePrivacy = async (next: Privacy) => {
     setError(null);
@@ -263,11 +261,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     /** Says why, and shows what the gateway has. */
     const failed = async (why: string, forceLocal = false) => {
       putting.current = askedLocal.current = false;
-      setError(why);
-      known(false);
+      heard('unknown');
       if (forceLocal || next === 'local_only') choose('local_only');
       else choose(was);
       await readLock();
+      // Worded after the read: the lock may be on if only the answer was lost.
+      if (mine === lockChanges.current) setError(switchFailure(next, why, gatewayLockRef.current));
     };
     try {
       const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
@@ -278,7 +277,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         putting.current = askedLocal.current = false;
         lockChanges.current += 1;
         choose('local_only');
-        known(true);
+        heard('on');
         setLockSource(parsed.source || 'env');
         setError(parsed.error || 'Local Only is locked on by the computer running Harness.');
         return;
@@ -291,11 +290,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         await failed('Could not confirm the privacy level from Harness.', true);
         return;
       }
+      // Asked for Local Only and told it is off: the page stays strict.
+      if (next === 'local_only' && !parsed.enabled) {
+        await failed('Harness answered that the lock is still off.');
+        return;
+      }
       putting.current = askedLocal.current = false;
       // Reads begun meanwhile may hold the level from before.
       lockChanges.current += 1;
       choose(parsed.enabled ? 'local_only' : 'api_ok');
-      known(true);
+      heard(lockWord(parsed.enabled));
       setLockSource(parsed.source);
     } catch {
       if (mine === lockChanges.current) await failed('Could not reach Harness to change the privacy level.');
@@ -365,7 +369,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
     }
     if (shown()) setRefused(null);
-    if (!data || typeof data !== 'object' || typeof (data as { provider?: unknown }).provider !== 'string' || typeof (data as { model_id?: unknown }).model_id !== 'string') {
+    if (!isPickedModel(data)) {
       return { error: UNAVAILABLE_MESSAGE };
     }
     const picked = data as PickedModel;
@@ -386,7 +390,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         runtime_adapter: 'native',
       }),
     );
-    if (!created || typeof created !== 'object' || typeof created.id !== 'string' || created.id.trim().length === 0) {
+    if (!isCreatedChat(created)) {
       throw new GatewayProblem(200, 'Could not start a chat.');
     }
     onListChanged();
@@ -1073,6 +1077,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     effective,
     lockSource,
     lockUnknown,
+    gatewayLock,
     lockNote,
     closeLockNote: () => setLockNote(null),
     readLock,

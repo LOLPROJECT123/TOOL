@@ -51,10 +51,11 @@ describe('normalizeDiscovery', () => {
     }
   });
 
-  it('normalizes missing or non-array local_models to []', () => {
-    assert.deepEqual(normalizeDiscovery({})?.local_models, []);
-    assert.deepEqual(normalizeDiscovery({ local_models: null })?.local_models, []);
-    assert.deepEqual(normalizeDiscovery({ local_models: 'bad' })?.local_models, []);
+  it('treats an answer without a list as unreadable, not as no models', () => {
+    assert.equal(normalizeDiscovery({}), null);
+    assert.equal(normalizeDiscovery({ local_models: null }), null);
+    assert.equal(normalizeDiscovery({ local_models: 'bad' }), null);
+    assert.deepEqual(normalizeDiscovery({ local_models: [] })?.local_models, []);
   });
 
   it('filters out invalid local_models rows while preserving valid ones', () => {

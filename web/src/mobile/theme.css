@@ -302,6 +302,8 @@
 .m-extra,
 .m-choices { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
 .m-error { max-height: 20dvh; }
+/* The lasting line about the computer's lock: it scrolls rather than push the box out. */
+.m-root .m-lockline { flex: 0 1 auto; min-height: 1.5rem; max-height: 20dvh; overflow-y: auto; margin: 0; padding: 0 0.75rem; overflow-wrap: anywhere; }
 .m-extra { max-height: 30dvh; }
 .m-choices { max-height: 20dvh; margin-bottom: 0.25rem; }
 /* Hardly any height (a phone on its side): the chat and the box come first.
