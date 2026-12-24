@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   balanceCurrency,
+  balanceDisplayValue,
   buildHistoryDays,
   compactSummary,
   effectiveContext,
@@ -12,6 +13,7 @@ import {
   formatMoneyPeriodHeadline,
   formatPercent,
   formatResetAt,
+  formatSince,
   formatSpeed,
   formatTokens,
   KIND_LABEL,
@@ -203,7 +205,6 @@ test('remainingTokensValue computes its own kind from used and total', () => {
 
 test('tiny positive cost never rounds to zero', () => {
   assert.equal(formatCurrencyAmount(0.000018, 'USD'), 'less than $0.0001');
-  assert.equal(formatMoney({ kind: 'estimated', value: 0.000018, unit: 'USD', at_least: true }, 'USD'), 'less than $0.0001');
   assert.equal(formatCurrencyAmount(0.00005, 'EUR'), 'less than 0.0001 EUR');
   assert.equal(formatMoney({ kind: 'exact', value: 0, unit: 'USD' }, 'USD'), '$0.00');
 });
@@ -230,10 +231,72 @@ test('EUR balance preserves EUR currency instead of defaulting to USD', () => {
   assert.equal(balanceCurrency(eurEntry, 'USD'), 'EUR');
   assert.equal(formatMoney(eurEntry.entered.amount, 'USD'), '50.00 EUR');
 
-  const data = makeRealResponse({ balances: [eurEntry] });
-  const summary = compactSummary(data, { selectedProvider: 'anthropic' });
-  const balPill = summary.pills.find((p) => p.id === 'balance');
-  assert.equal(balPill?.text, 'Anthropic: 50.00 EUR left');
+});
+
+/** A balance row as gateway/src/usage_meter/routes.rs writes it. */
+function balanceRow(extra = {}, entered = { amount: 10, currency: 'USD' }) {
+  return {
+    provider: 'claude',
+    reported: { kind: 'unknown', unit: 'USD' },
+    entered: entered && {
+      amount: { kind: 'exact', value: entered.amount, source: 'owner entered', measured_at: '2026-12-20T09:00:00Z', unit: entered.currency },
+      date: '2026-12-20',
+    },
+    remaining: { kind: 'unknown', unit: entered ? entered.currency : 'USD' },
+    ...extra,
+  };
+}
+
+const NOT_LEFT = {
+  'more was used than entered': balanceRow({
+    used_more_than_entered: true,
+    note: 'More was used than the balance you entered. Enter the current balance.',
+  }),
+  'the clock was moved': balanceRow({
+    note: "A call was recorded with an earlier time than the balance, so the remaining amount isn't certain. Enter the balance again.",
+  }),
+  'another currency': balanceRow(
+    { note: 'Spending is recorded in US dollars, so it is not taken from a balance in EUR.' },
+    { amount: 50, currency: 'EUR' },
+  ),
+  'nothing typed': balanceRow({}, null),
+};
+
+for (const [name, entry] of Object.entries(NOT_LEFT)) {
+  test(`a balance is unknown, not the typed amount, when ${name}`, () => {
+    const main = balanceDisplayValue(entry);
+    assert.equal(main.kind, 'unknown');
+    assert.equal(formatMoney(main, balanceCurrency(entry)), 'Unknown');
+    const summary = compactSummary(makeRealResponse({ balances: [entry] }), { selectedProvider: 'claude' });
+    assert.equal(summary.pills.some((p) => p.id === 'balance'), false);
+  });
+}
+
+test('left comes from remaining, or from a known reported balance', () => {
+  const remaining = { kind: 'estimated', value: 7.5, source: "TOOL's estimate", unit: 'USD' };
+  const reported = { kind: 'exact', value: 8, source: 'provider reported', unit: 'USD' };
+  assert.equal(balanceDisplayValue(balanceRow({ remaining, reported })), remaining);
+  assert.equal(balanceDisplayValue(balanceRow({ reported })), reported);
+  const summary = compactSummary(makeRealResponse({ balances: [balanceRow({ reported })] }));
+  assert.equal(summary.pills.find((p) => p.id === 'balance')?.text, 'Claude: $8.00 left');
+});
+
+test('a tiny lower limit stays a lower limit', () => {
+  const atLeast = (value, unit = 'USD') => formatMoney({ kind: 'estimated', value, unit, at_least: true }, unit);
+  assert.equal(atLeast(0.00002), '≥ $0.00002');
+  assert.equal(atLeast(0.000018), '≥ $0.000018');
+  assert.equal(atLeast(0.0000999999), '≥ $0.000099');
+  assert.equal(atLeast(0.000000001), '≥ $0.000000001');
+  assert.equal(atLeast(0.00005, 'EUR'), '≥ 0.00005 EUR');
+  assert.equal(formatMoney({ kind: 'estimated', value: 0.000018, unit: 'USD' }, 'USD'), 'less than $0.0001');
+});
+
+test('dates and provider names are in plain words', () => {
+  assert.equal(formatSince('2026-12-01'), 'December 1, 2026');
+  assert.equal(formatSince('2026-06-01T12:00:00+00:00'), 'June 1, 2026');
+  assert.equal(formatSince(null), null);
+  assert.equal(formatSince('soon'), null);
+  assert.equal(providerLabel('local_builtin'), 'Built into Harness');
 });
 
 test('money headline reads spent field and handles no_cost', () => {

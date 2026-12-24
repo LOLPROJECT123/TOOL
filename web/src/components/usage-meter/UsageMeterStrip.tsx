@@ -210,14 +210,15 @@ export function UsageMeterStrip({
           ) : (
             <span className="um-strip-muted">{fallbackLabel}</span>
           )}
-          {error && data && (
-            <span className="um-strip-stale" title={error}>
-              stale
-              <span className="um-sr-only"> — refresh failed</span>
-            </span>
-          )}
-          <span className="um-sr-only">. Open details.</span>
         </span>
+        {/* Outside the values, so it is never one of those dropped for room. */}
+        {error && data && (
+          <span className="um-strip-stale" title={error}>
+            stale
+            <span className="um-sr-only"> — refresh failed</span>
+          </span>
+        )}
+        <span className="um-sr-only">. Open details.</span>
       </button>
 
       {open && (

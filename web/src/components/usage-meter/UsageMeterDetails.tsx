@@ -15,6 +15,7 @@ import {
   formatMoneyPeriodHeadline,
   formatPercent,
   formatResetAt,
+  formatSince,
   formatSpeed,
   formatTokens,
   isKnown,
@@ -454,7 +455,7 @@ function HistoryTab({ fallbackCurrency }: { fallbackCurrency: string }) {
             return (
               <li key={`empty-${item.date}`} className="um-history-item um-history-empty">
                 <span className="um-mono">{item.date}</span>
-                <span className="um-meta">no calls</span>
+                <span className="um-meta">no paid calls</span>
               </li>
             );
           }
@@ -540,6 +541,7 @@ function MeterContent({
   }
 
   const currency = data.money.currency || 'USD';
+  const since = formatSince(data.money.all_time.since);
   const ctx = effectiveContext(data.context, selectedModel, selectedProvider);
   const ctxRing = ringPercent(ctx.percent);
   const remaining = remainingTokensValue(ctx.used, ctx.total);
@@ -657,7 +659,7 @@ function MeterContent({
                 label="All time"
                 period={data.money.all_time}
                 currency={currency}
-                subtitle={data.money.all_time.since ? `Since ${data.money.all_time.since}` : undefined}
+                subtitle={since ? `Since ${since}` : undefined}
               />
             </div>
           </section>
@@ -718,7 +720,10 @@ function MeterContent({
                       {known && isKnown(plan.resets_at) && (
                         <div className="um-detail-line">
                           <span>Resets</span>
-                          <span>{formatResetAt(plan.resets_at)}</span>
+                          <span className="um-row-right">
+                            <span>{formatResetAt(plan.resets_at)}</span>
+                            <KindBadge kind={plan.resets_at.kind} />
+                          </span>
                         </div>
                       )}
                       <MetaLine value={plan.used} />
@@ -747,6 +752,12 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
   const popoverRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const headingId = useId();
+  // A new function on every render of the caller, so it is not a dependency
+  // below: that would move the focus again each time the numbers reload.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (mode !== 'popover') return;
@@ -757,7 +768,7 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     const onPointerDown = (event: PointerEvent) => {
@@ -766,7 +777,7 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
       if (popoverRef.current?.contains(target)) return;
       // Ignore presses on the toggle button so its click handler closes cleanly instead of re-opening.
       if (triggerRef?.current?.contains(target)) return;
-      onClose();
+      onCloseRef.current();
     };
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('pointerdown', onPointerDown);
@@ -775,7 +786,7 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
       document.removeEventListener('pointerdown', onPointerDown);
       triggerEl?.focus();
     };
-  }, [mode, onClose, triggerRef]);
+  }, [mode, triggerRef]);
 
   if (mode === 'sheet') {
     return (

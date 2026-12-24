@@ -135,9 +135,23 @@ export function formatCurrencyAmount(amount: number, currency = 'USD'): string {
   return `${formatted} ${code}`;
 }
 
+/**
+ * A lower limit too small for four decimals: more digits, rounded down, so the
+ * figure shown is never above the real one.
+ */
+function tinyLowerLimit(amount: number, currency: string): string {
+  // The gateway rounds to nine decimals; two digits of the amount are shown.
+  const decimals = Math.min(12, 1 - Math.floor(Math.log10(amount)));
+  const scale = 10 ** decimals;
+  const digits = (Math.floor(amount * scale * (1 + 1e-12)) / scale).toFixed(decimals).replace(/0+$/, '');
+  const code = currency.trim().toUpperCase();
+  return code === 'USD' ? `≥ $${digits}` : `≥ ${digits} ${code}`;
+}
+
 export function formatMoney(value: MeterValue | null | undefined, currency = 'USD'): string {
   if (!isKnown(value)) return 'Unknown';
   const code = (value.unit && value.unit.length === 3 ? value.unit : currency) || 'USD';
+  if (value.at_least && value.value >= 1e-12 && value.value < 0.0001) return tinyLowerLimit(value.value, code);
   const formatted = formatCurrencyAmount(value.value, code);
   if (formatted.startsWith('less than ')) {
     return formatted;
@@ -186,6 +200,16 @@ export function formatMeasuredAt(iso?: string | null, now?: Date): string {
   });
 }
 
+/** "June 1, 2026" from a timestamp or a plain date; null if it is neither. */
+export function formatSince(iso?: string | null): string | null {
+  if (!iso) return null;
+  // A plain date is a day on this computer, not midnight UTC.
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  const parsed = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])) : new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+}
+
 export function formatResetAt(value: MeterValue | null | undefined): string {
   if (!isKnown(value)) return 'Unknown';
   const ms = value.unit === 'unix_seconds' ? value.value * 1000 : value.value;
@@ -218,6 +242,7 @@ export function providerLabel(provider: string): string {
     xai: 'xAI',
     mistral: 'Mistral',
     deepseek: 'DeepSeek',
+    local_builtin: 'Built into Harness',
   };
   return map[clean.toLowerCase()] ?? clean.charAt(0).toUpperCase() + clean.slice(1);
 }
@@ -236,10 +261,13 @@ export function balanceCurrency(entry: BalanceEntry, fallback = 'USD'): string {
   return 'USD';
 }
 
+/**
+ * What is left: what remains, or what the provider reported. The amount the
+ * owner typed is never it, so without either of those it is unknown.
+ */
 export function balanceDisplayValue(entry: BalanceEntry): MeterValue {
   if (isKnown(entry.remaining)) return entry.remaining;
   if (isKnown(entry.reported)) return entry.reported;
-  if (entry.entered && isKnown(entry.entered.amount)) return entry.entered.amount;
   return unknownValue(balanceCurrency(entry));
 }
 
@@ -249,7 +277,7 @@ export type HistoryDisplayItem =
 
 /**
  * Expands a history response across every calendar date from `from` through `to`
- * (newest first) so days without paid calls appear explicitly as "no calls".
+ * (newest first) so days without paid calls appear explicitly as "no paid calls".
  */
 export function buildHistoryDays(history: UsageHistoryResponse): HistoryDisplayItem[] {
   const byDate = new Map<string, UsageHistoryRow[]>();
