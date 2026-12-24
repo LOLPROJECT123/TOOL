@@ -74,7 +74,8 @@ fn short(name: &str) -> String {
 const ANSWERED_WITHOUT_ROW: &str = "no price row for the answering name: ";
 
 /// The latest name that answered a call, of `provider` or of one run, and
-/// still has no price row of its own.
+/// still has no price row of its own. Empty: there is such an answer, but no
+/// name was kept for it.
 fn name_without_a_row(conn: &Connection, provider: Option<&str>, run_id: Option<&str>) -> Option<String> {
     let mut stmt = conn
         .prepare(
@@ -84,20 +85,27 @@ fn name_without_a_row(conn: &Connection, provider: Option<&str>, run_id: Option<
     let rows = stmt
         .query_map(params![provider, run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
         .ok()?;
+    let mut unnamed = None;
     for (provider, source) in rows.flatten() {
         let Some((_, rest)) = source.as_deref().and_then(|s| s.split_once(ANSWERED_WITHOUT_ROW)) else { continue };
-        let name = rest.strip_suffix("; may not be billed").unwrap_or(rest);
+        // What may follow the name; a kept name has no ';'.
+        let name = rest.split(';').next().unwrap_or_default();
+        if name.is_empty() {
+            unnamed = Some(String::new());
+            continue;
+        }
         let own = matches!(prices::lookup(conn, &provider, name, Utc::now()), Ok(Ok(row)) if names_model(name, &row.model_pattern));
         if !own {
             return Some(name.to_string());
         }
     }
-    None
+    unnamed
 }
 
 /// What fills a limit faster than expected, and what to do about it.
 fn way_out(no_row: &Option<String>) -> String {
     match no_row {
+        Some(name) if name.is_empty() => " Some answers came from a model with no price row of its own, so what was reserved for them stays counted. To price later calls, add a price row for the model name your provider reports: PUT /api/spend/prices with match_kind \"exact\".".into(),
         Some(name) => format!(
             " Some answers came from '{0}', which has no price row of its own, so what was reserved for them stays counted. To price later calls, add a row for that name: PUT /api/spend/prices with model_pattern '{0}' and match_kind \"exact\".",
             short(name)
@@ -513,6 +521,7 @@ pub(crate) fn reserve_ask(
         price,
         done: false.into(),
         state: std::sync::atomic::AtomicU8::new(UNUSED),
+        keeps_names: true,
     })
 }
 
@@ -528,11 +537,6 @@ enum Answer {
     Unreadable,
 }
 
-/// A price source that also says which name answered without a row.
-fn without_row(source: &str, metrics: &GenerationMetrics) -> String {
-    let name: String = metrics.model_answered.as_deref().unwrap_or_default().trim().chars().take(200).collect();
-    format!("{source}; {ANSWERED_WITHOUT_ROW}{name}")
-}
 
 const UNUSED: u8 = 0;
 const CLAIMED: u8 = 1;
@@ -565,6 +569,8 @@ pub struct Permit {
     /// before the request goes out). Dropped before SENT: released, nothing
     /// was sent. After SENT the reservation stays.
     state: std::sync::atomic::AtomicU8,
+    /// False: nothing an answer names is kept (`without_answer_names`).
+    keeps_names: bool,
 }
 
 impl std::fmt::Debug for Permit {
@@ -592,6 +598,22 @@ impl Permit {
             );
         }
         self.check_request(req)
+    }
+
+    /// For a call of which nothing the answer says may be kept (a Temporary
+    /// chat): the model name that answered is not written anywhere. Cost and
+    /// state are recorded as for any call.
+    pub fn without_answer_names(mut self) -> Self {
+        self.keeps_names = false;
+        self
+    }
+
+    /// A price source that also says which name answered without a row. The
+    /// name is cleaned as a stored model name is, or left out.
+    fn without_row(&self, source: &str, metrics: &GenerationMetrics) -> String {
+        let answered = metrics.model_answered.as_deref().filter(|_| self.keeps_names);
+        let name = answered.and_then(crate::trace_log::clean_model).filter(|n| !n.contains(';')).unwrap_or_default();
+        format!("{source}; {ANSWERED_WITHOUT_ROW}{name}")
     }
 
     pub(crate) fn mark_sent(&self) {
@@ -788,12 +810,12 @@ impl Permit {
                         // Another model answered and has no row of its own.
                         "price_row_other_model_unconfirmed".into()
                     };
-                    source = Some(if own { p.source } else { without_row(&p.source, metrics) });
+                    source = Some(if own { p.source } else { self.without_row(&p.source, metrics) });
                     c
                 }
                 (found @ (Answer::Unknown | Answer::Unreadable), Some(p)) => {
                     if matches!(found, Answer::Unknown) {
-                        source = Some(without_row(&p.source, metrics));
+                        source = Some(self.without_row(&p.source, metrics));
                     }
                     // No row says what this cost: what was held stays held,
                     // unconfirmed, and it is never counted as less.
@@ -868,6 +890,7 @@ impl Permit {
             price: None,
             done: true.into(),
             state: std::sync::atomic::AtomicU8::new(UNUSED),
+            keeps_names: true,
         }
     }
 }

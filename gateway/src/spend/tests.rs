@@ -1494,3 +1494,59 @@ fn an_unreadable_ledger_gives_no_count_of_uncertain_prices() {
     assert_eq!(row.get("price_uncertain_calls"), Some(&serde_json::Value::Null), "{row}");
     assert_eq!(row["state"], "refusing");
 }
+
+/// Every column of every ledger row, as one text.
+fn ledger_text(db: &Database) -> String {
+    db.with_conn(|c| {
+        let mut all = c.prepare("SELECT * FROM spend_ledger")?;
+        let columns = all.column_count();
+        let mut rows = all.query([])?;
+        let mut text = String::new();
+        while let Some(row) = rows.next()? {
+            for i in 0..columns {
+                text.push_str(&format!("{:?}|", row.get::<_, rusqlite::types::Value>(i)?));
+            }
+        }
+        Ok(text)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_permit_without_names_leaves_none_in_the_ledger() {
+    let (_d, db) = db();
+    prefix_rows(&db, &[("acme", 1.0), ("acme-2", 100.0)]);
+    prices::upsert(&db, price("openai_compat", "asked", 0.0, 100.0)).unwrap();
+    let quiet = |model: &str| {
+        let run = Run::start("owner", limits(50.0, 8));
+        let permit = reserve_ask(&db, &run, &ask("openai_compat", model, 1_000), cap(50.0)).unwrap().without_answer_names();
+        permit.mark_sent();
+        permit
+    };
+    // No row at all, a dearer row that is not its own, declined, no usage.
+    quiet("asked").settle(&mut answered("seen-a", 10));
+    quiet("acme").settle(&mut answered("acme-2.1-seen", 10));
+    quiet("asked").settle_declined(&mut answered("seen-c", 10));
+    quiet("asked").settle(&mut GenerationMetrics { usage_reported: false, ..answered("seen-d", 10) });
+    let text = ledger_text(&db);
+    assert!(!text.contains("seen"), "{text}");
+
+    // The messages still say what helps, without a name.
+    let run = Run::start("owner", limits(50.0, 8));
+    let text = reserve_ask(&db, &run, &ask("openai_compat", "asked", 1_000), cap(0.01)).unwrap_err().to_string();
+    assert!(text.contains("add a price row for the model name your provider reports") && !text.contains("seen"), "{text}");
+}
+
+#[test]
+fn a_stored_name_is_cleaned_first() {
+    let (_d, db) = db();
+    prices::upsert(&db, price("openai", "m-asked", 0.0, 100.0)).unwrap();
+    let long = "l".repeat(10_000);
+    for name in ["hostile\nname", "hostile <b>name</b>", "hostile; may not be billed", long.as_str()] {
+        sent(&db, "openai", "m-asked", None).settle(&mut answered(name, 10));
+    }
+    let text = ledger_text(&db);
+    assert!(!text.contains("hostile") && !text.contains("llllllllll"), "{text}");
+    let note = openai_budget(&db)["note"].as_str().unwrap().to_string();
+    assert!(note.contains("the model name your provider reports") && !note.contains("hostile"), "{note}");
+}

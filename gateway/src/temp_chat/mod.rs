@@ -258,7 +258,7 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
         .map_err(|e| refuse(StatusCode::CONFLICT, "model_integrity", e))?;
     let limits = crate::spend::RunLimits::from_env().map_err(spend_refusal)?;
     let run = crate::spend::Run::start(principal, limits);
-    let permit = crate::spend::reserve(&state.db, &run, &gen).map_err(spend_refusal)?;
+    let permit = crate::spend::reserve(&state.db, &run, &gen).map_err(spend_refusal)?.without_answer_names();
     state
         .db
         .record_audit(
