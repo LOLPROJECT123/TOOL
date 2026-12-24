@@ -61,9 +61,10 @@ function normalizeMeterValue(raw: unknown, fallbackUnit: string): MeterValue {
   return unknownValue(unit);
 }
 
-/** How many calls have no confirmed cost. Anything but a whole count is left out. */
-function unconfirmedCalls(raw: unknown): { unconfirmed_calls?: number } {
-  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? { unconfirmed_calls: raw } : {};
+/** How many calls have no confirmed cost; `null` when the gateway does not know. */
+function unconfirmedCalls(raw: unknown): { unconfirmed_calls?: number | null } {
+  const whole = typeof raw === 'number' && Number.isInteger(raw) && raw >= 0;
+  return whole || raw === null ? { unconfirmed_calls: raw as number | null } : {};
 }
 
 function normalizeMoneyProviderLine(raw: unknown, currency: string): MoneyProviderLine | null {
@@ -368,7 +369,7 @@ export function formatMoney(value: MeterValue | null | undefined, currency = 'US
  * An unknown amount still shows when calls are counted as unconfirmed.
  */
 export function unconfirmedText(
-  item: { unconfirmed?: MeterValue; unconfirmed_calls?: number },
+  item: { unconfirmed?: MeterValue; unconfirmed_calls?: number | null },
   currency: string,
 ): string | null {
   if (isKnown(item.unconfirmed)) {
@@ -376,6 +377,35 @@ export function unconfirmedText(
   }
   const calls = item.unconfirmed_calls ?? 0;
   return calls > 0 ? `unknown (${calls} ${calls === 1 ? 'call' : 'calls'})` : null;
+}
+
+/**
+ * The popover's height limit, so that its Close button stays on the page:
+ * `above` is how far the strip's top is from the page's top. Null keeps the
+ * limit from the style sheet.
+ */
+export function popoverMaxHeight(above: number): string | null {
+  // The gap under the popover and the same again at the top; never so low that
+  // the heading and its button no longer fit.
+  return above > 0 ? `min(36rem, 70dvh, ${Math.max(96, Math.floor(above - 16))}px)` : null;
+}
+
+/**
+ * Whether the focus may be moved after a save ends: only when nothing else has
+ * it, so typing elsewhere is never interrupted.
+ */
+export function mayMoveFocus<T>(active: T | null, body: T, pressed: T | null): boolean {
+  return active === null || active === body || (pressed !== null && active === pressed);
+}
+
+/**
+ * The warning on a balance card: the gateway's own words when it sends them,
+ * so that it is said once.
+ */
+export function balanceWarning(entry: BalanceEntry): { warning: string | null; note: string | null } {
+  const note = entry.note?.trim() ? entry.note : null;
+  if (!entry.used_more_than_entered) return { warning: null, note };
+  return { warning: note ?? 'Recorded spend is higher than the balance you entered.', note: null };
 }
 
 export interface BalanceWriteHandlers {

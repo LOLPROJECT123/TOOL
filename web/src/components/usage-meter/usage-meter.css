@@ -27,8 +27,36 @@
    strip: the details hang beside it, and must not vanish while open, as when
    the keyboard comes up for a balance. */
 .m-root[data-tiny] .um-strip,
-.m-root .m-home-dock[data-short]:has(> .m-problem) .um-strip {
+.m-root .m-home-dock[data-short]:has(> .m-problem) .um-strip,
+.m-root .m-home-dock[data-short] .um-anchor:has(> .um-warn-note) > .um-strip,
+/* Looking for models failed: that message has the room. */
+.m-root .m-main:has(> .m-problem) .um-strip {
   display: none;
+}
+
+/* The notice about a failed save never pushes the message box off the page: it
+   shrinks and scrolls, and its button comes first, so that it is whole. */
+.um-anchor:has(> .um-warn-note) {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+.um-anchor > .um-warn-note {
+  flex: 0 1 auto;
+  min-height: 4rem;
+  max-height: 40dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* With little height the chat makes all the room it can, as for a message. */
+.m-root .m-main:has(.m-home-dock[data-short] .um-anchor > .um-warn-note) > .m-scroll {
+  min-height: 0;
+}
+
+.um-anchor > .um-warn-note > .um-btn {
+  order: -1;
+  flex: none;
 }
 
 /* With little height the chat, not the message box, makes room for the strip,

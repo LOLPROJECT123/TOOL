@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { Icon } from '../../mobile/shell/icons';
 import { ICONS } from '../../mobile/shell/iconPaths';
@@ -30,6 +30,9 @@ import {
   validateBalanceInput,
   balanceFailure,
   settleBalanceWrite,
+  mayMoveFocus,
+  balanceWarning,
+  popoverMaxHeight,
   type BalanceFailure,
 } from './format';
 import type {
@@ -197,7 +200,8 @@ function BalanceEditor({
   useEffect(() => {
     if (busy || !retryFocusRef.current) return;
     retryFocusRef.current = false;
-    (confirmingClear ? confirmClearBtnRef : saveBtnRef).current?.focus();
+    const button = (confirmingClear ? confirmClearBtnRef : saveBtnRef).current;
+    if (mayMoveFocus<Element>(document.activeElement, document.body, button)) button?.focus();
   }, [busy, confirmingClear]);
 
   useEffect(() => {
@@ -214,7 +218,9 @@ function BalanceEditor({
       amountInputRef.current?.focus();
     } else if (shouldRestoreFocusRef.current) {
       shouldRestoreFocusRef.current = false;
-      openerBtnRef.current?.focus();
+      // The button that was pressed is gone with the form, so only an idle
+      // page takes the focus back.
+      if (mayMoveFocus<Element>(document.activeElement, document.body, null)) openerBtnRef.current?.focus();
     }
   }, [editing, confirmingClear]);
 
@@ -436,6 +442,7 @@ function BalanceRow({
   const entryCurrency = balanceCurrency(entry, ledgerCurrency);
   const main = balanceDisplayValue(entry);
   const enteredAmount = entry.entered && isKnown(entry.entered.amount) ? entry.entered.amount.value : undefined;
+  const { warning, note } = balanceWarning(entry);
 
   return (
     <div className="um-row-card">
@@ -467,12 +474,12 @@ function BalanceRow({
       {!isKnown(entry.remaining) && !isKnown(entry.reported) && !entry.entered && (
         <p className="um-meta">Unknown — add your balance to track what is left.</p>
       )}
-      {entry.used_more_than_entered && (
+      {warning && (
         <p className="um-warn-note" role="status">
-          Recorded spend is higher than the balance you entered.
+          {warning}
         </p>
       )}
-      {entry.note && <p className="um-meta">{entry.note}</p>}
+      {note && <p className="um-meta">{note}</p>}
       <MetaLine value={main} />
       <BalanceEditor
         provider={entry.provider}
@@ -912,6 +919,20 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
   const onCloseRef = useRef(onClose);
   useEffect(() => {
     onCloseRef.current = onClose;
+  });
+
+  // The popover hangs above the strip and may be no taller than the room there.
+  useLayoutEffect(() => {
+    if (mode !== 'popover') return;
+    const fit = () => {
+      const popover = popoverRef.current;
+      const anchor = popover?.parentElement;
+      if (!popover || !anchor) return;
+      popover.style.maxHeight = popoverMaxHeight(anchor.getBoundingClientRect().top) ?? '';
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
   });
 
   useEffect(() => {

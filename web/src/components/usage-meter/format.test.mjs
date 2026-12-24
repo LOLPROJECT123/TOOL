@@ -29,6 +29,9 @@ import {
   balanceFailure,
   settleBalanceWrite,
   unconfirmedText,
+  balanceWarning,
+  mayMoveFocus,
+  popoverMaxHeight,
 } from './format.ts';
 
 /** Matches the exact JSON shape returned by gateway/src/usage_meter/routes.rs. */
@@ -639,8 +642,12 @@ test('a complete, valid meter answer passes through unchanged', () => {
   assert.deepEqual(parseUsageMeterResponse(completeAnswer()), completeAnswer());
 });
 
-test('a count of unconfirmed calls is kept only when it is a whole number', () => {
-  for (const bad of [-1, 1.5, '3', null]) {
+test('a count of unconfirmed calls is kept when it is a whole number or null', () => {
+  const unknownCount = completeAnswer();
+  unknownCount.money.chat.unconfirmed_calls = null;
+  unknownCount.money.chat.providers[0].unconfirmed_calls = null;
+  assert.deepEqual(parseUsageMeterResponse(unknownCount).money.chat, unknownCount.money.chat);
+  for (const bad of [-1, 1.5, '3']) {
     const answer = completeAnswer();
     answer.money.chat.unconfirmed_calls = bad;
     assert.equal('unconfirmed_calls' in parseUsageMeterResponse(answer).money.chat, false, String(bad));
@@ -673,6 +680,34 @@ test('an unknown unconfirmed amount with a count says how many calls', () => {
   const known = { kind: 'exact', value: 0.5, unit: 'USD' };
   assert.equal(unconfirmedText({ unconfirmed: known, unconfirmed_calls: 3 }, 'USD'), '$0.50');
   assert.equal(unconfirmedText({ unconfirmed: { ...known, value: 0 } }, 'USD'), null);
+});
+
+test('the focus moves after a save only when nothing else has it', () => {
+  const body = {};
+  const pressed = {};
+  const otherField = {};
+  assert.equal(mayMoveFocus(body, body, pressed), true);
+  assert.equal(mayMoveFocus(null, body, pressed), true);
+  assert.equal(mayMoveFocus(pressed, body, pressed), true);
+  assert.equal(mayMoveFocus(otherField, body, pressed), false);
+  assert.equal(mayMoveFocus(otherField, body, null), false);
+});
+
+test('the popover is no taller than the room above the strip', () => {
+  assert.equal(popoverMaxHeight(324.5), 'min(36rem, 70dvh, 308px)');
+  assert.equal(popoverMaxHeight(60), 'min(36rem, 70dvh, 96px)');
+  assert.equal(popoverMaxHeight(0), null);
+});
+
+test('a card says once that more was used than was entered', () => {
+  const note = 'More was used than the balance you entered. Enter the current balance.';
+  assert.deepEqual(balanceWarning(balanceRow({ used_more_than_entered: true, note })), { warning: note, note: null });
+  assert.deepEqual(balanceWarning(balanceRow({ used_more_than_entered: true })), {
+    warning: 'Recorded spend is higher than the balance you entered.',
+    note: null,
+  });
+  assert.deepEqual(balanceWarning(balanceRow({ note: 'Other.' })), { warning: null, note: 'Other.' });
+  assert.deepEqual(balanceWarning(balanceRow()), { warning: null, note: null });
 });
 
 async function settle(write, open) {
