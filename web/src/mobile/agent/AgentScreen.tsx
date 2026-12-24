@@ -94,6 +94,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   const [prevItemId, setPrevItemId] = useState<string | null>(itemId);
   const [dismissedItemId, setDismissedItemId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const [confirmStop, setConfirmStop] = useState<BgJob | null>(null);
   const [stopState, setStopState] = useState<{ busy: boolean; error: string | null }>({
@@ -103,6 +104,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
 
   const mountedRef = useRef(true);
   const stopSeqRef = useRef(0);
+  const stopBusyRef = useRef(false);
   const inboxSeqRef = useRef(0);
   const tasksSeqRef = useRef(0);
   const lifecyclesSeqRef = useRef(0);
@@ -272,18 +274,29 @@ export default function AgentScreen({ itemId }: ScreenProps) {
   }
   const activeDetail = detail ?? recentDetail;
 
+  const openStopSheet = (job: BgJob) => {
+    stopSeqRef.current += 1;
+    stopBusyRef.current = false;
+    setStopState({ busy: false, error: null });
+    setActionError(null);
+    setConfirmStop(job);
+  };
+
   const closeStopSheet = () => {
     stopSeqRef.current += 1;
+    stopBusyRef.current = false;
     setStopState({ busy: false, error: null });
     setConfirmStop(null);
   };
 
   const performStopBg = async () => {
-    if (!confirmStop) return;
+    if (!confirmStop || stopBusyRef.current) return;
     const targetId = confirmStop.id;
     const seq = stopSeqRef.current + 1;
     stopSeqRef.current = seq;
+    stopBusyRef.current = true;
     setStopState({ busy: true, error: null });
+    setActionError(null);
     try {
       const raw = await getJson<unknown>(
         '/api/sandbox/bg/stop',
@@ -291,10 +304,13 @@ export default function AgentScreen({ itemId }: ScreenProps) {
         postJson({ id: targetId }),
       );
       const { command } = normalizeStopBgResult(raw);
-      if (!mountedRef.current || !isRequestCurrent(stopSeqRef.current, seq)) return;
-      setStopState({ busy: false, error: null });
-      setConfirmStop(null);
-      setDetail(null);
+      if (!mountedRef.current) return;
+      if (isRequestCurrent(stopSeqRef.current, seq)) {
+        stopBusyRef.current = false;
+        setStopState({ busy: false, error: null });
+        setConfirmStop(null);
+        setDetail(null);
+      }
       setNotice(describeStopBgOutcome(command));
       bgJobsSeqRef.current += 1;
       setBgJobs((prev) => {
@@ -309,11 +325,18 @@ export default function AgentScreen({ itemId }: ScreenProps) {
       });
       void loadBgJobs();
     } catch (err) {
-      if (!mountedRef.current || !isRequestCurrent(stopSeqRef.current, seq)) return;
-      setStopState({
-        busy: false,
-        error: messageOf(err, 'Could not stop the command.'),
-      });
+      if (!mountedRef.current) return;
+      const msg = messageOf(err, 'Could not stop the command.');
+      if (isRequestCurrent(stopSeqRef.current, seq)) {
+        stopBusyRef.current = false;
+        setStopState({ busy: false, error: msg });
+      } else {
+        setActionError(msg);
+      }
+    } finally {
+      if (stopSeqRef.current === seq) {
+        stopBusyRef.current = false;
+      }
     }
   };
 
@@ -353,6 +376,17 @@ export default function AgentScreen({ itemId }: ScreenProps) {
         <span>Agents can&apos;t be started from the phone yet.</span>
         {lastReadAt && <span>Last read {formatTimestamp(lastReadAt)}</span>}
       </div>
+
+      {actionError && (
+        <div className="m-agent-note">
+          <span className="m-problem" role="alert">
+            {actionError}
+          </span>{' '}
+          <button type="button" className="m-text-button" onClick={() => setActionError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div className="m-agent-note">
@@ -543,10 +577,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
                               type="button"
                               className="m-agent-danger-btn"
                               aria-label={`Stop ${formatCommand(job.argv)}`}
-                              onClick={() => {
-                                setStopState({ busy: false, error: null });
-                                setConfirmStop(job);
-                              }}
+                              onClick={() => openStopSheet(job)}
                             >
                               Stop
                             </button>
@@ -802,10 +833,7 @@ export default function AgentScreen({ itemId }: ScreenProps) {
                     <button
                       type="button"
                       className="m-agent-danger-btn"
-                      onClick={() => {
-                        setStopState({ busy: false, error: null });
-                        setConfirmStop(activeDetail.job);
-                      }}
+                      onClick={() => openStopSheet(activeDetail.job)}
                     >
                       Stop command
                     </button>

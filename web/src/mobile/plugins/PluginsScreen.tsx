@@ -79,7 +79,8 @@ export default function PluginsScreen() {
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({});
+  const busyKeysRef = useRef<Set<string>>(new Set());
 
   const [earlierRejectedIds, setEarlierRejectedIds] = useState<Record<string, boolean>>({});
 
@@ -100,6 +101,7 @@ export default function PluginsScreen() {
   const detailSeqRef = useRef(0);
   const lockSeqRef = useRef(0);
   const importSeqRef = useRef(0);
+  const importBusyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -280,8 +282,17 @@ export default function PluginsScreen() {
     else void loadTools();
   };
 
-  const reportError = (msg: string, targetVersionId: string | null, packName: string) => {
-    if (targetVersionId !== null && openVersionRef.current === targetVersionId) {
+  const reportError = (
+    msg: string,
+    targetVersionId: string | null,
+    targetDetailSeq: number | null,
+    packName: string,
+  ) => {
+    if (
+      targetVersionId !== null &&
+      targetDetailSeq !== null &&
+      isCurrentDetailRequest(targetDetailSeq, detailSeqRef.current, targetVersionId, openVersionRef.current)
+    ) {
       setDetailError(msg);
     } else {
       setActionError(`${packName}: ${msg}`);
@@ -290,9 +301,15 @@ export default function PluginsScreen() {
 
   const runActivate = async (name: string, versionId: string, versionNo: number | null, fromDetail: boolean) => {
     const targetVersionId = fromDetail ? versionId : null;
+    const detailSeq = fromDetail ? detailSeqRef.current : null;
     const key = `activate:${name}:${versionId}`;
-    setBusyKey(key);
-    if (fromDetail && openVersionRef.current === versionId) {
+    if (busyKeysRef.current.has(key)) return;
+    busyKeysRef.current.add(key);
+    setBusyKeys((prev) => ({ ...prev, [key]: true }));
+    if (
+      detailSeq !== null &&
+      isCurrentDetailRequest(detailSeq, detailSeqRef.current, versionId, openVersionRef.current)
+    ) {
       setDetailError(null);
       setDetailNotice(null);
     } else {
@@ -308,30 +325,50 @@ export default function PluginsScreen() {
       if (!mountedRef.current) return;
       const label = versionNo !== null ? `version ${versionNo}` : 'the selected version';
       const msg = `Now using ${label} of "${name}". You still need to switch it on in each chat where you want it.`;
-      if (fromDetail && openVersionRef.current === versionId) {
+      const stillCurrentDetail =
+        detailSeq !== null &&
+        isCurrentDetailRequest(detailSeq, detailSeqRef.current, versionId, openVersionRef.current);
+      if (stillCurrentDetail) {
         setDetailNotice(msg);
       } else {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (mountedRef.current && openVersionRef.current === versionId) {
+      if (
+        mountedRef.current &&
+        detailSeq !== null &&
+        isCurrentDetailRequest(detailSeq, detailSeqRef.current, versionId, openVersionRef.current)
+      ) {
         await openVersionDetail(versionId, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, 'Could not use this skill pack version.'), targetVersionId, name);
+      reportError(messageOf(e, 'Could not use this skill pack version.'), targetVersionId, detailSeq, name);
     } finally {
+      busyKeysRef.current.delete(key);
       if (mountedRef.current) {
-        setBusyKey((cur) => (cur === key ? null : cur));
+        setBusyKeys((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
       }
     }
   };
 
   const runDisable = async (name: string, fromDetail: boolean) => {
     const requestedVersionId = fromDetail ? openVersionRef.current : null;
+    const detailSeq = fromDetail ? detailSeqRef.current : null;
     const key = `disable:${name}`;
-    setBusyKey(key);
-    if (fromDetail && requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
+    if (busyKeysRef.current.has(key)) return;
+    busyKeysRef.current.add(key);
+    setBusyKeys((prev) => ({ ...prev, [key]: true }));
+    if (
+      requestedVersionId !== null &&
+      detailSeq !== null &&
+      isCurrentDetailRequest(detailSeq, detailSeqRef.current, requestedVersionId, openVersionRef.current)
+    ) {
       setDetailError(null);
       setDetailNotice(null);
     } else {
@@ -346,21 +383,36 @@ export default function PluginsScreen() {
       );
       if (!mountedRef.current) return;
       const msg = `Disabled "${name}" in every chat.`;
-      if (requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
+      const stillCurrentDetail =
+        requestedVersionId !== null &&
+        detailSeq !== null &&
+        isCurrentDetailRequest(detailSeq, detailSeqRef.current, requestedVersionId, openVersionRef.current);
+      if (stillCurrentDetail) {
         setDetailNotice(msg);
       } else {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (mountedRef.current && requestedVersionId !== null && openVersionRef.current === requestedVersionId) {
+      if (
+        mountedRef.current &&
+        requestedVersionId !== null &&
+        detailSeq !== null &&
+        isCurrentDetailRequest(detailSeq, detailSeqRef.current, requestedVersionId, openVersionRef.current)
+      ) {
         await openVersionDetail(requestedVersionId, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, 'Could not disable skill pack.'), requestedVersionId, name);
+      reportError(messageOf(e, 'Could not disable skill pack.'), requestedVersionId, detailSeq, name);
     } finally {
+      busyKeysRef.current.delete(key);
       if (mountedRef.current) {
-        setBusyKey((cur) => (cur === key ? null : cur));
+        setBusyKeys((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
       }
     }
   };
@@ -368,8 +420,11 @@ export default function PluginsScreen() {
   const runDecide = async (version: SkillVersionDetail, decision: 'approve' | 'reject') => {
     // Guard against stale sheet state.
     if (openVersionRef.current !== version.id) return;
+    const detailSeq = detailSeqRef.current;
     const key = `decide:${version.id}`;
-    setBusyKey(key);
+    if (busyKeysRef.current.has(key)) return;
+    busyKeysRef.current.add(key);
+    setBusyKeys((prev) => ({ ...prev, [key]: true }));
     setDetailError(null);
     setDetailNotice(null);
     try {
@@ -387,21 +442,30 @@ export default function PluginsScreen() {
         decision === 'approve'
           ? `Approved "${version.name}". You can choose to use this version now.`
           : `Rejected "${version.name}".`;
-      if (openVersionRef.current === version.id) {
+      if (isCurrentDetailRequest(detailSeq, detailSeqRef.current, version.id, openVersionRef.current)) {
         setDetailNotice(msg);
       } else {
         setActionNotice(msg);
       }
       await loadSkills();
-      if (mountedRef.current && openVersionRef.current === version.id) {
+      if (
+        mountedRef.current &&
+        isCurrentDetailRequest(detailSeq, detailSeqRef.current, version.id, openVersionRef.current)
+      ) {
         await openVersionDetail(version.id, { preserveNotice: true });
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      reportError(messageOf(e, `Could not ${decision} skill pack.`), version.id, version.name);
+      reportError(messageOf(e, `Could not ${decision} skill pack.`), version.id, detailSeq, version.name);
     } finally {
+      busyKeysRef.current.delete(key);
       if (mountedRef.current) {
-        setBusyKey((cur) => (cur === key ? null : cur));
+        setBusyKeys((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
       }
     }
   };
@@ -423,10 +487,22 @@ export default function PluginsScreen() {
     setLockOpen(false);
   };
 
+  const openImport = () => {
+    importSeqRef.current += 1;
+    importOpenRef.current = true;
+    importBusyRef.current = false;
+    setImportBusy(false);
+    setImportError(null);
+    setImportForm((prev) => ({ ...prev, own_work: false }));
+    setImportOpen(true);
+  };
+
   const closeImport = () => {
     importSeqRef.current += 1;
     importOpenRef.current = false;
+    importBusyRef.current = false;
     setImportBusy(false);
+    setImportForm((prev) => ({ ...prev, own_work: false }));
     setImportOpen(false);
   };
 
@@ -497,7 +573,7 @@ export default function PluginsScreen() {
 
   const submitImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (importBusy) return;
+    if (importBusyRef.current) return;
     setImportError(null);
     const validated = validateImportForm(importForm);
     if (!validated.ok) {
@@ -505,6 +581,7 @@ export default function PluginsScreen() {
       return;
     }
     const seq = ++importSeqRef.current;
+    importBusyRef.current = true;
     setImportBusy(true);
     try {
       const raw = await getJson<unknown>(
@@ -517,6 +594,8 @@ export default function PluginsScreen() {
       if (!parsed.ok) {
         if (importOpenRef.current && importSeqRef.current === seq) {
           setImportError(parsed.error);
+        } else {
+          setActionError(parsed.error);
         }
         return;
       }
@@ -536,6 +615,8 @@ export default function PluginsScreen() {
       );
       await loadSkills();
       if (
+        isCurrentImportSheet &&
+        importSeqRef.current === seq &&
         mountedRef.current &&
         !importOpenRef.current &&
         !lockOpenRef.current &&
@@ -552,10 +633,15 @@ export default function PluginsScreen() {
         setActionError(msg);
       }
     } finally {
-      if (mountedRef.current && importOpenRef.current && importSeqRef.current === seq) {
-        // Clear own-work confirmation after every import attempt.
-        setImportForm((prev) => ({ ...prev, own_work: false }));
-        setImportBusy(false);
+      if (importSeqRef.current === seq) {
+        importBusyRef.current = false;
+        if (mountedRef.current) {
+          setImportBusy(false);
+          if (importOpenRef.current) {
+            // Clear own-work confirmation after every import attempt.
+            setImportForm((prev) => ({ ...prev, own_work: false }));
+          }
+        }
       }
     }
   };
@@ -619,17 +705,7 @@ export default function PluginsScreen() {
         <div className="pl-actions-row">
           {tab === 'skills' && (
             <>
-              <button
-                type="button"
-                className="m-pill m-strong"
-                onClick={() => {
-                  importSeqRef.current += 1;
-                  importOpenRef.current = true;
-                  setImportBusy(false);
-                  setImportError(null);
-                  setImportOpen(true);
-                }}
-              >
+              <button type="button" className="m-pill m-strong" onClick={openImport}>
                 <Icon path={ICONS.new} size={18} />
                 <span>Import pack</span>
               </button>
@@ -735,7 +811,7 @@ export default function PluginsScreen() {
                           type="button"
                           className="m-pill"
                           aria-label={`Disable ${pack.name} in every chat`}
-                          disabled={busyKey === `disable:${pack.name}`}
+                          disabled={Boolean(busyKeys[`disable:${pack.name}`])}
                           onClick={() => void runDisable(pack.name, false)}
                         >
                           Disable
@@ -745,7 +821,7 @@ export default function PluginsScreen() {
                           type="button"
                           className="m-pill m-strong"
                           aria-label={`${useLabel} of ${pack.name}`}
-                          disabled={busyKey === `activate:${pack.name}:${recommendedActivate.id}`}
+                          disabled={Boolean(busyKeys[`activate:${pack.name}:${recommendedActivate.id}`])}
                           onClick={() =>
                             void runActivate(
                               pack.name,
@@ -793,7 +869,7 @@ export default function PluginsScreen() {
                                     type="button"
                                     className="m-pill"
                                     aria-label={`Use ${verLabel} of ${pack.name}`}
-                                    disabled={busyKey === `activate:${pack.name}:${ver.id}`}
+                                    disabled={Boolean(busyKeys[`activate:${pack.name}:${ver.id}`])}
                                     onClick={() =>
                                       void runActivate(pack.name, ver.id, ver.version_no, false)
                                     }
@@ -1098,7 +1174,7 @@ export default function PluginsScreen() {
                             type="button"
                             className="m-pill m-strong"
                             aria-label={`Approve version ${formatNumber(detail.version_no)} of ${detail.name}`}
-                            disabled={busyKey === `decide:${detail.id}`}
+                            disabled={Boolean(busyKeys[`decide:${detail.id}`])}
                             onClick={() => void runDecide(detail, 'approve')}
                           >
                             Approve
@@ -1108,7 +1184,7 @@ export default function PluginsScreen() {
                           type="button"
                           className="m-pill"
                           aria-label={`Reject version ${formatNumber(detail.version_no)} of ${detail.name}`}
-                          disabled={busyKey === `decide:${detail.id}`}
+                          disabled={Boolean(busyKeys[`decide:${detail.id}`])}
                           onClick={() => void runDecide(detail, 'reject')}
                         >
                           Reject
@@ -1120,7 +1196,7 @@ export default function PluginsScreen() {
                         type="button"
                         className="m-pill m-strong"
                         aria-label={`Use version ${formatNumber(detail.version_no)} of ${detail.name}`}
-                        disabled={busyKey === `activate:${detail.name}:${detail.id}`}
+                        disabled={Boolean(busyKeys[`activate:${detail.name}:${detail.id}`])}
                         onClick={() =>
                           void runActivate(detail.name, detail.id, detail.version_no, true)
                         }
@@ -1135,7 +1211,7 @@ export default function PluginsScreen() {
                         type="button"
                         className="m-pill"
                         aria-label={`Disable ${detail.name} in every chat`}
-                        disabled={busyKey === `disable:${detail.name}`}
+                        disabled={Boolean(busyKeys[`disable:${detail.name}`])}
                         onClick={() => void runDisable(detail.name, true)}
                       >
                         Disable

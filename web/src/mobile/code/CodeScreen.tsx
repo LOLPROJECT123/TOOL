@@ -94,11 +94,13 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const [creating, setCreating] = useState(false);
   const createGenRef = useRef(0);
   const createOpenRef = useRef(false);
+  const creatingRef = useRef(false);
 
   const [deleteTarget, setDeleteTarget] = useState<WorktreeInfo | null>(null);
   const [forceDelete, setForceDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
+  const deletingIdsRef = useRef<Set<string>>(new Set());
   const deleteGenRef = useRef(0);
   const deleteTargetIdRef = useRef<string | null>(null);
 
@@ -250,21 +252,23 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   }, []);
 
   const copyDiff = useCallback(async (text: string) => {
+    const gen = diffGenRef.current;
     try {
       if (!navigator.clipboard?.writeText) {
-        if (mountedRef.current) setCopyStatus('failed');
+        if (mountedRef.current && diffGenRef.current === gen) setCopyStatus('failed');
         return;
       }
       await navigator.clipboard.writeText(text);
-      if (mountedRef.current) setCopyStatus('copied');
+      if (mountedRef.current && diffGenRef.current === gen) setCopyStatus('copied');
     } catch {
-      if (mountedRef.current) setCopyStatus('failed');
+      if (mountedRef.current && diffGenRef.current === gen) setCopyStatus('failed');
     }
   }, []);
 
   const openCreate = () => {
     createGenRef.current += 1;
     createOpenRef.current = true;
+    creatingRef.current = false;
     setTaskInput('');
     setBaseRefInput('');
     setCreateError(null);
@@ -275,12 +279,14 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
   const closeCreate = useCallback(() => {
     createGenRef.current += 1;
     createOpenRef.current = false;
+    creatingRef.current = false;
+    setCreating(false);
     setCreateOpen(false);
   }, []);
 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
-    if (creating) return;
+    if (creatingRef.current) return;
     setCreateError(null);
 
     const taskCheck = validateWorktreeTaskId(taskInput);
@@ -294,8 +300,9 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
       return;
     }
 
-    const gen = createGenRef.current;
+    const gen = ++createGenRef.current;
     const targetName = taskCheck.value;
+    creatingRef.current = true;
     setCreating(true);
     let succeeded = false;
     try {
@@ -312,8 +319,9 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
         setWorktreeBanner({ kind: 'error', text: `Could not create ${targetName}: ${msg}` });
       }
     } finally {
-      if (mountedRef.current && createGenRef.current === gen) {
-        setCreating(false);
+      if (createGenRef.current === gen) {
+        creatingRef.current = false;
+        if (mountedRef.current) setCreating(false);
       }
     }
 
@@ -346,9 +354,11 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
     if (!deleteTarget) return;
     const target = deleteTarget;
     const targetId = target.task_id;
-    const gen = deleteGenRef.current;
+    if (deletingIdsRef.current.has(targetId)) return;
+    const gen = ++deleteGenRef.current;
     const useForce = forceDelete;
     setDeleteError(null);
+    deletingIdsRef.current.add(targetId);
     setDeletingIds((prev) => ({ ...prev, [targetId]: true }));
     let succeeded = false;
     let deleteNotice: string | undefined;
@@ -376,6 +386,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
         setWorktreeBanner({ kind: 'error', text: `Could not delete ${targetId}: ${msg}` });
       }
     } finally {
+      deletingIdsRef.current.delete(targetId);
       if (mountedRef.current) {
         setDeletingIds((prev) => {
           if (!prev[targetId]) return prev;
@@ -775,7 +786,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                   className="m-code-btn"
                   onClick={closeCreate}
                 >
-                  Cancel
+                  {creating ? 'Close' : 'Cancel'}
                 </button>
               </div>
             </form>
@@ -826,7 +837,7 @@ export default function CodeScreen({ itemId: _itemId }: ScreenProps) {
                 className="m-code-btn"
                 onClick={closeDelete}
               >
-                Cancel
+                {isDeletingCurrent ? 'Close' : 'Cancel'}
               </button>
             </div>
           </div>
