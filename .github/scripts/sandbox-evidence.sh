@@ -103,6 +103,17 @@ case "$os" in
     ;;
 esac
 
+# Private git folders (bubblewrap; switched on inside these tests only).
+if [ "$os" = linux ]; then
+  run_group "private git folders" "sandbox::tests::git_private_runs::linux::" 20
+  for want in first-process mounts covered data-in-project gateway-killed gateway-killed-plain alive-at-start wrong-start no-record descriptors launcher-thread sixteen-at-once; do
+    if ! grep -q "^SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=$want " <<<"$evidence"; then
+      echo "::error::no SANDBOX_EVIDENCE_PRIVATE_RUN case=$want line"
+      failed=1
+    fi
+  done
+fi
+
 # TOOL's data folder in a workspace that holds it (bubblewrap).
 if [ "$os" = linux ]; then
   run_group "data folder" "sandbox::tests::data_folder::" 10

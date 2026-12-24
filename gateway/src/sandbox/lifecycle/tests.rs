@@ -930,9 +930,9 @@ async fn phone_approves_a_background_command_only_when_shown_exactly() {
 fn background_command_secrets_are_redacted_before_persisting() {
     let key = "ghp_BGREDACTabcdefghijklmnopqrstuvwxyz0";
     let cmd = BgCommand {
-        argv: vec!["prog".into(), key.into()],
+        argv: vec!["prog".into(), format!("a\n{key}")],
         timeout_secs: 5,
-        env: BTreeMap::from([("GREETING".to_string(), key.to_string())]),
+        env: BTreeMap::from([("GREETING".to_string(), format!("b\t{key}"))]),
     };
     let req = ToolExecRequest {
         session_id: "s".into(),
@@ -945,11 +945,11 @@ fn background_command_secrets_are_redacted_before_persisting() {
         approval_code: None,
         approver: None,
     };
-    // Precondition: the plain redactor misses both in the compact JSON.
+    // Precondition: each argument has to be redacted on its own.
     assert!(redact_persisted(&req.command).contains(key));
     let stored = crate::sandbox::persisted_command(&req);
-    assert!(!stored.contains(key), "{stored}");
-    assert_eq!(stored.matches("[REDACTED").count(), 2, "{stored}");
+    assert!(!stored.contains(key), "the key is in the stored command");
+    assert_eq!(stored.matches("[REDACTED").count(), 2, "marks in the stored command");
 }
 
 /// Phone tokens (#99 `Device`) are refused on every background route, even

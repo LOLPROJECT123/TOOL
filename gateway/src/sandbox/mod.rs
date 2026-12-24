@@ -4,6 +4,12 @@ mod hidden_values;
 pub mod lifecycle;
 /// Private git folders for sandboxed runs. Nothing calls it yet.
 mod git_private;
+/// Taking over what a run wrote there. Nothing calls it yet.
+mod git_takeover;
+/// The first process of such a run, seen from outside.
+mod run_first;
+#[cfg(unix)]
+mod descriptors;
 #[cfg(target_os = "windows")]
 mod git_hooks_hold;
 
@@ -588,19 +594,24 @@ fn is_secret_env_name(name: &str) -> bool {
         || n.contains("CREDENTIAL")
 }
 
-/// Redact secrets from text that will be persisted or returned: known
-/// secret values (secret-named env vars such as provider keys and
-/// HARNESS_TOKEN, plus registered values), then secret/PII shapes, then the
-/// workspace canary.
-pub fn redact_persisted(input: &str) -> String {
-    let mut out = input.to_string();
+/// The known secret values, longest first: secret-named env vars such as
+/// provider keys and HARNESS_TOKEN, plus registered values. These are the real
+/// values, for the code that marks them; never log or return them.
+pub(crate) fn secret_values() -> Vec<String> {
     let mut values: Vec<String> = std::env::vars()
         .filter(|(k, v)| is_secret_env_name(k) && v.len() >= 8)
         .map(|(_, v)| v)
         .collect();
     values.extend(secret_registry().lock().unwrap().iter().cloned());
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    for v in values {
+    values
+}
+
+/// Redact secrets from text that will be persisted or returned: the values
+/// above, then secret/PII shapes, then the workspace canary.
+pub fn redact_persisted(input: &str) -> String {
+    let mut out = input.to_string();
+    for v in secret_values() {
         if out.contains(&v) {
             out = out.replace(&v, "[REDACTED_SECRET]");
         }
@@ -1534,7 +1545,11 @@ async fn run_isolated_inner(
     }
     #[cfg(target_os = "linux")]
     if *tier == SandboxTier::LinuxBubblewrap {
-        if let Err(why) = bwrap_probe() {
+        #[cfg(test)]
+        let probe = STAND_IN.with(|s| s.get()).is_none();
+        #[cfg(not(test))]
+        let probe = true;
+        if let Some(Err(why)) = probe.then(bwrap_probe) {
             return Err(format!("Not run: {}", bwrap_unusable_message(why)));
         }
     }
@@ -1557,22 +1572,66 @@ async fn run_isolated_inner(
         }
         if *sandbox_mode != SandboxMode::ReadOnly {
             let (tier, ws, home) = (tier.clone(), workspace_dir.to_path_buf(), home.clone());
-            git = tokio::task::spawn_blocking(move || keep_git_settings(&tier, &ws, home.as_deref()))
+            let runs = git_runs_root();
+            #[cfg(target_os = "linux")]
+            let follows = runs.is_some() && (stand_in_launcher() || launcher_reports());
+            #[cfg(not(target_os = "linux"))]
+            let follows = true;
+            git = tokio::task::spawn_blocking(move || keep_git_settings(&tier, &ws, home.as_deref(), runs.as_deref(), follows))
                 .await
                 .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
         }
     }
+    #[cfg(target_os = "linux")]
+    let report = follow_run(&mut git)?;
     let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git, &hidden)? else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
+    #[cfg(test)]
+    if let Some(stand_in) = STAND_IN.with(|s| s.get()) {
+        cmd = stand_in(workspace_dir, git.private.as_ref().map(|run| run.private_git_folder()));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
     // Own process group, so a stop or timeout can end everything the
     // command started (not only the direct child).
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch binary '{}': {}", parts[0], e))?;
+    // The command gets the three standard descriptors; the launcher also gets
+    // those it reports on.
+    #[cfg(target_os = "linux")]
+    let kept: Vec<i32> = report.iter().flat_map(|report| report.inherited()).collect();
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let kept: Vec<i32> = Vec::new();
+    #[cfg(unix)]
+    descriptors::only_standard(cmd.as_std_mut(), &kept);
+    #[cfg(target_os = "linux")]
+    let spawned = match *tier == SandboxTier::LinuxBubblewrap {
+        true => spawn_lasting(cmd).await,
+        false => cmd.spawn(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let spawned = cmd.spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(run) = git.private.take() {
+                run.discard();
+            }
+            return Err(format!("Failed to launch binary '{}': {}", parts[0], e));
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(report) = report {
+        let (run, launcher) = (git.private.take(), child.id());
+        let followed = tokio::task::spawn_blocking(move || {
+            run.map(|mut run| {
+                run.follow(report, launcher);
+                run
+            })
+        });
+        git.private = followed.await.unwrap_or(None);
+    }
     // Taken now: `id()` is None once the child has been waited for.
     #[cfg(unix)]
     let pid = child.id();
@@ -1612,11 +1671,25 @@ async fn run_isolated_inner(
     let (stdout, mut stderr) = (tail.stdout_bytes(), tail.stderr_bytes());
     if let Some(map) = git.map.as_ref() {
         let macos = *tier == SandboxTier::MacosSeatbelt;
-        let notes: String = [map.note_for_output(&stdout, &stderr), git_rules::note_for_output(map, macos, &stdout, &stderr)]
+        let private = git.private.is_some();
+        let refused = map.note_for_output(&stdout, &stderr).map(|n| if private { git_rules::PRIVATE_RUN_NOTE } else { n });
+        let mut notes: Vec<String> = [refused, git_rules::note_for_output(map, macos, &stdout, &stderr)]
             .into_iter()
             .flatten()
-            .map(|n| format!("{n}\n"))
+            .map(String::from)
             .collect();
+        // Every process of the run has ended by now.
+        if let Some(run) = git.private.take() {
+            let code = status.and_then(|s| s.code());
+            let line = tokio::task::spawn_blocking(move || run.end(timed_out, cancelled, code)).await;
+            let line = line.unwrap_or_else(|_| Some("Git: the take-over did not finish; the private git folder is kept.".into()));
+            if let Some(line) = line {
+                notes.insert(0, line);
+            }
+        } else if let Some(why) = &git.no_private {
+            notes.insert(0, git_rules::no_private_line(why));
+        }
+        let notes: String = notes.iter().map(|n| format!("{n}\n")).collect();
         stderr.splice(0..0, notes.into_bytes());
     }
     Ok(LaunchOutput {
@@ -1956,6 +2029,8 @@ pub fn init_sandbox_cleanup(data_dir: &Path) {
             tracing::info!(detail = %line, "Sandbox: removed old fixed-name profile entries");
         }
     }
+    #[cfg(target_os = "linux")]
+    drop(start_git_runs(data_dir));
     #[cfg(not(target_os = "windows"))]
     let _ = data_dir;
 }
@@ -2184,16 +2259,202 @@ struct GitKept {
     map: Option<git_map::GitMap>,
     bwrap: Vec<PathBuf>,
     seatbelt: String,
+    /// The run's private git folder (Linux), or why it has none.
+    private: Option<git_rules::PrivateRun>,
+    no_private: Option<String>,
+    /// The launcher's options for following the run.
+    report: Vec<String>,
+    /// Kept as long as the run is not over.
+    _launched: Option<git_rules::Launched>,
 }
 
-/// `Err` means the command is not to be started.
-fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>) -> std::result::Result<GitKept, String> {
+/// Held by the one gateway of a data folder that ends unfinished runs and makes
+/// private git folders. The system releases it when the process ends.
+static RUNS_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// The lock, on a file of TOOL's own, made for the owner alone. `None` when
+/// another process holds it, or it cannot be taken. No later version may make
+/// or end private folders without holding `git-runs.lock`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lock_git_runs(data_dir: &Path) -> Option<std::fs::File> {
+    let path = data_dir.join("git-runs.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Where the private git folders of runs are made (Linux). Set by
+/// `init_sandbox_cleanup`, once for the process: of the tests, only one may
+/// reach that point of `start_git_runs`.
+static GIT_RUNS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+// One test's runs, on the test's own thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_RUNS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+// Only a test can turn the switch on, for its own thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_PRIVATE_FOLDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Started in place of the sandbox launcher: given the workspace and the
+    /// run's private git folder.
+    static STAND_IN: std::cell::Cell<Option<fn(&Path, Option<&Path>) -> Command>> = const { std::cell::Cell::new(None) };
+}
+
+/// The switch for private git folders: no run gets one yet.
+fn private_folders_ready() -> bool {
+    #[cfg(test)]
+    if TEST_PRIVATE_FOLDERS.with(|on| on.get()) {
+        return true;
+    }
+    false
+}
+
+/// The gateway start's part for private git folders: with the switch on and the
+/// lock taken, notes where they are and ends the runs that an earlier gateway
+/// left. With the switch off no owner's repository is touched.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
+    if !private_folders_ready() {
+        return None;
+    }
+    // Without the lock, runs that are going on would be taken for unfinished.
+    let Some(lock) = lock_git_runs(data_dir) else {
+        tracing::info!("Sandbox: the lock for private git folders is not free; runs get none");
+        return None;
+    };
+    let _ = RUNS_LOCK.set(lock);
+    let data = std::fs::canonicalize(data_dir).map(|d| strip_verbatim_prefix(&d));
+    let runs = data.unwrap_or_else(|_| data_dir.to_path_buf()).join("git-runs");
+    let _ = GIT_RUNS.set(runs.clone());
+    // Listed now, before any run; ended beside the start.
+    let left = git_rules::unfinished_runs(&runs);
+    Some(std::thread::spawn(move || {
+        for line in git_rules::end_unfinished_runs(&runs, left) {
+            tracing::info!(detail = %line, "Sandbox: ended a run of an earlier gateway");
+        }
+    }))
+}
+
+/// Where this run's private git folder is made, when it gets one.
+fn git_runs_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_GIT_RUNS.with(|r| r.borrow().clone()) {
+        return Some(root);
+    }
+    GIT_RUNS.get().filter(|_| private_folders_ready()).cloned()
+}
+
+/// What the launcher thread does, one job after the other.
+type LauncherJob = Box<dyn FnOnce() + Send>;
+
+/// A thread that does the jobs sent to it, as long as one can be sent. A job
+/// that panics does not end it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn launcher_thread() -> std::sync::mpsc::Sender<LauncherJob> {
+    let (jobs, waiting) = std::sync::mpsc::channel::<LauncherJob>();
+    let thread = std::thread::Builder::new().name("sandbox-launcher".into());
+    let work = move || {
+        for job in waiting {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                tracing::error!("A job of the sandbox launcher thread failed");
+            }
+        }
+    };
+    if let Err(e) = thread.spawn(work) {
+        tracing::error!(error = %e, "The sandbox launcher thread could not be started");
+    }
+    jobs
+}
+
+/// Every launcher is started from one thread that lives as long as the gateway:
+/// `--die-with-parent` ties each sandbox to the thread that started it.
+#[cfg(target_os = "linux")]
+async fn spawn_lasting(mut cmd: Command) -> std::io::Result<tokio::process::Child> {
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<LauncherJob>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(launcher_thread);
+    let runtime = tokio::runtime::Handle::current();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    jobs.send(Box::new(move || {
+        let _inside = runtime.enter();
+        let _ = reply.send(cmd.spawn());
+    }))
+    .map_err(|_| std::io::Error::other("the sandbox launcher thread is gone; TOOL has to be restarted"))?;
+    answer.await.map_err(|_| std::io::Error::other("the sandbox launcher failed while starting the command"))?
+}
+
+/// Whether the installed bubblewrap can say what it started. Asked once.
+#[cfg(target_os = "linux")]
+fn launcher_reports() -> bool {
+    static REPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REPORTS.get_or_init(|| {
+        let mut help = std::process::Command::new("bwrap");
+        help.arg("--help").env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        help.output().is_ok_and(|o| {
+            run_first::reports_on_runs(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn stand_in_launcher() -> bool {
+    #[cfg(test)]
+    if STAND_IN.with(|s| s.get()).is_some() {
+        return true;
+    }
+    false
+}
+
+/// For a run with a private folder: what lets its first process be followed.
+#[cfg(target_os = "linux")]
+fn follow_run(git: &mut GitKept) -> std::result::Result<Option<run_first::Report>, String> {
+    if stand_in_launcher() {
+        return Ok(None);
+    }
+    let Some(mut run) = git.private.take() else { return Ok(None) };
+    match run_first::Report::new().map_err(|e| e.to_string()).and_then(|report| run.launching().map(|()| report)) {
+        Ok(report) => {
+            git.report = report.options().to_vec();
+            git.private = Some(run);
+            Ok(Some(report))
+        }
+        Err(why) => {
+            run.discard();
+            Err(format!("Not run: the run could not be followed: {why}"))
+        }
+    }
+}
+
+/// `Err` means the command is not to be started. `runs` holds the private git
+/// folders of runs; `follows` says whether the launcher can report on a run.
+fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&Path>, follows: bool) -> std::result::Result<GitKept, String> {
     #[cfg(target_os = "macos")]
     git_rules::seatbelt_rules_known()?;
     let map = git_rules::prepare(workspace_dir, home)?;
     let mut kept = GitKept::default();
     if *tier == SandboxTier::LinuxBubblewrap {
+        // What would stop the command stops it before a folder is made.
         kept.bwrap = git_rules::bwrap_args(&map, workspace_dir)?;
+        kept._launched = Some(git_rules::launched(&map));
+        if let Some((root, found)) = runs.and_then(|r| Some((r, git_rules::private_git_dir(&map, r, home)?))) {
+            let found = match follows {
+                true => found,
+                false => Err("the installed bubblewrap cannot report when a run has ended".to_string()),
+            };
+            match found.and_then(|git_dir| git_rules::PrivateRun::start(root, &map, workspace_dir, git_dir)) {
+                Ok(run) => {
+                    kept.bwrap = git_rules::bwrap_args_with(&map, workspace_dir, Some(&run))?;
+                    kept.private = Some(run);
+                }
+                Err(why) => kept.no_private = Some(why),
+            }
+        }
     } else {
         kept.seatbelt = git_rules::seatbelt_rules(&map)?;
     }
@@ -2254,6 +2515,7 @@ fn build_isolated_command(
             for (k, v) in env {
                 cmd.arg("--setenv").arg(k).arg(v);
             }
+            cmd.args(&git.report);
             cmd.args(["--chdir", &ws, "--"]);
             cmd.arg(parts[0]).args(&parts[1..]);
             cmd.env_clear()
@@ -3309,6 +3571,7 @@ mod tests {
     mod workspace_swap;
     mod git_rules_unix;
     mod data_folder;
+    mod git_private_runs;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
