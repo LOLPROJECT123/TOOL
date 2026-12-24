@@ -111,6 +111,36 @@ test('Images: a failure after leaving is there on return', async () => {
   back.unmount();
 });
 
+test('Images: an older list answer does not take a new pattern away', async () => {
+  const first = held();
+  const image = {
+    id: 'n1', parent_id: null, prompt: 'Fresh waves', aspect: '1:1', style: 'minimal', backend: 'local', bytes: 1,
+    svg: '<svg/>', created_at: '2026-12-24T00:00:00Z', updated_at: '2026-12-24T00:00:00Z',
+  };
+  let made = false;
+  gateway({
+    'GET /api/images': (n) => (n === 0 ? first.promise : { images: made ? [image] : [] }),
+    'GET /api/images/templates': () => ({ templates: [] }),
+    'POST /api/images/create': () => {
+      made = true;
+      return { image };
+    },
+  });
+  const view = mount(Images, {});
+  await view.settle();
+  button(view.tree, 'Make a pattern').props.onClick();
+  await view.settle();
+  const sheet = () => find(view.tree, (e) => e.props.title === 'Make a pattern');
+  find(sheet(), (e) => e.type === 'textarea').props.onChange(event('Fresh waves'));
+  await view.settle();
+  button(sheet(), 'Make a pattern').props.onClick();
+  await view.settle();
+  first.give({ images: [] });
+  await view.settle();
+  assert.match(words(view.tree), /Fresh waves/);
+  view.unmount();
+});
+
 test('Images: after a lost answer the new variations are counted', async () => {
   const pattern = (id, parent_id) => ({
     id, parent_id, prompt: 'Waves', aspect: '1:1', style: 'minimal', backend: 'local', bytes: 1, svg: '<svg/>',
