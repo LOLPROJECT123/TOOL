@@ -522,7 +522,6 @@ async fn a_dated_name_keeps_the_owners_price_and_a_sibling_model_does_not() {
 /// Reserves for `asked` on the price table as it is, settles as answered by
 /// `answered`, and gives the cost source, ledger status, cost and reservation.
 fn settled_as(db: &Database, asked: &str, answered: &str) -> (String, String, f64, f64) {
-    set_test_base_url(asked, None);
     let req = GenerationRequest {
         provider: "claude".into(),
         model_id: asked.into(),

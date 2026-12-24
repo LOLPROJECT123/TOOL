@@ -13,12 +13,12 @@
 use super::scan::is_hidden_char;
 use super::Refusal;
 use crate::worktrees::{hardened_git, GitAt};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_FILES: usize = 64;
@@ -35,8 +35,9 @@ pub const MAX_DEPTH: usize = 16;
 pub const MAX_OBJECT_BYTES: u64 = 1024 * 1024;
 /// All the git work of one import.
 pub const GIT_DEADLINE: Duration = Duration::from_secs(60);
-/// Objects read at the same time. Starting git can take a few hundred
-/// milliseconds, so one at a time would not fit a full skill in the deadline.
+/// Objects verified at the same time. Each takes its own git process, and
+/// starting one can take a few hundred milliseconds, so one at a time would not
+/// fit a full skill in the deadline.
 const PARALLEL: usize = 8;
 /// Prefix of the stored path of a license file taken from the repository
 /// root. A colon is refused in skill paths, so it cannot collide.
@@ -140,16 +141,22 @@ pub fn is_license_like(name: &str) -> bool {
 
 /// The repository's hardened git command, built once, then copied for each
 /// call, with one deadline over all of them.
-struct Git {
+pub(super) struct Git {
     program: OsString,
     args: Vec<OsString>,
     envs: Vec<(OsString, Option<OsString>)>,
     dir: Option<PathBuf>,
     deadline: Instant,
+    /// `cat-file --batch-check`, started at the first question.
+    pub(super) check: Mutex<Option<Batch>>,
+    /// `cat-file --batch`, started at the first object read.
+    pub(super) content: Mutex<Option<Batch>>,
+    #[cfg(test)]
+    repo: PathBuf,
 }
 
 impl Git {
-    fn new(repo: &Path, budget: Duration) -> Result<Git, Refusal> {
+    pub(super) fn new(repo: &Path, budget: Duration) -> Result<Git, Refusal> {
         let deadline = Instant::now() + budget;
         let base = hardened_git(&GitAt::repo(repo)).map_err(|e| bad(e.to_string()))?;
         Ok(Git {
@@ -158,6 +165,10 @@ impl Git {
             envs: base.get_envs().map(|(k, v)| (k.to_owned(), v.map(OsString::from))).collect(),
             dir: base.get_current_dir().map(Path::to_path_buf),
             deadline,
+            check: Mutex::new(None),
+            content: Mutex::new(None),
+            #[cfg(test)]
+            repo: repo.to_path_buf(),
         })
     }
 
@@ -190,6 +201,8 @@ impl Git {
         if left.is_zero() {
             return Err(bad(TOO_SLOW));
         }
+        #[cfg(test)]
+        probe::update(&self.repo, |s| s.processes += 1);
         let mut child = self
             .command()
             .args(args)
@@ -250,20 +263,49 @@ impl Git {
         }
     }
 
-    /// The object's type and size, without reading it.
-    fn object_info(&self, oid: &str) -> Result<Option<(String, u64)>, Refusal> {
-        let input = format!("{}\n", oid).into_bytes();
-        let (ok, out) = self.run(&["cat-file", "--batch-check"], Some(input), 256)?;
-        let text = String::from_utf8_lossy(&out);
-        let mut words = text.split_whitespace();
-        match (ok, words.next(), words.next(), words.next()) {
-            (true, Some(found), Some(kind), Some(size)) if found == oid => {
-                Ok(size.parse().ok().map(|s| (kind.to_string(), s)))
-            }
-            _ => Ok(None),
+    /// Ask the long-running `git cat-file` in `slot` about one object,
+    /// starting it at the first question. It is ended after any failure, so an
+    /// answer is never read as the answer to a later question.
+    pub(super) fn ask(&self, slot: &Mutex<Option<Batch>>, mode: &str, oid: &str, want: Want) -> Result<Answer, Refusal> {
+        // Only a full id goes to git: anything else could name something else.
+        if !is_commit_id(oid) {
+            return Err(bad(MISMATCH));
         }
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if self.deadline.saturating_duration_since(Instant::now()).is_zero() {
+            *slot = None;
+            return Err(bad(TOO_SLOW));
+        }
+        if slot.is_none() {
+            let mut cmd = self.command();
+            cmd.args(["cat-file", mode]);
+            #[cfg(test)]
+            probe::update(&self.repo, |s| {
+                s.processes += 1;
+                s.batches += 1;
+            });
+            let batch = Batch::start(cmd)?;
+            #[cfg(test)]
+            let batch = batch.counted(&self.repo);
+            *slot = Some(batch);
+        }
+        let Some(batch) = slot.as_mut() else {
+            return Err(Refusal::Internal("git could not be started".into()));
+        };
+        let answer = batch.ask(oid, want, self.deadline);
+        if answer.is_err() {
+            *slot = None;
+        }
+        answer
     }
 
+    /// The object's type and size, without reading it.
+    fn object_info(&self, oid: &str) -> Result<Option<(String, u64)>, Refusal> {
+        match self.ask(&self.check, "--batch-check", oid, Want::Info)? {
+            Answer::Info(found) => Ok(found),
+            Answer::Content(_) => Err(bad(MISMATCH)),
+        }
+    }
     /// The size of an object that must be of type `kind`.
     fn size_of(&self, oid: &str, kind: &str) -> Result<u64, Refusal> {
         let (found, size) = self
@@ -288,10 +330,10 @@ impl Git {
 
     /// The bytes of an object whose size was checked, verified against `oid`.
     fn read_verified(&self, oid: &str, kind: &str, size: u64) -> Result<Vec<u8>, Refusal> {
-        let (ok, bytes) = self.run(&["cat-file", kind, oid], None, size)?;
-        if !ok || bytes.len() as u64 != size {
+        let want = Want::Content { kind: kind.to_string(), size };
+        let Answer::Content(bytes) = self.ask(&self.content, "--batch", oid, want)? else {
             return Err(bad(MISMATCH));
-        }
+        };
         // No -w and no --literally: nothing is written, and a malformed
         // object is refused.
         let (ok, out) = self.run(&["hash-object", "-t", kind, "--stdin"], Some(bytes.clone()), 256)?;
@@ -317,6 +359,203 @@ impl Git {
     }
 }
 
+/// What is asked about one object.
+pub(super) enum Want {
+    /// Its type and size.
+    Info,
+    /// Its bytes, when type and size are what was asked about before.
+    Content { kind: String, size: u64 },
+}
+
+#[derive(Debug)]
+pub(super) enum Answer {
+    /// `None`: there is no such object.
+    Info(Option<(String, u64)>),
+    Content(Vec<u8>),
+}
+
+/// A header line: an id, a type and a size.
+const MAX_HEADER_BYTES: u64 = 256;
+
+/// One answer of `git cat-file --batch-check` or `--batch`. It must be about
+/// the id that was asked, and content must be exactly the type and size
+/// expected; more than that size is never read.
+pub(super) fn read_answer(from: &mut impl BufRead, oid: &str, want: &Want) -> Result<Answer, Refusal> {
+    let mut line = Vec::new();
+    let read = from.by_ref().take(MAX_HEADER_BYTES).read_until(b'\n', &mut line);
+    if read.is_err() || line.pop() != Some(b'\n') {
+        // git stopped, or this is not a header. Asked for type and size, that
+        // is an object it cannot give.
+        return match want {
+            Want::Info if line.is_empty() => Ok(Answer::Info(None)),
+            _ => Err(bad(MISMATCH)),
+        };
+    }
+    let line = String::from_utf8_lossy(&line);
+    let mut words = line.trim_end_matches('\r').split(' ');
+    if words.next() != Some(oid) {
+        // git answers about another object when it reads the id as the short
+        // form of a longer one, so for type and size there is no such object.
+        return match want {
+            Want::Info => Ok(Answer::Info(None)),
+            Want::Content { .. } => Err(bad(MISMATCH)),
+        };
+    }
+    let header = match (words.next(), words.next(), words.next()) {
+        (Some("missing"), None, None) => None,
+        (Some(kind), Some(size), None) => Some((kind, size.parse::<u64>().map_err(|_| bad(MISMATCH))?)),
+        _ => return Err(bad(MISMATCH)),
+    };
+    match want {
+        Want::Info => Ok(Answer::Info(header.map(|(kind, size)| (kind.to_string(), size)))),
+        Want::Content { kind, size } => {
+            if header != Some((kind.as_str(), *size)) {
+                return Err(bad(MISMATCH));
+            }
+            let mut bytes = Vec::new();
+            let got = from.by_ref().take(*size).read_to_end(&mut bytes);
+            let mut end = [0u8; 1];
+            if got.is_err() || bytes.len() as u64 != *size || from.read_exact(&mut end).is_err() || end != *b"\n" {
+                return Err(bad(MISMATCH));
+            }
+            Ok(Answer::Content(bytes))
+        }
+    }
+}
+
+/// A `git cat-file` that answers one question at a time. Its output is read by
+/// a thread of its own, so waiting for an answer can end at the deadline, and
+/// a question is sent only after the last answer arrived, so writing it cannot
+/// wait for that thread. Dropping it ends the process.
+pub(super) struct Batch {
+    pub(super) child: Child,
+    pub(super) stdin: Option<ChildStdin>,
+    asked: Option<mpsc::Sender<(String, Want)>>,
+    answers: mpsc::Receiver<Result<Answer, Refusal>>,
+    #[cfg(test)]
+    repo: Option<PathBuf>,
+}
+
+impl Batch {
+    pub(super) fn start(mut cmd: Command) -> Result<Batch, Refusal> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Refusal::Internal(format!("git could not be started: {}", e)))?;
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        let (asked, questions) = mpsc::channel::<(String, Want)>();
+        let (answer, answers) = mpsc::channel();
+        if let Some(stdout) = stdout {
+            std::thread::spawn(move || {
+                let mut from: BufReader<ChildStdout> = BufReader::new(stdout);
+                while let Ok((oid, want)) = questions.recv() {
+                    if answer.send(read_answer(&mut from, &oid, &want)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok(Batch {
+            child,
+            stdin,
+            asked: Some(asked),
+            answers,
+            #[cfg(test)]
+            repo: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn counted(mut self, repo: &Path) -> Batch {
+        self.repo = Some(repo.to_path_buf());
+        self
+    }
+
+    pub(super) fn ask(&mut self, oid: &str, want: Want, deadline: Instant) -> Result<Answer, Refusal> {
+        let info = matches!(want, Want::Info);
+        // A process that already ended reads as "no answer" below.
+        if let Some(stdin) = self.stdin.as_mut() {
+            let _ = stdin.write_all(format!("{}\n", oid).as_bytes()).and_then(|_| stdin.flush());
+        }
+        let gone = || match info {
+            true => Ok(Answer::Info(None)),
+            false => Err(bad(MISMATCH)),
+        };
+        let Some(asked) = self.asked.as_ref() else { return gone() };
+        if asked.send((oid.to_string(), want)).is_err() {
+            return gone();
+        }
+        match self.answers.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(answer) => answer,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(bad(TOO_SLOW)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => gone(),
+        }
+    }
+}
+
+/// How long a `git cat-file` whose input was closed may take to end.
+const END_GRACE: Duration = Duration::from_secs(2);
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // Closing the input ends git, also the one behind a Windows wrapper,
+        // which killing the process started here would leave.
+        drop(self.stdin.take());
+        drop(self.asked.take());
+        let until = Instant::now() + END_GRACE;
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        #[cfg(test)]
+        let by_itself = matches!(self.child.try_wait(), Ok(Some(status)) if status.success());
+        let _ = self.child.kill();
+        let _ended = self.child.wait().is_ok();
+        #[cfg(test)]
+        if let Some(repo) = self.repo.as_ref().filter(|_| _ended) {
+            probe::update(repo, |s| {
+                s.ended += 1;
+                s.by_itself += usize::from(by_itself);
+            });
+        }
+    }
+}
+
+/// What tests count for the imports from one repository folder.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct Stats {
+        /// git processes started.
+        pub processes: usize,
+        /// `git cat-file` processes started, and those waited for.
+        pub batches: usize,
+        pub ended: usize,
+        /// Those that had ended on their own before anything was killed.
+        pub by_itself: usize,
+    }
+
+    static SEEN: LazyLock<Mutex<HashMap<PathBuf, Stats>>> = LazyLock::new(Default::default);
+
+    fn key(repo: &Path) -> PathBuf {
+        repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf())
+    }
+
+    pub(super) fn update(repo: &Path, change: impl FnOnce(&mut Stats)) {
+        change(SEEN.lock().unwrap_or_else(|p| p.into_inner()).entry(key(repo)).or_default());
+    }
+
+    /// What was counted since the last call.
+    pub fn take(repo: &Path) -> Stats {
+        SEEN.lock().unwrap_or_else(|p| p.into_inner()).remove(&key(repo)).unwrap_or_default()
+    }
+}
+
 /// `f` over every item, a few at a time, in order. The first error wins.
 fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, Refusal> + Sync) -> Result<Vec<R>, Refusal> {
     let mut out = Vec::with_capacity(items.len());
@@ -336,6 +575,7 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, Refusa
     Ok(out)
 }
 
+#[derive(Clone)]
 struct Entry {
     mode: String,
     name: Vec<u8>,
@@ -371,6 +611,8 @@ struct Walker {
     id_bytes: usize,
     folders: usize,
     unused_licenses: BTreeSet<String>,
+    /// Folders already read and verified, by id.
+    opened: HashMap<String, Vec<Entry>>,
 }
 
 impl Walker {
@@ -389,12 +631,23 @@ impl Walker {
         }
         self.folders += level.len();
         let (git, id_bytes) = (&self.git, self.id_bytes);
-        let opened = in_parallel(level, |(_, oid)| {
+        // Every path counts against the limit above; a tree is read once.
+        let mut asked = HashSet::new();
+        let new: Vec<&String> = level
+            .iter()
+            .map(|(_, oid)| oid)
+            .filter(|oid| !self.opened.contains_key(*oid) && asked.insert(*oid))
+            .collect();
+        let read = in_parallel(&new, |oid| {
             let raw = git
                 .read_object(oid, "tree", MAX_OBJECT_BYTES)?
                 .ok_or_else(|| bad("A folder in this commit is larger than 1 MiB."))?;
             parse_tree(&raw, id_bytes)
         })?;
+        for (oid, entries) in new.into_iter().zip(read) {
+            self.opened.insert(oid.clone(), entries);
+        }
+        let opened: Vec<Vec<Entry>> = level.iter().map(|(_, oid)| self.opened[oid].clone()).collect();
         for ((prefix, _), entries) in level.iter().zip(&opened) {
             for e in entries {
                 if let Some(name) = std::str::from_utf8(&e.name).ok().filter(|n| is_license_like(n)) {
@@ -492,7 +745,8 @@ pub fn read_within(
         .ok_or_else(|| bad("The commit could not be read."))?
         .to_string();
 
-    let mut walk = Walker { git, id_bytes: id_len / 2, folders: 0, unused_licenses: BTreeSet::new() };
+    let mut walk =
+        Walker { git, id_bytes: id_len / 2, folders: 0, unused_licenses: BTreeSet::new(), opened: HashMap::new() };
     let root = walk.folder(&root_oid, 0, "")?;
 
     // Down to the skill folder, one component at a time.

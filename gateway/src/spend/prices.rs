@@ -176,8 +176,54 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<PriceRow> {
 
 const COLS: &str = "provider, model_pattern, match_kind, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m, source, effective_from, expires_on";
 
-/// Pick the row for `model`: an exact row first, else the longest prefix
-/// row. Missing, not yet effective, expired or not a valid price: refused.
+/// Whether a prefix row's `pattern` covers `model`: the whole name, or the
+/// pattern followed by `-`, `@` or `:`. A pattern that itself ends in a
+/// separator covers whatever follows it. A dot belongs to a version number
+/// (`x-5.1` is not `x-5`), so it is read from the name as written.
+pub(crate) fn covers(pattern: &str, model: &str) -> bool {
+    let written = model.trim().to_ascii_lowercase();
+    // `normalize` swaps one byte for one, so positions match.
+    normalize(&written).starts_with(pattern)
+        && (written.len() == pattern.len()
+            || pattern.ends_with(['-', '@', ':', '/'])
+            || written[pattern.len()..].starts_with(['-', '@', ':']))
+}
+
+/// Whether `model` is `pattern` with only a real date (`-` or `@`, then
+/// YYYYMMDD or YYYY-MM-DD) or `-latest` after it, as written.
+fn dated_after(pattern: &str, model: &str) -> bool {
+    let written = model.trim().to_ascii_lowercase();
+    if !covers(pattern, &written) {
+        return false;
+    }
+    let rest = &written[pattern.len()..];
+    let Some(date) = rest.strip_prefix(['-', '@']) else { return false };
+    let shape: String = date.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+    let real = |format| NaiveDate::parse_from_str(date, format).is_ok();
+    rest == "-latest" || (shape == "00000000" && real("%Y%m%d")) || (shape == "0000-00-00" && real("%Y-%m-%d"))
+}
+
+fn rows_of(conn: &Connection, provider: &str) -> rusqlite::Result<Vec<PriceRow>> {
+    let mut stmt = conn.prepare(&format!("SELECT {} FROM model_prices WHERE provider = ?1", COLS))?;
+    let rows = stmt.query_map(params![provider], row_from)?.collect();
+    rows
+}
+
+/// The longest prefix row whose pattern `model` begins with, whether or not it
+/// covers the name.
+pub(crate) fn begun_by(conn: &Connection, provider: &str, model: &str) -> rusqlite::Result<Option<PriceRow>> {
+    let norm = normalize(model);
+    Ok(rows_of(conn, provider)?
+        .into_iter()
+        .filter(|r| r.match_kind == "prefix" && norm.starts_with(&r.model_pattern))
+        .max_by_key(|r| r.model_pattern.len()))
+}
+
+/// Pick the row for `model`: an exact row first, else the longest prefix row
+/// that covers it. A longer row of either kind that the name begins with means
+/// the shorter row does not price the name, unless the name is that row's own
+/// model with a date or `-latest`. Missing, not yet effective, expired or not
+/// a valid price: refused.
 pub fn lookup(
     conn: &Connection,
     provider: &str,
@@ -195,14 +241,14 @@ pub fn lookup(
     let row = match exact {
         Some(r) => Some(r),
         None => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {} FROM model_prices WHERE provider = ?1 AND match_kind = 'prefix'",
-                COLS
-            ))?;
-            let rows = stmt.query_map(params![provider], row_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .filter(|r| norm.starts_with(&r.model_pattern))
+            let begun: Vec<PriceRow> =
+                rows_of(conn, provider)?.into_iter().filter(|r| norm.starts_with(&r.model_pattern)).collect();
+            let longest = begun.iter().map(|r| r.model_pattern.len()).max();
+            begun
+                .into_iter()
+                .filter(|r| r.match_kind == "prefix" && covers(&r.model_pattern, model))
                 .max_by_key(|r| r.model_pattern.len())
+                .filter(|r| Some(r.model_pattern.len()) == longest || dated_after(&r.model_pattern, model))
         }
     };
     let missing = || SpendError::NoPrice { provider: provider.into(), model: model.into(), local_label_host: None };

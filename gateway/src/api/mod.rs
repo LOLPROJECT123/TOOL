@@ -45,6 +45,10 @@ use uuid::Uuid;
 
 mod cascade;
 pub(crate) mod code_verify;
+#[cfg(test)]
+mod bot_turn_checks_tests;
+#[cfg(test)]
+mod bot_turn_tests;
 mod context;
 #[cfg(test)]
 mod context_tests;
@@ -131,6 +135,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::engine_host::routes())
         // Model picker (#117): owner only.
         .merge(crate::model_picker::routes())
+        // Mobile Images & Library (#138): owner only.
+        .merge(crate::images::routes())
+        .merge(crate::library::routes())
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -176,6 +183,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        // Provider balances (#145): owner only, off until turned on.
+        .merge(crate::balances::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -592,6 +601,7 @@ async fn set_provider_key(
     Json(req): Json<ProviderKeyReq>,
 ) -> impl IntoResponse {
     state.vault.set_key(&req.provider, req.api_key);
+    crate::balances::key_stored(&state.db, &req.provider);
     // Invalidate discovery cache so api_providers reflects configured status immediately
     *state.discovery.write().unwrap() = None;
     Json(serde_json::json!({
@@ -2418,7 +2428,12 @@ async fn submit_inbox_secret(
         .inbox
         .submit_secret(&card_id, &req.payload_hash, &req.secret, &state.vault, &state.db)
     {
-        Ok(card) => Json(serde_json::json!({ "ok": true, "card": card })).into_response(),
+        Ok(card) => {
+            if let Some(provider) = &card.provider {
+                crate::balances::key_stored(&state.db, provider);
+            }
+            Json(serde_json::json!({ "ok": true, "card": card })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3460,26 +3475,31 @@ fn resolve_repo_path(opt: Option<String>) -> std::path::PathBuf {
 
 async fn list_worktrees_handler(Query(q): Query<WorktreeQuery>) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::list_worktrees(&repo) {
+    // git and the per-repository lock block: never on an async worker.
+    tokio::task::spawn_blocking(move || match crate::worktrees::list_worktrees(&repo) {
         Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "worktrees": list }))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn create_worktree_handler(Json(req): Json<CreateWorktreeReq>) -> impl IntoResponse {
     let repo = resolve_repo_path(req.repo_path);
-    match crate::worktrees::create_worktree(&repo, &req.task_id, req.base_ref.as_deref()) {
+    tokio::task::spawn_blocking(move || match crate::worktrees::create_worktree(&repo, &req.task_id, req.base_ref.as_deref()) {
         Ok(wt) => (StatusCode::CREATED, Json(wt)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn diff_worktree_handler(
@@ -3487,14 +3507,16 @@ async fn diff_worktree_handler(
     Query(q): Query<WorktreeQuery>,
 ) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::diff_worktree(&repo, &id) {
+    tokio::task::spawn_blocking(move || match crate::worktrees::diff_worktree(&repo, &id) {
         Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn delete_worktree_handler(
@@ -3502,18 +3524,22 @@ async fn delete_worktree_handler(
     Query(q): Query<WorktreeQuery>,
 ) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::remove_worktree(&repo, &id, q.force.unwrap_or(false)) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "removed": id })),
-        )
-            .into_response(),
+    tokio::task::spawn_blocking(move || match crate::worktrees::remove_worktree(&repo, &id, q.force.unwrap_or(false)) {
+        Ok(kept) => {
+            let mut body = serde_json::json!({ "removed": id });
+            if let Some(kept) = kept {
+                body["notice"] = kept.note().into();
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn list_external_agents_handler() -> impl IntoResponse {
@@ -4051,7 +4077,52 @@ struct SendBotMessageReq {
     simulate_only: Option<bool>,
 }
 
+/// What is said instead of a message that the owner-only word list matches. Fixed words: none of the message is repeated.
+const HELD_BACK: &str = "A message was held back because it seems to contain a password, one-time code, card detail, social security number or captcha. It was not saved or sent to a model.";
+const HELD_BACK_NEXT: &str = "Take it out and send again.";
+const PAUSED: &str = "I stopped before doing anything.";
+
+fn looks_secret(text: &str) -> bool {
+    crate::harness_engine::classify_action_reversibility(text)
+        == crate::harness_engine::ActionReversibility::OwnerOnlySecret
+}
+
+/// The check every way to a bot's turn passes before anything is written.
+/// `bots` are those the text would start. When it is held back this is the
+/// answer to the sender; the caller stores only fixed words.
+fn hold_back(bots: &[&crate::superbot::BotProfile], text: &str) -> Option<serde_json::Value> {
+    if bots.is_empty() || !looks_secret(text) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "held_back": true,
+        "notice": format!("{HELD_BACK} {HELD_BACK_NEXT}"),
+    }))
+}
+
+/// One turn of a bot, however it was started, with its state kept true.
 async fn execute_bot_turn(
+    state: &AppState,
+    bot: &crate::superbot::BotProfile,
+    user_text: &str,
+    simulate_only: bool,
+) -> Result<(String, String, f64, bool), (StatusCode, String)> {
+    use crate::durable::AgentLifecycleState::{Done, Idle};
+    // Each way here holds such text back first; this catches one that did not.
+    if looks_secret(user_text) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{HELD_BACK} {HELD_BACK_NEXT}")));
+    }
+    let mut turn = BotTurn::start(state, &bot.id, &bot.name);
+    let out = run_bot_turn(state, bot, user_text, simulate_only).await;
+    match &out {
+        Ok((.., true)) => turn.end("done", Done, REPLY_CUT_OFF),
+        Ok(_) => turn.end("done", Done, "Replied cleanly"),
+        Err(_) => turn.end("idle", Idle, TURN_FAILED),
+    }
+    out
+}
+
+async fn run_bot_turn(
     state: &AppState,
     bot: &crate::superbot::BotProfile,
     user_text: &str,
@@ -4170,6 +4241,129 @@ async fn execute_bot_turn(
     Ok((gen.text, model_used, cost, gen.metrics.cut_off))
 }
 
+// What a bot's state says. Fixed words: none of the message is repeated.
+const WRITING_REPLY: &str = "Writing a reply.";
+const REPLY_CUT_OFF: &str = "The last reply was cut off: it reached the length limit.";
+const WAITING_FOR_OWNER: &str = "Waiting for you: type the password, code or payment detail yourself. The bot does not.";
+const TURN_FAILED: &str = "The last reply failed. Nothing is running.";
+const TURN_UNFINISHED: &str = "The last reply did not finish. Nothing is running.";
+const TURN_RESTARTED: &str = "TOOL was restarted while this was running. Nothing is running now.";
+
+/// How many turns this gateway is running for each bot.
+static BOT_TURNS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Held while the state is written too, so a turn that ends cannot write
+/// over one that starts.
+fn bot_turns() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, usize>> {
+    BOT_TURNS.lock().unwrap_or_else(|held| held.into_inner())
+}
+
+/// The setting that says this gateway is running a turn for a bot.
+fn turn_key(bot_id: &str) -> String {
+    format!("bot_turn:{bot_id}")
+}
+
+fn write_bot_state(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    status: &str,
+    lifecycle: crate::durable::AgentLifecycleState,
+    detail: &str,
+) {
+    let _ = state.superbot.update_bot_config(id, None, None, None, None, Some(status));
+    state.durable.update_lifecycle(id, Some(name), lifecycle, detail, None);
+}
+
+fn set_turn_mark(state: &AppState, id: &str, running: bool) {
+    let _ = state.db.set_setting(&turn_key(id), &serde_json::Value::Bool(running), false);
+}
+
+/// The setting that says a bot paused for the owner and still waits: other
+/// work does not end the wait, the owner's next direct message does.
+fn waiting_key(bot_id: &str) -> String {
+    format!("bot_waiting:{bot_id}")
+}
+
+fn waits_for_owner(state: &AppState, id: &str) -> bool {
+    matches!(state.db.get_setting(&waiting_key(id)), Ok(Some((serde_json::Value::Bool(true), _))))
+}
+
+fn set_waiting(state: &AppState, id: &str, waiting: bool) {
+    let _ = state.db.set_setting(&waiting_key(id), &serde_json::Value::Bool(waiting), false);
+}
+
+/// At start: a turn this gateway was running ended with it. A "working" that
+/// something outside set may still be true, and is left alone.
+pub(crate) fn settle_turns_cut_off_by_restart(state: &AppState) {
+    for bot in state.superbot.list_bots().unwrap_or_default() {
+        if !matches!(state.db.get_setting(&turn_key(&bot.id)), Ok(Some((serde_json::Value::Bool(true), _)))) {
+            continue;
+        }
+        if bot.status == "working" && waits_for_owner(state, &bot.id) {
+            let blocked = crate::durable::AgentLifecycleState::Blocked;
+            write_bot_state(state, &bot.id, &bot.name, "blocked", blocked, WAITING_FOR_OWNER);
+        } else if bot.status == "working" {
+            let idle = crate::durable::AgentLifecycleState::Idle;
+            write_bot_state(state, &bot.id, &bot.name, "idle", idle, TURN_RESTARTED);
+        }
+        set_turn_mark(state, &bot.id, false);
+    }
+}
+
+/// Held while a bot's turn runs. If it is dropped without an outcome (the
+/// request was given up, or the turn crashed), the bot is not left "working".
+/// With several turns at once, the last one to end writes the state.
+/// A bot that waits for the owner shows that again when its turn has ended.
+struct BotTurn {
+    state: AppState,
+    id: String,
+    name: String,
+    settled: bool,
+}
+
+impl BotTurn {
+    fn start(state: &AppState, id: &str, name: &str) -> Self {
+        let mut turns = bot_turns();
+        *turns.entry(id.to_string()).or_default() += 1;
+        set_turn_mark(state, id, true);
+        let working = crate::durable::AgentLifecycleState::Working;
+        write_bot_state(state, id, name, "working", working, WRITING_REPLY);
+        Self { state: state.clone(), id: id.to_string(), name: name.to_string(), settled: false }
+    }
+
+    fn end(&mut self, status: &str, lifecycle: crate::durable::AgentLifecycleState, detail: &str) {
+        self.settled = true;
+        let mut turns = bot_turns();
+        if status == "blocked" {
+            set_waiting(&self.state, &self.id, true);
+        }
+        let running = turns.entry(self.id.clone()).or_default();
+        *running = running.saturating_sub(1);
+        if *running > 0 {
+            return;
+        }
+        turns.remove(&self.id);
+        let (status, lifecycle, detail) = if waits_for_owner(&self.state, &self.id) {
+            ("blocked", crate::durable::AgentLifecycleState::Blocked, WAITING_FOR_OWNER)
+        } else {
+            (status, lifecycle, detail)
+        };
+        // The state first: a stop in between leaves the mark for the next start.
+        write_bot_state(&self.state, &self.id, &self.name, status, lifecycle, detail);
+        set_turn_mark(&self.state, &self.id, false);
+    }
+}
+
+impl Drop for BotTurn {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.end("idle", crate::durable::AgentLifecycleState::Idle, TURN_UNFINISHED);
+        }
+    }
+}
+
 async fn send_bot_message_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -4186,45 +4380,24 @@ async fn send_bot_message_handler(
         }
     };
 
-    let _ = state.superbot.append_message(&id, "user", "You", &req.content, None, None, None);
-    let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("working"));
-    state.durable.update_lifecycle(
-        &id,
-        Some(&bot.name),
-        crate::durable::AgentLifecycleState::Working,
-        &format!("Handling: {}", &req.content[..req.content.len().min(60)]),
-        None,
-    );
-
-    // Check Optimus action reversibility guardrail
-    let action_class = crate::harness_engine::classify_action_reversibility(&req.content);
-    if action_class == crate::harness_engine::ActionReversibility::OwnerOnlySecret {
-        let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("blocked"));
+    if let Some(mut held) = hold_back(&[&bot], &req.content) {
+        // The owner's own message: the bot waits for them.
+        let blocked = crate::durable::AgentLifecycleState::Blocked;
+        BotTurn::start(&state, &id, &bot.name).end("blocked", blocked, WAITING_FOR_OWNER);
+        held["blocked"] = serde_json::json!(true);
         let msg = state
             .superbot
-            .append_message(
-                &id,
-                "bot",
-                &bot.name,
-                "Paused for your safety: I never type passwords, 2FA codes, or payment details. I created an **Owner Task** so you can complete that step directly.",
-                None,
-                Some(&bot.model),
-                Some(0.0),
-            )
+            .append_message(&id, "bot", &bot.name, &format!("{PAUSED} {HELD_BACK}"), None, None, Some(0.0))
             .ok();
-        return (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "blocked": true }))).into_response();
+        held["reply"] = serde_json::json!(msg);
+        return (StatusCode::OK, Json(held)).into_response();
     }
+    // The owner's own next message ends a wait.
+    set_waiting(&state, &id, false);
+    let _ = state.superbot.append_message(&id, "user", "You", &req.content, None, None, None);
 
     match execute_bot_turn(&state, &bot, &req.content, req.simulate_only.unwrap_or(false)).await {
         Ok((reply_text, model_used, cost, cut_off)) => {
-            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("done"));
-            state.durable.update_lifecycle(
-                &id,
-                Some(&bot.name),
-                crate::durable::AgentLifecycleState::Done,
-                "Replied cleanly",
-                None,
-            );
             let msg = state
                 .superbot
                 .append_message(
@@ -4239,10 +4412,7 @@ async fn send_bot_message_handler(
                 .ok();
             (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost, "cut_off": cut_off }))).into_response()
         }
-        Err((status, e)) => {
-            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("idle"));
-            (status, Json(serde_json::json!({ "error": e }))).into_response()
-        }
+        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
 
@@ -4278,6 +4448,17 @@ async fn delegate_bot_handler(
                 .into_response();
         }
     };
+
+    if let Some(held) = hold_back(&[&target_bot], &req.task) {
+        // Both sides see that a task was held back, and whose it was.
+        for (log, other, line) in [
+            (&from_id, &target_bot, format!("Task for **{}** held back. {HELD_BACK}", target_bot.name)),
+            (&target_bot.id, &from_bot, format!("Task from **{}** held back. {HELD_BACK}", from_bot.name)),
+        ] {
+            let _ = state.superbot.append_message(log, "handoff", &from_bot.name, &line, Some(&other.id), None, None);
+        }
+        return (StatusCode::OK, Json(held)).into_response();
+    }
 
     let _ = state.superbot.append_message(
         &from_id,
@@ -4792,6 +4973,26 @@ async fn post_channel_message_handler(
 ) -> impl IntoResponse {
     let sender = req.sender_handle.as_deref().unwrap_or("you");
     let kind = req.sender_kind.as_deref().unwrap_or("human");
+    // Held back only when it would start a bot; without one no model sees it.
+    let bots = state.superbot.list_bots().unwrap_or_default();
+    let named = crate::workspace_collab::parse_mentions(&req.content);
+    let started: Vec<_> = bots
+        .iter()
+        .filter(|b| named.iter().any(|h| b.id.eq_ignore_ascii_case(h) || b.name.eq_ignore_ascii_case(h)))
+        .collect();
+    if let Some(mut held) = hold_back(&started, &req.content) {
+        return match state.collab.append_channel_message(&channel_id, "tool", "agent", HELD_BACK, 0.0) {
+            Ok(line) => {
+                held["message"] = serde_json::json!(line);
+                (StatusCode::OK, Json(held)).into_response()
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        };
+    }
     let posted = match state
         .collab
         .append_channel_message(&channel_id, sender, kind, &req.content, 0.0)
@@ -4809,7 +5010,6 @@ async fn post_channel_message_handler(
     // Auto-dispatch any @mentioned Bots right inside the shared channel thread!
     let mut agent_replies = Vec::new();
     let mut agent_errors = Vec::new();
-    let bots = state.superbot.list_bots().unwrap_or_default();
     for handle in &posted.mentioned_handles {
         if let Some(bot) = bots
             .iter()
