@@ -135,6 +135,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::engine_host::routes())
         // Model picker (#117): owner only.
         .merge(crate::model_picker::routes())
+        // Scheduled tasks (#140): owner only.
+        .merge(crate::scheduled::routes())
         // Mobile Images & Library (#138): owner only.
         .merge(crate::images::routes())
         .merge(crate::library::routes())

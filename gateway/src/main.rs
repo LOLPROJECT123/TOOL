@@ -41,6 +41,7 @@ mod providers;
 mod router;
 mod runtime;
 mod sandbox;
+mod scheduled;
 mod search;
 mod skill_packs;
 mod spend;
