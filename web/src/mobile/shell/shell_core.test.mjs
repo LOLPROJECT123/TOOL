@@ -35,6 +35,12 @@ import {
   READ_MS,
   SIGNED_OUT,
   UNREACHABLE,
+  changeBoard,
+  followDraft,
+  namedProblem,
+  NO_CHANGES,
+  shortName,
+  stillRunning,
 } from './reach.ts';
 
 const savedDescriptors = new Map();
@@ -445,15 +451,6 @@ describe('reach.ts', () => {
     );
   });
 
-  async function withKeepAlive(fn) {
-    const keep = setInterval(() => {}, 10);
-    try {
-      return await fn();
-    } finally {
-      clearInterval(keep);
-    }
-  }
-
   function mockAbortableFetch(fallbackName = 'AbortError', missingMessage = 'missing combined signal') {
     let abortedBySignal = false;
     stubGlobal('fetch', (_url, init) => new Promise((_resolve, reject) => {
@@ -509,26 +506,22 @@ describe('reach.ts', () => {
     const pending = getJson('/api/library/search?q=a', 'Search failed', { signal: controller.signal }, 5000);
     controller.abort(new DOMException('Caller cancelled', 'AbortError'));
 
-    await assert.rejects(
+    await within(assert.rejects(
       pending,
       (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
-    );
+    ));
     assert.equal(probe.aborted(), true);
   });
 
   it('preserves readMs timeout when caller signal does not abort', async () => {
     const controller = new AbortController();
     const probe = mockAbortableFetch('TimeoutError');
-    const started = performance.now();
 
-    await withKeepAlive(async () => {
-      await assert.rejects(
-        getJson('/api/library/search?q=slow', 'Search failed', { signal: controller.signal }, 25),
-        (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
-      );
-    });
+    await within(assert.rejects(
+      getJson('/api/library/search?q=slow', 'Search failed', { signal: controller.signal }, 25),
+      (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+    ));
     assert.equal(probe.aborted(), true);
-    assert.ok(performance.now() - started < 1000, 'timeout should fire well under 1s');
     assert.equal(controller.signal.aborted, false);
   });
 
@@ -539,15 +532,11 @@ describe('reach.ts', () => {
       // Timeout path still fires without aborting caller
       const slowCtrl = new AbortController();
       const slowProbe = mockAbortableFetch('AbortError', 'missing fallback combined signal');
-      const started = performance.now();
-      await withKeepAlive(async () => {
-        await assert.rejects(
-          getJson('/api/library/search?q=slow', 'Search failed', { signal: slowCtrl.signal }, 25),
-          (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
-        );
-      });
+      await within(assert.rejects(
+        getJson('/api/library/search?q=slow', 'Search failed', { signal: slowCtrl.signal }, 25),
+        (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+      ));
       assert.equal(slowProbe.aborted(), true);
-      assert.ok(performance.now() - started < 1000, 'fallback timeout should fire well under 1s');
       assert.equal(slowCtrl.signal.aborted, false);
 
       // Caller abort path rejects with abort error, not GatewayProblem
@@ -555,10 +544,10 @@ describe('reach.ts', () => {
       const cancelProbe = mockAbortableFetch('AbortError', 'missing fallback combined signal');
       const pending = getJson('/api/library/search?q=cancel', 'Search failed', { signal: cancelCtrl.signal }, 5000);
       cancelCtrl.abort(new DOMException('Caller cancelled', 'AbortError'));
-      await assert.rejects(
+      await within(assert.rejects(
         pending,
         (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
-      );
+      ));
       assert.equal(cancelProbe.aborted(), true);
     } finally {
       if (origAnyDesc) {
@@ -576,23 +565,19 @@ describe('reach.ts', () => {
     const pendingCancel = getJson('/api/library/search?q=body-cancel', 'Search failed', { signal: cancelCtrl.signal }, 5000);
     await Promise.resolve();
     cancelCtrl.abort(new DOMException('Body cancelled', 'AbortError'));
-    await assert.rejects(
+    await within(assert.rejects(
       pendingCancel,
       (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
-    );
+    ));
 
     // Timeout while body hangs
     const slowCtrl = new AbortController();
     const probe = mockHangingJsonFetch('TimeoutError');
-    const started = performance.now();
-    await withKeepAlive(async () => {
-      await assert.rejects(
-        getJson('/api/library/search?q=body-slow', 'Search failed', { signal: slowCtrl.signal }, 25),
-        (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
-      );
-    });
+    await within(assert.rejects(
+      getJson('/api/library/search?q=body-slow', 'Search failed', { signal: slowCtrl.signal }, 25),
+      (err) => err instanceof GatewayProblem && err.status === 0 && err.message === UNREACHABLE,
+    ));
     assert.equal(probe.aborted(), true);
-    assert.ok(performance.now() - started < 1000, 'body timeout should fire well under 1s');
     assert.equal(slowCtrl.signal.aborted, false);
   });
 
@@ -624,11 +609,36 @@ describe('reach.ts', () => {
       const preCtrl = new AbortController();
       preCtrl.abort(new DOMException('Already aborted', 'AbortError'));
       const preProbe = mockAbortableFetch('AbortError', 'missing fallback combined signal');
-      await assert.rejects(
+      await within(assert.rejects(
         getJson('/api/library/search?q=pre', 'Search failed', { signal: preCtrl.signal }, 5000),
         (err) => !(err instanceof GatewayProblem) && err?.name === 'AbortError',
-      );
+      ));
       assert.equal(preProbe.aborted(), true);
+
+      // The listener on the limit is removed too.
+      const limit = new AbortController();
+      let limitAdded = 0;
+      let limitRemoved = 0;
+      const addToLimit = limit.signal.addEventListener.bind(limit.signal);
+      const removeFromLimit = limit.signal.removeEventListener.bind(limit.signal);
+      limit.signal.addEventListener = (...args) => {
+        limitAdded += 1;
+        return addToLimit(...args);
+      };
+      limit.signal.removeEventListener = (...args) => {
+        limitRemoved += 1;
+        return removeFromLimit(...args);
+      };
+      const realTimeout = AbortSignal.timeout;
+      AbortSignal.timeout = () => limit.signal;
+      try {
+        stubGlobal('fetch', async () => new Response('{}', { status: 200 }));
+        await getJson('/api/status', 'Failed', { signal: new AbortController().signal });
+      } finally {
+        AbortSignal.timeout = realTimeout;
+      }
+      assert.equal(limitAdded, 1);
+      assert.equal(limitRemoved, 1);
     } finally {
       if (origAnyDesc) {
         Object.defineProperty(AbortSignal, 'any', origAnyDesc);
@@ -636,6 +646,118 @@ describe('reach.ts', () => {
         delete AbortSignal.any;
       }
     }
+  });
+});
+
+// Fails after `ms` instead of waiting forever. Its timer also keeps Node 22
+// running, which the timer of AbortSignal.timeout() does not.
+async function within(promise, ms = 1000) {
+  let timer;
+  const late = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`still pending after ${ms} ms: nothing ended the wait`)), ms);
+  });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+describe('changes that outlive their sheet (reach.ts)', () => {
+  const held = () => {
+    let settle;
+    const promise = new Promise((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    return { send: () => promise, ...settle };
+  };
+  const board = () => {
+    let now = NO_CHANGES;
+    const it = changeBoard((next) => {
+      now = next;
+    });
+    return { it, now: () => now };
+  };
+  const words = { running: 'Still saving "Digest".', failed: 'Could not save "Digest"' };
+
+  it('shows a failure in the sheet while that sheet is open, not on the page', async () => {
+    const { it: b, now } = board();
+    let said = '';
+    const ok = await b.run('t1', words, async () => {
+      throw new Error('broken');
+    }, () => (text) => {
+      said = text;
+    });
+    assert.equal(ok, false);
+    assert.equal(said, 'Could not save "Digest".');
+    assert.deepEqual(now(), { running: {}, failed: {} });
+  });
+
+  it('keeps a failure on the page, with the name, when the sheet was closed', async () => {
+    const { it: b, now } = board();
+    const change = held();
+    let open = true;
+    const done = b.run('t1', words, change.send, () => (open ? () => {} : null));
+    open = false;
+    b.leave('t1');
+    assert.deepEqual(now().running.t1, { text: words.running, left: true });
+    change.reject(new GatewayProblem(0, UNREACHABLE));
+    await done;
+    assert.deepEqual(now(), { running: {}, failed: { t1: `Could not save "Digest". ${UNREACHABLE}` } });
+  });
+
+  it('does not send a second change of a thing while one is running', async () => {
+    const { it: b, now } = board();
+    const change = held();
+    let sent = 0;
+    const send = () => {
+      sent += 1;
+      return change.send();
+    };
+    const first = b.run('t1', words, send);
+    b.leave('t1');
+    assert.equal(await within(b.run('t1', words, send)), false);
+    assert.equal(sent, 1);
+    change.resolve();
+    assert.equal(await first, true);
+    assert.deepEqual(now(), { running: {}, failed: {} });
+  });
+
+  it('keeps earlier failures when another change starts, and drops one only when resolved', async () => {
+    const { it: b, now } = board();
+    const fail = async () => {
+      throw new Error('no');
+    };
+    const create = { ...words, failed: 'Could not create "A"', fresh: true };
+    await b.run('new', create, fail);
+    await b.run('new', { ...create, failed: 'Could not create "B"' }, fail);
+    await b.run('t1', words, fail);
+    const pending = b.run('t2', words, held().send);
+    void pending;
+    assert.deepEqual(Object.values(now().failed), [
+      'Could not create "A".',
+      'Could not create "B".',
+      'Could not save "Digest".',
+    ]);
+    await b.run('t1', words, async () => {});
+    assert.equal(now().failed.t1, undefined);
+    b.dismiss(Object.keys(now().failed)[0]);
+    assert.deepEqual(Object.values(now().failed), ['Could not create "B".']);
+  });
+
+  it('names the failed action once, and shortens long words', () => {
+    assert.equal(namedProblem(new GatewayProblem(500, 'Could not pause "X" (500)'), 'Could not pause "X"'), 'Could not pause "X" (500)');
+    assert.equal(namedProblem(new GatewayProblem(409, 'Busy'), 'Could not pause "X"'), 'Could not pause "X". Busy');
+    assert.equal(shortName(` ${'a'.repeat(80)} `), `${'a'.repeat(60)}…`);
+    assert.equal(stillRunning('saving', 'X'), 'Still saving "X". Check the list before trying again.');
+  });
+
+  it('keeps what was typed after the form was filled', () => {
+    const filled = { id: '1', prompt: 'old' };
+    const saved = { id: '1', prompt: 'saved' };
+    assert.equal(followDraft({ id: '1', prompt: 'typed since' }, filled, saved).prompt, 'typed since');
+    assert.equal(followDraft({ id: '1', prompt: 'old' }, filled, saved).prompt, 'saved');
+    assert.equal(followDraft({ id: '1', prompt: '' }, null, saved).prompt, 'saved');
   });
 });
 
