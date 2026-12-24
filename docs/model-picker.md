@@ -109,7 +109,7 @@ over plain http on this computer, and never for a model that runs elsewhere. A
 later request can change how long a model stays.
 
 **llama.cpp.** Start and Stop use the same path and checks as the panel on
-Hardware & Models (see engine-host.md). The server starts with the context size
+Hardware & Models (see [engine-host.md](engine-host.md)). The server starts with the context size
 described above. It runs one model: before another is started, TOOL names the
 one that will stop and asks. A replacement can still fail after the old server
 has stopped; then no server is running and the reason is shown.
@@ -150,7 +150,6 @@ written to the audit log with the model (a file path as its file name).
 - Not available: several hosted servers, automatic unloading of the least used
   model, downloads, presets, tuning, speculative decoding, embeddings, vision,
   a command line, fleet devices.
-
 - File checks compare size and modified time between full checks.
 - Ollama and llama.cpp are asked for live facts; LM Studio's list comes from
   the last hardware scan.
