@@ -319,6 +319,48 @@ fn each_folder_is_read_once_in_a_command() {
     }
 }
 
+#[test]
+fn two_paths_to_one_folder_are_one_reading_and_two_folders_are_two() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, file) in [("one", "a"), ("two", "b")] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+        std::fs::write(root.path().join(name).join(file), "").unwrap();
+    }
+    link_folder(&root.path().join("again"), &root.path().join("one"));
+    FOLDERS_READ.with(|r| r.borrow_mut().clear());
+    let mut folders = Folders::default();
+    let names: Vec<_> = ["one", "again", "two"]
+        .iter()
+        .map(|d| folders.list(&root.path().join(d)).unwrap().iter().map(|e| e.0.clone()).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(names, [["a"], ["a"], ["b"]]);
+    assert_eq!(FOLDERS_READ.with(|r| r.borrow_mut().split_off(0)).len(), 2);
+}
+
+#[test]
+fn an_answer_that_names_no_folder_is_not_an_id() {
+    assert_eq!(usable_id(1, 0), None);
+    assert_eq!(usable_id(1, u128::MAX), None);
+    assert_eq!(usable_id(1, 7), Some((1, 7)));
+}
+
+// ---- not a repository ------------------------------------------------------
+
+#[test]
+fn a_folder_that_is_not_a_repository_gets_no_worktree() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, empty_git) in [("plain", false), ("headless", true)] {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        if empty_git {
+            std::fs::create_dir(dir.join(".git")).unwrap();
+        }
+        let e = create_worktree(&dir, "t", None).unwrap_err().to_string();
+        assert_eq!(e, "This folder is not a git repository, so no worktree was made. Run `git init` in it first.");
+        assert!(!worktrees_root(&dir).exists(), "{name}");
+    }
+}
+
 // ---- a `.git` folder under the check's name --------------------------------
 
 #[test]
@@ -426,4 +468,94 @@ fn a_branch_that_cannot_be_looked_up_is_reported() {
     assert!(r.join(".git/refs/heads/harness/u").is_file());
     // A branch that is not there is not a failure.
     assert!(delete_branch(&GitAt::repo(&r), "harness/none", true).is_none());
+}
+
+/// Just before the deletion, a second worktree takes the branch up.
+fn taken_up_before_deletion(root: &Path, r: &Path) {
+    let (at, own) = (r.to_path_buf(), root.join("late"));
+    BEFORE_BRANCH_DELETE.with(|w| {
+        *w.borrow_mut() = Some(Box::new(move || {
+            git(&at, &["worktree", "add", "-q", &own.to_string_lossy(), "harness/t"]);
+        }))
+    });
+}
+
+#[test]
+fn a_branch_taken_up_while_it_is_removed_is_written_back() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    git(&r, &["branch", "harness/t"]);
+    let commit = git(&r, &["rev-parse", "harness/t"]);
+    taken_up_before_deletion(root.path(), &r);
+    let note = delete_branch(&GitAt::repo(&r), "harness/t", true).expect("the branch stays").note();
+    assert!(note.contains("is in use by a worktree, so it was kept"), "{note}");
+    assert_eq!(git(&r, &["rev-parse", "refs/heads/harness/t"]), commit);
+}
+
+#[test]
+fn a_branch_that_cannot_be_written_back_is_said_with_its_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    git(&r, &["branch", "harness/t"]);
+    let commit = git(&r, &["rev-parse", "harness/t"]);
+    taken_up_before_deletion(root.path(), &r);
+    let lock = r.join(".git/refs/heads/harness/t.lock");
+    BEFORE_BRANCH_RESTORE.with(|w| {
+        *w.borrow_mut() = Some(Box::new(move || {
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(&lock, "").unwrap();
+        }))
+    });
+    let note = delete_branch(&GitAt::repo(&r), "harness/t", true).expect("said").note();
+    assert!(note.contains(&format!("`git branch harness/t {commit}`")), "{note}");
+}
+
+#[test]
+fn writing_a_branch_back_never_replaces_one_of_the_same_name() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    git(&r, &["branch", "harness/t"]);
+    let newer = git(&r, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "newer"]);
+    taken_up_before_deletion(root.path(), &r);
+    let (at, to) = (r.clone(), newer.clone());
+    BEFORE_BRANCH_RESTORE.with(|w| {
+        *w.borrow_mut() = Some(Box::new(move || {
+            git(&at, &["update-ref", "refs/heads/harness/t", &to]);
+        }))
+    });
+    delete_branch(&GitAt::repo(&r), "harness/t", true).expect("the branch stays");
+    assert_eq!(git(&r, &["rev-parse", "refs/heads/harness/t"]), newer);
+}
+
+#[test]
+fn a_branch_whose_use_cannot_be_checked_after_deletion_is_written_back() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    git(&r, &["branch", "harness/t"]);
+    // A folder where git keeps a file: the check cannot read it.
+    let state = r.join(".git/rebase-merge/head-name");
+    BEFORE_BRANCH_DELETE.with(|w| *w.borrow_mut() = Some(Box::new(move || std::fs::create_dir_all(&state).unwrap())));
+    let note = delete_branch(&GitAt::repo(&r), "harness/t", true).expect("the branch stays").note();
+    assert!(note.contains("could not be checked"), "{note}");
+    assert!(r.join(".git/refs/heads/harness/t").is_file());
+}
+
+#[test]
+fn a_branch_in_use_under_another_letter_case_is_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let r = repo(root.path(), "repo");
+    let own = root.path().join("own");
+    git(&r, &["worktree", "add", "-q", &own.to_string_lossy(), "-b", "harness/x"]);
+    let at = GitAt::repo(&r);
+    let record = r.join(".git/worktrees/own");
+    std::fs::write(record.join("HEAD"), "ref: refs/heads/Harness/X\n").unwrap();
+    assert!(branch_in_use(&at, "harness/x").unwrap(), "checked out");
+    git(&own, &["checkout", "-q", "--detach"]);
+    assert!(!branch_in_use(&at, "harness/x").unwrap());
+    std::fs::create_dir(record.join("rebase-merge")).unwrap();
+    std::fs::write(record.join("rebase-merge/head-name"), "refs/heads/Harness/X\n").unwrap();
+    assert!(branch_in_use(&at, "harness/x").unwrap(), "rebasing");
+    std::fs::remove_file(record.join("rebase-merge/head-name")).unwrap();
+    std::fs::write(record.join("BISECT_START"), "Harness/X\n").unwrap();
+    assert!(branch_in_use(&at, "harness/x").unwrap(), "bisecting");
 }

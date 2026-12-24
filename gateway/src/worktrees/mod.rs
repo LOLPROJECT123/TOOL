@@ -660,6 +660,12 @@ fn check_alternates(objects: &Path, own: &[&Path], depth: usize) -> std::result:
     Ok(())
 }
 
+/// A file system that has no id for a folder answers with zero (Unix) or all
+/// ones (Windows). Neither says which folder it is.
+fn usable_id(volume: u64, id: u128) -> Option<(u64, u128)> {
+    (id != 0 && id != u128::MAX).then_some((volume, id))
+}
+
 /// Which folder a path leads to: its volume and file id, not its text.
 /// `None` when the file system does not tell.
 #[cfg(windows)]
@@ -685,15 +691,14 @@ fn folder_id(path: &Path) -> Option<(u64, u128)> {
     if unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FILE_ID_INFO_CLASS, (&mut info as *mut FileIdInfo).cast(), size) } == 0 {
         return None;
     }
-    let id = u128::from_le_bytes(info.id);
-    (id != 0).then_some((info.volume, id))
+    usable_id(info.volume, u128::from_le_bytes(info.id))
 }
 
 #[cfg(unix)]
 fn folder_id(path: &Path) -> Option<(u64, u128)> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino() as u128))
+    usable_id(m.dev(), m.ino() as u128)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1169,6 +1174,9 @@ pub fn create_worktree(
     // Checked before anything is created, so a refusal leaves no folder.
     let repo_at = GitAt::repo(repo_path);
     let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
+    if discover(&repo_at).map_err(|e| anyhow!("Not run: {e}."))?.is_none() {
+        return Err(anyhow!("This folder is not a git repository, so no worktree was made. Run `git init` in it first."));
+    }
     let lock = repo_lock(repo_path);
     let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
@@ -1493,22 +1501,25 @@ pub struct KeptBranch {
     why: Kept,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Kept {
     NotDeleted,
     NotChecked,
     Changed,
     InUse,
+    /// Deleted, then found in use, and not written back: the commit it had.
+    NotRestored(String),
 }
 
 impl KeptBranch {
     pub fn note(&self) -> String {
         let b = &self.branch;
-        match self.why {
+        match &self.why {
             Kept::NotDeleted => format!("The branch {b} could not be deleted and is still there. To delete it, run `git branch -D {b}` in the repository."),
             Kept::NotChecked => format!("The branch {b} could not be checked, so it was not deleted. Look at it in the repository before you delete it."),
             Kept::Changed => format!("The branch {b} changed while it was being removed, so it was kept. Look at its commits before you delete it."),
             Kept::InUse => format!("The branch {b} is in use by a worktree, so it was kept."),
+            Kept::NotRestored(commit) => format!("The branch {b} is in use by a worktree, but it was deleted and could not be written back. To restore it, run `git branch {b} {commit}` in the repository."),
         }
     }
 }
@@ -1544,13 +1555,15 @@ fn branch_commit(repo_at: &GitAt, branch: &str) -> Result<Option<String>> {
 }
 
 /// Whether a worktree has `branch` checked out, or is rebasing or bisecting it.
+/// Letter case is ignored, so that more is kept rather than less.
 fn branch_in_use(repo_at: &GitAt, branch: &str) -> Result<bool> {
-    let full = format!("refs/heads/{branch}");
+    let full = format!("refs/heads/{branch}").to_lowercase();
+    let short = branch.to_lowercase();
     let out = hardened_git(repo_at)?.args(["worktree", "list", "--porcelain"]).output().context("failed to execute git worktree list")?;
     if !out.status.success() {
         return Err(anyhow!("git could not list the worktrees"));
     }
-    if String::from_utf8_lossy(&out.stdout).lines().any(|l| l.strip_prefix("branch ") == Some(full.as_str())) {
+    if String::from_utf8_lossy(&out.stdout).lines().any(|l| l.strip_prefix("branch ").is_some_and(|b| b.to_lowercase() == full)) {
         return Ok(true);
     }
     // While it rebases or bisects, git lists a worktree as detached.
@@ -1564,7 +1577,7 @@ fn branch_in_use(repo_at: &GitAt, branch: &str) -> Result<bool> {
         for state in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs", "BISECT_START"] {
             let text = read_git_file(&dir.join(state)).map_err(|e| anyhow!(e))?.unwrap_or_default();
             // BISECT_START holds the short name.
-            if text.lines().any(|l| l == full || (state == "BISECT_START" && l == branch)) {
+            if text.lines().map(str::to_lowercase).any(|l| l == full || (state == "BISECT_START" && l == short)) {
                 return Ok(true);
             }
         }
@@ -1579,6 +1592,8 @@ type BeforeBranchDelete = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
 thread_local! {
     /// Run once between looking up a branch and deleting it.
     static BEFORE_BRANCH_DELETE: BeforeBranchDelete = BeforeBranchDelete::default();
+    /// Run once before a deleted branch is written back.
+    static BEFORE_BRANCH_RESTORE: BeforeBranchDelete = BeforeBranchDelete::default();
 }
 
 /// Delete `branch`; without `force` only if its commits are in HEAD, and it
@@ -1619,6 +1634,23 @@ fn delete_branch(repo_at: &GitAt, branch: &str, force: bool) -> Option<KeptBranc
         Ok(Some(now)) if now != commit => return kept(Kept::Changed),
         Ok(Some(_)) => return kept(Kept::NotDeleted),
         Err(_) => return kept(Kept::NotChecked),
+    }
+    // A worktree may have taken the branch up since it was checked.
+    let used = branch_in_use(repo_at, branch);
+    if !matches!(used, Ok(false)) {
+        #[cfg(test)]
+        if let Some(run) = BEFORE_BRANCH_RESTORE.with(|w| w.borrow_mut().take()) {
+            run()
+        }
+        // Only if there is still no branch of this name.
+        if let Ok(mut c) = hardened_git(repo_at) {
+            let _ = c.args(["update-ref", &format!("refs/heads/{branch}"), &commit, ""]).output();
+        }
+        return match (branch_commit(repo_at, branch), used) {
+            (Ok(Some(_)), Ok(_)) => kept(Kept::InUse),
+            (Ok(Some(_)), Err(_)) => kept(Kept::NotChecked),
+            _ => kept(Kept::NotRestored(commit)),
+        };
     }
     // Its settings go too, as with `git branch -D`. git says so when there are
     // none; settings it cannot write stay.
