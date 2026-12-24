@@ -180,6 +180,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const effective = effectivePrivacy(shownPrivacy, chatPrivacy);
   /** The level to send with now, which may be newer than the last render's. */
   const sendLevel = () => effectivePrivacy(lockUnknownRef.current ? 'local_only' : privacyRef.current, chatPrivacy).level;
+  /** A message goes at most as wide as the page said when Send was pressed. */
+  const levelSince = (atPress: string) => effectivePrivacy(atPress, sendLevel()).level;
 
   /** Reads the lock again. It can only make this page stricter. */
   const readLock = useCallback(async () => {
@@ -292,6 +294,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       // Online models were allowed: there is nothing left to warn about.
       if (next === 'api_ok' && result.level === 'api_ok') setLockWarn(false);
       setError(result.error);
+      if (result.level === 'api_ok') void readLock();
       return;
     }
     await readLock();
@@ -338,7 +341,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
    * The model to send to, checked for this chat. Its pin is read now. `null` is
    * a chat that has not been created yet: it has no pin.
    */
-  const modelForSend = async (sid: string | null): Promise<{ model: ChatOption } | { error: string }> => {
+  const modelForSend = async (sid: string | null, atPress = 'api_ok'): Promise<{ model: ChatOption } | { error: string }> => {
     let pin: Key | null;
     try {
       pin = sid ? await readPin(sid) : null;
@@ -354,7 +357,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
     const res = await fetch(
       '/api/model-picker/use',
-      postJson({ session_id: sid ?? undefined, privacy_class: sendLevel(), provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
+      postJson({ session_id: sid ?? undefined, privacy_class: levelSince(atPress), provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -371,13 +374,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     return { model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: typeof picked.endpoint === 'string' ? picked.endpoint : undefined } };
   };
 
-  const createChat = async (title: string): Promise<SessionRecord> => {
+  const createChat = async (title: string, atPress: string): Promise<SessionRecord> => {
     const created = await getJson<SessionRecord>(
       '/api/sessions',
       'Could not start a chat.',
       postJson({
         title,
-        privacy_class: lockUnknownRef.current ? 'local_only' : privacyRef.current,
+        privacy_class: effectivePrivacy(atPress, lockUnknownRef.current ? 'local_only' : privacyRef.current).level,
         provider: base.provider,
         model_id: base.model_id,
         efficiency_mode: 'Auto',
@@ -622,11 +625,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     controller?.abort();
   };
 
-  const queuedModel = (model: ChatOption) => ({
+  const queuedModel = (model: ChatOption, atPress: string) => ({
     provider: model.provider,
     model_id: model.model_id,
     endpoint: model.endpoint,
-    privacy_class: sendLevel(),
+    privacy_class: levelSince(atPress),
     explanation_level: LEVEL,
   });
 
@@ -676,6 +679,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
 
   // `typed` is what the composer held, when the words came from it.
   const send = async (override?: string, typed: string | undefined = override === undefined ? prompt : undefined) => {
+    const atPress = sendLevel();
     const text = (override ?? prompt).trim();
     if (!text) return;
     const putBack = (words: string) => setPrompt((draft) => giveBack(draft, words));
@@ -777,7 +781,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if (dropped()) return;
       // Checked before a new chat is created, so that a check that fails or is
       // stopped leaves no empty chat behind.
-      const target = await modelForSend(sid);
+      const target = await modelForSend(sid, atPress);
       if (dropped()) return;
       if ('error' in target) {
         setError(target.error);
@@ -785,7 +789,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         return;
       }
       if (!sid) {
-        sid = (await createChat(text.slice(0, 42))).id;
+        sid = (await createChat(text.slice(0, 42), atPress)).id;
         if (dropped()) return;
         activeRef.current = sid;
         runSessionRef.current = sid;
@@ -809,7 +813,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           provider: target.model.provider,
           model_id: target.model.model_id,
           endpoint: target.model.endpoint,
-          privacy_class: sendLevel(),
+          privacy_class: levelSince(atPress),
           explanation_level: LEVEL,
         }),
       });
@@ -836,7 +840,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
             setKept({ sid, message: "Harness can't tell yet whether this message arrived, so it was not queued." });
             return;
           }
-          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model));
+          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, atPress));
           if (problem) {
             if (typed !== undefined) putBack(typed);
             setError(problem);
@@ -889,6 +893,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
    * queued; the words then stay in the box.
    */
   const queueDraft = async (mode: SendMode, parsed?: string): Promise<string | null> => {
+    const atPress = sendLevel();
     const typed = prompt;
     const text = parsed ?? typed.trim();
     // The chat that was open at Enter, even if another one is open by now.
@@ -916,9 +921,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       // In both cases the screen already says why nothing was queued.
       if (await lockedMeanwhile()) return null;
       if (await heldBack(text, typed)) return null;
-      const target = await modelForSend(sid);
+      const target = await modelForSend(sid, atPress);
       if ('error' in target) return notQueued(target.error);
-      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
+      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model, atPress));
       if (problem) return notQueued(problem);
       setPrompt((draft) => cutTaken(draft, typed));
       return null;
