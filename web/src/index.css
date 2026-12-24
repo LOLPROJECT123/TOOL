@@ -763,7 +763,9 @@ textarea:focus-visible {
 .md-code-lang {
   font-family: var(--font-mono);
   color: #9ba3af;
-  text-transform: lowercase;
+  /* The label is all that stood after the fence: shown as written, and wrapped. */
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .md-copy-btn {
   border: 1px solid rgba(255, 255, 255, 0.18);

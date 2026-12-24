@@ -49,7 +49,6 @@ export function reorderWaitingItems<T extends { id: string; state: string }>(
 // starts with a space or a brace, so a long line is still read in one pass.
 const FENCE_INFO =
   /^[a-zA-Z0-9_+#.-]*(?:[ \t]*\{[^{}`]*\}|[ \t]+[\w.-]+=(?:"[^"`]*"|'[^'`]*'|[^\s`"']+))*$/;
-const FENCE_LANG = /^[a-zA-Z0-9_+#.-]*/;
 /** What may stand before a fence that starts its line: indent and a list marker. */
 const LINE_START = /^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?$/;
 
@@ -57,29 +56,22 @@ interface Opening {
   /** Where the backticks start, within the line. */
   at: number;
   ticks: number;
+  /** All that is written after the backticks: the block's label. */
   lang: string;
-  /** Words after the language that are not attributes: shown, never dropped. */
-  extra?: string;
 }
 
 /** The fence a line outside code opens, if it opens one. */
 function openingFence(line: string, atLineStart: boolean): Opening | null {
   const runs = [...line.matchAll(/`{3,}/g)];
   if (runs.length === 0) return null;
-  const langOf = (info: string) => FENCE_LANG.exec(info)![0] || 'code';
   const first = runs[0];
   if (atLineStart && LINE_START.test(line.slice(0, first.index))) {
     const rest = line.slice(first.index + first[0].length);
     const info = rest.trim();
-    // A language right after the backticks may be followed by anything;
-    // after a space, only a language and attributes, so that a sentence
-    // about ``` stays a sentence.
-    if (!rest.includes('`') && (/^[a-zA-Z0-9_+#.-]+($|[ \t{])/.test(rest) || FENCE_INFO.test(info))) {
-      const words = info.slice(FENCE_LANG.exec(info)![0].length).trim();
-      // A file name is a label; a command written there is code.
-      const extra = FENCE_INFO.test(info) || /^\S*[./]\S*$/.test(words) ? undefined : words || undefined;
-      return { at: first.index, ticks: first[0].length, lang: langOf(info), extra };
-    }
+    // Right after the backticks, anything that starts like a language and does
+    // not end like a sentence; after a space, only a language and attributes.
+    const opens = FENCE_INFO.test(info) || (/^[a-zA-Z0-9_+#.{-]/.test(rest) && !/[.!?]$/.test(info));
+    if (opens && !rest.includes('`')) return { at: first.index, ticks: first[0].length, lang: info || 'code' };
   }
   // At the end of a line with text before it. An even number of runs before
   // it means it is not the second half of ```a pair``` on this line.
@@ -87,37 +79,64 @@ function openingFence(line: string, atLineStart: boolean): Opening | null {
   if (runs.length % 2 === 0) return null;
   const info = line.slice(last.index + last[0].length).trimEnd();
   if (!FENCE_INFO.test(info) || /^[ \t]/.test(info)) return null;
-  return { at: last.index, ticks: last[0].length, lang: langOf(info) };
+  return { at: last.index, ticks: last[0].length, lang: info || 'code' };
 }
 
-/** Where in a line of code the fence that closes it stands, if it does. */
-function closingFence(line: string, ticks: number): { at: number; end: number; ownLine: boolean } | null {
-  const lastInk = line.trimEnd().length;
+/** A quote opens a string at the start of a word, also after r, b, f or u. */
+const BEFORE_STRING = /(?:^|[^\w])(?:[rRbBfFuU]{1,2})?$/;
+
+/** The strings of a line of code, each as the places of its two quotes. */
+function strings(line: string): Array<[number, number]> {
+  const found: Array<[number, number]> = [];
+  let quote = '';
+  let from = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) {
+        found.push([from, i]);
+        quote = '';
+      }
+    } else if ((ch === '"' || ch === "'") && BEFORE_STRING.test(line.slice(Math.max(0, i - 3), i))) {
+      quote = ch;
+      from = i;
+    }
+  }
+  return found;
+}
+
+interface Mark {
+  /** Where the backticks start and end, within the line. */
+  at: number;
+  end: number;
+  /** Nothing follows on the line. */
+  bare: boolean;
+  /** It reads as the opening of a block inside this one. */
+  inner: boolean;
+}
+
+/**
+ * The fence in a line of code, if it has one: any run at least as long as the
+ * opening one that does not stand inside a string. When it is not clear whether
+ * text belongs to the code, it is better shown as text.
+ */
+function fenceInCode(line: string, ticks: number): Mark | null {
+  const quoted = strings(line);
+  let next = 0;
   for (const run of line.matchAll(/`{3,}/g)) {
     if (run[0].length < ticks) continue;
     const at = run.index;
+    while (next < quoted.length && quoted[next][1] < at) next++;
+    if (next < quoted.length && quoted[next][0] < at) continue;
     const end = at + run[0].length;
-    const before = line.slice(Math.max(0, at - 1), at);
-    const after = line.charAt(end);
-    const spaceAfter = after === ' ' || after === '\t';
-    const atEnd = end >= lastInk;
-    if (line.slice(0, at).trim() === '') {
-      // ```bash inside a block is part of it; ```Then run. ends it.
-      const rest = line.slice(end);
-      const opensAnother = !atEnd && !spaceAfter && !/[.!?:,]\s*$/.test(rest) && FENCE_INFO.test(rest.trimEnd());
-      if (!opensAnother) return { at, end, ownLine: true };
-      return null;
-    }
-    // Backticks in quotes are part of the code. A quote just before them
-    // counts only if it opens a string, so `echo "hi"` can still be closed.
-    const opensString = (before === '"' || before === "'") && line.slice(0, at).split(before).length % 2 === 0;
-    if (opensString || before === '\\' || after === '"' || after === "'") continue;
-    // Before the end of the line it closes only when it is stuck to the code
-    // and followed by something that reads as a sentence.
-    const glued = before !== ' ' && before !== '\t';
-    if (atEnd || (glued && (spaceAfter || /^(\p{Lu}|[.!?:,]+$)/u.test(line.slice(end).trimEnd())))) {
-      return { at, end, ownLine: false };
-    }
+    const rest = line.slice(end).trimEnd();
+    const inner =
+      /^[a-z]/.test(rest) &&
+      !/[.!?:,]$/.test(rest) &&
+      (FENCE_INFO.test(rest) || /^[\w+#.-]+:\S*$/.test(rest)) &&
+      LINE_START.test(line.slice(0, at));
+    return { at, end, bare: rest === '', inner };
   }
   return null;
 }
@@ -125,18 +144,41 @@ function closingFence(line: string, ticks: number): { at: number; end: number; o
 /**
  * Split markdown into plain text and fenced code segments. A fence may share
  * its line with text or code. An unclosed fence (a reply still being written)
- * is code to the end. Each line is read once.
+ * is code to the end.
+ *
+ * Blocks opened inside a block are counted, so that a bare fence closes the
+ * inner one first. If the outer block then never closes, it ends at the first
+ * such fence instead, and counting stops for the rest of the text.
  */
 export function splitMarkdownFences(text: string): MarkdownSegment[] {
   if (!text) return [];
   const segments: MarkdownSegment[] = [];
   let textStart = 0;
-  let code: { ticks: number; lang: string; extra?: string; start: number } | null = null;
-  const withExtra = (extra: string | undefined, body: string) =>
-    extra === undefined ? body : body ? `${extra}\n${body}` : extra;
+  type Closing = { from: number; mark: Mark; next: number };
+  let code: { ticks: number; lang: string; start: number; depth: number; fallback?: Closing } | null = null;
+  let counting = true;
   let pos = 0;
 
-  while (pos < text.length) {
+  // Ends the block at the fence in the line that starts at `from`.
+  const close = ({ from, mark, next }: Closing) => {
+    const ownLine = text.slice(from, from + mark.at).trim() === '';
+    let body = text.slice(code!.start, ownLine ? from : from + mark.at);
+    if (ownLine) body = body.replace(/\r?\n$/, '');
+    segments.push({ type: 'code', lang: code!.lang, body });
+    code = null;
+    // What follows the fence on its line is text, and may open a block again.
+    pos = mark.bare ? next : from + mark.end;
+    textStart = pos;
+  };
+
+  while (pos < text.length || code?.fallback) {
+    if (pos >= text.length) {
+      // The outer block never closed. One more pass over what follows, without
+      // counting, so this happens once at most.
+      counting = false;
+      close(code!.fallback!);
+      continue;
+    }
     const newline = text.indexOf('\n', pos);
     const next = newline < 0 ? text.length : newline + 1;
     const end = newline < 0 ? text.length : text[newline - 1] === '\r' ? newline - 1 : newline;
@@ -144,35 +186,35 @@ export function splitMarkdownFences(text: string): MarkdownSegment[] {
     const atLineStart = pos === 0 || text[pos - 1] === '\n';
 
     if (code) {
-      const close = closingFence(line, code.ticks);
-      if (!close) {
+      const mark = fenceInCode(line, code.ticks);
+      if (!mark) {
         pos = next;
-        continue;
+      } else if (counting && mark.inner) {
+        code.depth++;
+        pos = next;
+      } else if (mark.bare && code.depth > 0) {
+        code.depth--;
+        code.fallback ??= { from: pos, mark, next };
+        pos = next;
+      } else {
+        close({ from: pos, mark, next });
       }
-      let body = text.slice(code.start, close.ownLine ? pos : pos + close.at);
-      if (close.ownLine) body = body.replace(/\r?\n$/, '');
-      segments.push({ type: 'code', lang: code.lang, body: withExtra(code.extra, body) });
-      code = null;
-      // What follows the fence on its line is text, and may open a block again.
-      pos = line.slice(close.end).trim() === '' ? next : pos + close.end;
-      textStart = pos;
       continue;
     }
 
     // Only a finished line opens a block: its language may still be arriving.
     const open = newline < 0 ? null : openingFence(line, atLineStart);
     if (open) {
-      const fenceAt = pos + open.at;
-      const before = text.slice(textStart, fenceAt);
+      const before = text.slice(textStart, pos + open.at);
       // Words and list markers before the fence stay; indent and blank lines go.
       if (before.trim() !== '') segments.push({ type: 'text', body: before });
-      code = { ticks: open.ticks, lang: open.lang, extra: open.extra, start: next };
+      code = { ticks: open.ticks, lang: open.lang, start: next, depth: 0 };
     }
     pos = next;
   }
 
   if (code) {
-    const body = withExtra(code.extra, text.slice(code.start).replace(/\r?\n$/, ''));
+    const body = text.slice(code.start).replace(/\r?\n$/, '');
     segments.push({ type: 'code', lang: code.lang, body, unclosed: true });
   } else if (textStart < text.length) {
     segments.push({ type: 'text', body: text.slice(textStart) });
@@ -284,9 +326,13 @@ export function isSideAnswer(data: unknown): boolean {
   return isObject(data) && hasStrings(data, ['id', 'question', 'answer']) && typeof data.backed === 'boolean';
 }
 
-/** What to say when a request for the model list failed without an answer. */
-export function listFailureText(signal: { aborted: boolean } | undefined): string {
-  return signal?.aborted ? 'The list of models took too long. Press Refresh to try again.' : 'The gateway could not be reached.';
+/**
+ * What to say when a request failed. `answered` is true when the gateway did
+ * reply and its answer could not be read.
+ */
+export function listFailureText(signal: { aborted: boolean } | undefined, answered = false): string {
+  if (signal?.aborted) return 'The list of models took too long. Press Refresh to try again.';
+  return answered ? 'TOOL could not read the answer.' : 'The gateway could not be reached.';
 }
 
 /**

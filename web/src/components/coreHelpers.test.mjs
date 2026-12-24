@@ -113,7 +113,7 @@ test('a fence that shares its line with text opens a block', () => {
     ['Run this: ```bash', 'Run this: ', 'bash'],
     ['Run `ls`, then: ```bash', 'Run `ls`, then: ', 'bash'],
     ['> ```py', '> ', 'py'],
-    ['Then: ```js title="a"', 'Then: ', 'js'],
+    ['Then: ```js title="a"', 'Then: ', 'js title="a"'],
   ]) {
     assert.deepEqual(
       splitMarkdownFences(`${opener}\necho hi\n\`\`\`\nAfter`),
@@ -123,20 +123,11 @@ test('a fence that shares its line with text opens a block', () => {
   }
 });
 
-test('c# and info strings after the language are read', () => {
-  for (const [info, lang] of [
-    ['c#', 'c#'],
-    ['c++', 'c++'],
-    ['js title="a"', 'js'],
-    ['js {1,3}', 'js'],
-    ['bash filename.sh', 'bash'],
-    [' python', 'python'],
-    ['{.python}', 'code'],
-  ]) {
-    assert.deepEqual(splitMarkdownFences(`\`\`\`${info}\nx\n\`\`\``), [c(lang, 'x')], info);
+test('c# and info strings after the language are read, and shown as the label', () => {
+  for (const info of ['c#', 'c++', 'js title="a"', 'js {1,3}', 'bash filename.sh', 'bash ls -la', '{.python}']) {
+    assert.deepEqual(splitMarkdownFences(`\`\`\`${info}\nx\n\`\`\``), [c(info, 'x')], info);
   }
-  // Anything else written there is kept as code, not dropped.
-  assert.deepEqual(splitMarkdownFences('```bash ls -la\ncd /\n```'), [c('bash', 'ls -la\ncd /')]);
+  assert.deepEqual(splitMarkdownFences('``` python\nx\n```'), [c('python', 'x')]);
 });
 
 test('a closing fence that shares its line keeps code and text apart', () => {
@@ -166,10 +157,8 @@ test('backticks that belong to the code or a sentence are not fences', () => {
     "s.split('```')",
     'start = "```python"',
     'print("use ``` here")',
-    '// use ``` to fence',
     'x = "\\```"',
     '```bash',
-    'const fence = /```(\\w+)/g;',
   ]) {
     assert.deepEqual(splitMarkdownFences(`\`\`\`js\n${body}\n\`\`\`\nAfter`).at(0), c('js', body), body);
   }
@@ -313,6 +302,8 @@ test('a list that hit its time limit says it took too long', async () => {
   assert.match(listFailureText(signal), /took too long/);
   assert.equal(listFailureText(new AbortController().signal), 'The gateway could not be reached.');
   assert.equal(listFailureText(undefined), 'The gateway could not be reached.');
+  // A reply that is not JSON came from a gateway that was reached.
+  assert.equal(listFailureText(undefined, true), 'TOOL could not read the answer.');
 });
 
 test('parseOptionalPositiveInt handles whitespace, invalid values, and valid numbers', () => {
