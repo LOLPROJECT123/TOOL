@@ -712,7 +712,9 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
           return null;
         }
         const reply = await res.json();
-        return wanted() ? reply : null;
+        // `null` means the failure was already said; an answer of `null` is
+        // still an answer, and an unreadable one.
+        return wanted() ? (reply ?? false) : null;
       } catch {
         // Only the list request has a time limit.
         if (wanted()) setError(listFailureText(signal));
