@@ -18,7 +18,7 @@ use crate::model_picker::gather::Engines;
 use crate::db::Database;
 use crate::providers::replay::ReplayHistory;
 use crate::providers::{approx_tokens, ChatMessage};
-use crate::runtime::small_window::TruncationContract;
+use crate::runtime::small_window::{profile_for_request, TruncationContract};
 use crate::runtime::{compile_capped, CompactOptions, CompactionResult, History, SummaryLimit};
 use crate::usage_meter::window::{catalogue_window, engine_window};
 use crate::usage_meter::{Source, Value, TOKENS};
@@ -41,7 +41,7 @@ const CANNOT_HELP: &str = "The chat is near the model's window, and tucking away
 pub const PINNED_TOO_MUCH: &str = "Pinned messages take up too much of the model's window, \
      so the request does not fit it. Unpin something or start a new chat.";
 
-/// Chats that have been told so, until their requests fit again.
+/// Chats that have been told so, until they are back under the threshold.
 static TOLD: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
 
 /// The owner's limit, when it and not the window decides where compaction
@@ -175,29 +175,36 @@ pub struct Outlook {
     /// not.
     #[serde(skip)]
     pub pinned_too_much: bool,
+    /// The next request is under the threshold, compacted if it is to be.
+    #[serde(skip)]
+    pub back_under: bool,
 }
 
 /// What would happen to this chat if a message were sent to `target` now.
 pub async fn outlook(state: &AppState, sid: &str, target: &Target<'_>) -> anyhow::Result<Outlook> {
     let window = window(state, target).await;
-    assess(state, sid, window, None)
+    // The same cut as a send makes, with the send's fallback for no window.
+    let profile = profile_for_request(target.stated, target.provider, target.stated.unwrap_or(16384));
+    assess(state, sid, window, profile.as_ref().filter(|p| p.active).map(|p| &p.truncation))
 }
 
 fn assess(state: &AppState, sid: &str, window: Value, cut: Option<&TruncationContract>) -> anyhow::Result<Outlook> {
     let setting = state.db.with_conn(|c| Ok(store::effective(c, sid)?))?;
     let size = window.value.map(|w| w as i64);
-    let history = crate::runtime::history(&state.db, sid, SummaryLimit::of(size, cut))?;
+    let history = crate::runtime::history(&state.db, sid, SummaryLimit::of(size, cut), cut)?;
     let used = next_tokens(state, sid, &history)?;
     let at = size.map(|w| threshold(w, setting.limit_tokens));
     let limit = size.and_then(|w| own_limit(w, setting.limit_tokens));
     let helps = size.zip(at).is_some_and(|(w, at)| history.compaction_helps(used, at, w));
     let on = setting.enabled && !setting.paused;
-    let pinned_too_much = on
-        && history.pinned > 0
-        && size.zip(at).is_some_and(|(w, at)| {
-            let after = if used >= at && helps { used - history.gain().max(0) } else { used };
-            after >= w
-        });
+    let after = match at {
+        Some(at) if on && used >= at && helps => used - history.gain().max(0),
+        _ => used,
+    };
+    // Only where the request would fit without them.
+    let pinned_too_much =
+        on && history.pinned > 0 && size.is_some_and(|w| after >= w && after - history.pinned < w);
+    let back_under = at.is_some_and(|at| after < at);
     let (kind, message) = match at {
         _ if setting.paused => (
             State::Off,
@@ -222,10 +229,10 @@ fn assess(state: &AppState, sid: &str, window: Value, cut: Option<&TruncationCon
         ),
         Some(_) => (State::Ok, "Nothing needs tucking away yet.".to_string()),
     };
-    Ok(Outlook { state: kind, message, window, threshold: at, next_message_tokens: used, pinned_too_much })
+    Ok(Outlook { state: kind, message, window, threshold: at, next_message_tokens: used, pinned_too_much, back_under })
 }
 
-/// What `runtime::compile_context_with` returns.
+/// What `runtime::compile_capped` returns.
 pub type Compiled = (Vec<ChatMessage>, Option<CompactionResult>, i64, ReplayHistory);
 
 /// What a send does about compaction.
@@ -272,7 +279,7 @@ fn worth_asking(state: &AppState, sid: &str, new_text: &str) -> anyhow::Result<b
     if !setting.enabled || setting.paused {
         return Ok(false);
     }
-    let history = crate::runtime::history(&state.db, sid, None)?;
+    let history = crate::runtime::history(&state.db, sid, None, None)?;
     let used = next_tokens(state, sid, &history)?.saturating_add(approx_tokens(new_text));
     Ok(used >= threshold(SMALLEST_WINDOW, setting.limit_tokens))
 }
@@ -329,7 +336,7 @@ pub fn decide(
             let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
             if o.pinned_too_much {
                 plan.tell_pinned = told.insert(chat);
-            } else {
+            } else if o.back_under {
                 told.remove(&chat);
             }
         }

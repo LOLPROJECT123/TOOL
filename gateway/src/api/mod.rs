@@ -1019,6 +1019,25 @@ pub(crate) struct SendMessageReq {
     pub(crate) queued: Option<crate::chat_queue::Queued>,
 }
 
+/// Ends a streamed run whose task panics, so that the chat does not stay
+/// "working".
+pub(crate) struct EndOnPanic {
+    pub(crate) hub: RunHub,
+    pub(crate) db: crate::db::Database,
+    pub(crate) session_id: String,
+    pub(crate) epoch: String,
+}
+
+impl Drop for EndOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.hub.is_working(&self.session_id) {
+            let _ = self.db.update_session_status(&self.session_id, "error");
+            let data = serde_json::json!({ "error": "Something went wrong while writing the reply." });
+            self.hub.finish(&self.session_id, &self.epoch, RunState::Failed, "error", data);
+        }
+    }
+}
+
 /// The answer of a send that runs in its own task, so that a client that
 /// leaves does not lose the message.
 async fn own_task(task: tokio::task::JoinHandle<axum::response::Response>) -> axum::response::Response {
@@ -1708,6 +1727,14 @@ pub(crate) async fn stream_message(
     };
 
     let _ = state.db.update_session_status(&session_id, "running");
+    let end_on_panic = || EndOnPanic {
+        hub: hub.clone(),
+        db: state.db.clone(),
+        session_id: session_id.clone(),
+        epoch: epoch.clone(),
+    };
+    let _preparing = end_on_panic();
+    let writing = end_on_panic();
 
     // Only when the client stated its window or the provider is local: the 16384 fallback is a
     // guess and must not truncate ordinary cloud chats.
@@ -1817,6 +1844,7 @@ pub(crate) async fn stream_message(
     let epoch_bg = epoch.clone();
 
     let handle = tokio::spawn(trace.clone().scope(async move {
+      let _writing = writing;
       let emit = |event: &str, data: serde_json::Value| hub_bg.publish(&sid_bg, &epoch_bg, event, data);
       // Producer body keeps its previous indentation so the diff stays reviewable.
       let produce = async {

@@ -197,12 +197,23 @@ const SUMMARY_PREFIX_TOKENS: i64 = 4;
 
 /// Read only. A large tool output counts as no more than the pointer that
 /// replaces it in the prompt.
-pub fn history(db: &Database, session_id: &str, limit: Option<SummaryLimit>) -> Result<History> {
+pub fn history(
+    db: &Database,
+    session_id: &str,
+    limit: Option<SummaryLimit>,
+    cut: Option<&small_window::TruncationContract>,
+) -> Result<History> {
     let all = db.list_events_since(session_id, 0)?;
     let active = active_events(&all);
     let none = HashMap::new();
+    // A small window cuts every message but the user's current one.
+    let current = active.iter().rev().find(|e| render_event(e, &none, limit).0 == "user").map(|e| &e.id);
     let size = |e: &EventRecord| {
-        let tokens = approx_tokens(&render_event(e, &none, limit).1);
+        let mut sent = render_event(e, &none, limit).1;
+        if let Some(cut) = cut.filter(|_| current != Some(&e.id)) {
+            sent = small_window::truncate_for_small_window(&sent, cut).content;
+        }
+        let tokens = approx_tokens(&sent);
         let large = e.payload["text"].as_str().is_some_and(|t| t.len() > offload::OFFLOAD_THRESHOLD_BYTES);
         if e.event_type == "tool_output" && large {
             tokens.min((offload::POINTER_MAX_BYTES as f64 / 3.8) as i64)
@@ -215,7 +226,8 @@ pub fn history(db: &Database, session_id: &str, limit: Option<SummaryLimit>) -> 
     let (candidates, _) = foldable(&active);
     let folded: Vec<i64> =
         candidates.iter().filter(|e| !e.pinned && e.event_type != "compaction_summary").map(|e| size(e)).collect();
-    let summaries = active.iter().filter(|e| e.event_type == "compaction_summary");
+    // Only a summary this compaction would fold in: a later one stays.
+    let summaries = candidates.iter().filter(|e| !e.pinned && e.event_type == "compaction_summary");
     let carried: i64 = summaries
         .clone()
         .filter_map(|e| e.payload["summary"]["lines"].as_array())
@@ -317,6 +329,7 @@ pub fn compile_context_for_replay(
     compile_context_with(db, session_id, &CompactOptions::new(context_limit, threshold_ratio, force))
 }
 
+#[cfg(test)]
 /// `compile_context_for_replay` with explicit options. A compaction the
 /// runtime chose itself that is refused (cap, verification, storage) leaves
 /// the history untouched and the chat continues uncompacted; a forced one
@@ -334,8 +347,10 @@ pub fn compile_context_with(
     compile_capped(db, session_id, opts, None)
 }
 
-/// `compile_context_with`, with no more of an earlier summary than `limit`
-/// lets into the prompt (#145).
+/// The history as a prompt, compacted first as `opts` says, with no more of an
+/// earlier summary than `limit` lets in (#145). A compaction the runtime chose
+/// itself that is refused leaves the history untouched; a forced one returns
+/// the error.
 pub fn compile_capped(
     db: &Database,
     session_id: &str,

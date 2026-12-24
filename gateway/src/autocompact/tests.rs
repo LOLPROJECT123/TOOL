@@ -94,6 +94,16 @@ fn add(e: &Env, sid: &str, kind: &str, tokens: usize, pinned: bool) -> EventReco
     e.db.append_event(sid, actor, "x", event, json!({ "text": text(tokens), "tool": "t" }), pinned).unwrap()
 }
 
+/// `tokens` in messages short enough that no small window cuts them.
+fn bulk(e: &Env, sid: &str, kind: &str, tokens: usize, pinned: bool) {
+    for _ in 0..tokens / 1_000 {
+        add(e, sid, kind, 1_000, pinned);
+    }
+    if tokens % 1_000 > 0 {
+        add(e, sid, kind, tokens % 1_000, pinned);
+    }
+}
+
 /// `n` messages of `tokens` each, user and assistant in turn.
 fn seed(e: &Env, sid: &str, n: usize, tokens: usize) {
     for i in 0..n {
@@ -138,11 +148,11 @@ async fn the_states_change_at_the_threshold_itself() {
         let sid = chat(&e);
         seed(&e, &sid, 6, 100);
         let soon = at * 9 / 10;
-        add(&e, &sid, "user", soon - 600 - 1, false);
+        bulk(&e, &sid, "user", soon - 600 - 1, false);
         assert_eq!(look(&e, &sid, Some(window)).await.state, State::Ok);
         add(&e, &sid, "assistant", 1, false);
         assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
-        add(&e, &sid, "user", at - soon - 1, false);
+        bulk(&e, &sid, "user", at - soon - 1, false);
         assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
         add(&e, &sid, "assistant", 1, false);
         let now = look(&e, &sid, Some(window)).await;
@@ -155,7 +165,7 @@ async fn the_states_change_at_the_threshold_itself() {
 async fn an_unknown_window_never_compacts_and_says_so() {
     let e = env();
     let sid = chat(&e);
-    seed(&e, &sid, 10, 3_000);
+    seed(&e, &sid, 30, 1_000);
     let v = send(&e, &sid, None).await;
     assert!(v["compaction"].is_null() && v["auto_compaction_notice"].is_null(), "{v}");
     assert!(summaries(&e, &sid).is_empty());
@@ -283,7 +293,7 @@ async fn an_earlier_summary_keeps_its_lines_in_the_next() {
 async fn pinned_and_recent_messages_over_the_threshold_are_left_alone() {
     let e = env();
     let sid = chat(&e);
-    add(&e, &sid, "user", 6_500, true);
+    bulk(&e, &sid, "user", 6_500, true);
     seed(&e, &sid, 8, 100);
     for _ in 0..2 {
         let v = send(&e, &sid, Some(8_000)).await;
@@ -294,7 +304,7 @@ async fn pinned_and_recent_messages_over_the_threshold_are_left_alone() {
     // Where folding frees a good part of the window it is done, although
     // the chat stays over.
     let sid = chat(&e);
-    add(&e, &sid, "user", 6_500, true);
+    bulk(&e, &sid, "user", 6_500, true);
     seed(&e, &sid, 12, 600);
     let v = send(&e, &sid, Some(8_000)).await;
     assert!(v["compaction"].is_object(), "{v}");
@@ -611,7 +621,7 @@ async fn two_sends_at_once_keep_their_order() {
 async fn a_request_over_the_window_is_compacted_when_that_makes_it_fit() {
     let e = env();
     let sid = chat(&e);
-    add(&e, &sid, "user", 6_800, true);
+    bulk(&e, &sid, "user", 6_800, true);
     seed(&e, &sid, 10, 200);
     let v = send(&e, &sid, Some(8_000)).await;
     assert!(v["compaction"].is_object(), "{v}");
@@ -622,7 +632,7 @@ async fn a_request_over_the_window_is_compacted_when_that_makes_it_fit() {
 async fn pinned_messages_that_fill_the_window_are_spoken_of_once() {
     let e = env();
     let sid = chat(&e);
-    add(&e, &sid, "user", 8_200, true);
+    bulk(&e, &sid, "user", 8_200, true);
     seed(&e, &sid, 2, 10);
     let v = send(&e, &sid, Some(8_000)).await;
     assert_eq!(v["auto_compaction_notice"], PINNED_TOO_MUCH, "{v}");
@@ -762,11 +772,93 @@ async fn a_small_window_compacts_seldom_and_keeps_the_newest_lines() {
     }
 }
 
+/// One send as the handlers decide it, after the new message is stored: the
+/// tokens compiled, whether it compacted, and what the answer says.
+async fn decided(e: &Env, sid: &str, window: i64, cut: bool) -> (i64, bool, String) {
+    let target = Target { provider: "local_builtin", model: "m", stated: Some(window), endpoint: None };
+    let profile = crate::runtime::small_window::profile_for_request(Some(window), "ollama", window).unwrap();
+    let asked = super::ask(&e.state, sid, &target, "").await;
+    let plan = super::decide(&e.state, sid, asked, target.stated, cut.then_some(&profile.truncation), false);
+    let (_, done, used, _) = plan.compile(&e.db, sid, window).unwrap();
+    (used, done.is_some(), plan.notice(done.is_some()).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn large_pins_compact_only_to_fit_and_are_spoken_of_once() {
+    for (pins, cut) in [(6_300, true), (6_300, false), (6_400, true), (6_400, false)] {
+        let e = env();
+        let sid = chat(&e);
+        bulk(&e, &sid, "user", pins, true);
+        let (mut compactions, mut over, mut told) = (0, 0, 0);
+        for turn in 0..200 {
+            say(&e, &sid, turn * 2, 120);
+            let (used, compacted, notice) = decided(&e, &sid, 8_000, cut).await;
+            if compacted {
+                compactions += 1;
+                assert!(used < 8_000, "{pins}/{cut} turn {turn}: compacted and still {used} tokens");
+            }
+            over += usize::from(used >= 8_000);
+            told += usize::from(notice.contains(PINNED_TOO_MUCH));
+            say(&e, &sid, turn * 2 + 1, 120);
+        }
+        println!("{pins}/{cut}: {compactions} compactions, {over} over, told {told} times");
+        assert!(compactions > 0 && told <= 1, "{pins}/{cut}: {compactions} compactions, {over} over, told {told} times");
+        assert!(told == 1 || over == 0, "{pins}/{cut}: {over} over and not told");
+    }
+}
+
+#[tokio::test]
+async fn a_very_long_message_is_not_blamed_on_the_pins() {
+    let e = env();
+    let sid = chat(&e);
+    add(&e, &sid, "user", 10, true);
+    seed(&e, &sid, 6, 100);
+    add(&e, &sid, "user", 9_000, false);
+    for cut in [true, false] {
+        let (used, _, notice) = decided(&e, &sid, 8_000, cut).await;
+        assert!(used >= 8_000 && !notice.contains(PINNED_TOO_MUCH), "{used}: {notice}");
+    }
+}
+
+#[tokio::test]
+async fn a_pin_counts_as_no_more_than_a_small_window_sends_of_it() {
+    for (cut, blamed) in [(true, false), (false, true)] {
+        let e = env();
+        let sid = chat(&e);
+        add(&e, &sid, "user", 33_000, true);
+        seed(&e, &sid, 2, 10);
+        add(&e, &sid, "user", 10, false);
+        let (_, _, notice) = decided(&e, &sid, 32_000, cut).await;
+        assert_eq!(notice.contains(PINNED_TOO_MUCH), blamed, "cut {cut}: {notice}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_whose_task_panics_is_ended() {
+    let e = env();
+    let sid = chat(&e);
+    let epoch = e.state.agents.runs.begin(&sid).unwrap();
+    e.db.update_session_status(&sid, "running").unwrap();
+    let guard = crate::api::EndOnPanic {
+        hub: e.state.agents.runs.clone(),
+        db: e.db.clone(),
+        session_id: sid.clone(),
+        epoch,
+    };
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        tokio::task::yield_now().await;
+        panic!("a panic in a reply's task");
+    });
+    assert!(task.await.is_err());
+    free(&e, &sid, "panic");
+}
+
 #[tokio::test]
 async fn folding_that_would_free_next_to_nothing_is_not_done() {
     let e = env();
     let sid = chat(&e);
-    add(&e, &sid, "user", 5_900, true);
+    bulk(&e, &sid, "user", 5_900, true);
     seed(&e, &sid, 40, 10);
     // Over the threshold, and folding the short messages would only move
     // their words into a summary.
@@ -775,7 +867,7 @@ async fn folding_that_would_free_next_to_nothing_is_not_done() {
     assert_eq!(now.state, State::CannotHelp);
     // Nor for a gain of a few dozen tokens that would bring it under.
     let sid = chat(&e);
-    add(&e, &sid, "user", 5_420, true);
+    bulk(&e, &sid, "user", 5_420, true);
     seed(&e, &sid, 10, 60);
     let now = look(&e, &sid, Some(8_000)).await;
     assert_eq!((now.next_message_tokens, now.state), (6_020, State::CannotHelp));
