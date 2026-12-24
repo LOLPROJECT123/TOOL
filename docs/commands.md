@@ -73,7 +73,7 @@ as it is. Nothing is sent to a model. Without a name the copy is called
   chat's privacy class, model, chosen model and automatic compaction setting.
 - Skills are off in the copy, also ones that were on. You are told so; turn on the ones you need there.
 - A message that is still being answered is not copied, and you are told so.
-- Not copied: waiting messages, approvals, side questions, running commands and
+- Not copied: waiting messages, approvals, question-card answers, side questions, running commands and
   agents, reasoning, notes kept only for the first chat, and records of cost or
   actions. The copy starts with no costs and nothing is counted twice.
 - If anything cannot be copied, you get an error and no new chat.
