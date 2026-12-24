@@ -132,7 +132,8 @@ and unmounted when the owner leaves it.
 ### Tabs
 
 - **Home** (`web/src/mobile/home/`): Chat, queue / send-now, `/btw` side
-  questions, model picker, and the `Local Only` privacy chip.
+  questions, model picker, the `Local Only` privacy chip, and the composer
+  usage meter (`web/src/components/usage-meter/`).
 - **Agent** (`web/src/mobile/agent/`, tab `agent`): View active and recent
   agents, owner-only steps, and stop background commands. Starting agents from
   the phone is not available yet.
@@ -208,9 +209,9 @@ time while offline cannot load.
 - Automatic scheduled task execution (the Scheduled tile lets you write down
   and manage tasks, but nothing runs by itself yet).
 - Phone mic upload for the Voice screen.
-- Composer metrics meter UI (`#161` is not merged yet; the owner-only gateway
-  API is on `main`, see [usage-meter.md](usage-meter.md) and
-  [provider-balances.md](provider-balances.md)).
+- Wiring the new composer usage meter (`web/src/components/usage-meter/`) into
+  the full desktop layout (`web/src/App.tsx`); it is mounted in the phone
+  layout composer (`web/src/mobile/home/Composer.tsx`).
 - Wiring for the Desktop Parity Hub (`web/src/components/desktop-parity/`),
   Quote + Side Question (`web/src/components/quote-side/`), accessibility/i18n
   helpers (`web/src/i18n/`, [accessibility-i18n.md](accessibility-i18n.md)),
