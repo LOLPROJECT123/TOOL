@@ -607,7 +607,7 @@ fn plan(ws: &Path, map: &GitMap) -> Result<Plan, String> {
         }
         if !f.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git")) {
             return Err(format!(
-                "{} is a git settings file in the project: keep it outside the project (a file that `.git/config` includes can go into .git), from a normal terminal",
+                "{} is a git settings file in the project: move it out of the project from a normal terminal (a file that `.git/config` includes can also go into .git)",
                 shown(ws, &f)
             ));
         }

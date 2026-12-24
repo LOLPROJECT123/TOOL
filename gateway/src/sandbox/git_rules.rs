@@ -147,7 +147,7 @@ pub(crate) fn bwrap_args(map: &GitMap, ws: &Path) -> Result<Vec<PathBuf>, String
     let kept = kept(map);
     if let Some(file) = kept.files.iter().find(|f| !f.file_name().is_some_and(|n| n == ".git")) {
         return Err(git_map::refused(&format!(
-            "{} is a git settings file in the project: keep it outside the project (a file that `.git/config` includes can go into .git), from a normal terminal",
+            "{} is a git settings file in the project: move it out of the project from a normal terminal (a file that `.git/config` includes can also go into .git)",
             file.strip_prefix(&map.workspace).unwrap_or(file).display()
         )));
     }

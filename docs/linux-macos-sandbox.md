@@ -56,7 +56,7 @@ So that hook tools do not try to install hooks, sandboxed commands get
 ## Linux (bubblewrap)
 
 - A settings file in the project that `.git/config` includes (`include.path`)
-  stops commands: move it into `.git` or out of the project.
+  stops commands that may write: move it into `.git` or out of the project.
 - A git settings file of yours that lies in the project (for example
   `~/.gitconfig` linked into a dotfiles repository you opened) stops commands
   that may write: keep a copy outside the project instead of the link.

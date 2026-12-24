@@ -1545,6 +1545,9 @@ pub(super) mod tests {
         if file_link(&link, "ws/mine") {
             let map = scan_with(&ws, 100, &[link]).unwrap();
             assert_eq!(rel(&map, &map.files), [".git/config", "mine"]);
+            println!("EVIDENCE file link to a settings file (of the owner): tested");
+        } else {
+            println!("EVIDENCE file link to a settings file (of the owner): NOT TESTED: this account may not make file links");
         }
     }
 
@@ -1569,6 +1572,9 @@ pub(super) mod tests {
             let map = scan_with(&ws, 100, &[owners]).unwrap();
             assert_eq!(rel(&map, &map.files), [".git/config", "dot/settings"]);
             assert_eq!(rel(&map, &map.hooks_dirs), [".git/hooks", "h-beside"]);
+            println!("EVIDENCE file link to a settings file (with a relative include): tested");
+        } else {
+            println!("EVIDENCE file link to a settings file (with a relative include): NOT TESTED: this account may not make file links");
         }
 
         // Through a folder link, a step back over the link is turned down.
@@ -1644,15 +1650,19 @@ pub(super) mod tests {
             .success());
     }
 
-    /// False when this account may not make file links.
+    /// False only on Windows, when this account may not make file links.
     fn file_link(link: &Path, target: &str) -> bool {
         let link: PathBuf = link.components().collect();
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(target, link);
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
         #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_file(target.replace('/', "\\"), link);
-        made.is_ok()
+        {
+            std::os::windows::fs::symlink_file(target.replace('/', "\\"), link).is_ok()
+        }
     }
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
