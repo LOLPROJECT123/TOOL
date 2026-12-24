@@ -413,6 +413,15 @@ export function popoverFit(anchorTop: number, page: { top: number; height: numbe
 }
 
 /**
+ * The boxes of the layout whose size says that the popover's strip may have
+ * moved. The chat's main box is one: it changes when the tab bar comes back on a
+ * page that gets higher, which pushes the strip up without resizing the others.
+ */
+export function popoverBoxes<T>(popover: { closest(selector: string): T | null }): T[] {
+  return ['.m-root', '.m-home-dock', '.m-main'].map((s) => popover.closest(s)).filter((box) => box !== null);
+}
+
+/**
  * Whether the page is too low for the strip and the notice about a failed save
  * together: under 31 lines of text. `height` is the visible height, which a
  * phone keyboard lowers, and `rem` the height of one line.

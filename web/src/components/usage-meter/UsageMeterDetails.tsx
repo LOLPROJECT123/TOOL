@@ -33,6 +33,7 @@ import {
   settleBalanceWrite,
   mayMoveFocus,
   balanceWarning,
+  popoverBoxes,
   popoverFit,
   type BalanceFailure,
 } from './format';
@@ -963,11 +964,9 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
     };
     fit();
     // The phone layout takes its new height a moment after the window does, and
-    // the dock moves the strip as it grows, so both boxes are watched.
+    // what is in it moves the strip, so its boxes are watched.
     const resized = new ResizeObserver(fit);
-    if (root) resized.observe(root);
-    const dock = popover.closest('.m-home-dock');
-    if (dock) resized.observe(dock);
+    for (const box of popoverBoxes(popover)) resized.observe(box);
     window.addEventListener('resize', fit);
     window.visualViewport?.addEventListener('resize', fit);
     window.visualViewport?.addEventListener('scroll', fit);

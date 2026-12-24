@@ -34,6 +34,7 @@ import {
   popoverFit,
   focusAfterDismiss,
   lowForNotice,
+  popoverBoxes,
 } from './format.ts';
 import { readFileSync } from 'node:fs';
 
@@ -736,6 +737,13 @@ test('the popover stays under the top of the page, coming down over the strip if
   // A phone keyboard moves the page down: room is counted from its top.
   assert.deepEqual(popoverFit(500, { top: 200, height: 320 }), { maxHeight: 'min(36rem, 224px)', bottom: '' });
   assert.equal(popoverFit(280, { top: 200, height: 320 }).bottom, 'calc(100% + 0.5rem - 32px)');
+});
+
+test('the popover is measured again when the chat\'s main box changes, as with the tab bar', () => {
+  const inside = (...there) => ({ closest: (selector) => (there.includes(selector) ? selector : null) });
+  assert.deepEqual(popoverBoxes(inside('.m-root', '.m-home-dock', '.m-main')), ['.m-root', '.m-home-dock', '.m-main']);
+  assert.deepEqual(popoverBoxes(inside('.m-root')), ['.m-root']);
+  assert.deepEqual(popoverBoxes(inside()), []);
 });
 
 test('under 31 lines of visible text the notice gets the strip\'s room', () => {
