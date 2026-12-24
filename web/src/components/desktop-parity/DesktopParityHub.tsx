@@ -71,11 +71,13 @@ class ScreenErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySta
   render() {
     if (this.state.hasError) {
       return (
-        <div className="dph-state-card" role="alert">
-          <h3 className="dph-state-title">{this.props.title} ran into a problem</h3>
-          <p className="dph-state-body">
-            This screen could not be displayed right now. The rest of the app is unaffected.
-          </p>
+        <div className="dph-state-card">
+          <div role="alert">
+            <h2 className="dph-state-title">{this.props.title} ran into a problem</h2>
+            <p className="dph-state-body">
+              This screen could not be displayed right now. The rest of the app is unaffected.
+            </p>
+          </div>
           <div className="dph-state-actions">
             <button
               type="button"
@@ -173,8 +175,8 @@ function RecentsPanel({ entry, onPick, onRetry, onClose }: RecentsPanelProps) {
         </p>
       )}
       {!state.loading && state.error && (
-        <div className="dph-recents-error-wrap" role="alert">
-          <p className="dph-recents-error">{state.error}</p>
+        <div className="dph-recents-error-wrap">
+          <p className="dph-recents-error" role="alert">{state.error}</p>
           <button type="button" className="dph-action-btn" onClick={onRetry}>
             Try again
           </button>
@@ -428,8 +430,8 @@ export function DesktopParityHub({
             Loading…
           </div>
         ) : visibleSlots.length === 0 ? (
-          <div className="dph-empty-filter" role="status">
-            <p className="dph-state-body">No matching screens.</p>
+          <div className="dph-empty-filter">
+            <p className="dph-state-body" role="status">No matching screens.</p>
             <button
               type="button"
               className="dph-action-btn"

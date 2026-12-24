@@ -16,8 +16,11 @@ import {
   formatSince,
   formatSpeed,
   formatTokens,
+  isKnown,
   KIND_LABEL,
   moneyPeriodNote,
+  parseUsageHistoryResponse,
+  parseUsageMeterResponse,
   providerLabel,
   remainingTokensValue,
   ringPercent,
@@ -464,4 +467,103 @@ test('formatMeterError returns honest 403 and 404 messages', () => {
   assert.equal(formatMeterError(401), 'Not signed in.');
   assert.equal(formatMeterError(0), "Can't reach Harness.");
   assert.equal(formatMeterError(500, 'Server busy'), 'Server busy');
+});
+
+test('isKnown rejects unexpected kinds and non-finite numbers', () => {
+  assert.equal(isKnown({ kind: 'exact', value: 12, unit: 'tokens' }), true);
+  assert.equal(isKnown({ kind: 'estimated', value: 0, unit: 'USD' }), true);
+  assert.equal(isKnown({ kind: 'unknown', value: 5, unit: 'tokens' }), false);
+  assert.equal(isKnown({ kind: 'approx', value: 5, unit: 'tokens' }), false);
+  assert.equal(isKnown({ kind: 'exact', value: Number.NaN, unit: 'tokens' }), false);
+});
+
+test('string guards protect providerLabel, balanceCurrency, and formatMoney from non-strings', () => {
+  assert.equal(providerLabel(null), 'Unknown provider');
+  assert.equal(providerLabel(42), 'Unknown provider');
+  assert.equal(
+    balanceCurrency({
+      provider: 'openai',
+      reported: { kind: 'unknown', unit: 123 },
+      entered: null,
+      remaining: { kind: 'unknown', unit: null },
+    }, 99),
+    'USD',
+  );
+  assert.equal(formatMoney({ kind: 'exact', value: 3.5, unit: 999 }, null), '$3.50');
+});
+
+test('parseUsageMeterResponse rejects missing/non-object payloads and sanitizes malformed nested entries', () => {
+  assert.equal(parseUsageMeterResponse(null), null);
+  assert.equal(parseUsageMeterResponse('oops'), null);
+  assert.equal(parseUsageMeterResponse([]), null);
+  assert.equal(parseUsageMeterResponse({}), null);
+
+  const parsed = parseUsageMeterResponse({
+    session_id: 123,
+    generated_at: '2026-12-23T09:00:00Z',
+    context: {
+      provider: 42,
+      model: 'claude-sonnet-4',
+      model_is_last_request: 'yes',
+      used: { kind: 'bogus', value: 99, unit: 123 },
+      total: 'bad',
+      percent: { kind: 'exact', value: Number.POSITIVE_INFINITY, unit: 'percent' },
+    },
+    speed: { last_reply: { kind: 'exact', value: 'fast', unit: 'tokens_per_second' } },
+    money: {
+      currency: 456,
+      chat: {
+        no_cost: false,
+        spent: { kind: 'exact', value: 0.5, unit: 'USD' },
+        providers: [null, { provider: 77 }, { provider: 'anthropic', spent: { kind: 'bad', value: 1 } }],
+      },
+      today: null,
+      all_time: {},
+    },
+    balances: 'not-an-array',
+    plans: [null, { provider: '  ' }, { provider: 'openai', used: { kind: 'bad', value: 50 }, resets_at: null }],
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.context.provider, '');
+  assert.deepEqual(parsed.context.used, { kind: 'unknown', unit: 'tokens' });
+  assert.deepEqual(parsed.context.total, { kind: 'unknown', unit: 'tokens' });
+  assert.deepEqual(parsed.context.percent, { kind: 'unknown', unit: 'percent' });
+  assert.deepEqual(parsed.speed.last_reply, { kind: 'unknown', unit: 'tokens_per_second' });
+  assert.equal(parsed.money.currency, 'USD');
+  assert.equal(parsed.money.chat.providers.length, 1);
+  assert.equal(parsed.money.chat.providers[0].provider, 'anthropic');
+  assert.deepEqual(parsed.money.chat.providers[0].spent, { kind: 'unknown', unit: 'USD' });
+  assert.deepEqual(parsed.balances, []);
+  assert.equal(parsed.plans.length, 1);
+  assert.deepEqual(parsed.plans[0].used, { kind: 'unknown', unit: 'percent' });
+  assert.deepEqual(parsed.plans[0].resets_at, { kind: 'unknown', unit: 'unix_seconds' });
+});
+
+test('parseUsageHistoryResponse rejects non-objects and filters malformed rows', () => {
+  assert.equal(parseUsageHistoryResponse(null), null);
+  assert.equal(parseUsageHistoryResponse([]), null);
+  assert.equal(parseUsageHistoryResponse({ from: '2026-12-01' }), null);
+
+  const nonArray = parseUsageHistoryResponse({
+    from: '2026-12-01',
+    to: '2026-12-02',
+    currency: 'USD',
+    rows: 'bad',
+  });
+  assert.deepEqual(nonArray?.rows, []);
+
+  const filtered = parseUsageHistoryResponse({
+    from: '2026-12-01',
+    to: '2026-12-02',
+    currency: 'EUR',
+    rows: [
+      null,
+      { date: '2026-12-01', provider: 123 },
+      { date: '2026-12-02', provider: 'anthropic', spent: { kind: 'invalid', value: 10, unit: 'EUR' } },
+    ],
+  });
+  assert.equal(filtered?.rows.length, 1);
+  assert.equal(filtered?.rows[0].provider, 'anthropic');
+  assert.deepEqual(filtered?.rows[0].spent, { kind: 'unknown', unit: 'EUR' });
 });

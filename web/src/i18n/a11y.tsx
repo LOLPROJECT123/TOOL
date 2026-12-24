@@ -15,6 +15,7 @@ import {
   createTrapStack,
   dequeueAnnouncement,
   enqueueAnnouncement,
+  shouldWrapFocusTrap,
   type AnnouncerQueueState,
 } from './a11yHelpers.ts';
 import { getNextRovingIndex, useI18n } from './index.ts';
@@ -162,8 +163,14 @@ export function AnnouncerProvider({ children }: AnnouncerProviderProps) {
   useEffect(() => {
     const timers = timersRef.current;
     return () => {
-      if (timers.polite !== null) clearTimeout(timers.polite);
-      if (timers.assertive !== null) clearTimeout(timers.assertive);
+      if (timers.polite !== null) {
+        clearTimeout(timers.polite);
+        timers.polite = null;
+      }
+      if (timers.assertive !== null) {
+        clearTimeout(timers.assertive);
+        timers.assertive = null;
+      }
     };
   }, []);
 
@@ -213,6 +220,9 @@ export function useAnnouncer(): AnnouncerContextValue {
 
 function isElementVisible(el: HTMLElement): boolean {
   if (el.hasAttribute('hidden') || el.hasAttribute('disabled')) {
+    return false;
+  }
+  if (typeof el.matches === 'function' && el.matches(':disabled')) {
     return false;
   }
   if (el.closest('[hidden], [aria-hidden="true"], [inert]')) {
@@ -317,12 +327,14 @@ export function useFocusTrap(
       const last = focusable[focusable.length - 1];
       const current = document.activeElement;
 
+      const isContainer = current === container;
+      const isInside = container.contains(current);
       if (event.shiftKey) {
-        if (current === first || !container.contains(current)) {
+        if (shouldWrapFocusTrap('backward', current === first, isContainer, isInside)) {
           event.preventDefault();
           last.focus();
         }
-      } else if (current === last || !container.contains(current)) {
+      } else if (shouldWrapFocusTrap('forward', current === last, isContainer, isInside)) {
         event.preventDefault();
         first.focus();
       }

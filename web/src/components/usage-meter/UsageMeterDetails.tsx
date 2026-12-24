@@ -158,6 +158,31 @@ function BalanceEditor({
   const amountId = useId();
   const dateId = useId();
   const currencyId = useId();
+  const label = providerLabel(provider);
+
+  const mountedRef = useRef(true);
+  const openerBtnRef = useRef<HTMLButtonElement>(null);
+  const amountInputRef = useRef<HTMLInputElement>(null);
+  const confirmClearBtnRef = useRef<HTMLButtonElement>(null);
+  const shouldRestoreFocusRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (confirmingClear) {
+      confirmClearBtnRef.current?.focus();
+    } else if (editing) {
+      amountInputRef.current?.focus();
+    } else if (shouldRestoreFocusRef.current) {
+      shouldRestoreFocusRef.current = false;
+      openerBtnRef.current?.focus();
+    }
+  }, [editing, confirmingClear]);
 
   const openEditor = () => {
     setAmount(initialAmount !== undefined ? String(initialAmount) : '');
@@ -180,13 +205,17 @@ function BalanceEditor({
     setFormError(null);
     try {
       await saveBalance(provider, check.value);
+      if (!mountedRef.current) return;
       setEditing(false);
       setConfirmingClear(false);
       onSaved();
     } catch (err) {
+      if (!mountedRef.current) return;
       setFormError(err instanceof Error ? err.message : 'Could not save balance.');
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -195,34 +224,51 @@ function BalanceEditor({
     setFormError(null);
     try {
       await clearBalance(provider);
+      if (!mountedRef.current) return;
       setEditing(false);
       setConfirmingClear(false);
       onSaved();
     } catch (err) {
+      if (!mountedRef.current) return;
       setFormError(err instanceof Error ? err.message : 'Could not clear balance.');
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   if (confirmingClear) {
     return (
-      <div className="um-confirm-box" role="alert">
-        <p className="um-confirm-text">Clear the saved balance for {providerLabel(provider)}?</p>
+      <div className="um-confirm-box" role="group" aria-label={`Confirm clearing balance for ${label}`}>
+        <p className="um-confirm-text">Clear the saved balance for {label}?</p>
         {formError && (
           <p className="um-inline-error" role="alert">
             {formError}
           </p>
         )}
         <div className="um-balance-actions">
-          <button type="button" className="um-btn um-btn-danger" disabled={busy} onClick={() => void handleClear()}>
+          <button
+            ref={confirmClearBtnRef}
+            type="button"
+            className="um-btn um-btn-danger"
+            disabled={busy}
+            aria-label={`Confirm clear balance for ${label}`}
+            onClick={() => void handleClear()}
+          >
             {busy ? 'Clearing…' : 'Confirm clear'}
           </button>
           <button
             type="button"
             className="um-btn um-btn-quiet"
             disabled={busy}
-            onClick={() => setConfirmingClear(false)}
+            aria-label={`Cancel clearing balance for ${label}`}
+            onClick={() => {
+              if (!editing) {
+                shouldRestoreFocusRef.current = true;
+              }
+              setConfirmingClear(false);
+            }}
           >
             Cancel
           </button>
@@ -234,7 +280,13 @@ function BalanceEditor({
   if (!editing) {
     return (
       <div className="um-balance-actions">
-        <button type="button" className="um-btn" onClick={openEditor}>
+        <button
+          ref={openerBtnRef}
+          type="button"
+          className="um-btn"
+          aria-label={hasEntered ? `Update balance for ${label}` : `Set balance for ${label}`}
+          onClick={openEditor}
+        >
           {hasEntered ? 'Update balance' : 'Set balance'}
         </button>
         {hasEntered && (
@@ -242,6 +294,7 @@ function BalanceEditor({
             type="button"
             className="um-btn um-btn-quiet"
             disabled={busy}
+            aria-label={`Clear balance for ${label}`}
             onClick={() => {
               setFormError(null);
               setConfirmingClear(true);
@@ -265,6 +318,7 @@ function BalanceEditor({
         <label className="um-field" htmlFor={amountId}>
           <span>Amount</span>
           <input
+            ref={amountInputRef}
             id={amountId}
             type="number"
             inputMode="decimal"
@@ -304,7 +358,12 @@ function BalanceEditor({
         </p>
       )}
       <div className="um-balance-actions">
-        <button type="submit" className="um-btn um-btn-primary" disabled={busy}>
+        <button
+          type="submit"
+          className="um-btn um-btn-primary"
+          disabled={busy}
+          aria-label={`Save balance for ${label}`}
+        >
           {busy ? 'Saving…' : 'Save balance'}
         </button>
         {hasEntered && (
@@ -312,12 +371,22 @@ function BalanceEditor({
             type="button"
             className="um-btn um-btn-danger"
             disabled={busy}
+            aria-label={`Clear balance for ${label}`}
             onClick={() => setConfirmingClear(true)}
           >
             Clear
           </button>
         )}
-        <button type="button" className="um-btn um-btn-quiet" disabled={busy} onClick={() => setEditing(false)}>
+        <button
+          type="button"
+          className="um-btn um-btn-quiet"
+          disabled={busy}
+          aria-label={`Cancel balance edit for ${label}`}
+          onClick={() => {
+            shouldRestoreFocusRef.current = true;
+            setEditing(false);
+          }}
+        >
           Cancel
         </button>
       </div>
@@ -379,7 +448,7 @@ function BalanceRow({
         provider={entry.provider}
         currency={entryCurrency}
         initialAmount={enteredAmount}
-        hasEntered={entry.entered !== null}
+        hasEntered={Boolean(entry.entered)}
         onSaved={onSaved}
       />
     </div>
@@ -424,8 +493,8 @@ function HistoryTab({ fallbackCurrency }: { fallbackCurrency: string }) {
 
   if (error) {
     return (
-      <div className="um-state-card" role="alert">
-        <p>{error}</p>
+      <div className="um-state-card">
+        <p role="alert">{error}</p>
         <button type="button" className="um-btn" onClick={() => setAttempt((n) => n + 1)}>
           Try again
         </button>
@@ -512,6 +581,37 @@ function MeterContent({
   onUpdated,
 }: Omit<UsageMeterDetailsProps, 'mode' | 'onClose' | 'triggerRef'>) {
   const [tab, setTab] = useState<'overview' | 'history'>('overview');
+  const tabsId = useId();
+  const overviewTabRef = useRef<HTMLButtonElement>(null);
+  const historyTabRef = useRef<HTMLButtonElement>(null);
+  const overviewTabId = `${tabsId}-tab-overview`;
+  const historyTabId = `${tabsId}-tab-history`;
+  const overviewPanelId = `${tabsId}-panel-overview`;
+  const historyPanelId = `${tabsId}-panel-history`;
+
+  const activateTab = (next: 'overview' | 'history', moveFocus = false) => {
+    setTab(next);
+    if (moveFocus) {
+      (next === 'overview' ? overviewTabRef : historyTabRef).current?.focus();
+    }
+  };
+
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    const isRtl =
+      typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
+    const nextKey = isRtl ? 'ArrowLeft' : 'ArrowRight';
+    const prevKey = isRtl ? 'ArrowRight' : 'ArrowLeft';
+    if (event.key === nextKey || event.key === prevKey) {
+      event.preventDefault();
+      activateTab(tab === 'overview' ? 'history' : 'overview', true);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      activateTab('overview', true);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      activateTab('history', true);
+    }
+  };
 
   if (loading && !data) {
     return <p className="um-empty">Loading usage details…</p>;
@@ -519,11 +619,13 @@ function MeterContent({
 
   if (error && !data) {
     return (
-      <div className="um-state-card" role="alert">
-        <p className="um-state-title">
-          {errorStatus === 404 ? 'Usage meter unavailable' : 'Could not load usage details'}
-        </p>
-        <p className="um-meta">{error}</p>
+      <div className="um-state-card">
+        <div role="alert">
+          <p className="um-state-title">
+            {errorStatus === 404 ? 'Usage meter unavailable' : 'Could not load usage details'}
+          </p>
+          <p className="um-meta">{error}</p>
+        </div>
         <button type="button" className="um-btn" onClick={onRetry}>
           Try again
         </button>
@@ -552,31 +654,43 @@ function MeterContent({
     <div className="um-details-content">
       <div className="um-tabs" role="tablist" aria-label="Usage sections">
         <button
+          ref={overviewTabRef}
+          id={overviewTabId}
           type="button"
           role="tab"
           aria-selected={tab === 'overview'}
+          aria-controls={overviewPanelId}
+          tabIndex={tab === 'overview' ? 0 : -1}
           className={tab === 'overview' ? 'um-tab um-tab-active' : 'um-tab'}
-          onClick={() => setTab('overview')}
+          onClick={() => activateTab('overview')}
+          onKeyDown={handleTabKeyDown}
         >
           Overview
         </button>
         <button
+          ref={historyTabRef}
+          id={historyTabId}
           type="button"
           role="tab"
           aria-selected={tab === 'history'}
+          aria-controls={historyPanelId}
+          tabIndex={tab === 'history' ? 0 : -1}
           className={tab === 'history' ? 'um-tab um-tab-active' : 'um-tab'}
-          onClick={() => setTab('history')}
+          onClick={() => activateTab('history')}
+          onKeyDown={handleTabKeyDown}
         >
           History (30d)
         </button>
       </div>
 
       {error && (
-        <div className="um-warn-note" role="alert">
-          <p className="um-warn-text">{error}</p>
-          <p className="um-meta">
-            Showing last answer from {formatMeasuredAt(data.generated_at)}.
-          </p>
+        <div className="um-warn-note">
+          <div role="alert">
+            <p className="um-warn-text">{error}</p>
+            <p className="um-meta">
+              Showing last answer from {formatMeasuredAt(data.generated_at)}.
+            </p>
+          </div>
           <button type="button" className="um-btn" onClick={onRetry}>
             Try again
           </button>
@@ -584,9 +698,11 @@ function MeterContent({
       )}
 
       {tab === 'history' ? (
-        <HistoryTab fallbackCurrency={currency} />
+        <div id={historyPanelId} role="tabpanel" aria-labelledby={historyTabId}>
+          <HistoryTab fallbackCurrency={currency} />
+        </div>
       ) : (
-        <div className="um-sections">
+        <div id={overviewPanelId} role="tabpanel" aria-labelledby={overviewTabId} className="um-sections">
           <section className="um-section" aria-label="Context window">
             <div className="um-section-head">
               <h3>Context</h3>
@@ -751,6 +867,7 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
   const { mode, onClose, triggerRef, ...contentProps } = props;
   const popoverRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const shouldRestoreFocusRef = useRef(true);
   const headingId = useId();
   // A new function on every render of the caller, so it is not a dependency
   // below: that would move the focus again each time the numbers reload.
@@ -761,13 +878,15 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
 
   useEffect(() => {
     if (mode !== 'popover') return;
-    // Move focus into the popover on open; restore focus to trigger on close.
+    shouldRestoreFocusRef.current = true;
+    // Move focus into the popover on open; restore focus to trigger only on Escape/Close button.
     const triggerEl = triggerRef?.current ?? null;
     closeButtonRef.current?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
+        shouldRestoreFocusRef.current = true;
         onCloseRef.current();
       }
     };
@@ -777,6 +896,7 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
       if (popoverRef.current?.contains(target)) return;
       // Ignore presses on the toggle button so its click handler closes cleanly instead of re-opening.
       if (triggerRef?.current?.contains(target)) return;
+      shouldRestoreFocusRef.current = false;
       onCloseRef.current();
     };
     document.addEventListener('keydown', onKeyDown);
@@ -784,7 +904,9 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('pointerdown', onPointerDown);
-      triggerEl?.focus();
+      if (shouldRestoreFocusRef.current) {
+        triggerEl?.focus();
+      }
     };
   }, [mode, triggerRef]);
 
@@ -813,7 +935,10 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
           ref={closeButtonRef}
           type="button"
           className="um-close-btn"
-          onClick={onClose}
+          onClick={() => {
+            shouldRestoreFocusRef.current = true;
+            onClose();
+          }}
           aria-label="Close"
         >
           <Icon path={ICONS.close} />

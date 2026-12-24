@@ -147,6 +147,7 @@
   font-size: 0.95rem;
   font-weight: 600;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .onb-status-detail {
@@ -215,6 +216,7 @@
   font-size: 0.95rem;
   font-weight: 600;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .onb-info-text {
@@ -246,7 +248,7 @@
   align-items: flex-start;
   gap: 12px;
   padding: 14px 16px;
-  text-align: left;
+  text-align: start;
   background: var(--bg-surface-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -275,6 +277,7 @@
   font-size: 0.95rem;
   font-weight: 600;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .onb-action-desc {
@@ -449,7 +452,7 @@
   margin: 0;
   padding: 0.875rem 1rem;
   align-items: flex-start;
-  text-align: left;
+  text-align: start;
 }
 
 .onb-error-inline .onb-error-icon {

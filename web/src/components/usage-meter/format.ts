@@ -4,6 +4,8 @@ import type {
   Kind,
   MeterValue,
   MoneyPeriod,
+  MoneyProviderLine,
+  PlanEntry,
   UsageHistoryResponse,
   UsageHistoryRow,
   UsageMeterContext,
@@ -25,7 +27,7 @@ export const SIGNED_OUT_MESSAGE = 'Not signed in.';
 export function isKnown(value: MeterValue | null | undefined): value is MeterValue & { value: number } {
   return Boolean(
     value &&
-      value.kind !== 'unknown' &&
+      (value.kind === 'exact' || value.kind === 'estimated') &&
       typeof value.value === 'number' &&
       Number.isFinite(value.value),
   );
@@ -33,6 +35,184 @@ export function isKnown(value: MeterValue | null | undefined): value is MeterVal
 
 export function unknownValue(unit: string): MeterValue {
   return { kind: 'unknown', unit };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeMeterValue(raw: unknown, fallbackUnit: string): MeterValue {
+  if (!isRecord(raw)) return unknownValue(fallbackUnit);
+  const unit = typeof raw.unit === 'string' && raw.unit.trim() ? raw.unit.trim() : fallbackUnit;
+  if (
+    (raw.kind === 'exact' || raw.kind === 'estimated') &&
+    typeof raw.value === 'number' &&
+    Number.isFinite(raw.value)
+  ) {
+    return {
+      kind: raw.kind,
+      value: raw.value,
+      unit,
+      ...(typeof raw.source === 'string' ? { source: raw.source } : {}),
+      ...(typeof raw.measured_at === 'string' ? { measured_at: raw.measured_at } : {}),
+      ...(typeof raw.at_least === 'boolean' ? { at_least: raw.at_least } : {}),
+    };
+  }
+  return unknownValue(unit);
+}
+
+function normalizeMoneyProviderLine(raw: unknown, currency: string): MoneyProviderLine | null {
+  if (!isRecord(raw) || typeof raw.provider !== 'string' || !raw.provider.trim()) {
+    return null;
+  }
+  return {
+    provider: raw.provider,
+    no_cost: raw.no_cost === true,
+    spent: normalizeMeterValue(raw.spent, currency),
+    ...(raw.reserved !== undefined ? { reserved: normalizeMeterValue(raw.reserved, currency) } : {}),
+    ...(raw.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(raw.unconfirmed, currency) } : {}),
+  };
+}
+
+function normalizeMoneyPeriod(raw: unknown, currency: string): MoneyPeriod {
+  if (!isRecord(raw)) {
+    return { no_cost: false, spent: unknownValue(currency), providers: [] };
+  }
+  const providers = Array.isArray(raw.providers)
+    ? raw.providers
+        .map((row) => normalizeMoneyProviderLine(row, currency))
+        .filter((row): row is MoneyProviderLine => row !== null)
+    : [];
+  return {
+    no_cost: raw.no_cost === true,
+    spent: normalizeMeterValue(raw.spent, currency),
+    ...(raw.reserved !== undefined ? { reserved: normalizeMeterValue(raw.reserved, currency) } : {}),
+    ...(raw.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(raw.unconfirmed, currency) } : {}),
+    ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
+    providers,
+  };
+}
+
+function normalizeBalanceEntry(raw: unknown, currency: string): BalanceEntry | null {
+  if (!isRecord(raw) || typeof raw.provider !== 'string' || !raw.provider.trim()) {
+    return null;
+  }
+  const entered =
+    isRecord(raw.entered) && typeof raw.entered.date === 'string' && raw.entered.date.trim() && isRecord(raw.entered.amount)
+      ? { amount: normalizeMeterValue(raw.entered.amount, currency), date: raw.entered.date }
+      : null;
+  return {
+    provider: raw.provider,
+    reported: normalizeMeterValue(raw.reported, currency),
+    entered,
+    remaining: normalizeMeterValue(raw.remaining, currency),
+    ...(typeof raw.used_more_than_entered === 'boolean' ? { used_more_than_entered: raw.used_more_than_entered } : {}),
+    ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
+  };
+}
+
+function normalizePlanEntry(raw: unknown): PlanEntry | null {
+  if (!isRecord(raw) || typeof raw.provider !== 'string' || !raw.provider.trim()) {
+    return null;
+  }
+  return {
+    provider: raw.provider,
+    used: normalizeMeterValue(raw.used, 'percent'),
+    resets_at: normalizeMeterValue(raw.resets_at, 'unix_seconds'),
+  };
+}
+
+export function parseUsageMeterResponse(raw: unknown): UsageMeterResponse | null {
+  if (!isRecord(raw) || !isRecord(raw.context) || !isRecord(raw.money)) {
+    return null;
+  }
+  const currency =
+    typeof raw.money.currency === 'string' && raw.money.currency.trim()
+      ? raw.money.currency.trim()
+      : 'USD';
+  const context: UsageMeterContext = {
+    provider: typeof raw.context.provider === 'string' ? raw.context.provider : '',
+    model: typeof raw.context.model === 'string' ? raw.context.model : '',
+    model_is_last_request: raw.context.model_is_last_request === true,
+    used: normalizeMeterValue(raw.context.used, 'tokens'),
+    total: normalizeMeterValue(raw.context.total, 'tokens'),
+    percent: normalizeMeterValue(raw.context.percent, 'percent'),
+  };
+  const speedRaw = isRecord(raw.speed) ? raw.speed.last_reply : undefined;
+  const todayRaw = isRecord(raw.money.today) ? raw.money.today : undefined;
+  const allTimeRaw = isRecord(raw.money.all_time) ? raw.money.all_time : undefined;
+
+  const balances = Array.isArray(raw.balances)
+    ? raw.balances
+        .map((entry) => normalizeBalanceEntry(entry, currency))
+        .filter((entry): entry is BalanceEntry => entry !== null)
+    : [];
+  const plans = Array.isArray(raw.plans)
+    ? raw.plans
+        .map((plan) => normalizePlanEntry(plan))
+        .filter((plan): plan is PlanEntry => plan !== null)
+    : [];
+
+  return {
+    session_id: typeof raw.session_id === 'string' ? raw.session_id : '',
+    generated_at: typeof raw.generated_at === 'string' ? raw.generated_at : '',
+    context,
+    speed: { last_reply: normalizeMeterValue(speedRaw, 'tokens_per_second') },
+    money: {
+      currency,
+      chat: normalizeMoneyPeriod(raw.money.chat, currency),
+      today: {
+        ...normalizeMoneyPeriod(todayRaw, currency),
+        ...(todayRaw && typeof todayRaw.date === 'string' ? { date: todayRaw.date } : {}),
+      },
+      all_time: {
+        ...normalizeMoneyPeriod(allTimeRaw, currency),
+        ...(allTimeRaw && (typeof allTimeRaw.since === 'string' || allTimeRaw.since === null)
+          ? { since: allTimeRaw.since }
+          : {}),
+      },
+    },
+    balances,
+    plans,
+  };
+}
+
+export function parseUsageHistoryResponse(raw: unknown): UsageHistoryResponse | null {
+  if (!isRecord(raw) || typeof raw.from !== 'string' || typeof raw.to !== 'string') {
+    return null;
+  }
+  const currency =
+    typeof raw.currency === 'string' && raw.currency.trim() ? raw.currency.trim() : 'USD';
+  const rows: UsageHistoryRow[] = Array.isArray(raw.rows)
+    ? raw.rows
+        .map((row): UsageHistoryRow | null => {
+          if (
+            !isRecord(row) ||
+            typeof row.date !== 'string' ||
+            !row.date.trim() ||
+            typeof row.provider !== 'string' ||
+            !row.provider.trim()
+          ) {
+            return null;
+          }
+          return {
+            date: row.date,
+            provider: row.provider,
+            no_cost: row.no_cost === true,
+            ...(row.spent !== undefined ? { spent: normalizeMeterValue(row.spent, currency) } : {}),
+            ...(row.reserved !== undefined ? { reserved: normalizeMeterValue(row.reserved, currency) } : {}),
+            ...(row.unconfirmed !== undefined ? { unconfirmed: normalizeMeterValue(row.unconfirmed, currency) } : {}),
+          };
+        })
+        .filter((row): row is UsageHistoryRow => row !== null)
+    : [];
+
+  return {
+    from: raw.from,
+    to: raw.to,
+    currency,
+    rows,
+  };
 }
 
 export interface EffectiveContext extends UsageMeterContext {
@@ -150,7 +330,8 @@ function tinyLowerLimit(amount: number, currency: string): string {
 
 export function formatMoney(value: MeterValue | null | undefined, currency = 'USD'): string {
   if (!isKnown(value)) return 'Unknown';
-  const code = (value.unit && value.unit.length === 3 ? value.unit : currency) || 'USD';
+  const fallback = typeof currency === 'string' && currency.trim() ? currency.trim() : 'USD';
+  const code = typeof value.unit === 'string' && value.unit.trim().length === 3 ? value.unit.trim() : fallback;
   if (value.at_least && value.value >= 1e-12 && value.value < 0.0001) return tinyLowerLimit(value.value, code);
   const formatted = formatCurrencyAmount(value.value, code);
   if (formatted.startsWith('less than ')) {
@@ -224,6 +405,7 @@ export function formatResetAt(value: MeterValue | null | undefined): string {
 }
 
 export function providerLabel(provider: string): string {
+  if (typeof provider !== 'string') return 'Unknown provider';
   const clean = provider.trim();
   if (!clean) return 'Unknown provider';
   const map: Record<string, string> = {
@@ -254,7 +436,7 @@ export function providerLabel(provider: string): string {
 export function balanceCurrency(entry: BalanceEntry, fallback = 'USD'): string {
   const candidates = [entry.entered?.amount.unit, entry.remaining?.unit, entry.reported?.unit, fallback];
   for (const unit of candidates) {
-    if (unit && /^[A-Za-z]{3}$/.test(unit.trim())) {
+    if (typeof unit === 'string' && /^[A-Za-z]{3}$/.test(unit.trim())) {
       return unit.trim().toUpperCase();
     }
   }

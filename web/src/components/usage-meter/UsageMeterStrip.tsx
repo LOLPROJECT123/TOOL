@@ -231,8 +231,12 @@ export function UsageMeterStrip({
           selectedModel={selectedModel}
           selectedProvider={selectedProvider}
           triggerRef={triggerRef}
-          onRetry={() => requestMeter(chatId)}
-          onUpdated={() => requestMeter(chatId)}
+          onRetry={() => {
+            if (activeChatRef.current) requestMeter(activeChatRef.current);
+          }}
+          onUpdated={() => {
+            if (activeChatRef.current) requestMeter(activeChatRef.current);
+          }}
           onClose={() => setOpen(false)}
         />
       )}
