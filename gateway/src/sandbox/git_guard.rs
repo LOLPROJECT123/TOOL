@@ -12,7 +12,8 @@
 //! - this cannot be decided.
 //!
 //! `write_file` also leaves an existing file with more than one name (hard
-//! link) unchanged.
+//! link) unchanged, and one that would gain a hidden value's placeholder
+//! (`hidden_values`).
 //!
 //! Reading is not affected.
 
@@ -55,9 +56,11 @@ pub fn check_write(as_written: &str, resolved: &Path) -> Result<(), String> {
 
 /// Write `bytes` to `path` (as returned by `resolve_for_write`), creating the
 /// file if it is missing. An existing file is changed only when it has one
-/// name: the count is read from the handle that is then written.
+/// name: the count is read from the handle that is then written, and so is
+/// what `hidden_values` compares with.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
     let mut file = std::fs::OpenOptions::new()
+        .read(super::hidden_values::must_read(bytes))
         .write(true)
         .create(true)
         .truncate(false)
@@ -67,6 +70,9 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
     if !matches!(link_count(&file), Ok(0 | 1)) {
         return Err(NotWritten::Linked);
     }
+    if !super::hidden_values::may_replace(&mut file, bytes).map_err(NotWritten::Io)? {
+        return Err(NotWritten::HiddenValue);
+    }
     file.set_len(0).and_then(|_| file.write_all(bytes)).map_err(NotWritten::Io)
 }
 
@@ -74,6 +80,7 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
 #[derive(Debug)]
 pub enum NotWritten {
     Linked,
+    HiddenValue,
     Io(io::Error),
 }
 
@@ -81,6 +88,7 @@ impl std::fmt::Display for NotWritten {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NotWritten::Linked => f.write_str(LINKED_REFUSAL),
+            NotWritten::HiddenValue => f.write_str(super::hidden_values::REFUSAL),
             NotWritten::Io(e) => e.fmt(f),
         }
     }
