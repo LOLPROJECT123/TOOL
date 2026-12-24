@@ -18,6 +18,7 @@ one with the arrow keys or the mouse.
 | `/compact`, `/compress` | Tuck away earlier messages |
 | `/stop` | Stop the reply being written |
 | `/btw`, `/side` | Ask a side question |
+| `/branch [name]`, `/fork` | Copy this chat and go on in the copy |
 | `/model` | Jump to the model picker |
 | `/settings`, `/config` | Open Settings |
 | `/usage` | Open usage and cost figures |
@@ -59,6 +60,23 @@ one while a reply is being written.
   one in use.
 - The list of changed files covers the whole shared workspace, not only this
   chat, also when you pick a paid model.
+
+## Branching a chat (`/branch`)
+
+`/branch` makes a copy of the open chat and opens the copy. The first chat stays
+as it is. Nothing is sent to a model. Without a name the copy is called
+"Branch of" and the first chat's title; a name has at most 200 characters.
+
+- Copied: messages and tool results in order with their pins, tucked-away
+  messages with their summaries (you can put them back in the copy), and the
+  chat's privacy class, model, chosen model, automatic compaction setting and
+  skills that are still approved.
+- A message that is still being answered is not copied, and you are told so.
+- Not copied: waiting messages, approvals, side questions, running commands and
+  agents, reasoning, notes kept only for the first chat, and records of cost or
+  actions. The copy starts with no costs and nothing is counted twice.
+- If anything cannot be copied, you get an error and no new chat.
+- In the full layout only, not in the phone layout.
 
 ## Your own commands
 

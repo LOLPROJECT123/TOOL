@@ -41,7 +41,14 @@ export type ActionName =
   | 'agents'
   | 'eval';
 
-export type SlashActions = Record<ActionName, () => void> & { btw: (question: string) => void };
+/** What came of copying the chat: why it wasn't, or what to tell the owner. */
+export type BranchResult = { problem: string } | { note: string };
+
+export type SlashActions = Record<ActionName, () => void> & {
+  btw: (question: string) => void;
+  /** Left out where the app can't open the copy; the command then isn't listed. */
+  branch?: (name: string) => Promise<BranchResult>;
+};
 
 interface Options {
   text: string;
@@ -120,6 +127,7 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   // `undo` is the typed command a filled-in text replaced.
   const [notice, setNotice] = useState<{ for: string; message: string; undo?: string } | null>(null);
   const busy = useRef(false);
+  const busyBranch = useRef(false);
   const textRef = useRef(text);
   useEffect(() => {
     textRef.current = text;
@@ -153,7 +161,9 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   useEffect(() => setPicked(null), [word]);
 
   const { entries, preselect } =
-    listing && word !== null ? matchEntries(word, commands, skills) : { entries: [] as Entry[], preselect: -1 };
+    listing && word !== null
+      ? matchEntries(word, actions.branch ? commands : commands.filter((c) => c.name !== 'branch' || c.yours), skills)
+      : { entries: [] as Entry[], preselect: -1 };
   const open = entries.length > 0;
   // What the user reached with the arrow keys, else what the typed word starts.
   const chosen = picked?.word === word ? entries.findIndex((e) => labelOf(e) === picked.label) : -1;
@@ -165,9 +175,37 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
       setText('/');
       return;
     }
+    if (name === 'branch') {
+      void branch(args);
+      return;
+    }
     setText('');
     if (name === 'btw') actions.btw(args);
     else actions[name as ActionName]?.();
+  };
+
+  const branch = async (name: string) => {
+    const typed = textRef.current;
+    if (!actions.branch) {
+      setNotice({ for: typed, message: '/branch works in the full layout. Switch to it to copy this chat.' });
+      return;
+    }
+    if (busyBranch.current) return;
+    busyBranch.current = true;
+    textRef.current = '';
+    setText('');
+    const done = await actions.branch(name);
+    busyBranch.current = false;
+    if ('note' in done) {
+      setNotice({ for: textRef.current, message: done.note });
+      return;
+    }
+    // The command goes back into the box, unless something else was typed.
+    if (textRef.current === '') {
+      textRef.current = typed;
+      setText(typed);
+    }
+    setNotice({ for: textRef.current, message: done.problem });
   };
 
   const turnOnSkill = async (skill: Skill) => {
