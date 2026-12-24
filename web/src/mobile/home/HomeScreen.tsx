@@ -45,6 +45,9 @@ export function HomeScreen(props: Props) {
   useEffect(() => {
     if (props.active) void readLock();
   }, [props.active, readLock]);
+  useEffect(() => {
+    if (privacyOpen) void readLock();
+  }, [privacyOpen, readLock]);
   const openModels = () => {
     if (!chat.ready) return;
     setModelNote('');
@@ -57,7 +60,7 @@ export function HomeScreen(props: Props) {
   const privacyName = known ? chat.effective.name : 'Privacy unknown';
   const stricter = known && chat.effective.level !== chat.privacy;
   // Said as long as it holds, also before the models have been found.
-  const offLine = lockLine(chat.privacy, chat.gatewayLock);
+  const offLine = lockLine(chat.privacy, chat.gatewayLock, chat.lockWarn);
   const chips = (before: () => void) => (
     <>
       <button
@@ -210,7 +213,7 @@ export function HomeScreen(props: Props) {
           <div className="m-scroll">
             <p>This sets the Local Only lock on the computer running Harness, for every device and bot.</p>
             {chat.lockUnknown && <p>The lock can't be read right now. Messages go as Local Only.</p>}
-            {offLine && <p>{offLine}</p>}
+            {offLine && <p>{lockLine(chat.privacy, chat.gatewayLock, true)}</p>}
             {stricter && <p>This chat is {chat.effective.name}, which is stricter than your choice here, so that is what it is sent with.</p>}
             {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
             {(['local_only', 'api_ok'] as const).map((value) => (
