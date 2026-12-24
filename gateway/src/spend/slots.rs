@@ -59,7 +59,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         None => conn.execute_batch(TABLE_SQL),
         Some(sql) if sql.contains("'decide'") => Ok(()),
         Some(_) => {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::db::begin_step(conn)?;
             tx.execute_batch(&format!(
                 "{}\n{}",
                 TABLE_SQL.replace("EXISTS utility_slots (", "EXISTS utility_slots_new ("),
