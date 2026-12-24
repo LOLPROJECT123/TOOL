@@ -20,6 +20,8 @@ import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
+import { DesktopMeter } from './components/DesktopMeter';
+import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
 import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
@@ -1142,19 +1144,6 @@ export default function App() {
     },
   });
 
-  const latestMetrics = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].payload?.metrics) return events[i].payload.metrics;
-    }
-    return null;
-  }, [events]);
-
-  // Messages without figures, as in a copied chat: unknown, not zero.
-  const contextUnknown = !latestMetrics && events.some((e) => e.event_type === 'message');
-  const contextPct = latestMetrics
-    ? Math.min(100, Math.round((latestMetrics.context_used / Math.max(1, latestMetrics.context_limit)) * 100))
-    : 0;
-
   return (
     <div className={`app-shell ${sidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`}>
       <aside className="sidebar" aria-label="Main navigation">
@@ -1409,9 +1398,9 @@ export default function App() {
                             <tr key={i}>
                               <td>{g.vendor}</td>
                               <td className="mono">{g.name}</td>
-                              <td className="mono">{g.vram_free_gb} / {g.vram_total_gb} GB</td>
+                              <td className="mono">{gpuMemory(g, discovery.gpus.source)}</td>
                               <td>{g.primary_backend} / {g.fallback_backend}</td>
-                              <td className="mono">{g.est_bandwidth_gbps} GB/s</td>
+                              <td className="mono">{gpuBandwidth(g)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1680,7 +1669,7 @@ export default function App() {
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
                           {' · '}{cacheLabel(ev.payload.metrics)}
                           {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
-                          {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
+                          {' · '}{replyCost(ev.payload.metrics)}
                         </span>
                       )}
                     </div>
@@ -1721,17 +1710,14 @@ export default function App() {
                   </button>
                 </div>
               )}
+              <DesktopMeter
+                chatId={activeSessionId}
+                selectedModel={selectedModel.model_id}
+                selectedProvider={selectedModel.provider}
+                sending={sending}
+                refreshKey={events.length}
+              />
               <div className="context-meter">
-                <div className="control-group">
-                  <span>
-                    Context: {latestMetrics ? `${latestMetrics.context_used} / ${latestMetrics.context_limit} tok (${contextPct}%)` : contextUnknown ? 'not known yet' : '0 / 16384 tok'}
-                  </span>
-                  {!contextUnknown && (
-                    <div className="meter-bar" aria-label="Context usage meter">
-                      <div className="meter-fill" style={{ width: `${contextPct}%` }} />
-                    </div>
-                  )}
-                </div>
                 <div className="control-group">
                   <button className="btn sm" onClick={handleManualCompact} disabled={!activeSessionId}>
                     Tuck away earlier messages
@@ -1997,7 +1983,7 @@ export default function App() {
                           </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
                           <td className="mono">{u.ttft_ms}ms</td>
-                          <td className="mono">{u.cost_source === 'free_destination' ? '$0 (free: not sent to a paid service)' : `$${u.est_cost_usd.toFixed(5)}`}</td>
+                          <td className="mono">{replyCost(u)}</td>
                         </tr>
                       ))}
                     </tbody>
