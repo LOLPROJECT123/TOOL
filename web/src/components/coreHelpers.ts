@@ -222,6 +222,9 @@ export function splitMarkdownFences(text: string): MarkdownSegment[] {
   return segments;
 }
 
+/** Copy is offered only for a whole block with something in it. */
+export const canCopy = (block: { body: string; unclosed?: boolean }): boolean => !block.unclosed && block.body !== '';
+
 /**
  * For a button where the last press counts. Each call is a press; what it
  * returns says whether that press is still the newest, so an answer that comes

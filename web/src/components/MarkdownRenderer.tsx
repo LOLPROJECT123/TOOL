@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { splitMarkdownFences } from './coreHelpers';
+import { canCopy, splitMarkdownFences } from './coreHelpers';
 
 interface MarkdownRendererProps {
   content: string;
@@ -95,14 +95,16 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) =
             <div key={idx} className="md-code-card">
               <div className="md-code-header">
                 <span className="md-code-lang">{seg.lang}</span>
-                <button
-                  type="button"
-                  className="md-copy-btn"
-                  aria-label={`Copy ${seg.lang || 'code'} block`}
-                  onClick={() => handleCopy(seg.body, idx)}
-                >
-                  {label}
-                </button>
+                {canCopy(seg) && (
+                  <button
+                    type="button"
+                    className="md-copy-btn"
+                    aria-label={`Copy ${seg.lang || 'code'} block`}
+                    onClick={() => handleCopy(seg.body, idx)}
+                  >
+                    {label}
+                  </button>
+                )}
               </div>
               <pre className="md-code-pre" tabIndex={0}>
                 <code>{seg.body}</code>

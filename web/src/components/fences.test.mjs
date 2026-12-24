@@ -2,7 +2,7 @@
 // is lost, and splitting takes linear time.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { splitMarkdownFences } from './coreHelpers.ts';
+import { canCopy, splitMarkdownFences } from './coreHelpers.ts';
 
 const F = '```';
 const codeOf = (source) => splitMarkdownFences(source).filter((s) => s.type === 'code');
@@ -121,6 +121,16 @@ test('where main shows text after a block, so do we', () => {
     const source = lines(F + 'sh', 'ls', closing + rest, '');
     assert.ok(mainText(source).includes(rest), `main: ${source}`);
   }
+});
+
+test('only a whole block with something in it can be copied', () => {
+  const [stray] = codeOf(lines('rm -rf build', F, WARNING, ''));
+  assert.ok(stray.body.includes(WARNING));
+  assert.equal(canCopy(stray), false);
+  const [empty] = codeOf(lines('Then:', `${F}sh`, ''));
+  assert.equal(canCopy(empty), false);
+  const [whole] = codeOf(lines(`${F}sh`, 'ls', F, ''));
+  assert.equal(canCopy(whole), true);
 });
 
 test('no text is ever lost', () => {
