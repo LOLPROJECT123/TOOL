@@ -72,6 +72,8 @@ Amounts are in US dollars.
   provider's unconfirmed amount, and the period's, are unknown: what the other
   calls hold is no limit either way. A really free call does not do this, and
   spent is not affected.
+- When a paid service answers with another model name that has no price, TOOL
+  keeps that name beside the cost; a Temporary chat keeps none.
 - A settled figure is an estimate when its price was typed in, is an upper
   bound or has no price for cached input, when the price row is gone, when the
   call may not have been billed, or when it was carried over from before the
