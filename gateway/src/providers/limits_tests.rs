@@ -323,6 +323,8 @@ async fn closes(closed: &tokio::sync::Semaphore) {
 #[tokio::test]
 async fn an_endless_answer_is_stopped() {
     const PIECE: &[u8] = &[b' '; 1 << 16];
+    // The full size is read in `an_answer_over_the_limit_is_a_plain_error`.
+    net::TEST_ANSWER_BYTES.set(1 << 20);
     for (status, expected) in [("200 OK", "longer than"), ("503 Service Unavailable", "503")] {
         let (base, closed) = endless(status, PIECE).await;
         for req in every_path(&format!("endless-{expected}"), &base) {
@@ -457,10 +459,16 @@ async fn the_address_looked_up_is_the_address_connected_to() {
     assert_eq!(net::test_names::look_ups(host), 1);
 }
 
+/// The other family's side of a port: a socket connected to somewhere else, and
+/// what it is connected to.
+type Held = (tokio::net::TcpStream, tokio::net::TcpListener);
+
 /// A listener on `bind`'s family, with the same port on the other family held
-/// by a socket that does not listen: a connection there is refused and nothing
-/// else can take it. `None`: this family is not there.
-async fn on_one_family(bind: &str, other: &str) -> Option<(tokio::net::TcpListener, Option<tokio::net::TcpSocket>)> {
+/// by a socket that is connected elsewhere: nothing listens there, so a
+/// connection is refused, and nothing else can take the port. (A socket that is
+/// only bound would not do: BSD systems, macOS among them, leave a connection
+/// to it unanswered.) `None`: this family is not there.
+async fn on_one_family(bind: &str, other: &str) -> Option<(tokio::net::TcpListener, Option<Held>)> {
     for _ in 0..20 {
         let listener = tokio::net::TcpListener::bind(bind).await.ok()?;
         let mut address: std::net::SocketAddr = other.parse().unwrap();
@@ -468,7 +476,11 @@ async fn on_one_family(bind: &str, other: &str) -> Option<(tokio::net::TcpListen
         let socket = if address.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() };
         let Ok(socket) = socket else { return Some((listener, None)) };
         match socket.bind(address) {
-            Ok(()) => return Some((listener, Some(socket))),
+            Ok(()) => {
+                let elsewhere = tokio::net::TcpListener::bind(other).await.unwrap();
+                let held = socket.connect(elsewhere.local_addr().unwrap()).await.unwrap();
+                return Some((listener, Some((held, elsewhere))));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return Some((listener, None)),
             // Taken on the other family: try another port.
             Err(_) => {}
@@ -477,30 +489,86 @@ async fn on_one_family(bind: &str, other: &str) -> Option<(tokio::net::TcpListen
     panic!("no port is free on both loopback families");
 }
 
+/// What one connection to a stand-in brought and got, for a failure message.
+#[derive(Debug)]
+#[allow(dead_code)] // Read through `Debug`.
+struct Came {
+    after_ms: u128,
+    from: std::net::SocketAddr,
+    bytes: usize,
+    answered: &'static str,
+}
+
+/// Whether `got` is a whole request: the headers, and as much body as they say.
+fn whole(got: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(got);
+    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+        let head = head.to_ascii_lowercase();
+        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+        body.len() >= length.unwrap_or(0)
+    })
+}
+
+/// A local engine with a downloaded model. Each connection is served in a task
+/// of its own, so one that says nothing holds up no other, and each is noted.
+fn noting_engine(listener: tokio::net::TcpListener, started: std::time::Instant) -> Arc<Mutex<Vec<Came>>> {
+    let came: Arc<Mutex<Vec<Came>>> = Default::default();
+    let log = came.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, from)) = listener.accept().await {
+            let at = {
+                let mut log = log.lock().unwrap();
+                log.push(Came { after_ms: started.elapsed().as_millis(), from, bytes: 0, answered: "nothing" });
+                log.len() - 1
+            };
+            let log = log.clone();
+            tokio::spawn(async move {
+                let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                while !whole(&got) {
+                    let Ok(n @ 1..) = s.read(&mut buf).await else { return };
+                    got.extend_from_slice(&buf[..n]);
+                    log.lock().unwrap()[at].bytes = got.len();
+                }
+                let (what, body) = if got.starts_with(b"POST /api/show ") { ("the model's details", "{}") } else { ("the chat answer", HI) };
+                if s.write_all(&reply("200 OK", "", body)).await.is_ok() {
+                    log.lock().unwrap()[at].answered = what;
+                }
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    came
+}
+
 #[tokio::test]
 async fn an_engine_at_localhost_answers_on_either_address_family() {
     for (bind, other) in [("127.0.0.1:0", "[::1]:0"), ("[::1]:0", "127.0.0.1:0")] {
-        let Some((listener, _held)) = on_one_family(bind, other).await else {
+        let Some((listener, held)) = on_one_family(bind, other).await else {
             assert!(bind.starts_with("[::1]"), "no IPv4 loopback");
             continue;
         };
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = model_origin::tests::accept_chat(&listener).await {
-                let mut buf = vec![0u8; 16384];
-                let _ = s.read(&mut buf).await;
-                let _ = s.write_all(&reply("200 OK", "", HI)).await;
-            }
-        });
-        let mut req = own_address("ollama", &format!("http://localhost:{port}"));
+        let address = listener.local_addr().unwrap();
+        if let Some((held, _)) = &held {
+            let held = held.local_addr().unwrap();
+            let there = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(held)).await;
+            let refused = matches!(&there, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused);
+            assert!(refused, "{held} was not refused: {there:?}");
+            assert!(tokio::net::TcpListener::bind(held).await.is_err(), "{held} can be taken");
+        }
+        let started = std::time::Instant::now();
+        let came = noting_engine(listener, started);
+        // A connection that says nothing, ahead of the request.
+        let _silent = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut req = own_address("ollama", &format!("http://localhost:{}", address.port()));
         req.privacy_class = "local_only".into();
         // The time tells a foreign answer (at once) from the model check's limit.
-        let started = std::time::Instant::now();
-        let answer = send(&req).await.unwrap_or_else(|e| panic!("{bind}, after {} ms: {e}", started.elapsed().as_millis()));
+        let answer = send(&req).await.unwrap_or_else(|e| {
+            let came = came.lock().unwrap();
+            panic!("{bind}, after {} ms: {e}\nconnections to the stand-in: {came:#?}", started.elapsed().as_millis())
+        });
         assert_eq!(answer.text, "hi");
     }
 }
-
 /// What is logged while the returned guard lives.
 #[derive(Clone, Default)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
