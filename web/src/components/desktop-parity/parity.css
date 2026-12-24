@@ -270,6 +270,7 @@
   align-items: center;
   justify-content: center;
   min-height: 2.75rem;
+  max-width: 100%;
   padding: 0.5rem 1rem;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm, 0.625rem);
@@ -277,6 +278,7 @@
   color: var(--text-primary);
   font-size: 0.875rem;
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .dph-action-btn:hover {
@@ -300,17 +302,30 @@
   background: var(--bg-surface-subtle);
 }
 
+.dph-state-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+  gap: inherit;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .dph-state-title {
   margin: 0;
+  max-width: 100%;
   font-size: 1.0625rem;
   font-weight: 600;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .dph-state-body {
   margin: 0;
+  max-width: 100%;
   font-size: 0.9375rem;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .dph-loading {
@@ -321,6 +336,8 @@
 
 .dph-recents-anchor {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .dph-recents-panel {
@@ -342,14 +359,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.5rem;
 }
 
 .dph-recents-title {
+  min-width: 0;
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .dph-recents-list {
@@ -403,10 +423,12 @@
   margin: 0.25rem 0;
   padding: 0.5rem 0.625rem;
   width: 100%;
+  max-width: 100%;
   border-radius: var(--radius-sm, 0.625rem);
   background: var(--danger-bg);
   color: var(--danger-text);
   font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 .dph-problems {
@@ -483,12 +505,14 @@
   align-items: center;
   gap: 0.375rem;
   min-height: 2.25rem;
+  max-width: 100%;
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-primary);
   border-radius: 999rem;
   padding: 0.25rem 0.875rem;
   font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 .dph-pane .m-pill:hover {
@@ -511,6 +535,8 @@
 
 .dph-pane .m-switch {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   margin: 0 auto;
   padding: 2px;
   border-radius: 999rem;

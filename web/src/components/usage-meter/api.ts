@@ -1,5 +1,5 @@
 import { GatewayProblem, getJson, postJson } from '../../mobile/shell/reach';
-import { formatMeterError } from './format';
+import { formatMeterError, parseUsageHistoryResponse, parseUsageMeterResponse } from './format';
 import type { BalancePayload, UsageHistoryResponse, UsageMeterResponse } from './types';
 
 function toMeterProblem(error: unknown, fallback: string): GatewayProblem {
@@ -12,7 +12,12 @@ function toMeterProblem(error: unknown, fallback: string): GatewayProblem {
 export async function fetchUsageMeter(sessionId: string): Promise<UsageMeterResponse> {
   const url = `/api/usage-meter?session=${encodeURIComponent(sessionId)}`;
   try {
-    return await getJson<UsageMeterResponse>(url, 'Could not load usage details.');
+    const raw = await getJson<unknown>(url, 'Could not load usage details.');
+    const parsed = parseUsageMeterResponse(raw);
+    if (!parsed) {
+      throw new GatewayProblem(502, 'Could not read usage details.');
+    }
+    return parsed;
   } catch (error) {
     throw toMeterProblem(error, 'Could not load usage details.');
   }
@@ -21,7 +26,12 @@ export async function fetchUsageMeter(sessionId: string): Promise<UsageMeterResp
 export async function fetchUsageHistory(days = 30): Promise<UsageHistoryResponse> {
   const url = `/api/usage-meter/history?days=${encodeURIComponent(String(days))}`;
   try {
-    return await getJson<UsageHistoryResponse>(url, 'Could not load usage history.');
+    const raw = await getJson<unknown>(url, 'Could not load usage history.');
+    const parsed = parseUsageHistoryResponse(raw);
+    if (!parsed) {
+      throw new GatewayProblem(502, 'Could not read usage history.');
+    }
+    return parsed;
   } catch (error) {
     throw toMeterProblem(error, 'Could not load usage history.');
   }
