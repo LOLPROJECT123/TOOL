@@ -870,7 +870,7 @@ fn add_billed_column(conn: &Connection) -> rusqlite::Result<()> {
     if has(conn)? {
         return Ok(());
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_step(conn)?;
     if !has(&tx)? {
         match tx.execute_batch("ALTER TABLE spend_ledger ADD COLUMN billed_by_provider INTEGER;") {
             Err(e) if !e.to_string().contains("duplicate column name") => return Err(e),
@@ -914,7 +914,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         .unwrap_or(false);
     if !done {
         let now = Utc::now().to_rfc3339();
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::db::begin_step(conn)?;
         for p in PAID_PROVIDERS {
             let total: f64 = tx.query_row(
                 "SELECT COALESCE(SUM(est_cost_usd), 0.0) FROM usage_ledger WHERE provider = ?1",

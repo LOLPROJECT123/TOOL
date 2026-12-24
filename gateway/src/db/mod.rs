@@ -1,13 +1,80 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub mod model_files;
+
+/// How long opening waits for another program that is preparing the same file.
+const OPEN_WAIT: Duration = Duration::from_secs(30);
+/// How long a statement waits for the write lock once the database is open.
+const RUNNING_WAIT: Duration = Duration::from_secs(5);
+/// What is said when the database cannot be prepared.
+const NOT_STARTED: &str = "TOOL didn't start: its database could not be prepared, and nothing in it was changed";
+
+/// Statements that happen together or not at all. On its own this is a
+/// transaction that holds the write lock from the start; inside a caller's
+/// transaction it is a savepoint of it. Dropped without `commit`, what it did
+/// is undone.
+pub(crate) struct Step<'c> {
+    conn: &'c Connection,
+    nested: bool,
+    open: bool,
+}
+
+pub(crate) fn begin_step(conn: &Connection) -> rusqlite::Result<Step<'_>> {
+    let nested = !conn.is_autocommit();
+    conn.execute_batch(if nested { "SAVEPOINT step" } else { "BEGIN IMMEDIATE" })?;
+    Ok(Step { conn, nested, open: true })
+}
+
+impl Step<'_> {
+    pub(crate) fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(if self.nested { "RELEASE step" } else { "COMMIT" })?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Step<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            // Fails only if SQLite has already undone everything itself.
+            let _ = self.conn.execute_batch(if self.nested { "ROLLBACK TO step; RELEASE step" } else { "ROLLBACK" });
+        }
+    }
+}
+
+/// Write-ahead logging. SQLite does not use the busy time limit for every
+/// part of this change, so a busy answer is asked again.
+fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && started.elapsed() < OPEN_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -218,11 +285,18 @@ impl Database {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create db directory {:?}", parent))?;
         }
+        Self::prepare(path).with_context(|| format!("{NOT_STARTED} ({})", path.display()))
+    }
+
+    fn prepare(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite DB at {:?}", path))?;
+        // Before the first statement: others may be opening the file too.
+        conn.busy_timeout(OPEN_WAIT)?;
 
-        // WAL mode for durability, concurrent reads, and crash resilience
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // WAL mode for durability, concurrent reads, and crash resilience.
+        // These three cannot be changed inside a transaction.
+        use_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
@@ -230,11 +304,22 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.migrate()?;
+        db.conn.lock().unwrap().busy_timeout(RUNNING_WAIT)?;
         Ok(db)
     }
 
+    /// Every table and upgrade step, in one write transaction: what is needed
+    /// is looked for after the lock is held, and a failure leaves the file as
+    /// it was.
     pub fn migrate(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let step = begin_step(&conn)?;
+        Self::upgrade(&step)?;
+        step.commit()?;
+        Ok(())
+    }
+
+    fn upgrade(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS sessions (
@@ -505,17 +590,18 @@ impl Database {
         if !has_workspace {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN workspace TEXT;")?;
         }
-        bind_approvals_to_requester(&conn)?;
+        bind_approvals_to_requester(conn)?;
         // #27: sandbox approval hashes include the workspace HEAD
         // ("approval-v3"). A sandbox approval still pending from before can
         // never match a v3 hash, so on upgrade it is expired (ask again)
         // instead of lingering as an approvable card. Other approvals
         // (egress, OpenSpec, playbooks) keep their own hashes and stay.
-        let has_head: bool = conn
+        let step = begin_step(conn)?;
+        let has_head: bool = step
             .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'workspace_head'")?
             .exists([])?;
         if !has_head {
-            conn.execute_batch(
+            step.execute_batch(
                 "ALTER TABLE approvals ADD COLUMN workspace_head TEXT;
                  UPDATE approvals SET status = 'expired'
                   WHERE status = 'pending' AND action_hash IS NOT NULL AND (
@@ -528,6 +614,11 @@ impl Database {
                      OR action_summary LIKE 'file\\_search (%' ESCAPE '\\');",
             )?;
         }
+        step.execute(
+            "INSERT OR IGNORE INTO schema_steps (name, done_at) VALUES ('approvals_workspace_head', ?1)",
+            params![Utc::now().to_rfc3339()],
+        )?;
+        step.commit()?;
         crate::principal::migrate(&conn)?;
         crate::worktrees::agent_lifecycle::migrate(&conn)?;
         crate::workspace_collab::openspec::migrate(&conn)?;
@@ -1787,7 +1878,7 @@ fn bind_approvals_to_requester(conn: &Connection) -> rusqlite::Result<()> {
         return Ok(());
     }
     // The write lock first, then look again: another start may have done it.
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = begin_step(conn)?;
     if done(&tx)? {
         return Ok(());
     }
@@ -2165,5 +2256,300 @@ mod tests {
             });
             assert_upgraded(&path);
         }
+    }
+
+    /// Everything in the file: each table's and index's definition, and every
+    /// row of every table.
+    fn dump(path: &Path) -> Vec<String> {
+        let c = Connection::open(path).unwrap();
+        let mut out = Vec::new();
+        let mut schema = c
+            .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+            .unwrap();
+        let objects: Vec<(String, String, String)> = schema
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for (kind, name, sql) in &objects {
+            out.push(format!("{kind} {name} {sql}"));
+            if kind != "table" {
+                continue;
+            }
+            let mut s = c.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+            let n = s.column_count();
+            let mut rows = s.query([]).unwrap();
+            let from = out.len();
+            while let Some(row) = rows.next().unwrap() {
+                let values: Vec<String> =
+                    (0..n).map(|i| format!("{:?}", row.get::<_, rusqlite::types::Value>(i).unwrap())).collect();
+                out.push(format!("{name}: {}", values.join(", ")));
+            }
+            out[from..].sort();
+        }
+        out
+    }
+
+    /// `old_database`, and also without the columns, the slot choices and the
+    /// spend carry-over that later versions added, so opening it runs every
+    /// upgrade step.
+    fn older_database(path: &Path) {
+        old_database(path);
+        let c = Connection::open(path).unwrap();
+        c.execute_batch("DROP INDEX pairing_codes_id; DROP INDEX principals_parent;").unwrap();
+        for (table, column) in LATER_COLUMNS {
+            c.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};")).unwrap();
+        }
+        c.execute_batch(
+            "DROP TABLE utility_slots;
+             CREATE TABLE utility_slots (slot TEXT PRIMARY KEY CHECK (slot IN ('draft', 'improve')),
+                 provider TEXT NOT NULL, model_id TEXT NOT NULL, endpoint TEXT,
+                 updated_at TEXT NOT NULL, updated_by TEXT NOT NULL);
+             INSERT INTO utility_slots VALUES ('draft', 'ollama', 'm', NULL, 'then', 'owner');
+             DELETE FROM spend_meta WHERE key = 'carryover_done';
+             INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens,
+                 est_cost_usd, created_at)
+             VALUES ('u1', 's', 'openai', 'm', 'api', 1, 1, 1.5, '2026-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+
+    const LATER_COLUMNS: &[(&str, &str)] = &[
+        ("approvals", "workspace_head"),
+        ("approvals", "workspace"),
+        ("approvals", "action_hash"),
+        ("pairing_codes", "code_id"),
+        ("pairing_codes", "failed_attempts"),
+        ("principals", "parent_id"),
+        ("principals", "depth_left"),
+        ("principals", "max_calls"),
+        ("principals", "used_calls"),
+        ("compaction_snapshots", "format"),
+        ("compaction_snapshots", "restored_by"),
+        ("context_requests", "cut_off"),
+        ("context_requests", "served_tracked"),
+        ("trace_spans", "served_tracked"),
+        ("spend_ledger", "billed_by_provider"),
+        ("usage_ledger", "cache_write_tokens"),
+        ("usage_ledger", "prefix_divergence_reason"),
+        ("usage_meter_balances", "ledger_rowid"),
+    ];
+
+    fn assert_fully_upgraded(path: &Path) {
+        assert_upgraded(path);
+        let c = Connection::open(path).unwrap();
+        for (table, column) in LATER_COLUMNS {
+            let has = c
+                .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}'"))
+                .unwrap()
+                .exists([])
+                .unwrap();
+            assert!(has, "{table}.{column} is missing");
+        }
+        let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(one("SELECT model_id FROM utility_slots WHERE slot = 'draft'"), "m");
+        assert!(one("SELECT sql FROM sqlite_master WHERE name = 'utility_slots'").contains("'decide'"));
+        assert_eq!(one("SELECT printf('%.2f', actual_usd) FROM spend_ledger WHERE id = 'carryover_openai'"), "1.50");
+    }
+
+    /// `count` threads of this process open the file at the same moment.
+    fn open_together(path: &Path, count: usize, round: usize) {
+        let start = std::sync::Barrier::new(count);
+        let failed: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..count)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        Database::open(path).err().map(|e| format!("{e:#}"))
+                    })
+                })
+                .collect();
+            all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+        });
+        assert!(failed.is_empty(), "round {round}: {} of {count} did not open: {failed:?}", failed.len());
+    }
+
+    /// The other side of `open_from_processes`: does nothing in a normal run.
+    #[test]
+    fn opens_for_a_parent_process() {
+        let Ok(path) = std::env::var("HARNESS_TEST_OPEN_DB") else { return };
+        let go = std::path::PathBuf::from(std::env::var("HARNESS_TEST_OPEN_GO").unwrap());
+        std::fs::write(format!("{}.{}.ready", go.display(), std::process::id()), "").unwrap();
+        let started = std::time::Instant::now();
+        while !go.exists() {
+            assert!(started.elapsed().as_secs() < 60, "never told to start");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if let Err(e) = Database::open(Path::new(&path)) {
+            panic!("did not open: {e:#}");
+        }
+    }
+
+    /// `count` separate processes open the file at the same moment.
+    fn open_from_processes(path: &Path, count: usize, round: usize) {
+        let dir = tempdir().unwrap();
+        let go = dir.path().join("go");
+        let children: Vec<_> = (0..count)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["db::tests::opens_for_a_parent_process", "--exact", "--nocapture"])
+                    .env("HARNESS_TEST_OPEN_DB", path)
+                    .env("HARNESS_TEST_OPEN_GO", &go)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        while std::fs::read_dir(dir.path()).unwrap().count() < count {
+            assert!(started.elapsed().as_secs() < 60, "round {round}: not every process got ready");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::write(&go, "").unwrap();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.contains("1 passed"), "round {round}: {said}");
+        }
+    }
+
+    #[test]
+    fn threads_opening_a_new_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            open_together(&dir.path().join("new.db"), 8, round);
+        }
+    }
+
+    #[test]
+    fn threads_opening_an_older_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            older_database(&path);
+            open_together(&path, 8, round);
+            assert_fully_upgraded(&path);
+        }
+    }
+
+    #[test]
+    fn processes_opening_a_new_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            open_from_processes(&dir.path().join("new.db"), 4, round);
+        }
+    }
+
+    #[test]
+    fn processes_opening_an_older_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            older_database(&path);
+            open_from_processes(&path, 4, round);
+            assert_fully_upgraded(&path);
+        }
+    }
+
+    /// An upgrade that stops near its end leaves the file as it was, says so,
+    /// and finishes at the next start.
+    #[test]
+    fn a_failed_upgrade_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        older_database(&path);
+        // The table made late in the upgrade cannot be made: its name is taken.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE usage_meter_balances; CREATE INDEX usage_meter_balances ON sessions(title);")
+            .unwrap();
+        let before = dump(&path);
+        let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
+        assert!(said.starts_with(NOT_STARTED), "{said}");
+        assert!(said.contains("usage_meter_balances"), "{said}");
+        assert_eq!(dump(&path), before);
+
+        Connection::open(&path).unwrap().execute_batch("DROP INDEX usage_meter_balances;").unwrap();
+        drop(Database::open(&path).unwrap());
+        assert_fully_upgraded(&path);
+    }
+
+    /// The same when the step that fails is one with its own transaction.
+    #[test]
+    fn a_failed_inner_step_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        older_database(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TRIGGER stop BEFORE INSERT ON spend_ledger BEGIN SELECT RAISE(ABORT, 'stopped here'); END;")
+            .unwrap();
+        let before = dump(&path);
+        let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
+        assert!(said.starts_with(NOT_STARTED) && said.contains("stopped here"), "{said}");
+        assert_eq!(dump(&path), before);
+    }
+
+    /// Inside a caller's transaction a step that is not committed is undone by
+    /// itself; on its own it is undone as a whole.
+    #[test]
+    fn a_step_is_kept_only_when_committed() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
+        let kept = |c: &Connection| -> String {
+            c.query_row("SELECT COALESCE(group_concat(x), '') FROM t", [], |r| r.get(0)).unwrap()
+        };
+        let outer = begin_step(&c).unwrap();
+        outer.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        {
+            let inner = begin_step(&outer).unwrap();
+            inner.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        }
+        assert_eq!(kept(&c), "1");
+        let inner = begin_step(&outer).unwrap();
+        inner.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        inner.commit().unwrap();
+        assert!(!c.is_autocommit(), "the caller's transaction is still open");
+        outer.commit().unwrap();
+        assert_eq!(kept(&c), "1,3");
+
+        begin_step(&c).unwrap().execute("INSERT INTO t VALUES (4)", []).unwrap();
+        assert!(c.is_autocommit());
+        assert_eq!(kept(&c), "1,3");
+    }
+
+    /// The head column is recorded, and an upgrade that finds the column
+    /// already there leaves waiting approvals waiting.
+    #[test]
+    fn the_workspace_head_step_is_recorded() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.db");
+        drop(Database::open(&path).unwrap());
+        let c = Connection::open(&path).unwrap();
+        let recorded = |c: &Connection| -> bool {
+            c.prepare("SELECT 1 FROM schema_steps WHERE name = 'approvals_workspace_head'").unwrap().exists([]).unwrap()
+        };
+        assert!(recorded(&c));
+        c.execute_batch(
+            "DELETE FROM schema_steps WHERE name = 'approvals_workspace_head';
+             INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at,
+                 action_hash, workspace, requested_by)
+             VALUES ('w', 's', 'x', 'low', 'w', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00',
+                 'h', 'w', 'agent');",
+        )
+        .unwrap();
+        drop(Database::open(&path).unwrap());
+        assert!(recorded(&c));
+        assert_eq!(approvals(&path)[0].1, "pending");
+    }
+
+    /// The longer wait is for opening only.
+    #[test]
+    fn an_open_database_waits_as_before() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db.db")).unwrap();
+        let wait = db.with_conn(|c| Ok(c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!(wait, 5000);
     }
 }
