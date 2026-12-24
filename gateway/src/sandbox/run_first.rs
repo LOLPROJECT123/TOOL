@@ -165,6 +165,9 @@ pub(crate) fn end_earlier_run(folder: &Path) -> Result<(), String> {
     };
     let proc = proc_root().ok_or("its processes cannot be looked at here")?;
     let now = boot_id(&proc).ok_or("the computer's start could not be read")?;
+    if boot.trim().is_empty() {
+        return Err("when it was started could not be read".into());
+    }
     // The computer has restarted since.
     if boot.trim() != now {
         return Ok(());
