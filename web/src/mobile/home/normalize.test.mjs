@@ -7,6 +7,7 @@ import {
   parseInboxLanes,
   parseLocalOnlyPut,
   privacyShortLabel,
+  replyMarks,
 } from './normalize.ts';
 
 describe('parseLocalOnlyPut', () => {
@@ -159,6 +160,28 @@ describe('privacyShortLabel', () => {
     assert.equal(privacyShortLabel('api_ok'), 'API OK');
     for (const unknown of [undefined, null, '', 'other', 123]) {
       assert.equal(privacyShortLabel(unknown), 'Privacy unknown');
+    }
+  });
+});
+
+describe('replyMarks', () => {
+  const cut = 'Cut off · reached the length limit';
+  const stopped = 'Stopped early · tokens and cost not reported';
+
+  it('marks a cut off reply, also a copied one without metrics', () => {
+    assert.deepEqual(replyMarks({ metrics: { cut_off: true } }), [cut]);
+    assert.deepEqual(replyMarks({ cut_off: true }), [cut]);
+    assert.deepEqual(replyMarks({ cut_off: true, metrics: { cut_off: true } }), [cut]);
+  });
+
+  it('marks a stopped reply', () => {
+    assert.deepEqual(replyMarks({ stopped_early: true }), [stopped]);
+    assert.deepEqual(replyMarks({ stopped_early: true, cut_off: true }), [stopped, cut]);
+  });
+
+  it('says nothing for a finished reply or no payload', () => {
+    for (const payload of [{}, { cut_off: false, metrics: { cut_off: false } }, { metrics: null }, null, undefined, 'x']) {
+      assert.deepEqual(replyMarks(payload), []);
     }
   });
 });
