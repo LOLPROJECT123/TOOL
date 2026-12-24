@@ -4,7 +4,6 @@ import { describe, it } from 'node:test';
 import {
   isCreatedChat,
   isPickedModel,
-  lockLine,
   parseLockRead,
   parsePin,
   parseSetup,
@@ -44,37 +43,26 @@ describe('guards of the chat', () => {
   });
 });
 
-describe('a failed switch to Local Only', () => {
-  it('shows the line only for a strict page over an unlocked computer', () => {
-    assert.equal(
-      lockLine('local_only', 'off'),
-      'This page sends as Local Only, but the lock on the computer is off. Bots and other devices may still use online models.',
-    );
-    assert.equal(lockLine('local_only', 'on'), null);
-    assert.equal(lockLine('local_only', 'unknown'), null);
-    assert.equal(lockLine('api_ok', 'off'), null);
-  });
-
+describe('a failed switch of the lock', () => {
   it('begins with what failed and says what the lock reads afterwards', () => {
     assert.equal(
-      switchFailure('local_only', "Can't reach Harness.", 'off'),
+      switchFailure('local_only', "Can't reach Harness.", 'off', 'local_only'),
       "Could not turn on Local Only: Can't reach Harness. The lock on the computer is off.",
     );
     assert.equal(
-      switchFailure('local_only', 'busy', 'unknown'),
+      switchFailure('local_only', 'busy', 'unknown', 'local_only'),
       'Could not turn on Local Only: busy. It is not known whether the lock on the computer is on.',
     );
-    assert.match(switchFailure('local_only', 'Lost.', 'on'), /^Could not turn on Local Only: .* is on now\.$/);
-    assert.match(switchFailure('api_ok', 'Lost.', 'on'), /^Could not allow online models: /);
+    assert.match(switchFailure('local_only', 'Lost.', 'on', 'local_only'), /^Could not turn on Local Only: .* is on now\.$/);
+    assert.match(switchFailure('api_ok', 'Lost.', 'on', 'local_only'), /^Could not allow online models: /);
   });
 
-  it('is shown on the page and in the Privacy sheet', () => {
+  // The screen is not run by any test.
+  it('has its line on the page, and the lock is read when the Privacy sheet opens', () => {
     const screen = source('./HomeScreen.tsx');
-    assert.match(screen, /lockLine\(chat\.privacy, chat\.gatewayLock\)/);
-    assert.equal(screen.match(/\{offLine\}/g)?.length, 2);
-    const chat = source('./useChat.ts');
-    assert.match(chat, /await readLock\(\);\s*\/\/[^\n]*\n\s*if \(mine === lockChanges\.current\) setError\(switchFailure\(/);
-    assert.match(chat, /next === 'local_only' && !parsed\.enabled/);
+    assert.match(screen, /lockLine\(chat\.privacy, chat\.gatewayLock, chat\.lockWarn\)/);
+    assert.match(screen, /lockLine\(chat\.privacy, chat\.gatewayLock, true\)/);
+    assert.match(screen, /if \(privacyOpen\) void readLock\(\);/);
   });
 });
 

@@ -1,0 +1,255 @@
+// The Local Only lock, as the real `useChat` handles it.
+import assert from 'node:assert/strict';
+import { afterEach, describe, it } from 'node:test';
+import { mount } from './testing/hookStand.mjs';
+
+const { useChat } = await import('./useChat.ts');
+const { lockLine, switchFailure, switchResult } = await import('./normalize.ts');
+
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+const real = globalThis.fetch;
+let view;
+afterEach(() => {
+  view?.unmount();
+  globalThis.fetch = real;
+});
+
+/** A gateway whose lock, answers and record of requests the test holds. */
+function gateway() {
+  const g = {
+    lock: false,
+    pin: { pin: null },
+    /** Replaces the answer to `METHOD /path`, once or for good. */
+    answers: {},
+    sent: [],
+  };
+  globalThis.fetch = async (address, init = {}) => {
+    const method = init.method ?? 'GET';
+    const path = String(address).split('?')[0];
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    g.sent.push({ method, path, body });
+    const own = g.answers[`${method} ${path}`];
+    if (own) return own(body);
+    if (path === '/api/settings/local-only') {
+      if (method === 'PUT') g.lock = body.enabled;
+      return json({ enabled: g.lock });
+    }
+    if (path === '/api/discovery') return json({ local_models: [] });
+    if (path === '/api/model-picker/pin') return json(g.pin);
+    if (path === '/api/model-picker/use') return json({ provider: body.provider, model_id: body.model_id });
+    if (path.endsWith('/events')) return json([]);
+    return json({});
+  };
+  return g;
+}
+const gone = () => Promise.reject(new TypeError('gone'));
+
+async function open() {
+  const options = {
+    chatId: 's1',
+    chatPrivacy: null,
+    setChatId: () => {},
+    reachable: true,
+    onListChanged: () => {},
+    showList: () => {},
+    showModels: () => {},
+    notHere: () => {},
+  };
+  view = mount(() => useChat(options));
+  const chat = await view.settle();
+  assert.equal(chat.ready, true);
+  return chat;
+}
+const change = async (level) => {
+  await view.now.changePrivacy(level);
+  return view.settle();
+};
+const read = async () => {
+  await view.now.readLock();
+  return view.settle();
+};
+/** A page on "API allowed". */
+async function openApi(g) {
+  await open(g);
+  const chat = await change('api_ok');
+  assert.equal(chat.privacy, 'api_ok');
+  return chat;
+}
+
+describe('the lock in the chat', () => {
+  it('starts as Local Only and says what the lock reads', async () => {
+    const chat = await open(gateway());
+    assert.equal(chat.privacy, 'local_only');
+    assert.equal(chat.gatewayLock, 'off');
+    assert.equal(chat.lockWarn, false);
+    assert.equal((await read()).gatewayLock, 'off');
+  });
+
+  it('stays Local Only when turning it on fails', async () => {
+    const g = gateway();
+    await openApi(g);
+    g.answers['PUT /api/settings/local-only'] = () => json({ error: 'Busy.' }, 500);
+    const chat = await change('local_only');
+    assert.equal(chat.privacy, 'local_only');
+    assert.equal(chat.lockWarn, true);
+    assert.equal(chat.error, 'Could not turn on Local Only: Busy. The lock on the computer is off.');
+  });
+
+  it('does not take an answer that does not say on or off', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    g.answers['PUT /api/settings/local-only'] = () => json({});
+    const chat = await change('api_ok');
+    assert.equal(chat.privacy, 'local_only');
+    assert.match(chat.error, /^Could not allow online models: Could not confirm/);
+  });
+
+  it('says so when "API allowed" is answered with the lock still on', async () => {
+    const g = gateway();
+    await open(g);
+    g.answers['PUT /api/settings/local-only'] = () => json({ enabled: true });
+    const chat = await change('api_ok');
+    assert.equal(chat.privacy, 'local_only');
+    assert.equal(chat.gatewayLock, 'on');
+    assert.match(chat.error, /the lock is still on/);
+  });
+
+  it('takes a refusal as locked by the computer', async () => {
+    const g = gateway();
+    await open(g);
+    g.answers['PUT /api/settings/local-only'] = () => json({ source: 'env', error: 'Locked.' }, 409);
+    const chat = await change('api_ok');
+    assert.deepEqual([chat.privacy, chat.gatewayLock, chat.lockSource, chat.error], ['local_only', 'on', 'env', 'Locked.']);
+  });
+
+  it('words a lost answer after reading the lock again', async () => {
+    const g = gateway();
+    await open(g);
+    g.answers['PUT /api/settings/local-only'] = () => {
+      g.lock = true;
+      return gone();
+    };
+    const chat = await change('local_only');
+    assert.match(chat.error, /The lock on the computer is on now\.$/);
+  });
+
+  it('asks to choose again when a lost answer turned the lock off', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    g.answers['PUT /api/settings/local-only'] = () => {
+      g.lock = false;
+      return gone();
+    };
+    const chat = await change('api_ok');
+    assert.equal(chat.privacy, 'local_only');
+    assert.match(chat.error, /The lock on the computer is off\. Choose API allowed again to use them here\.$/);
+    assert.equal(chat.lockWarn, true);
+  });
+
+  it('is unknown after a failed read, and then only Local Only leaves', async () => {
+    const g = gateway();
+    await openApi(g);
+    g.answers['GET /api/settings/local-only'] = () => json({}, 500);
+    const chat = await read();
+    assert.equal(chat.gatewayLock, 'unknown');
+    assert.equal(chat.lockUnknown, true);
+    assert.equal(chat.privacy, 'local_only');
+    g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+    await chat.modelForSend('s1');
+    assert.equal(g.sent.find((r) => r.path === '/api/model-picker/use').body.privacy_class, 'local_only');
+  });
+
+  it('does not take a pin from an unclear answer', async () => {
+    const g = gateway();
+    const chat = await open(g);
+    g.pin = {};
+    assert.deepEqual(await chat.modelForSend('s1'), {
+      error: "Could not check this chat's pinned model, so nothing was sent.",
+    });
+  });
+
+  it('reads the lock before words leave', async () => {
+    const g = gateway();
+    await openApi(g);
+    g.lock = true;
+    view.now.changePrompt('hello');
+    const chat = await view.settle();
+    await chat.slash.submit();
+    const after = await view.settle();
+    assert.equal(g.sent.some((r) => r.path.endsWith('/messages/stream')), false);
+    assert.equal(after.prompt, 'hello');
+    assert.match(after.lockNote, /Nothing was sent/);
+  });
+
+  it('reads the lock before words are queued', async () => {
+    const g = gateway();
+    await openApi(g);
+    g.lock = true;
+    view.now.changePrompt('hello');
+    const chat = await view.settle();
+    await chat.queueDraft('queue');
+    const after = await view.settle();
+    assert.deepEqual(globalThis.standInQueued, []);
+    assert.equal(after.privacy, 'local_only');
+    assert.equal(after.prompt, 'hello');
+  });
+
+  it('keeps the newer answer about the chat', async () => {
+    const g = gateway();
+    await open(g);
+    const waiting = [];
+    g.answers['GET /api/sessions/s1/events'] = () => new Promise((r) => waiting.push(r));
+    g.answers['POST /api/sessions/s1/compact'] = () => json({});
+    const first = view.now.undoCompact('a');
+    const second = view.now.undoCompact('b');
+    await view.settle();
+    assert.equal(waiting.length, 2);
+    waiting[1](json([{ id: 'new' }]));
+    await second;
+    waiting[0](json([{ id: 'old' }]));
+    await first;
+    assert.deepEqual((await view.settle()).events, [{ id: 'new' }]);
+  });
+
+  it('warns once the lock was seen to go off, until "API allowed" is chosen', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    assert.equal(view.now.lockWarn, false);
+    g.lock = false;
+    assert.equal((await read()).lockWarn, true);
+    g.answers['PUT /api/settings/local-only'] = () => json({ enabled: true });
+    assert.equal((await change('api_ok')).lockWarn, false);
+  });
+});
+
+describe('the words and the decision', () => {
+  it('is short until there is something to warn about', () => {
+    assert.equal(lockLine('local_only', 'off', false), "Only this page is Local Only. The computer's lock is off.");
+    assert.match(lockLine('local_only', 'off', true), /Bots and other devices may still use online models\.$/);
+    for (const [page, lock] of [['local_only', 'on'], ['local_only', 'unknown'], ['api_ok', 'off']]) {
+      assert.equal(lockLine(page, lock, true), null);
+    }
+  });
+
+  it('never gives a wider level than was had or chosen', () => {
+    const failures = [[0, {}], [500, {}], [200, {}], [409, {}]];
+    for (const [status, data] of failures) {
+      assert.equal(switchResult('local_only', 'api_ok', status, data).level, 'local_only');
+      assert.equal(switchResult('api_ok', 'local_only', status, data).level, 'local_only');
+    }
+    assert.equal(switchResult('local_only', 'api_ok', 200, { enabled: false }).level, 'local_only');
+    assert.equal(switchResult('api_ok', 'local_only', 200, { enabled: true }).level, 'local_only');
+    assert.deepEqual(switchResult('api_ok', 'local_only', 200, { enabled: false }), {
+      level: 'api_ok', lock: 'off', source: null, error: null, unsure: false,
+    });
+  });
+
+  it('adds "choose again" only where it helps', () => {
+    assert.doesNotMatch(switchFailure('api_ok', 'x', 'off', 'api_ok'), /again/);
+    assert.doesNotMatch(switchFailure('local_only', 'x', 'off', 'local_only'), /again/);
+    assert.doesNotMatch(switchFailure('api_ok', 'x', 'on', 'local_only'), /again/);
+  });
+});
