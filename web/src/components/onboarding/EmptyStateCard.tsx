@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { EMPTY_STATE_PRESETS, type EmptyStateKey } from './logic';
 import './onboarding.css';
 
@@ -36,21 +37,27 @@ export function EmptyStateCard({
   const resolvedDescription = description ?? base?.description ?? '';
   const resolvedNote = note ?? base?.note;
   const resolvedRole = role ?? base?.role ?? 'status';
+  const headingId = useId();
 
   return (
     <section
       className={className ? `onb-empty ${className}` : 'onb-empty'}
-      role={resolvedRole}
-      aria-live={resolvedRole === 'status' ? 'polite' : undefined}
+      aria-labelledby={headingId}
     >
       {resolvedIcon && (
         <div className="onb-empty-icon" aria-hidden="true">
           {resolvedIcon}
         </div>
       )}
-      <h2 className="onb-empty-title">{resolvedTitle}</h2>
-      {resolvedDescription && <p className="onb-empty-desc">{resolvedDescription}</p>}
-      {resolvedNote && <p className="onb-empty-note">{resolvedNote}</p>}
+      <div
+        className="onb-empty-copy"
+        role={resolvedRole === 'status' ? 'status' : undefined}
+        aria-live={resolvedRole === 'status' ? 'polite' : undefined}
+      >
+        <h2 id={headingId} className="onb-empty-title">{resolvedTitle}</h2>
+        {resolvedDescription && <p className="onb-empty-desc">{resolvedDescription}</p>}
+        {resolvedNote && <p className="onb-empty-note">{resolvedNote}</p>}
+      </div>
       {(primaryAction || secondaryAction) && (
         <div className="onb-empty-actions">
           {primaryAction && (

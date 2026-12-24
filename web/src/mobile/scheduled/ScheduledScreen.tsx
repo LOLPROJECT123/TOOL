@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getJson, messageOf, postJson } from '../shell/reach';
+import { changeBoard, getJson, messageOf, NO_CHANGES, postJson, shortName, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import {
@@ -80,6 +80,8 @@ const fieldStyle: React.CSSProperties = {
 
 const inputStyle: React.CSSProperties = {
   width: '100%',
+  minWidth: 0,
+  maxWidth: '100%',
   boxSizing: 'border-box',
   border: '1px solid var(--border)',
   borderRadius: '0.75rem',
@@ -99,8 +101,9 @@ export default function ScheduledScreen() {
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // Changes in flight and failed, by task ('new' is the task being created).
+  const [changes, setChanges] = useState(NO_CHANGES);
+  const [board] = useState(() => changeBoard(setChanges));
 
   // Create / Edit Sheet state
   const [editingTask, setEditingTask] = useState<ScheduledTask | 'new' | null>(null);
@@ -108,7 +111,16 @@ export default function ScheduledScreen() {
   const [draft, setDraft] = useState<TaskDraft>(emptyDraft);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const formKey = editingTask && editingTask !== 'new' ? editingTask.id : 'new';
+  const formChange = editingTask ? changes.running[formKey] : undefined;
+  // This form's own save is running (not one left behind by a closed form).
+  const saving = formChange !== undefined && !formChange.left;
+
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
+  const formGenRef = useRef(0);
+  const deleteGenRef = useRef(0);
 
   // History Sheet state (with ref guard so stale responses never show under another task)
   const [historyTask, setHistoryTask] = useState<ScheduledTask | null>(null);
@@ -121,36 +133,44 @@ export default function ScheduledScreen() {
   const [deleteTarget, setDeleteTarget] = useState<ScheduledTask | null>(null);
 
   const loadTasks = useCallback(async () => {
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
     setLoading(true);
     setError(null);
     try {
       const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks');
-      setTasks(Array.isArray(data.tasks) ? data.tasks : []);
+      if (seq !== loadSeqRef.current || !mountedRef.current) return;
+      if (!Array.isArray(data?.tasks)) {
+        setError('Could not read scheduled tasks.');
+        return;
+      }
+      setTasks(data.tasks);
     } catch (e) {
+      if (seq !== loadSeqRef.current || !mountedRef.current) return;
       setError(messageOf(e, 'Could not load scheduled tasks.'));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current && mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    let stale = false;
-    void getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks')
-      .then((data) => {
-        if (!stale) setTasks(Array.isArray(data.tasks) ? data.tasks : []);
-      })
-      .catch((e) => {
-        if (!stale) setError(messageOf(e, 'Could not load scheduled tasks.'));
-      })
-      .finally(() => {
-        if (!stale) setLoading(false);
-      });
+    let cancelled = false;
+    mountedRef.current = true;
+    void Promise.resolve().then(() => {
+      if (!cancelled && mountedRef.current) void loadTasks();
+    });
     return () => {
-      stale = true;
+      cancelled = true;
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      historySeqRef.current += 1;
     };
-  }, []);
+  }, [loadTasks]);
 
   const closeHistory = () => {
+    historySeqRef.current += 1;
     historyTaskIdRef.current = null;
     setHistoryTask(null);
     setHistoryRuns([]);
@@ -159,6 +179,8 @@ export default function ScheduledScreen() {
   };
 
   const openHistory = async (task: ScheduledTask) => {
+    const seq = historySeqRef.current + 1;
+    historySeqRef.current = seq;
     historyTaskIdRef.current = task.id;
     setHistoryTask(task);
     setHistoryRuns([]);
@@ -169,19 +191,24 @@ export default function ScheduledScreen() {
         `/api/scheduled/${encodeURIComponent(task.id)}/history`,
         'Could not load run history',
       );
-      if (historyTaskIdRef.current !== task.id) return;
-      setHistoryRuns(Array.isArray(data.history) ? data.history : []);
+      if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
+      if (!Array.isArray(data?.history)) {
+        setHistoryError('Could not read run history.');
+        return;
+      }
+      setHistoryRuns(data.history);
     } catch (e) {
-      if (historyTaskIdRef.current !== task.id) return;
+      if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
       setHistoryError(messageOf(e, 'Could not load run history.'));
     } finally {
-      if (historyTaskIdRef.current === task.id) {
+      if (seq === historySeqRef.current && historyTaskIdRef.current === task.id && mountedRef.current) {
         setHistoryLoading(false);
       }
     }
   };
 
   const openNew = () => {
+    formGenRef.current += 1;
     const fresh = emptyDraft();
     setFormError(null);
     setConfirmDiscard(false);
@@ -191,6 +218,7 @@ export default function ScheduledScreen() {
   };
 
   const openEdit = (task: ScheduledTask) => {
+    formGenRef.current += 1;
     const fromTask = draftFromTask(task);
     setFormError(null);
     setConfirmDiscard(false);
@@ -199,13 +227,20 @@ export default function ScheduledScreen() {
     setEditingTask(task);
   };
 
+  const closeForm = () => {
+    formGenRef.current += 1;
+    board.leave(formKey);
+    setFormError(null);
+    setConfirmDiscard(false);
+    setEditingTask(null);
+  };
+
   const requestCloseForm = () => {
     if (!saving && !draftsEqual(draft, initialDraft)) {
       setConfirmDiscard(true);
       return;
     }
-    setConfirmDiscard(false);
-    setEditingTask(null);
+    closeForm();
   };
 
   const saveTask = async (e: React.FormEvent) => {
@@ -218,69 +253,79 @@ export default function ScheduledScreen() {
       setFormError(built.error);
       return;
     }
-    setSaving(true);
-    try {
-      if (editingTask === 'new') {
+    const gen = formGenRef.current;
+    const target = editingTask;
+    if (!target) return;
+    const creating = target === 'new';
+    const name = shortName(creating ? draft.title : target.title);
+    const failed = `Could not ${creating ? 'create' : 'save'} "${name}"`;
+    setConfirmDiscard(false);
+    await board.run(
+      formKey,
+      { running: stillRunning('saving', name), failed, fresh: creating },
+      async () => {
         const res = await getJson<{ task: ScheduledTask }>(
-          '/api/scheduled',
-          'Could not create task',
-          postJson(built.payload, 'POST'),
+          creating ? '/api/scheduled' : `/api/scheduled/${encodeURIComponent(target.id)}`,
+          failed,
+          postJson(built.payload, creating ? 'POST' : 'PUT'),
         );
-        setTasks((prev) => [res.task, ...prev]);
-      } else if (editingTask) {
-        const res = await getJson<{ task: ScheduledTask }>(
-          `/api/scheduled/${encodeURIComponent(editingTask.id)}`,
-          'Could not update task',
-          postJson(built.payload, 'PUT'),
+        if (typeof res?.task?.id !== 'string') throw new Error('unreadable task');
+        setTasks((prev) =>
+          creating ? [res.task, ...prev] : prev.map((t) => (t.id === res.task.id ? res.task : t)),
         );
-        setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
-      }
-      setConfirmDiscard(false);
-      setEditingTask(null);
-    } catch (err) {
-      setFormError(messageOf(err, 'Could not save task.'));
-    } finally {
-      setSaving(false);
-    }
+        if (formGenRef.current === gen) {
+          setConfirmDiscard(false);
+          setEditingTask(null);
+        }
+      },
+      () => (formGenRef.current === gen ? setFormError : null),
+    );
   };
 
   const togglePause = async (task: ScheduledTask) => {
-    setBusyId(task.id);
-    setActionError(null);
     const action = task.status === 'active' ? 'pause' : 'resume';
-    try {
-      const res = await getJson<{ task: ScheduledTask }>(
-        `/api/scheduled/${encodeURIComponent(task.id)}/${action}`,
-        `Could not ${action} task`,
-        { method: 'POST' },
-      );
-      setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
-    } catch (err) {
-      setActionError(messageOf(err, `Could not ${action} task.`));
-    } finally {
-      setBusyId(null);
-    }
+    const name = shortName(task.title);
+    const failed = `Could not ${action} "${name}"`;
+    await board.run(
+      task.id,
+      { running: stillRunning(action === 'pause' ? 'pausing' : 'resuming', name), failed },
+      async () => {
+        const res = await getJson<{ task: ScheduledTask }>(
+          `/api/scheduled/${encodeURIComponent(task.id)}/${action}`,
+          failed,
+          { method: 'POST' },
+        );
+        if (typeof res?.task?.id !== 'string') throw new Error('unreadable task');
+        setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
+      },
+    );
+  };
+
+  const openDelete = (task: ScheduledTask) => {
+    deleteGenRef.current += 1;
+    setDeleteTarget(task);
+  };
+
+  const closeDelete = () => {
+    deleteGenRef.current += 1;
+    if (deleteTarget) board.leave(deleteTarget.id);
+    setDeleteTarget(null);
   };
 
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     const id = deleteTarget.id;
-    setBusyId(id);
-    setActionError(null);
-    try {
-      await getJson<{ deleted: boolean }>(
-        `/api/scheduled/${encodeURIComponent(id)}`,
-        'Could not delete task',
-        { method: 'DELETE' },
-      );
+    const gen = deleteGenRef.current;
+    const name = shortName(deleteTarget.title);
+    const failed = `Could not delete "${name}"`;
+    await board.run(id, { running: stillRunning('deleting', name), failed }, async () => {
+      await getJson<{ deleted: boolean }>(`/api/scheduled/${encodeURIComponent(id)}`, failed, {
+        method: 'DELETE',
+      });
       setTasks((prev) => prev.filter((t) => t.id !== id));
-      setDeleteTarget(null);
-    } catch (err) {
-      setActionError(messageOf(err, 'Could not delete task.'));
-      setDeleteTarget(null);
-    } finally {
-      setBusyId(null);
-    }
+    });
+    // The page shows how it went, so the question closes either way.
+    if (deleteGenRef.current === gen) setDeleteTarget(null);
   };
 
   const savedCount = tasks.filter((t) => t.status === 'active').length;
@@ -312,11 +357,22 @@ export default function ScheduledScreen() {
         </button>
       </div>
 
-      {actionError && (
-        <p className="m-problem" role="alert" style={{ marginBottom: '0.5rem' }}>
-          {actionError}
-        </p>
+      {Object.entries(changes.running).map(
+        ([key, change]) =>
+          change.left && (
+            <p key={key} className="m-note" role="status" style={{ marginBottom: '0.5rem', overflowWrap: 'anywhere' }}>
+              {change.text}
+            </p>
+          ),
       )}
+      {Object.entries(changes.failed).map(([key, text]) => (
+        <div key={key} className="m-strip" style={{ marginBottom: '0.5rem' }}>
+          <span className="m-problem" role="alert">{text}</span>
+          <button type="button" className="m-pill" aria-label={`Dismiss: ${text}`} onClick={() => board.dismiss(key)}>
+            Dismiss
+          </button>
+        </div>
+      ))}
 
       {loading && <p className="m-note">Loading scheduled tasks…</p>}
 
@@ -345,12 +401,12 @@ export default function ScheduledScreen() {
       {!loading && !error && tasks.length > 0 && (
         <ul className="m-rows">
           {tasks.map((task) => {
-            const isBusy = busyId === task.id;
+            const isBusy = task.id in changes.running;
             const pauseLabel = task.status === 'active' ? `Pause ${task.title}` : `Resume ${task.title}`;
             return (
               <li key={task.id} style={cardStyle}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                  <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{task.title}</div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <div style={{ fontWeight: 600, overflowWrap: 'anywhere', minWidth: 0 }}>{task.title}</div>
                   <span style={badgeStyle(task.status)}>{STATUS_LABELS[task.status]}</span>
                 </div>
 
@@ -407,7 +463,7 @@ export default function ScheduledScreen() {
                     disabled={isBusy}
                     aria-label={`Delete ${task.title}`}
                     style={{ color: 'var(--danger-text)' }}
-                    onClick={() => setDeleteTarget(task)}
+                    onClick={() => openDelete(task)}
                   >
                     <Icon path={TRASH_ICON} size={16} />
                     <span>Delete</span>
@@ -444,10 +500,7 @@ export default function ScheduledScreen() {
                     type="button"
                     className="m-pill"
                     style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-text)', fontWeight: 600 }}
-                    onClick={() => {
-                      setConfirmDiscard(false);
-                      setEditingTask(null);
-                    }}
+                    onClick={closeForm}
                   >
                     Discard
                   </button>
@@ -632,12 +685,15 @@ export default function ScheduledScreen() {
                 {formError}
               </p>
             )}
+            {formChange?.left && (
+              <p className="m-note" role="status" style={{ overflowWrap: 'anywhere' }}>{formChange.text}</p>
+            )}
 
-            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="m-pill" onClick={requestCloseForm} disabled={saving}>
-                Cancel
+            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button type="button" className="m-pill" onClick={requestCloseForm}>
+                {saving ? 'Close' : 'Cancel'}
               </button>
-              <button type="submit" className="m-pill m-strong" disabled={saving}>
+              <button type="submit" className="m-pill m-strong" disabled={formChange !== undefined}>
                 {saving ? 'Saving…' : editingTask === 'new' ? 'Save task' : 'Save changes'}
               </button>
             </div>
@@ -659,7 +715,7 @@ export default function ScheduledScreen() {
               <ul className="m-rows">
                 {historyRuns.map((run) => (
                   <li key={run.id} style={cardStyle}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                       <span style={badgeStyle(run.status === 'succeeded' ? 'active' : 'neutral')}>
                         {RUN_STATUS_LABELS[run.status]}
                       </span>
@@ -684,23 +740,30 @@ export default function ScheduledScreen() {
       )}
 
       {deleteTarget && (
-        <Sheet title="Delete task?" onClose={() => setDeleteTarget(null)}>
+        <Sheet
+          title="Delete task?"
+          onClose={closeDelete}
+        >
           <div className="m-scroll">
-            <p>
+            <p style={{ overflowWrap: 'anywhere' }}>
               Remove <strong>{deleteTarget.title}</strong> and its run history? This cannot be undone.
             </p>
-            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="m-pill" onClick={() => setDeleteTarget(null)}>
-                Cancel
+            <div className="m-bottom-bar" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="m-pill"
+                onClick={closeDelete}
+              >
+                {deleteTarget.id in changes.running ? 'Close' : 'Cancel'}
               </button>
               <button
                 type="button"
                 className="m-pill"
                 style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-text)', fontWeight: 600 }}
-                disabled={busyId === deleteTarget.id}
+                disabled={deleteTarget.id in changes.running}
                 onClick={() => void confirmDelete()}
               >
-                {busyId === deleteTarget.id ? 'Deleting…' : 'Delete'}
+                {deleteTarget.id in changes.running ? 'Deleting…' : 'Delete'}
               </button>
             </div>
           </div>
