@@ -25,6 +25,7 @@ one with the arrow keys or the mouse.
 | `/approvals`, `/skills`, `/memory` | Open Terminal & Sandbox |
 | `/agents` | Open the agents page |
 | `/eval` | Open the Eval Arena |
+| `/queue` | Show messages waiting to be sent in this chat |
 
 Approved skills also appear as `$name`. Choosing one turns it on for this chat.
 Enter turns a skill on only if you typed `/$name` or selected it yourself.
