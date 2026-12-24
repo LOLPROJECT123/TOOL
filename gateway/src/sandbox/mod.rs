@@ -1,5 +1,6 @@
 pub mod device_probe;
 pub mod git_guard;
+mod hidden_values;
 pub mod lifecycle;
 #[cfg(target_os = "windows")]
 mod git_hooks_hold;
