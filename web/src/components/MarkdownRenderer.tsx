@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { canCopy, splitMarkdownFences } from './coreHelpers';
 
 interface MarkdownRendererProps {
   content: string;
@@ -7,58 +8,105 @@ interface MarkdownRendererProps {
 /**
  * Lightweight, zero-dependency Gemini-style Markdown renderer:
  * - Fenced code blocks with language badge + one-click Copy button
- * - Headings (h1-h3), bullet & numbered lists, bold/italic/inline-code
+ * - Headings (h1-h6), bullet & numbered lists, bold/italic/inline-code
  * - Plain-English spacing and readable measure
  */
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) => {
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copyState, setCopyState] = useState<{ idx: number; status: 'copied' | 'failed' } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!content) return null;
 
-  // Split by fenced code blocks ```lang\n...\n```
-  const segments: Array<{ type: 'text' | 'code'; lang?: string; body: string }> = [];
-  const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
+  const segments = splitMarkdownFences(content);
 
-  while ((match = fenceRegex.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      segments.push({ type: 'text', body: content.slice(lastIndex, match.index) });
+  const scheduleReset = (delayMs: number) => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
     }
-    segments.push({
-      type: 'code',
-      lang: match[1] || 'code',
-      body: match[2].replace(/\n$/, ''),
-    });
-    lastIndex = fenceRegex.lastIndex;
-  }
-  if (lastIndex < content.length) {
-    segments.push({ type: 'text', body: content.slice(lastIndex) });
-  }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopyState(null);
+    }, delayMs);
+  };
 
   const handleCopy = (code: string, idx: number) => {
-    navigator.clipboard?.writeText(code).catch(() => {});
-    setCopiedIdx(idx);
-    setTimeout(() => setCopiedIdx(null), 1600);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    if (!navigator.clipboard?.writeText) {
+      setCopyState({ idx, status: 'failed' });
+      scheduleReset(2000);
+      return;
+    }
+    navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        if (!mountedRef.current) return;
+        setCopyState({ idx, status: 'copied' });
+        scheduleReset(1600);
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        setCopyState({ idx, status: 'failed' });
+        scheduleReset(2000);
+      });
   };
 
   return (
     <div className="md-body">
+      <span
+        role="status"
+        aria-live="polite"
+        style={{
+          position: 'absolute',
+          width: 1,
+          height: 1,
+          padding: 0,
+          margin: -1,
+          overflow: 'hidden',
+          clip: 'rect(0, 0, 0, 0)',
+          whiteSpace: 'nowrap',
+          border: 0,
+        }}
+      >
+        {copyState?.status === 'copied'
+          ? 'Code copied to clipboard.'
+          : copyState?.status === 'failed'
+            ? 'Could not copy code to clipboard.'
+            : ''}
+      </span>
       {segments.map((seg, idx) => {
         if (seg.type === 'code') {
+          const isThis = copyState?.idx === idx;
+          const label = isThis ? (copyState.status === 'copied' ? 'Copied' : 'Copy failed') : 'Copy code';
           return (
             <div key={idx} className="md-code-card">
               <div className="md-code-header">
                 <span className="md-code-lang">{seg.lang}</span>
-                <button
-                  type="button"
-                  className="md-copy-btn"
-                  onClick={() => handleCopy(seg.body, idx)}
-                >
-                  {copiedIdx === idx ? 'Copied' : 'Copy code'}
-                </button>
+                {canCopy(seg) && (
+                  <button
+                    type="button"
+                    className="md-copy-btn"
+                    aria-label={`Copy ${seg.lang || 'code'} block`}
+                    onClick={() => handleCopy(seg.body, idx)}
+                  >
+                    {label}
+                  </button>
+                )}
               </div>
-              <pre className="md-code-pre">
+              <pre className="md-code-pre" tabIndex={0}>
                 <code>{seg.body}</code>
               </pre>
             </div>
@@ -71,7 +119,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) =
 };
 
 const TextBlocks: React.FC<{ text: string }> = ({ text }) => {
-  const lines = text.split('\n');
+  const lines = text.split(/\r?\n/);
   const blocks: React.ReactNode[] = [];
   let listItems: { ordered: boolean; items: string[] } | null = null;
   let paraLines: string[] = [];
@@ -108,15 +156,16 @@ const TextBlocks: React.FC<{ text: string }> = ({ text }) => {
       flushList(`l-${idx}`);
       return;
     }
-    const h3 = line.match(/^###\s+(.*)$/);
-    const h2 = line.match(/^##\s+(.*)$/);
-    const h1 = line.match(/^#\s+(.*)$/);
-    if (h1 || h2 || h3) {
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
       flushPara(`p-${idx}`);
       flushList(`l-${idx}`);
-      if (h1) blocks.push(<h3 key={`h-${idx}`} className="md-h1">{renderInline(h1[1])}</h3>);
-      else if (h2) blocks.push(<h4 key={`h-${idx}`} className="md-h2">{renderInline(h2[1])}</h4>);
-      else if (h3) blocks.push(<h5 key={`h-${idx}`} className="md-h3">{renderInline(h3[1])}</h5>);
+      const level = heading[1].length;
+      const body = renderInline(heading[2]);
+      if (level === 1) blocks.push(<h3 key={`h-${idx}`} className="md-h1">{body}</h3>);
+      else if (level === 2) blocks.push(<h4 key={`h-${idx}`} className="md-h2">{body}</h4>);
+      else if (level === 3) blocks.push(<h5 key={`h-${idx}`} className="md-h3">{body}</h5>);
+      else blocks.push(<h6 key={`h-${idx}`} className="md-h3">{body}</h6>);
       return;
     }
 

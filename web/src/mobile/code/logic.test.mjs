@@ -23,7 +23,21 @@ import {
   validateBaseRef,
   validateWorktreeTaskId,
   worktreeStatusBadge,
+  createPendingName,
+  withFailure,
+  withoutFailure,
 } from './logic.ts';
+
+test('a success of one worktree does not take away another one\'s failure', () => {
+  const failures = withFailure(withFailure({}, 'delete:a', 'A'), 'create:b', 'B');
+  assert.deepEqual(withoutFailure(failures, 'create:b'), { 'delete:a': 'A' });
+  assert.deepEqual(withoutFailure(failures, 'delete:c'), failures);
+});
+
+test('a create is busy under the name the gateway is asked for', () => {
+  assert.equal(createPendingName('Fix Login Bug!'), 'fix-login-bug');
+  assert.equal(createPendingName(''), '');
+});
 
 test('parseWorktrees accepts valid payload and preserves numeric dirty_files', () => {
   const res = parseWorktrees({

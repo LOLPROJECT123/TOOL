@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   adapterStatus,
   canApproveVersion,
@@ -28,7 +29,74 @@ import {
   skillPackStatus,
   updateImportField,
   validateImportForm,
+  resultBelongsInSheet,
+  importKey,
+  importFailureText,
+  withFailure,
+  withoutRepoFailures,
+  packSays,
+  failedPackMessages,
+  actionFailedText,
+  claim,
+  packBusyKey,
 } from './logic.ts';
+
+describe('messages of a pack on the page', () => {
+  const ok = (text) => ({ text, failed: false });
+  const bad = (text) => ({ text, failed: true });
+
+  it('replaces only that pack\'s message', () => {
+    let all = packSays(packSays({}, 'docs', ok('Disabled "docs" in every chat.')), 'web', bad('w'));
+    // A new action takes the old words away, a result replaces them.
+    assert.deepEqual(Object.keys(packSays(all, 'docs', null)), ['web']);
+    all = packSays(all, 'docs', bad(actionFailedText('Could not approve docs', 'disk full')));
+    assert.equal(all.docs.text, 'Could not approve docs: disk full');
+    assert.equal(all.web.text, 'w');
+    all = packSays(all, 'docs', ok('Approved "docs".'));
+    assert.deepEqual(all.docs, ok('Approved "docs".'));
+  });
+
+  it('keeps failures over a refresh', () => {
+    assert.deepEqual(failedPackMessages({ a: ok('x'), b: bad('y') }), { b: bad('y') });
+  });
+});
+
+describe('one change of a pack at a time', () => {
+  it('refuses a second Use or Disable of the same pack, not of another', () => {
+    const busy = new Set();
+    assert.equal(claim(busy, packBusyKey('docs')), true);
+    assert.equal(claim(busy, packBusyKey('docs')), false);
+    assert.equal(claim(busy, packBusyKey('web')), true);
+    busy.delete(packBusyKey('docs'));
+    assert.equal(claim(busy, packBusyKey('docs')), true);
+  });
+
+  it('is what Use and Disable and all their buttons go by', () => {
+    const screen = readFileSync(new URL('./PluginsScreen.tsx', import.meta.url), 'utf8');
+    assert.doesNotMatch(screen, /`(activate|disable):/);
+    assert.equal(screen.match(/const key = packBusyKey\(name\);\s+if \(!claim\(busyKeysRef\.current, key\)\) return;/g)?.length, 2);
+    assert.equal(screen.match(/disabled=\{Boolean\(busyKeys\[packBusyKey\(/g)?.length, 5);
+    assert.equal(screen.match(/Still working on \{(pack|detail)\.name\}/g)?.length, 2);
+  });
+});
+
+describe('results of actions', () => {
+  it('belong in the sheet that shows the same version, also after reopening', () => {
+    assert.equal(resultBelongsInSheet('v2', 'v2'), true);
+    assert.equal(resultBelongsInSheet('v2', 'v3'), false);
+    assert.equal(resultBelongsInSheet('v2', null), false);
+    assert.equal(resultBelongsInSheet(null, null), false);
+  });
+
+  it('names the repository and clears only that repository after a later import', () => {
+    const a = importKey({ repo_path: ' one ', commit: 'AB', path: 'x' });
+    assert.equal(a, importKey({ repo_path: 'one', commit: 'ab', path: 'x' }));
+    const text = importFailureText(' one ', 'Nope.');
+    assert.equal(text, 'Could not import from one: Nope.');
+    const failures = withFailure(withFailure({}, a, text), importKey({ repo_path: 'two', commit: 'ab', path: '' }), 'two');
+    assert.deepEqual(Object.values(withoutRepoFailures(failures, 'one')), ['two']);
+  });
+});
 
 const baseDetail = {
   id: 'v2',
