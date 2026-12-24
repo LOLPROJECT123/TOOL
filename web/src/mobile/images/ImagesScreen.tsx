@@ -227,6 +227,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
 
   function openCreateWith(starter?: Words) {
     createGenRef.current += 1;
+    board.seen('new');
     const kept = starter ? undefined : board.draft('new');
     createFromKeptRef.current = kept !== undefined;
     const next: Words = starter ?? kept ?? { prompt: '', aspect: '1:1', style: 'minimal' };

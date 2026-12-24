@@ -137,22 +137,30 @@ export default function ScheduledScreen() {
   // The open form was filled with words kept from a failed save.
   const usedKeptRef = useRef(false);
 
+  // The list has been read: later reads replace it without hiding it, so it
+  // and the focus stay while they run, and when they fail.
+  const listedRef = useRef(false);
+
   const loadTasks = useCallback(async () => {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
-    setLoading(true);
-    setError(null);
+    const quiet = listedRef.current;
+    if (!quiet) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks');
       if (seq !== loadSeqRef.current || !mountedRef.current) return;
       if (!Array.isArray(data?.tasks)) {
-        setError('Could not read scheduled tasks.');
+        if (!quiet) setError('Could not read scheduled tasks.');
         return;
       }
       setTasks(data.tasks);
+      listedRef.current = true;
     } catch (e) {
       if (seq !== loadSeqRef.current || !mountedRef.current) return;
-      setError(messageOf(e, 'Could not load scheduled tasks.'));
+      if (!quiet) setError(messageOf(e, 'Could not load scheduled tasks.'));
     } finally {
       if (seq === loadSeqRef.current && mountedRef.current) {
         setLoading(false);
@@ -345,6 +353,7 @@ export default function ScheduledScreen() {
 
   const openDelete = (task: ScheduledTask) => {
     deleteGenRef.current += 1;
+    board.seen(task.id);
     setDeleteTarget(task);
   };
 

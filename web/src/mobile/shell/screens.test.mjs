@@ -163,6 +163,80 @@ test('Images: after a lost answer the new variations are counted', async () => {
   view.unmount();
 });
 
+const listedTask = (title, more) => ({
+  id: title, title, prompt: 'Do it', schedule_kind: 'recurring', run_at: null, interval: 'daily', cron_expr: '0 9 * * *',
+  event_trigger: null, notify_channel: 'inbox', status: 'active', last_run_at: null, next_run_at: null,
+  created_at: '', updated_at: '', ...more,
+});
+
+for (const [how, reread] of [
+  ['slow', () => new Promise(() => {})],
+  ['failed', () => answer(500, {})],
+]) {
+  test(`Scheduled: the list stays on screen during a ${how} reread after a save`, async () => {
+    gateway({
+      'GET /api/scheduled': (n) => (n < 2 ? { tasks: [listedTask('Old task')] } : reread()),
+      'POST /api/scheduled': () => ({ task: listedTask('Saved task') }),
+    });
+    const view = mount(Scheduled);
+    await view.settle();
+    await createTask(view, 'Saved task');
+    // The list is what holds the focus: it must not leave the screen.
+    const rows = words(find(view.tree, (e) => e.type === 'ul'));
+    assert.match(rows, /Saved task/);
+    assert.match(rows, /Old task/);
+    assert.doesNotMatch(words(view.tree), /Loading|Could not load/);
+    view.unmount();
+  });
+}
+
+for (const [what, more, said] of [
+  ['the same', {}, /“Lost task” is in the list now/],
+  ['another', { interval: 'weekly' }, /“Lost task” is not in the list/],
+]) {
+  test(`Scheduled: after a lost answer, ${what} schedule in the list is told apart`, async () => {
+    let made = false;
+    gateway({
+      'GET /api/scheduled': () => ({ tasks: made ? [listedTask('Lost task', more)] : [] }),
+      'POST /api/scheduled': () => {
+        made = true;
+        return answer(500, {});
+      },
+    });
+    const view = mount(Scheduled);
+    await view.settle();
+    await createTask(view, 'Lost task');
+    assert.match(words(view.tree), said);
+    view.unmount();
+  });
+}
+
+for (const [what, model_id, said] of [
+  ['the same', 'qwen3-4b-local', /“Lost chat” is in your recent chats now/],
+  ['another', 'other-model', /“Lost chat” is not in your recent chats/],
+]) {
+  test(`New chat: after a lost answer, ${what} chat in the list is told apart`, async () => {
+    let made = false;
+    const chat = {
+      id: 'l1', title: 'Lost chat', workspace_id: 'default', privacy_class: 'local_only', model_id,
+      provider: 'local_builtin', status: 'idle', created_at: '2026-12-24T00:00:00Z', updated_at: '2026-12-24T00:00:00Z',
+    };
+    gateway({
+      'GET /api/sessions': () => (made ? [chat] : []),
+      'GET /api/inbox': () => ({ needs_you: [] }),
+      'POST /api/sessions': () => {
+        made = true;
+        return answer(500, {});
+      },
+    });
+    const view = mount(Projects);
+    await view.settle();
+    await createChat(view, 'Lost chat');
+    assert.match(words(view.tree), said);
+    view.unmount();
+  });
+}
+
 const inbox = () => ({ needs_you: [] });
 
 test('Projects: a failure after leaving is there on return', async () => {

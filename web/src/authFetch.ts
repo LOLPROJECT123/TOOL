@@ -78,7 +78,12 @@ async function pair(code: string): Promise<string | null> {
       hideBanner()
       // Open forms and chats would keep their words, so start the page afresh.
       // The token is stored and the code is gone from the address: no loop.
-      if (usedToken) window.location.reload()
+      if (usedToken) {
+        window.location.reload()
+        // What the old page still asks for waits here until the page is gone,
+        // and is not sent with the new token.
+        return await new Promise<never>(() => {})
+      }
       usedToken = true
       return data.token
     }

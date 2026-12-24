@@ -351,8 +351,11 @@ export function changeBoard<D = never>() {
       doubts.delete(key);
       set({ ...now, failed: without(now.failed, key) });
     },
+    /** A sheet for this thing opens: what the page already said is not news. */
+    seen: markHeard,
     /** The words kept for a form that is about to show them. */
     draft(key: string): D | undefined {
+      markHeard(key);
       const found = draftKey(key);
       if (found === undefined) return undefined;
       lent.set(key, found);
@@ -394,6 +397,7 @@ export function changeBoard<D = never>() {
       /** For an answer from before a sign-out: only the busy state ends. */
       const ended = () => set({ ...now, running: without(now.running, key) });
       const check = words.check;
+      const pairedAt = pairs;
       let before: Set<string> | null = null;
       const newInList = (list: Listed[] | null, than: Set<string> | null) =>
         than === null ? 0 : (list?.filter((item) => item.content === check?.content && !than.has(item.id)).length ?? 0);
@@ -408,7 +412,6 @@ export function changeBoard<D = never>() {
       };
       try {
         if (check) {
-          const pairedAt = pairs;
           const list = await check.read(FIRST_READ_MS).catch(() => null);
           // Another pairing came meanwhile: it is not for this one to send.
           if (pairedAt !== pairs) {
@@ -463,7 +466,8 @@ export function changeBoard<D = never>() {
         const kept = draft;
         // A sheet that was closed or left takes no message, also when the
         // board was emptied since. A lost answer goes to the page.
-        const show = flight.left || unsure ? null : sheet?.();
+        const open = flight.left ? null : sheet?.();
+        const show = unsure ? null : open;
         const keep = () => {
           if (show || kept === undefined) return;
           spendShown();
@@ -474,7 +478,12 @@ export function changeBoard<D = never>() {
         // not happen because nobody is signed in, and its words.
         if (mine !== era) {
           ended();
-          if (!show && e instanceof GatewayProblem && e.status === 401) {
+          // Signed out by another request, and then this answer was lost: the
+          // change may have been made, so that is said, in the form if it is
+          // still open. A new pairing leaves nothing of before.
+          const lostSince = unsure && pairedAt === pairs;
+          if (lostSince && open) open(text);
+          else if (!show && (lostSince || (e instanceof GatewayProblem && e.status === 401))) {
             keep();
             set({ ...now, failed: { ...now.failed, [failedKey]: text } });
           }

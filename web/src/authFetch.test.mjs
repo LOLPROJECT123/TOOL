@@ -41,8 +41,12 @@ globalThis.window = {
   // What is stored at the moment of a reload is what the fresh page finds.
   location: { hash: '', origin: 'http://page', pathname: '/', search: '', reload: () => reloads.push(localStorage.getItem('harness-owner-session')) },
   addEventListener: (name, listener) => (listeners[name] = listener),
-  fetch: async (url) => new Response(JSON.stringify({ token: 'new-session' }), { status: String(url).includes('pair') ? 200 : status }),
+  fetch: async (url) => {
+    if (!String(url).includes('pair')) calls.push(String(url));
+    return new Response(JSON.stringify({ token: 'new-session' }), { status: String(url).includes('pair') ? 200 : status });
+  },
 };
+const calls = [];
 
 localStorage.setItem('harness-owner-session', 'first-session');
 const { onPaired, onSignOut } = await import('./mobile/shell/reach.ts');
@@ -68,9 +72,15 @@ test('a new pairing empties the page', async () => {
   window.location.hash = '#pair=abc';
   listeners.hashchange();
   status = 200;
-  await window.fetch('/api/x');
+  // Asked while the pairing runs, as by a create that was waiting.
+  let answered = false;
+  const sent = calls.length;
+  void window.fetch('/api/sessions', { method: 'POST' }).then(() => (answered = true));
+  await new Promise((r) => setTimeout(r, 50));
   assert.equal(emptied, before + 1);
   assert.equal(pairings, 1);
   // This page had used a token: it starts afresh, with the new one stored.
   assert.deepEqual(reloads, ['new-session']);
+  // Nothing of the old page goes out with the new token.
+  assert.deepEqual([answered, calls.slice(sent)], [false, []]);
 });

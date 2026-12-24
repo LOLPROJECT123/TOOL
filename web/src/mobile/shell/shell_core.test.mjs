@@ -933,6 +933,33 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     }
   });
 
+  it('says an answer lost after a sign-out could not be confirmed, in the open form', async () => {
+    const lostWords = { ...words, action: 'create', unsure: 'Could not confirm' };
+    for (const [open, after] of [[true, null], [false, null], [true, paired]]) {
+      const { it: b, now } = board();
+      const change = held();
+      let said = '';
+      const done = b.run('new', lostWords, change.send, () => (open ? (text) => (said = text) : null), 'typed');
+      signedOut();
+      after?.();
+      change.reject(new GatewayProblem(500, 'x'));
+      await done;
+      // In the open form, on the page without one, nowhere after a new pairing.
+      const where = after ? ['', []] : open ? ['Could not confirm.', []] : ['', ['Could not confirm.']];
+      assert.deepEqual([said, Object.values(now().failed)], where);
+      assert.equal(b.draft('new'), !open && !after ? 'typed' : undefined);
+    }
+  });
+
+  it('announces a failure once when its sheet opens', async () => {
+    for (const opens of [(b) => b.draft('t1'), (b) => b.seen('t1')]) {
+      const { it: b } = board();
+      await b.run('t1', words, fail);
+      opens(b);
+      assert.equal(b.role('t1#save'), undefined);
+    }
+  });
+
   it('counts a 500 to a create as a lost answer', async () => {
     const { it: b, now } = board();
     await b.run('new', { ...words, action: 'create', unsure: 'Could not confirm' }, async () => {
