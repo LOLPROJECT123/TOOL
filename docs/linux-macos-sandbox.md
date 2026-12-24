@@ -149,3 +149,8 @@ mv -f .git/hooks/pre-commit.new .git/hooks/pre-commit
 again by that tool, for example when packages are installed. If TOOL shows the
 message again, set the tool to copy its hooks instead of linking them if it can,
 or repeat the steps after the tool has run.
+
+## One gateway per data folder
+
+Run one gateway for one data folder. What TOOL keeps there about sandboxed
+runs belongs to that gateway.

@@ -249,7 +249,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tools/diagnostics", post(diagnostics_handler))
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
-        .route("/sessions/{id}/branch", post(branch_session_handler))
+        .merge(crate::chat_branch::routes())
         .route("/sessions/{id}/tree", get(session_tree_handler))
         .route("/worktrees", get(list_worktrees_handler).post(create_worktree_handler))
         .route("/worktrees/{id}/diff", get(diff_worktree_handler))
@@ -3471,104 +3471,6 @@ async fn check_permission_handler(
     (StatusCode::OK, Json(decision)).into_response()
 }
 
-#[derive(Debug, Deserialize)]
-struct BranchSessionReq {
-    fork_at_event_index: Option<usize>,
-    label: Option<String>,
-}
-
-async fn branch_session_handler(
-    State(state): State<AppState>,
-    Path(parent_id): Path<String>,
-    Json(req): Json<BranchSessionReq>,
-) -> impl IntoResponse {
-    // A branch inherits the parent's privacy class, provider and model, so
-    // branching can never turn a Local Only conversation into an API one.
-    let parent = match state.db.get_session(&parent_id) {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Parent session not found" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let label = req.label.unwrap_or_else(|| {
-        format!("Branch of {}", parent_id.chars().take(8).collect::<String>())
-    });
-    let new_session = match state.db.create_session(
-        &label,
-        crate::privacy::normalize(&parent.privacy_class),
-        &parent.model_id,
-        &parent.provider,
-        &parent.efficiency_mode,
-        &parent.explanation_level,
-        &parent.runtime_adapter,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let parent_events = state.db.list_events_since(&parent_id, 0).unwrap_or_default();
-    let cutoff = req
-        .fork_at_event_index
-        .unwrap_or(parent_events.len())
-        .min(parent_events.len());
-    // Keep the parent's compaction (#64): a compacted parent's branch sends
-    // the summary, not the summary plus the originals. Reasoning is never
-    // copied, so a branch replays none.
-    // Only events covered by a summary that is itself inside the cutoff stay
-    // compacted; forking before the summary keeps those turns as originals.
-    // A summary that was put back (#34: compacted itself) covers nothing.
-    let covered_through = parent_events
-        .iter()
-        .take(cutoff)
-        .filter(|e| e.event_type == "compaction_summary" && !e.compacted)
-        .filter_map(|e| e.payload["through_seq"].as_i64())
-        .max()
-        .unwrap_or(0);
-    for ev in parent_events.iter().take(cutoff) {
-        if let Ok(copy) = state.db.append_event(
-            &new_session.id,
-            &ev.actor_kind,
-            &ev.actor_id,
-            &ev.event_type,
-            ev.payload.clone(),
-            ev.pinned,
-        ) {
-            if ev.compacted && (ev.seq <= covered_through || ev.event_type == "compaction_summary") {
-                let _ = state.db.set_event_compacted(&copy.id, true);
-            }
-        }
-    }
-
-    let branch = crate::harness_engine::SessionBranch {
-        branch_id: new_session.id.clone(),
-        parent_session_id: parent_id,
-        fork_at_event_index: cutoff,
-        label,
-        created_at: Utc::now().to_rfc3339(),
-    };
-    if let Ok(mut list) = state.engine.session_branches.write() {
-        list.push(branch.clone());
-    }
-    (StatusCode::CREATED, Json(branch)).into_response()
-}
-
 async fn session_tree_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -4006,6 +3908,10 @@ struct ClassifyActionReq {
     action: String,
 }
 
+/// Why an owner task was made from an action. Fixed words: the task is listed
+/// and shown on the phone, so none of the action is repeated.
+const OWNER_STEP_REASON: &str = "Optimus guardrail paused an action that seems to hold a password, PIN, one-time code, key or token, card detail, social security number or captcha. It never types these.";
+
 async fn classify_action_handler(
     State(state): State<AppState>,
     Json(req): Json<ClassifyActionReq>,
@@ -4016,7 +3922,7 @@ async fn classify_action_handler(
         let task = crate::harness_engine::OwnerTask {
             id: Uuid::new_v4().to_string(),
             title: "Human-only sensitive step required".into(),
-            reason: format!("Optimus guardrail paused '{}': never types passwords/2FA/cards", req.action),
+            reason: OWNER_STEP_REASON.into(),
             status: "waiting_for_owner".into(),
             created_at: Utc::now().to_rfc3339(),
         };
@@ -4217,7 +4123,7 @@ struct SendBotMessageReq {
 }
 
 /// What is said instead of a message that the owner-only word list matches. Fixed words: none of the message is repeated.
-const HELD_BACK: &str = "A message was held back because it seems to contain a password, one-time code, card detail, social security number or captcha. It was not saved or sent to a model.";
+const HELD_BACK: &str = "A message was held back because it seems to contain a password, PIN, one-time code, key or token, card detail, social security number or captcha. It was not saved or sent to a model.";
 const HELD_BACK_NEXT: &str = "Take it out and send again.";
 const PAUSED: &str = "I stopped before doing anything.";
 

@@ -844,10 +844,226 @@ pub struct OwnerTask {
     pub created_at: String,
 }
 
+/// The letters that can make one word with a marker. Other scripts stand beside
+/// these without a space, so they end a word.
+fn is_latin(c: char) -> bool {
+    c.is_ascii_alphabetic() || (('\u{c0}'..='\u{24f}').contains(&c) && c.is_alphabetic())
+}
+
+/// Whether a word can begin at `at`: not after a Latin letter, unless a capital
+/// follows a small one, as in "enterOtp" and "enable2FA".
+fn begins_word(text: &str, at: usize) -> bool {
+    match text[..at].chars().next_back() {
+        Some(before) if is_latin(before) => {
+            before.is_lowercase() && text[at..].chars().find(|c| c.is_alphabetic()).is_some_and(char::is_uppercase)
+        }
+        _ => true,
+    }
+}
+
+/// Whether a word can end at `end`: not before a Latin letter, unless that
+/// begins the next word, as in "otpCode" and "OTPCode".
+fn ends_word(text: &str, end: usize) -> bool {
+    let mut after = text[end..].chars();
+    match after.next() {
+        Some(next) if is_latin(next) => {
+            let last = text[..end].chars().next_back();
+            next.is_uppercase()
+                && (last.is_some_and(char::is_lowercase) || after.next().is_some_and(char::is_lowercase))
+        }
+        _ => true,
+    }
+}
+
+/// Whether `at..end` sits inside a longer hex token (such as a UUID group
+/// `42fa`, a commit SHA `82fa4c1`, `#2fa804`, or `0x2fa8`), not standalone
+/// `"2FA"` or `"2FA123456"`.
+fn in_hex_token(text: &str, at: usize, end: usize) -> bool {
+    let b = text.as_bytes();
+    let start = b[..at].iter().rposition(|c| !c.is_ascii_alphanumeric()).map_or(0, |i| i + 1);
+    let stop = b[end..].iter().position(|c| !c.is_ascii_alphanumeric()).map_or(b.len(), |i| end + i);
+    let token = &b[start..stop];
+    if token.len() <= end - at {
+        return false;
+    }
+    let is_hex = token.iter().all(u8::is_ascii_hexdigit)
+        || (token.len() > 2 && token[..2].eq_ignore_ascii_case(b"0x") && token[2..].iter().all(u8::is_ascii_hexdigit));
+    if !is_hex {
+        return false;
+    }
+    // Keep uppercase "2FA" directly followed by 4+ decimal digits ("2FA123456").
+    let upper_code = start == at
+        && &text[at..end] == "2FA"
+        && stop - end >= 4
+        && b[end..stop].iter().all(u8::is_ascii_digit);
+    !upper_code
+}
+
+/// Whether `marker`, or its plural, stands in `text` as a word of its own.
+fn has_whole_word(text: &str, marker: &str) -> bool {
+    text.to_ascii_lowercase().match_indices(marker).any(|(at, _)| {
+        let end = at + marker.len();
+        if marker == "2fa" && in_hex_token(text, at, end) {
+            return false;
+        }
+        let plural = text[end..].starts_with(['s', 'S']) && ends_word(text, end + 1);
+        begins_word(text, at) && (plural || ends_word(text, end))
+    })
+}
+
+/// A short word written together with what it is, as in "otpcode", or with
+/// what is done with it, as in "getotp". "pin" also has to begin a word there,
+/// or "spin value" written together would count.
+fn has_joined_word(text: &str) -> bool {
+    const SHORT: [&str; 9] = ["otp", "totp", "hotp", "cvv", "cvc", "2fa", "mfa", "pin", "ssn"];
+    const BEFORE: [&str; 7] = ["get", "verify", "enter", "send", "input", "my", "card"];
+    const AFTER: [&str; 10] =
+        ["code", "codes", "token", "tokens", "number", "numbers", "nummer", "digits", "value", "input"];
+    let lower = text.to_ascii_lowercase();
+    SHORT.iter().any(|short| {
+        lower.match_indices(short).any(|(at, _)| {
+            let end = at + short.len();
+            let named = AFTER.iter().any(|word| lower[end..].starts_with(word));
+            let begins = |from: usize| *short != "pin" || begins_word(text, from);
+            (named && begins(at))
+                || BEFORE.iter().any(|word| {
+                    lower[..at].ends_with(word) && (named || ends_word(text, end)) && begins(at - word.len())
+                })
+        })
+    })
+}
+
+/// "pin 1234", "pin: 1234", "pin is 1234" or "pin code 1234": the word with
+/// four or more digits after it. Pinning is a normal word here, so alone it is
+/// not enough.
+fn has_pin_number(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let gap = |s: &str| -> usize { s.len() - s.trim_start_matches([' ', ':', '=', '#', '-']).len() };
+    lower.match_indices("pin").any(|(at, _)| {
+        if !begins_word(text, at) {
+            return false;
+        }
+        let mut rest = &lower[at + 3..];
+        rest = &rest[gap(rest)..];
+        while let Some(after) =
+            ["is", "code", "number"].iter().find_map(|w| rest.strip_prefix(w)).filter(|a| gap(a) > 0)
+        {
+            rest = &after[gap(after)..];
+        }
+        rest.bytes().take_while(u8::is_ascii_digit).count() >= 4
+    })
+}
+
+/// A card number: 13 to 19 digits that begin as a card issuer's do and have a
+/// valid check digit, written as one number or in a card's groups, split by
+/// single spaces or dashes.
+fn has_card_number(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        // Digits that are part of a longer word or a decimal are not a group.
+        let glued = |at: Option<usize>, beyond: Option<usize>| {
+            at.and_then(|n| b.get(n)).is_some_and(|c| {
+                c.is_ascii_alphabetic() || (*c == b'.' && beyond.and_then(|n| b.get(n)).is_some_and(u8::is_ascii_digit))
+            })
+        };
+        if glued(start.checked_sub(1), start.checked_sub(2)) || glued(Some(i), Some(i + 1)) {
+            if card_in_run(b, &groups) {
+                return true;
+            }
+            groups.clear();
+            continue;
+        }
+        if let Some(&(_, end)) = groups.last() {
+            if !(start == end + 1 && matches!(b[end], b' ' | b'-')) {
+                if card_in_run(b, &groups) {
+                    return true;
+                }
+                groups.clear();
+            }
+        }
+        groups.push((start, i));
+    }
+    card_in_run(b, &groups)
+}
+
+/// Whether digit groups that follow each other hold a card number: all of
+/// them together, or a stretch laid out the way cards are printed.
+fn card_in_run(b: &[u8], groups: &[(usize, usize)]) -> bool {
+    const LAYOUTS: [&[usize]; 4] = [&[4, 4, 4, 4], &[4, 4, 4, 4, 3], &[4, 6, 5], &[4, 6, 4]];
+    let total: usize = groups.iter().map(|(s, e)| e - s).sum();
+    if (13..=19).contains(&total) && known_beginning(b, groups) && valid_check_digit(b, groups) {
+        return true;
+    }
+    (0..groups.len()).any(|at| {
+        LAYOUTS.iter().any(|layout| {
+            groups.get(at..at + layout.len()).is_some_and(|part| {
+                part.iter().zip(*layout).all(|((s, e), size)| e - s == *size)
+                    && known_beginning(b, part)
+                    && valid_check_digit(b, part)
+            })
+        })
+    })
+}
+
+/// Whether the digits of `groups` begin as a card issuer's numbers do. Only
+/// Visa (4) has numbers of 13 digits; a time in milliseconds begins with 1.
+fn known_beginning(b: &[u8], groups: &[(usize, usize)]) -> bool {
+    let digits = || groups.iter().flat_map(|&(s, e)| b[s..e].iter()).map(|c| u32::from(c - b'0'));
+    let four = digits().take(4).fold(0, |n, d| n * 10 + d);
+    let (first, second) = (four / 1000, four / 100 % 10);
+    if first != 4 && digits().count() == 13 {
+        return false;
+    }
+    match first {
+        // Visa.
+        4 => true,
+        // Mastercard and Maestro.
+        5 => second <= 8,
+        2 => (2221..=2720).contains(&four),
+        // American Express, Diners Club and JCB.
+        3 => matches!(second, 4 | 6..=9) || (300..=305).contains(&(four / 10)) || (3528..=3589).contains(&four),
+        // Discover, UnionPay and Maestro.
+        6 => matches!(second, 0 | 2..=5 | 7),
+        _ => false,
+    }
+}
+
+/// The Luhn check, over the digits of `groups`.
+fn valid_check_digit(b: &[u8], groups: &[(usize, usize)]) -> bool {
+    let digits = groups.iter().rev().flat_map(|&(s, e)| b[s..e].iter().rev()).map(|c| u32::from(c - b'0'));
+    let sum: u32 = digits
+        .enumerate()
+        .map(|(n, d)| if n % 2 == 1 { d * 2 } else { d })
+        .map(|d| if d > 9 { d - 9 } else { d })
+        .sum();
+    sum % 10 == 0
+}
+
+/// Text that only the owner may handle: a password, one-time code, PIN, card
+/// or key, or a step that asks for one.
+fn is_owner_only(action: &str) -> bool {
+    let lower = action.to_lowercase();
+    ["password", "credit card", "captcha", "passphrase"].iter().any(|m| lower.contains(m))
+        || ["otp", "totp", "hotp", "2fa", "cvv", "ssn"].iter().any(|m| has_whole_word(action, m))
+        || has_joined_word(action)
+        || has_pin_number(action)
+        || has_card_number(action)
+        || !crate::egress::secret_forms::find(action).is_empty()
+}
+
 pub fn classify_action_reversibility(action: &str) -> ActionReversibility {
     let lower = action.to_lowercase();
-    let secret_markers = ["password", "2fa", "otp", "credit card", "cvv", "captcha", "ssn", "passphrase"];
-    if secret_markers.iter().any(|m| lower.contains(m)) {
+    if is_owner_only(action) {
         return ActionReversibility::OwnerOnlySecret;
     }
     let irreversible_markers = [
@@ -1137,5 +1353,136 @@ mod tests {
         assert_eq!(classify_action_reversibility("scroll down and read page"), ActionReversibility::Reversible);
         assert_eq!(classify_action_reversibility("send email to customer"), ActionReversibility::Irreversible);
         assert_eq!(classify_action_reversibility("type 2FA code and password"), ActionReversibility::OwnerOnlySecret);
+    }
+
+    fn owner_only(text: &str) -> bool {
+        classify_action_reversibility(text) == ActionReversibility::OwnerOnlySecret
+    }
+
+    /// Each case counts as `wanted` says. A failure names the case by its place
+    /// in the list and never shows it.
+    #[track_caller]
+    fn check<T: AsRef<str>>(cases: &[T], wanted: bool) {
+        for (n, text) in cases.iter().enumerate() {
+            let text = text.as_ref();
+            assert!(owner_only(text) == wanted, "case {n}, {} bytes: owner only should be {wanted}", text.len());
+        }
+    }
+
+    #[test]
+    fn short_markers_count_only_as_whole_words() {
+        check(&["otp123456", "your OTP: 1", "2FA please", "the cvv, then", "my_ssn", "otp_code", "Password123", "solve the captchas",
+            "send the OTPs", "two SSNs", "the CVVs.", "both 2FAs", "otps1"], true);
+        let names = ["check the footprint", "rename className", "hotpath notes", "advise2fast", "nightly ssnapshot"];
+        for (n, text) in names.into_iter().enumerate() {
+            assert_eq!(classify_action_reversibility(text), ActionReversibility::Reversible, "case {n}");
+        }
+        assert_eq!(classify_action_reversibility("post the footprint"), ActionReversibility::Irreversible);
+    }
+
+    #[test]
+    fn pin_counts_only_with_digits_after_it() {
+        check(&["pin 1234", "PIN: 1234", "my pin is 482913", "pin=0000", "pin1234", "the card pin is: 9021",
+            "PIN code 1234", "pin number 1234", "PIN is 1234", "pin number is 4321", "PIN code: 9876"], true);
+        check(&["pin this message", "pin 3 chats", "spin 1234 times", "pin issue 1234", "pinned 2024 notes", "pin is1 thing", "the pin isle",
+            "pin codes 1234", "pin the code, 1234 lines", "pin number 12"], false);
+    }
+
+    #[test]
+    fn a_card_number_with_a_valid_check_digit_counts() {
+        let four = "1111";
+        let whole = ["4111", four, four, four].concat();
+        check(&[
+            whole.clone(),
+            ["use ", &["4111", four, four, four].join(" "), " today"].concat(),
+            ["4111", four, four, four].join("-"),
+            [&["4111", four, four, four].join(" "), " 12/29"].concat(),
+            ["order 7 ", &["4111", four, four, four].join(" "), " 123"].concat(),
+            ["3782", "822463", "10005"].join(" "),
+            ["4222", "222222", "222"].concat(),
+            ["card:", &whole, "."].concat(),
+        ], true);
+        check(&[
+            ["4111", four, four, "1112"].concat(),
+            ["4111", four, four].concat(),
+            [&whole, "00000"].concat(),
+            "0".repeat(16),
+            ["id", &whole, "x"].concat(),
+            ["3.", &whole].concat(),
+            ["4111", four, four, four].join("  "),
+            "550e8400-e29b-41d4-a716-446655440000".to_string(),
+        ], false);
+    }
+
+    /// `start` filled out to `len` digits, the last one chosen so that the
+    /// check digit is valid.
+    fn numbered(start: &str, len: usize) -> String {
+        let body = format!("{start}{}", "0".repeat(len - 1 - start.len()));
+        let sum: u32 = body
+            .bytes()
+            .rev()
+            .enumerate()
+            .map(|(n, c)| u32::from(c - b'0') * if n % 2 == 0 { 2 } else { 1 })
+            .map(|d| if d > 9 { d - 9 } else { d })
+            .sum();
+        format!("{body}{}", (10 - sum % 10) % 10)
+    }
+
+    #[test]
+    fn only_numbers_that_begin_as_cards_do_count() {
+        for (start, len) in [
+            ("4", 13), ("4", 16), ("4", 19), ("51", 16), ("55", 16), ("2221", 16), ("2720", 16), ("34", 15), ("37", 15),
+            ("300", 14), ("305", 14), ("36", 14), ("38", 16), ("3528", 16), ("3589", 16), ("6011", 16), ("62", 19),
+            ("644", 16), ("65", 16), ("50", 16), ("67", 16),
+        ] {
+            let number = numbered(start, len);
+            assert!(owner_only(&number), "{len} digits that begin {start}");
+        }
+        for (start, len) in [
+            // Times in milliseconds, and ids that begin like no card.
+            ("17", 13), ("19", 13), ("10", 16), ("70", 16), ("80", 16), ("90", 16), ("00", 16),
+            // Thirteen digits are a card only from 4.
+            ("51", 13), ("34", 13), ("62", 13),
+            ("59", 16), ("2220", 16), ("2721", 16), ("306", 14), ("31", 15), ("3527", 16), ("3590", 16), ("61", 16), ("69", 16),
+        ] {
+            let number = numbered(start, len);
+            assert!(!owner_only(&number), "{len} digits that begin {start}");
+        }
+    }
+
+    #[test]
+    fn a_code_word_counts_in_any_script_and_written_together() {
+        check(&[
+            "enter the TOTP code", "HOTP", "enterOtp", "sendOTP", "userOtp=1", "cardCVV", "mySSN", "enable2FA", "OTPCode",
+            "otpInput", "OTPsSent", "\u{8f93}\u{5165}otp\u{9a8c}\u{8bc1}\u{7801}", "OTP\u{3092}\u{5165}\u{529b}",
+            "\u{432}\u{432}\u{435}\u{434}\u{438}OTP", "otpcode", "sendotpcode", "cvvnumber", "pinnumber", "pincode", "ssnvalue",
+            "mfatoken", "cvccodes", "totpnummer", "2fadigits", "cardPIN 1234", "verifyotp", "getotp", "otpinput", "cardcvv", "MYOTP",
+            "entercvc", "send2fa", "inputssn", "mypin", "getpincode", "pininput",
+        ], true);
+        check(&[
+            "footprint", "className", "classname", "spinner", "opinion", "spinValue", "spinnumber", "hotpath",
+            "advise2fast", "lessnumbers", "classnumber", "sendping", "getpinned", "centerpin", "spininput", "forgetpins2", "caf\u{e9}otp", "mfa", "cvc", "spin 1234",
+        ], false);
+    }
+
+    #[test]
+    fn a_key_or_token_counts() {
+        let token = ["gh", "p_", "a1B2c3D4"].concat();
+        assert!(owner_only(&["here: ", &token].concat()));
+        assert!(owner_only(&["open https://me:", "pw-4-test", "@example.com"].concat()));
+        assert!(!owner_only("open https://example.com and the ghp notes"));
+    }
+
+    #[test]
+    fn hex_ids_containing_2fa_do_not_count() {
+        check(&[
+            "@550e8400-e29b-42fa-a716-446655440000 hello",
+            "@bot-2fa81c04 hello",
+            "@bot-32fa91b0 hello",
+            "commit 82fa4c1",
+            "color #2fa804",
+            "0x2fa8",
+        ], false);
+        check(&["2FA please", "both 2FAs", "enable2FA", "2FA123456"], true);
     }
 }

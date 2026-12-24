@@ -31,7 +31,7 @@ import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
 import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from './components/EngineHostPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
-import { useSlashCommands } from './components/CommandMenu';
+import { useSlashCommands, type BranchResult } from './components/CommandMenu';
 import { OwnCommandsCard } from './components/OwnCommandsCard';
 import { BtwPanel } from './components/BtwPanel';
 import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
@@ -1081,6 +1081,33 @@ export default function App() {
     }
   };
 
+  // `/branch`: copy the open chat and go on in the copy (#110).
+  const branchChat = async (name: string): Promise<BranchResult> => {
+    const from = activeSessionId;
+    if (!from) return { problem: 'Open or start a chat first.' };
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(from)}/branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(name ? { label: name } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.session) return { problem: data.error ?? `The chat could not be copied (${res.status}).` };
+      setSessions((prev) => [data.session as SessionRecord, ...prev]);
+      // Another chat opened meanwhile stays open.
+      const open = activeSessionRef.current === from;
+      if (open) {
+        setActiveSessionId(data.branch_id);
+        setEvents([]);
+        setTab('chat');
+      }
+      const where = open ? 'Copied. You are in the copy.' : 'Copied. The copy is in your chat list.';
+      return { note: [where, ...(data.notes ?? [])].join(' ') };
+    } catch {
+      return { problem: 'Could not reach the gateway, so the chat may not have been copied. Look at your chat list.' };
+    }
+  };
+
   const queueCommand = { queue: chatQueue.show };
   // Slash commands (#110): each calls what its button calls.
   const slash = useSlashCommands({
@@ -1099,6 +1126,7 @@ export default function App() {
       },
       ...queueCommand,
       compact: handleManualCompact,
+      branch: branchChat,
       stop: stopGeneration,
       model: () => document.getElementById('model-picker')?.focus(),
       settings: () => setTab('settings'),
@@ -1121,6 +1149,8 @@ export default function App() {
     return null;
   }, [events]);
 
+  // Messages without figures, as in a copied chat: unknown, not zero.
+  const contextUnknown = !latestMetrics && events.some((e) => e.event_type === 'message');
   const contextPct = latestMetrics
     ? Math.min(100, Math.round((latestMetrics.context_used / Math.max(1, latestMetrics.context_limit)) * 100))
     : 0;
@@ -1644,7 +1674,7 @@ export default function App() {
                       {(ev.payload as { stopped_early?: boolean } | undefined)?.stopped_early && (
                         <span className="metrics-chip">Stopped early · tokens and cost not reported</span>
                       )}
-                      {(ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off && <span className="metrics-chip">Cut off · reached the length limit</span>}
+                      {((ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off || (ev.payload as { cut_off?: boolean } | undefined)?.cut_off) && <span className="metrics-chip">Cut off · reached the length limit</span>}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
                           {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
@@ -1694,11 +1724,13 @@ export default function App() {
               <div className="context-meter">
                 <div className="control-group">
                   <span>
-                    Context: {latestMetrics ? `${latestMetrics.context_used} / ${latestMetrics.context_limit} tok (${contextPct}%)` : '0 / 16384 tok'}
+                    Context: {latestMetrics ? `${latestMetrics.context_used} / ${latestMetrics.context_limit} tok (${contextPct}%)` : contextUnknown ? 'not known yet' : '0 / 16384 tok'}
                   </span>
-                  <div className="meter-bar" aria-label="Context usage meter">
-                    <div className="meter-fill" style={{ width: `${contextPct}%` }} />
-                  </div>
+                  {!contextUnknown && (
+                    <div className="meter-bar" aria-label="Context usage meter">
+                      <div className="meter-fill" style={{ width: `${contextPct}%` }} />
+                    </div>
+                  )}
                 </div>
                 <div className="control-group">
                   <button className="btn sm" onClick={handleManualCompact} disabled={!activeSessionId}>
