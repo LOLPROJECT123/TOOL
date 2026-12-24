@@ -34,10 +34,10 @@
   display: none;
 }
 
-/* While the notice about a failed save shows, the strip gives it its room on
-   any page: a page can be low enough to cut the message and not count as short.
-   The strip is back after Dismiss. */
-.m-root .m-home-dock .um-anchor:has(> .um-warn-note) > .um-strip {
+/* While the notice about a failed save shows on a page too low for both, the
+   strip gives it its room. The page's own height decides (under 31 lines of
+   text, so it is measured); the strip is back after Dismiss. */
+.um-anchor[data-gives-room] > .um-strip {
   display: none;
 }
 

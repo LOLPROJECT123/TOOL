@@ -364,49 +364,98 @@ export function formatMoney(value: MeterValue | null | undefined, currency = 'US
   return `${prefix}${formatted}`;
 }
 
+/** Said of one paid chat: its saved replies don't tell which calls are unconfirmed. */
+export const CHAT_UNCONFIRMED_UNKNOWN = "Unconfirmed calls aren't known for one chat";
+
 /**
  * The "Unconfirmed" figure of a period or a history row, or null to show none.
  * An unknown amount still shows when calls are counted as unconfirmed.
  */
 export function unconfirmedText(
-  item: { unconfirmed?: MeterValue; unconfirmed_calls?: number | null },
+  item: {
+    unconfirmed?: MeterValue;
+    unconfirmed_calls?: number | null;
+    no_cost?: boolean;
+    providers?: { no_cost: boolean }[];
+  },
   currency: string,
 ): string | null {
   if (isKnown(item.unconfirmed)) {
     return item.unconfirmed.value > 0 ? formatMoney(item.unconfirmed, currency) : null;
   }
-  if (item.unconfirmed_calls === null) return 'count unknown';
+  if (item.unconfirmed_calls === null) {
+    // Nothing to say without the field, or where nothing was paid for.
+    if (!item.unconfirmed || item.no_cost) return null;
+    if (!item.providers) return 'count unknown';
+    return item.providers.some((line) => !line.no_cost) ? CHAT_UNCONFIRMED_UNKNOWN : null;
+  }
   const calls = item.unconfirmed_calls ?? 0;
   return calls > 0 ? `unknown (${calls} ${calls === 1 ? 'call' : 'calls'})` : null;
 }
 
 /**
- * The popover's height limit, so that its Close button stays on the page:
- * `above` is how far the strip's top is from the page's top. Null keeps the
- * limit from the style sheet.
+ * How high the popover may be, and how far down over the strip it has to come,
+ * so that its Close button stays on the page. `anchorTop` is the strip's top
+ * edge; `page` is the layout's own box, which a phone keyboard makes lower and
+ * moves, and which cuts off what sticks out.
  */
-export function popoverMaxHeight(above: number): string | null {
-  // The gap under the popover and the same again at the top; never so low that
-  // the heading and its button no longer fit.
-  return above > 0 ? `min(36rem, 70dvh, ${Math.max(96, Math.floor(above - 16))}px)` : null;
+export function popoverFit(anchorTop: number, page: { top: number; height: number }) {
+  // The gap under the popover and the same again above it.
+  const above = Math.floor(anchorTop - page.top - 16);
+  // Never so low that the heading and its button no longer fit.
+  const height = Math.max(96, Math.min(above, Math.floor(page.height * 0.7)));
+  const down = Math.max(0, 96 - above);
+  return {
+    maxHeight: `min(36rem, ${height}px)`,
+    // Empty keeps the style sheet's place above the strip.
+    bottom: down ? `calc(100% + 0.5rem - ${down}px)` : '',
+  };
 }
+
+/**
+ * Whether the page is too low for the strip and the notice about a failed save
+ * together: under 31 lines of text. `height` is the visible height, which a
+ * phone keyboard lowers, and `rem` the height of one line.
+ */
+export const lowForNotice = (height: number, rem: number): boolean => height / rem < 31;
 
 /**
  * Whether the focus may be moved after a save ends: only when nothing else has
- * it, so typing elsewhere is never interrupted.
+ * it, so typing elsewhere is never interrupted. A page with no focus counts as
+ * nothing (a button switched off while saving loses it there, and Safari gives a
+ * tapped button none), unless a press or a key came since the save began.
  */
-export function mayMoveFocus<T>(active: T | null, body: T, pressed: T | null): boolean {
-  return active === null || active === body || (pressed !== null && active === pressed);
+export function mayMoveFocus<T>(active: T | null, body: T, pressed: T | null, acted = false): boolean {
+  if (pressed !== null && active === pressed) return true;
+  return !acted && (active === null || active === body);
 }
 
 /**
- * The warning on a balance card: the gateway's own words when it sends them,
- * so that it is said once.
+ * After Dismiss the strip takes the focus: not when the chat has changed since,
+ * and not when the strip is gone or hidden.
+ */
+export function focusAfterDismiss(
+  strip: { focus(): void; getClientRects(): { length: number } } | null,
+  dismissedIn: string | null,
+  chat: string | null,
+): boolean {
+  if (!strip || dismissedIn === null || dismissedIn !== chat || strip.getClientRects().length === 0) return false;
+  strip.focus();
+  return true;
+}
+
+/** The gateway's note on a balance that more was used from than was entered. */
+const USED_MORE_NOTE = 'More was used than the balance you entered. Enter the current balance.';
+
+/**
+ * The warning on a balance card. The gateway's note about it is shown as that
+ * warning, so that it is said once; any other note is shown as itself.
  */
 export function balanceWarning(entry: BalanceEntry): { warning: string | null; note: string | null } {
   const note = entry.note?.trim() ? entry.note : null;
   if (!entry.used_more_than_entered) return { warning: null, note };
-  return { warning: note ?? 'Recorded spend is higher than the balance you entered.', note: null };
+  if (note === USED_MORE_NOTE) return { warning: note, note: null };
+  return { warning: 'Recorded spend is higher than the balance you entered.', note };
 }
 
 export interface BalanceWriteHandlers {

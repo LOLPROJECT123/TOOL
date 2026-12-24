@@ -31,8 +31,11 @@ import {
   unconfirmedText,
   balanceWarning,
   mayMoveFocus,
-  popoverMaxHeight,
+  popoverFit,
+  focusAfterDismiss,
+  lowForNotice,
 } from './format.ts';
+import { readFileSync } from 'node:fs';
 
 /** Matches the exact JSON shape returned by gateway/src/usage_meter/routes.rs. */
 function makeRealResponse(overrides = {}) {
@@ -694,10 +697,74 @@ test('the focus moves after a save only when nothing else has it', () => {
   assert.equal(mayMoveFocus(otherField, body, null), false);
 });
 
-test('the popover is no taller than the room above the strip', () => {
-  assert.equal(popoverMaxHeight(324.5), 'min(36rem, 70dvh, 308px)');
-  assert.equal(popoverMaxHeight(60), 'min(36rem, 70dvh, 96px)');
-  assert.equal(popoverMaxHeight(0), null);
+test('a press or a key since the save began keeps it from taking the focus', () => {
+  const body = {};
+  const confirmClear = {};
+  // The clear-confirm path: the button keeps or takes back the focus.
+  assert.equal(mayMoveFocus(body, body, confirmClear, false), true);
+  assert.equal(mayMoveFocus(confirmClear, body, confirmClear, true), true);
+  // Pressed or typed elsewhere since: the page stays as it is.
+  assert.equal(mayMoveFocus(body, body, confirmClear, true), false);
+  assert.equal(mayMoveFocus(null, body, null, true), false);
+});
+
+test('after Dismiss only a strip that shows, in the same chat, takes the focus', () => {
+  let focused = 0;
+  const strip = (rects) => ({ focus: () => focused++, getClientRects: () => ({ length: rects }) });
+  assert.equal(focusAfterDismiss(strip(1), 'a', 'a'), true);
+  assert.equal(focused, 1);
+  // Hidden on a low page, another chat, not dismissed, or no strip (forbidden).
+  assert.equal(focusAfterDismiss(strip(0), 'a', 'a'), false);
+  assert.equal(focusAfterDismiss(strip(1), 'a', 'b'), false);
+  assert.equal(focusAfterDismiss(strip(1), null, null), false);
+  assert.equal(focusAfterDismiss(null, 'a', 'a'), false);
+  assert.equal(focused, 1);
+});
+
+test('the popover stays under the top of the page, coming down over the strip if it must', () => {
+  const page = { top: 0, height: 800 };
+  assert.deepEqual(popoverFit(324.5, page), { maxHeight: 'min(36rem, 308px)', bottom: '' });
+  assert.deepEqual(popoverFit(700, page), { maxHeight: 'min(36rem, 560px)', bottom: '' });
+  assert.deepEqual(popoverFit(112, page), { maxHeight: 'min(36rem, 96px)', bottom: '' });
+  // Less room than the heading and button need: down by the missing amount.
+  for (const [anchorTop, down] of [[111, 1], [80, 32], [40, 72]]) {
+    assert.deepEqual(popoverFit(anchorTop, { top: 0, height: 300 }), {
+      maxHeight: 'min(36rem, 96px)',
+      bottom: `calc(100% + 0.5rem - ${down}px)`,
+    });
+  }
+  // A phone keyboard moves the page down: room is counted from its top.
+  assert.deepEqual(popoverFit(500, { top: 200, height: 320 }), { maxHeight: 'min(36rem, 224px)', bottom: '' });
+  assert.equal(popoverFit(280, { top: 200, height: 320 }).bottom, 'calc(100% + 0.5rem - 32px)');
+});
+
+test('under 31 lines of visible text the notice gets the strip\'s room', () => {
+  for (const [height, rem] of [[390, 16], [414, 16], [430, 16], [400, 16], [480, 16], [568, 32], [500, 32], [400, 16]]) {
+    assert.equal(lowForNotice(height, rem), true, `${height}/${rem}`);
+  }
+  for (const [height, rem] of [[496, 16], [568, 16], [768, 16], [1024, 32]]) {
+    assert.equal(lowForNotice(height, rem), false, `${height}/${rem}`);
+  }
+});
+
+test('unconfirmed calls of one chat are said to be unknown only where something was paid for', () => {
+  const amount = { kind: 'unknown', unit: 'USD' };
+  const chat = (providers, more = {}) => ({ unconfirmed: amount, unconfirmed_calls: null, providers, ...more });
+  const said = unconfirmedText(chat([{ no_cost: true }, { no_cost: false }]), 'USD');
+  assert.equal(said, "Unconfirmed calls aren't known for one chat");
+  // No paid reply yet, a local chat, or no field at all: nothing, and never 0.
+  assert.equal(unconfirmedText(chat([]), 'USD'), null);
+  assert.equal(unconfirmedText(chat([{ no_cost: true }]), 'USD'), null);
+  assert.equal(unconfirmedText(chat([{ no_cost: false }], { no_cost: true }), 'USD'), null);
+  assert.equal(unconfirmedText(chat([{ no_cost: false }], { unconfirmed: undefined }), 'USD'), null);
+});
+
+test("the gateway's own sentence about a used-up balance is said once", () => {
+  const rust = readFileSync(new URL('../../../../gateway/src/usage_meter/routes.rs', import.meta.url), 'utf8');
+  const sentence = /row\["used_more_than_entered"\] = json!\(true\);\s*Some\("([^"]+)"/.exec(rust)?.[1];
+  assert.ok(sentence, 'the sentence is no longer where this test looks');
+  const card = balanceWarning(balanceRow({ used_more_than_entered: true, note: sentence }));
+  assert.deepEqual(card, { warning: sentence, note: null });
 });
 
 test('a card says once that more was used than was entered', () => {
@@ -706,6 +773,10 @@ test('a card says once that more was used than was entered', () => {
   assert.deepEqual(balanceWarning(balanceRow({ used_more_than_entered: true })), {
     warning: 'Recorded spend is higher than the balance you entered.',
     note: null,
+  });
+  assert.deepEqual(balanceWarning(balanceRow({ used_more_than_entered: true, note: 'Other.' })), {
+    warning: 'Recorded spend is higher than the balance you entered.',
+    note: 'Other.',
   });
   assert.deepEqual(balanceWarning(balanceRow({ note: 'Other.' })), { warning: null, note: 'Other.' });
   assert.deepEqual(balanceWarning(balanceRow()), { warning: null, note: null });

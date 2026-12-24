@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GatewayProblem } from '../../mobile/shell/reach';
 import { fetchUsageMeter } from './api';
 import { ContextRing } from './ContextRing';
-import { compactSummary, UNAVAILABLE_MESSAGE, type BalanceFailure } from './format';
+import {
+  compactSummary,
+  focusAfterDismiss,
+  lowForNotice,
+  UNAVAILABLE_MESSAGE,
+  type BalanceFailure,
+} from './format';
 import type { UsageMeterResponse } from './types';
 import { UsageMeterDetails, WriteFailureNote } from './UsageMeterDetails';
 import './usage-meter.css';
@@ -36,6 +42,36 @@ function usePreferredMode(override?: 'sheet' | 'popover'): 'sheet' | 'popover' {
 
   if (override) return override;
   return isDesktop ? 'popover' : 'sheet';
+}
+
+/** While `watch`: whether the page is too low for the strip and the notice. */
+function useLowForNotice(watch: boolean): boolean {
+  const [low, setLow] = useState(false);
+  useLayoutEffect(() => {
+    if (!watch) return;
+    // One rem square: it changes size when the text size does.
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;left:0;top:0;width:1rem;height:1rem;visibility:hidden;pointer-events:none';
+    document.body.append(probe);
+    const view = window.visualViewport;
+    const measure = () => {
+      // Zooming in with two fingers is not a lower page.
+      if (view && Math.abs(view.scale - 1) > 0.01) return;
+      setLow(lowForNotice(view?.height ?? window.innerHeight, probe.getBoundingClientRect().height || 16));
+    };
+    measure();
+    const resized = new ResizeObserver(measure);
+    resized.observe(probe);
+    window.addEventListener('resize', measure);
+    view?.addEventListener('resize', measure);
+    return () => {
+      resized.disconnect();
+      window.removeEventListener('resize', measure);
+      view?.removeEventListener('resize', measure);
+      probe.remove();
+    };
+  }, [watch]);
+  return watch && low;
 }
 
 interface MeterSnapshot {
@@ -166,14 +202,17 @@ export function UsageMeterStrip({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [requestMeter]);
 
+  // On a low page the strip gives the notice its room.
+  const givesRoom = useLowForNotice(writeFailure !== null && !open);
+
   // The strip can be hidden while the notice shows, so it takes the focus once
   // the notice has gone, not while Dismiss is pressed.
-  const dismissed = useRef(false);
+  const dismissedIn = useRef<string | null>(null);
   useEffect(() => {
-    if (writeFailure || !dismissed.current) return;
-    dismissed.current = false;
-    triggerRef.current?.focus();
-  }, [writeFailure]);
+    if (writeFailure || dismissedIn.current === null) return;
+    focusAfterDismiss(triggerRef.current, dismissedIn.current, chatId);
+    dismissedIn.current = null;
+  }, [writeFailure, chatId]);
 
   if (!chatId || forbidden) {
     return null;
@@ -191,7 +230,7 @@ export function UsageMeterStrip({
   const fallbackLabel = error ? 'Unknown' : loading ? 'Usage' : 'Usage details';
 
   return (
-    <div className="um-anchor">
+    <div className="um-anchor" data-gives-room={givesRoom || undefined}>
       <button
         ref={triggerRef}
         type="button"
@@ -232,7 +271,7 @@ export function UsageMeterStrip({
         <WriteFailureNote
           failure={writeFailure}
           onDismiss={() => {
-            dismissed.current = true;
+            dismissedIn.current = chatId;
             setWriteFailure(null);
           }}
         />
