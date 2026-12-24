@@ -250,7 +250,16 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     const failed = `Could not make pattern "${name}"`;
     await board.run(
       'new',
-      { running: stillRunning('making', name), failed, same: prompt.trim() },
+      {
+        running: stillRunning('making', name),
+        failed,
+        action: 'create',
+        same: prompt.trim(),
+        unsure: `Could not confirm that "${name}" was made`,
+        lost: () => {
+          if (createGenRef.current === gen) setCreateOpen(false);
+        },
+      },
       async () => {
         const res = await getJson<{ image: ImageRecord }>(
           '/api/images/create',
@@ -277,6 +286,8 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     what: string,
     send: (failed: string, here: () => boolean) => Promise<void>,
     words?: Words,
+    /** For a change that makes new patterns: said when the answer was lost. */
+    unsure?: (name: string) => string,
   ) {
     const gen = viewerGenRef.current;
     const here = () => viewerGenRef.current === gen && selectedIdRef.current === target.id;
@@ -285,7 +296,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     setViewerError(null);
     await board.run(
       target.id,
-      { running: stillRunning(doing, name), failed },
+      { running: stillRunning(doing, name), failed, action: what, unsure: unsure?.(name) },
       () => send(failed, here),
       () => (here() ? setViewerError : null),
       words,
@@ -325,7 +336,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       }
       setImages((prev) => [...res.variations, ...prev]);
       if (res.variations[0] && here()) openViewer(res.variations[0].id);
-    });
+    }, undefined, (name) => `Could not confirm that variations of "${name}" were made`);
   }
 
   async function handleRegenerate() {

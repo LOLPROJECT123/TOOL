@@ -13,6 +13,8 @@
 // This wrapper patches window.fetch so every existing fetch('/api/...')
 // call site sends the session token without changes.
 
+import { signedOut } from './mobile/shell/reach'
+
 const STORAGE_KEY = 'harness-owner-session'
 const LEGACY_KEY = 'harness-auth-token'
 const BANNER_ID = 'harness-pair-banner'
@@ -67,6 +69,8 @@ async function pair(code: string): Promise<string | null> {
     }
     const data = await res.json()
     if (typeof data?.token === 'string' && data.token) {
+      // Whatever the page still holds may be another owner's.
+      signedOut()
       localStorage.setItem(STORAGE_KEY, data.token)
       hideBanner()
       return data.token
@@ -108,8 +112,12 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   }
   const res = await originalFetch(input, { ...init, headers })
   if (res.status === 401) {
-    // Never paired, or the session was removed or expired.
-    localStorage.removeItem(STORAGE_KEY)
+    // Never paired, or the session was removed or expired. Empty the page once
+    // per session: later 401s must not remove what was said about the first.
+    if (token && localStorage.getItem(STORAGE_KEY) === token) {
+      localStorage.removeItem(STORAGE_KEY)
+      signedOut()
+    }
     tokenPromise = null
     showBanner(NOT_SIGNED_IN)
   }

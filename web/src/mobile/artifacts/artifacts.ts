@@ -1,3 +1,5 @@
+import { onSignOut } from '../shell/reach.ts';
+
 export type ArtifactKind = 'doc' | 'deck' | 'note';
 
 export interface ArtifactAttribution {
@@ -388,10 +390,6 @@ export function slideCount(content: string): number {
   return content.split(/^\s*---\s*$/m).length;
 }
 
-export function chatCreationFailureMessage(reason: string): string {
-  return `Artifact created, but the chat was not created: ${reason}`;
-}
-
 export function isArtifactDraftDirty(artifact: Artifact, draft: ArtifactDraft | undefined): boolean {
   if (!draft) return false;
   return draft.text !== currentContent(artifact) || draft.note.trim().length > 0;
@@ -427,6 +425,14 @@ let sessionArtifacts: Artifact[] = [];
 const artifactDrafts = new Map<string, ArtifactDraft>();
 const exportedVersions = new Map<string, number>();
 let composerDraft: ComposerDraft | null = null;
+
+// The documents belonged to the owner who was signed in.
+onSignOut(() => {
+  sessionArtifacts = [];
+  artifactDrafts.clear();
+  exportedVersions.clear();
+  composerDraft = null;
+});
 
 export function getSessionArtifacts(): Artifact[] {
   return sessionArtifacts;

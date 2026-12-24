@@ -261,6 +261,8 @@ export default function ScheduledScreen() {
       setConfirmDiscard(true);
       return;
     }
+    // Kept words the owner emptied again do not come back.
+    if (!saving && usedKeptRef.current) board.forget(formKey);
     closeForm();
   };
 
@@ -283,7 +285,16 @@ export default function ScheduledScreen() {
     setConfirmDiscard(false);
     await board.run(
       formKey,
-      { running: stillRunning('saving', name), failed, same: creating ? draft.title.trim() : undefined },
+      {
+        running: stillRunning('saving', name),
+        failed,
+        action: 'save',
+        same: creating ? draft.title.trim() : undefined,
+        unsure: creating ? `Could not confirm that "${name}" was created` : undefined,
+        lost: () => {
+          if (formGenRef.current === gen) setEditingTask(null);
+        },
+      },
       async () => {
         const res = await getJson<{ task: ScheduledTask }>(
           creating ? '/api/scheduled' : `/api/scheduled/${encodeURIComponent(target.id)}`,
@@ -310,7 +321,7 @@ export default function ScheduledScreen() {
     const failed = `Could not ${action} "${name}"`;
     await board.run(
       task.id,
-      { running: stillRunning(action === 'pause' ? 'pausing' : 'resuming', name), failed },
+      { running: stillRunning(action === 'pause' ? 'pausing' : 'resuming', name), failed, action },
       async () => {
         const res = await getJson<{ task: ScheduledTask }>(
           `/api/scheduled/${encodeURIComponent(task.id)}/${action}`,
@@ -340,7 +351,7 @@ export default function ScheduledScreen() {
     const gen = deleteGenRef.current;
     const name = shortName(deleteTarget.title);
     const failed = `Could not delete "${name}"`;
-    await board.run(id, { running: stillRunning('deleting', name), failed }, async () => {
+    await board.run(id, { running: stillRunning('deleting', name), failed, action: 'delete' }, async () => {
       await getJson<{ deleted: boolean }>(`/api/scheduled/${encodeURIComponent(id)}`, failed, {
         method: 'DELETE',
       });

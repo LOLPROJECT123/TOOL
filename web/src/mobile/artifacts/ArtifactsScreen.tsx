@@ -4,7 +4,7 @@ import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { changeBoard, getJson, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { changeBoard, getJson, onSignOut, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
   TEMPLATES,
@@ -64,6 +64,19 @@ export default function ArtifactsScreen() {
   // The artifact whose chat the open form is waiting for.
   const chatForRef = useRef('');
   useEffect(() => () => chats.leaveScreen(), []);
+  // A sign-out empties the documents and drafts; the screen follows.
+  useEffect(
+    () =>
+      onSignOut(() => {
+        setArtifacts(getSessionArtifacts());
+        setComposer(EMPTY_COMPOSER);
+        setComposerOpen(false);
+        setActiveId(null);
+        setEditText('');
+        setEditNote('');
+      }),
+    [],
+  );
 
   const [composerOpen, setComposerOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
@@ -207,7 +220,13 @@ export default function ArtifactsScreen() {
       const name = shortName(created.title);
       const failed = `"${name}": Artifact created, but the chat was not created`;
       chatForRef.current = created.id;
-      await chats.run(created.id, { running: stillRunning('creating the chat for', name), failed }, async () => {
+      const words = {
+        running: stillRunning('creating the chat for', name),
+        failed,
+        action: 'chat',
+        unsure: `"${name}": Artifact created, but could not confirm that the chat was created`,
+      };
+      await chats.run(created.id, words, async () => {
         await getJson<SessionRecord>(
           '/api/sessions',
           failed,
@@ -234,12 +253,13 @@ export default function ArtifactsScreen() {
     }
   };
 
+  const chatStatus = (text: string) => (
+    <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+      {text}
+    </p>
+  );
   const chatNotes = (
     <>
-      {/* Always here, so that a screen reader hears its words change. */}
-      <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
-        {statusText(changes)}
-      </p>
       {Object.entries(changes.failed).map(([key, message]) => (
         <p key={key} className="m-problem">
           <span role="alert">{message}</span>{' '}
@@ -351,6 +371,9 @@ export default function ArtifactsScreen() {
         </button>
       </div>
 
+      {/* Always here, so that a screen reader hears its words change. Empty
+          while a sheet, which has its own, is over the page. */}
+      {chatStatus(composerOpen || activeArtifact ? '' : statusText(changes))}
       {!composerOpen && !activeArtifact && chatNotes}
 
       {tab === 'explore' ? (
@@ -509,6 +532,7 @@ export default function ArtifactsScreen() {
                 {composerProblem}
               </p>
             )}
+            {chatStatus(statusText(changes))}
             {chatNotes}
 
             <div className="m-art-actions">
@@ -533,6 +557,7 @@ export default function ArtifactsScreen() {
         >
           <div className="m-scroll">
             <p className="m-note">{UNSAVED_WARNING_COPY}</p>
+            {chatStatus(statusText(changes))}
             {chatNotes}
             <div className="m-art-badges">
               <span className={activeArtifact.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>

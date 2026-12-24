@@ -1,0 +1,68 @@
+// What the page holds is emptied when the owner is signed out or signs in.
+
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+// authFetch.ts imports without an extension, as the page does.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && !/\.[a-z]+$/i.test(specifier) && context.parentURL?.startsWith('file:')) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL);
+      if (existsSync(fileURLToPath(candidate))) return nextResolve(candidate.href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const storage = () => {
+  const kept = new Map();
+  return {
+    getItem: (key) => kept.get(key) ?? null,
+    setItem: (key, value) => kept.set(key, value),
+    removeItem: (key) => kept.delete(key),
+  };
+};
+
+const listeners = {};
+let status = 200;
+globalThis.localStorage = storage();
+globalThis.sessionStorage = storage();
+globalThis.history = { replaceState() {} };
+globalThis.document = {
+  getElementById: () => null,
+  createElement: () => ({ setAttribute() {}, style: {} }),
+  body: { prepend() {} },
+};
+globalThis.window = {
+  location: { hash: '', origin: 'http://page', pathname: '/', search: '' },
+  addEventListener: (name, listener) => (listeners[name] = listener),
+  fetch: async (url) => new Response(JSON.stringify({ token: 'new-session' }), { status: String(url).includes('pair') ? 200 : status }),
+};
+
+localStorage.setItem('harness-owner-session', 'first-session');
+const { onSignOut } = await import('./mobile/shell/reach.ts');
+let emptied = 0;
+onSignOut(() => (emptied += 1));
+await import('./authFetch.ts');
+
+test('the first 401 of a session empties the page, later ones do not', async () => {
+  await window.fetch('/api/x');
+  assert.equal(emptied, 0);
+  status = 401;
+  await Promise.all([window.fetch('/api/x'), window.fetch('/api/y')]);
+  assert.equal(emptied, 1);
+  await window.fetch('/api/x');
+  assert.equal(emptied, 1);
+});
+
+test('a new pairing empties the page', async () => {
+  const before = emptied;
+  window.location.hash = '#pair=abc';
+  listeners.hashchange();
+  status = 200;
+  await window.fetch('/api/x');
+  assert.equal(emptied, before + 1);
+});

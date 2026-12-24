@@ -61,6 +61,8 @@ export default function ProjectsScreen() {
   const mountedRef = useRef(true);
   const snapshotSeqRef = useRef(0);
   const createGenRef = useRef(0);
+  // The open form was filled with words kept from a failed request.
+  const fromKeptRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -165,13 +167,20 @@ export default function ProjectsScreen() {
   const openNewSheet = () => {
     createGenRef.current += 1;
     // Words from a request that failed unseen come back.
-    setNewTitle((now) => now || (newChats.draft('new') ?? ''));
+    const kept = newTitle ? undefined : newChats.draft('new');
+    fromKeptRef.current = kept !== undefined;
+    if (kept !== undefined) setNewTitle(kept);
     setCreateProblem(null);
     setShowNew(true);
   };
 
   const closeNewSheet = () => {
     createGenRef.current += 1;
+    // Kept words were shown: closing gives them up.
+    if (fromKeptRef.current) {
+      newChats.forget('new');
+      setNewTitle('');
+    }
     newChats.leave('new');
     setCreateProblem(null);
     setShowNew(false);
@@ -191,7 +200,17 @@ export default function ProjectsScreen() {
     const what = `Could not create "${name}"`;
     const created = await newChats.run(
       'new',
-      { running: stillRunning('creating', name), failed: what, same: trimmed },
+      {
+        running: stillRunning('creating', name),
+        failed: what,
+        action: 'create',
+        same: trimmed,
+        unsure: `Could not confirm that "${name}" was created`,
+        lost: () => {
+          setNewTitle((now) => (now.trim() === trimmed ? '' : now));
+          if (createGenRef.current === gen) setShowNew(false);
+        },
+      },
       async () => {
         await getJson<SessionRecord>(
           '/api/sessions',

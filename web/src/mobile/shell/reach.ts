@@ -69,7 +69,6 @@ export async function getJson<T>(url: string, otherwise: string, init?: RequestI
       throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
     }
     if (limit?.aborted) throw new GatewayProblem(0, UNREACHABLE);
-    if (res.status === 401) signedOut();
     if (!res.ok || data === null) throw new GatewayProblem(res.status, problemText(res.status, data, otherwise));
     return data as T;
   } finally {
@@ -114,9 +113,26 @@ export const NO_CHANGES: Changes = { running: {}, failed: {} };
 export interface ChangeWords {
   running: string;
   failed: string;
+  /** What is done to the thing: a success clears only this one's failure. */
+  action: string;
   /** For a new thing: what tells it apart from the others under this key. */
   same?: string;
+  /**
+   * For a change that makes something: said when the answer was lost, so it
+   * may have been made. Its words are then not kept, and `lost` closes the
+   * form, so one more tap does not make it twice.
+   */
+  unsure?: string;
+  lost?: () => void;
 }
+
+/** The request may have been carried out, but no usable answer came back. */
+const answerLost = (e: unknown) =>
+  !(e instanceof GatewayProblem) ||
+  e.status === 0 ||
+  (e.status >= 200 && e.status < 300) ||
+  e.status === 502 ||
+  e.status === 504;
 
 /** The text of the changes whose sheet was closed, for one status area. */
 export const statusText = (changes: Changes): string =>
@@ -131,7 +147,18 @@ export const failuresFor = (changes: Changes, key: string): [string, string][] =
 
 const boards = new Set<() => void>();
 
-/** Empties every board: what is in them belonged to the owner who signed in. */
+/** Calls `clear` on every sign-out and new pairing, until the result is called. */
+export function onSignOut(clear: () => void): () => void {
+  boards.add(clear);
+  return () => {
+    boards.delete(clear);
+  };
+}
+
+/**
+ * Empties what belonged to the owner who was signed in: every board, and
+ * whatever else asked with `onSignOut`.
+ */
 export function signedOut() {
   for (const clear of boards) clear();
 }
@@ -153,8 +180,13 @@ export function changeBoard<D = never>() {
   // Raised on sign-out, so that an answer to an older change is not kept.
   let era = 0;
   const drafts = new Map<string, D>();
+  // The draft last handed to a form, by thing.
+  const lent = new Map<string, string>();
   // Running changes whose screen is gone.
   const gone = new Set<string>();
+  // Whether the sheet of a running change was closed. Each change holds its
+  // own, so that emptying the board does not make a closed form look open.
+  const flights = new Map<string, { left: boolean }>();
   const listeners = new Set<() => void>();
   const watchers = new Set<() => void>();
   const listen = (all: Set<() => void>) => (listener: () => void) => {
@@ -170,15 +202,17 @@ export function changeBoard<D = never>() {
   boards.add(() => {
     era += 1;
     drafts.clear();
+    lent.clear();
     gone.clear();
     set(NO_CHANGES);
   });
   const leave = (key: string) => {
     const change = now.running[key];
-    if (change) set({ ...now, running: { ...now.running, [key]: { ...change, left: true } } });
+    if (!change) return;
+    const flight = flights.get(key);
+    if (flight) flight.left = true;
+    set({ ...now, running: { ...now.running, [key]: { ...change, left: true } } });
   };
-  // A function, so that the answer is read anew after the wait.
-  const isLeft = (key: string) => now.running[key]?.left === true;
   /** The key of the last draft kept for a thing or, for new things, under it. */
   const draftKey = (key: string) =>
     [...drafts.keys()].reverse().find((k) => k === key || k.startsWith(`${key}#`));
@@ -196,17 +230,23 @@ export function changeBoard<D = never>() {
         leave(key);
       }
     },
+    /** The owner has seen this failure and wants its words no more. */
     dismiss(key: string) {
+      drafts.delete(key);
       set({ ...now, failed: without(now.failed, key) });
     },
+    /** The words kept for a form that is about to show them. */
     draft(key: string): D | undefined {
       const found = draftKey(key);
-      return found === undefined ? undefined : drafts.get(found);
+      if (found === undefined) return undefined;
+      lent.set(key, found);
+      return drafts.get(found);
     },
-    /** The owner threw the kept words away. */
+    /** The owner threw away the kept words the form showed. */
     forget(key: string) {
-      const found = draftKey(key);
-      if (found !== undefined) drafts.delete(found);
+      const shown = lent.get(key);
+      if (shown !== undefined) drafts.delete(shown);
+      lent.delete(key);
     },
     /**
      * Sends, unless a change of this thing is running. `send` throws when it
@@ -222,34 +262,61 @@ export function changeBoard<D = never>() {
     ): Promise<boolean> {
       if (now.running[key]) return false;
       const mine = era;
-      const failedKey = words.same === undefined ? key : `${key}#${words.same}`;
+      const failedKey = [key, words.action, words.same].filter((part) => part !== undefined).join('#');
+      const flight = { left: false };
+      flights.set(key, flight);
+      // The kept words this form was filled with, if this change is from a form.
+      const shown = draft === undefined ? undefined : lent.get(key);
+      const spendShown = () => {
+        if (shown === undefined) return;
+        drafts.delete(shown);
+        lent.delete(key);
+      };
       set({ ...now, running: { ...now.running, [key]: { text: words.running, left: false } } });
       try {
         await send();
         if (mine !== era) return true;
         if (draft !== undefined) drafts.delete(failedKey);
+        spendShown();
         set({ running: without(now.running, key), failed: without(now.failed, failedKey) });
         if (gone.delete(key)) for (const watcher of watchers) watcher();
         return true;
       } catch (e) {
-        const text = namedProblem(e, words.failed);
-        const show = isLeft(key) ? null : sheet?.();
+        const unsure = words.unsure !== undefined && answerLost(e);
+        const unreachable = e instanceof GatewayProblem && e.status === 0;
+        const text = unsure
+          ? `${words.unsure}.${unreachable ? ` ${UNREACHABLE}` : ''}`
+          : namedProblem(e, words.failed);
+        const kept = unsure ? undefined : draft;
+        // A sheet that was closed or left takes no message, also when the
+        // board was emptied since. A lost answer goes to the page.
+        const show = flight.left || unsure ? null : sheet?.();
+        const keep = () => {
+          if (show || kept === undefined) return;
+          spendShown();
+          drafts.delete(failedKey);
+          drafts.set(failedKey, kept);
+        };
         // After a sign-out nothing older is kept, except that this change did
-        // not happen because nobody is signed in.
+        // not happen because nobody is signed in, and its words.
         if (mine !== era) {
           if (!show && e instanceof GatewayProblem && e.status === 401) {
+            keep();
             set({ ...now, failed: { ...now.failed, [failedKey]: text } });
           }
         } else {
           gone.delete(key);
-          if (!show && draft !== undefined) {
-            drafts.delete(failedKey);
-            drafts.set(failedKey, draft);
-          }
+          if (unsure) spendShown();
+          keep();
           set({
             running: without(now.running, key),
             failed: show ? without(now.failed, failedKey) : { ...now.failed, [failedKey]: text },
           });
+          if (unsure) {
+            words.lost?.();
+            // It may be there: read the list again.
+            for (const watcher of watchers) watcher();
+          }
         }
         show?.(text);
         return false;
