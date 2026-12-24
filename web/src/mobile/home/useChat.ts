@@ -7,6 +7,7 @@ import { useSlashCommands } from '../../components/CommandMenu';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
+import { normalizeDiscovery, normalizeEvents, parseLocalOnlyPut } from './normalize';
 import { beginsWith, cutTaken, frameReader, giveBack, takeBack, wasStored, type Frame } from './words';
 
 // The chat on the phone. The rules for sending, queueing, stopping, picking a
@@ -49,7 +50,13 @@ export interface LiveMetrics {
 async function readPin(sessionId: string): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal: AbortSignal.timeout(READ_MS) });
   if (!res.ok) throw new Error('pin');
-  return (await res.json()).pin;
+  const data = await res.json();
+  const pin = data && typeof data === 'object' ? (data as { pin?: unknown }).pin : undefined;
+  if (pin == null) return null;
+  if (typeof pin !== 'object' || typeof (pin as { provider?: unknown }).provider !== 'string' || typeof (pin as { model_id?: unknown }).model_id !== 'string') {
+    throw new Error('pin');
+  }
+  return pin as Key;
 }
 
 export interface ChatOptions {
@@ -85,6 +92,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** Counts the owner's own changes: a read begun before one is out of date. */
   const lockChanges = useRef(0);
   const reads = useRef({ begun: 0, taken: 0 });
+  const eventsReqRef = useRef(0);
+  const eventsAppliedRef = useRef(0);
   /** The owner asked for Local Only here and no read has answered for it yet. */
   const askedLocal = useRef(false);
   const putting = useRef(false);
@@ -196,19 +205,27 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   useEffect(() => {
     if (!reachable || ready) return;
     let stale = false;
+    const asked = lockChanges.current;
+    const read = ++reads.current.begun;
     (async () => {
       try {
-        const [lock, found] = await Promise.all([
+        const [lock, rawFound] = await Promise.all([
           getJson<{ enabled?: boolean; source?: string }>('/api/settings/local-only', 'Could not read the privacy level.'),
           getJson<SystemDiscoveryReport>('/api/discovery', 'Could not look for models.', undefined, DISCOVERY_MS),
         ]);
+        if (!lock || typeof lock !== 'object' || typeof lock.enabled !== 'boolean') throw new Error('Could not read the privacy level.');
+        const found = normalizeDiscovery(rawFound);
+        if (!found) throw new Error('Could not look for models.');
         const answer = await askStartingModel();
         const start = startingChoice(found, answer);
         if (stale) return;
         setStartNote(builtInReason(answer));
         setDiscovery(found);
-        setLockSource(lock.source ?? null);
-        known(true);
+        if (asked === lockChanges.current && read >= reads.current.taken) {
+          reads.current.taken = read;
+          setLockSource(typeof lock.source === 'string' ? lock.source : null);
+          known(true);
+        }
         setChosen(start);
         // Local Only stays until the owner chooses otherwise.
         setSetupProblem(null);
@@ -241,25 +258,30 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     try {
       const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
       const data = await res.json().catch(() => ({}));
+      const parsed = parseLocalOnlyPut(data);
       if (mine !== lockChanges.current) return;
       if (res.status === 409) {
         putting.current = askedLocal.current = false;
         choose('local_only');
         known(true);
-        setLockSource(data.source ?? 'env');
-        setError(data.error || 'Local Only is locked on by the computer running Harness.');
+        setLockSource(parsed.source ?? 'env');
+        setError(parsed.error || 'Local Only is locked on by the computer running Harness.');
         return;
       }
       if (!res.ok) {
         await failed(problemText(res.status, data, 'Could not change the privacy level.'));
         return;
       }
+      if (parsed.enabled === null) {
+        await failed('Could not confirm the privacy level from Harness.');
+        return;
+      }
       putting.current = askedLocal.current = false;
       // Reads begun meanwhile may hold the level from before.
       lockChanges.current += 1;
-      choose(data.enabled ? 'local_only' : 'api_ok');
+      choose(parsed.enabled ? 'local_only' : 'api_ok');
       known(true);
-      setLockSource(data.source ?? null);
+      setLockSource(parsed.source);
     } catch {
       if (mine === lockChanges.current) await failed('Could not reach Harness to change the privacy level.');
     }
@@ -328,8 +350,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
     }
     if (shown()) setRefused(null);
+    if (!data || typeof data !== 'object' || typeof (data as { provider?: unknown }).provider !== 'string' || typeof (data as { model_id?: unknown }).model_id !== 'string') {
+      return { error: UNAVAILABLE_MESSAGE };
+    }
     const picked = data as PickedModel;
-    return { model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: picked.endpoint ?? undefined } };
+    return { model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: typeof picked.endpoint === 'string' ? picked.endpoint : undefined } };
   };
 
   const createChat = async (title: string): Promise<SessionRecord> => {
@@ -346,6 +371,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         runtime_adapter: 'native',
       }),
     );
+    if (!created || typeof created !== 'object' || typeof created.id !== 'string' || created.id.trim().length === 0) {
+      throw new Error('Could not start a chat.');
+    }
     onListChanged();
     return created;
   };
@@ -374,10 +402,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   };
 
   const loadEvents = useCallback(
-    (sid: string): Promise<EventRecord[] | null> =>
-      getJson<EventRecord[]>(`/api/sessions/${encodeURIComponent(sid)}/events?after_seq=0`, 'Could not load this chat.').then(
-        (list) => {
-          if (sid === activeRef.current) setLoadedEvents({ sid, list });
+    (sid: string): Promise<EventRecord[] | null> => {
+      const req = ++eventsReqRef.current;
+      return getJson<EventRecord[]>(`/api/sessions/${encodeURIComponent(sid)}/events?after_seq=0`, 'Could not load this chat.').then(
+        (raw) => {
+          const list = normalizeEvents(raw);
+          if (!list) throw new Error('Could not load this chat.');
+          if (sid === activeRef.current && req >= eventsAppliedRef.current) {
+            eventsAppliedRef.current = req;
+            setLoadedEvents({ sid, list });
+          }
           const open = doubtRef.current;
           if (open && open.sid === sid) {
             // With the chat's earlier state unknown, only absence is certain.
@@ -404,10 +438,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         (e) => {
           // After a lost reply or send, that message stays up while we retry.
           const waiting = lost.current || doubtRef.current?.sid === sid;
-          if (sid === activeRef.current && !waiting) setError(messageOf(e, 'Could not load this chat.'));
+          if (sid === activeRef.current && !waiting && req >= eventsAppliedRef.current) setError(messageOf(e, 'Could not load this chat.'));
           return null;
         },
-      ),
+      );
+    },
     [setDoubt],
   );
 
@@ -426,13 +461,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     let firstAt: number | null = null;
     let outcome: 'done' | 'cancelled' | 'error' | null = null;
     const onFrame = ({ event, data }: Frame) => {
+      if (!data || typeof data !== 'object') return;
       const payload = data as Record<string, any>;
       if (event === 'reset') {
         // Missed frames are gone: show what the gateway has so far instead.
-        text = payload.run?.partial_text ?? '';
+        const partial = payload.run && typeof payload.run === 'object' ? payload.run.partial_text : undefined;
+        text = typeof partial === 'string' ? partial : '';
         setStreamingText(text);
       } else if (event === 'delta') {
-        const delta: string = payload.delta ?? '';
+        const delta = typeof payload.delta === 'string' ? payload.delta : '';
         if (!delta) return;
         if (firstAt === null) firstAt = performance.now();
         chunks += 1;
@@ -458,7 +495,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         });
       } else if (event === 'error') {
         outcome = 'error';
-        setError(payload.error || 'Streaming error');
+        setError(typeof payload.error === 'string' && payload.error ? payload.error : 'Streaming error');
       } else if (event === 'cancelled') {
         outcome = 'cancelled';
         if (payload.saved === false) {
@@ -494,7 +531,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** Pick up a reply that is still being written. */
   const attach = async (sid: string) => {
     if (controllerRef.current && !controllerRef.current.signal.aborted) return;
-    const state = await fetch(`/api/sessions/${sid}/run`).catch(() => null);
+    const encoded = encodeURIComponent(sid);
+    const state = await fetch(`/api/sessions/${encoded}/run`).catch(() => null);
     if (!state?.ok) return;
     const st = await state.json().catch(() => null);
     if (sid !== activeRef.current) return;
@@ -516,7 +554,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setMetrics(null);
     setSending(true);
     try {
-      const res = await fetch(`/api/sessions/${sid}/attach`, { headers: { Accept: 'text/event-stream' }, signal: controller.signal });
+      const res = await fetch(`/api/sessions/${encoded}/attach`, { headers: { Accept: 'text/event-stream' }, signal: controller.signal });
       if (!res.ok || !res.body) {
         setError(problemText(res.status, await res.json().catch(() => ({})), 'Could not pick the reply up.'));
         setStreamingText(null);
@@ -549,15 +587,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     }
     if (sid) {
       try {
-        const res = await fetch(`/api/sessions/${sid}/cancel`, { method: 'POST' });
-        const data = await res.json().catch(() => ({}));
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/cancel`, { method: 'POST' });
+        const raw = await res.json().catch(() => ({}));
+        const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
         if (!res.ok) {
           // Keep watching: detaching here would hide a reply that is still running.
           setError(`Could not stop the reply. ${problemText(res.status, data, 'It may still be running')}`);
           return;
         }
         if (data.cancelled || data.status === 'working') {
-          if (!data.cancelled && data.reason) setError(data.reason);
+          if (!data.cancelled && typeof data.reason === 'string' && data.reason) setError(data.reason);
           return;
         }
       } catch {
@@ -746,7 +785,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       release(mine);
       notLeft.current = null;
       posted = true;
-      const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/messages/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         signal: controller.signal,
@@ -964,7 +1003,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const compact = async () => {
     if (!chatId) return;
     try {
-      const res = await fetch(`/api/sessions/${chatId}/compact`, { method: 'POST' });
+      const res = await fetch(`/api/sessions/${encodeURIComponent(chatId)}/compact`, { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) setError(problemText(res.status, data, 'Could not tuck messages away.'));
       else await loadEvents(chatId);

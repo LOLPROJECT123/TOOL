@@ -53,9 +53,10 @@ export default function MobileShell() {
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [recentsFor, setRecentsFor] = useState<TabId | null>(null);
   const [itemId, setItemId] = useState<string | null>(null);
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ text: string; openFull?: boolean; isError?: boolean } | null>(null);
   useEffect(() => {
-    const say = () => setNotice('This device does not let Harness save settings, so the layout cannot be changed.');
+    const say = () =>
+      setNotice({ text: 'This device does not let Harness save settings, so the layout cannot be changed.', isError: true });
     window.addEventListener(NOT_SWITCHED, say);
     return () => window.removeEventListener(NOT_SWITCHED, say);
   }, []);
@@ -91,12 +92,12 @@ export default function MobileShell() {
     onListChanged: () => void refresh(),
     showList: () => setListOpen(true),
     showModels: () => setModelsOpen(true),
-    notHere: (name) => setNotice(`${name} is not in the phone layout yet. It is in the full layout.`),
+    notHere: (name) => setNotice({ text: `${name} is not in the phone layout yet. It is in the full layout.`, openFull: true }),
   });
 
   const showTab = (next: TabId) => {
     setItemId(null);
-    setNotice('');
+    setNotice(null);
     // Tapping More again goes back to the grid.
     go(next === 'more' && tab === 'more' ? { screen: null } : { tab: next });
   };
@@ -139,7 +140,7 @@ export default function MobileShell() {
       return (
         <RecentsSheet
           title={TITLES.home}
-          items={sessions?.slice(0, 8).map((s) => ({ id: s.id, title: s.title })) ?? []}
+          items={sessions ? sessions.slice(0, 8).map((s) => ({ id: s.id, title: s.title })) : problem || !reachable ? [] : null}
           empty={sessions ? 'No chats yet.' : (problem ?? UNREACHABLE)}
           onPick={openChat}
           onClose={close}
@@ -167,6 +168,7 @@ export default function MobileShell() {
     }
     return (
       <EntryRecents
+        key={entry.id}
         entry={entry}
         onPick={(id) => {
           close();
@@ -192,11 +194,13 @@ export default function MobileShell() {
       )}
       {notice && (
         <div className="m-banner">
-          <span role="status">{notice}</span>
-          <button type="button" className="m-text-button" onClick={() => switchLayout('full')}>
-            Open it
-          </button>
-          <button type="button" className="m-icon" aria-label="Dismiss" onClick={() => setNotice('')}>
+          <span role={notice.isError ? 'alert' : 'status'}>{notice.text}</span>
+          {notice.openFull && (
+            <button type="button" className="m-text-button" onClick={() => switchLayout('full')}>
+              Open it
+            </button>
+          )}
+          <button type="button" className="m-icon" aria-label="Dismiss" onClick={() => setNotice(null)}>
             <Icon path={ICONS.close} />
           </button>
         </div>

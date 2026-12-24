@@ -28,7 +28,12 @@ export function ProfilesSheet({ profiles, onChange, onClose }: { profiles: Profi
           onSubmit={(e) => {
             e.preventDefault();
             if (!name.trim()) return;
-            onChange(addProfile(profiles, `p${Date.now().toString(36)}`, name));
+            const existing = new Set(profiles.list.map((p) => p.id));
+            let id = `p${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+            while (existing.has(id)) {
+              id = `p${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+            }
+            onChange(addProfile(profiles, id, name));
             setName('');
           }}
         >
