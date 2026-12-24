@@ -21,6 +21,7 @@
   flex-wrap: wrap;
   max-width: 100%;
   margin: 0;
+  border-radius: 1.25rem;
 }
 
 .m-agent-switch button {
@@ -184,11 +185,12 @@
 .m-agent-badge {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
   padding: 0.125rem 0.5rem;
   border-radius: 999px;
   font-size: 0.75rem;
   font-weight: 600;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-secondary);
