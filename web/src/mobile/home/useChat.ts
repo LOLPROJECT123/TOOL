@@ -187,7 +187,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const read = ++reads.current.begun;
     const outdated = () => asked !== lockChanges.current || read < reads.current.taken;
     try {
-      const lock = parseLockRead(await getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.'));
+      // Not from a cache: Edge also holds a switch back while a cacheable read
+      // of the same address is under way.
+      const answer = await getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.', { cache: 'no-store' });
+      const lock = parseLockRead(answer);
       if (!lock) throw new Error('lock');
       if (outdated()) return;
       reads.current.taken = read;
@@ -286,6 +289,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     heard(result.lock);
     if (result.source !== undefined) setLockSource(result.source);
     if (!result.unsure) {
+      // Online models were allowed: there is nothing left to warn about.
+      if (next === 'api_ok' && result.level === 'api_ok') setLockWarn(false);
       setError(result.error);
       return;
     }

@@ -1,6 +1,8 @@
 // Runs the real `useChat` in Node. A stand-in for the hooks of React that it
 // calls, and for the components it takes its helpers from.
 //
+// Needs Node 22.15 or later (`module.registerHooks`).
+//
 // Not imitated: rendering anything, batching and the order React runs things
 // in, strict mode's double effects, layout effects, other hooks, timing of
 // real browser events, and the model picker, queue and slash commands (they
@@ -105,9 +107,12 @@ export function mount(hook) {
   };
   /** Lets the answers arrive and shows what the hook says then. */
   view.settle = async () => {
-    for (let i = 0; i < 40; i++) {
+    // Long enough for timers of 0 ms too. Waiting on 40 of those would take 15 ms
+    // each on Windows.
+    const from = Date.now();
+    for (let i = 0; i < 40 || Date.now() - from < 20; i++) {
       if (dirty) render();
-      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setImmediate(r));
     }
     if (dirty) render();
     return view.now;

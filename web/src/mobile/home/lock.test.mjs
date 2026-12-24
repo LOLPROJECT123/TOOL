@@ -4,6 +4,7 @@ import { afterEach, describe, it } from 'node:test';
 import { mount } from './testing/hookStand.mjs';
 
 const { useChat } = await import('./useChat.ts');
+const { useReadOnOpen } = await import('./useReadOnOpen.ts');
 const { lockLine, switchFailure, switchResult } = await import('./normalize.ts');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -112,7 +113,7 @@ describe('the lock in the chat', () => {
     const chat = await change('api_ok');
     assert.equal(chat.privacy, 'local_only');
     assert.equal(chat.gatewayLock, 'on');
-    assert.match(chat.error, /the lock is still on/);
+    assert.match(chat.error, /^Could not allow online models: .* the lock is still on/);
   });
 
   it('takes a refusal as locked by the computer', async () => {
@@ -132,6 +133,50 @@ describe('the lock in the chat', () => {
     };
     const chat = await change('local_only');
     assert.match(chat.error, /The lock on the computer is on now\.$/);
+  });
+
+  it('stays on "API allowed" when choosing it again is answered with an error', async () => {
+    const g = gateway();
+    await openApi(g);
+    g.answers['PUT /api/settings/local-only'] = () => json({ error: 'Busy.' }, 500);
+    const chat = await change('api_ok');
+    assert.equal(chat.privacy, 'api_ok');
+    assert.equal(chat.gatewayLock, 'off');
+    assert.equal(chat.lockWarn, false);
+    assert.equal(chat.error, 'Could not allow online models: Busy. The lock on the computer is off.');
+  });
+
+  it('warns no more once "API allowed" turned the lock off', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    const chat = await change('api_ok');
+    assert.deepEqual([chat.privacy, chat.gatewayLock, chat.lockWarn], ['api_ok', 'off', false]);
+  });
+
+  it('keeps the full warning after "New chat"', async () => {
+    const g = gateway();
+    await openApi(g);
+    await change('local_only');
+    g.lock = false;
+    await read();
+    view.now.newChat();
+    const chat = await view.settle();
+    assert.equal(chat.lockWarn, true);
+    assert.match(lockLine(chat.privacy, chat.gatewayLock, chat.lockWarn), /Bots and other devices/);
+  });
+
+  it('reads the lock past the browser cache', async () => {
+    const g = gateway();
+    await open(g);
+    const caches = [];
+    const answer = globalThis.fetch;
+    globalThis.fetch = (address, init = {}) => {
+      if (!init.method) caches.push(init.cache);
+      return answer(address, init);
+    };
+    await read();
+    assert.deepEqual(caches, ['no-store']);
   });
 
   it('asks to choose again when a lost answer turned the lock off', async () => {
@@ -222,6 +267,29 @@ describe('the lock in the chat', () => {
     assert.equal((await read()).lockWarn, true);
     g.answers['PUT /api/settings/local-only'] = () => json({ enabled: true });
     assert.equal((await change('api_ok')).lockWarn, false);
+  });
+});
+
+describe('reading on opening', () => {
+  it('reads each time it opens, and not while open or closed', async () => {
+    let reads = 0;
+    const read = () => void (reads += 1);
+    const sheet = mount(() => {
+      const [open, setOpen] = globalThis.standInReact.useState(false);
+      useReadOnOpen(open, read);
+      return setOpen;
+    });
+    view = sheet;
+    const set = async (open) => {
+      sheet.now(open);
+      await sheet.settle();
+      return reads;
+    };
+    assert.equal(reads, 0);
+    assert.equal(await set(true), 1);
+    assert.equal(await set(true), 1);
+    assert.equal(await set(false), 1);
+    assert.equal(await set(true), 2);
   });
 });
 

@@ -178,7 +178,7 @@ export function switchResult(next: Level, was: Level, status: number, data: unkn
   if (next === 'local_only' && !answer.enabled) return unsure('Harness answered that the lock is still off.');
   const error =
     next === 'api_ok' && answer.enabled
-      ? 'Harness answered that the lock is still on, so nothing from here goes to an online model.'
+      ? 'Could not allow online models: Harness answered that the lock is still on, so nothing from here goes to an online model.'
       : null;
   return { level: answer.enabled ? 'local_only' : 'api_ok', lock: lockWord(answer.enabled), source: answer.source, error, unsure: false };
 }
