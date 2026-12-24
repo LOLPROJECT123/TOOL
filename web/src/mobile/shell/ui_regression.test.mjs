@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { meetsWcagAA } from '../../i18n/a11yAudit.ts';
+import { ICONS } from './iconPaths.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,6 +13,9 @@ const SRC_DIR = path.resolve(MOBILE_DIR, '..');
 const WEB_DIR = path.resolve(SRC_DIR, '..');
 const REPO_ROOT = path.resolve(WEB_DIR, '..');
 const ONBOARDING_DIR = path.join(SRC_DIR, 'components', 'onboarding');
+const DESKTOP_PARITY_DIR = path.join(SRC_DIR, 'components', 'desktop-parity');
+const I18N_DIR = path.join(SRC_DIR, 'i18n');
+const THEME_CSS_PATH = path.join(MOBILE_DIR, 'theme.css');
 const MANIFEST_PATH = path.join(REPO_ROOT, 'mobile-shell', 'manifest.json');
 
 const EXPECTED_TABS = new Set(['agent', 'images']);
@@ -59,11 +64,12 @@ describe('mobile screen entry.tsx contract', () => {
   const entries = getEntryFiles();
 
   it('discovers all merged mobile screen entries', () => {
-    assert.ok(entries.length >= 9, `expected at least 9 entries, found ${entries.length}`);
+    assert.ok(entries.length >= 11, `expected at least 11 entries, found ${entries.length}`);
     const folders = entries.map((e) => e.folder);
     for (const expected of [
       'agent',
       'artifacts',
+      'code',
       'images',
       'library',
       'os',
@@ -71,6 +77,7 @@ describe('mobile screen entry.tsx contract', () => {
       'projects',
       'settings',
       'temp',
+      'voice',
     ]) {
       assert.ok(folders.includes(expected), `missing entry.tsx for "${expected}"`);
     }
@@ -145,17 +152,15 @@ describe('mobile screen entry.tsx contract', () => {
   });
 });
 
-describe('mobile and onboarding UI security checks', () => {
+describe('mobile, onboarding, desktop-parity, and i18n UI security checks', () => {
   const sourceFiles = [
     ...listFilesRecursive(MOBILE_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
     ...listFilesRecursive(ONBOARDING_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
+    ...listFilesRecursive(DESKTOP_PARITY_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
+    ...listFilesRecursive(I18N_DIR, (f) => f.endsWith('.ts') || f.endsWith('.tsx')),
   ];
-  const mobileTsFiles = listFilesRecursive(
-    MOBILE_DIR,
-    (f) => f.endsWith('.ts') || f.endsWith('.tsx'),
-  );
 
-  it('avoids dangerous HTML injection and eval( in mobile and onboarding TS/TSX', () => {
+  it('avoids dangerous HTML injection and eval( across UI modules', () => {
     assert.ok(sourceFiles.length > 0, 'expected TS/TSX files to scan');
     const forbidden = [
       { label: 'dangerouslySetInnerHTML', re: /\bdangerouslySetInnerHTML\b/ },
@@ -175,13 +180,13 @@ describe('mobile and onboarding UI security checks', () => {
   });
 
   it('keeps auth tokens out of query strings and uses relative /api/... fetch URLs', () => {
-    assert.ok(mobileTsFiles.length > 0, 'expected mobile TS/TSX files to scan');
+    assert.ok(sourceFiles.length > 0, 'expected TS/TSX files to scan');
     const queryTokenRe =
       /[?&](?:token|auth_token|access_token|session_token|api_key|apikey|key|bearer)=/i;
     const externalFetchRe =
       /\b(?:fetch|getJson)(?:\s*<[^>]*>)?\s*\(\s*['"`]https?:\/\//i;
 
-    for (const file of mobileTsFiles) {
+    for (const file of sourceFiles) {
       const content = fs.readFileSync(file, 'utf8');
       const rel = path.relative(REPO_ROOT, file);
       // Exclude the intentional sanitizer demo fixture in OsIntegrationScreen.tsx.
@@ -197,6 +202,100 @@ describe('mobile and onboarding UI security checks', () => {
         !externalFetchRe.test(content),
         `${rel} appears to call fetch/getJson with a hardcoded external http(s) URL`,
       );
+    }
+  });
+});
+
+describe('mobile shell iconPaths.ts contract', () => {
+  it('exports non-empty valid SVG path strings for every icon key', () => {
+    const keys = Object.keys(ICONS);
+    assert.ok(keys.length > 0, 'expected ICONS to contain at least one icon');
+    const svgPathRe = /^[MLHVCSQTAZmlhvcsqtaz0-9.,\s-]+$/;
+    for (const key of keys) {
+      const value = ICONS[key];
+      assert.equal(typeof value, 'string', `ICONS.${key} must be a string`);
+      assert.ok(value.trim().length > 0, `ICONS.${key} must be non-empty`);
+      assert.match(value, svgPathRe, `ICONS.${key} contains invalid SVG path characters`);
+    }
+  });
+});
+
+function extractCssBlockVars(css, selector) {
+  const idx = css.indexOf(selector);
+  assert.ok(idx !== -1, `theme.css missing selector "${selector}"`);
+  const open = css.indexOf('{', idx + selector.length);
+  const close = css.indexOf('}', open);
+  assert.ok(open !== -1 && close !== -1, `unclosed CSS block for "${selector}"`);
+  const body = css.slice(open + 1, close);
+  const vars = {};
+  const varRe = /(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,6})\s*;/g;
+  let match;
+  while ((match = varRe.exec(body)) !== null) {
+    vars[match[1]] = match[2];
+  }
+  return vars;
+}
+
+describe('mobile theme.css & WCAG AA contrast contract', () => {
+  const css = fs.readFileSync(THEME_CSS_PATH, 'utf8');
+
+  it('defines light/dark themes, reduced-motion override, and 44px touch targets', () => {
+    assert.ok(css.includes(":root[data-shell='mobile'] {"), 'missing light theme block');
+    assert.ok(
+      css.includes(":root[data-shell='mobile'][data-theme='dark'] {"),
+      'missing dark theme block',
+    );
+    assert.ok(
+      css.includes('@media (prefers-reduced-motion: reduce)'),
+      'missing prefers-reduced-motion media query',
+    );
+    assert.ok(css.includes('min-height: 44px;'), 'missing 44px minimum touch target rule');
+  });
+
+  it('meets WCAG AA normal-text contrast (>= 4.5:1) in both light and dark themes', () => {
+    const light = extractCssBlockVars(css, ":root[data-shell='mobile']");
+    const dark = {
+      ...light,
+      ...extractCssBlockVars(css, ":root[data-shell='mobile'][data-theme='dark']"),
+    };
+
+    const textTokens = [
+      '--text-primary',
+      '--text-secondary',
+      '--text-muted',
+      '--accent-text',
+      '--danger-text',
+    ];
+    const bgTokens = ['--bg-app', '--bg-surface'];
+
+    for (const [themeName, vars] of [
+      ['light', light],
+      ['dark', dark],
+    ]) {
+      for (const fg of textTokens) {
+        for (const bg of bgTokens) {
+          assert.ok(vars[fg], `${themeName} theme missing hex var ${fg}`);
+          assert.ok(vars[bg], `${themeName} theme missing hex var ${bg}`);
+          assert.ok(
+            meetsWcagAA(vars[fg], vars[bg]),
+            `${themeName} theme fails WCAG AA for ${fg} (${vars[fg]}) on ${bg} (${vars[bg]})`,
+          );
+        }
+      }
+
+      const pairs = [
+        ['--m-bar-text', '--m-bar'],
+        ['--m-bar-on', '--m-bar-on-bg'],
+        ['--m-on-accent', '--accent'],
+      ];
+      for (const [fg, bg] of pairs) {
+        assert.ok(vars[fg], `${themeName} theme missing hex var ${fg}`);
+        assert.ok(vars[bg], `${themeName} theme missing hex var ${bg}`);
+        assert.ok(
+          meetsWcagAA(vars[fg], vars[bg]),
+          `${themeName} theme fails WCAG AA for ${fg} (${vars[fg]}) on ${bg} (${vars[bg]})`,
+        );
+      }
     }
   });
 });

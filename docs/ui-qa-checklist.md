@@ -1,7 +1,7 @@
 # UI & Screenshot QA Checklist
 
 Release verification checklist for the **Desktop** and **Mobile** web layouts.
-Baseline: `main` (`2091862`).
+Baseline: `main` (`3b28284`).
 
 Items marked **Once merged** or **Once wired** track pending PRs or unmounted components and are not expected to be active on `main` yet.
 
@@ -137,16 +137,25 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 - [ ] Watch Later strips secret query parameters and keeps text share snippets safely wrapped as untrusted input.
 
 ### 9. Voice (`web/src/mobile/voice`)
-- [ ] Merged on `main` (`2091862`).
 - [ ] Voice view loads cleanly without horizontal scroll at `320 px` and respects light/dark theme contrast.
 - [ ] Phone mic recording isn't built yet; UI states this honestly rather than faking a recording state.
 - [ ] Error and denied/unavailable states use plain language.
+
+### 10. Code (`code`, PR #165)
+- [ ] **Code** tile opens from the **More** tile grid (`web/src/mobile/code/entry.tsx`, `place = 'tile'`).
+- [ ] Three segmented views (**Worktrees**, **Changes**, **Reviews**) wrap cleanly at `320 px` / `390 px` and `200%` text zoom with no horizontal page scroll.
+- [ ] **Worktrees:** managed worktrees (directly under `<mainPath>/.harness-worktrees/<task_id>`) show **View diff** and **Delete**; agent-leased `agent-` copies hide **Delete**.
+- [ ] Uncounted or unreadable `dirty_files` show `"Not counted"` / `"Changes unreadable"` instead of `"Clean"`.
+- [ ] **Diff sheet:** paginates at `400` lines with **Show more**, offers **Copy diff**, lists untracked/new files as `"New file, contents not shown"`, reveals hidden/control/bidi characters as `⟨U+XXXX⟩`, and scrolls horizontally inside the diff box without overflowing the screen.
+- [ ] **Create & Delete sheets:** validates task id (`<= 64` chars) and base branch ref; delete warns about uncommitted changes and shows **Force delete** only when dirty, uncounted, or git reports modified/untracked files (never for locked worktrees).
+- [ ] Sticky banner (`.m-code-banner`) scrolls into view on worktree create/delete results; refresh failures keep the last loaded list visible.
+- [ ] **Changes** (OpenSpec) and **Reviews** (PR feedback + Checkpoints) handle empty, error, and 403 refusal states in plain language; PR feedback shows the untrusted-content notice.
 
 ---
 
 ## Once wired (not yet reachable on `main`)
 
-These components exist on `main`, but nothing opens them yet. Run these checks once wired into the app shell.
+These components exist on `main`, but nothing mounts them in `web/src/App.tsx`, `web/src/main.tsx`, or `web/src/mobile/shell/` yet. Run these checks once wired into the app shell.
 
 ### Onboarding, Empty & Error States (`src/components/onboarding`)
 - [ ] First-run readiness check starts as `Checking` (never `Off`/`False`).
@@ -154,19 +163,27 @@ These components exist on `main`, but nothing opens them yet. Run these checks o
 - [ ] Error states distinguish 403 (`"This device may not do this."`), 401 (`"Not signed in."`), offline (`"Can't reach Harness."`), timeout, and 5xx.
 - [ ] Storage failures (blocked `localStorage`) degrade gracefully without crashing the shell.
 
+### Desktop/Mobile Parity Hub (`src/components/desktop-parity`, PR #173)
+- [ ] Auto-discovers mobile `entry.tsx` modules filtered by `DESKTOP_ALLOWED_IDS` (`temp-chat`, `images`, `library`, `artifacts`, `scheduled`, `plugins`); phone-only screens (`agent`, `os-integration`, `voice`, `settings`, `projects`) stay excluded.
+- [ ] Missing canonical slots (e.g., `scheduled`) remain honestly marked `"Not in build"` / `"Not included in this build yet."`.
+- [ ] Filter box, availability summary (`X of Y screens available`), mobile drawer toggle (`Screens`), arrow-key / `Home` / `End` focus navigation (Enter/Space activates), `Recent` items panel (Escape/outside-click close + retry), and per-screen error boundary work as expected.
+
+### Web/Mobile A11y & i18n (`src/i18n`, PR #174)
+- [ ] `LocaleProvider` supports `en`, `es`, `fr`, `ar` with BCP-47 tag matching, `dir="ltr"` / `dir="rtl"` synchronization, plain-text `{{param}}` interpolation, and safe `localStorage` fallback (defaults to `en` until user chooses another locale).
+- [ ] `SkipLink`, `LiveRegion`, and `AnnouncerProvider` announce polite/assertive updates with dedupe and queuing.
+- [ ] `useFocusTrap` traps `Tab`/`Shift+Tab` inside sheets/dialogs, closes only the topmost trap on `Escape`, ignores hidden/inert elements, and restores focus on close; `rovingTabIndexKeyDown` is RTL-aware for horizontal arrows.
+- [ ] Pure WCAG 2.2 AA audit helpers in `src/i18n/a11yAudit.ts` verify contrast (`>= 4.5:1` normal, `>= 3.0:1` large), heading order, `44×44 px` touch targets, and accessible names.
+
 ---
 
 ## Pending PRs — Once merged
 
-These rows are placeholders for PRs not yet merged on `main` (`2091862`). Run them after each PR lands.
+These rows are placeholders for PRs not yet merged on `main` (`3b28284`). Run them after each PR lands.
 
 | PR | Feature / Screen | Status | QA Check (Once merged) |
 | --- | --- | --- | --- |
 | #158 | Scheduled tasks | Once merged | [ ] Create, pause, edit, and run-history states on desktop + mobile; empty & error states. |
 | #161 | Meter UI (composer) | Once merged | [ ] Usage/context meter displays honestly beside composer; unknown stays unknown (never `0`). |
-| #165 | Mobile Code tab | Once merged | [ ] Code diff/file viewer fits `320 px`, respects theme contrast, and handles 403 safely. |
-| #173 | Desktop/Mobile Parity Hub | Once merged | [ ] Parity hub lists feature availability accurately across desktop and phone layouts. |
-| #174 | Web/Mobile A11y & i18n | Once merged | [ ] Screen reader labels, focus traps in sheets, RTL/long-string wrapping, and 200% zoom pass. |
 | #178 | Quote + Side Question | Once merged | [ ] Selecting message text offers Quote / Side Question cleanly on desktop and touch devices. |
 
 ---
