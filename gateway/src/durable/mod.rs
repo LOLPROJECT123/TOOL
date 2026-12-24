@@ -392,7 +392,8 @@ pub fn execute_code_mode(
                     results.push(blocked_step(idx, "read_lines", reason));
                 }
                 Ok(content) => {
-                    let content = crate::sandbox::redact_persisted(&content)
+                    // Line by line, so that the numbers shown are the file's own.
+                    let content = crate::sandbox::redact_persisted(&crate::egress::mark_each_line(&content))
                         .replace(crate::egress::WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
                     let lines: Vec<&str> = content.lines().collect();
                     let s = start_line.unwrap_or(1).max(1);
@@ -1010,6 +1011,242 @@ mod tests {
         assert_eq!(batch.llm_roundtrips_saved, 1);
         assert!(batch.reduced_summary.contains("search 'beta'"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const MARK: &str = "[REDACTED_SECRET]";
+
+    /// The lines of a made-up private key block, put together while the test
+    /// runs.
+    fn made_up_block(body: usize, closed: bool) -> Vec<String> {
+        let mut lines = vec![["-----BEGIN ", "PRIVATE KEY", "-----"].concat()];
+        lines.extend((0..body).map(|n| format!("{}{n}", "Qz7mK2pX".repeat(7))));
+        if closed {
+            lines.push(["-----END ", "PRIVATE KEY", "-----"].concat());
+        }
+        lines
+    }
+
+    /// `read_lines` on the file: each line's number, hash and text.
+    fn read_numbered(dir: &std::path::Path, file: &std::path::Path) -> Vec<(usize, String, String)> {
+        let op = CodeModeOp::ReadLines { path: file.to_string_lossy().into(), start_line: None, end_line: None };
+        let batch = execute_code_mode(dir, &[op], PermissionMode::Auto);
+        assert!(batch.ok, "read_lines failed");
+        batch.results[0].data["annotated"]
+            .as_str()
+            .unwrap()
+            .split('\n')
+            // A file without lines gives an empty text.
+            .filter(|shown| !shown.is_empty())
+            .map(|shown| {
+                let (number, rest) = shown.split_once(':').unwrap();
+                let (hash, text) = rest.split_once("| ").unwrap();
+                (number.parse().unwrap(), hash.to_string(), text.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn line_numbers_after_a_key_block_still_edit_their_own_line() {
+        let dir = std::env::temp_dir().join(format!("harness_lines_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+
+        for (case, newline, closed, blocks) in [
+            ("closed", "\n", true, 1),
+            ("closed, CRLF", "\r\n", true, 1),
+            ("no closing line", "\n", false, 1),
+            ("no closing line, CRLF", "\r\n", false, 1),
+            ("two blocks", "\n", true, 2),
+        ] {
+            let mut lines = vec!["before the key".to_string()];
+            let mut inside = Vec::new();
+            for block in 0..blocks {
+                let block_lines = made_up_block(4, closed);
+                inside.extend(lines.len()..lines.len() + block_lines.len());
+                lines.extend(block_lines);
+                lines.extend([format!("after block {block}"), String::new(), format!("last words {block}")]);
+            }
+            let source = format!("{}{newline}", lines.join(newline));
+            std::fs::write(&file, &source).unwrap();
+
+            let shown = read_numbered(&dir, &file);
+            assert_eq!(shown.len(), lines.len(), "{case}");
+            for (at, (number, hash, text)) in shown.iter().enumerate() {
+                assert_eq!(*number, at + 1, "{case}");
+                if inside.contains(&at) {
+                    assert!(text == MARK, "{case} line {number}: {} bytes, not the mark", text.len());
+                } else {
+                    assert!(text == &lines[at], "{case} line {number}: {} bytes, wanted {}", text.len(), lines[at].len());
+                }
+                std::fs::write(&file, &source).unwrap();
+                let edit = CodeModeOp::EditHashline {
+                    path: file.to_string_lossy().into(),
+                    edits: vec![HashlineEdit {
+                        start_line: *number,
+                        start_hash: hash.clone(),
+                        end_line: None,
+                        end_hash: None,
+                        replacement: "changed".into(),
+                    }],
+                };
+                let batch = execute_code_mode(&dir, &[edit], PermissionMode::Auto);
+                let now = std::fs::read_to_string(&file).unwrap();
+                if inside.contains(&at) {
+                    assert!(!batch.ok, "{case} line {number} is inside a block");
+                    assert!(now == source, "{case} line {number}: the file changed");
+                } else {
+                    assert!(batch.ok, "{case} line {number}: the edit failed");
+                    let mut wanted = lines.clone();
+                    wanted[at] = "changed".into();
+                    assert!(now.lines().eq(wanted.iter().map(String::as_str)), "{case} line {number}: the file is not as wanted");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registered_values_are_hidden_from_read_lines_line_by_line() {
+        let dir = std::env::temp_dir().join(format!("harness_registered_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let token = ["gh", "p_", &"c3D4".repeat(9)].concat();
+        let block = made_up_block(3, true).join("\n");
+
+        // Made-up values. Every part that must not be shown starts "zz", or is
+        // the token or a line of the block.
+        let values = [
+            ["Url=postgres://app:", "zzPw9Qz7mK2", "@db.example.invalid/zzmain;zztail"].concat(),
+            format!("{{\"zzname\":\"{token}\",\"zztail\":1}}"),
+            format!("{token},zzrest-of-the-value"),
+            "zzfirst-line-of-it\nzzsecond-line-of-it".to_string(),
+            "zzfirst-line-of-it\r\nzzsecond-line-of-it".to_string(),
+            format!("zzbefore-the-block\n{block}\nzzafter-the-block"),
+            format!("zzbefore-the-block\r\n{}\r\nzzafter-the-block", block.replace('\n', "\r\n")),
+            // One value inside another, and two that can overlap.
+            "zzouter-zzinner-value-zzend".to_string(),
+            "zzinner-value".to_string(),
+            "zzleft-zzshared-part".to_string(),
+            "zzshared-part-zzright".to_string(),
+        ];
+        for value in &values {
+            crate::sandbox::register_secret_value(value);
+        }
+        // Too short to count: neither may hide anything.
+        std::env::set_var("ZZ_EMPTY_TEST_SECRET", "");
+        std::env::set_var("ZZ_LETTER_TEST_SECRET", "p");
+
+        let mut seed: u64 = 0x2026_1224;
+        let mut pick = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for round in 0..400 {
+            let newline = ["\n", "\r\n"][round % 2];
+            // Each line, and whether it holds no secret.
+            let mut lines: Vec<(String, bool)> = Vec::new();
+            for _ in 0..1 + pick(6) {
+                let secret = |text: String| text.split('\n').map(|l| (l.trim_end_matches('\r').to_string(), false)).collect();
+                let added: Vec<(String, bool)> = match pick(8) {
+                    0 => vec![("plain words, a p and a password note".into(), true)],
+                    1 => vec![(String::new(), true)],
+                    2 => secret(values[pick(values.len())].clone()),
+                    3 => secret(format!("set it to {} before \u{e9}", values[pick(values.len())])),
+                    4 => secret(block.clone()),
+                    5 => secret(format!("token {token} here")),
+                    6 => secret("zzleft-zzshared-part-zzright".into()),
+                    _ => secret(format!("{}{}", values[pick(values.len())], values[pick(values.len())])),
+                };
+                lines.extend(added);
+            }
+            let mut text = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(newline);
+            if pick(2) == 0 {
+                text.push_str(newline);
+            }
+            std::fs::write(&file, &text).unwrap();
+            let shown: Vec<String> = read_numbered(&dir, &file).into_iter().map(|(_, _, t)| t).collect();
+            let all = shown.join("\n");
+
+            // Nothing plain redaction hides is visible.
+            let plain = crate::sandbox::redact_persisted(&text);
+            for (n, word) in text.split_whitespace().filter(|w| !plain.contains(w)).enumerate() {
+                assert!(!all.contains(word), "round {round}: hidden word {n}, of {} bytes, is shown", word.len());
+            }
+            for (n, part) in ["zz", &token[..], "Qz7mK2pX"].into_iter().enumerate() {
+                assert!(!all.contains(part), "round {round}: secret part {n} is shown at byte {:?}", all.find(part));
+            }
+            // The same number of lines, and no other line changed.
+            assert_eq!(shown.len(), text.lines().count(), "round {round}");
+            for (n, ((line, plain_line), is)) in lines.iter().zip(&shown).enumerate() {
+                assert!(!plain_line || line == is, "round {round}: line {n} changed, {} bytes to {}", line.len(), is.len());
+            }
+        }
+        std::env::remove_var("ZZ_EMPTY_TEST_SECRET");
+        std::env::remove_var("ZZ_LETTER_TEST_SECRET");
+
+        // Each value on its own, in the middle of a file and as all of it.
+        for (n, value) in values.iter().enumerate() {
+            for text in [format!("plain words\n{value}\nlast words\n"), value.clone()] {
+                std::fs::write(&file, &text).unwrap();
+                let shown: Vec<String> = read_numbered(&dir, &file).into_iter().map(|(_, _, t)| t).collect();
+                assert_eq!(shown.len(), text.lines().count(), "value {n}");
+                let all = shown.join("\n");
+                for (m, part) in ["zz", &token[..], "Qz7mK2pX"].into_iter().enumerate() {
+                    assert!(!all.contains(part), "value {n}: secret part {m} is shown at byte {:?}", all.find(part));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marking_line_by_line_keeps_the_number_of_lines() {
+        let mut seed: u64 = 0x2026_1223;
+        let mut pick = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let key_line = "Qz7mK2pX".repeat(7);
+        let token = ["gh", "p_", "a1B2c3D4e5F6g7H8"].concat();
+        for round in 0..1000 {
+            let newline = ["\n", "\r\n"][pick(2)];
+            let mut lines: Vec<String> = Vec::new();
+            for _ in 0..pick(8) {
+                match pick(8) {
+                    0 => lines.push("plain words".into()),
+                    1 => lines.push(String::new()),
+                    2 => lines.extend(made_up_block(1 + pick(4), true)),
+                    3 => lines.extend(made_up_block(1 + pick(4), false)),
+                    // The whole block written out on one line.
+                    4 => lines.push(made_up_block(2, true).join("\\n")),
+                    5 => lines.push(format!("token {token} here")),
+                    // Blank and short lines within a block.
+                    6 => {
+                        let mut block = made_up_block(3, pick(2) == 0);
+                        block.insert(2, ["", "Ab3"][pick(2)].to_string());
+                        lines.extend(block);
+                    }
+                    _ => lines.push(format!("Authorization: Bearer {token}")),
+                }
+            }
+            let mut file = lines.join(newline);
+            if pick(2) == 0 {
+                file.push_str(newline);
+            }
+            let out = crate::sandbox::redact_persisted(&crate::egress::mark_each_line(&file));
+            assert_eq!(out.lines().count(), file.lines().count(), "round {round}");
+            assert!(!out.contains(&key_line), "round {round}: key text is left at byte {:?}", out.find(&key_line));
+            assert!(!out.contains(&token), "round {round}: the token is left at byte {:?}", out.find(&token));
+            for (n, (was, is)) in file.lines().zip(out.lines()).enumerate() {
+                assert!(was == is || is.contains("[REDACTED"), "round {round}: line {n} changed, {} bytes to {}", was.len(), is.len());
+            }
+        }
     }
 
     #[test]

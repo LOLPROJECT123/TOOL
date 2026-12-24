@@ -257,8 +257,25 @@ describe('normalizeBgJobs and stop handling', () => {
     }
   });
 
+  it('goes on from "cannot tell" when a later list knows the state', () => {
+    const list = (state) => [{ id: 'a', state, argv: [] }];
+    const { failures: unsure } = settleStopFailures({ a: lost }, list('paused'));
+    assert.equal(awaitsList(unsure.a), false);
+    const running = settleStopFailures(unsure, list('running')).failures.a;
+    assert.equal(running.cannotTell, false);
+    assert.equal(running.stillRunning, true);
+    const stopping = settleStopFailures(unsure, list('stopping')).failures.a;
+    assert.equal(stopping.cannotTell, false);
+    assert.equal(awaitsList(stopping), true);
+    for (const state of ['stopped', 'exited']) {
+      const after = settleStopFailures(unsure, list(state));
+      assert.deepEqual(after.failures, {});
+      assert.deepEqual(after.ended.map((j) => j.state), [state]);
+    }
+  });
+
   it('keeps the words but stops asking when a list can no longer tell', () => {
-    for (const commands of [[], [{ id: 'a', state: 'unknown', argv: [] }]]) {
+    for (const commands of [[], ...['unknown', 'paused'].map((state) => [{ id: 'a', state, argv: [] }])]) {
       const { failures } = settleStopFailures({ a: lost }, commands);
       assert.equal(stopFailureText(failures.a), stopFailureText(lost));
       assert.equal(awaitsList(failures.a), false);
