@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { Sheet } from '../shell/Sheet';
-import { changeBoard, failuresFor, followDraft, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { changeBoard, failuresFor, followDraft, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning, type ListCheck } from '../shell/reach';
 import {
   ASPECT_OPTIONS,
   NO_IMAGE_MODEL_NOTE,
@@ -44,6 +44,24 @@ interface Words {
 /** A pattern's words and shape, as sent and as listed. */
 const patternContent = (p: { prompt: string; aspect: string; style: string }) =>
   JSON.stringify([p.prompt, p.aspect, p.style]);
+
+async function readPatterns(readMs?: number): Promise<ImageRecord[]> {
+  const data = await getJson<ImagesResponse>('/api/images', 'Could not read patterns.', undefined, readMs);
+  if (!Array.isArray(data?.images) || !data.images.every(isImageRecord)) throw new Error('unreadable patterns');
+  return data.images;
+}
+
+/** Variations are the new patterns made from this one. */
+const variationsCheck = (name: string, id: string): ListCheck => ({
+  content: id,
+  read: async (readMs) => (await readPatterns(readMs)).map((image) => ({ id: image.id, content: image.parent_id ?? '' })),
+  found: (count) =>
+    count === 1 ? `A new variation of “${name}” is in the list now.` : `${count} new variations of “${name}” are in the list now.`,
+  present: `Variations of “${name}” are already in the list.`,
+  missing: `No variations of “${name}” are in the list. You can try again.`,
+  unread: `Could not confirm that variations of “${name}” were made. Check the list before you try again.`,
+  ask: `Make them anyway? The list could not be read, so there may be variations of “${name}” already. Press the button again to send it.`,
+});
 
 // Changes in flight and failed, by pattern ('new' is the one being made).
 // It lives as long as the page, not the screen.
@@ -259,11 +277,9 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         failed,
         action: 'create',
         same: prompt.trim(),
-        check: listCheck(name, 'the list', patternContent({ prompt: prompt.trim(), aspect, style }), async () => {
-          const data = await getJson<ImagesResponse>('/api/images', 'Could not read patterns.');
-          if (!Array.isArray(data?.images) || !data.images.every(isImageRecord)) throw new Error('unreadable patterns');
-          return data.images.map((image) => ({ id: image.id, content: patternContent(image) }));
-        }),
+        check: listCheck(name, 'the list', patternContent({ prompt: prompt.trim(), aspect, style }), async (readMs) =>
+          (await readPatterns(readMs)).map((image) => ({ id: image.id, content: patternContent(image) })),
+        ),
         lost: () => {
           if (createGenRef.current === gen) setCreateOpen(false);
         },
@@ -276,6 +292,8 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         );
         if (!isImageRecord(res?.image)) throw new Error('unreadable pattern');
         setImages((prev) => [res.image, ...prev]);
+        // Read again: a list asked for earlier and answered later would drop it.
+        void loadGallery();
         if (createGenRef.current === gen) {
           setCreateOpen(false);
           setTab('yours');
@@ -294,8 +312,8 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     what: string,
     send: (failed: string, here: () => boolean) => Promise<void>,
     words?: Words,
-    /** For a change that makes new patterns: said when the answer was lost. */
-    unsure?: (name: string) => string,
+    /** For a change that makes new patterns: how to find them after a lost answer. */
+    check?: (name: string, id: string) => ListCheck,
   ) {
     const gen = viewerGenRef.current;
     const here = () => viewerGenRef.current === gen && selectedIdRef.current === target.id;
@@ -304,7 +322,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     setViewerError(null);
     await board.run(
       target.id,
-      { running: stillRunning(doing, name), failed, action: what, unsure: unsure?.(name) },
+      { running: stillRunning(doing, name), failed, action: what, check: check?.(name, target.id) },
       () => send(failed, here),
       () => (here() ? setViewerError : null),
       words,
@@ -344,7 +362,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       }
       setImages((prev) => [...res.variations, ...prev]);
       if (res.variations[0] && here()) openViewer(res.variations[0].id);
-    }, undefined, (name) => `Could not confirm that variations of "${name}" were made`);
+    }, undefined, variationsCheck);
   }
 
   async function handleRegenerate() {
@@ -456,7 +474,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       </p>
       {Object.entries(changes.failed).map(([key, text]) => (
         <div key={key} className="m-strip">
-          <span className="m-problem" role="alert">{text}</span>
+          <span className="m-problem" role={board.role(key)}>{text}</span>
           <button type="button" className="m-pill" aria-label={`Dismiss: ${text}`} onClick={() => board.dismiss(key)}>
             Dismiss
           </button>
@@ -606,7 +624,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
 
             {createError && <p className="m-problem" role="alert">{createError}</p>}
             {failuresFor(changes, 'new').map(([key, text]) => (
-              <p key={key} className="m-problem" role="alert">{text}</p>
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
             ))}
             <p className="m-note" role="status" style={{ minHeight: 0, margin: 0, overflowWrap: 'anywhere' }}>
               {createChange?.left ? createChange.text : ''}
@@ -709,7 +727,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
 
             {viewerError && <p className="m-problem" role="alert">{viewerError}</p>}
             {failuresFor(changes, selected.id).map(([key, text]) => (
-              <p key={key} className="m-problem" role="alert">{text}</p>
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
             ))}
             <p className="m-note" role="status" style={{ minHeight: 0, margin: 0, overflowWrap: 'anywhere' }}>
               {viewerChange?.left ? viewerChange.text : ''}

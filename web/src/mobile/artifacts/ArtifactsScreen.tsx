@@ -233,7 +233,11 @@ export default function ArtifactsScreen() {
         // The artifact is here; only its chat is looked for on the gateway.
         check: {
           ...chatCheck(name, created.title),
-          found: `“${name}”: Artifact created, and its chat is in your recent chats now.`,
+          found: (count: number) =>
+            count === 1
+              ? `“${name}”: Artifact created, and its chat is in your recent chats now.`
+              : `“${name}”: Artifact created, and ${count} new chats with its name are in your recent chats now.`,
+          present: `“${name}”: Artifact created. A chat with its name is already in your recent chats.`,
           missing: `“${name}”: Artifact created. Its chat is not in your recent chats.`,
           unread: `“${name}”: Artifact created, but could not confirm that the chat was created. Check your recent chats.`,
         },
@@ -274,7 +278,7 @@ export default function ArtifactsScreen() {
     <>
       {Object.entries(changes.failed).map(([key, message]) => (
         <p key={key} className="m-problem">
-          <span role="alert">{message}</span>{' '}
+          <span role={chats.role(key)}>{message}</span>{' '}
           <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => chats.dismiss(key)}>
             Dismiss
           </button>

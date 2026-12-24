@@ -17,6 +17,7 @@ import {
   SCHEDULE_KIND_LABELS,
   scheduleSummary,
   STATUS_LABELS,
+  taskContent,
   type EventTrigger,
   type RecurringInterval,
   type ScheduledRunRecord,
@@ -96,10 +97,6 @@ const actionsRowStyle: React.CSSProperties = {
   gap: '0.375rem',
   paddingTop: '0.25rem',
 };
-
-/** A task's title and content, as sent and as listed. */
-const taskContent = (t: { title: string; prompt: string; schedule_kind: string }) =>
-  JSON.stringify([t.title, t.prompt, t.schedule_kind]);
 
 // Changes in flight and failed, by task ('new' is the task being created).
 // It lives as long as the page, not the screen.
@@ -295,8 +292,8 @@ export default function ScheduledScreen() {
         action: 'save',
         same: creating ? draft.title.trim() : undefined,
         check: creating
-          ? listCheck(name, 'the list', taskContent(built.payload), async () => {
-              const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks');
+          ? listCheck(name, 'the list', taskContent(built.payload), async (readMs) => {
+              const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks', undefined, readMs);
               if (!Array.isArray(data?.tasks)) throw new Error('unreadable tasks');
               return data.tasks.map((t) => ({ id: t.id, content: taskContent(t) }));
             })
@@ -315,8 +312,8 @@ export default function ScheduledScreen() {
         setTasks((prev) =>
           creating ? [res.task, ...prev] : prev.map((t) => (t.id === res.task.id ? res.task : t)),
         );
-        // A list that never loaded would show this one task alone.
-        if (loading || error !== null) void loadTasks();
+        // Read again: a list asked for earlier and answered later would drop it.
+        void loadTasks();
         if (formGenRef.current === gen) {
           setConfirmDiscard(false);
           setEditingTask(null);
@@ -408,7 +405,7 @@ export default function ScheduledScreen() {
       </p>
       {Object.entries(changes.failed).map(([key, text]) => (
         <div key={key} className="m-strip" style={{ marginBottom: '0.5rem' }}>
-          <span className="m-problem" role="alert">{text}</span>
+          <span className="m-problem" role={board.role(key)}>{text}</span>
           <button type="button" className="m-pill" aria-label={`Dismiss: ${text}`} onClick={() => board.dismiss(key)}>
             Dismiss
           </button>
@@ -727,7 +724,7 @@ export default function ScheduledScreen() {
               </p>
             )}
             {failuresFor(changes, formKey).map(([key, text]) => (
-              <p key={key} className="m-problem" role="alert">{text}</p>
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
             ))}
             <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
               {formChange?.left ? formChange.text : ''}
@@ -793,7 +790,7 @@ export default function ScheduledScreen() {
               Remove <strong>{deleteTarget.title}</strong> and its run history? This cannot be undone.
             </p>
             {failuresFor(changes, deleteTarget.id).map(([key, text]) => (
-              <p key={key} className="m-problem" role="alert">{text}</p>
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
             ))}
             <div className="m-bottom-bar" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               <button

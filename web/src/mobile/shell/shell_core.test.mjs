@@ -48,6 +48,8 @@ import {
   stillRunning,
   failuresFor,
   statusText,
+  paired,
+  FIRST_READ_MS,
 } from './reach.ts';
 
 const savedDescriptors = new Map();
@@ -828,7 +830,10 @@ describe('changes that outlive their sheet (reach.ts)', () => {
       return new Response('{}', { status: 401 });
     });
     await assert.rejects(getJson('/api/scheduled', 'Failed'));
-    assert.deepEqual(now(), NO_CHANGES);
+    // What is on its way stays busy, and is not sent a second time.
+    assert.deepEqual(Object.keys(now().running), ['t2']);
+    assert.deepEqual(now().failed, {});
+    assert.equal(await b.run('t2', words, () => assert.fail('sent twice')), false);
     assert.equal(b.draft('t1'), undefined);
     change.reject(new Error('no'));
     await done;
@@ -915,6 +920,27 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     assert.deepEqual(openKept(b, 'new', ''), { words: '', fromKept: false });
   });
 
+  it('announces a failure until it has been on a left screen or a closed sheet', async () => {
+    for (const leave of [(b) => b.leaveScreen(), (b) => b.leave('t1')]) {
+      const { it: b } = board();
+      await b.run('t1', words, fail);
+      assert.equal(b.role('t1#save'), 'alert');
+      leave(b);
+      assert.equal(b.role('t1#save'), undefined);
+      // The same words from a new attempt are announced again.
+      await b.run('t1', words, fail);
+      assert.equal(b.role('t1#save'), 'alert');
+    }
+  });
+
+  it('counts a 500 to a create as a lost answer', async () => {
+    const { it: b, now } = board();
+    await b.run('new', { ...words, action: 'create', unsure: 'Could not confirm' }, async () => {
+      throw new GatewayProblem(500, 'x');
+    });
+    assert.deepEqual(Object.values(now().failed), ['Could not confirm.']);
+  });
+
   describe('after a lost answer to a create', () => {
     const lostSend = async () => {
       throw new GatewayProblem(0, UNREACHABLE);
@@ -983,6 +1009,65 @@ describe('changes that outlive their sheet (reach.ts)', () => {
       assert.match(said, /^Save anyway\? The list could not be read/);
       await b.run('new', made(null), send, undefined, 'A');
       assert.equal(sent, 1);
+    });
+
+    it('does not take another content for what was sent', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], [old, { id: '2', content: 'A|y' }]), lostSend);
+      assert.deepEqual(Object.values(now().failed), ['“A” is not in the list. You can try again.']);
+    });
+
+    it('says how many new items there are', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], [old, fresh, { id: '3', content: 'A|x' }]), lostSend);
+      assert.equal(now().done, '2 new items named “A” are in the list now.');
+    });
+
+    it('says the name is there, or that it could not check, when the earlier list was not read', async () => {
+      for (const [after, text] of [
+        [[old], '“A” is already in the list.'],
+        [[], '“A” is not in the list. You can try again.'],
+        [null, 'Could not confirm that “A” was created. Check the list before you try again.'],
+      ]) {
+        const { it: b, now } = board();
+        await b.run('new', made(null, after), lostSend);
+        assert.deepEqual(Object.values(now().failed), [text]);
+      }
+    });
+
+    it('asks, or sends, on the next Save when the earlier list was not read', async () => {
+      for (const [next, sends] of [[null, 0], [[old], 0], [[], 1]]) {
+        const { it: b } = board();
+        await b.run('new', made(null), lostSend);
+        let sent = 0;
+        await b.run('new', made(next), async () => (sent += 1));
+        assert.equal(sent, sends, JSON.stringify(next));
+      }
+    });
+
+    it('forgets the doubt on a sign-out', async () => {
+      const { it: b } = board();
+      await b.run('new', made([old], null), lostSend);
+      signedOut();
+      let sent = 0;
+      await b.run('new', made([old, fresh]), async () => (sent += 1));
+      assert.equal(sent, 1);
+    });
+
+    it('sends nothing when a new pairing came during the first read, and waits 2 s for it', async () => {
+      for (const [happens, sends] of [[paired, 0], [signedOut, 1]]) {
+        const { it: b, now } = board();
+        let limit;
+        let sent = 0;
+        const read = async (readMs) => {
+          limit = readMs;
+          happens();
+          return [];
+        };
+        const create = { ...words, action: 'create', check: listCheck('A', 'the list', 'A|x', read) };
+        await b.run('new', create, async () => (sent += 1));
+        assert.deepEqual([sent, limit, now().running], [sends, FIRST_READ_MS, {}]);
+      }
     });
 
     it('looks for a chat among the recent chats by title and content', async () => {

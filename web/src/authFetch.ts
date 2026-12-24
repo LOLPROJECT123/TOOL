@@ -48,7 +48,10 @@ function hideBanner() {
 }
 
 const NOT_SIGNED_IN =
-  'This window is not signed in to Harness. In a terminal, run "harnessd pair" and open the link it prints. The link works once, for 10 minutes.'
+  'This window is not signed in to Harness. In a terminal, run "harnessd pair" and open the link it prints. The link works once, for 10 minutes. What was already open stays visible until you reload.'
+
+// This page has worked with a token, so it may show that session's things.
+let usedToken = false
 
 async function pair(code: string): Promise<string | null> {
   try {
@@ -73,6 +76,10 @@ async function pair(code: string): Promise<string | null> {
       paired()
       localStorage.setItem(STORAGE_KEY, data.token)
       hideBanner()
+      // Open forms and chats would keep their words, so start the page afresh.
+      // The token is stored and the code is gone from the address: no loop.
+      if (usedToken) window.location.reload()
+      usedToken = true
       return data.token
     }
   } catch {
@@ -86,7 +93,9 @@ let tokenPromise: Promise<string | null> | null = null
 function getToken(): Promise<string | null> {
   if (!tokenPromise) {
     const code = readPairCode()
-    tokenPromise = code ? pair(code) : Promise.resolve(localStorage.getItem(STORAGE_KEY))
+    const stored = code ? null : localStorage.getItem(STORAGE_KEY)
+    if (stored) usedToken = true
+    tokenPromise = code ? pair(code) : Promise.resolve(stored)
   }
   return tokenPromise
 }

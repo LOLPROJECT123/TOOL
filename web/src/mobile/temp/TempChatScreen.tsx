@@ -8,7 +8,7 @@ import type { SystemDiscoveryReport } from '../../types';
 import { DEFAULT_MODELS, askStartingModel, detectedModels, startingChoice, type Privacy } from '../home/models';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { getJson, messageOf } from '../shell/reach';
+import { getJson, messageOf, onPaired } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending, type Reply, type Turn } from './api';
 import './temp.css';
@@ -413,12 +413,15 @@ export default function TempChatScreen() {
   // dropped on the way out, before the page is put away.
   useEffect(() => {
     const drop = () => flushSync(() => setOpen(false));
+    // A new pairing reloads the page. Emptied first, so it does not ask to stay.
+    const forget = onPaired(drop);
     const back = (e: PageTransitionEvent) => {
       if (e.persisted) drop();
     };
     window.addEventListener('pagehide', drop);
     window.addEventListener('pageshow', back);
     return () => {
+      forget();
       window.removeEventListener('pagehide', drop);
       window.removeEventListener('pageshow', back);
     };

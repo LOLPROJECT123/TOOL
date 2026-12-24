@@ -238,7 +238,7 @@ export default function ProjectsScreen() {
 
   const failures = Object.entries(changes.failed).map(([key, message]) => (
     <p key={key} className="m-problem">
-      <span role="alert">{message}</span>{' '}
+      <span role={newChats.role(key)}>{message}</span>{' '}
       <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => {
         newChats.dismiss(key);
         setNewTitle((now) => afterDismiss(now, key));

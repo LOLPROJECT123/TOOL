@@ -148,8 +148,11 @@ export interface Listed {
 export interface ListCheck {
   /** What is sent. */
   content: string;
-  read: () => Promise<Listed[]>;
-  found: string;
+  read: (readMs?: number) => Promise<Listed[]>;
+  /** Said when the list has `count` new items with this content. */
+  found: (count: number) => string;
+  /** The list has it, but what it held before was never read. */
+  present: string;
   missing: string;
   /** The list could not be read after a lost answer. */
   unread: string;
@@ -162,11 +165,15 @@ export const listCheck = (
   name: string,
   where: string,
   content: string,
-  read: () => Promise<Listed[]>,
+  read: ListCheck['read'],
 ): ListCheck => ({
   content,
   read,
-  found: `“${name}” is in ${where} now, so it was saved.`,
+  found: (count) =>
+    count === 1
+      ? `“${name}” is in ${where} now, so it was saved.`
+      : `${count} new items named “${name}” are in ${where} now.`,
+  present: `“${name}” is already in ${where}.`,
   missing: `“${name}” is not in ${where}. You can try again.`,
   unread: `Could not confirm that “${name}” was created. Check ${where} before you try again.`,
   ask: `Save anyway? ${where.replace(/^./, (c) => c.toUpperCase())} could not be read, so “${name}” may be there twice. Press the button again to send it.`,
@@ -177,11 +184,14 @@ const chatContent = (title: unknown, privacy: unknown, model: unknown) => JSON.s
 
 /** A new chat is looked for among the gateway's chats. */
 export const chatCheck = (name: string, title: string): ListCheck =>
-  listCheck(name, 'your recent chats', chatContent(title, 'local_only', 'qwen3-4b-local'), async () => {
-    const chats = await getJson<unknown>('/api/sessions', 'Could not read your chats.');
+  listCheck(name, 'your recent chats', chatContent(title, 'local_only', 'qwen3-4b-local'), async (readMs) => {
+    const chats = await getJson<unknown>('/api/sessions', 'Could not read your chats.', undefined, readMs);
     if (!Array.isArray(chats) || !chats.every((c) => typeof c?.id === 'string')) throw new Error('unreadable chats');
     return chats.map((c) => ({ id: c.id, content: chatContent(c.title, c.privacy_class, c.model_id) }));
   });
+
+/** The read before a create gives up sooner: the create waits for it. */
+export const FIRST_READ_MS = 2000;
 
 /** Not sent: the owner is asked first. */
 class Held extends Error {}
@@ -226,8 +236,12 @@ export function onPaired(clear: () => void): () => void {
   };
 }
 
+// How often this page was paired, to notice it in the middle of a create.
+let pairs = 0;
+
 /** A new pairing: the page may now be another owner's. */
 export function paired() {
+  pairs += 1;
   signedOut();
   for (const clear of pairings) clear();
 }
@@ -286,15 +300,25 @@ export function changeBoard<D = never>() {
     now = next;
     for (const listener of listeners) listener();
   };
+  // Failures a screen reader has had, by key: they are not announced again.
+  const heard = new Map<string, string>();
+  const markHeard = (thing?: string) => {
+    for (const [key, text] of Object.entries(now.failed)) {
+      if (thing === undefined || key === thing || key.startsWith(`${thing}#`)) heard.set(key, text);
+    }
+  };
   boards.add(() => {
     era += 1;
     drafts.clear();
     lent.clear();
     doubts.clear();
     gone.clear();
-    set(NO_CHANGES);
+    heard.clear();
+    // What is on its way stays busy until it ends, so it is not sent twice.
+    set({ running: now.running, failed: {} });
   });
   const leave = (key: string) => {
+    markHeard(key);
     const change = now.running[key];
     if (!change) return;
     const flight = flights.get(key);
@@ -313,11 +337,14 @@ export function changeBoard<D = never>() {
     leave,
     /** The screen was left, with all its sheets. */
     leaveScreen() {
+      markHeard();
       for (const key of Object.keys(now.running)) {
         gone.add(key);
         leave(key);
       }
     },
+    /** For a failure's text: an alert until it has been on a left screen or sheet. */
+    role: (key: string): 'alert' | undefined => (heard.get(key) === now.failed[key] ? undefined : 'alert'),
     /** The owner has seen this failure and wants its words no more. */
     dismiss(key: string) {
       drafts.delete(key);
@@ -361,11 +388,15 @@ export function changeBoard<D = never>() {
         drafts.delete(shown);
         lent.delete(key);
       };
+      // A new attempt's failure is new, also with the same words.
+      heard.delete(failedKey);
       set({ running: { ...now.running, [key]: { text: words.running, left: false } }, failed: now.failed });
+      /** For an answer from before a sign-out: only the busy state ends. */
+      const ended = () => set({ ...now, running: without(now.running, key) });
       const check = words.check;
       let before: Set<string> | null = null;
       const newInList = (list: Listed[] | null, than: Set<string> | null) =>
-        than !== null && (list?.some((item) => item.content === check?.content && !than.has(item.id)) ?? false);
+        than === null ? 0 : (list?.filter((item) => item.content === check?.content && !than.has(item.id)).length ?? 0);
       // Done, whether the answer said so or the list did.
       const finished = (done?: string) => {
         if (draft !== undefined) drafts.delete(failedKey);
@@ -377,12 +408,19 @@ export function changeBoard<D = never>() {
       };
       try {
         if (check) {
-          const list = await check.read().catch(() => null);
+          const pairedAt = pairs;
+          const list = await check.read(FIRST_READ_MS).catch(() => null);
+          // Another pairing came meanwhile: it is not for this one to send.
+          if (pairedAt !== pairs) {
+            ended();
+            return false;
+          }
           const doubt = doubts.get(failedKey);
           if (mine === era && doubt?.content === check.content) {
-            if (newInList(list, doubt.before)) {
+            const added = newInList(list, doubt.before);
+            if (added) {
               words.lost?.();
-              finished(check.found);
+              finished(check.found(added));
               return true;
             }
             // Not known whether it is there: ask once instead of sending.
@@ -396,7 +434,10 @@ export function changeBoard<D = never>() {
           before = list && new Set(list.map((item) => item.id));
         }
         await send();
-        if (mine !== era) return true;
+        if (mine !== era) {
+          ended();
+          return true;
+        }
         finished();
         return true;
       } catch (e) {
@@ -406,14 +447,15 @@ export function changeBoard<D = never>() {
         let text = held ? e.message : namedProblem(e, words.failed);
         if (unsure && check) {
           const list = mine === era ? await check.read().catch(() => null) : null;
-          if (mine === era && newInList(list, before)) {
+          const added = mine === era ? newInList(list, before) : 0;
+          if (added) {
             words.lost?.();
-            finished(check.found);
+            finished(check.found(added));
             return true;
           }
           if (mine === era) doubts.set(failedKey, { content: check.content, before, asked: false });
           const absent = list !== null && (before !== null || !list.some((item) => item.content === check.content));
-          text = absent ? check.missing : check.unread;
+          text = absent ? check.missing : list ? check.present : check.unread;
         } else if (unsure) {
           text = `${words.unsure}.${unreachable ? ` ${UNREACHABLE}` : ''}`;
         }
@@ -431,6 +473,7 @@ export function changeBoard<D = never>() {
         // After a sign-out nothing older is kept, except that this change did
         // not happen because nobody is signed in, and its words.
         if (mine !== era) {
+          ended();
           if (!show && e instanceof GatewayProblem && e.status === 401) {
             keep();
             set({ ...now, failed: { ...now.failed, [failedKey]: text } });

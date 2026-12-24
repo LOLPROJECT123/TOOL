@@ -36,8 +36,10 @@ globalThis.document = {
   createElement: () => ({ setAttribute() {}, style: {} }),
   body: { prepend() {} },
 };
+const reloads = [];
 globalThis.window = {
-  location: { hash: '', origin: 'http://page', pathname: '/', search: '' },
+  // What is stored at the moment of a reload is what the fresh page finds.
+  location: { hash: '', origin: 'http://page', pathname: '/', search: '', reload: () => reloads.push(localStorage.getItem('harness-owner-session')) },
   addEventListener: (name, listener) => (listeners[name] = listener),
   fetch: async (url) => new Response(JSON.stringify({ token: 'new-session' }), { status: String(url).includes('pair') ? 200 : status }),
 };
@@ -69,4 +71,6 @@ test('a new pairing empties the page', async () => {
   await window.fetch('/api/x');
   assert.equal(emptied, before + 1);
   assert.equal(pairings, 1);
+  // This page had used a token: it starts afresh, with the new one stored.
+  assert.deepEqual(reloads, ['new-session']);
 });
