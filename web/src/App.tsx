@@ -20,6 +20,7 @@ import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
+import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
 import { DesktopMeter } from './components/DesktopMeter';
 import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
 import { TracePanel } from './components/TracePanel';
@@ -427,19 +428,15 @@ export default function App() {
     if (found.problem) return { error: UNAVAILABLE_MESSAGE };
     // A choice from the picker is checked again, even if the chat lists it too.
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
-    const res = await fetch('/api/model-picker/use', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
+    const answer = await askToUse({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id, hosted: want.hosted });
+    if ('unconfirmed' in answer) return { error: MODEL_NOT_CONFIRMED };
+    if ('why' in answer) {
       if (shown()) setRefused(modelKey(want));
-      const why = data.error || UNAVAILABLE_MESSAGE;
+      const why = answer.why || UNAVAILABLE_MESSAGE;
       return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
     }
     if (shown()) setRefused(null);
-    const picked = data as PickedModel;
+    const picked = answer.picked;
     return {
       model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: picked.endpoint ?? undefined },
     };
