@@ -4,10 +4,11 @@ import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { changeBoard, getJson, onSignOut, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { changeBoard, getJson, onPaired, onSignOut, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
   TEMPLATES,
+  SIGNED_OUT_COPY,
   UNSAVED_WARNING_COPY,
   USER_LOCAL_ATTRIBUTION,
   addArtifactToSession,
@@ -25,6 +26,7 @@ import {
   getSessionArtifacts,
   isArtifactDraftDirty,
   isComposerDraftDirty,
+  isSignedOut,
   kindLabel,
   markArtifactExported,
   restoreVersion,
@@ -64,19 +66,6 @@ export default function ArtifactsScreen() {
   // The artifact whose chat the open form is waiting for.
   const chatForRef = useRef('');
   useEffect(() => () => chats.leaveScreen(), []);
-  // A sign-out empties the documents and drafts; the screen follows.
-  useEffect(
-    () =>
-      onSignOut(() => {
-        setArtifacts(getSessionArtifacts());
-        setComposer(EMPTY_COMPOSER);
-        setComposerOpen(false);
-        setActiveId(null);
-        setEditText('');
-        setEditNote('');
-      }),
-    [],
-  );
 
   const [composerOpen, setComposerOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
@@ -109,6 +98,23 @@ export default function ArtifactsScreen() {
   const [diffVersion, setDiffVersion] = useState<number | null>(null);
   const [confirmRestoreVersion, setConfirmRestoreVersion] = useState<number | null>(null);
   const [copyState, setCopyState] = useState<CopyState>('idle');
+
+  const [signedOutNow, setSignedOutNow] = useState(isSignedOut);
+  useEffect(() => onSignOut(() => setSignedOutNow(true)), []);
+  // A new pairing empties the documents and drafts; the screen follows.
+  useEffect(
+    () =>
+      onPaired(() => {
+        setSignedOutNow(false);
+        setArtifacts(getSessionArtifacts());
+        setComposer(EMPTY_COMPOSER);
+        setComposerOpen(false);
+        setActiveId(null);
+        setEditText('');
+        setEditNote('');
+      }),
+    [],
+  );
 
   const activeArtifact = useMemo(
     () => artifacts.find((a) => a.id === activeId) ?? null,
@@ -375,6 +381,11 @@ export default function ArtifactsScreen() {
           while a sheet, which has its own, is over the page. */}
       {chatStatus(composerOpen || activeArtifact ? '' : statusText(changes))}
       {!composerOpen && !activeArtifact && chatNotes}
+      {signedOutNow && (
+        <p className="m-problem" role="alert">
+          {SIGNED_OUT_COPY}
+        </p>
+      )}
 
       {tab === 'explore' ? (
         <>

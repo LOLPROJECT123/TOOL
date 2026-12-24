@@ -13,7 +13,7 @@
 // This wrapper patches window.fetch so every existing fetch('/api/...')
 // call site sends the session token without changes.
 
-import { signedOut } from './mobile/shell/reach'
+import { paired, signedOut } from './mobile/shell/reach'
 
 const STORAGE_KEY = 'harness-owner-session'
 const LEGACY_KEY = 'harness-auth-token'
@@ -70,7 +70,7 @@ async function pair(code: string): Promise<string | null> {
     const data = await res.json()
     if (typeof data?.token === 'string' && data.token) {
       // Whatever the page still holds may be another owner's.
-      signedOut()
+      paired()
       localStorage.setItem(STORAGE_KEY, data.token)
       hideBanner()
       return data.token

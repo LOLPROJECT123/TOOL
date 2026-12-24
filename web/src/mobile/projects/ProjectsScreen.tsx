@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { changeBoard, getJson, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { afterDismiss, changeBoard, getJson, messageOf, openKept, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
   aggregateProjects,
@@ -167,9 +167,9 @@ export default function ProjectsScreen() {
   const openNewSheet = () => {
     createGenRef.current += 1;
     // Words from a request that failed unseen come back.
-    const kept = newTitle ? undefined : newChats.draft('new');
-    fromKeptRef.current = kept !== undefined;
-    if (kept !== undefined) setNewTitle(kept);
+    const { words, fromKept } = openKept(newChats, 'new', newTitle);
+    fromKeptRef.current = fromKept;
+    setNewTitle(words);
     setCreateProblem(null);
     setShowNew(true);
   };
@@ -239,7 +239,10 @@ export default function ProjectsScreen() {
   const failures = Object.entries(changes.failed).map(([key, message]) => (
     <p key={key} className="m-problem">
       <span role="alert">{message}</span>{' '}
-      <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => newChats.dismiss(key)}>
+      <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => {
+        newChats.dismiss(key);
+        setNewTitle((now) => afterDismiss(now, key));
+      }}>
         Dismiss
       </button>
     </p>

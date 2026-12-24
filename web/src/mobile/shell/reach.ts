@@ -119,8 +119,8 @@ export interface ChangeWords {
   same?: string;
   /**
    * For a change that makes something: said when the answer was lost, so it
-   * may have been made. Its words are then not kept, and `lost` closes the
-   * form, so one more tap does not make it twice.
+   * may have been made. `lost` then closes the form, so one more tap does not
+   * make it twice; its words are kept like after any failure.
    */
   unsure?: string;
   lost?: () => void;
@@ -162,6 +162,37 @@ export function onSignOut(clear: () => void): () => void {
 export function signedOut() {
   for (const clear of boards) clear();
 }
+
+const pairings = new Set<() => void>();
+
+/** Calls `clear` on every new pairing, but not on a mere sign-out. */
+export function onPaired(clear: () => void): () => void {
+  pairings.add(clear);
+  return () => {
+    pairings.delete(clear);
+  };
+}
+
+/** A new pairing: the page may now be another owner's. */
+export function paired() {
+  signedOut();
+  for (const clear of pairings) clear();
+}
+
+/**
+ * The words for a "new" form as it opens. `typed` is what the form still holds:
+ * it stays, and `fromKept` says whether it is the words of a failed request.
+ */
+export function openKept(board: { draft(key: string): string | undefined }, key: string, typed: string) {
+  // Asked also when `typed` is filled: what this form makes then forgets them.
+  const kept = board.draft(key);
+  const words = typed || (kept ?? '');
+  return { words, fromKept: kept !== undefined && words.trim() === kept };
+}
+
+/** Dismissing a failure also empties the form that still holds its words. */
+export const afterDismiss = (typed: string, failureKey: string) =>
+  typed.trim() !== '' && failureKey.endsWith(`#${typed.trim()}`) ? '' : typed;
 
 const without = <V>(all: Readonly<Record<string, V>>, key: string): Record<string, V> => {
   const rest = { ...all };
@@ -287,7 +318,8 @@ export function changeBoard<D = never>() {
         const text = unsure
           ? `${words.unsure}.${unreachable ? ` ${UNREACHABLE}` : ''}`
           : namedProblem(e, words.failed);
-        const kept = unsure ? undefined : draft;
+        // Also after a lost answer: the words are not lost with it.
+        const kept = draft;
         // A sheet that was closed or left takes no message, also when the
         // board was emptied since. A lost answer goes to the page.
         const show = flight.left || unsure ? null : sheet?.();
@@ -306,7 +338,6 @@ export function changeBoard<D = never>() {
           }
         } else {
           gone.delete(key);
-          if (unsure) spendShown();
           keep();
           set({
             running: without(now.running, key),

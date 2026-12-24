@@ -35,6 +35,8 @@ import {
   READ_MS,
   SIGNED_OUT,
   signedOut,
+  openKept,
+  afterDismiss,
   UNREACHABLE,
   changeBoard,
   followDraft,
@@ -891,7 +893,27 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     assert.equal(b.draft('new'), undefined);
   });
 
-  it('does not offer the words again when what they make may be there', async () => {
+  it('forgets a failed title once another is made from the form that still held it', async () => {
+    const { it: b } = board();
+    const create = (same) => ({ ...words, action: 'create', same });
+    await b.run('new', create('Alpha'), fail, () => null, 'Alpha');
+    assert.deepEqual(openKept(b, 'new', 'Alpha'), { words: 'Alpha', fromKept: true });
+    await b.run('new', create('Beta'), async () => {}, undefined, 'Beta');
+    assert.deepEqual(openKept(b, 'new', ''), { words: '', fromKept: false });
+  });
+
+  it('keeps what is typed over the kept title, and empties it on Dismiss', async () => {
+    const { it: b } = board();
+    await b.run('new', { ...words, action: 'create', same: 'Alpha' }, fail, () => null, 'Alpha');
+    assert.deepEqual(openKept(b, 'new', 'Other'), { words: 'Other', fromKept: false });
+    assert.deepEqual(openKept(b, 'new', ''), { words: 'Alpha', fromKept: true });
+    b.dismiss('new#create#Alpha');
+    assert.equal(afterDismiss('Alpha ', 'new#create#Alpha'), '');
+    assert.equal(afterDismiss('Other', 'new#create#Alpha'), 'Other');
+    assert.deepEqual(openKept(b, 'new', ''), { words: '', fromKept: false });
+  });
+
+  it('closes the form of a lost answer and keeps its words for the next one', async () => {
     const lostAnswers = [
       [new GatewayProblem(0, UNREACHABLE), `Could not confirm that "A" was created. ${UNREACHABLE}`],
       [new GatewayProblem(200, 'x'), 'Could not confirm that "A" was created.'],
@@ -915,7 +937,7 @@ describe('changes that outlive their sheet (reach.ts)', () => {
         'A',
       );
       assert.deepEqual(Object.values(now().failed), [said]);
-      assert.deepEqual([closed, reads, inSheet, b.draft('new')], [1, 1, 0, undefined], said);
+      assert.deepEqual([closed, reads, inSheet, b.draft('new')], [1, 1, 0, 'A'], said);
     }
     // A plain refusal stays with the form.
     const { it: b, now } = board();

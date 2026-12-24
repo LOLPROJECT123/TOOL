@@ -43,9 +43,11 @@ globalThis.window = {
 };
 
 localStorage.setItem('harness-owner-session', 'first-session');
-const { onSignOut } = await import('./mobile/shell/reach.ts');
+const { onPaired, onSignOut } = await import('./mobile/shell/reach.ts');
 let emptied = 0;
+let pairings = 0;
 onSignOut(() => (emptied += 1));
+onPaired(() => (pairings += 1));
 await import('./authFetch.ts');
 
 test('the first 401 of a session empties the page, later ones do not', async () => {
@@ -56,6 +58,7 @@ test('the first 401 of a session empties the page, later ones do not', async () 
   assert.equal(emptied, 1);
   await window.fetch('/api/x');
   assert.equal(emptied, 1);
+  assert.equal(pairings, 0, 'a sign-out is not a new pairing');
 });
 
 test('a new pairing empties the page', async () => {
@@ -65,4 +68,5 @@ test('a new pairing empties the page', async () => {
   status = 200;
   await window.fetch('/api/x');
   assert.equal(emptied, before + 1);
+  assert.equal(pairings, 1);
 });
