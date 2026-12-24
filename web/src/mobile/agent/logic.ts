@@ -567,7 +567,8 @@ export function settleStopFailures(
       continue;
     }
     // The gateway forgets ended commands after a while.
-    const cannotTell = !job || job.state === 'unknown';
+    // Also a state this page has no name for.
+    const cannotTell = !job || !['starting', 'running', 'stopping'].includes(job.state);
     const stillRunning = cannotTell ? failure.stillRunning : job.state === 'running';
     if (cannotTell !== Boolean(failure.cannotTell) || stillRunning !== failure.stillRunning) {
       next = withFailure(next, id, { ...failure, stillRunning, cannotTell });

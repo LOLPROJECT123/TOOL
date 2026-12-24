@@ -37,9 +37,13 @@ import {
   packSays,
   failedPackMessages,
   actionFailedText,
+  newestRead,
+  sayFailedSwitch,
+  packChangeFailed,
   claim,
   packBusyKey,
 } from './logic.ts';
+import { answerLost } from '../shell/reach.ts';
 
 describe('messages of a pack on the page', () => {
   const ok = (text) => ({ text, failed: false });
@@ -58,6 +62,110 @@ describe('messages of a pack on the page', () => {
 
   it('keeps failures over a refresh', () => {
     assert.deepEqual(failedPackMessages({ a: ok('x'), b: bad('y') }), { b: bad('y') });
+  });
+});
+
+describe('a lost answer to Use or Disable', () => {
+  it('claims neither that it happened nor that it did not', () => {
+    assert.equal(packChangeFailed('docs', 'version 2', true), 'Could not confirm that docs now uses version 2');
+    assert.equal(packChangeFailed('docs', 'version 2', false), 'Could not use version 2 of docs');
+    assert.equal(packChangeFailed('docs', null, true), 'Could not confirm that docs is disabled');
+    assert.equal(packChangeFailed('docs', null, false), 'Could not disable docs');
+  });
+
+  it('takes only a proven refusal as one', () => {
+    for (const [status, lost] of [
+      [400, false], [401, false], [403, false], [404, false], [409, false], [413, false], [415, false], [422, false],
+      [null, true], [0, true], [200, true], [204, true], [301, true], [302, true], [307, true], [308, true],
+      [408, true], [429, true], [500, true], [501, true], [502, true], [503, true], [504, true],
+    ]) {
+      assert.equal(answerLost(status), lost, String(status));
+    }
+  });
+
+  // The calls of the screen, each written down.
+  const screenCalls = ({ list = async () => true, reopen = async () => {}, gone = () => false } = {}) => {
+    const log = [];
+    return {
+      log,
+      calls: {
+        here: () => !gone(),
+        readList: () => (log.push('list'), list()),
+        reopen: () => (log.push('reopen'), reopen()),
+        say: (text) => log.push(text),
+      },
+    };
+  };
+  const lostUse = { name: 'docs', version: 'version 2', status: 500, said: 'Broke (500)' };
+  const tick = () => new Promise((r) => setImmediate(r));
+
+  it('reads list and version again before it says that a change is not confirmed', async () => {
+    let listRead;
+    let detailRead;
+    const { log, calls } = screenCalls({
+      list: () => new Promise((r) => (listRead = r)),
+      reopen: () => new Promise((r) => (detailRead = r)),
+    });
+    const done = sayFailedSwitch(lostUse, calls);
+    assert.deepEqual(log, ['list']);
+    listRead(true);
+    await tick();
+    assert.deepEqual(log, ['list', 'reopen']);
+    detailRead();
+    await done;
+    assert.deepEqual(log, ['list', 'reopen', 'Could not confirm that docs now uses version 2: Broke (500)']);
+  });
+
+  it('says so when the list could not be read again either', async () => {
+    const { log, calls } = screenCalls({ list: async () => false });
+    await sayFailedSwitch({ name: 'docs', version: null, status: 0, said: "Can't reach Harness." }, calls);
+    assert.equal(log.at(-1), "Could not confirm that docs is disabled: Can't reach Harness. The list could not be read again.");
+  });
+
+  it('reads nothing again after a refusal', async () => {
+    const { log, calls } = screenCalls();
+    await sayFailedSwitch({ name: 'docs', version: null, status: 409, said: 'No.' }, calls);
+    assert.deepEqual(log, ['Could not disable docs: No.']);
+  });
+
+  it('says and reads nothing once the screen is gone', async () => {
+    for (const leftDuring of ['before', 'list', 'reopen']) {
+      let gone = leftDuring === 'before';
+      const leave = (when) => async () => {
+        if (when === leftDuring) gone = true;
+        return true;
+      };
+      const { log, calls } = screenCalls({ list: leave('list'), reopen: leave('reopen'), gone: () => gone });
+      await sayFailedSwitch(lostUse, calls);
+      assert.deepEqual(log, { before: [], list: ['list'], reopen: ['list', 'reopen'] }[leftDuring]);
+    }
+  });
+
+  it('answers a read that was overtaken with what the newer one found', async () => {
+    for (const found of [true, false]) {
+      const read = newestRead();
+      const ends = [];
+      const start = () => read(() => new Promise((r) => ends.push(r)));
+      const older = start();
+      const newer = start();
+      let first;
+      void older.then((ok) => (first = ok));
+      ends[0](!found);
+      await tick();
+      assert.equal(first, undefined);
+      ends[1](found);
+      assert.deepEqual([await older, await newer], [found, found]);
+    }
+  });
+
+  it('hands the screen reads and messages to that order', () => {
+    const screen = readFileSync(new URL('./PluginsScreen.tsx', import.meta.url), 'utf8');
+    assert.equal(screen.match(/await switchFailed\(e, name, versionId, (label|null)\);/g)?.length, 2);
+    assert.match(screen, /readList: loadSkills,/);
+    // Looked at in a browser: without it the focus falls behind the sheet.
+    assert.match(screen, /sheet\.querySelector<HTMLElement>\('\.m-sheet-head button'\)\?\.focus\(\);/);
+    assert.match(screen, /openVersionDetail\(versionId, \{ preserveNotice: true, preserveError: true \}\);/);
+    assert.match(screen, /setDetailError\(\(before\) => \(before \?/);
   });
 });
 
