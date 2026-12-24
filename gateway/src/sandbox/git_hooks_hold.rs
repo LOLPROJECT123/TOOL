@@ -1630,7 +1630,12 @@ mod tests {
                 let a = start_mode(&r, first_writes);
                 let b = start_mode(&r, second_writes);
                 let (first, second, writes) = if first_ends_first { (a, b, second_writes) } else { (b, a, first_writes) };
+                let listed = || {
+                    let names = std::fs::read_dir(&r.journal).unwrap().map(|e| e.unwrap().file_name());
+                    names.filter(|n| n.to_string_lossy().ends_with(".run")).count()
+                };
                 drop(first);
+                assert_eq!(listed(), 1, "{case}: the run that ended is still listed");
                 let (code, out) = cmd(&second, &r.ws, r"type a\b\.git\config");
                 assert_eq!(code, Some(0), "{case}: {out}");
                 cmd(&second, &r.ws, r"echo x>a\b\.git\new");

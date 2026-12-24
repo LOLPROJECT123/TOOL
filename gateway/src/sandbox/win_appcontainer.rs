@@ -21,6 +21,7 @@
 
 #![cfg(target_os = "windows")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
@@ -766,6 +767,13 @@ impl AppContainer {
         self.items_with_sid_except(root, &|_| false)
     }
 
+    /// Those of `folders` with something of this SID in or below them. Only
+    /// reads.
+    fn folders_with_sid(&self, mut folders: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+        folders.retain(|f| !self.items_with_sid(f).is_empty());
+        folders
+    }
+
     fn items_with_sid_except(&self, root: &Path, skip: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
@@ -1265,7 +1273,9 @@ impl RunScope {
 
     /// Remove the ACEs, delete the profile, then drop the journal entry.
     /// Idempotent. On error the journal entry is kept (and unlocked when
-    /// the scope is dropped) for the next start's recovery.
+    /// the scope is dropped) for the next start's recovery. The entry is
+    /// also kept when something of this run is left below a folder with a
+    /// record, so that a later recovery cleans it.
     pub fn finish(&mut self) -> Result<(), String> {
         if self.done {
             return Ok(());
@@ -1278,6 +1288,7 @@ impl RunScope {
             drop(hold);
         }
         let mut errors = Vec::new();
+        let passed_over = std::cell::RefCell::new(BTreeSet::new());
         if self.granted {
             // Remove the root entry; inheritance propagation removes the
             // copies below. Propagation was observed to skip children it
@@ -1289,7 +1300,13 @@ impl RunScope {
             // A folder that could not be given back keeps its entries, or it
             // could not be given back at the next start either.
             let recorded = self.journal_dir().ok().map(|j| super::git_hooks_hold::recorded(&j));
-            let skip = |p: &Path| recorded.as_ref().is_some_and(|r| r(p));
+            let skip = |p: &Path| {
+                let has_record = recorded.as_ref().is_some_and(|r| r(p));
+                if has_record {
+                    passed_over.borrow_mut().insert(p.to_path_buf());
+                }
+                has_record
+            };
             for dir in &dirs {
                 let fast = self.container.revoke_dir(dir);
                 if fast.is_err() || !self.container.items_with_sid_except(dir, &skip).is_empty() {
@@ -1308,9 +1325,15 @@ impl RunScope {
         if !errors.is_empty() {
             return Err(errors.join(" "));
         }
-        // Removed while still locked, so no other process can see the entry
-        // in an unlocked state before it is gone.
-        let _ = std::fs::remove_file(&self.journal_entry);
+        let left = self.container.folders_with_sid(passed_over.into_inner());
+        if left.is_empty() {
+            // Removed while still locked, so no other process can see the
+            // entry in an unlocked state before it is gone.
+            let _ = std::fs::remove_file(&self.journal_entry);
+        } else {
+            tracing::info!(run = %self.container.name, folders = %folder_list(&left), "Sandbox: these folders still have a record; cleanup below them is done later");
+            passed_over_entries().insert(self.journal_entry.clone(), left);
+        }
         self.journal_lock = None;
         self.done = true;
         Ok(())
@@ -1382,16 +1405,30 @@ pub(super) fn run_is_live(journal_dir: &Path, name: &str) -> bool {
     }
 }
 
+/// Journal entries this process has kept because something of the run is left
+/// below folders with a record. An entry is tried again here only once one of
+/// its folders no longer has one, and otherwise at the next start.
+static PASSED_OVER: std::sync::Mutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn passed_over_entries() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+    PASSED_OVER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn folder_list(folders: &BTreeSet<PathBuf>) -> String {
+    folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
 /// Finish cleanup for runs whose gateway process is gone (crash, kill,
-/// power loss). Only journal entries named `harnessd.run.<32 hex>.run` with
+/// power loss), and for runs whose entry was kept. Only journal entries named `harnessd.run.<32 hex>.run` with
 /// the expected header are considered, and only when no live process holds
 /// the entry's lock: a run of another gateway that is still running is left
 /// alone. For each stale run, every ACE for that exact SID is removed from
 /// the recorded folder and everything below it (not relying on the root
 /// still having one), the result is verified, the profile is deleted, and
 /// only then the entry is removed. If anything is left, the entry stays for
-/// the next attempt. Anything else in the journal folder, other ACEs, and
-/// other profiles are left alone.
+/// the next attempt. A folder with a record is passed over, and the entry
+/// stays until everything it names is cleaned or gone. Anything else in the
+/// journal folder, other ACEs, and other profiles are left alone.
 ///
 /// Returns one line per entry looked at, for the log.
 pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
@@ -1437,6 +1474,10 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
             .chain(lines.filter(|l| !l.is_empty()))
             .map(PathBuf::from)
             .collect();
+        // (Not held over the walk, which takes the permissions lock.)
+        if passed_over_entries().get(&path).is_some_and(|folders| folders.iter().all(|p| recorded(p))) {
+            continue;
+        }
         let container = match AppContainer::derive(name) {
             Ok(c) => c,
             Err(e) => {
@@ -1444,9 +1485,17 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
                 continue;
             }
         };
+        let passed_over = std::cell::RefCell::new(BTreeSet::new());
+        let skip = |p: &Path| {
+            let has_record = recorded(p);
+            if has_record {
+                passed_over.borrow_mut().insert(p.to_path_buf());
+            }
+            has_record
+        };
         let mut removed: Result<usize, String> = Ok(0);
         for d in &dirs {
-            match (container.remove_from_tree_except(d, &recorded), &mut removed) {
+            match (container.remove_from_tree_except(d, &skip), &mut removed) {
                 (Ok(n), Ok(total)) => *total += n,
                 (Err(e), Ok(_)) => removed = Err(e),
                 (Err(e), Err(prev)) => prev.push_str(&format!(" {}", e)),
@@ -1454,7 +1503,18 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
             }
         }
         let deleted = delete_profile(name);
+        let left = container.folders_with_sid(passed_over.into_inner());
+        passed_over_entries().remove(&path);
         match (&removed, deleted) {
+            (Ok(n), true) if !left.is_empty() => {
+                log.push(format!(
+                    "{}: entry kept, {} still has a record and is cleaned below later ({} item(s) changed)",
+                    name,
+                    folder_list(&left),
+                    n
+                ));
+                passed_over_entries().insert(path.clone(), left);
+            }
             (Ok(n), true) => {
                 let _ = std::fs::remove_file(&path);
                 log.push(format!("{}: cleaned up ({} item(s) changed)", name, n));
@@ -2441,6 +2501,184 @@ mod tests {
         let log = recover_stale_runs(&journal);
         assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", p))), "{:?}", log);
         assert!(!entry.exists() && !profile_exists(&p));
+    }
+
+    /// The number a record of `dir` has in its name.
+    fn record_number(dir: &Path) -> String {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FILE_ID_INFO: i32 = 18;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(h: Handle, class: i32, info: *mut c_void, len: u32) -> Bool;
+        }
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).unwrap();
+        let mut id = [0u64; 3];
+        let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FILE_ID_INFO, id.as_mut_ptr().cast(), 24) };
+        assert!(ok != 0, "no file number for {}", dir.display());
+        format!("{:016x}-{:016x}{:016x}", id[0], id[2], id[1])
+    }
+
+    /// A record of `dir` that stays until it is deleted: it says it is of
+    /// another version, so it is left as it is.
+    fn add_record(journal: &Path, dir: &Path) -> PathBuf {
+        let record = journal.join(format!("git-{}.held", record_number(dir)));
+        std::fs::write(&record, r#"{"version":2}"#).unwrap();
+        record
+    }
+
+    /// A granted run over `f.ws` whose `sub` folder has its own permissions,
+    /// with the run's entry in them, and a record.
+    fn run_with_recorded_folder(f: &Fixture) -> (RunScope, String, PathBuf) {
+        let journal = journal_of(&f.ws);
+        let name = new_run_name();
+        let mut scope = RunScope::begin(&journal, &name, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let sid = scope.container().sid_string();
+        let sub = f.ws.join("sub");
+        set_dacl_raw(&sub, &format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;OW)(A;OICI;FA;;;WD)", sid));
+        let record = add_record(&journal, &sub);
+        (scope, name, record)
+    }
+
+    fn entry_of(ws: &Path, name: &str) -> PathBuf {
+        journal_of(ws).join(format!("{}.run", name))
+    }
+
+    fn lines_of<'a>(log: &'a [String], name: &str) -> Vec<&'a String> {
+        log.iter().filter(|l| l.starts_with(&format!("{}:", name))).collect()
+    }
+
+    #[test]
+    fn a_folder_with_a_record_keeps_the_run_listed_until_it_can_be_cleaned() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (mut scope, name, record) = run_with_recorded_folder(&f);
+        let sub = f.ws.join("sub");
+        // Only what is below the recorded folder carries the run's entry.
+        strip_sid_from_item_only(&sub, &scope.container().sid_string());
+        scope.finish().unwrap();
+        drop(scope);
+        let c = AppContainer::derive(&name).unwrap();
+        assert!(entry_of(&f.ws, &name).exists(), "the run is no longer listed");
+        assert!(!run_is_live(&journal, &name));
+        assert!(!c.is_granted_on(&f.ws) && !c.is_granted_on(&sub), "setup: the folders themselves have no entry");
+        assert!(c.is_granted_on(&sub.join("deeper").join("note.txt")), "setup: nothing is left below");
+        let log = recover_stale_runs(&journal);
+        assert!(lines_of(&log, &name).is_empty(), "tried while the record is there: {:?}", log);
+
+        std::fs::remove_file(record).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+        assert!(c.items_with_sid(&f.ws).is_empty(), "left: {:?}", c.items_with_sid(&f.ws));
+        assert!(!entry_of(&f.ws, &name).exists());
+        // Cleaning leaves the folder's own permissions as they were.
+        let sddl = dacl_sddl(&sub).unwrap();
+        let flags = &sddl[..sddl.find('(').unwrap()];
+        assert!(flags.starts_with("D:P"), "inherits again: {}", sddl);
+        assert_eq!(sddl.matches('(').count(), 2, "{}", sddl);
+        assert!(sddl.contains(";;;OW)") && sddl.contains(";;;WD)"), "{}", sddl);
+    }
+
+    #[test]
+    fn recovery_passes_over_a_recorded_folder_once_and_returns_to_it() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (scope, name, record) = run_with_recorded_folder(&f);
+        scope.simulate_crash();
+        let c = AppContainer::derive(&name).unwrap();
+        let sub = f.ws.join("sub");
+
+        let log = recover_stale_runs(&journal);
+        let lines = lines_of(&log, &name);
+        assert!(lines.len() == 1 && lines[0].contains("entry kept") && lines[0].contains(&sub.display().to_string()), "{:?}", log);
+        assert!(entry_of(&f.ws, &name).exists(), "the run is no longer listed");
+        assert!(!c.is_granted_on(&f.ws) && c.is_granted_on(&sub));
+
+        // Another run left behind is still cleaned up, and new runs work.
+        let other = lifecycle_fixture();
+        let other_name = new_run_name();
+        let mut left = RunScope::begin(&journal, &other_name, &other.ws).unwrap();
+        left.grant(true).unwrap();
+        left.simulate_crash();
+        let log = recover_stale_runs(&journal);
+        assert!(lines_of(&log, &name).is_empty(), "tried again: {:?}", log);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", other_name))), "{:?}", log);
+        let new_name = new_run_name();
+        let mut new = RunScope::begin(&journal, &new_name, &other.ws).unwrap();
+        new.grant(true).unwrap();
+        new.finish().unwrap();
+        assert!(!journal.join(format!("{}.run", new_name)).exists());
+        assert!(entry_of(&f.ws, &name).exists() && c.is_granted_on(&sub));
+
+        std::fs::remove_file(record).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+        assert!(c.items_with_sid(&f.ws).is_empty() && !entry_of(&f.ws, &name).exists());
+    }
+
+    #[test]
+    fn a_recorded_folder_that_is_gone_no_longer_keeps_the_run_listed() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (scope, name, record) = run_with_recorded_folder(&f);
+        scope.simulate_crash();
+        recover_stale_runs(&journal);
+        assert!(entry_of(&f.ws, &name).exists(), "setup: the run is not listed");
+
+        std::fs::remove_dir_all(f.ws.join("sub")).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+        assert!(!entry_of(&f.ws, &name).exists());
+        std::fs::remove_file(record).unwrap();
+    }
+
+    #[test]
+    fn only_the_run_with_a_recorded_folder_stays_listed() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let other = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (mut with, name, record) = run_with_recorded_folder(&f);
+        let other_name = new_run_name();
+        let mut without = RunScope::begin(&journal, &other_name, &other.ws).unwrap();
+        without.grant(true).unwrap();
+        with.finish().unwrap();
+        without.finish().unwrap();
+        assert!(entry_of(&f.ws, &name).exists(), "the run with the record is no longer listed");
+        assert!(!journal.join(format!("{}.run", other_name)).exists(), "the other run is still listed");
+
+        std::fs::remove_file(record).unwrap();
+        recover_stale_runs(&journal);
+        assert!(!entry_of(&f.ws, &name).exists());
+    }
+
+    #[test]
+    fn a_recorded_folder_with_nothing_of_the_run_left_does_not_keep_it() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        // `sub` inherits, so cleaning the workspace cleans it too.
+        std::fs::create_dir_all(&journal).unwrap();
+        let record = add_record(&journal, &f.ws.join("sub"));
+        for crashed in [false, true] {
+            let name = new_run_name();
+            let mut scope = RunScope::begin(&journal, &name, &f.ws).unwrap();
+            scope.grant(true).unwrap();
+            if crashed {
+                scope.simulate_crash();
+                let log = recover_stale_runs(&journal);
+                assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+            } else {
+                scope.finish().unwrap();
+            }
+            assert!(!entry_of(&f.ws, &name).exists(), "still listed (crashed: {})", crashed);
+        }
+        std::fs::remove_file(record).unwrap();
     }
 
     fn stuck_file(ws: &Path) -> PathBuf {

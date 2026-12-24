@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { Icon } from '../../mobile/shell/icons';
 import { ICONS } from '../../mobile/shell/iconPaths';
@@ -27,9 +27,14 @@ import {
   ringPercent,
   UNKNOWN_NOT_CONNECTED,
   unconfirmedText,
+  CHAT_UNCONFIRMED_UNKNOWN,
   validateBalanceInput,
   balanceFailure,
   settleBalanceWrite,
+  mayMoveFocus,
+  balanceWarning,
+  popoverBoxes,
+  popoverFit,
   type BalanceFailure,
 } from './format';
 import type {
@@ -123,14 +128,18 @@ function MoneyCard({
           </span>
         </div>
       )}
-      {unconfirmed && (
-        <div className="um-money-sub">
-          <span>Unconfirmed</span>
-          <span className="um-row-right">
-            <span className="um-mono">{unconfirmed}</span>
-            <KindBadge kind={period.unconfirmed?.kind ?? 'unknown'} />
-          </span>
-        </div>
+      {unconfirmed === CHAT_UNCONFIRMED_UNKNOWN ? (
+        <p className="um-meta">{unconfirmed}</p>
+      ) : (
+        unconfirmed && (
+          <div className="um-money-sub">
+            <span>Unconfirmed</span>
+            <span className="um-row-right">
+              <span className="um-mono">{unconfirmed}</span>
+              <KindBadge kind={period.unconfirmed?.kind ?? 'unknown'} />
+            </span>
+          </div>
+        )
       )}
       {Array.isArray(period.providers) && period.providers.length > 0 && (
         <ul className="um-breakdown">
@@ -191,14 +200,29 @@ function BalanceEditor({
   const shouldRestoreFocusRef = useRef(false);
   const saveBtnRef = useRef<HTMLButtonElement>(null);
   const retryFocusRef = useRef(false);
+  // Whether there was a press or a key since the last save or clear began.
+  const actedRef = useRef(false);
 
   // The button was disabled while busy and lost the focus: put it back once
   // it can take it again.
   useEffect(() => {
     if (busy || !retryFocusRef.current) return;
     retryFocusRef.current = false;
-    (confirmingClear ? confirmClearBtnRef : saveBtnRef).current?.focus();
+    const button = (confirmingClear ? confirmClearBtnRef : saveBtnRef).current;
+    if (mayMoveFocus<Element>(document.activeElement, document.body, button, actedRef.current)) button?.focus();
   }, [busy, confirmingClear]);
+
+  useEffect(() => {
+    const act = () => {
+      actedRef.current = true;
+    };
+    document.addEventListener('pointerdown', act, true);
+    document.addEventListener('keydown', act, true);
+    return () => {
+      document.removeEventListener('pointerdown', act, true);
+      document.removeEventListener('keydown', act, true);
+    };
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -214,7 +238,11 @@ function BalanceEditor({
       amountInputRef.current?.focus();
     } else if (shouldRestoreFocusRef.current) {
       shouldRestoreFocusRef.current = false;
-      openerBtnRef.current?.focus();
+      // The button that was pressed is gone with the form, so only an idle
+      // page takes the focus back.
+      if (mayMoveFocus<Element>(document.activeElement, document.body, null, actedRef.current)) {
+        openerBtnRef.current?.focus();
+      }
     }
   }, [editing, confirmingClear]);
 
@@ -241,6 +269,7 @@ function BalanceEditor({
   const handleClear = () => write('clear', () => clearBalance(provider));
 
   const write = async (action: 'save' | 'clear', run: () => Promise<void>) => {
+    actedRef.current = false;
     setBusy(true);
     setFormError(null);
     await settleBalanceWrite(
@@ -436,6 +465,7 @@ function BalanceRow({
   const entryCurrency = balanceCurrency(entry, ledgerCurrency);
   const main = balanceDisplayValue(entry);
   const enteredAmount = entry.entered && isKnown(entry.entered.amount) ? entry.entered.amount.value : undefined;
+  const { warning, note } = balanceWarning(entry);
 
   return (
     <div className="um-row-card">
@@ -467,12 +497,12 @@ function BalanceRow({
       {!isKnown(entry.remaining) && !isKnown(entry.reported) && !entry.entered && (
         <p className="um-meta">Unknown — add your balance to track what is left.</p>
       )}
-      {entry.used_more_than_entered && (
+      {warning && (
         <p className="um-warn-note" role="status">
-          Recorded spend is higher than the balance you entered.
+          {warning}
         </p>
       )}
-      {entry.note && <p className="um-meta">{entry.note}</p>}
+      {note && <p className="um-meta">{note}</p>}
       <MetaLine value={main} />
       <BalanceEditor
         provider={entry.provider}
@@ -913,6 +943,40 @@ export function UsageMeterDetails(props: UsageMeterDetailsProps) {
   useEffect(() => {
     onCloseRef.current = onClose;
   });
+
+  // The popover hangs above the strip and may be no taller than the room there.
+  useLayoutEffect(() => {
+    if (mode !== 'popover') return;
+    const popover = popoverRef.current;
+    const anchor = popover?.parentElement;
+    if (!popover || !anchor) return;
+    const root = popover.closest('.m-root');
+    let written = '';
+    const fit = () => {
+      const page = root?.getBoundingClientRect() ?? { top: 0, height: window.innerHeight };
+      const next = popoverFit(anchor.getBoundingClientRect().top, page);
+      // Written only when it changes, so that nothing here can set itself off.
+      const text = `${next.maxHeight}|${next.bottom}`;
+      if (text === written) return;
+      written = text;
+      popover.style.maxHeight = next.maxHeight;
+      popover.style.bottom = next.bottom;
+    };
+    fit();
+    // The phone layout takes its new height a moment after the window does, and
+    // what is in it moves the strip, so its boxes are watched.
+    const resized = new ResizeObserver(fit);
+    for (const box of popoverBoxes(popover)) resized.observe(box);
+    window.addEventListener('resize', fit);
+    window.visualViewport?.addEventListener('resize', fit);
+    window.visualViewport?.addEventListener('scroll', fit);
+    return () => {
+      resized.disconnect();
+      window.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('scroll', fit);
+    };
+  }, [mode]);
 
   useEffect(() => {
     if (mode !== 'popover') return;

@@ -127,6 +127,10 @@ object files adds seconds too; `git gc` packs them (if the repository is
 yours, in a normal terminal; if a command made it, look at its settings and
 hooks first, or remove it).
 
+If cleaning up after a command cannot finish below a git folder that TOOL still
+has a record of, it finishes there before a later command or at TOOL's next
+start.
+
 If TOOL reports that its record of a folder was damaged, run the command again
 when no other sandboxed command is running. If it reports that another copy of
 TOOL keeps a folder read-only and none is running, open the folder's
