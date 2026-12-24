@@ -524,6 +524,11 @@ fn the_time_grows_with_the_length() {
         join(&[&header, "\n", &line, "\n"]),
         join(&["Bearer ", &line, " "]),
         "words and, more: words = here. ".to_string(),
+        // Long rows of dashes, alone and before what starts a block.
+        "-".to_string(),
+        "-----BEGIN".to_string(),
+        "ghp_x-----BEGIN".to_string(),
+        join(&[&header, &line, &join(&["-----END ", "PRIVATE KEY", "----------"])]),
     ];
     let mut texts: Vec<String> = pieces.iter().map(|p| p.repeat(1_000_000 / p.len())).collect();
     // Many different values, each to be looked for again.
@@ -740,6 +745,34 @@ fn a_random_key_block_is_followed_through_escapes() {
             let then = join(&[&open, between, "and then words"]);
             same(&clean(&then), &join(&[MARK, between, "and then words"]), &format!("{name} {round}, then words"));
         }
+    }
+}
+
+#[test]
+fn a_key_block_that_follows_another_without_a_line_break_is_recognised() {
+    let begin = join(&["-----BEGIN ", "PRIVATE KEY", "-----"]);
+    let end = join(&["-----END ", "PRIVATE KEY", "-----"]);
+    let mut seed: u64 = 17;
+    let mut block = || join(&[&begin, "\n", &random(&mut seed, BASE64, 64), "\n", &end]);
+    let (one, two, three) = (block(), block(), block());
+    same(&clean(&join(&[&one, &two])), &join(&[MARK, MARK]), "two blocks");
+    same(&clean(&join(&[&one, &two, &three, "\n"])), &join(&[MARK, MARK, MARK, "\n"]), "three blocks");
+    for (n, token) in samples().into_iter().take(8).enumerate() {
+        let gone = clean(&join(&[&token, &one]));
+        same(&gone, &join(&[MARK, MARK]), &format!("token {n} before a block"));
+        same(&clean(&gone), &gone, &format!("token {n}, second run"));
+    }
+}
+
+#[test]
+fn a_short_key_cut_up_by_escapes_goes_between_its_two_lines() {
+    let begin = join(&["-----BEGIN ", "PRIVATE KEY", "-----"]);
+    let end = join(&["-----END ", "PRIVATE KEY", "-----"]);
+    // One piece long enough to tell, the rest cut short.
+    let key = join(&["MC4CAQAwBQYDK2VwBCIEI", "\\/", "Ab3dE\\/fG7hI\\u002bjK9lM\\/nO1pQ\\/rS5tU\\/vW"]);
+    for between in ["\\n", "\n"] {
+        let text = join(&["\"", &begin, between, &key, between, &end, "\""]);
+        same(&clean(&text), &join(&["\"", MARK, "\""]), &format!("break of {} bytes", between.len()));
     }
 }
 

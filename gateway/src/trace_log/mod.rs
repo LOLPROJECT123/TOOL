@@ -140,6 +140,10 @@ pub fn clean_model(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     // A query or fragment only means something in an address.
     if s.contains('/') {
+        // A login can hold "?" or "#"; the cut would keep its first part.
+        if s.split_once(['?', '#']).is_some_and(|(_, rest)| rest.contains('@')) {
+            return None;
+        }
         s = s.split(['?', '#']).next().unwrap_or("");
     }
     let s = s.trim_end_matches(['/', '\\']);
@@ -160,6 +164,10 @@ pub fn clean_model(raw: &str) -> Option<String> {
         if first.contains(['.', ':']) || first.eq_ignore_ascii_case("localhost") {
             s = rest;
         }
+    }
+    // What stands before an "@" in an address can be a login.
+    if (raw.contains("://") || raw.trim_start().starts_with("//")) && s.contains('@') {
+        return None;
     }
     if is_ip(s) {
         return None;

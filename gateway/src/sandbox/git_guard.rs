@@ -59,8 +59,20 @@ pub fn check_write(as_written: &str, resolved: &Path) -> Result<(), String> {
 /// name: the count is read from the handle that is then written, and so is
 /// what `hidden_values` compares with.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
+    write_edit(path, bytes, super::hidden_values::must_read(bytes), &[])
+}
+
+/// Whether `text` holds a placeholder for a hidden value.
+pub fn holds_placeholder(text: &str) -> bool {
+    super::hidden_values::must_read(text.as_bytes())
+}
+
+/// `write_file` for an edit. `typed_mark` says whether the text typed for it
+/// holds a placeholder, and `carried` where `bytes` holds hidden text copied
+/// from the old file.
+pub fn write_edit(path: &Path, bytes: &[u8], typed_mark: bool, carried: &[(usize, usize)]) -> Result<(), NotWritten> {
     let mut file = std::fs::OpenOptions::new()
-        .read(super::hidden_values::must_read(bytes))
+        .read(typed_mark)
         .write(true)
         .create(true)
         .truncate(false)
@@ -70,8 +82,8 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
     if !matches!(link_count(&file), Ok(0 | 1)) {
         return Err(NotWritten::Linked);
     }
-    if !super::hidden_values::may_replace(&mut file, bytes).map_err(NotWritten::Io)? {
-        return Err(NotWritten::HiddenValue);
+    if let Some(refused) = super::hidden_values::may_replace(&mut file, bytes, typed_mark, carried).map_err(NotWritten::Io)? {
+        return Err(refused);
     }
     file.set_len(0).and_then(|_| file.write_all(bytes)).map_err(NotWritten::Io)
 }
@@ -81,6 +93,7 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
 pub enum NotWritten {
     Linked,
     HiddenValue,
+    WouldShow,
     Io(io::Error),
 }
 
@@ -89,6 +102,7 @@ impl std::fmt::Display for NotWritten {
         match self {
             NotWritten::Linked => f.write_str(LINKED_REFUSAL),
             NotWritten::HiddenValue => f.write_str(super::hidden_values::REFUSAL),
+            NotWritten::WouldShow => f.write_str(super::hidden_values::WOULD_SHOW),
             NotWritten::Io(e) => e.fmt(f),
         }
     }

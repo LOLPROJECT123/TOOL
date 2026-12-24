@@ -489,7 +489,10 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
         Ok(s) => s,
         Err(err) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
-    let n = src.matches(e.old_string.as_str()).count();
+    let (n, updated, carried) = crate::egress::replace_visible(&src, &e.old_string, &e.new_string, e.replace_all);
+    if n == 0 && git_guard::holds_placeholder(&e.old_string) {
+        return effect_err("error", "old_string holds a placeholder. Use only the text beside it.".into());
+    }
     if n == 0 {
         return effect_err("error", "old_string was not found in the file; nothing was changed.".into());
     }
@@ -499,12 +502,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
         );
     }
-    let updated = if e.replace_all {
-        src.replace(e.old_string.as_str(), &e.new_string)
-    } else {
-        src.replacen(e.old_string.as_str(), &e.new_string, 1)
-    };
-    match git_guard::write_file(&target, updated.as_bytes()) {
+    match git_guard::write_edit(&target, updated.as_bytes(), git_guard::holds_placeholder(&e.new_string), &carried) {
         Ok(()) => (
             "executed".into(),
             Some(0),
@@ -545,6 +543,7 @@ fn file_search_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -
     let max = s.max_matches.unwrap_or(50).min(500) as usize;
     match crate::worktrees::fast_search_no_links(&root, &s.query, s.case_sensitive, max) {
         Ok(mut res) => {
+            crate::egress::mark_matches(&root, &mut res);
             redact_search_result(&mut res);
             let out = serde_json::to_string(&res).unwrap_or_default();
             (

@@ -15,7 +15,7 @@
 //!
 //! These are gateway HTTP search channels. They are **not** MCP servers; nothing here speaks MCP.
 
-use crate::egress::redact_secrets_and_pii;
+use crate::egress::{as_shown, redact_secrets_and_pii, SECRET_MARK};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -326,7 +326,7 @@ fn search_workspace_blocking(
     let mut files = Vec::new();
     collect_workspace_files(&root_canon, workspace, &mut files, 500);
 
-    let mut scored: Vec<(usize, String, usize, String)> = Vec::new();
+    let mut scored: Vec<(usize, String, usize)> = Vec::new();
     for file in files {
         let Ok(content) = std::fs::read_to_string(&file) else {
             continue;
@@ -340,9 +340,7 @@ fn search_workspace_blocking(
             let lower = line.to_ascii_lowercase();
             let hits_count = terms.iter().filter(|t| lower.contains(t.as_str())).count();
             if hits_count > 0 {
-                let (clean, _) = redact_secrets_and_pii(line.trim());
-                let snippet: String = clean.chars().take(200).collect();
-                scored.push((hits_count, rel.clone(), idx + 1, snippet));
+                scored.push((hits_count, rel.clone(), idx + 1));
             }
         }
     }
@@ -354,15 +352,18 @@ fn search_workspace_blocking(
     });
     scored.truncate(max_results);
 
+    // Snippets come from the whole file as shown, for the files that are cited.
+    let mut shown: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     scored
         .into_iter()
         .enumerate()
-        .map(|(i, (score, source, line_number, snippet))| CitedSearchHit {
-            citation_id: format!("[{}]", i + 1),
-            source,
-            line_number,
-            snippet,
-            score,
+        .map(|(i, (score, source, line_number))| {
+            let lines = shown.entry(source.clone()).or_insert_with(|| {
+                let text = std::fs::read_to_string(workspace.join(&source)).unwrap_or_default();
+                as_shown(&text).lines().map(str::to_string).collect()
+            });
+            let snippet = lines.get(line_number - 1).map_or(SECRET_MARK, |l| l.trim()).chars().take(200).collect();
+            CitedSearchHit { citation_id: format!("[{}]", i + 1), source, line_number, snippet, score }
         })
         .collect()
 }
@@ -547,6 +548,24 @@ mod tests {
         ] {
             assert!(validated_search_url(bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn walk_cites_lines_as_the_whole_file_shows_them() {
+        let ws = tempdir().unwrap();
+        // Made-up: a key block and a token, put together while the test runs.
+        let body = "Qz7mK2pX".repeat(7);
+        let token = ["gh", "p_", &"a1B2".repeat(9)].concat();
+        let text = format!(
+            "needle first\r\n{}\r\n{body}needle\r\n{body}\r\n{}\r\ntoken {token} needle\r\n",
+            ["-----BEGIN ", "PRIVATE KEY", "-----"].concat(),
+            ["-----END ", "PRIVATE KEY", "-----"].concat(),
+        );
+        std::fs::write(ws.path().join("notes.md"), text).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50);
+        let shown: Vec<(usize, &str)> = hits.iter().map(|h| (h.line_number, h.snippet.as_str())).collect();
+        let wanted = vec![(1, "needle first"), (3, SECRET_MARK), (6, "token [REDACTED_SECRET] needle")];
+        assert!(shown == wanted, "{} hits, or one is not the shown line", shown.len());
     }
 
     #[test]
