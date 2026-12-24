@@ -132,7 +132,8 @@ and unmounted when the owner leaves it.
 ### Tabs
 
 - **Home** (`web/src/mobile/home/`): Chat, queue / send-now, `/btw` side
-  questions, model picker, and the `Local Only` privacy chip.
+  questions, model picker, the `Local Only` privacy chip, and the composer
+  usage meter (`web/src/components/usage-meter/`).
 - **Agent** (`web/src/mobile/agent/`, tab `agent`): View active and recent
   agents, owner-only steps, and stop background commands. Starting agents from
   the phone is not available yet.
@@ -151,6 +152,12 @@ and unmounted when the owner leaves it.
 - **Artifacts** (`web/src/mobile/artifacts/`, tile `artifacts`): In-memory
   Markdown doc and deck editor with export (no titles or text stored in
   `localStorage`).
+- **Code** (`web/src/mobile/code/`, tile `code`): Git worktrees, paginated
+  diffs, OpenSpec changes, PR feedback, and checkpoints.
+- **Scheduled** (`web/src/mobile/scheduled/`, tile `scheduled`): Write down,
+  pause, edit, and view run history for scheduled tasks. TOOL cannot run tasks
+  automatically yet (`"TOOL can't run tasks yet. You can write them down here,
+  but nothing starts by itself."`).
 - **Plugins** (`web/src/mobile/plugins/`, tile `plugins`): Review,
   approve/reject, activate/disable plugins and skill packs, lockfile check,
   LoRA adapters, and agent descriptions.
@@ -199,17 +206,17 @@ time while offline cannot load.
 - A real image generation model (the Images tab makes local geometric patterns
   only).
 - Separate multi-workspace projects.
-- Scheduled tasks UI/runner (task execution is not built yet).
+- Automatic scheduled task execution (the Scheduled tile lets you write down
+  and manage tasks, but nothing runs by itself yet).
 - Phone mic upload for the Voice screen.
-- Code / worktrees mobile screen.
-- Composer metrics meter UI (the owner-only gateway API is on `main`, see
-  [usage-meter.md](usage-meter.md) and [provider-balances.md](provider-balances.md)).
+- Wiring the new composer usage meter (`web/src/components/usage-meter/`) into
+  the full desktop layout (`web/src/App.tsx`); it is mounted in the phone
+  layout composer (`web/src/mobile/home/Composer.tsx`).
 - Wiring for the Desktop Parity Hub (`web/src/components/desktop-parity/`),
-  accessibility/i18n helpers (`web/src/i18n/`,
-  [accessibility-i18n.md](accessibility-i18n.md)), and onboarding components
-  (`web/src/components/onboarding/`), which are on `main` pending integration
-  into `App.tsx`.
-- Text-selection Quote + Side Question toolbar.
+  Quote + Side Question (`web/src/components/quote-side/`), accessibility/i18n
+  helpers (`web/src/i18n/`, [accessibility-i18n.md](accessibility-i18n.md)),
+  and onboarding components (`web/src/components/onboarding/`), which are on
+  `main` pending integration into `App.tsx`.
 - Native iOS/Android widgets, shortcuts, share sheet, and push notifications
   (contracts only in [../mobile-shell/README.md](../mobile-shell/README.md);
   there is no Xcode iOS target in the repository).
