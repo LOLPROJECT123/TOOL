@@ -648,6 +648,7 @@ fn a_changed_submodule_entry_is_not_applied() {
 /// Only what is needed comes into the repository, as one pack of the run's.
 #[test]
 fn the_repository_gets_only_what_is_needed() {
+    UNPACK_BELOW_TEST.set(Some(0));
     let run = Run::new();
     let new = run.commit("b.txt");
     let unused = run.command_with(&["hash-object", "-w", "--stdin"], b"unused\n");
@@ -676,8 +677,233 @@ fn the_repository_gets_only_what_is_needed() {
     assert_eq!(packs, ["pack-tool-run-1.idx", "pack-tool-run-1.pack"]);
 }
 
+/// The names of the repository's pack files, and how many loose objects it has.
+fn stored(run: &Run) -> (Vec<String>, usize) {
+    let objects = run.git_dir.join("objects");
+    let files = |folder: &Path| -> Vec<String> {
+        std::fs::read_dir(folder).into_iter().flatten().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    };
+    let mut packs: Vec<String> = files(&objects.join("pack")).into_iter().filter(|n| n.ends_with(".pack")).collect();
+    packs.sort();
+    let loose = files(&objects).iter().filter(|n| n.len() == 2).map(|n| files(&objects.join(n)).len()).sum();
+    (packs, loose)
+}
+
+#[test]
+fn below_a_hundred_objects_come_in_loose_and_from_a_hundred_on_as_a_pack() {
+    // A commit of `files` new files is that many objects, its tree and itself.
+    for (files, packed) in [(97, false), (98, true)] {
+        let run = Run::new();
+        for n in 0..files {
+            std::fs::write(run.ws.join(format!("n{n}.txt")), format!("{n}\n")).unwrap();
+        }
+        run.command(&["add", "."]);
+        run.command(&["commit", "-qm", "many"]);
+        let new = run.command(&["rev-parse", "HEAD"]);
+        let (packs, loose) = stored(&run);
+        assert!(packs.is_empty(), "{packs:?}");
+        let out = run.take();
+        assert_eq!(run.id("main"), new, "{out:?}");
+        let after = stored(&run);
+        let expected = match packed {
+            false => (Vec::new(), loose + 99),
+            true => (vec!["pack-tool-run-1.pack".to_string()], loose),
+        };
+        assert_eq!(after, expected, "{files} files: {out:?}");
+        // The command left loose objects only, so this check of a whole pack
+        // is the one made before the loose ones are written.
+        if !packed {
+            let calls = CALLS.with_borrow(Clone::clone);
+            let checked = calls.iter().position(|c| c == "index-pack");
+            let written = calls.iter().rposition(|c| c == "unpack-objects");
+            assert!(checked.is_some() && checked < written, "{calls:?}");
+            // git is handed the setting that flushes loose objects to disk.
+            let args = UNPACK_ARGS.with_borrow(Clone::clone);
+            assert!(args.windows(3).any(|w| w == ["-c", "core.fsync=loose-object", "unpack-objects"]), "{args:?}");
+        }
+        run.usable();
+    }
+}
+
+#[test]
+fn objects_git_cannot_write_take_nothing_over_and_keep_the_run() {
+    for (below, switched) in [(UNPACK_BELOW, false), (UNPACK_BELOW, true), (0, false)] {
+        UNPACK_BELOW_TEST.set(Some(below));
+        let run = Run::new();
+        let old = run.id("main");
+        if switched {
+            run.command(&["switch", "-qc", "topic"]);
+        }
+        let new = run.commit("b.txt");
+        // A file where git needs a folder, for each folder of loose objects
+        // that is not there yet, or a folder where the pack's file goes.
+        let objects = run.git_dir.join("objects");
+        let mut blocked = Vec::new();
+        let pack = objects.join("pack").join("pack-tool-run-1.pack");
+        if below == 0 {
+            std::fs::create_dir_all(&pack).unwrap();
+        } else {
+            blocked.extend((0..256).map(|n| objects.join(format!("{n:02x}"))).filter(|p| !p.exists()));
+        }
+        for file in &blocked {
+            std::fs::write(file, "").unwrap();
+        }
+        let out = run.take();
+        for file in &blocked {
+            std::fs::remove_file(file).unwrap();
+        }
+        if below == 0 {
+            std::fs::remove_dir(&pack).unwrap();
+        }
+        let line = if switched { NOT_WRITTEN } else { NOT_WRITTEN_COMMIT };
+        assert_eq!(out.nothing_taken.as_deref(), Some(line), "{below} {switched}: {out:?}");
+        assert!(out.folder_kept.is_some() && out.kept.is_empty() && out.moved.is_empty(), "{out:?}");
+        assert_eq!(run.id("main"), old, "{out:?}");
+        assert!(!host_git(&["cat-file", "-e", &new], &run.ws, &[]).status.success(), "{out:?}");
+        // A second look at the same folder holds the commit.
+        let again = recover(&run.private.run_dir, &run.git_dir);
+        let held = if switched { "refs/tool-kept/run-1/heads/topic" } else { "refs/tool-kept/run-1/heads/main" };
+        assert_eq!(run.id(held), new, "{again:?}");
+        assert_eq!(run.id("main"), old, "{again:?}");
+        run.owner(&["fsck"]);
+        run.usable();
+    }
+}
+
+#[test]
+fn a_small_pack_of_few_objects_comes_in_loose() {
+    assert!(goes_loose(99, 32 << 20));
+    assert!(!goes_loose(99, (32 << 20) + 1));
+    assert!(!goes_loose(100, 32 << 20));
+}
+
+#[test]
+fn a_few_very_large_objects_come_in_as_a_pack() {
+    let run = Run::new();
+    // Bytes that do not get smaller when they are packed.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut bytes = Vec::with_capacity(33 << 20);
+    while bytes.len() < 33 << 20 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    std::fs::write(run.ws.join("large.bin"), bytes).unwrap();
+    run.command(&["add", "large.bin"]);
+    run.command(&["commit", "-qm", "large"]);
+    let new = run.command(&["rev-parse", "HEAD"]);
+    let (_, loose) = stored(&run);
+    let out = run.take();
+    assert_eq!(run.id("main"), new, "{out:?}");
+    assert_eq!(stored(&run), (vec!["pack-tool-run-1.pack".to_string()], loose), "{out:?}");
+    run.usable();
+}
+
+#[test]
+fn a_set_git_refuses_leaves_no_object_in_the_repository() {
+    // With 98 more files the set is over a hundred objects.
+    for more in [0, 98] {
+        let run = Run::new();
+        let old = run.id("main");
+        // A submodule name that git's checks do not accept.
+        std::fs::write(run.ws.join(".gitmodules"), "[submodule \"..\"]\n\tpath = a\n\turl = ./a\n").unwrap();
+        for n in 0..more {
+            std::fs::write(run.ws.join(format!("n{n}.txt")), format!("{n}\n")).unwrap();
+        }
+        run.command(&["add", "."]);
+        run.command(&["commit", "-qm", "modules"]);
+        let before = stored(&run);
+        let out = run.take();
+        assert_eq!(out.nothing_taken.as_deref(), Some(CHECK_REFUSED), "{more}: {out:?}");
+        assert_eq!(stored(&run), before, "{more}: {out:?}");
+        assert_eq!(run.id("main"), old, "{more}: {out:?}");
+        run.usable();
+    }
+}
+
+#[test]
+fn a_check_that_could_not_run_is_not_said_to_have_failed() {
+    for why in ["git could not be started: a failure of this test", "git index-pack did not end in time"] {
+        let run = Run::new();
+        let old = run.id("main");
+        run.commit("b.txt");
+        let before = stored(&run);
+        CHECK_ENDS.set(Some(why.to_string()));
+        let out = run.take();
+        assert!(CHECK_ENDS.with_borrow(Option::is_none), "{out:?}");
+        assert_eq!(out.nothing_taken.as_deref(), Some(NOT_WRITTEN), "{why}: {out:?}");
+        assert_eq!(stored(&run), before, "{why}: {out:?}");
+        assert_eq!(run.id("main"), old, "{why}: {out:?}");
+        run.usable();
+    }
+}
+
+#[test]
+fn an_object_missing_after_the_unpack_takes_nothing_over() {
+    let run = Run::new();
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    let object = run.git_dir.join("objects").join(&new[..2]).join(&new[2..]);
+    let gone = object.clone();
+    AFTER_UNPACK.set(Some(Box::new(move || {
+        let mut permissions = std::fs::metadata(&gone).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&gone, permissions).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+    })));
+    let out = run.take();
+    assert!(AFTER_UNPACK.with_borrow(Option::is_none), "{out:?}");
+    assert!(!object.exists(), "{out:?}");
+    assert_eq!(out.nothing_taken.as_deref(), Some(NOT_WRITTEN_COMMIT), "{out:?}");
+    assert!(out.folder_kept.is_some() && out.kept.is_empty() && out.moved.is_empty(), "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+    run.usable();
+}
+
+#[test]
+fn a_tree_git_cannot_write_leaves_the_run_held() {
+    let run = Run::new();
+    let old = run.id("main");
+    run.commit("b.txt");
+    FAILING.set(vec![("write-tree".to_string(), false)]);
+    let out = run.take();
+    assert!(FAILING.with_borrow(Vec::is_empty), "{out:?}");
+    assert_eq!(out.index_left, Some(Why::IndexNotKept), "{out:?}");
+    assert_eq!(whys(&out), [("heads/main".to_string(), Why::IndexNotKept), ("HEAD".to_string(), Why::IndexNotKept)]);
+    assert!(out.folder_kept.is_some(), "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+    assert_eq!(run.owner(&["diff", "--cached", "--name-only"]), "", "{out:?}");
+    run.usable();
+}
+
+/// Small take-overs leave the owner's git nothing to repack. On Linux only: a
+/// hundred take-overs took about eleven minutes on a Windows computer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hundred_small_take_overs_add_no_pack_for_the_owners_upkeep_to_repack() {
+    let mut run = Run::new();
+    let seen = Seen { settings: Settings::Include, objects: run.git_dir.join("objects"), hooks: run.git_dir.join("hooks") };
+    for n in 1..=100 {
+        if n > 1 {
+            run.private = snapshot(&run.root, &format!("run-{n}"), &run.ws, &run.git_dir, &seen).unwrap();
+        }
+        let new = run.commit(&format!("f{n}.txt"));
+        let out = run.take();
+        assert_eq!(run.id("main"), new, "{n}: {out:?}");
+    }
+    let before = stored(&run);
+    assert!(before.0.is_empty(), "{:?}", before.0);
+    // In the foreground, so that what it does is done when it returns.
+    run.owner(&["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false", "maintenance", "run", "--auto"]);
+    assert_eq!(stored(&run), before, "the upkeep packed something");
+    run.usable();
+}
+
 #[test]
 fn recovery_removes_the_runs_unfinished_pack_only() {
+    UNPACK_BELOW_TEST.set(Some(0));
     for own in [true, false] {
         let run = Run::new();
         run.commit("b.txt");

@@ -41,6 +41,36 @@ const GIT_LIMIT: Duration = Duration::from_secs(120);
 const RECEIVE_LIMIT: Duration = Duration::from_secs(600);
 /// Most bytes of packs fed to git over all rounds.
 const MAX_FED: u64 = 4 << 30;
+/// Fewer objects than this come into the repository loose, from this many on
+/// as one pack: git's own fetch does the same below its unpack limit. A pack
+/// for every take-over would soon have the owner's git repack.
+const UNPACK_BELOW: u32 = 100;
+/// Largest pack that comes in loose. A few very large objects come in as a
+/// pack: loose, each would lie there on its own until the owner's git packed it.
+const UNPACK_MAX_BYTES: u64 = 32 << 20;
+/// The lines for objects that did not come into the repository. The first is
+/// for a pack that git's check did not pass, and advises nothing.
+const CHECK_REFUSED: &str = "git's check of the command's objects did not pass, so they were not brought into this repository";
+/// After a check that passed, where the working folder shows what the command
+/// committed.
+const NOT_WRITTEN_COMMIT: &str = "the command's objects were not brought into this repository. The files are as the command left them: commit them in a normal terminal, or run the command again";
+const NOT_WRITTEN: &str = "the command's objects were not brought into this repository: run the command again";
+
+/// Why the objects of the pack did not come in.
+enum NotIn {
+    /// git's check of the pack ran and did not pass.
+    Refused,
+    /// The pack was not checked: the check, or what comes before it, could not
+    /// be made.
+    Unchecked(String),
+    /// The check passed, and the objects could not be written.
+    Unwritten(String),
+}
+
+/// What is said of a git call that ran and ended with a failure.
+fn git_failed(verb: &str) -> String {
+    format!("git {verb} failed")
+}
 /// Most bytes of the run's index file.
 const MAX_INDEX: u64 = 256 << 20;
 /// Most bytes read from one git call.
@@ -248,6 +278,8 @@ thread_local! {
     /// Every git subcommand that was run.
     static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static GIT_VERSION: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// In place of `UNPACK_BELOW`, for the tests that are about the pack.
+    static UNPACK_BELOW_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static LINKS_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static UNLOCK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// HEAD's log shows nothing of a call that was just made.
@@ -258,6 +290,12 @@ thread_local! {
     static LIMITS: std::cell::Cell<Option<Limits>> = const { std::cell::Cell::new(None) };
     static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_SWITCH: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Done once, between the unpack and the look for each object.
+    static AFTER_UNPACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// The arguments git was handed to unpack with.
+    static UNPACK_ARGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What the check of the pack ends with, in place of what git says.
+    static CHECK_ENDS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Calls that fail, each once: what names the call, and whether it is made
     /// all the same before the failure is reported.
     static FAILING: std::cell::RefCell<Vec<(String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -274,6 +312,37 @@ fn test_failure(args: &[&str], input: &[u8]) -> Option<bool> {
         let at = all.iter().position(|(needle, _)| args.contains(&needle.as_str()) || fed(needle))?;
         Some(all.remove(at).1)
     })
+}
+
+fn unpack_below() -> u32 {
+    #[cfg(test)]
+    if let Some(below) = UNPACK_BELOW_TEST.get() {
+        return below;
+    }
+    UNPACK_BELOW
+}
+
+/// How many objects the pack `file` holds, as its header says.
+fn objects_in_pack(file: &mut std::fs::File) -> Result<u32, String> {
+    let mut header = [0; 12];
+    let read = file.read_exact(&mut header).map_err(|e| e.to_string());
+    read.map_err(|e| format!("the pack of the command's objects could not be read: {e}"))?;
+    let [b'P', b'A', b'C', b'K', _, _, _, _, a, b, c, d] = header else {
+        return Err("the pack of the command's objects is not one".into());
+    };
+    Ok(u32::from_be_bytes([a, b, c, d]))
+}
+
+/// Whether a pack of this many objects and bytes comes in loose.
+fn goes_loose(objects: u32, bytes: u64) -> bool {
+    objects < unpack_below() && bytes <= UNPACK_MAX_BYTES
+}
+
+/// The open file, to be read from its start again.
+fn rewound(file: &std::fs::File) -> Result<std::fs::File, String> {
+    let mut again = file.try_clone().map_err(|e| e.to_string())?;
+    again.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    Ok(again)
 }
 
 /// The line for a staging area that stays because it could not be held.
@@ -1240,9 +1309,10 @@ impl<'a> Taking<'a> {
         Ok(found)
     }
 
-    /// Bring into the repository one pack of exactly what is needed: of what
-    /// the tips reach and what only the command's staging area names, the
-    /// objects the repository does not have.
+    /// Bring into the repository exactly what is needed: of what the tips reach
+    /// and what only the command's staging area names, the objects the
+    /// repository does not have. They are put into one pack first, which comes
+    /// in loose or as it is by its number of objects and its size.
     fn bring_in(&mut self, left: &Left, listed: String, incoming: &mut Objects) -> Result<(), Stop> {
         let mut owner = self.objects(&[])?;
         let mut names = String::new();
@@ -1269,14 +1339,97 @@ impl<'a> Taking<'a> {
         let env: Vec<(&str, &Path)> = env.iter().map(|(k, v)| (*k, v.as_path())).collect();
         let pack = self.work.join("final.pack");
         self.pack_up(&env, names.as_bytes(), &pack)?;
+        self.put_objects(&pack, &names).map_err(|why| {
+            let (line, why) = match why {
+                // git's own words are in the log already.
+                NotIn::Refused => (CHECK_REFUSED, git_failed("index-pack")),
+                NotIn::Unchecked(why) => (NOT_WRITTEN, why),
+                NotIn::Unwritten(why) => (self.not_written(left), why),
+            };
+            tracing::warn!(why, "A take-over's objects did not come into the repository");
+            Stop::Nothing(line.into())
+        })
+    }
+
+    /// The objects of the pack into the repository. The file is opened once:
+    /// what is counted, checked and written is read through that one handle.
+    fn put_objects(&self, pack: &Path, names: &str) -> Result<(), NotIn> {
+        let mut file = open_plain(pack).map_err(NotIn::Unchecked)?;
+        let size = file.metadata().map_err(|e| NotIn::Unchecked(e.to_string()))?.len();
+        let count = objects_in_pack(&mut file).map_err(NotIn::Unchecked)?;
+        // All of it is checked before the first object is written there.
+        self.check_pack(rewound(&file).map_err(NotIn::Unchecked)?)?;
+        let again = rewound(&file).map_err(NotIn::Unwritten)?;
+        let written = if goes_loose(count, size) { self.write_loose(again, names) } else { self.write_pack(again) };
+        written.map_err(NotIn::Unwritten)
+    }
+
+    /// git's check of the whole pack, as `write_pack` has it, in TOOL's own
+    /// folder. For objects that arrive loose this is the only check of
+    /// `.gitmodules` and `.gitattributes` content that is made before they are
+    /// in the repository (`unpack-objects` ends its own after writing): it
+    /// stays.
+    fn check_pack(&self, pack: std::fs::File) -> Result<(), NotIn> {
+        let folder = self.work.join("checked");
+        std::fs::create_dir_all(folder.join("pack")).map_err(|e| NotIn::Unchecked(e.to_string()))?;
+        let into = folder.join("pack").join("pack-checked.pack").to_string_lossy().into_owned();
+        let objects = self.git_dir.join("objects");
+        let env = [("GIT_OBJECT_DIRECTORY", folder.as_path()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects.as_path())];
+        let done = self.git_streamed(&env, &["index-pack", "--strict", "--stdin", &into], pack, None);
+        #[cfg(test)]
+        let done = match CHECK_ENDS.take() {
+            Some(why) => Err(why),
+            None => done,
+        };
+        done.map_err(|why| if why == git_failed("index-pack") { NotIn::Refused } else { NotIn::Unchecked(why) })
+    }
+
+    /// The pack's objects as loose objects of the repository, flushed to disk
+    /// as a pack is, and each of `names` asked for afterwards. git writes what
+    /// an object names before the object, so a write that stops leaves nothing
+    /// that lacks a part; what nothing points at is git's own to prune.
+    fn write_loose(&self, pack: std::fs::File, names: &str) -> Result<(), String> {
+        let args = ["-c", "core.fsync=loose-object", "unpack-objects", "--strict", "-q"];
+        self.git_streamed(&[], &args, pack, None)?;
+        #[cfg(test)]
+        if let Some(meanwhile) = AFTER_UNPACK.take() {
+            meanwhile();
+        }
+        let mut owner = self.objects(&[])?;
+        for line in names.lines() {
+            if owner.info(line.split(' ').next().unwrap_or_default())?.is_none() {
+                return Err("an object is not there after it was written".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The pack as one of the repository's.
+    fn write_pack(&self, pack: std::fs::File) -> Result<(), String> {
         let into = self.pack_file();
         std::fs::create_dir_all(into.parent().unwrap_or(self.git_dir)).map_err(|e| e.to_string())?;
         let into = into.to_string_lossy().into_owned();
-        if let Err(why) = self.git_streamed(&[], &["index-pack", "--strict", "--stdin", &into], open_plain(&pack)?, None) {
+        let done = self.git_streamed(&[], &["index-pack", "--strict", "--stdin", &into], pack, None);
+        if done.is_err() {
             self.remove_unfinished_pack();
-            return Err(why.into());
         }
-        Ok(())
+        done
+    }
+
+    /// What the owner is told when the objects did not come in. A commit
+    /// in a terminal is named only when the working folder shows the command's
+    /// work on the branch it would go to.
+    fn not_written(&self, left: &Left) -> &'static str {
+        let here = target(&self.record.head);
+        let committable = self.mode == Mode::Apply
+            && left.head == self.record.head
+            && left.stashes.is_empty()
+            && left.changed.iter().all(|name| here == Some(name.as_str()));
+        if committable {
+            NOT_WRITTEN_COMMIT
+        } else {
+            NOT_WRITTEN
+        }
     }
 
     /// Count the new commits without a signature, from their headers.
@@ -2152,6 +2305,10 @@ impl<'a> Taking<'a> {
             .env("GIT_COMMITTER_EMAIL", "tool@localhost")
             .envs(env.iter().copied())
             .args(args);
+        #[cfg(test)]
+        if verb(args) == "unpack-objects" {
+            UNPACK_ARGS.set(command.get_args().map(|a| a.to_string_lossy().into_owned()).collect());
+        }
         Ok(command)
     }
 
@@ -2307,7 +2464,7 @@ fn finish(
         // git repeats file content in some errors, so its text goes to the
         // log only.
         tracing::warn!(verb, error = %String::from_utf8_lossy(&err).trim(), "git failed");
-        return Err(format!("git {verb} failed"));
+        return Err(git_failed(verb));
     }
     if out.len() as u64 > most {
         return Err(format!("git {verb} answered more than is read"));
