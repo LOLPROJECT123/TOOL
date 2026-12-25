@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { ProviderBalances } from './provider-balances/ProviderBalances';
 
 // Owner-only settings for #71: utility model slots, price rows and the
 // Pareto model suggestion. Agent tokens get 403 from all of these routes.
@@ -326,6 +327,7 @@ export const SpendSettingsPanel: React.FC = () => {
 
       {!error && <DecisionCalibration />}
       {!error && <AccountNotes />}
+      {!error && <ProviderBalances />}
 
       <div style={{ marginTop: 14 }}>
         <div style={{ fontWeight: 600 }}>Model suggestion</div>
