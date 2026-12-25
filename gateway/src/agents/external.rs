@@ -153,7 +153,7 @@ pub(crate) fn probe_options(home: PathBuf) -> RunOptions {
 /// Run `argv` the way the probe does. Raw output (tests check it for leaks).
 pub(crate) async fn run_probe_raw(data_dir: &Path, argv: &[&str]) -> Result<LaunchOutput, String> {
     let home = agent_home_dir(data_dir, PROBE_HOME_SESSION)
-        .map_err(|e| format!("Not run: could not prepare the probe's home folder ({}).", e))?;
+        .map_err(|e| crate::sandbox::whole_line_or(e, |e| format!("Not run: could not prepare the probe's home folder ({}).", e)))?;
     let ws = data_dir.join(PROBE_WORKSPACE_DIR);
     std::fs::create_dir_all(&ws).map_err(|e| format!("Not run: could not prepare the probe folder ({}).", e))?;
     let tier = active_sandbox_tier();

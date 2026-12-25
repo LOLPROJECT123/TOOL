@@ -57,6 +57,8 @@ mod git_look;
 mod git_trees;
 #[cfg_attr(windows, allow(dead_code))]
 mod git_map;
+#[cfg(test)]
+mod share_paths_tests;
 #[cfg_attr(windows, allow(dead_code))]
 mod git_rules;
 #[cfg(target_os = "windows")]
@@ -855,7 +857,7 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
 
     // The workspace itself must not have been replaced by a link (see
     // `pin_dir`); file tools would otherwise read and write its target.
-    pin_dir(workspace_dir).map_err(|e| format!("Workspace {}", e))?;
+    pin_dir(workspace_dir).map_err(|e| whole_line_or(e, |e| format!("Workspace {}", e)))?;
     let ws_canon = std::fs::canonicalize(workspace_dir)
         .map_err(|e| format!("Failed to canonicalize workspace: {}", e))?;
 
@@ -933,12 +935,51 @@ fn is_unc_like(p: &str) -> bool {
     b.len() >= 4 && sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3])
 }
 
+/// `p` without the verbatim prefix, for a drive letter or a network share.
+/// Any other form stays as it is: without its prefix it would be relative.
 fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        p.to_path_buf()
+    let Some(rest) = s.strip_prefix(r"\\?\") else { return p.to_path_buf() };
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match rest.as_bytes() {
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Whether the text of `path` names a place on a network share, as Windows
+/// reads it. Looks at nothing.
+fn names_a_share(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', r"\");
+    let Some(rest) = text.strip_prefix(r"\\") else { return false };
+    match rest.strip_prefix(r"?\").or_else(|| rest.strip_prefix(r".\")) {
+        Some(device) => device.get(..4).is_some_and(|unc| unc.eq_ignore_ascii_case(r"UNC\")),
+        None => true,
+    }
+}
+
+/// What is said of a project folder, named `shown`, that is on a network share.
+fn share_sentence(shown: &Path) -> String {
+    format!(
+        "Not run: this project is in a network share or WSL folder (`{}`). Sandboxed commands work only in a folder on this computer's own disks: copy or clone the project to a local folder and open that.",
+        shown.display()
+    )
+}
+
+/// The same for a folder that resolves to `canon`, when that is on a share.
+fn share_refusal(canon: &Path) -> Option<String> {
+    names_a_share(canon).then(|| share_sentence(canon))
+}
+
+/// A refusal that is a whole line already stays as it is; any other reason is
+/// worded by `wrap`.
+pub(crate) fn whole_line_or(why: impl std::fmt::Display, wrap: impl FnOnce(String) -> String) -> String {
+    let why = why.to_string();
+    match why.starts_with("Not run: ") {
+        true => why,
+        false => wrap(why),
     }
 }
 
@@ -1388,6 +1429,16 @@ static AGENT_HOME_ROOTS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::ne
 /// Create `<data_dir>/agent-homes` and accept folders directly inside it as
 /// `RunOptions::home`. Returns the canonical root.
 pub fn register_agent_homes_root(data_dir: &Path) -> std::io::Result<PathBuf> {
+    // Windows: home folders for sandboxed commands are made on this computer's
+    // own disks. By the text first, then by where a junction leads.
+    let shared = git_map::on_the_network(data_dir)
+        || std::fs::canonicalize(data_dir).is_ok_and(|real| cfg!(windows) && names_a_share(&strip_verbatim_prefix(&real)));
+    if shared {
+        return Err(std::io::Error::other(format!(
+            "Not run: TOOL's data folder is in a network share or WSL folder (`{}`). Sandboxed commands need it on this computer's own disks: set HARNESS_DATA_DIR to a local folder, then restart TOOL.",
+            data_dir.display().to_string().replace('/', r"\")
+        )));
+    }
     let root = data_dir.join(AGENT_HOMES_DIR);
     std::fs::create_dir_all(&root)?;
     let canon = strip_verbatim_prefix(&std::fs::canonicalize(&root)?);
@@ -1443,7 +1494,7 @@ pub(crate) fn validate_home(home: &Path) -> std::result::Result<PathBuf, String>
         Some(p) if roots.iter().any(|r| same_path(r, p)) => {}
         _ => return bad("only gateway-owned folders under the data dir's agent-homes can be a home"),
     }
-    pin_dir(home).map_err(|e| format!("Home folder {} refused: {}", home.display(), e))
+    pin_dir(home).map_err(|e| whole_line_or(e, |e| format!("Home folder {} refused: {}", home.display(), e)))
 }
 
 /// Device and file number of a folder (Windows: volume serial and file
@@ -1535,14 +1586,26 @@ static PINNED_DIRS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf,
 pub(crate) fn pin_dir(path: &Path) -> std::result::Result<PathBuf, String> {
     let given = std::path::absolute(path).map_err(|e| format!("{} is not usable: {}", path.display(), e))?;
     let refuse = |why: String| Err(format!("{} refused: {}. Nothing was run.", given.display(), why));
+    // Windows: a share, or a drive that is one, is told by its text, before
+    // the folder is looked at.
+    if git_map::on_the_network(&given) {
+        return Err(share_sentence(&given));
+    }
     let id = match dir_id(&given) {
         Ok(id) => id,
         Err(e) => return refuse(e),
     };
     let canon = match std::fs::canonicalize(&given) {
-        Ok(c) => strip_verbatim_prefix(&c),
+        Ok(c) => c,
         Err(e) => return refuse(e.to_string()),
     };
+    #[cfg(test)]
+    let canon = share_paths_tests::LEADS_TO.with(|t| t.borrow().clone()).unwrap_or(canon);
+    let canon = strip_verbatim_prefix(&canon);
+    // Windows: a junction or a mapped drive can lead to a share too.
+    if let Some(said) = share_refusal(&canon).filter(|_| cfg!(windows)) {
+        return Err(said);
+    }
     // The folder canonicalize resolved must be the one checked above (no
     // swap between the two calls).
     match dir_id(&canon) {
@@ -1619,9 +1682,9 @@ pub(crate) async fn run_isolated_opts(
     validate_run_env(&opts.env).map_err(|e| format!("Not run: {}", e))?;
     // The workspace (or agent fork) must still be the folder it was: not a
     // link put in its place by an earlier command.
-    pin_dir(workspace_dir).map_err(|e| format!("Not run: workspace {}", e))?;
+    pin_dir(workspace_dir).map_err(|e| whole_line_or(e, |e| format!("Not run: workspace {}", e)))?;
     let home = match &opts.home {
-        Some(h) => Some(validate_home(h).map_err(|e| format!("Not run: {}", e))?),
+        Some(h) => Some(validate_home(h).map_err(|e| whole_line_or(e, |e| format!("Not run: {}", e)))?),
         None => None,
     };
     let mut guard = CancelOnDrop { flag: opts.cancel.clone(), armed: true };
@@ -2273,14 +2336,19 @@ fn sandbox_search_dirs(sys_root: &str, ws: &Path) -> Vec<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn search_dirs_from(sys_root: &str, ws: &Path, path: &std::ffi::OsStr, cwd: Option<&Path>) -> Vec<PathBuf> {
-    let canon = |p: &Path| std::fs::canonicalize(p).ok().map(|c| strip_verbatim_prefix(&c));
+    let canon = |p: &Path| git_map::canonical(p).ok();
     let cwd = cwd.and_then(|c| canon(c));
     let mut dirs: Vec<PathBuf> = vec![PathBuf::from(sys_root).join("System32"), PathBuf::from(sys_root)];
     for d in std::env::split_paths(path) {
-        if !d.is_absolute() {
+        // A network entry is left out by its text, without being contacted.
+        if !d.is_absolute() || git_map::on_the_network(&d) {
             continue;
         }
         let Some(c) = canon(&d) else { continue };
+        // A junction can lead to a share.
+        if !c.is_absolute() || names_a_share(&c) {
+            continue;
+        }
         let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
         let inside_ws = c.starts_with(ws) || same(&c, ws);
         let is_cwd = cwd.as_deref().map(|w| same(&c, w)).unwrap_or(false);
@@ -2338,11 +2406,11 @@ pub(crate) fn launch_in_appcontainer_opts(
 ) -> std::result::Result<LaunchOutput, String> {
     use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
 
-    let refuse = |why: String| Err(format!("Not run: {}", why));
+    let refuse = |why: String| Err(whole_line_or(why, |why| format!("Not run: {}", why)));
     // Checked before canonicalizing (also when tests call this directly): a
     // junction put in place of the workspace would otherwise be followed and
     // its target granted to the container.
-    let ws = pin_dir(workspace_dir).map_err(|e| format!("Not run: workspace {}", e))?;
+    let ws = pin_dir(workspace_dir).map_err(|e| whole_line_or(e, |e| format!("Not run: workspace {}", e)))?;
     let write = *sandbox_mode != SandboxMode::ReadOnly;
     // Checked here as well as in `run_isolated_opts`: tests call this directly.
     if let Err(e) = validate_run_env(&opts.env) {

@@ -656,6 +656,8 @@ impl Database {
         crate::commands::own::migrate(&conn)?;
         // Saved regression cases (#67).
         crate::failure_mining::migrate(&conn)?;
+        // Strategist step sessions and step rows (#44).
+        crate::router::strategist::migrate(&conn)?;
         // Usage meter (#145): owner-entered balances and a date index.
         crate::usage_meter::store::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
@@ -1331,9 +1333,10 @@ impl Database {
 
     /// Create a pending approval with a freshly generated secret code.
     ///
-    /// This is the single place approval codes are generated. Returns the
-    /// public record (no code) and the code separately, so the caller must
-    /// make a deliberate choice to route the code to the owner channel.
+    /// Returns the public record (no code) and the code separately, so the
+    /// caller must make a deliberate choice to route the code to the owner
+    /// channel.
+    #[cfg(test)]
     pub fn create_pending_approval(
         &self,
         session_id: &str,
@@ -1345,6 +1348,7 @@ impl Database {
     }
 
     /// `create_pending_approval` with a SHA-256 action binding.
+    #[cfg(test)]
     pub fn create_pending_bound_approval(
         &self,
         session_id: &str,
@@ -1371,6 +1375,7 @@ impl Database {
         self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, Some(requested_by))
     }
 
+    /// This is the single place approval codes are generated.
     fn create_pending_inner(
         &self,
         session_id: &str,

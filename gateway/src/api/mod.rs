@@ -1,7 +1,4 @@
-use crate::agents::{
-    handle_screen_takeover, run_automation_playbook, AgentState, PlaybookRunRequest,
-    ScreenActionReq,
-};
+use crate::agents::AgentState;
 use crate::agents::sessions::{
     is_terminal_event, session_status, Attachment, CancelOutcome, Cursor, Frame, RunHub,
     RunSnapshot, RunState,
@@ -17,7 +14,7 @@ use crate::messaging::{
     channel_wizard_options, handle_inbound_message, InboundTextRequest, MessagingState,
 };
 use crate::offline::OfflineState;
-use crate::packages::{builtin_tool_packages, run_security_audit};
+use crate::packages::run_security_audit;
 use crate::policy::{evaluate_high_stakes_policy, HighStakesCheckRequest};
 use crate::providers::{generate_completion, Declined, GenerationRequest, SecretVault};
 use crate::router::{decide_route, RouteRequest};
@@ -150,7 +147,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
-        .route("/autotune", get(get_autotune_plan))
         .route("/autotune/bench", post(run_autotune_bench))
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
@@ -191,10 +187,13 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        .merge(crate::plan_usage::routes())
         // Automatic compaction (#145): owner only.
         .merge(crate::autocompact::routes())
         // Provider balances (#145): owner only, off until turned on.
         .merge(crate::balances::routes())
+        // Strategist step (#44): owner only.
+        .merge(crate::router::strategist::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -218,10 +217,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/policy/high-stakes/check", post(high_stakes_check))
         // Other computers: none can be linked yet, owner only.
         .nest("/fleet", crate::fleet::routes())
-        // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
-        .route("/agents/overview", get(agents_overview))
-        .route("/agents/playbooks/run", post(agents_run_playbook))
-        .route("/agents/screen", post(agents_screen))
         // Phase 6: Messaging Mode 2 & Group Chats
         .route("/messaging/channels", get(messaging_channels))
         .route("/messaging/inbound", post(messaging_inbound))
@@ -234,12 +229,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/offline/preflight", post(offline_preflight))
         .route("/offline/outbox", get(offline_outbox_list).post(offline_outbox_enqueue))
         .route("/offline/reconnect", post(offline_reconnect))
-        // Phase 9: Tool Packages, Platform Matrix, Security Audit
-        .route("/packages", get(packages_list))
+        // Phase 9: Security Audit
         .route("/hardening/audit", get(hardening_audit))
         // Live Pricing Catalog (400+ models), Verifier-Gated Cascade & Harness Engine (Pi/OMP/DeepSeek/MiniMax/T3Code/Orca)
         .route("/pricing/catalog", get(get_pricing_catalog))
-        .route("/catalog/v2", get(get_catalog_v2))
         .route("/pricing/sync", post(sync_pricing_catalog))
         .route("/cascade/solve", post(cascade::cascade_solve))
         .route("/harness/engine", get(get_harness_engine_status))
@@ -294,9 +287,6 @@ pub fn build_router(state: AppState) -> Router {
         // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
         .route("/inference/route-model", post(route_local_model_handler))
-        .route("/inference/spec-pairs", get(list_spec_pairs_handler))
-        .route("/inference/spec-pairs/validate", post(validate_spec_pair_handler))
-        .route("/inference/spec-pairs/metrics", post(spec_pair_metrics_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -304,7 +294,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/remote/link-check", get(link_check_handler))
         // Buzz / OpenAgents / Paperclip: Shared Usage Pool, @mention Channel Routing & Goal/Ticket Board
         .route("/workspace/members", get(list_workspace_members_handler).post(add_workspace_member_handler))
-        .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
+        .route("/workspace/bots/{id}/monthly-limit", axum::routing::put(set_bot_monthly_limit_handler))
         .route("/channels/{id}/messages", post(post_channel_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_channel_messages_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
         .route("/tickets/{id}/update", post(update_ticket_handler))
@@ -382,38 +372,6 @@ struct AutotuneBenchReq {
     endpoint: String,
     model_id: String,
     engine: String,
-}
-
-async fn get_autotune_plan(State(state): State<AppState>) -> impl IntoResponse {
-    let cached = state.discovery.read().unwrap().clone();
-    let report = if let Some(cached) = cached {
-        cached
-    } else {
-        let model_dir = state.config.data_dir.join("models");
-        let rep = discover_system(&model_dir, &state.vault.configured_providers()).await;
-        *state.discovery.write().unwrap() = Some(rep.clone());
-        rep
-    };
-
-    let primary_gpu = report.gpus.value.first();
-    let unified = report.memory.value.unified_memory
-        || primary_gpu.map(|g| g.unified).unwrap_or(false);
-    let hw = crate::detect::autotuner::HardwareFixture {
-        gpu_vendor: primary_gpu
-            .map(|g| g.vendor.to_ascii_lowercase())
-            .unwrap_or_else(|| "cpu_only".into()),
-        vram_gb: primary_gpu.map(|g| g.vram_total_gb).unwrap_or(0.0),
-        ram_gb: report.memory.value.total_gb,
-        has_nvme_ssd: !report.storage.value.disk_kind.contains("HDD"),
-        mem_bw_gbps: primary_gpu.map(|g| g.est_bandwidth_gbps).unwrap_or(60.0),
-        unified_memory: unified,
-    };
-
-    let plan = crate::detect::autotuner::autotune_for_hardware(&hw);
-    Json(serde_json::json!({
-        "hardware": hw,
-        "plan": plan,
-    }))
 }
 
 async fn run_autotune_bench(Json(req): Json<AutotuneBenchReq>) -> impl IntoResponse {
@@ -850,57 +808,6 @@ async fn truncate_small_window_handler(
         &profile.truncation,
     );
     Json(out)
-}
-
-#[derive(Debug, Deserialize)]
-struct ValidateSpecPairReq {
-    pair: crate::local_engines::spec_decoding::SpeculativeDrafterPair,
-    baseline_tokens: Option<Vec<u32>>,
-    speculative_tokens: Option<Vec<u32>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SpecMetricsReq {
-    drafted_tokens: usize,
-    accepted_tokens: usize,
-    wall_ms_baseline: f64,
-    wall_ms_spec: f64,
-}
-
-async fn spec_pair_metrics_handler(Json(req): Json<SpecMetricsReq>) -> impl IntoResponse {
-    let m = crate::local_engines::spec_decoding::compute_acceptance_metrics(
-        req.drafted_tokens,
-        req.accepted_tokens,
-        req.wall_ms_baseline,
-        req.wall_ms_spec,
-        false, // client-supplied timings are labeled "reported", never "measured"
-    );
-    Json(m)
-}
-
-async fn list_spec_pairs_handler() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "pairs": crate::local_engines::spec_decoding::curated_spec_pairs()
-    }))
-}
-
-async fn validate_spec_pair_handler(Json(req): Json<ValidateSpecPairReq>) -> impl IntoResponse {
-    if let Err(e) = crate::local_engines::spec_decoding::validate_drafter_pair(&req.pair) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
-        )
-            .into_response();
-    }
-    let greedy = match (req.baseline_tokens.as_deref(), req.speculative_tokens.as_deref()) {
-        (Some(b), Some(s)) => Some(crate::local_engines::spec_decoding::verify_greedy_equality(b, s)),
-        _ => None,
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "valid": true, "greedy_equality": greedy })),
-    )
-        .into_response()
 }
 
 /// The two routes that may load a model, without the gateway's allowlist in
@@ -2832,31 +2739,6 @@ async fn high_stakes_check(Json(req): Json<HighStakesCheckRequest>) -> impl Into
     (status, Json(res)).into_response()
 }
 
-// ---------- Phase 5 Handlers: Agents, Playbooks, Screen Takeover ----------
-
-async fn agents_overview(State(state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "roster": state.agents.roster.read().unwrap().clone(),
-        "inbox": state.agents.inbox.read().unwrap().clone()
-    }))
-}
-
-async fn agents_run_playbook(
-    State(state): State<AppState>,
-    Json(req): Json<PlaybookRunRequest>,
-) -> impl IntoResponse {
-    match run_automation_playbook(&state.db, &state.agents, &req) {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
-async fn agents_screen(Json(req): Json<ScreenActionReq>) -> impl IntoResponse {
-    Json(handle_screen_takeover(&req))
-}
-
-// ---------- Phase 6 Handlers: Messaging Mode 2 & Group Chats ----------
-
 async fn messaging_channels() -> impl IntoResponse {
     Json(channel_wizard_options())
 }
@@ -2954,11 +2836,7 @@ async fn offline_reconnect(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-// ---------- Phase 9 Handlers: Tool Packages, Platform Matrix, Security Audit ----------
-
-async fn packages_list() -> impl IntoResponse {
-    Json(builtin_tool_packages())
-}
+// ---------- Phase 9 Handlers: Security Audit ----------
 
 async fn hardening_audit(State(state): State<AppState>) -> impl IntoResponse {
     Json(run_security_audit(
@@ -2976,44 +2854,6 @@ async fn hardening_audit(State(state): State<AppState>) -> impl IntoResponse {
 struct PricingQuery {
     q: Option<String>,
     limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogV2Query {
-    include_blocked: Option<bool>,
-    quant: Option<String>,
-    kv_type: Option<String>,
-    ctx: Option<usize>,
-}
-
-async fn get_catalog_v2(
-    State(state): State<AppState>,
-    Query(q): Query<CatalogV2Query>,
-) -> impl IntoResponse {
-    let report = state.discovery.read().unwrap().clone();
-    let usable_vram = report
-        .as_ref()
-        .map(|r| r.recommendations.usable_compute_gb)
-        .unwrap_or(16.0)
-        .max(4.0);
-    let mem_bw = report
-        .as_ref()
-        .map(|r| r.recommendations.est_memory_bandwidth_gbps)
-        .unwrap_or(200.0)
-        .max(50.0);
-    let entries = crate::catalog::query_catalog_v2(
-        q.include_blocked.unwrap_or(false),
-        usable_vram,
-        mem_bw,
-        q.quant.as_deref().unwrap_or("Q4_K_M"),
-        q.kv_type.as_deref().unwrap_or("q8_0"),
-        q.ctx.unwrap_or(8192),
-    );
-    Json(serde_json::json!({
-        "usable_vram_gb": usable_vram,
-        "est_memory_bandwidth_gbps": mem_bw,
-        "entries": entries,
-    }))
 }
 
 async fn get_pricing_catalog(
@@ -3289,51 +3129,6 @@ async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoRe
     let gem_route = crate::harness_engine::route_with_quota_reserve("gemini", gem_spent, gem_cap, "local_builtin");
 
     let mut status = serde_json::json!({
-            "optimizations": {
-                "omp_hashline_edits": true,
-                "omp_quota_reserve_10pct": true,
-                "omp_in_process_fast_search": true,
-                "omp_post_edit_diagnostics": true,
-                "pi_minimal_4_tool_core": true,
-                "pi_non_destructive_session_branching": true,
-                "deepseek_byte_stable_kv_prefix": true,
-                // #64: reasoning is split out and stored, but only replayed
-                // to Claude (exact provider/model/endpoint/privacy/system
-                // match). MiniMax/MiMo/DeepSeek reasoning is not replayed.
-                "minimax_mimo_interleaved_thinking": false,
-                "t3code_four_tier_permission_modes": true,
-                "t3code_lean_worker_profile": true,
-                "t3code_orca_isolated_git_worktrees": true,
-                "t3code_orca_external_cli_control_plane": true,
-                "nanocode_gatelog_durable_replay": true,
-                "nanocode_code_mode_batched_tools": true,
-                "herdr_event_driven_lifecycle_states": true,
-                "octomind_declarative_agent_manifests": true,
-                "octobrain_optimus_project_memory": true,
-                "pikit_synchronized_code_chat_rewind": true,
-                "pi_context_kit_zero_llm_pruning": true,
-                "omh_editable_model_fallback_chains": true,
-                "omh_evidence_aware_completion_gate": true,
-                "optimus_reversible_action_and_owner_tasks": true,
-                "swarms_aop_agent_as_mcp_tools": true,
-                "superbot_teammates_memory_routines_delegation": true,
-                "openbot_shared_channels_with_task_owner": true,
-                "openbot_crash_safe_fifo_queue": true,
-                "openbot_single_call_host_state": true,
-                "openbot_hot_reload_theme_palettes": true,
-                "openbot_secret_scrubbed_team_export": true,
-                "basalt_blackwell_local_engine": true,
-                "magnitude_universal_vram_ram_ssd_engine": true,
-                "mika_state_cycle_loop_guard": true,
-                "mika_task_to_skill_promotion": true,
-                "coder_provider_circuit_breaker": true,
-                "openuu_plain_language_link_check": true,
-                "paperclip_shared_usage_pool_monthly_caps": true,
-                "openagents_buzz_channel_mention_routing": true,
-                "paperclip_goal_ticket_board_cost_tracking": true,
-                "http2_persistent_connection_pool": true,
-                "verifier_gated_cascade": true
-            },
             "stable_prefix_sha256_short": prefix_hash,
             "core_tools": crate::harness_engine::tools_schema_for_role(true),
             "coordinator_tools": crate::harness_engine::tools_schema_for_role(false),
@@ -4259,10 +4054,13 @@ async fn run_bot_turn(
     };
 
     // Spend gate (#71): one run per bot reply; the principal is the bot
-    // record's id (server-side), never a request field.
+    // record's id (server-side), never a request field. A bot that is a
+    // workspace member is also held to that member's monthly limit.
+    let month = crate::spend::month_cap::MonthCap::new(&bot.id, &bot.name);
+    let principal = crate::spend::month_cap::bot_principal(&bot.id);
     let permit = crate::spend::RunLimits::from_env()
-        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&format!("bot:{}", bot.id), l), &gen_req))
-        .map_err(|e| failed(e.to_string()))?;
+        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&principal, l).with_month_cap(month), &gen_req))
+        .map_err(|e| (e.status(), e.to_string()))?;
     let gen = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_ms).await {
         Ok(mut g) => {
             permit.settle(&mut g.metrics);
@@ -4477,8 +4275,17 @@ async fn send_bot_message_handler(
                 .ok();
             (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost, "cut_off": cut_off }))).into_response()
         }
-        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err((status, e)) => (status, Json(failed_turn(status, serde_json::json!({ "error": e })))).into_response(),
     }
+}
+
+/// What a bot route says of a turn that failed. In a turn only the spend gate
+/// answers 402 or 503, and it does so before anything is sent.
+fn failed_turn(status: StatusCode, mut said: serde_json::Value) -> serde_json::Value {
+    if matches!(status, StatusCode::PAYMENT_REQUIRED | StatusCode::SERVICE_UNAVAILABLE) {
+        said["sent"] = serde_json::json!(false);
+    }
+    said
 }
 
 #[derive(Debug, Deserialize)]
@@ -4583,7 +4390,7 @@ async fn delegate_bot_handler(
             )
                 .into_response()
         }
-        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err((status, e)) => (status, Json(failed_turn(status, serde_json::json!({ "error": e })))).into_response(),
     }
 }
 
@@ -4835,7 +4642,6 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
                 "openrouter_spent_usd": or_spent,
                 "gemini_spent_usd": gem_spent
             },
-            "active_optimizations_count": 37,
             "ts": Utc::now().to_rfc3339()
         })),
     )
@@ -4938,16 +4744,54 @@ async fn link_check_handler() -> impl IntoResponse {
 // ---------- Buzz / OpenAgents / Paperclip Handlers ----------
 
 async fn list_workspace_members_handler(State(state): State<AppState>) -> impl IntoResponse {
-    match state.collab.list_members() {
-        Ok(members) => {
-            let total_pool_budget: f64 = members.iter().map(|m| m.monthly_budget_usd).sum();
-            let total_pool_spent: f64 = members.iter().map(|m| m.spent_this_month_usd).sum();
+    match state.collab.list_members().and_then(|m| Ok((m, state.superbot.list_bots()?))) {
+        Ok((members, bots)) => {
+            // The totals are of bots only, with a limit or without: only a
+            // bot's calls are in the ledger under its name. A total is null
+            // once a figure it adds up cannot be read.
+            let mut total_pool_budget = 0.0;
+            let mut total_pool_spent = Some(0.0);
+            let mut total_pool_unconfirmed = Some(0.0);
+            let mut spend_of = |bot_id: &str| {
+                let principal = crate::spend::month_cap::bot_principal(bot_id);
+                let spent = crate::spend::month_cap::month_spent(&state.db, &principal).ok();
+                total_pool_spent = total_pool_spent.zip(spent).map(|(t, s)| t + s.used_usd);
+                total_pool_unconfirmed = total_pool_unconfirmed.zip(spent).map(|(t, s)| t + s.unconfirmed_usd);
+                spent
+            };
+            let mut rows = Vec::new();
+            for m in &members {
+                let bot = bots.iter().find(|b| b.id.eq_ignore_ascii_case(&m.handle));
+                let spent = bot.and_then(|b| spend_of(&b.id));
+                if bot.is_some() {
+                    // NaN (an unreadable limit) stays, and is sent as null.
+                    total_pool_budget += m.monthly_budget_usd;
+                }
+                let mut row = serde_json::json!(m);
+                row["bot_id"] = serde_json::json!(bot.map(|b| &b.id));
+                row["spend_tracked"] = serde_json::json!(bot.is_some());
+                row["spent_this_month_usd"] = serde_json::json!(spent.map(|s| s.used_usd));
+                row["unconfirmed_usd"] = serde_json::json!(spent.map(|s| s.unconfirmed_usd));
+                rows.push(row);
+            }
+            let mut unlimited = Vec::new();
+            for b in bots.iter().filter(|b| !members.iter().any(|m| m.handle.eq_ignore_ascii_case(&b.id))) {
+                let spent = spend_of(&b.id);
+                unlimited.push(serde_json::json!({
+                    "id": b.id,
+                    "name": b.name,
+                    "spent_this_month_usd": spent.map(|s| s.used_usd),
+                    "unconfirmed_usd": spent.map(|s| s.unconfirmed_usd),
+                }));
+            }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "total_pool_budget_usd": total_pool_budget,
                     "total_pool_spent_usd": total_pool_spent,
-                    "members": members
+                    "total_pool_unconfirmed_usd": total_pool_unconfirmed,
+                    "members": rows,
+                    "bots_without_limit": unlimited
                 })),
             )
                 .into_response()
@@ -4993,23 +4837,41 @@ async fn add_workspace_member_handler(
     }
 }
 
+const MAX_MONTHLY_LIMIT_USD: f64 = 100_000.0;
+
 #[derive(Debug, Deserialize)]
-struct RecordMemberSpendReq {
-    amount_usd: f64,
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetMonthlyLimitReq {
+    monthly_limit_usd: f64,
 }
 
-async fn record_member_spend_handler(
+/// Owner only. A lowered limit counts from the next paid call; a call that
+/// is already reserved goes on.
+pub(crate) async fn set_bot_monthly_limit_handler(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
-    Path(handle): Path<String>,
-    Json(req): Json<RecordMemberSpendReq>,
-) -> impl IntoResponse {
-    match state.collab.record_member_spend(&handle, req.amount_usd) {
-        Ok(m) => (StatusCode::OK, Json(m)).into_response(),
-        Err(e) => (
-            StatusCode::PAYMENT_REQUIRED,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+    Path(id): Path<String>,
+    body: Result<Json<SetMonthlyLimitReq>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    let refused = |status: StatusCode, error: String| (status, Json(serde_json::json!({ "error": error }))).into_response();
+    let limit = match body {
+        // Adding 0.0 turns -0.0 into 0.0.
+        Ok(Json(req)) if (0.0..=MAX_MONTHLY_LIMIT_USD).contains(&req.monthly_limit_usd) => req.monthly_limit_usd + 0.0,
+        _ => {
+            return refused(
+                StatusCode::BAD_REQUEST,
+                "Send only monthly_limit_usd, a number of dollars from 0 to 100000.".into(),
+            )
+        }
+    };
+    let bot = match state.superbot.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, format!("Bot '{}' not found", id)),
+        Err(e) => return refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    match state.collab.set_monthly_limit(&bot.id, &bot.name, limit) {
+        Ok(stored) => (StatusCode::OK, Json(serde_json::json!({ "bot_id": bot.id, "monthly_limit_usd": stored }))).into_response(),
+        Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -5086,7 +4948,6 @@ async fn post_channel_message_handler(
         {
             match execute_bot_turn(&state, bot, &req.content, req.simulate_only.unwrap_or(false)).await {
                 Ok((reply_text, _model, cost, _cut_off)) => {
-                    let _ = state.collab.record_member_spend(&bot.id, cost);
                     if let Ok(bot_msg) = state.collab.append_channel_message(
                         &channel_id,
                         &bot.id,
@@ -5099,7 +4960,7 @@ async fn post_channel_message_handler(
                 }
                 // Surface why a bot stayed silent (e.g. blocked by Local Only)
                 // instead of dropping the error.
-                Err((_, e)) => agent_errors.push(serde_json::json!({ "bot": bot.id, "error": e })),
+                Err((status, e)) => agent_errors.push(failed_turn(status, serde_json::json!({ "bot": bot.id, "error": e }))),
             }
         }
     }
@@ -5473,29 +5334,62 @@ mod security_tests {
 
     // ---------- Issue #13: approval code hardening ----------
 
-    /// Playbook runs must not hand the approval code to the caller, neither in
-    /// the run result nor in the agents inbox; the owner's approvals inbox
-    /// still has it, and the decide route's reply does not echo it.
+    /// The playbook, screen and agents overview addresses are gone. The outer
+    /// fallback stands in for the static file service, so a POST that fell
+    /// through to it would answer 405.
     #[tokio::test]
-    async fn playbook_code_only_in_owner_inbox_over_http() {
+    async fn removed_agents_addresses_answer_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path())).fallback(|| async { StatusCode::METHOD_NOT_ALLOWED });
+        for uri in ["/api/agents/overview", "/api/agents/playbooks/run", "/api/agents/screen"] {
+            for method in ["GET", "POST"] {
+                let (st, _) = send(&app, authed_json(method, uri, serde_json::json!({}))).await;
+                assert_eq!(st, StatusCode::NOT_FOUND, "{method} {uri}");
+            }
+        }
+    }
+
+    /// The one who asks must not learn the approval code: not from the answer
+    /// that asks for approval, not from asking again, and not from the reply to
+    /// the decision. Only the owner's approvals inbox carries it.
+    #[tokio::test]
+    async fn approval_code_only_in_owner_inbox_over_http() {
         let dir = tempfile::tempdir().unwrap();
         let app = build_router(test_state(dir.path()));
-        let (st, run) = send(
-            &app,
-            authed_json(
-                "POST",
-                "/api/agents/playbooks/run",
-                serde_json::json!({ "playbook_id": "job_apply", "target": "Rust role" }),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{}", run);
+        let exec = serde_json::json!({
+            "session_id": "s1",
+            "actor": "owner",
+            "tool_name": "shell_exec",
+            "command": "mkdir newdir",
+            "source_trust": "user",
+            "sandbox_mode": "workspace_write",
+            "approval_policy": "untrusted",
+        });
+        let (st, asked) = send(&app, authed_json("POST", "/api/sandbox/exec", exec.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{}", asked);
+        assert_eq!(asked["status"], "approval_required", "{}", asked);
+        let id = asked["approval"]["id"].as_str().expect("approval id").to_string();
+
         let (_, owner) = send(&app, authed_json("GET", "/api/approvals", serde_json::Value::Null)).await;
+        assert_eq!(owner[0]["id"], id.as_str());
         let code = owner[0]["code"].as_str().expect("owner inbox has code").to_string();
         assert_eq!(code.len(), crate::db::APPROVAL_CODE_LEN);
-        assert!(!run.to_string().contains(&code), "run result leaks code: {}", run);
-        let (_, overview) = send(&app, authed_json("GET", "/api/agents/overview", serde_json::Value::Null)).await;
-        assert!(!overview.to_string().contains(&code), "agents inbox leaks code: {}", overview);
+        assert!(!asked.to_string().contains(&code), "the answer leaks the code: {}", asked);
+
+        // Asking again with the public id, before the owner decided.
+        let mut again = exec;
+        again["approval_id"] = id.as_str().into();
+        let (_, waiting) = send(&app, authed_json("POST", "/api/sandbox/exec", again)).await;
+        assert!(!waiting.to_string().contains(&code), "the second answer leaks the code: {}", waiting);
+        assert_eq!(waiting["approval"]["usable"], false, "{}", waiting);
+
+        // The other places that list the request.
+        for uri in ["/api/inbox", "/api/audit", "/api/phone/approvals"] {
+            let (st, seen) = send(&app, authed_json("GET", uri, serde_json::Value::Null)).await;
+            assert_eq!(st, StatusCode::OK, "{} {}", uri, seen);
+            assert!(seen.to_string().contains("mkdir newdir"), "{} does not list the request: {}", uri, seen);
+            assert!(!seen.to_string().contains(&code), "{} leaks the code: {}", uri, seen);
+        }
 
         let (st, decided) = send(
             &app,

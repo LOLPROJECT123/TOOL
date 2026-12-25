@@ -46,7 +46,8 @@ uses what you type, or the model's own setting.
   the server runs with your user account's access.
 * Context, slots and speed are shown only as the server reports them; otherwise
   "not reported". Speed is the average since the last check.
-* The residency check, the live engine probe and the autotuner do not have the
-  key, so they report nothing for this server.
+* The residency check, the live engine probe and the timing run
+  (`POST /api/autotune/bench`) do not have the key, so they report nothing for
+  this server.
 * No downloads, presets, automatic tuning, several models at once, embeddings,
   vision, or control of Ollama or LM Studio. LM Studio is never bundled.

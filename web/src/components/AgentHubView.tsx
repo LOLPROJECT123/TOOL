@@ -58,7 +58,7 @@ const AVATAR_COLORS = [
 ];
 
 const MODEL_OPTIONS = [
-  { provider: 'gemini', model: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (320 tok/s)' },
+  { provider: 'gemini', model: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' },
   { provider: 'openrouter', model: 'openai/gpt-4.1', label: 'GPT-4.1 (OpenRouter)' },
   { provider: 'openrouter', model: 'openai/gpt-4.1-mini', label: 'GPT-4.1 Mini (OpenRouter)' },
   { provider: 'openrouter', model: 'anthropic/claude-sonnet-5', label: 'Claude Sonnet 5 (OpenRouter)' },
