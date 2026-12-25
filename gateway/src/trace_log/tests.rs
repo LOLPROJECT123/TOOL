@@ -362,6 +362,28 @@ async fn no_content_reaches_the_table_the_export_the_logs_or_the_audit() {
 }
 
 #[test]
+fn a_name_from_an_address_that_still_has_an_at_sign_is_dropped() {
+    let login = ["made-up-user", ":", "made-up-word"].concat();
+    let addresses = [
+        format!("https://{login}@localhost"),
+        format!("http://{login}@buildbox/"),
+        format!("//{login}@localhost"),
+        format!("https://{login}@localhost?x=1"),
+        // A login that holds the mark that starts a query or a fragment.
+        format!("https://{login}?more@localhost"),
+        format!("https://{login}#more@localhost"),
+        format!("https://{login}?more@localhost/v1/model-x"),
+        format!("https://{login}#more@localhost/v1/model-x"),
+    ];
+    for (n, address) in addresses.iter().enumerate() {
+        assert!(clean_model(address).is_none(), "address {n} was kept");
+    }
+    let named = clean_model(&format!("https://{login}@localhost/v1/model-x"));
+    assert!(named.as_deref() == Some("model-x"), "the name after the address is not kept");
+    assert_eq!(clean_model("model@version").as_deref(), Some("model@version"));
+}
+
+#[test]
 fn model_names_that_look_like_paths_or_addresses_keep_only_the_last_part() {
     for (raw, want) in [
         ("qwen3:8b", Some("qwen3:8b")),

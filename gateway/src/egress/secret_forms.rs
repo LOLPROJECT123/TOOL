@@ -93,6 +93,8 @@ struct Run {
 impl Run {
     fn at(b: &[u8], i: usize) -> Run {
         let stop = b[i..].iter().position(|c| ends_token(*c)).map_or(b.len(), |n| i + n);
+        // A block glued to what stands before it is not part of that word.
+        let stop = if b[i..stop].ends_with(b"-----BEGIN") { stop - 10 } else { stop };
         let end = b[i..stop].iter().rposition(|c| word(*c)).map_or(i, |n| i + n + 1);
         let second_last_dot = b[i..end].iter().enumerate().rev().filter(|(_, c)| **c == b'.').nth(1).map(|(n, _)| i + n);
         let last_mark = b[i..end].iter().rposition(|c| capital_or_digit(*c)).map(|n| i + n);
@@ -357,12 +359,13 @@ fn key_block(text: &str, i: usize, scanned: &mut usize) -> Option<(usize, usize)
         }
         let closing = rest.strip_prefix(b"-----END ").and_then(|r| r.strip_prefix(label.as_bytes()));
         if closing.is_some_and(|r| r.starts_with(b"-----")) {
-            // With no key text before it, the two lines are only named.
-            if held < KEY_TEXT_MIN {
+            // With no key text before it, the two lines are only named. Between
+            // the two lines one piece is enough: escapes can cut a short key up.
+            if held == 0 {
                 return None;
             }
-            let tail = at + "-----END ".len() + label_len;
-            return Some((i, tail + b[tail..].iter().take_while(|c| **c == b'-').count()));
+            // Five dashes and no more: the next block may follow at once.
+            return Some((i, at + "-----END ".len() + label_len + 5));
         }
         let run = rest.iter().take_while(|c| is_base64(c)).count();
         if is_key_piece(&rest[..run]) {

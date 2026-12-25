@@ -749,6 +749,17 @@ async fn only_the_owner_reaches_the_routes() {
 }
 
 #[test]
+fn redaction_marks_overlapping_known_values_whole() {
+    let first = ["zzbtw-left-", "zzbtw-shared"].concat();
+    let second = ["zzbtw-shared", "-zzbtw-right"].concat();
+    crate::sandbox::register_secret_value(&first);
+    crate::sandbox::register_secret_value(&second);
+    let s = Scrubber::new(vec![], vec![]);
+    let out = s.clean("a zzbtw-left-zzbtw-shared-zzbtw-right b");
+    assert!(out == "a [REDACTED_SECRET] b", "a part of a value is left");
+}
+
+#[test]
 fn redaction_removes_codes_in_either_case() {
     let s = Scrubber::new(vec!["AB12CD34".into(), "cd34ef".into()], vec![]);
     assert_eq!(s.clean("x ab12cd34 AB12CD34 y"), "x [REDACTED_CODE] [REDACTED_CODE] y");

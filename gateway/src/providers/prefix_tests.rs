@@ -161,6 +161,15 @@ fn observe_tracks_each_session_separately() {
 const SECRET: &str = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd";
 
 #[test]
+fn a_known_value_of_no_shape_is_not_sent() {
+    let value = ["zzgate-made-up-", "value-4471"].concat();
+    crate::sandbox::register_secret_value(&value);
+    let raw = req("ollama", "qwen3", vec![msg("user", &format!("the word is {value} today"))]);
+    let sent = egress_gate(&raw).unwrap();
+    assert!(sent.messages[0].content == "the word is [REDACTED_SECRET] today", "the value was not marked");
+}
+
+#[test]
 fn fingerprint_is_of_the_redacted_payload() {
     let raw = req("ollama", "qwen3", vec![msg("user", &format!("my key is {}", SECRET))]);
     let plan = plan_local_stream(&raw).unwrap();

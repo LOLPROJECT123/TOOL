@@ -85,11 +85,16 @@ pub fn redact_secrets_and_pii(input: &str) -> (String, usize) {
 /// Where `text` holds a secret: the forms the scanner knows and every
 /// occurrence of a value `redact_persisted` takes out, both looked for in the
 /// text as it is, and joined where they touch or overlap.
-fn hidden_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn hidden_ranges(text: &str) -> Vec<(usize, usize)> {
+    hidden_ranges_with(text, &crate::sandbox::secret_values())
+}
+
+/// `hidden_ranges` with the known values already read.
+pub(crate) fn hidden_ranges_with(text: &str, known: &[String]) -> Vec<(usize, usize)> {
     let mut ranges = secret_forms::find(text);
-    for value in crate::sandbox::secret_values() {
+    for value in known {
         let mut from = 0;
-        while let Some(at) = text.get(from..).and_then(|rest| rest.find(&value)) {
+        while let Some(at) = text.get(from..).and_then(|rest| rest.find(value.as_str())) {
             let start = from + at;
             ranges.push((start, start + value.len()));
             // The next one may begin inside this one.
@@ -105,6 +110,81 @@ fn hidden_ranges(text: &str) -> Vec<(usize, usize)> {
         }
     }
     joined
+}
+
+/// `old` replaced by `new` where a file edit may do that, and how often it was:
+/// nowhere that cuts into a hidden value, and, when every occurrence is
+/// replaced, nowhere that touches one. A single edit that takes in a whole
+/// value is allowed, so that a key can be changed. The count covers only the
+/// places that were replaced.
+/// The last part is the hidden text that the new text takes over from the old.
+pub(crate) fn replace_visible(text: &str, old: &str, new: &str, all: bool) -> (usize, String, Vec<(usize, usize)>) {
+    let hidden = hidden_ranges(text);
+    let mut updated = String::with_capacity(text.len());
+    let mut copied = Vec::new();
+    // An empty text is found everywhere without end.
+    if old.is_empty() {
+        return (0, text.to_string(), carried_over(&hidden, &[(0, 0, text.len())]));
+    }
+    let (mut count, mut kept, mut from) = (0, 0, 0);
+    while let Some(at) = text[from..].find(old) {
+        let start = from + at;
+        let end = start + old.len();
+        // The hidden ranges it overlaps. They are in order and apart, so only
+        // the first and the last of them can reach beyond it.
+        let first = hidden.partition_point(|range| range.1 <= start);
+        let last = hidden.partition_point(|range| range.0 < end);
+        let left_out = first < last && (all || hidden[first].0 < start || end < hidden[last - 1].1);
+        if left_out {
+            // The next one may begin inside this one.
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        copied.push((kept, updated.len(), start - kept));
+        updated.push_str(&text[kept..start]);
+        updated.push_str(new);
+        kept = end;
+        from = end;
+        count += 1;
+    }
+    copied.push((kept, updated.len(), text.len() - kept));
+    updated.push_str(&text[kept..]);
+    (count, updated, carried_over(&hidden, &copied))
+}
+
+/// The parts of the old text's hidden values that an edit copies into the new
+/// one, as ranges of the new text. `copied` lists the stretches that are
+/// copied: where each starts in the old text, where in the new, and its length.
+pub(crate) fn carried_over(hidden: &[(usize, usize)], copied: &[(usize, usize, usize)]) -> Vec<(usize, usize)> {
+    let mut carried = Vec::new();
+    for &(was, now, len) in copied {
+        let first = hidden.partition_point(|&(_, end)| end <= was);
+        for &(start, end) in hidden[first..].iter().take_while(|range| range.0 < was + len) {
+            carried.push((now + start.max(was) - was, now + end.min(was + len) - was));
+        }
+    }
+    carried
+}
+
+/// Whether each of `carried` is still hidden in `new`. This depends on where
+/// the edit is and on what was hidden, not on what was typed into a value's
+/// place.
+pub(crate) fn still_hidden(new: &str, carried: &[(usize, usize)]) -> bool {
+    if carried.is_empty() {
+        return true;
+    }
+    let hidden = hidden_ranges(new);
+    carried.iter().all(|&(start, end)| {
+        let at = hidden.partition_point(|range| range.1 < end);
+        hidden.get(at).is_some_and(|range| range.0 <= start)
+    })
+}
+
+/// Whether every hidden value of `old` still stands in `new`. Line endings are
+/// not compared.
+pub(crate) fn keeps_hidden(old: &str, new: &str) -> bool {
+    let new = new.replace('\r', "");
+    hidden_ranges(old).into_iter().all(|(start, end)| new.contains(&old[start..end].replace('\r', "")))
 }
 
 /// The text with `[REDACTED_SECRET]` on every line that holds part of a secret,
@@ -132,6 +212,26 @@ pub fn mark_each_line(text: &str) -> String {
     }
     out.push_str(&text[kept..]);
     out
+}
+
+/// The mark that stands where a value was hidden in a file shown to a reader.
+pub const SECRET_MARK: &str = "[REDACTED_SECRET]";
+
+/// A file's text as a tool shows it: hidden values marked, every line in its
+/// place. Worked out on the whole file, so that a line inside a block is
+/// hidden with the rest of it.
+pub fn as_shown(content: &str) -> String {
+    crate::sandbox::redact_persisted(&mark_each_line(content)).replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
+}
+
+/// Line `index` (from 0) of `file` as the file is shown. `shown` keeps the
+/// whole file between calls, so that it is worked out once, and only for a file
+/// that is asked about.
+///
+/// A search keeps a hit only when this line holds the query as well.
+pub(crate) fn shown_line<'a>(shown: &'a mut Option<Vec<String>>, file: &str, index: usize) -> &'a str {
+    let lines = shown.get_or_insert_with(|| as_shown(file).lines().map(str::to_string).collect());
+    lines.get(index).map_or(SECRET_MARK, String::as_str)
 }
 
 fn is_cloud_metadata_or_forbidden_host(dest: &str) -> bool {

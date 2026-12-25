@@ -489,7 +489,10 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
         Ok(s) => s,
         Err(err) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
-    let n = src.matches(e.old_string.as_str()).count();
+    let (n, updated, carried) = crate::egress::replace_visible(&src, &e.old_string, &e.new_string, e.replace_all);
+    if n == 0 && git_guard::holds_placeholder(&e.old_string) {
+        return effect_err("error", "old_string holds a placeholder. Use only the text beside it.".into());
+    }
     if n == 0 {
         return effect_err("error", "old_string was not found in the file; nothing was changed.".into());
     }
@@ -499,12 +502,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
         );
     }
-    let updated = if e.replace_all {
-        src.replace(e.old_string.as_str(), &e.new_string)
-    } else {
-        src.replacen(e.old_string.as_str(), &e.new_string, 1)
-    };
-    match git_guard::write_file(&target, updated.as_bytes()) {
+    match git_guard::write_edit(&target, updated.as_bytes(), &src, git_guard::holds_placeholder(&e.new_string), &carried) {
         Ok(()) => (
             "executed".into(),
             Some(0),
@@ -586,7 +584,8 @@ pub fn register_secret_value(value: &str) {
 fn is_secret_env_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     n == "HARNESS_TOKEN"
-        || n.ends_with("_API_KEY")
+        || n == "AWS_BEARER_TOKEN_BEDROCK"
+        || n.contains("_API_KEY")
         || n.ends_with("_KEY")
         || n.ends_with("_TOKEN")
         || n.contains("SECRET")
@@ -594,15 +593,51 @@ fn is_secret_env_name(name: &str) -> bool {
         || n.contains("CREDENTIAL")
 }
 
+/// Passwords that are common knowledge. Marking one would mark an ordinary
+/// word wherever it stands.
+fn is_well_known_default(value: &str) -> bool {
+    const DEFAULTS: &[&str] = &[
+        "password",
+        "password1",
+        "password123",
+        "passw0rd",
+        "postgres",
+        "postgresql",
+        "changeme",
+        "change-me",
+        "change_me",
+        "changeit",
+        "localhost",
+        "development",
+        "production",
+        "administrator",
+        "secretpassword",
+        "supersecret",
+        "12345678",
+        "123456789",
+        "qwerty123",
+        "lm-studio",
+        "not-needed",
+        "no-key-required",
+        "sk-no-key-required",
+        "your-api-key",
+        "placeholder",
+        "anything",
+    ];
+    DEFAULTS.iter().any(|known| value.eq_ignore_ascii_case(known))
+}
+
 /// The known secret values, longest first: secret-named env vars such as
-/// provider keys and HARNESS_TOKEN, plus registered values. These are the real
-/// values, for the code that marks them; never log or return them.
+/// provider keys and HARNESS_TOKEN, plus registered values, without the
+/// well-known defaults. These are the real values, for the code that marks
+/// them; never log or return them.
 pub(crate) fn secret_values() -> Vec<String> {
     let mut values: Vec<String> = std::env::vars()
         .filter(|(k, v)| is_secret_env_name(k) && v.len() >= 8)
         .map(|(_, v)| v)
         .collect();
     values.extend(secret_registry().lock().unwrap().iter().cloned());
+    values.retain(|value| !is_well_known_default(value));
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     values
 }
@@ -610,12 +645,27 @@ pub(crate) fn secret_values() -> Vec<String> {
 /// Redact secrets from text that will be persisted or returned: the values
 /// above, then secret/PII shapes, then the workspace canary.
 pub fn redact_persisted(input: &str) -> String {
-    let mut out = input.to_string();
-    for v in secret_values() {
-        if out.contains(&v) {
-            out = out.replace(&v, "[REDACTED_SECRET]");
-        }
+    redact_known(input, &secret_values())
+}
+
+/// `redact_persisted` with the known values already read, for a caller that
+/// has many texts.
+pub(crate) fn redact_known(input: &str, known: &[String]) -> String {
+    // Values and shapes are all looked for in the text as it is, so that
+    // marking one cannot keep another from being found.
+    let ranges = crate::egress::hidden_ranges_with(input, known);
+    if ranges.is_empty() {
+        return input.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
     }
+    let mut out = String::with_capacity(input.len());
+    let mut kept = 0;
+    for (start, end) in ranges {
+        out.push_str(&input[kept..start]);
+        out.push_str("[REDACTED_SECRET]");
+        kept = end;
+    }
+    out.push_str(&input[kept..]);
+    // Once more: a mark can make the word around it long enough to count.
     let (clean, _) = redact_secrets_and_pii(&out);
     clean.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
 }
@@ -1097,6 +1147,34 @@ pub(crate) struct LaunchOutput {
 /// Output kept per stream when the caller does not choose a limit.
 pub(crate) const DEFAULT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
+/// Bytes kept before the cut, so that a value that lies across it is seen
+/// whole.
+const CUT_MARGIN: usize = 16 * 1024;
+
+/// Writes `data` from `cut` on into `out` with its hidden values marked, or
+/// nothing at all when there is none to mark. The values are looked for in the
+/// whole of `data`, so that one is known by what stands before the cut too.
+fn mark_from(data: &[u8], cut: usize, out: &mut Vec<u8>) -> bool {
+    let text = String::from_utf8_lossy(data);
+    let at = String::from_utf8_lossy(&data[..cut]).len();
+    let mut kept = at;
+    for (start, end) in crate::egress::hidden_ranges(&text) {
+        if end <= at {
+            continue;
+        }
+        if start > kept {
+            out.extend_from_slice(text[kept..start].as_bytes());
+        }
+        out.extend_from_slice(b"[REDACTED_SECRET]");
+        kept = end;
+    }
+    // Every range that was marked ends after `at`.
+    if kept == at {
+        return false;
+    }
+    out.extend_from_slice(text[kept..].as_bytes());
+    true
+}
 /// Keeps the last `cap` bytes of a stream and counts what was dropped, so a
 /// chatty command can neither fill the gateway's memory nor block on a full
 /// pipe (the reader keeps draining and simply forgets old bytes).
@@ -1113,13 +1191,14 @@ impl CappedBuf {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        if bytes.len() >= self.cap {
-            self.dropped += (self.data.len() + bytes.len() - self.cap) as u64;
+        let keep = self.cap.saturating_add(CUT_MARGIN);
+        if bytes.len() >= keep {
+            self.dropped += (self.data.len() + bytes.len() - keep) as u64;
             self.data.clear();
-            self.data.extend(&bytes[bytes.len() - self.cap..]);
+            self.data.extend(&bytes[bytes.len() - keep..]);
             return;
         }
-        let over = (self.data.len() + bytes.len()).saturating_sub(self.cap);
+        let over = (self.data.len() + bytes.len()).saturating_sub(keep);
         if over > 0 {
             self.data.drain(..over);
             self.dropped += over as u64;
@@ -1127,13 +1206,34 @@ impl CappedBuf {
         self.data.extend(bytes);
     }
 
-    /// The kept bytes, after a one-line note when earlier output was dropped.
-    pub fn contents(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.data.len() + 48);
-        if self.dropped > 0 {
-            out.extend_from_slice(format!("[{} earlier bytes not kept]\n", self.dropped).as_bytes());
+    /// The first byte from `at` on that does not continue a character.
+    fn border(&self, mut at: usize) -> usize {
+        while self.data.get(at).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            at += 1;
         }
-        out.extend(self.data.iter());
+        at
+    }
+
+    /// The last `cap` bytes, after a one-line note when earlier output was
+    /// dropped. A cut does not go through a character, and what is left of a
+    /// value that it goes through is marked.
+    pub fn contents(&self) -> Vec<u8> {
+        let mut start = self.data.len().saturating_sub(self.cap);
+        if start > 0 {
+            start = self.border(start);
+        }
+        let dropped = self.dropped + start as u64;
+        let mut out = Vec::with_capacity(self.data.len() - start + 64);
+        if dropped > 0 {
+            out.extend_from_slice(format!("[{dropped} earlier bytes not kept]\n").as_bytes());
+        }
+        if start > 0 {
+            let data: Vec<u8> = self.data.iter().copied().collect();
+            if mark_from(&data, start, &mut out) {
+                return out;
+            }
+        }
+        out.extend(self.data.range(start..));
         out
     }
 }

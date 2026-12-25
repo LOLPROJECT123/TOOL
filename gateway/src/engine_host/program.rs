@@ -195,6 +195,10 @@ impl Help {
     fn has(&self, flag: &str) -> bool {
         self.0.split(|c: char| c.is_whitespace() || c == ',').any(|t| t == flag)
     }
+    /// The server can log as JSON, so it can pick its port and say which.
+    pub(super) fn logs_as_json(&self) -> bool {
+        self.has("--log-jsonl")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -258,7 +262,8 @@ pub(super) struct Arguments {
 }
 
 /// Build the whole command line. Every flag used must be in the program's own
-/// help; a missing safety flag means no start.
+/// help; a missing safety flag means no start. Port 0: the server picks one and
+/// names it in its JSON log, for a program that `logs_as_json`.
 pub(super) fn arguments(
     help: &Help,
     r: &StartRequest,
@@ -288,6 +293,8 @@ pub(super) fn arguments(
     set("--host", "127.0.0.1".into())?;
     set("--port", port.to_string())?;
     set("--model", model.into())?;
+    // A switch, so it has no value to pass to `set`.
+    let log_as_json = port == 0;
     if let Some(c) = r.context {
         set("--ctx-size", c.to_string())?;
     }
@@ -308,6 +315,9 @@ pub(super) fn arguments(
         if help.has(off) {
             args.push(off.into());
         }
+    }
+    if log_as_json {
+        args.push("--log-jsonl".into());
     }
     let metrics = help.has("--metrics");
     if metrics {
