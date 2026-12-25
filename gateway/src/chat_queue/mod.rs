@@ -207,6 +207,9 @@ fn next(db: &Database, session_id: &str) -> anyhow::Result<Option<Item>> {
     }
     match items.into_iter().next() {
         Some(first) if first.state == QUEUED => Ok(Some(first)),
+        // A live sender has it. One that no sender has is for `settle`, which
+        // every route runs first, so nothing is written here.
+        Some(first) if first.state == SENDING => Ok(None),
         Some(_) => {
             store::set_paused(db, session_id, Some(NOT_SURE))?;
             Ok(None)

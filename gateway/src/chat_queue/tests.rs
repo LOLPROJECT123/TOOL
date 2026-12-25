@@ -892,6 +892,48 @@ async fn the_message_being_answered_is_taken_and_cannot_be_changed() {
     assert_eq!(m.hits(), 1);
 }
 
+#[tokio::test]
+async fn a_message_queued_behind_the_one_being_answered_goes_next() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    add(&e, &m, &sid, "a", MODE_QUEUE).await;
+    until("the model", || m.hits() == 1).await;
+    let v = add(&e, &m, &sid, "b", MODE_QUEUE).await;
+    assert!(v["paused"].is_null(), "{v}");
+    assert_eq!((v["items"][0]["state"].as_str(), v["items"][1]["state"].as_str()), (Some("sending"), Some(QUEUED)), "{v}");
+    m.release(100);
+    finished(&e, &sid).await;
+    assert_eq!(m.asked(), ["a", "b"]);
+    assert_eq!(user_texts(&e, &sid), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn the_queue_can_be_changed_while_its_first_message_is_answered() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    add(&e, &m, &sid, "a", MODE_QUEUE).await;
+    until("the model", || m.hits() == 1).await;
+    let mut v = Value::Null;
+    for t in ["b", "c", "d"] {
+        v = add(&e, &m, &sid, t, MODE_QUEUE).await;
+    }
+    let (a, b, c, d) = (id_of(&v, "a"), id_of(&v, "b"), id_of(&v, "c"), id_of(&v, "d"));
+    let (st, v) = owner(&e, "PUT", &sid, &format!("/items/{b}"), Some(json!({ "text": "b2" }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = owner(&e, "POST", &sid, "/order", Some(json!({ "ids": [a, d, c, b] }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = owner(&e, "POST", &sid, "/continue", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["paused"].is_null(), "{v}");
+    let (st, v) = owner(&e, "POST", &sid, &format!("/items/{c}/now"), Some(json!({ "mode": MODE_SEND_NOW }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["paused"].is_null(), "{v}");
+    until("c to be sent", || m.hits() == 2).await;
+    m.release(100);
+    finished(&e, &sid).await;
+    assert_eq!(m.asked(), ["a", "c", "d", "b2"]);
+}
+
 #[test]
 fn parallel_claims_over_two_handles_have_one_winner() {
     let e = env();
