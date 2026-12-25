@@ -2688,19 +2688,22 @@ fn started_by_this_thread() -> Vec<u32> {
     listed.split_ascii_whitespace().filter_map(|n| n.parse().ok()).collect()
 }
 
-/// Ends and collects `pid` when the system says that it is a child of this
-/// process that has not been collected. No other number is signalled.
+/// Whether the system says that `pid` is a child of this process that has not
+/// been collected.
 #[cfg(target_os = "linux")]
-fn end_child(pid: u32) {
-    if pid <= 1 {
-        return;
-    }
+fn uncollected_child(pid: u32) -> bool {
     // SAFETY: room for the answer; with WNOWAIT the child is left as it is.
-    let ours = unsafe {
+    unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0
-    };
-    if !ours {
+    }
+}
+
+/// Ends and collects `pid` when it is an uncollected child of this process. No
+/// other number is signalled.
+#[cfg(target_os = "linux")]
+fn end_child(pid: u32) {
+    if pid <= 1 || !uncollected_child(pid) {
         return;
     }
     unix_group::kill_group(Some(pid));
@@ -2712,14 +2715,39 @@ fn end_child(pid: u32) {
     }
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The numbers of the processes this thread has handed back. The clean-up
+    /// after a failed start ends none of them.
+    static HANDED_BACK: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that this thread has handed the process `pid` back.
+#[cfg(target_os = "linux")]
+fn hand_back(pid: Option<u32>) {
+    HANDED_BACK.with(|given| given.borrow_mut().extend(pid));
+}
+
+/// Which processes a failed start ends: those listed after it that were not
+/// listed before it and were not handed back.
+#[cfg(target_os = "linux")]
+fn made_by_the_failed_start(before: &[u32], after: &[u32], handed_back: &[u32]) -> Vec<u32> {
+    after.iter().copied().filter(|pid| !before.contains(pid) && !handed_back.contains(pid)).collect()
+}
+
 /// `start`, and when it fails or panics, the end of any process it made and
-/// did not hand back: that one is ended and collected.
+/// did not hand back: that one is ended and collected. The system's list can
+/// leave out a living child, so a process that was handed back is left whether
+/// or not the list named it before.
 #[cfg(target_os = "linux")]
 fn start_or_clear<T>(start: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    // A collected process leaves the record: its number may be given out again.
+    HANDED_BACK.with(|given| given.borrow_mut().retain(|&pid| uncollected_child(pid)));
     let before = started_by_this_thread();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
     if !matches!(started, Ok(Ok(_))) {
-        for pid in started_by_this_thread().into_iter().filter(|pid| !before.contains(pid)) {
+        let after = started_by_this_thread();
+        for pid in HANDED_BACK.with(|given| made_by_the_failed_start(&before, &after, &given.borrow())) {
             end_child(pid);
         }
     }
@@ -2751,7 +2779,10 @@ async fn spawn_lasting(
             return;
         }
         let _inside = runtime.enter();
-        let started = start_or_clear(|| cmd.spawn()).map(|child| (unix_group::KillGroupOnDrop(child.id()), child, held));
+        let started = start_or_clear(|| cmd.spawn()).map(|child| {
+            hand_back(child.id());
+            (unix_group::KillGroupOnDrop(child.id()), child, held)
+        });
         // Nobody to take it: dropped here, which ends it.
         let _ = reply.send(started);
     }))

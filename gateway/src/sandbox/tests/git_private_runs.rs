@@ -1416,6 +1416,68 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
         assert!(!note.exists(), "the command was started");
     }
 
+    /// The system's line about `pid` and about each process of its group.
+    fn process_and_group(pid: u32) -> String {
+        let line = |n: u32| std::fs::read_to_string(format!("/proc/{n}/stat")).unwrap_or_default().trim_end().to_string();
+        let group: Vec<String> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .map(line)
+            // State, parent and group follow the name.
+            .filter(|l| l.rsplit_once(')').is_some_and(|(_, after)| after.split_whitespace().nth(2) == Some(&pid.to_string())))
+            .collect();
+        format!("its line: {:?}; its group: {group:?}", line(pid))
+    }
+
+    /// A given list: one process listed before and after, one handed back that
+    /// the first list left out, and one the failed start made.
+    #[test]
+    fn a_failed_start_ends_only_what_it_made() {
+        assert_eq!(made_by_the_failed_start(&[10], &[10, 11, 12], &[11]), [12]);
+    }
+
+    #[test]
+    fn a_collected_process_leaves_the_record_of_those_handed_back() {
+        let recorded = |pid: u32| HANDED_BACK.with(|given| given.borrow().contains(&pid));
+        let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        hand_back(Some(child.id()));
+        start_or_clear(|| Ok(())).unwrap();
+        assert!(recorded(child.id()), "left out while it is going");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        start_or_clear(|| Ok(())).unwrap();
+        assert!(!recorded(child.id()), "kept after it was collected");
+    }
+
+    /// A run that is going on stays when another start on the launcher thread
+    /// fails.
+    #[tokio::test]
+    async fn a_run_going_on_stays_when_another_start_fails() {
+        let mut cmd = tokio::process::Command::new("/bin/sleep");
+        cmd.arg("60").process_group(0);
+        let (_group, child, _) = spawn_lasting(cmd, None).await.unwrap();
+        let first = child.id().unwrap();
+        let (done, after) = std::sync::mpsc::channel();
+        launcher_jobs()
+            .send(Box::new(move || {
+                let mut made = 0;
+                let started = start_or_clear(|| -> std::io::Result<()> {
+                    made = std::process::Command::new("/bin/sleep").arg("60").spawn()?.id();
+                    Err(std::io::Error::other("a start of this test"))
+                });
+                let recorded = HANDED_BACK.with(|given| given.borrow().contains(&first));
+                drop(done.send((started.is_err(), made, recorded)));
+            }))
+            .unwrap();
+        let (failed, made, recorded) = after.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(failed && made != 0);
+        assert!(!std::path::Path::new(&format!("/proc/{made}")).exists(), "what the failed start made is still there");
+        assert!(recorded, "the first one is not on record as handed back");
+        assert!(running(first), "the first one was ended");
+    }
+
     #[tokio::test]
     async fn a_start_nobody_waits_for_ends_its_whole_group() {
         use std::future::Future;
@@ -1423,10 +1485,30 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
         let note = dir.path().join("pid");
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", "sleep 60 & echo $! > pid.new && mv pid.new pid; wait"]).current_dir(dir.path()).process_group(0);
+        // The launcher thread is kept busy during the one look, so no answer
+        // can be there for it.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        launcher_jobs().send(Box::new(move || drop(wait.recv()))).unwrap();
         let mut start = Box::pin(spawn_lasting(cmd, None));
         // One look hands the job over; its answer is never taken.
-        std::future::poll_fn(|cx| std::task::Poll::Ready(start.as_mut().poll(cx).is_pending())).await;
-        assert!(appeared(note.clone()).await);
+        let pending = std::future::poll_fn(|cx| std::task::Poll::Ready(start.as_mut().poll(cx).is_pending())).await;
+        assert!(pending, "the first look had an answer");
+        go.send(()).unwrap();
+        if !appeared(note.clone()).await {
+            // The answer is held while the system is asked: dropping it ends
+            // the group.
+            let answer = std::future::poll_fn(|cx| std::task::Poll::Ready(start.as_mut().poll(cx))).await;
+            let (said, about) = match &answer {
+                std::task::Poll::Pending => ("none yet".to_string(), String::new()),
+                std::task::Poll::Ready(Err(e)) => (format!("error: {e}"), String::new()),
+                std::task::Poll::Ready(Ok((_, child, _))) => match child.id() {
+                    Some(pid) => (format!("number {pid}"), process_and_group(pid)),
+                    None => ("a collected process".to_string(), String::new()),
+                },
+            };
+            let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+            panic!("no file: first look pending={pending}; answer: {said}; folder: {names:?}; {about}");
+        }
         let pid: u32 = std::fs::read_to_string(&note).unwrap().trim().parse().unwrap();
         let going = || running(pid);
         assert!(going());
