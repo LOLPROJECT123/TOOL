@@ -1703,10 +1703,10 @@ async fn run_isolated_inner(
             let (tier, ws, home) = (tier.clone(), workspace_dir.to_path_buf(), home.clone());
             let runs = git_runs_root();
             #[cfg(target_os = "linux")]
-            let follows = runs.is_some() && (stand_in_launcher() || launcher_reports());
+            let follows = matches!(runs, Some(Ok(_))) && (stand_in_launcher() || launcher_reports());
             #[cfg(not(target_os = "linux"))]
             let follows = true;
-            git = tokio::task::spawn_blocking(move || keep_git_settings(&tier, &ws, home.as_deref(), runs.as_deref(), follows))
+            git = tokio::task::spawn_blocking(move || keep_git_settings(&tier, &ws, home.as_deref(), runs.as_ref(), follows))
                 .await
                 .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
         }
@@ -1739,13 +1739,14 @@ async fn run_isolated_inner(
     descriptors::only_standard(cmd.as_std_mut(), &kept);
     #[cfg(target_os = "linux")]
     let spawned = match *tier == SandboxTier::LinuxBubblewrap {
-        true => spawn_lasting(cmd).await,
-        false => cmd.spawn(),
+        true => spawn_lasting(cmd, report).await,
+        false => cmd.spawn().map(|child| (unix_group::KillGroupOnDrop(None), child, None)),
     };
     #[cfg(not(target_os = "linux"))]
-    let spawned = cmd.spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
+    let spawned = cmd.spawn().map(|child| ((), child, ()));
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let (mut _from_the_start, mut child, _report) = match spawned {
+        Ok(started) => started,
         Err(e) => {
             if let Some(run) = git.private.take() {
                 run.discard();
@@ -1758,21 +1759,47 @@ async fn run_isolated_inner(
         }
     };
     #[cfg(target_os = "linux")]
-    if let Some(report) = report {
-        let (run, launcher) = (git.private.take(), child.id());
+    if let Some((report, mut run)) = _report.and_then(|report| Some((report, git.private.take()?))) {
+        let (cancel, launcher) = (opts.cancel.clone(), child.id());
+        #[cfg(test)]
+        let test = TEST_FOLLOW.with(std::cell::Cell::get);
         let followed = tokio::task::spawn_blocking(move || {
-            run.map(|mut run| {
-                run.follow(report, launcher);
-                run
-            })
+            #[cfg(test)]
+            if test == FollowTest::Panic {
+                panic!("a follow step of a test");
+            }
+            let release = run.follow(report, launcher, &|| cancel.load(Ordering::SeqCst));
+            (run, release)
         });
-        git.private = followed.await.unwrap_or(None);
+        // Returning ends the launcher.
+        let Ok((mut run, release)) = followed.await else {
+            return Err("Not run: the run could not be followed".into());
+        };
+        #[cfg(test)]
+        if test == FollowTest::HoldRelease {
+            std::future::pending::<()>().await;
+        }
+        match release {
+            Some(release) => {
+                run.hold(release.release());
+                git.private = Some(run);
+            }
+            // The launcher has ended by itself; its output says why.
+            None if matches!(child.try_wait(), Ok(Some(_))) => run.discard(),
+            None => {
+                run.discard();
+                return Err(match opts.cancel.load(Ordering::SeqCst) {
+                    true => "Not run: the command was stopped before it started".into(),
+                    false => "Not run: the run could not be followed".into(),
+                });
+            }
+        }
     }
     // Taken now: `id()` is None once the child has been waited for.
     #[cfg(unix)]
     let pid = child.id();
     #[cfg(unix)]
-    let _group = unix_group::KillGroupOnDrop(pid);
+    let mut _group = unix_group::KillGroupOnDrop(pid);
     let tail = opts.tail_or_new();
     let out_task = child.stdout.take().map(|s| tokio::spawn(drain_async(s, tail.stdout.clone())));
     let err_task = child.stderr.take().map(|s| tokio::spawn(drain_async(s, tail.stderr.clone())));
@@ -1798,8 +1825,27 @@ async fn run_isolated_inner(
     };
     // Like the Windows job object: whatever the command left running in its
     // group is ended, so the pipes close and nothing outlives the run.
+    // The group is signalled until the system says there is none: a process
+    // made while a signal was on its way gets the next one. Only after that
+    // answer can the number come to mean another group, and the guards let go.
     #[cfg(unix)]
-    unix_group::kill_group(pid);
+    {
+        let gone = match status.is_some() {
+            true => unix_group::end_group(pid, Duration::from_secs(1)).await,
+            // Not collected, so the group cannot be seen to be gone.
+            false => {
+                unix_group::kill_group(pid);
+                false
+            }
+        };
+        if gone {
+            _group.0 = None;
+            #[cfg(target_os = "linux")]
+            {
+                _from_the_start.0 = None;
+            }
+        }
+    }
     for t in [out_task, err_task].into_iter().flatten() {
         let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
     }
@@ -1822,8 +1868,8 @@ async fn run_isolated_inner(
             if let Some(line) = line {
                 notes.insert(0, line);
             }
-        } else if let Some(why) = &git.no_private {
-            notes.insert(0, git_rules::no_private_line(why));
+        } else if let Some(line) = &git.no_private {
+            notes.insert(0, line.clone());
         }
         let notes: String = notes.iter().map(|n| format!("{n}\n")).collect();
         stderr.splice(0..0, notes.into_bytes());
@@ -1858,14 +1904,57 @@ async fn drain_async<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: Arc<Mutex<C
 /// the sandbox's PID namespace; under Seatbelt or the fallback it can escape.
 #[cfg(unix)]
 mod unix_group {
+    // What this test's thread signalled, each with whether the answer was that
+    // there is no such group; and how many of its coming signals reach nobody,
+    // as with a process made while a signal is on its way.
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static SIGNALLED: std::cell::RefCell<Vec<(u32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(super) static MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// SIGKILL to the group. `false` when the system answers that there is no
+    /// such group; every other answer, EPERM among them (macOS gives it for a
+    /// group that holds only ended processes), leaves it counted as there.
+    fn signal(group: u32) -> bool {
+        let number = libc::SIGKILL;
+        #[cfg(test)]
+        let number = match MISSES.get() {
+            0 => number,
+            left => {
+                MISSES.set(left - 1);
+                0
+            }
+        };
+        // SAFETY: killpg only sends a signal.
+        let there = unsafe { libc::killpg(group as libc::pid_t, number) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        #[cfg(test)]
+        SIGNALLED.with_borrow_mut(|all| all.push((group, !there)));
+        there
+    }
+
     pub fn kill_group(pid: Option<u32>) {
         if let Some(pid) = pid {
             if pid > 1 {
-                unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                }
+                signal(pid);
             }
         }
+    }
+
+    /// Signals the group again every few milliseconds until there is no such
+    /// group, for `limit` at most. `true` when that was the answer; where it
+    /// is the first one, nothing is waited for.
+    pub async fn end_group(pid: Option<u32>, limit: std::time::Duration) -> bool {
+        let Some(group) = pid.filter(|pid| *pid > 1) else { return false };
+        let end = std::time::Instant::now() + limit;
+        while signal(group) {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        true
     }
 
     pub struct KillGroupOnDrop(pub Option<u32>);
@@ -2426,6 +2515,35 @@ fn lock_git_runs(data_dir: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// Where the private git folders of runs are made (Linux), or the line a run
+/// is told when there are none.
+type GitRuns = std::result::Result<PathBuf, String>;
+
+/// Set by `init_sandbox_cleanup`, once for the process.
+#[cfg(not(test))]
+static GIT_RUNS: std::sync::OnceLock<GitRuns> = std::sync::OnceLock::new();
+
+// What a test's own gateway start found, on the test's own thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_STARTED: std::cell::RefCell<Option<GitRuns>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn note_git_runs(found: GitRuns) {
+    #[cfg(test)]
+    TEST_STARTED.with(|s| *s.borrow_mut() = Some(found));
+    #[cfg(not(test))]
+    let _ = GIT_RUNS.set(found);
+}
+
+fn noted_git_runs() -> Option<GitRuns> {
+    #[cfg(test)]
+    return TEST_STARTED.with(|s| s.borrow().clone());
+    #[cfg(not(test))]
+    GIT_RUNS.get().cloned()
+}
+
 /// The lock at a gateway's start, asked for again until `wait` is over: for a
 /// moment after an earlier gateway has ended, its lock can still be taken.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2441,11 +2559,6 @@ fn lock_git_runs_at_start(data_dir: &Path, wait: Duration) -> Option<std::fs::Fi
         std::thread::sleep(Duration::from_millis(20));
     }
 }
-
-/// Where the private git folders of runs are made (Linux). Set by
-/// `init_sandbox_cleanup`, once for the process: of the tests, only one may
-/// reach that point of `start_git_runs`.
-static GIT_RUNS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 // One test's runs, on the test's own thread.
 #[cfg(test)]
@@ -2489,18 +2602,36 @@ fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     let data = std::fs::canonicalize(data_dir).map(|d| strip_verbatim_prefix(&d));
     #[cfg(test)]
     let data = if TEST_NO_ONE_NAME.get() { Err(std::io::ErrorKind::PermissionDenied.into()) } else { data };
-    let Ok(data) = data else {
-        tracing::info!("Sandbox: TOOL's data folder could not be resolved; runs get no private git folder");
-        return None;
+    let held = match data {
+        Err(_) => Err(("TOOL's data folder could not be resolved", None)),
+        Ok(data) => {
+            let runs = data.join("git-runs");
+            let unfit = git_private::why_not_local(if runs.exists() { &runs } else { data_dir });
+            if let Some(why) = unfit {
+                Err((why, None))
+            } else if let Some(sentence) = git_takeover::too_old(data_dir) {
+                Err((sentence, Some(git_rules::read_only_git_line(sentence))))
+            } else {
+                // Without the lock, runs that are going on would be taken for unfinished.
+                match lock_git_runs_at_start(data_dir, Duration::from_secs(1)) {
+                    Some(lock) => Ok((lock, runs)),
+                    None => Err(("the lock for private git folders is not free", None)),
+                }
+            }
+        }
     };
-    // Without the lock, runs that are going on would be taken for unfinished.
-    let Some(lock) = lock_git_runs_at_start(data_dir, Duration::from_secs(1)) else {
-        tracing::info!("Sandbox: the lock for private git folders is not free; runs get none");
-        return None;
+    let runs = match held {
+        Ok((lock, runs)) => {
+            let _ = RUNS_LOCK.set(lock);
+            runs
+        }
+        Err((why, line)) => {
+            tracing::warn!("Sandbox: runs get no private git folder: {why}");
+            note_git_runs(Err(line.unwrap_or_else(|| git_rules::no_private_line(why))));
+            return None;
+        }
     };
-    let _ = RUNS_LOCK.set(lock);
-    let runs = data.join("git-runs");
-    let _ = GIT_RUNS.set(runs.clone());
+    note_git_runs(Ok(runs.clone()));
     // Listed now, before any run; ended beside the start.
     let left = git_rules::unfinished_runs(&runs);
     Some(std::thread::spawn(move || {
@@ -2510,13 +2641,14 @@ fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     }))
 }
 
-/// Where this run's private git folder is made, when it gets one.
-fn git_runs_root() -> Option<PathBuf> {
+/// Where this run's private git folder is made, or why it has none. `None`
+/// with the switch off.
+fn git_runs_root() -> Option<GitRuns> {
     #[cfg(test)]
     if let Some(root) = TEST_GIT_RUNS.with(|r| r.borrow().clone()) {
-        return Some(root);
+        return Some(Ok(root));
     }
-    GIT_RUNS.get().filter(|_| private_folders_ready()).cloned()
+    noted_git_runs().filter(|_| private_folders_ready())
 }
 
 /// What the launcher thread does, one job after the other.
@@ -2541,20 +2673,143 @@ fn launcher_thread() -> std::sync::mpsc::Sender<LauncherJob> {
     jobs
 }
 
-/// Every launcher is started from one thread that lives as long as the gateway:
-/// `--die-with-parent` ties each sandbox to the thread that started it.
+/// Whether `/proc/thread-self`, read as `link`, is this process and thread: a
+/// `/proc` of another process namespace numbers them otherwise.
 #[cfg(target_os = "linux")]
-async fn spawn_lasting(mut cmd: Command) -> std::io::Result<tokio::process::Child> {
+fn names_this_thread(link: &Path, process: u32, thread: u32) -> bool {
+    link == Path::new(&format!("{process}/task/{thread}"))
+}
+
+/// The processes this thread started and has not collected; none where the
+/// system's list cannot be taken to be about this thread.
+#[cfg(target_os = "linux")]
+fn started_by_this_thread() -> Vec<u32> {
+    // SAFETY: takes nothing.
+    let thread = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+    let link = std::fs::read_link("/proc/thread-self");
+    if !link.is_ok_and(|link| names_this_thread(&link, std::process::id(), thread)) {
+        return Vec::new();
+    }
+    let listed = std::fs::read_to_string("/proc/thread-self/children").unwrap_or_default();
+    listed.split_ascii_whitespace().filter_map(|n| n.parse().ok()).collect()
+}
+
+/// Whether the system says that `pid` is a child of this process that has not
+/// been collected.
+#[cfg(target_os = "linux")]
+fn uncollected_child(pid: u32) -> bool {
+    // SAFETY: room for the answer; with WNOWAIT the child is left as it is.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0
+    }
+}
+
+/// Ends and collects `pid` when it is an uncollected child of this process. No
+/// other number is signalled.
+#[cfg(target_os = "linux")]
+fn end_child(pid: u32) {
+    if pid <= 1 || !uncollected_child(pid) {
+        return;
+    }
+    unix_group::kill_group(Some(pid));
+    // SAFETY: a child of this process that nothing else collects.
+    unsafe {
+        if libc::kill(pid as libc::pid_t, libc::SIGKILL) == 0 {
+            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The numbers of the processes this thread has handed back. The clean-up
+    /// after a failed start ends none of them.
+    static HANDED_BACK: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that this thread has handed the process `pid` back.
+#[cfg(target_os = "linux")]
+fn hand_back(pid: Option<u32>) {
+    HANDED_BACK.with(|given| given.borrow_mut().extend(pid));
+}
+
+/// Which processes a failed start ends: those listed after it that were not
+/// listed before it and were not handed back.
+#[cfg(target_os = "linux")]
+fn made_by_the_failed_start(before: &[u32], after: &[u32], handed_back: &[u32]) -> Vec<u32> {
+    after.iter().copied().filter(|pid| !before.contains(pid) && !handed_back.contains(pid)).collect()
+}
+
+/// `start`, and when it fails or panics, the end of any process it made and
+/// did not hand back: that one is ended and collected. The system's list can
+/// leave out a living child, so a process that was handed back is left whether
+/// or not the list named it before.
+#[cfg(target_os = "linux")]
+fn start_or_clear<T>(start: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    // A collected process leaves the record: its number may be given out again.
+    HANDED_BACK.with(|given| given.borrow_mut().retain(|&pid| uncollected_child(pid)));
+    let before = started_by_this_thread();
+    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+    if !matches!(started, Ok(Ok(_))) {
+        let after = started_by_this_thread();
+        for pid in HANDED_BACK.with(|given| made_by_the_failed_start(&before, &after, &given.borrow())) {
+            end_child(pid);
+        }
+    }
+    started.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The jobs of the one launcher thread.
+#[cfg(target_os = "linux")]
+fn launcher_jobs() -> &'static std::sync::mpsc::Sender<LauncherJob> {
     static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<LauncherJob>> = std::sync::OnceLock::new();
-    let jobs = JOBS.get_or_init(launcher_thread);
+    JOBS.get_or_init(launcher_thread)
+}
+
+/// Every launcher is started from one thread that lives as long as the gateway:
+/// `--die-with-parent` ties each sandbox to the thread that started it. The job
+/// holds `held`, whose descriptors the launcher gets, until the start has
+/// returned, and what it gives back ends the launcher's group when dropped.
+#[cfg(target_os = "linux")]
+async fn spawn_lasting(
+    mut cmd: Command,
+    held: Option<run_first::Report>,
+) -> std::io::Result<(unix_group::KillGroupOnDrop, tokio::process::Child, Option<run_first::Report>)> {
+    let jobs = launcher_jobs();
     let runtime = tokio::runtime::Handle::current();
     let (reply, answer) = tokio::sync::oneshot::channel();
     jobs.send(Box::new(move || {
+        // Nobody is waiting any more: the command is not started.
+        if reply.is_closed() {
+            return;
+        }
         let _inside = runtime.enter();
-        let _ = reply.send(cmd.spawn());
+        let started = start_or_clear(|| cmd.spawn()).map(|child| {
+            hand_back(child.id());
+            (unix_group::KillGroupOnDrop(child.id()), child, held)
+        });
+        // Nobody to take it: dropped here, which ends it.
+        let _ = reply.send(started);
     }))
     .map_err(|_| std::io::Error::other("the sandbox launcher thread is gone; TOOL has to be restarted"))?;
     answer.await.map_err(|_| std::io::Error::other("the sandbox launcher failed while starting the command"))?
+}
+
+// What a test has happen in the follow step, on the test's own thread.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum FollowTest {
+    AsUsual,
+    /// The launcher is never let go on.
+    HoldRelease,
+    Panic,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FOLLOW: std::cell::Cell<FollowTest> = const { std::cell::Cell::new(FollowTest::AsUsual) };
 }
 
 /// Whether the installed bubblewrap can say what it started. Asked once.
@@ -2601,7 +2856,7 @@ fn follow_run(git: &mut GitKept) -> std::result::Result<Option<run_first::Report
 
 /// `Err` means the command is not to be started. `runs` holds the private git
 /// folders of runs; `follows` says whether the launcher can report on a run.
-fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&Path>, follows: bool) -> std::result::Result<GitKept, String> {
+fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&GitRuns>, follows: bool) -> std::result::Result<GitKept, String> {
     #[cfg(target_os = "macos")]
     git_rules::seatbelt_rules_known()?;
     let map = git_rules::prepare(workspace_dir, home)?;
@@ -2610,17 +2865,33 @@ fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Pat
         // What would stop the command stops it before a folder is made.
         kept.bwrap = git_rules::bwrap_args(&map, workspace_dir)?;
         kept._launched = Some(git_rules::launched(&map));
-        if let Some((root, found)) = runs.and_then(|r| Some((r, git_rules::private_git_dir(&map, r, home)?))) {
+        let root = match runs {
+            Some(Ok(root)) => Some(root),
+            // Said where a run would have had one: the project has its own
+            // `.git`.
+            Some(Err(line)) => {
+                let own = std::fs::symlink_metadata(map.workspace.join(".git")).is_ok();
+                kept.no_private = own.then(|| line.clone());
+                None
+            }
+            None => None,
+        };
+        if let Some((root, found)) = root.and_then(|r| Some((r, git_rules::private_git_dir(&map, r, home)?))) {
             let found = match follows {
                 true => found,
                 false => Err("the installed bubblewrap cannot report when a run has ended".to_string()),
             };
-            match found.and_then(|git_dir| git_rules::PrivateRun::start(root, &map, workspace_dir, git_dir)) {
-                Ok(run) => {
-                    kept.bwrap = git_rules::bwrap_args_with(&map, workspace_dir, Some(&run))?;
-                    kept.private = Some(run);
-                }
-                Err(why) => kept.no_private = Some(why),
+            // Asked for each run: the repository's settings can have changed.
+            match found.map(|git_dir| (git_takeover::why_read_only_git(&map.workspace), git_dir)) {
+                Ok((Some(sentence), _)) => kept.no_private = Some(git_rules::read_only_git_line(sentence)),
+                Ok((None, git_dir)) => match git_rules::PrivateRun::start(root, &map, workspace_dir, git_dir) {
+                    Ok(run) => {
+                        kept.bwrap = git_rules::bwrap_args_with(&map, workspace_dir, Some(&run))?;
+                        kept.private = Some(run);
+                    }
+                    Err(why) => kept.no_private = Some(git_rules::no_private_line(&why)),
+                },
+                Err(why) => kept.no_private = Some(git_rules::no_private_line(&why)),
             }
         }
     } else {

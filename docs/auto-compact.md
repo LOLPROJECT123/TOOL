@@ -25,6 +25,9 @@ It starts at 85% of the window, or the window less the room for the reply
 set, for every chat or for one, applies when it is lower still. The size of the
 next request is the estimate of the chat's history, or what the last reply's
 request was reported to take plus what was added since, whichever is more.
+The reported message was sent whole and is cut from then on: the report loses
+the same share of itself as that request loses by estimate, rounded up, so
+that rounding alone never makes it too low.
 
 A local engine gets up to 0.8 seconds to say what it has loaded, before your
 message is stored. Leaving the chat meanwhile does not lose the message, and
@@ -41,7 +44,12 @@ what stays fills the window and folding would free little, nothing is done and
 the answer says so. A request that does not fit the window is compacted
 whenever that makes it fit. If pinned messages keep it from fitting, the
 answer says so. Each of these two is said once, and again only after the chat
-was back under the threshold or the gateway restarted.
+was back under the threshold or the gateway restarted. It counts as said when
+it goes out with an answer: a send that is refused or fails before that says
+it the next time. A streamed reply carries it in its first frame; a client
+that leaves before reading it finds it there if it attaches again while the
+run is kept, and is not told a second time. A client that leaves during a
+non-streamed answer does not see the notice, and it counts as told.
 
 Pin messages the model must always see.
 
@@ -63,11 +71,12 @@ On the phone layout, open a chat, tap the Model button above the message box and
 | Route | What it does |
 | --- | --- |
 | `GET /api/autocompact`, `PUT /api/autocompact` | The setting for every chat: `{"enabled": true, "limit_tokens": 50000}`. A field left out or `null` means the default. |
-| `GET /api/sessions/{id}/autocompact` | One chat: what applies, and `outlook` with `state`, `message`, `window` (exact, estimated or unknown), `threshold` and `next_message_tokens`. `provider` and `model_id` may name the model the next message goes to. |
+| `GET /api/sessions/{id}/autocompact` | One chat: what applies, and `outlook` with `state`, `message`, `window` (exact, estimated or unknown), `threshold` and `next_message_tokens`. `provider`, `model_id`, `endpoint` and `context_limit` may name what a message can name, so that the same window is used. Only an engine on this computer is asked. |
 | `PUT /api/sessions/{id}/autocompact` | The chat's own setting. `"enabled": true` also ends a pause. |
 
 `state` is `off`, `unknown_window`, `ok`, `soon` (from 90% of the threshold),
 `next_message` or `cannot_help`. A chat's answer to a message carries
 `compaction` and `auto_compaction_notice` when something happened.
 
-`next_message_tokens` does not include the text you are about to type.
+The answer is for a short message. `next_message_tokens` does not include the
+text you are about to type, so a long message can change what happens.
