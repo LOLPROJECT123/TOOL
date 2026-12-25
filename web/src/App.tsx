@@ -1217,7 +1217,7 @@ export default function App() {
           {([
             ['discovery','⬢','Hardware & Models', discovery ? String(discovery.local_models.length) : '…'],
             ['providers','⬣','Providers · BYOK Vault','12+'],
-            ['fleet','⬔','Fleet & Remote','Mesh'],
+            ['fleet','⬔','Other devices',''],
             ['metrics','◍','Metrics & Usage', String(usage.length)],
             ['settings','⚙','Settings','Local'],
           ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
@@ -1276,7 +1276,7 @@ export default function App() {
               {tab === 'teams' && 'Teams & Auto-Router'}
               {tab === 'benchmark' && 'Eval Arena'}
               {tab === 'terminal' && 'Terminal & Sandbox'}
-              {tab === 'fleet' && 'Fleet & Remote'}
+              {tab === 'fleet' && 'Other devices'}
               {tab === 'agents' && 'Agents · SuperBot Teammates'}
               {tab === 'blackboard' && 'Blackboard & Offline'}
               {tab === 'packages' && 'Packages & Audit'}

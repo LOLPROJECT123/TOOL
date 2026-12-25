@@ -7,6 +7,9 @@ use std::process::Command;
 fn git(folder: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=", "-c", "commit.gpgsign=false"])
+        // Every call here sets up: no upkeep in the background, which would
+        // still be at work while a test reads or removes objects.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(folder)
         .output()
