@@ -307,7 +307,8 @@ pub(crate) struct PrivateRun {
 
 /// What is known of the run's first process.
 enum Followed {
-    /// No launcher was started.
+    /// No launcher starts this run: only a test's stand-in is run so.
+    #[cfg_attr(not(test), allow(dead_code))]
     Not,
     /// One was, and its first process is not held.
     Lost,
@@ -323,7 +324,7 @@ impl PrivateRun {
         }
         let seen = Seen { settings: Settings::Copy, objects: PathBuf::from(OBJECTS_AT), hooks: ws.join(".git/hooks") };
         let private = git_private::snapshot(root, &name, &map.workspace, &git_dir, &seen)?;
-        Ok(PrivateRun { root: root.to_path_buf(), name, git_dir, private: private.git_dir, followed: Followed::Not, _status: None, done: false })
+        Ok(PrivateRun { root: root.to_path_buf(), name, git_dir, private: private.git_dir, followed: Followed::Lost, _status: None, done: false })
     }
 
     /// The folder of this run.
@@ -378,6 +379,12 @@ impl PrivateRun {
             self.launched(pid, launcher);
         }
         self._status = Some(release.release());
+    }
+
+    /// For a test's stand-in, which no launcher starts.
+    #[cfg(test)]
+    pub(crate) fn no_launcher(&mut self) {
+        self.followed = Followed::Not;
     }
 
     /// The command was never started.
@@ -464,7 +471,7 @@ pub(crate) fn end_unfinished_runs(root: &Path, folders: Vec<PathBuf>) -> Vec<Str
                 Ok(())
             }
             // Without a record the command was never started.
-            Err(_) if std::fs::symlink_metadata(folder.join("record.json")).is_err() => git_private::discard(root, name),
+            Err(_) if has_no_record(&folder) => git_private::discard(root, name),
             Err(_) => git_private::keep(root, name),
         };
         if let Err(e) = done {
@@ -473,6 +480,21 @@ pub(crate) fn end_unfinished_runs(root: &Path, folders: Vec<PathBuf>) -> Vec<Str
     }
     git_private::sweep(root, SystemTime::now(), KEPT_FOR, KEPT_CAP);
     lines
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has the look for a run's record give.
+    pub(crate) static TEST_RECORD_LOOK: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the run's record is not there. A look that fails in another way
+/// does not say so.
+fn has_no_record(folder: &Path) -> bool {
+    let look = std::fs::symlink_metadata(folder.join("record.json"));
+    #[cfg(test)]
+    let look = TEST_RECORD_LOOK.get().map_or(look, |kind| Err(kind.into()));
+    look.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The line for a run that has no private folder.
@@ -506,6 +528,7 @@ fn reason(why: Why) -> &'static str {
         Why::OwnerMoved => "you changed it meanwhile",
         Why::IndexLocked => "another program holds the index lock",
         Why::MarksOrSparse => "your staging area has marks or sparse checkout",
+        Why::IndexNotKept => "your staging area could not be kept as it is",
         Why::InProgress => "a merge, rebase or the like is not finished",
         Why::OtherWorktree => "the branch is checked out in another worktree",
         Why::BadIndex => "the command's staging area cannot be used",
@@ -514,6 +537,7 @@ fn reason(why: Why) -> &'static str {
         Why::Refused => "git did not accept it",
         Why::Recovered => "the gateway stopped during the run",
         Why::Submodules => "it adds or changes a submodule entry",
+        Why::NotChecked => "it could not be checked for submodule entries",
         // A case added to the take-over without words of its own.
         #[allow(unreachable_patterns)]
         _ => "it could not be applied",

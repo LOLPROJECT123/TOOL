@@ -395,9 +395,8 @@ export function unconfirmedText(
 
 /**
  * How high the popover may be, and how far down over the strip it has to come,
- * so that its Close button stays on the page. `anchorTop` is the strip's top
- * edge; `page` is the layout's own box, which a phone keyboard makes lower and
- * moves, and which cuts off what sticks out.
+ * so that its Close button stays in view. `anchorTop` is the strip's top
+ * edge; `page` is the box the popover may use, which cuts off what sticks out.
  */
 export function popoverFit(anchorTop: number, page: { top: number; height: number }) {
   // The gap under the popover and the same again above it.
@@ -418,7 +417,18 @@ export function popoverFit(anchorTop: number, page: { top: number; height: numbe
  * page that gets higher, which pushes the strip up without resizing the others.
  */
 export function popoverBoxes<T>(popover: { closest(selector: string): T | null }): T[] {
-  return ['.m-root', '.m-home-dock', '.m-main'].map((s) => popover.closest(s)).filter((box) => box !== null);
+  return ['.m-root', '.m-home-dock', '.m-main', '.chat-wrap', '.composer-dock']
+    .map((s) => popover.closest(s))
+    .filter((box) => box !== null);
+}
+
+/**
+ * The box the popover may use: the phone layout's own, which a keyboard makes
+ * lower and moves, or the full layout's chat column, which has the top bar above
+ * it. Null stands for the whole page.
+ */
+export function popoverBounds<T>(popover: { closest(selector: string): T | null }): T | null {
+  return popover.closest('.m-root') ?? popover.closest('.chat-wrap');
 }
 
 /**
@@ -662,6 +672,20 @@ export function buildHistoryDays(history: UsageHistoryResponse): HistoryDisplayI
     }
   }
   return items;
+}
+
+/**
+ * What the strip says in words when the context percentage is not known. Null
+ * once it is known, and while this chat's figures have not been read.
+ */
+export function contextUnknownText(
+  data: UsageMeterResponse | null,
+  options?: { selectedModel?: string; selectedProvider?: string },
+): string | null {
+  if (!data) return null;
+  const ctx = effectiveContext(data.context, options?.selectedModel, options?.selectedProvider);
+  if (ringPercent(ctx.percent) !== null) return null;
+  return ctx.staleForSelectedModel ? 'Context: not known yet for this model' : 'Context: not known yet';
 }
 
 export interface CompactPill {

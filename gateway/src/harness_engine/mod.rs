@@ -875,39 +875,48 @@ fn ends_word(text: &str, end: usize) -> bool {
     }
 }
 
-/// Whether `at..end` sits inside a longer hex token (such as a UUID group
-/// `42fa`, a commit SHA `82fa4c1`, `#2fa804`, or `0x2fa8`), not standalone
-/// `"2FA"` or `"2FA123456"`.
+fn is_small_hex(c: &u8) -> bool {
+    c.is_ascii_digit() || (b'a'..=b'f').contains(c)
+}
+
+/// Whether the run of four that starts at `from` is a group of a UUID in small
+/// letters.
+fn is_uuid_group(b: &[u8], from: usize) -> bool {
+    [9, 14, 19].iter().any(|&offset| {
+        let Some(start) = from.checked_sub(offset) else { return false };
+        b.get(start..start + 36).is_some_and(|id| {
+            id.iter().enumerate().all(|(n, c)| if matches!(n, 8 | 13 | 18 | 23) { *c == b'-' } else { is_small_hex(c) })
+        }) && !start.checked_sub(1).is_some_and(|n| b[n].is_ascii_alphanumeric())
+            && !b.get(start + 36).is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
+/// Whether the hit at `at..end` is part of an id or a hash and no word, since
+/// hex digits can spell "2fa": it lies in a run of letters and digits that is
+/// all small hex and either six long or more or written after "0x", or in a
+/// group of a UUID. A run that begins with the hit and goes on with decimal
+/// digits alone still counts, as "2fa482913" does: a code written behind its
+/// name. The few ids of that shape stay held back. After "#" it is a colour or
+/// a number, not a code.
 fn in_hex_token(text: &str, at: usize, end: usize) -> bool {
     let b = text.as_bytes();
-    let start = b[..at].iter().rposition(|c| !c.is_ascii_alphanumeric()).map_or(0, |i| i + 1);
-    let stop = b[end..].iter().position(|c| !c.is_ascii_alphanumeric()).map_or(b.len(), |i| end + i);
-    let token = &b[start..stop];
-    if token.len() <= end - at {
-        return false;
+    let from = b[..at].iter().rposition(|c| !c.is_ascii_alphanumeric()).map_or(0, |n| n + 1);
+    let to = b[end..].iter().position(|c| !c.is_ascii_alphanumeric()).map_or(b.len(), |n| end + n);
+    let run = &b[from..to];
+    let (digits, long) = run.strip_prefix(b"0x").map_or((run, run.len() >= 6), |digits| (digits, true));
+    if long && digits.iter().all(is_small_hex) {
+        let code = from == at && to > end && b[end..to].iter().all(u8::is_ascii_digit);
+        return !code || b[..from].ends_with(b"#");
     }
-    let is_hex = token.iter().all(u8::is_ascii_hexdigit)
-        || (token.len() > 2 && token[..2].eq_ignore_ascii_case(b"0x") && token[2..].iter().all(u8::is_ascii_hexdigit));
-    if !is_hex {
-        return false;
-    }
-    // Keep uppercase "2FA" directly followed by 4+ decimal digits ("2FA123456").
-    let upper_code = start == at
-        && &text[at..end] == "2FA"
-        && stop - end >= 4
-        && b[end..stop].iter().all(u8::is_ascii_digit);
-    !upper_code
+    to - from == 4 && is_uuid_group(b, from)
 }
 
 /// Whether `marker`, or its plural, stands in `text` as a word of its own.
 fn has_whole_word(text: &str, marker: &str) -> bool {
     text.to_ascii_lowercase().match_indices(marker).any(|(at, _)| {
         let end = at + marker.len();
-        if marker == "2fa" && in_hex_token(text, at, end) {
-            return false;
-        }
         let plural = text[end..].starts_with(['s', 'S']) && ends_word(text, end + 1);
-        begins_word(text, at) && (plural || ends_word(text, end))
+        begins_word(text, at) && (plural || ends_word(text, end)) && !in_hex_token(text, at, end)
     })
 }
 
@@ -1463,6 +1472,88 @@ mod tests {
             "footprint", "className", "classname", "spinner", "opinion", "spinValue", "spinnumber", "hotpath",
             "advise2fast", "lessnumbers", "classnumber", "sendping", "getpinned", "centerpin", "spininput", "forgetpins2", "caf\u{e9}otp", "mfa", "cvc", "spin 1234",
         ], false);
+    }
+
+    /// Ids as TOOL makes them, drawn from a fixed seed: a bot's, a channel's,
+    /// 32 hex digits and a UUID.
+    fn made_ids(each: usize) -> Vec<String> {
+        let mut seed: u64 = 0x2026_1224;
+        let mut hex = move |len: usize| -> String {
+            (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    b"0123456789abcdef"[(seed >> 20) as usize % 16] as char
+                })
+                .collect()
+        };
+        (0..each)
+            .flat_map(|_| {
+                [
+                    format!("helper-{}", hex(6)),
+                    format!("ch-{}", hex(8)),
+                    hex(32),
+                    format!("{}-{}-4{}-a{}-{}", hex(8), hex(4), hex(3), hex(3), hex(12)),
+                ]
+            })
+            .collect()
+    }
+
+    /// The shape that stays held back: "2fa" and then decimal digits alone.
+    fn reads_as_a_code(id: &str) -> bool {
+        id.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+            run.len() >= 6 && run.strip_prefix("2fa").is_some_and(|rest| rest.bytes().all(|c| c.is_ascii_digit()))
+        })
+    }
+
+    #[test]
+    fn ids_made_of_hex_are_not_held_back() {
+        let ids = made_ids(30_000);
+        let mut held = 0;
+        for (n, id) in ids.iter().enumerate().filter(|(_, id)| !reads_as_a_code(id)) {
+            // Alone, to a bot, before a colon and in a sentence, by turns.
+            let text = match (n / 4) % 4 {
+                0 => id.clone(),
+                1 => format!("@{id} hello"),
+                2 => format!("{id}: text"),
+                _ => format!("please ask {id} about the 3 open items"),
+            };
+            held += usize::from(owner_only(&text));
+        }
+        assert_eq!(held, 0, "of {} ids", ids.len());
+        check(
+            &[
+                "@helper-12fa94 hello",
+                "helper-a42fa0: text",
+                "ch-12fa94bc",
+                "0123456789abcdef012fa34567890123",
+                "12345678-12fa-4abc-9def-abcdefabcdef",
+                "see 12345678-abcd-42fa-9def-abcdefabcdef now",
+                "12345678-abcd-4abc-2fa1-abcdefabcdef",
+                "offset 0x12fa8",
+                "border #2fa482913",
+            ],
+            false,
+        );
+    }
+
+    #[test]
+    fn the_code_word_still_counts_beside_and_behind_ids() {
+        check(
+            &[
+                "2fa", "2FA please", "enable2FA", "send2fa", "2fadigits", "2facode", "2fa: 123456", "my-2fa-123456",
+                "12FA94", "2fa123456", "2fa482913", "helper-2fa123456 ok", "@helper-12fa94 my otp is 123456",
+                "ch-12fa94bc needs a 2FA code",
+            ],
+            true,
+        );
+        let token = ["gh", "p_", "a1B2c3D4"].concat();
+        for (n, id) in made_ids(3).iter().enumerate() {
+            for (m, between) in [" ", ":", ": ", "/", "\n", "="].into_iter().enumerate() {
+                assert!(owner_only(&[id, between, &token].concat()), "id {n}, between {m}");
+            }
+        }
     }
 
     #[test]

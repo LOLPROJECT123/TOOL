@@ -851,3 +851,142 @@ fn a_repository_that_borrows_objects_from_outside_gets_no_take_over() {
     assert!(out.nothing_taken.is_some() && out.moved.is_empty(), "{out:?}");
     assert_eq!(everything(&run.git_dir), before);
 }
+
+/// The run's commit, on `main`.
+fn committed() -> (Run, String) {
+    let run = Run::new();
+    let new = run.commit("b.txt");
+    (run, new)
+}
+
+fn fail(calls: &[(&str, bool)]) {
+    FAILING.set(calls.iter().map(|(needle, made)| (needle.to_string(), *made)).collect());
+}
+
+#[test]
+fn a_new_commit_whose_entries_cannot_be_listed_is_held() {
+    let (run, new) = committed();
+    let before = run.id("main");
+    fail(&[(new.as_str(), false)]);
+    let out = run.take();
+    assert!(FAILING.with_borrow(Vec::is_empty), "the listing was not asked for");
+    assert_eq!(run.id("main"), before, "{out:?}");
+    assert!(out.kept.iter().any(|k| k.id == new && k.why == Why::NotChecked), "{out:?}");
+    assert!(out.left_behind.iter().any(|l| l.contains("could not be checked for submodule entries")), "{out:?}");
+    assert!(!out.left_behind.iter().any(|l| l.contains("of a submodule entry")), "{out:?}");
+}
+
+#[test]
+fn a_tag_of_a_file_is_taken_over() {
+    let run = Run::new();
+    let blob = run.command_with(&["hash-object", "-w", "--stdin"], b"x\n");
+    run.command(&["tag", "file", &blob]);
+    let out = run.take();
+    assert_eq!(run.id("refs/tags/file"), blob, "{out:?}");
+}
+
+#[test]
+fn an_unmerged_staging_area_is_left_as_it_is() {
+    let run = Run::after(|ws| {
+        std::fs::write(ws.join("a.txt"), "stashed\n").unwrap();
+        done_with(&["stash", "push", "-q"], ws, &[]);
+        std::fs::write(ws.join("a.txt"), "other\n").unwrap();
+        done_with(&["commit", "-qam", "two"], ws, &[]);
+        assert!(!host_git(&["stash", "pop", "-q"], ws, &[]).status.success(), "a conflict");
+    });
+    assert_ne!(run.owner(&["ls-files", "-u"]), "");
+    std::fs::write(run.ws.join("a.txt"), "resolved\n").unwrap();
+    run.command(&["add", "a.txt"]);
+    run.command(&["commit", "-qm", "three"]);
+    let new = run.command(&["rev-parse", "HEAD"]);
+    held(&run, &new, Why::IndexNotKept);
+    assert_ne!(run.owner(&["ls-files", "-u"]), "");
+}
+
+#[test]
+fn a_staging_area_that_cannot_be_copied_is_left_as_it_is() {
+    let (run, new) = committed();
+    fail(&[("copy-of-the-index", false)]);
+    held(&run, &new, Why::IndexNotKept);
+    run.usable();
+}
+
+#[test]
+fn without_the_ref_that_holds_the_old_staging_area_no_new_one_goes_in() {
+    let run = Run::after(|ws| {
+        std::fs::write(ws.join("c.txt"), "c\n").unwrap();
+        done_with(&["add", "c.txt"], ws, &[]);
+    });
+    let new = run.commit("b.txt");
+    fail(&[("index-before", false)]);
+    held(&run, &new, Why::IndexNotKept);
+    assert_eq!(run.owner(&["for-each-ref", "refs/tool-kept/run-1/index-before"]), "");
+}
+
+#[test]
+fn a_change_that_reported_a_failure_is_changed_back_or_named() {
+    let forward = "update refs/heads/main ";
+    for back_fails in [false, true] {
+        let (run, new) = committed();
+        let before = run.id("main");
+        fail(&[(forward, true), (forward, false)][..if back_fails { 2 } else { 1 }]);
+        let out = run.take();
+        FAILING.set(Vec::new());
+        assert!(out.kept.iter().any(|k| k.id == new && k.why == Why::Refused), "{out:?}");
+        let named = out.left_behind.iter().any(|l| l.contains("refs/heads/main was changed and could not be changed back"));
+        assert_eq!(named, back_fails, "{out:?}");
+        assert_eq!(run.id("main"), if back_fails { new } else { before }, "{out:?}");
+        assert!(out.moved.is_empty(), "{out:?}");
+    }
+}
+
+#[test]
+fn a_worktree_added_meanwhile_keeps_its_branch() {
+    let run = Run::new();
+    let other = run.ws.parent().unwrap().join("other");
+    let side = run.id("side");
+    let tree = run.command(&["rev-parse", "HEAD^{tree}"]);
+    let new = run.command(&["commit-tree", &tree, "-m", "two", "-p", &side]);
+    run.command(&["update-ref", "refs/heads/side", &new]);
+    let ws = run.ws.clone();
+    let add = move || {
+        done_with(&["worktree", "add", "-q", other.to_str().unwrap(), "side"], &ws, &[]);
+    };
+    MEANWHILE.set(Some((Step::Others, Box::new(add))));
+    let out = run.take();
+    assert_eq!(whys(&out), [("heads/side".into(), Why::OtherWorktree)], "{out:?}");
+    assert_eq!(run.id("side"), side);
+}
+
+/// Another program's lock in place of TOOL's, right before the rename.
+fn replace_the_lock(run: &Run) {
+    let lock = run.git_dir.join("index.lock");
+    let replace = move || {
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::write(&lock, "another's").unwrap();
+    };
+    MEANWHILE.set(Some((Step::Index, Box::new(replace))));
+}
+
+#[test]
+fn a_lock_that_is_no_longer_tools_is_not_made_the_index() {
+    let (run, new) = committed();
+    replace_the_lock(&run);
+    held(&run, &new, Why::IndexLocked);
+    assert_eq!(std::fs::read(run.git_dir.join("index.lock")).unwrap(), b"another's");
+}
+
+#[test]
+fn a_finished_change_does_not_make_another_lock_the_index() {
+    let (run, new) = committed();
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    let index = std::fs::read(run.git_dir.join("index")).unwrap();
+    replace_the_lock(&run);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert_eq!(std::fs::read(run.git_dir.join("index")).unwrap(), index, "{out:?}");
+    assert_eq!(std::fs::read(run.git_dir.join("index.lock")).unwrap(), b"another's");
+    assert!(!out.index_updated && out.left_behind.iter().any(|l| l.contains("index lock was gone")), "{out:?}");
+    assert_eq!(run.id("main"), new);
+}

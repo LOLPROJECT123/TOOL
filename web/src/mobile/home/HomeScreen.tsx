@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { ModelPicker } from '../../components/ModelPicker';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
@@ -11,6 +11,7 @@ import { NeedsYou } from './NeedsYou';
 import { ChatRows } from './Sidebar';
 import { lockLine } from './normalize';
 import type { Chat } from './useChat';
+import { useReadOnOpen } from './useReadOnOpen';
 
 interface Props {
   chat: Chat;
@@ -42,12 +43,8 @@ export function HomeScreen(props: Props) {
   const [modelNote, setModelNote] = useState('');
   // Home is shown again: the lock may have changed meanwhile.
   const { readLock } = chat;
-  useEffect(() => {
-    if (props.active) void readLock();
-  }, [props.active, readLock]);
-  useEffect(() => {
-    if (privacyOpen) void readLock();
-  }, [privacyOpen, readLock]);
+  useReadOnOpen(props.active, readLock);
+  useReadOnOpen(privacyOpen, readLock);
   const openModels = () => {
     if (!chat.ready) return;
     setModelNote('');
