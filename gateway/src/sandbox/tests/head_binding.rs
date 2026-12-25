@@ -22,7 +22,11 @@ fn init(dir: &Path, commit: bool) {
     git(dir, &["config", "user.email", "test@local"]);
     git(dir, &["config", "user.name", "Test"]);
     if commit {
-        commit_file(dir, "base.txt");
+        // No upkeep in the background from setting up: it would still be at work
+        // while a test writes under `.git` by hand.
+        std::fs::write(dir.join("base.txt"), "base.txt").unwrap();
+        git(dir, &["add", "base.txt"]);
+        git(dir, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "base.txt"]);
     }
 }
 

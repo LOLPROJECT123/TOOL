@@ -29,7 +29,8 @@ fn repo(root: &Path, name: &str) -> PathBuf {
     }
     std::fs::write(r.join("a.txt"), "a\n").unwrap();
     git(&r, &["add", "."]);
-    git(&r, &["commit", "-q", "-m", "init"]);
+    // No upkeep in the background: it drops a hand-made worktree entry that leads nowhere.
+    git(&r, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "init"]);
     r
 }
 
