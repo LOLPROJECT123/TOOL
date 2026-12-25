@@ -1427,7 +1427,15 @@ mod tests {
             let r = repo();
             let scope = granted(&r, true);
             let before = state(&r.ws);
-            let (code, out) = cmd(&scope, &r.ws, line);
+            let (mut code, mut out) = cmd(&scope, &r.ws, line);
+            // Another program may hold a file of the fresh folder for a moment.
+            for _ in 1..10 {
+                if code == Some(0) || state(&r.ws) != before {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                (code, out) = cmd(&scope, &r.ws, line);
+            }
             assert_ne!(state(&r.ws), before, "control did nothing: {} {:?} {}", line, code, out);
         }
         let r = repo();

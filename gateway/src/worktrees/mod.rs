@@ -1069,7 +1069,7 @@ fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], e
     for key in keys {
         if key.starts_with("hook.") {
             return Err(format!(
-                "the repository's git config defines a hook ({}) that git would run, which this gateway cannot switch off; remove it from the repository's .git/config to use worktrees here",
+                "the repository's git config defines a hook ({}) that git would run, which this gateway cannot switch off; remove it from the repository's .git/config so that TOOL can run git there",
                 key
             ));
         }
