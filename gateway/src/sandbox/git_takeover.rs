@@ -92,6 +92,8 @@ pub(crate) enum Why {
     IndexLocked,
     /// The owner's staging area has marks, or sparse checkout is on.
     MarksOrSparse,
+    /// The owner's staging area could not be kept as it is.
+    IndexNotKept,
     /// A merge, rebase, cherry-pick, revert or bisect is not finished.
     InProgress,
     /// The branch is checked out in another worktree.
@@ -108,6 +110,8 @@ pub(crate) enum Why {
     Recovered,
     /// It adds or changes a submodule entry.
     Submodules,
+    /// Its entries could not be listed, so it may change a submodule entry.
+    NotChecked,
 }
 
 /// Something that is named to the owner and not applied.
@@ -222,6 +226,22 @@ thread_local! {
     static STOP_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
     /// Every git subcommand that was run.
     static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Calls that fail, each once: what names the call, and whether it is made
+    /// all the same before the failure is reported.
+    static FAILING: std::cell::RefCell<Vec<(String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Done once, when the take-over reaches the step.
+    static MEANWHILE: std::cell::RefCell<Option<(Step, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The next failure for a call with this argument, or (for `update-ref`) with
+/// this in its input.
+#[cfg(test)]
+fn test_failure(args: &[&str], input: &[u8]) -> Option<bool> {
+    let fed = |needle: &str| args.contains(&"update-ref") && String::from_utf8_lossy(input).contains(needle);
+    FAILING.with_borrow_mut(|all| {
+        let at = all.iter().position(|(needle, _)| args.contains(&needle.as_str()) || fed(needle))?;
+        Some(all.remove(at).1)
+    })
 }
 
 /// Why a take-over ended early.
@@ -304,6 +324,8 @@ struct Taking<'a> {
     journal: Journal,
     /// The journal of an earlier attempt.
     earlier: Option<Journal>,
+    /// The new commits whose entries could not be listed.
+    unchecked: std::cell::RefCell<BTreeSet<String>>,
     /// Until when objects may be received.
     deadline: Option<Instant>,
 }
@@ -355,7 +377,7 @@ impl<'a> Taking<'a> {
         };
         let mode = if earlier.is_some() { Mode::Recover } else { mode };
         let journal = earlier.clone().unwrap_or(Journal { step: Step::Objects, lock: None, plan: None });
-        Ok(Taking { run_dir, git_dir, tree, private, work, name, record, mode, journal, earlier, deadline: None })
+        Ok(Taking { run_dir, git_dir, tree, private, work, name, record, mode, journal, earlier, deadline: None, unchecked: Default::default() })
     }
 
     fn empty_work(&self) -> Result<(), Stop> {
@@ -386,11 +408,23 @@ impl<'a> Taking<'a> {
 
     /// A place where a test stops as if the gateway had.
     fn point(&self, _step: Step) -> Result<(), Stop> {
+        self.meanwhile(_step);
         #[cfg(test)]
         if STOP_AT.get() == Some(_step) {
             return Err(Stop::Here);
         }
         Ok(())
+    }
+
+    /// A place where a test changes something beside the take-over.
+    fn meanwhile(&self, _step: Step) {
+        #[cfg(test)]
+        {
+            let due = MEANWHILE.with_borrow_mut(|m| if m.as_ref().is_some_and(|(at, _)| *at == _step) { m.take() } else { None });
+            if let Some((_, happen)) = due {
+                happen();
+            }
+        }
     }
 
     /// What an earlier attempt had begun.
@@ -451,10 +485,18 @@ impl<'a> Taking<'a> {
         if ours {
             let all_there = plan.refs.iter().all(|(n, _, new)| refs.get(n) == Some(new))
                 && plan.head.as_ref().is_none_or(|(_, new)| head == *new);
-            if finishing && all_there && plan.install && std::fs::rename(&lock_file, &index).is_ok() {
+            let wanted = finishing && all_there && plan.install;
+            if wanted {
+                self.meanwhile(Step::Index);
+            }
+            let still = earlier.lock.as_ref().is_some_and(|l| lock_id(&lock_file).as_ref() == Some(l));
+            if wanted && still && std::fs::rename(&lock_file, &index).is_ok() {
                 out.index_updated = true;
             } else if let Some(lock) = &earlier.lock {
                 remove_own_lock(&lock_file, lock);
+            }
+            if wanted && !still {
+                out.left_behind.push("an unfinished change: TOOL's index lock was gone, so the staging area was not changed".into());
             }
         } else if earlier.step == Step::Refs && !installed {
             out.left_behind.push("an unfinished change: TOOL's index lock was gone, so nothing more was changed".into());
@@ -549,6 +591,8 @@ impl<'a> Taking<'a> {
         }
 
         self.step(Step::Others)?;
+        // Asked again: a worktree may have been added by now.
+        let elsewhere = self.checked_out_elsewhere()?;
         for name in left.changed.iter().filter(|n| !in_unit(n)) {
             self.one_ref(&left, name, &elsewhere, &submodules, out)?;
         }
@@ -814,6 +858,14 @@ impl<'a> Taking<'a> {
             .map_err(|_| Stop::Nothing("some of the command's objects are missing or were not accepted".into()))
     }
 
+    /// Why a commit among those is held.
+    fn why_held(&self, id: &str) -> Why {
+        match self.unchecked.borrow().contains(id) {
+            true => Why::NotChecked,
+            false => Why::Submodules,
+        }
+    }
+
     /// The new commits whose tree has a submodule entry that the value before
     /// (or else HEAD's, when the run began) does not have.
     fn submodule_tips(&self, left: &Left, env: &[(&str, &Path)]) -> Result<BTreeSet<String>, Stop> {
@@ -821,17 +873,27 @@ impl<'a> Taking<'a> {
             Some(branch) => self.record.refs.get(branch).cloned(),
             None => Some(self.record.head.clone()),
         };
-        let entries = |id: &str| -> BTreeSet<Vec<u8>> {
-            // A tag of a blob has no tree, and no entries.
-            let out = self.git(env, &["ls-tree", "-r", "-z", id], &[]).unwrap_or_default();
-            out.split(|b| *b == 0).filter(|e| e.starts_with(b"160000 ")).map(<[u8]>::to_vec).collect()
+        // `None`: the entries could not be listed.
+        let entries = |id: &str| -> Option<BTreeSet<Vec<u8>>> {
+            match self.git(env, &["ls-tree", "-r", "-z", id], &[]) {
+                Ok(out) => Some(out.split(|b| *b == 0).filter(|e| e.starts_with(b"160000 ")).map(<[u8]>::to_vec).collect()),
+                // A tag of a blob has no tree, and no entries.
+                Err(_) => {
+                    let kind = self.git(env, &["cat-file", "-t", &format!("{id}^{{}}")], &[]);
+                    kind.is_ok_and(|k| k.starts_with(b"blob")).then(BTreeSet::new)
+                }
+            }
         };
         let mut found = BTreeSet::new();
         for tip in self.tips(left) {
             let name = left.changed.iter().find(|n| left.refs.get(*n).is_some_and(|v| v == tip));
             let base = name.and_then(|n| self.record.refs.get(n)).or(start.as_ref());
-            let base = base.map(|b| entries(b)).unwrap_or_default();
-            if !entries(tip).is_subset(&base) {
+            let base = base.and_then(|b| entries(b)).unwrap_or_default();
+            let listed = entries(tip);
+            if listed.is_none() {
+                self.unchecked.borrow_mut().insert(tip.to_string());
+            }
+            if listed.is_none_or(|new| !new.is_subset(&base)) {
                 found.insert(tip.to_string());
             }
         }
@@ -935,7 +997,7 @@ impl<'a> Taking<'a> {
         // that is what stood in the way.
         let merge = matches!(
             why,
-            Why::OwnerMoved | Why::IndexLocked | Why::MarksOrSparse | Why::InProgress | Why::BadIndex | Why::Recovered | Why::Refused
+            Why::OwnerMoved | Why::IndexLocked | Why::MarksOrSparse | Why::IndexNotKept | Why::InProgress | Why::BadIndex | Why::Recovered | Why::Refused
         );
         let command = merge.then(|| format!("git merge {KEPT_REFS}/{}/HEAD", self.name));
         self.hold("HEAD", id, why, command, out)
@@ -1033,10 +1095,13 @@ impl<'a> Taking<'a> {
         if why == Why::Submodules {
             out.left_behind.push("a change of a submodule entry, which is not applied".into());
         }
+        if why == Why::NotChecked {
+            out.left_behind.push("a change that could not be checked for submodule entries, which is not applied".into());
+        }
         if left.head != self.record.head {
             let command = target(&left.head)
                 .and_then(|t| t.strip_prefix("refs/heads/"))
-                .filter(|b| safe_word(b) && why != Why::Submodules)
+                .filter(|b| safe_word(b) && !matches!(why, Why::Submodules | Why::NotChecked))
                 .map(|b| format!("git switch {b}"));
             out.name("a switch to another branch or commit".into(), command);
         }
@@ -1067,8 +1132,10 @@ impl<'a> Taking<'a> {
             return Ok(Err(Why::Refused));
         }
         let detached = is_id(&left.head).then_some(&left.head);
-        if changed.iter().filter_map(|n| left.refs.get(*n)).chain(detached).any(|id| submodules.contains(id)) {
-            return Ok(Err(Why::Submodules));
+        let held: Vec<Why> = changed.iter().filter_map(|n| left.refs.get(*n)).chain(detached).filter(|id| submodules.contains(*id)).map(|id| self.why_held(id)).collect();
+        // A change that is known is named before one that could not be told.
+        if let Some(first) = held.first() {
+            return Ok(Err(if held.contains(&Why::Submodules) { Why::Submodules } else { *first }));
         }
         let seen = self.seen()?;
         let owners = self.owners_listing()?;
@@ -1088,25 +1155,36 @@ impl<'a> Taking<'a> {
             if seen.marks {
                 return Ok(Err(Why::MarksOrSparse));
             }
-            before = self.tree_of_owners_index()?;
+            before = match self.tree_of_owners_index()? {
+                Ok(tree) => tree,
+                Err(()) => return Ok(Err(Why::IndexNotKept)),
+            };
         }
         if seen.sparse && left.index_changed {
             return Ok(Err(Why::MarksOrSparse));
         }
 
-        let lock = match self.lock(new_index.as_deref())? {
-            Some(lock) => lock,
-            None => return Ok(Err(Why::IndexLocked)),
+        // Held before anything is locked: without it no index goes in.
+        let held = before.map(|tree| (format!("{KEPT_REFS}/{}/index-before", self.name), tree));
+        if let Some((name, tree)) = &held {
+            if self.update_refs(&format!("update {name} {tree}\n")).is_err() {
+                return Ok(Err(Why::IndexNotKept));
+            }
+        }
+        let not_needed = |taking: &Self| {
+            if let Some((name, tree)) = &held {
+                let _ = taking.update_refs(&format!("delete {name} {tree}\n"));
+            }
         };
-        let result = self.locked(left, unit, &changed, new_index.is_some(), &seen, out);
+
+        let Some(lock) = self.lock(new_index.as_deref())? else {
+            not_needed(self);
+            return Ok(Err(Why::IndexLocked));
+        };
+        let result = self.locked(left, unit, &changed, new_index.is_some(), &lock, &seen, out);
         if matches!(result, Ok(Ok(true))) {
             // The index went in: the lock file is now the index.
-            if let Some(tree) = before {
-                let name = format!("{KEPT_REFS}/{}/index-before", self.name);
-                if self.update_refs(&format!("update {name} {tree}\n")).is_ok() {
-                    out.index_before = Some(name);
-                }
-            }
+            out.index_before = held.map(|(name, _)| name);
             return Ok(Ok(()));
         }
         #[cfg(test)]
@@ -1114,6 +1192,7 @@ impl<'a> Taking<'a> {
             return Err(Stop::Here);
         }
         self.unlock(&lock);
+        not_needed(self);
         Ok(result?.map(drop))
     }
 
@@ -1132,13 +1211,24 @@ impl<'a> Taking<'a> {
 
     /// The owner's staging area as a tree, when it holds something HEAD's
     /// commit does not.
-    fn tree_of_owners_index(&self) -> Result<Option<String>, Stop> {
+    /// `Err(())` when it cannot be made into a tree, as with unmerged entries.
+    fn tree_of_owners_index(&self) -> Result<Result<Option<String>, ()>, Stop> {
+        let index = self.git_dir.join("index");
+        if std::fs::symlink_metadata(&index).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return Ok(Ok(None));
+        }
         let copy = self.work.join("index.owner");
-        let Ok(bytes) = read_capped(&self.git_dir.join("index"), MAX_INDEX) else { return Ok(None) };
+        let bytes = read_capped(&index, MAX_INDEX);
+        #[cfg(test)]
+        let bytes = match test_failure(&["copy-of-the-index"], &[]) {
+            Some(_) => Err("a failure of this test".to_string()),
+            None => bytes,
+        };
+        let Ok(bytes) = bytes else { return Ok(Err(())) };
         std::fs::write(&copy, bytes).map_err(|e| e.to_string())?;
-        let Ok(tree) = self.git(&[("GIT_INDEX_FILE", &copy)], &["write-tree"], &[]) else { return Ok(None) };
+        let Ok(tree) = self.git(&[("GIT_INDEX_FILE", &copy)], &["write-tree"], &[]) else { return Ok(Err(())) };
         let head = self.git(&[], &["rev-parse", "HEAD^{tree}"], &[]).unwrap_or_default();
-        Ok((tree != head).then(|| String::from_utf8_lossy(&tree).trim().to_string()))
+        Ok(Ok((tree != head).then(|| String::from_utf8_lossy(&tree).trim().to_string())))
     }
 
     /// With the owner's index locked: compare, move the branches, switch HEAD,
@@ -1149,6 +1239,7 @@ impl<'a> Taking<'a> {
         unit: &BTreeSet<&str>,
         changed: &[&String],
         install: bool,
+        lock: &LockId,
         seen: &Seen,
         out: &mut Outcome,
     ) -> Result<Result<bool, Why>, Stop> {
@@ -1207,6 +1298,7 @@ impl<'a> Taking<'a> {
         // From here to the end nothing returns early: what was changed is
         // either completed or changed back.
         if !forward.is_empty() && self.update_refs(&forward).is_err() {
+            self.undo_what_is_there(&plan, out);
             return Ok(Err(Why::Refused));
         }
         let (created, moved) = (out.created.len(), out.moved.len());
@@ -1226,9 +1318,15 @@ impl<'a> Taking<'a> {
         }
         self.point(Step::Index)?;
         let started = Instant::now();
-        while std::fs::rename(self.git_dir.join("index.lock"), &index).is_err() {
-            // A program has the index open.
-            if started.elapsed() > RENAME_LIMIT {
+        let lock_file = self.git_dir.join("index.lock");
+        loop {
+            // Only TOOL's own lock is made the index.
+            let ours = lock_id(&lock_file).as_ref() == Some(lock);
+            if ours && std::fs::rename(&lock_file, &index).is_ok() {
+                break;
+            }
+            // Otherwise a program has the index open.
+            if !ours || started.elapsed() > RENAME_LIMIT {
                 self.change_back(&back, head.as_ref(), out, created, moved);
                 return Ok(Err(Why::IndexLocked));
             }
@@ -1236,6 +1334,27 @@ impl<'a> Taking<'a> {
         }
         out.index_updated = true;
         Ok(Ok(true))
+    }
+
+    /// After a change of refs that reported a failure: what of it is there all
+    /// the same is changed back, or named.
+    fn undo_what_is_there(&self, plan: &[(String, Option<String>, String)], out: &mut Outcome) {
+        let Ok(refs) = self.owners_refs() else {
+            out.left_behind.push("an unfinished change: check `git status` before the next commit".into());
+            return;
+        };
+        let there: Vec<_> = plan.iter().filter(|(name, _, new)| refs.get(name) == Some(new)).collect();
+        let lines: String = there
+            .iter()
+            .map(|(name, old, new)| match old {
+                Some(old) => format!("update {name} {old} {new}\n"),
+                None => format!("delete {name} {new}\n"),
+            })
+            .collect();
+        if !lines.is_empty() && self.update_refs(&lines).is_err() {
+            let names: Vec<String> = there.iter().map(|(name, _, _)| shown(name)).collect();
+            out.left_behind.push(format!("an unfinished change: {} was changed and could not be changed back", names.join(", ")));
+        }
     }
 
     /// Undo what `locked` had changed, and say so when that is not possible.
@@ -1338,8 +1457,13 @@ impl<'a> Taking<'a> {
         }
         let old = self.record.refs.get(name);
         if submodules.contains(new) {
-            out.left_behind.push(format!("{}, which changes a submodule entry and is not applied", shown(name)));
-            return self.hold_ref(name, new, Why::Submodules, out);
+            let why = self.why_held(new);
+            let what = match why {
+                Why::NotChecked => "could not be checked for submodule entries",
+                _ => "changes a submodule entry",
+            };
+            out.left_behind.push(format!("{}, which {what} and is not applied", shown(name)));
+            return self.hold_ref(name, new, why, out);
         }
         if old.is_some() && name.starts_with("refs/tags/") {
             return self.hold_ref(name, new, Why::TagExists, out);
@@ -1403,7 +1527,18 @@ impl<'a> Taking<'a> {
         let limit = self.limit()?;
         let mut command = self.command(env, args)?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        finish(command, Some(input), verb(args), limit)
+        #[cfg(test)]
+        let failure = test_failure(args, input);
+        #[cfg(test)]
+        if failure == Some(false) {
+            return Err("a failure of this test".into());
+        }
+        let done = finish(command, Some(input), verb(args), limit);
+        #[cfg(test)]
+        if failure == Some(true) {
+            return done.and(Err("a failure of this test".into()));
+        }
+        done
     }
 
     /// A call that reads a file and writes into one, or nowhere.

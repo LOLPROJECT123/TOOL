@@ -1689,6 +1689,9 @@ async fn run_isolated_inner(
     };
     #[cfg(test)]
     if let Some(stand_in) = STAND_IN.with(|s| s.get()) {
+        if let Some(run) = git.private.as_mut() {
+            run.no_launcher();
+        }
         cmd = stand_in(workspace_dir, git.private.as_ref().map(|run| run.private_git_folder()));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
@@ -1717,6 +1720,10 @@ async fn run_isolated_inner(
         Err(e) => {
             if let Some(run) = git.private.take() {
                 run.discard();
+            }
+            #[cfg(unix)]
+            if let Some(why) = descriptors::not_started(&e) {
+                return Err(why.into());
             }
             return Err(format!("Failed to launch binary '{}': {}", parts[0], e));
         }
@@ -2387,6 +2394,22 @@ fn lock_git_runs(data_dir: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// The lock at a gateway's start, asked for again until `wait` is over: for a
+/// moment after an earlier gateway has ended, its lock can still be taken.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lock_git_runs_at_start(data_dir: &Path, wait: Duration) -> Option<std::fs::File> {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        if let Some(lock) = lock_git_runs(data_dir) {
+            return Some(lock);
+        }
+        if std::time::Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Where the private git folders of runs are made (Linux). Set by
 /// `init_sandbox_cleanup`, once for the process: of the tests, only one may
 /// reach that point of `start_git_runs`.
@@ -2396,6 +2419,12 @@ static GIT_RUNS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static TEST_GIT_RUNS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+// What a test has the look for the data folder's one name give.
+#[cfg(test)]
+thread_local! {
+    static TEST_NO_ONE_NAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // Only a test can turn the switch on, for its own thread.
@@ -2424,14 +2453,21 @@ fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     if !private_folders_ready() {
         return None;
     }
+    // Without the folder's one name there is no saying where runs are.
+    let data = std::fs::canonicalize(data_dir).map(|d| strip_verbatim_prefix(&d));
+    #[cfg(test)]
+    let data = if TEST_NO_ONE_NAME.get() { Err(std::io::ErrorKind::PermissionDenied.into()) } else { data };
+    let Ok(data) = data else {
+        tracing::info!("Sandbox: TOOL's data folder could not be resolved; runs get no private git folder");
+        return None;
+    };
     // Without the lock, runs that are going on would be taken for unfinished.
-    let Some(lock) = lock_git_runs(data_dir) else {
+    let Some(lock) = lock_git_runs_at_start(data_dir, Duration::from_secs(1)) else {
         tracing::info!("Sandbox: the lock for private git folders is not free; runs get none");
         return None;
     };
     let _ = RUNS_LOCK.set(lock);
-    let data = std::fs::canonicalize(data_dir).map(|d| strip_verbatim_prefix(&d));
-    let runs = data.unwrap_or_else(|_| data_dir.to_path_buf()).join("git-runs");
+    let runs = data.join("git-runs");
     let _ = GIT_RUNS.set(runs.clone());
     // Listed now, before any run; ended beside the start.
     let left = git_rules::unfinished_runs(&runs);
