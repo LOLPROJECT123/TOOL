@@ -546,6 +546,11 @@ fn the_end_waits_until_the_first_process_is_gone() {
     let started = std::time::Instant::now();
     let ending = std::thread::spawn(move || {
         std::thread::sleep(wait);
+        // Windows answers "Access is denied" for a moment to a read of a file
+        // that is being deleted, and "not found" to one of a file moved away.
+        #[cfg(windows)]
+        std::fs::rename(proc.0.path().join("41/stat"), proc.0.path().join("41-stat")).unwrap();
+        #[cfg(not(windows))]
         proc.gone();
         proc
     });
