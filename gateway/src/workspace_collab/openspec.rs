@@ -706,11 +706,96 @@ pub fn decide_change(db: &Database, ws: &Path, actor: &str, id: &str, req: &Deci
     require_row(db, id)
 }
 
-/// Record a change as applied. Needs the owner's approval for exactly
-/// this workspace, session, change and file content; uses it up.
-/// Runs no tasks.
-pub fn apply_change(db: &Database, ws: &Path, actor: &str, id: &str) -> SResult<ChangeRow> {
+/// Read the change's `proposal.md` and `tasks.md` bytes from the confined workspace.
+pub fn read_change_bytes(ws: &Path, id: &str) -> SResult<(Vec<u8>, Vec<u8>)> {
+    let dir = change_dir(ws, id)?;
+    read_change_files(&dir)
+}
+
+/// Read the change's `proposal.md` and `tasks.md` and compute their canonical SHA-256.
+pub fn current_change_sha256(ws: &Path, id: &str) -> SResult<String> {
+    let (p, t) = read_change_bytes(ws, id)?;
+    Ok(content_sha256(&p, &t))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyReq {
+    #[serde(default)]
+    pub council_review_id: Option<String>,
+}
+
+fn consume_granted_approval_in_tx(
+    conn: &Connection,
+    approval_id: &str,
+    session_id: &str,
+    action_hash: &str,
+) -> rusqlite::Result<GrantOutcome> {
+    let now = Utc::now();
+    let row: Option<(String, String, Option<String>, String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, session_id, action_hash, expires_at, consumed_at, decided_by FROM approvals WHERE id = ?1",
+            params![approval_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let Some((status, sid, hash, expires_at, consumed_at, decided_by)) = row else {
+        return Ok(GrantOutcome::NotFound);
+    };
+    if consumed_at.is_some() {
+        return Ok(GrantOutcome::AlreadyUsed);
+    }
+    if sid != session_id || hash.as_deref() != Some(action_hash) {
+        return Ok(GrantOutcome::Mismatch);
+    }
+    let expired = match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+        Ok(exp) => now > exp.with_timezone(&Utc),
+        Err(_) => true,
+    };
+    if expired {
+        return Ok(GrantOutcome::Expired);
+    }
+    match status.as_str() {
+        "approved" => {}
+        "pending" => return Ok(GrantOutcome::Pending),
+        "denied" => return Ok(GrantOutcome::Denied),
+        _ => return Ok(GrantOutcome::Expired),
+    }
+    let changed = conn.execute(
+        "UPDATE approvals SET consumed_at = ?1
+         WHERE id = ?2 AND status = 'approved' AND consumed_at IS NULL AND session_id = ?3 AND action_hash = ?4 AND expires_at = ?5",
+        params![now.to_rfc3339(), approval_id, session_id, action_hash, expires_at],
+    )?;
+    if changed != 1 {
+        return Ok(GrantOutcome::AlreadyUsed);
+    }
+    Ok(GrantOutcome::Consumed {
+        decided_by: decided_by.unwrap_or_else(|| "owner".into()),
+    })
+}
+
+/// Record a change as applied, optionally consuming a matching approved
+/// blind council review decision atomically inside the same SQLite transaction.
+/// Needs the owner's approval for exactly this workspace, session, change
+/// and file content; uses it up. Runs no tasks.
+pub fn apply_change(
+    db: &Database,
+    ws: &Path,
+    actor: &str,
+    id: &str,
+    council_review_id: Option<&str>,
+) -> SResult<ChangeRow> {
     validate_change_id(id)?;
+    let council_rid = match council_review_id {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(bad("council_review_id must not be blank."));
+            }
+            Some(trimmed)
+        }
+    };
     let row = require_row(db, id)?;
     if row.state != "proposed" {
         return Err(err(StatusCode::CONFLICT, format!("This change is already {}.", row.state)));
@@ -723,31 +808,89 @@ pub fn apply_change(db: &Database, ws: &Path, actor: &str, id: &str) -> SResult<
     let Some(approval_id) = row.approval_id.clone() else {
         return Err(err(StatusCode::FORBIDDEN, "This change has no approval request. Ask for one first."));
     };
+
+    enum TxOutcome {
+        Applied(String),
+        GrantFailed(GrantOutcome),
+        CouncilFailed(crate::ensemble::council_gate::ConsumeError),
+        StateConflict,
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let tx_outcome = db
+        .with_conn(|conn| {
+            let tx = crate::db::begin_step(conn)?;
+            let decided_by = match consume_granted_approval_in_tx(&tx, &approval_id, &row.session_id, &hash)? {
+                GrantOutcome::Consumed { decided_by } => decided_by,
+                other => return Ok(TxOutcome::GrantFailed(other)),
+            };
+            if let Some(rid) = council_rid {
+                if let Err(e) = crate::ensemble::council_gate::consume_approved_decision_in_tx(
+                    &tx,
+                    rid,
+                    &sha,
+                    &format!("openspec:{}", id),
+                ) {
+                    return Ok(TxOutcome::CouncilFailed(e));
+                }
+            }
+            let changed = tx.execute(
+                "UPDATE openspec_changes SET state = 'applied', approved_by = ?1, content_sha256 = ?2, updated_at = ?3 WHERE change_id = ?4 AND state = 'proposed'",
+                params![decided_by, sha, now, id],
+            )?;
+            if changed != 1 {
+                return Ok(TxOutcome::StateConflict);
+            }
+            tx.commit()?;
+            Ok(TxOutcome::Applied(decided_by))
+        })
+        .map_err(internal)?;
+
     let refuse = |why: &str| {
         audit(db, &row.session_id, actor, "openspec.apply", id, Some(&approval_id), None, "blocked", why);
         Err(err(StatusCode::FORBIDDEN, format!("{} Nothing was changed.", why)))
     };
-    let decided_by = match db.consume_granted_approval(&approval_id, &row.session_id, &hash).map_err(internal)? {
-        GrantOutcome::Consumed { decided_by } => decided_by,
-        GrantOutcome::Pending => return refuse("The owner has not approved this change yet."),
-        GrantOutcome::Denied => return refuse("The owner denied this change. Ask for a new approval if it should go ahead."),
-        GrantOutcome::Expired => return refuse("The approval request expired. Ask for a new one."),
-        GrantOutcome::Mismatch => {
-            return refuse("proposal.md or tasks.md changed after the approval was requested (or the approval is for something else). Ask for a new approval so the owner sees the current text.")
+
+    let decided_by = match tx_outcome {
+        TxOutcome::Applied(by) => by,
+        TxOutcome::GrantFailed(GrantOutcome::Pending) => {
+            return refuse("The owner has not approved this change yet.");
         }
-        GrantOutcome::AlreadyUsed => {
+        TxOutcome::GrantFailed(GrantOutcome::Denied) => {
+            return refuse("The owner denied this change. Ask for a new approval if it should go ahead.");
+        }
+        TxOutcome::GrantFailed(GrantOutcome::Expired) => {
+            return refuse("The approval request expired. Ask for a new one.");
+        }
+        TxOutcome::GrantFailed(GrantOutcome::Mismatch) => {
+            return refuse("proposal.md or tasks.md changed after the approval was requested (or the approval is for something else). Ask for a new approval so the owner sees the current text.");
+        }
+        TxOutcome::GrantFailed(GrantOutcome::AlreadyUsed) => {
             return Err(err(StatusCode::CONFLICT, "This approval was already used."));
         }
-        GrantOutcome::NotFound => return refuse("The approval request no longer exists. Ask for a new one."),
+        TxOutcome::GrantFailed(GrantOutcome::NotFound) => {
+            return refuse("The approval request no longer exists. Ask for a new one.");
+        }
+        TxOutcome::GrantFailed(GrantOutcome::Consumed { decided_by }) => decided_by,
+        TxOutcome::CouncilFailed(e) => {
+            audit(
+                db,
+                &row.session_id,
+                actor,
+                "openspec.apply",
+                id,
+                Some(&approval_id),
+                None,
+                "blocked",
+                &format!("council review rejected: {}", e.code()),
+            );
+            return Err(err(e.status(), format!("{} Nothing was changed.", e.message())));
+        }
+        TxOutcome::StateConflict => {
+            return Err(err(StatusCode::CONFLICT, "The change was updated at the same time. Nothing was changed."));
+        }
     };
-    let now = Utc::now().to_rfc3339();
-    db.with_conn(|c| {
-        Ok(c.execute(
-            "UPDATE openspec_changes SET state = 'applied', approved_by = ?1, content_sha256 = ?2, updated_at = ?3 WHERE change_id = ?4 AND state = 'proposed'",
-            params![decided_by, sha, now, id],
-        )?)
-    })
-    .map_err(internal)?;
+
     let row = require_row(db, id)?;
     write_status_mirror(&dir, &row)?;
     audit(db, &row.session_id, actor, "openspec.apply", id, Some(&approval_id), Some(&decided_by), "applied", "marked as applied (no tasks were run)");
@@ -869,8 +1012,39 @@ async fn apply_handler(
     OwnerOnly(p): OwnerOnly,
     State(state): State<crate::api::AppState>,
     AxPath(id): AxPath<String>,
+    body: axum::body::Bytes,
 ) -> Response {
-    let r = apply_change(&state.db, &workspace(&state), &p.label(), &id).map(|row| with_status(&state.db, row));
+    let council_review_id = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        let Ok(text) = std::str::from_utf8(&body) else {
+            return json_error(StatusCode::BAD_REQUEST, "Invalid UTF-8 in request body.");
+        };
+        let val = match crate::tools::json::parse_strict(text) {
+            Ok(v) => v,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON body (malformed JSON or duplicate keys).",
+                );
+            }
+        };
+        let req: ApplyReq = match serde_json::from_value(val) {
+            Ok(r) => r,
+            Err(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "Invalid apply request body.");
+            }
+        };
+        req.council_review_id
+    };
+    let r = apply_change(
+        &state.db,
+        &workspace(&state),
+        &p.label(),
+        &id,
+        council_review_id.as_deref(),
+    )
+    .map(|row| with_status(&state.db, row));
     respond(r, StatusCode::OK)
 }
 

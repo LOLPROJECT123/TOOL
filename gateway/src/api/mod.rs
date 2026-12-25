@@ -106,6 +106,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::agents::external::routes())
         // OpenSpec change folders (#40): owner-only, approval before "applied".
         .merge(crate::workspace_collab::openspec::routes())
+        .merge(crate::ensemble::council_gate::routes())
         // Curated memory notes (#35): owner review before any prompt use.
         .merge(crate::memory::curated::routes())
         // One worktree per agent token, advisory device claims (#32).

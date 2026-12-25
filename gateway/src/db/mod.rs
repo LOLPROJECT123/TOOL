@@ -628,6 +628,7 @@ impl Database {
         crate::principal::migrate(&conn)?;
         crate::worktrees::agent_lifecycle::migrate(&conn)?;
         crate::workspace_collab::openspec::migrate(&conn)?;
+        crate::ensemble::council_gate::migrate(&conn)?;
         model_files::migrate(&conn)?;
         // Spend gate, price rows, utility slots, verified runs (#71).
         crate::spend::migrate(&conn)?;
