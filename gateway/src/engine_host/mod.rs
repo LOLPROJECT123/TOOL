@@ -30,7 +30,8 @@ use crate::db::Database;
 use crate::model_integrity;
 use crate::principal::{json_error, sha256_hex, OwnerOnly, Principal};
 use axum::{
-    extract::{rejection::JsonRejection, State},
+    body::HttpBody,
+    extract::{rejection::JsonRejection, FromRequest, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -1179,18 +1180,40 @@ struct RestartRequest {
     sha256: Option<String>,
 }
 
+/// Takes a JSON object only; a derived struct alone would also take a list and
+/// read it by position.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OnlyMap<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for OnlyMap<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(OnlyMap(std::marker::PhantomData)).map(ObjectOnly)
+    }
+}
+
 async fn restart_handler(
     OwnerOnly(p): OwnerOnly,
     State(state): State<AppState>,
     Extension(host): Extension<Host>,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Response {
     // An empty body is fine, also one announced as JSON: older pages send that.
-    let seen = if body.is_empty() {
+    // Any other body is read by axum's `Json`, which needs
+    // `Content-Type: application/json`, so none passes as "no hash".
+    let seen = if request.body().size_hint().exact() == Some(0) {
         None
     } else {
-        match serde_json::from_slice::<RestartRequest>(&body) {
-            Ok(req) => req.sha256,
+        match Json::<ObjectOnly<RestartRequest>>::from_request(request, &state).await {
+            Ok(Json(ObjectOnly(req))) => req.sha256,
             Err(_) => return error(refuse(StatusCode::BAD_REQUEST, UNREADABLE_START)),
         }
     };

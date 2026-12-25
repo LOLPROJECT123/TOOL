@@ -1625,6 +1625,56 @@ async fn a_restart_announced_as_json_with_an_empty_body_still_restarts() {
     t.host.stop(&t.db, "owner").await;
 }
 
+#[tokio::test]
+async fn a_restart_body_that_is_not_a_json_object_announced_as_json_is_refused() {
+    let t = setup("ok");
+    let (_, old) = t.ready().await;
+    let sha = t.db.list_model_files().unwrap()[0].sha256.clone();
+    let state = app_state(&t.data);
+    let owner = crate::principal::resolve(&state.db, ROOT, ROOT).expect("owner");
+    let app = routes_with(t.host.clone()).layer(Extension(owner)).with_state(state);
+    let ask = |content_type: Option<&str>, body: Body| {
+        let mut request = Request::builder().method("POST").uri("/engine-host/restart");
+        if let Some(kind) = content_type {
+            request = request.header("content-type", kind);
+        }
+        app.clone().oneshot(request.body(body).unwrap())
+    };
+    let right = format!(r#"{{"sha256":"{sha}"}}"#);
+    let twice = format!(r#"{{"sha256":"{sha}","sha256":"{sha}"}}"#);
+    let typed = Some("application/json");
+    // Of a length the request does not say in advance.
+    let unsized_body = Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(right.clone())]));
+    for (case, content_type, body) in [
+        ("no type", None, Body::from(right.clone())),
+        ("no type, empty object", None, Body::from("{}")),
+        ("no type, a space", None, Body::from(" ")),
+        ("no type, length not said", None, unsized_body),
+        ("text/plain", Some("text/plain"), Body::from(right.clone())),
+        ("unknown field", typed, Body::from(r#"{"sha":"a"}"#)),
+        ("repeated field", typed, Body::from(twice)),
+        ("malformed", typed, Body::from("{")),
+        ("two objects", typed, Body::from("{} {}")),
+        ("null", typed, Body::from("null")),
+        ("empty list", typed, Body::from("[]")),
+        ("list", typed, Body::from(format!(r#"["{sha}"]"#))),
+    ] {
+        let res = ask(content_type, body).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{case}");
+        let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["error"], UNREADABLE_START, "{case}");
+    }
+    assert_eq!(t.host.status().await.state, Phase::Ready);
+    assert_eq!(t.host.secret_for_test().unwrap().1, old, "nothing was restarted");
+
+    assert_eq!(ask(typed, Body::from(right)).await.unwrap().status(), StatusCode::OK);
+    t.until(Phase::Ready).await;
+    assert_eq!(ask(None, Body::empty()).await.unwrap().status(), StatusCode::OK);
+    t.until(Phase::Ready).await;
+    t.host.stop(&t.db, "owner").await;
+}
+
 #[test]
 fn a_database_from_before_saved_settings_opens_with_its_records_unchanged() {
     let dir = tempfile::tempdir().unwrap();

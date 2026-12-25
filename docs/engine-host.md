@@ -54,6 +54,8 @@ its fields from the saved settings. Save, Remove, Start and Restart are refused
 if the file is no longer the one that was opened; settings that cannot be used
 can always be removed. Restart uses the choices of the last
 start, not settings saved since. The model picker does not use them yet.
+`/api/engine-host/restart` takes an empty body, or a JSON object sent with
+`Content-Type: application/json`; any other body is refused.
 
 Routes, for the owner only: `GET`, `PUT` and `DELETE
 /api/engine-host/settings/{model}`.
