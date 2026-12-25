@@ -273,7 +273,7 @@ pub fn audit_type(tool: &str, outcome: &str) -> Option<&'static str> {
         "executed" | "replayed" | "exited" | "ok" | "allowed" | "resolved" | "approval_required" | "applied"
         | "archived" | "created" | "renewed" | "approved" | "intent" | "stop_requested" | "stopped_shutdown"
         | "stopped" | "model_first_seen" | "model_changed" | "model_quarantined" | "model_accepted"
-        | "model_expected_hash_set" => return None,
+        | "model_accept_refused" | "model_expected_hash_set" => return None,
         "blocked_prompt_injection" => "gate_untrusted_source",
         "blocked_canary" => "gate_canary",
         "blocked_policy" | "blocked_too_many_approvals" => "gate_policy",
@@ -313,4 +313,15 @@ pub fn run_type(status: &str) -> Option<&'static str> {
         "stopped_changed" => "gate_changed",
         _ => UNKNOWN,
     })
+}
+
+#[cfg(test)]
+mod acceptance_tests {
+    #[test]
+    fn a_refused_model_acceptance_is_not_a_failure_of_its_own() {
+        // The check that refused it has its own row.
+        for outcome in ["model_accepted", "model_accept_refused"] {
+            assert_eq!(super::audit_type("model_integrity", outcome), None, "{outcome}");
+        }
+    }
 }
