@@ -143,12 +143,13 @@ fn the_threshold_is_the_lowest_of_share_room_and_limit() {
 #[tokio::test]
 async fn the_states_change_at_the_threshold_itself() {
     let e = env();
-    // Window, the last token count that is still only "soon".
+    // The message being sent counts too, one token at the least, so each
+    // change comes one token of history earlier.
     for (window, at) in [(8_000_i64, 6_000_usize), (200_000, 170_000)] {
         let sid = chat(&e);
         seed(&e, &sid, 6, 100);
         let soon = at * 9 / 10;
-        bulk(&e, &sid, "user", soon - 600 - 1, false);
+        bulk(&e, &sid, "user", soon - 600 - 2, false);
         assert_eq!(look(&e, &sid, Some(window)).await.state, State::Ok);
         add(&e, &sid, "assistant", 1, false);
         assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
@@ -156,7 +157,7 @@ async fn the_states_change_at_the_threshold_itself() {
         assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
         add(&e, &sid, "assistant", 1, false);
         let now = look(&e, &sid, Some(window)).await;
-        assert_eq!((now.threshold, now.next_message_tokens), (Some(at as i64), at as i64));
+        assert_eq!((now.threshold, now.next_message_tokens), (Some(at as i64), at as i64 - 1));
         assert_eq!(now.state, State::NextMessage, "{}", now.message);
     }
 }
@@ -356,6 +357,11 @@ async fn nothing_is_moved_under_a_reply_being_written() {
 
 /// What the context view would have recorded for a reply.
 fn report(e: &Env, sid: &str, seq: i64, input: i64) {
+    report_sized(e, sid, seq, input, 380);
+}
+
+/// The same for a request recorded as `bytes` long.
+fn report_sized(e: &Env, sid: &str, seq: i64, input: i64, bytes: u64) {
     context::insert(
         &e.db,
         &context::NewRequest {
@@ -365,7 +371,7 @@ fn report(e: &Env, sid: &str, seq: i64, input: i64) {
             model_asked: "m".into(),
             context_limit: 8_000,
             limit_stated: true,
-            composition: finish(&[(Part::CurrentMessage, 380)], 380, vec![]),
+            composition: finish(&[(Part::CurrentMessage, bytes)], bytes, vec![]),
             usage: Some(context::Usage { input_tokens: Some(input), ..context::Usage::default() }),
             model_served: None,
             prefix: None,
@@ -783,7 +789,8 @@ async fn decided(e: &Env, sid: &str, window: i64, cut: bool) -> (i64, bool, Stri
     let asked = super::ask(&e.state, sid, &target, "").await;
     let plan = super::decide(&e.state, sid, asked, target.stated, cut.then_some(&profile.truncation), false);
     let (_, done, used, _) = plan.compile(&e.db, sid, window).unwrap();
-    (used, done.is_some(), plan.notice(done.is_some()).unwrap_or_default())
+    // The answer reaches the owner.
+    (used, done.is_some(), plan.told(plan.notice(done.is_some())).unwrap_or_default())
 }
 
 #[tokio::test]
@@ -973,4 +980,227 @@ async fn an_unloaded_model_keeps_the_window_ollama_last_reported() {
     assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
     let other = Target { model: "another", ..target };
     assert!(super::window(&e.state, &other).await.value.is_none());
+}
+
+/// One row of "what the settings say is what the next send does".
+struct Case {
+    name: &'static str,
+    window: Option<i64>,
+    limit: Option<i64>,
+    /// Messages: (kind, tokens, pinned).
+    history: Vec<(&'static str, usize, bool)>,
+    says: &'static str,
+}
+
+fn turns(n: usize, tokens: usize) -> Vec<(&'static str, usize, bool)> {
+    (0..n).map(|i| (if i % 2 == 0 { "user" } else { "assistant" }, tokens, false)).collect()
+}
+
+async fn prepared(e: &Env, case: &Case) -> String {
+    let sid = chat(e);
+    for (kind, tokens, pinned) in &case.history {
+        add(e, &sid, kind, *tokens, *pinned);
+    }
+    let (st, _) = call(e, "PUT", &format!("/sessions/{sid}/autocompact"), Some(json!({ "limit_tokens": case.limit }))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{}", case.name);
+    sid
+}
+
+async fn answer(e: &Env, sid: &str, query: &str) -> Json {
+    let (st, v) = call(e, "GET", &format!("/sessions/{sid}/autocompact{query}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["outlook"].clone()
+}
+
+#[tokio::test]
+async fn the_settings_answer_is_what_the_next_send_does() {
+    let pins = |mut v: Vec<(&'static str, usize, bool)>| {
+        v.splice(0..0, [("user", 1_000, true); 5]);
+        v.insert(0, ("user", 900, true));
+        v
+    };
+    let mut tools = turns(7, 1_000);
+    tools[1].0 = "tool";
+    let case = |name, window, limit, history, says| Case { name, window, limit, history, says };
+    let cases = [
+        case("own limit, four messages", Some(8_000), Some(3_000), turns(4, 1_000), "next_message"),
+        case("own limit, three messages", Some(8_000), Some(3_000), turns(3, 1_000), "cannot_help"),
+        case("large messages a small window cuts", Some(8_000), None, turns(4, 2_000), "ok"),
+        case("many messages", Some(8_000), None, turns(12, 600), "next_message"),
+        case("a tool result", Some(8_000), None, tools, "next_message"),
+        case("pins fill the window", Some(8_000), None, pins(turns(40, 10)), "cannot_help"),
+        case("one under the threshold", Some(8_000), None, turns(6, 1_000).into_iter().take(5).chain([("assistant", 999, false)]).collect(), "next_message"),
+        case("two under the threshold", Some(8_000), None, turns(6, 1_000).into_iter().take(5).chain([("assistant", 998, false)]).collect(), "soon"),
+        case("a short chat", Some(8_000), None, turns(4, 100), "ok"),
+        case("a large window", Some(200_000), None, turns(12, 600), "ok"),
+        case("no window named", None, None, turns(12, 600), "unknown_window"),
+    ];
+    for c in &cases {
+        let e = env();
+        let sid = prepared(&e, c).await;
+        let query = c.window.map(|w| format!("?context_limit={w}")).unwrap_or_default();
+        let said = answer(&e, &sid, &query).await;
+        assert_eq!(said["state"], c.says, "{}: {said}", c.name);
+        let v = send(&e, &sid, c.window).await;
+        let notice = v["auto_compaction_notice"].as_str().unwrap_or_default();
+        assert_eq!(v["compaction"].is_object(), c.says == "next_message", "{}: {v}", c.name);
+        assert_eq!(notice.contains("would not make room"), c.says == "cannot_help", "{}: {notice}", c.name);
+    }
+}
+
+/// The answer is for a short message: a long one can be tucked away for when
+/// a short one would not be.
+#[tokio::test]
+async fn a_long_message_can_change_what_the_send_does() {
+    let e = env();
+    let c = Case { name: "long", window: Some(8_000), limit: None, history: turns(10, 500), says: "ok" };
+    let sid = prepared(&e, &c).await;
+    assert_eq!(answer(&e, &sid, "?context_limit=8000").await["state"], c.says);
+    let body = json!({ "text": text(2_000), "context_limit": 8_000 });
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/messages"), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["compaction"].is_object(), "{v}");
+}
+
+#[tokio::test]
+async fn the_settings_answer_names_the_window_the_send_would_use() {
+    let e = env();
+    let c = Case { name: "engine", window: None, limit: None, history: turns(12, 600), says: "next_message" };
+    let sid = prepared(&e, &c).await;
+    let (address, _) = engine(8_000, "no").await;
+    let named = format!("?provider=ollama&model_id=m&endpoint={address}");
+    let said = answer(&e, &sid, &named).await;
+    assert_eq!((said["state"].as_str(), said["window"]["value"].as_f64()), (Some("next_message"), Some(8_000.0)), "{said}");
+    // An address elsewhere is not asked, and the answer does not repeat it.
+    let away = "?provider=ollama&model_id=other&endpoint=http://192.0.2.1:11434&context_limit=32000";
+    let said = answer(&e, &sid, away).await;
+    assert_eq!(said["window"]["value"].as_f64(), Some(32_000.0), "{said}");
+    assert!(!said.to_string().contains("192.0.2.1"), "{said}");
+}
+
+/// A reported size loses the share of the request that is no longer sent.
+#[tokio::test]
+async fn a_report_is_reduced_in_proportion() {
+    // The message: 9,000 tokens by estimate, then 420 more are stored.
+    async fn size(report_of: Option<(i64, u64)>) -> i64 {
+        let e = env();
+        let sid = chat(&e);
+        let long = add(&e, &sid, "user", 9_000, false);
+        if let Some((input, bytes)) = report_of {
+            report_sized(&e, &sid, long.seq, input, bytes);
+        }
+        add(&e, &sid, "assistant", 420, false);
+        look(&e, &sid, Some(8_000)).await.next_message_tokens
+    }
+    let plain = size(None).await;
+    let kept = plain - 420;
+    let cut = 9_000 - kept;
+    assert!(kept > 0 && cut > 0, "{plain}");
+    let whole = (9_000.0_f64 * 3.8) as u64;
+    // A provider that counts twice what the estimate does: twice what is kept.
+    assert_eq!(size(Some((18_000, whole))).await, 2 * kept + 420);
+    // What is taken off rounds down.
+    assert_eq!(size(Some((10_000, whole))).await, 10_000 - 10_000 * cut / 9_000 + 420);
+    // A request that held more than the chat: the message was a smaller share.
+    assert_eq!(size(Some((20_000, 2 * whole))).await, 20_000 - 20_000 * cut / 18_000 + 420);
+    // Never below the estimate of what is sent.
+    assert_eq!(size(Some((500, whole))).await, plain);
+}
+
+/// A request recorded as smaller than what stands before the reply now, as
+/// after earlier messages were put back, held at least those messages.
+#[tokio::test]
+async fn a_report_is_shared_over_at_least_the_messages_as_sent() {
+    let e = env();
+    let sid = chat(&e);
+    bulk(&e, &sid, "assistant", 1_000, false);
+    let long = add(&e, &sid, "user", 9_000, false);
+    add(&e, &sid, "assistant", 420, false);
+    let plain = look(&e, &sid, Some(8_000)).await.next_message_tokens;
+    let cut = 9_000 - (plain - 1_000 - 420);
+    assert!(cut > 0 && cut < 9_000, "{plain}");
+    report_sized(&e, &sid, long.seq, 20_000, (9_000.0_f64 * 3.8) as u64);
+    let said = look(&e, &sid, Some(8_000)).await.next_message_tokens;
+    assert_eq!(said, 20_000 - 20_000 * cut / 10_000 + 420);
+}
+
+/// The recorded size of the last request rounds up, so a chat that comes out
+/// at the limit by that token is shortened, not sent whole.
+#[tokio::test]
+async fn a_chat_at_the_limit_by_the_rounding_is_shortened() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 125);
+    let long = add(&e, &sid, "user", 9_000, false);
+    add(&e, &sid, "assistant", 420, false);
+    // What is sent by estimate, with a message of 10 tokens.
+    let total = look(&e, &sid, Some(8_000)).await.next_message_tokens + 10;
+    let cut = 9_000 - (total - 1_500 - 420 - 10);
+    // One byte more than 18,000 tokens: 18,001 rounded up.
+    let bytes = 2 * (9_000.0_f64 * 3.8) as u64 + 1;
+    // A report where that one token changes what is taken off.
+    let input = (8_000..20_000_i64).find(|n| n * cut / 18_000 != n * cut / 18_001).unwrap();
+    let limit = input - input * cut / 18_001 + 420 + 10;
+    assert!(total + 1 < limit && limit < 6_000, "{total} {limit}");
+    report_sized(&e, &sid, long.seq, input, bytes);
+    let uri = format!("/sessions/{sid}/autocompact");
+    let (st, _) = call(&e, "PUT", &uri, Some(json!({ "limit_tokens": limit }))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let body = json!({ "text": text(10), "context_limit": 8_000 });
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/messages"), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["compaction"].is_object(), "{v}");
+}
+
+/// A chat whose next send has something to say about room.
+fn full_of_pins(e: &Env) -> String {
+    let sid = chat(e);
+    bulk(e, &sid, "user", 5_900, true);
+    seed(e, &sid, 40, 10);
+    sid
+}
+
+#[tokio::test]
+async fn a_notice_is_said_only_once_the_owner_got_it() {
+    for path in ["messages", "messages/stream"] {
+        let e = env();
+        let sid = full_of_pins(&e);
+        let post = |body: Json| {
+            let (e, uri) = (&e, format!("/sessions/{sid}/{path}"));
+            async move { call_as(e, ROOT, "POST", &uri, Some(body)).await }
+        };
+        // Refused by the spend gate after it was decided: nothing is sent.
+        let unpriced = json!({ "text": "hi", "context_limit": 8_000, "provider": "openai", "model_id": "no-such-model",
+            "privacy_class": "api_ok" });
+        e.db.with_conn(|c| Ok(c.execute("UPDATE sessions SET privacy_class = 'api_ok' WHERE id = ?1", [&sid])?)).unwrap();
+        let (st, refused) = post(unpriced).await;
+        assert!(st != StatusCode::OK && !refused.contains("would not make room"), "{path} {st}: {refused}");
+        let short = json!({ "text": "hi", "context_limit": 8_000 });
+        let (st, first) = post(short.clone()).await;
+        assert!(st == StatusCode::OK && first.contains("would not make room"), "{path}: {first}");
+        let (_, second) = post(short).await;
+        assert!(!second.contains("would not make room"), "{path}: {second}");
+    }
+}
+
+/// A Stop that lands as the first frame is written: nobody gets that frame.
+#[tokio::test]
+async fn a_notice_stopped_with_the_first_frame_is_said_next_time() {
+    let e = env();
+    let sid = full_of_pins(&e);
+    let (runs, db, stopped) = (e.state.agents.runs.clone(), e.db.clone(), sid.clone());
+    // What the Stop button does: the run ends and the chat is no longer busy.
+    super::BEFORE_FIRST_FRAME.lock().unwrap().insert(
+        (e.state.config.db_path.clone(), sid.clone()),
+        Box::new(move || {
+            runs.cancel(&stopped);
+            db.update_session_status(&stopped, "cancelled").unwrap();
+        }),
+    );
+    let uri = format!("/sessions/{sid}/messages/stream");
+    let short = json!({ "text": "hi", "context_limit": 8_000 });
+    let (_, first) = call_as(&e, ROOT, "POST", &uri, Some(short.clone())).await;
+    assert!(first.contains("event: cancelled") && !first.contains("would not make room"), "{first}");
+    let (st, second) = call_as(&e, ROOT, "POST", &uri, Some(short)).await;
+    assert!(st == StatusCode::OK && second.contains("would not make room"), "{st}: {second}");
 }

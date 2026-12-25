@@ -26,6 +26,6 @@ node adapters/cli/harness-cli.mjs airplane-test
 ```
 
 ## 2. Verify All Three Connectivity Modes
-1. **Mode 1 (Full Internet / LAN):** Pair a phone via `/api/fleet/pair`, choose LAN/mDNS (default), Headscale, WireGuard, or optional Tailscale, and verify Services (Jellyfin/Plex/Home Assistant) + Fleet idle borrowing.
+1. **Mode 1 (this computer):** Use the app in a browser on this computer. No other computer can be linked yet. You can add a phone under Needs you in the Terminal tab: its token can only list approvals and, if you allow it, approve or deny one with its code. The gateway accepts connections from this computer only, so a phone needs a forward to it (for example an SSH tunnel); no phone app ships yet.
 2. **Mode 2 (Free In-Flight Messaging Tier):** Pick any subset of iMessage (own 8GB Mac bridge default), WhatsApp (dedicated number), or Messenger; test `@coder` commands and single-use approval codes (`approve A3F9`; bare `yes` is always rejected).
 3. **Mode 3 (Offline / Airplane Mode):** Tap **Pre-Flight Sync**, enable Airplane Mode, queue tasks in the idempotent outbox, reconnect, and verify exactly-once execution.
