@@ -50,7 +50,7 @@ function gateway({ post, slow = {}, stores, unreadable } = {}) {
     const of = /\/api\/(?:bots|channels)\/([^/]+)\/messages/.exec(url)?.[1];
     if (of) {
       await slow[of]?.promise;
-      if (unreadable && seen.posts.length) return json(500, {});
+      if (unreadable && seen.posts.length) return unreadable();
       return json(200, { messages: [line(`m-${of}`, `stored in ${of}`), ...(stored[of] ?? [])] });
     }
     return json(200, {});
@@ -296,13 +296,15 @@ test("a bot's chat: the same words sent before do not count", async () => {
   assert.deepEqual(alerts(view), ['Could not send: No model.']);
 });
 
-test("a bot's chat: words go back when the chat cannot be read", async () => {
-  const { view } = await chat({ post: noModel, stores: asMessage, unreadable: true });
-  await type(view, 'my words');
-  await submit(view, 'Send');
-  assert.equal(box(view).props.value, 'my words');
-  assert.deepEqual(alerts(view), ['Could not send: No model.']);
-});
+for (const [how, unreadable] of [['refuses', () => json(500, {})], ['does not answer', lost]]) {
+  test(`a bot's chat: words go back when the chat ${how} the read`, async () => {
+    const { view } = await chat({ post: noModel, stores: asMessage, unreadable });
+    await type(view, 'my words');
+    await submit(view, 'Send');
+    assert.equal(box(view).props.value, 'my words');
+    assert.deepEqual(alerts(view), ['Could not send: No model.']);
+  });
+}
 
 for (const [how, reply, said] of [
   ['refused', noModel, 'The task was handed off, but no result came back: No model.'],
