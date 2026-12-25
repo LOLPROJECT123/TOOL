@@ -67,14 +67,88 @@ fn a_real_kill_at_each_step_is_recovered() {
 /// The owner keeps working while runs are taken over.
 #[test]
 fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct GateState {
+        stop: bool,
+        want_pause: bool,
+        is_paused: bool,
+        owner_done: bool,
+        owner_steps: u64,
+    }
+    struct Gate {
+        state: Mutex<GateState>,
+        cv: Condvar,
+    }
+    struct OwnerExit {
+        gate: Arc<Gate>,
+    }
+    impl Drop for OwnerExit {
+        fn drop(&mut self) {
+            let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.owner_done = true;
+            s.is_paused = true;
+            self.gate.cv.notify_all();
+        }
+    }
+    struct OwnerGuard {
+        gate: Arc<Gate>,
+        handle: Option<std::thread::JoinHandle<(Vec<String>, Vec<String>)>>,
+    }
+    impl OwnerGuard {
+        fn finish(mut self) -> (Vec<String>, Vec<String>) {
+            {
+                let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.stop = true;
+                s.want_pause = false;
+                self.gate.cv.notify_all();
+            }
+            self.handle.take().unwrap().join().unwrap()
+        }
+    }
+    impl Drop for OwnerGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                {
+                    let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.stop = true;
+                    s.want_pause = false;
+                    self.gate.cv.notify_all();
+                }
+                let _ = h.join();
+            }
+        }
+    }
+
     let run = Run::new();
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let (ws, stopped) = (run.ws.clone(), stop.clone());
-    let owner = std::thread::spawn(move || {
+    let gate = Arc::new(Gate {
+        state: Mutex::new(GateState {
+            stop: false,
+            want_pause: false,
+            is_paused: false,
+            owner_done: false,
+            owner_steps: 0,
+        }),
+        cv: Condvar::new(),
+    });
+    let (ws, owner_gate) = (run.ws.clone(), gate.clone());
+    let handle = std::thread::spawn(move || {
+        let _exit = OwnerExit { gate: owner_gate.clone() };
         let (mut added, mut committed) = (Vec::new(), Vec::new());
         for n in 0.. {
-            if stopped.load(Ordering::Relaxed) {
-                break;
+            {
+                let mut s = owner_gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !s.stop && s.want_pause {
+                    s.is_paused = true;
+                    owner_gate.cv.notify_all();
+                    s = owner_gate.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                s.is_paused = false;
+                if s.stop {
+                    break;
+                }
+                s.owner_steps += 1;
+                owner_gate.cv.notify_all();
             }
             let file = format!("owner-{n}.txt");
             std::fs::write(ws.join(&file), "o\n").unwrap();
@@ -95,26 +169,51 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
         }
         (added, committed)
     });
+    // Declared after `run` so the owner thread joins before `run`'s temp dir is dropped on unwind.
+    let guard = OwnerGuard { gate: gate.clone(), handle: Some(handle) };
     let seen = Seen { settings: Settings::Include, objects: run.git_dir.join("objects"), hooks: run.git_dir.join("hooks") };
     let mut made = Vec::new();
-    let mut tries = 0;
-    while made.len() < 100 {
-        tries += 1;
-        assert!(tries < 1000, "no private folder could be made: {}", made.len());
-        let name = format!("loop-{tries}");
-        let Ok(private) = snapshot(&run.root, &name, &run.ws, &run.git_dir, &seen) else { continue };
+    let mut last_steps = 0u64;
+    for n in 1..=100 {
+        {
+            let mut s = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !s.owner_done && s.owner_steps <= last_steps {
+                s = gate.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            if s.owner_done {
+                break;
+            }
+            s.want_pause = true;
+            while !s.owner_done && !s.is_paused {
+                s = gate.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            if s.owner_done {
+                s.want_pause = false;
+                gate.cv.notify_all();
+                break;
+            }
+        }
+        let name = format!("loop-{n}");
+        let private = snapshot(&run.root, &name, &run.ws, &run.git_dir, &seen)
+            .unwrap_or_else(|e| panic!("loop-{n} snapshot failed: {e}"));
+        {
+            let mut s = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            last_steps = s.owner_steps;
+            s.want_pause = false;
+            gate.cv.notify_all();
+        }
         let git_dir = format!("--git-dir={}", private.git_dir.display());
         let tree = format!("--work-tree={}", run.ws.display());
         let command = |args: &[&str]| done_with(&[&[git_dir.as_str(), tree.as_str()][..], args].concat(), &run.ws, &[]);
-        let file = format!("run-{tries}.txt");
+        let file = format!("run-{n}.txt");
         std::fs::write(run.ws.join(&file), "r\n").unwrap();
         command(&["add", &file]);
         command(&["commit", "-qm", &file]);
         made.push(command(&["rev-parse", "HEAD"]));
         take_over(&private.run_dir, &run.git_dir);
     }
-    stop.store(true, Ordering::Relaxed);
-    let (added, committed) = owner.join().unwrap();
+    let (added, committed) = guard.finish();
+    assert_eq!(made.len(), 100, "all 100 runs must be taken over");
     assert!(!committed.is_empty(), "the owner's git never got through");
     assert!(!run.git_dir.join("index.lock").exists());
     run.owner(&["fsck", "--connectivity-only"]);
