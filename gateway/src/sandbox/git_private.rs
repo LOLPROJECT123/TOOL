@@ -252,6 +252,32 @@ thread_local! {
     static ROUNDS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Run between the look at a file and its opening.
     static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// Asked for each file that is opened: an error it gives is taken for the
+    /// system's answer.
+    static OPEN_ANSWER: std::cell::RefCell<Option<Box<dyn FnMut(&Path) -> Option<std::io::Error>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// The file or folder the system refused for the moment, and what is said
+    /// of it. Cleared before each round of `at_one_moment`.
+    static REFUSED: std::cell::RefCell<Option<(PathBuf, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the system can give this error for a moment: on Windows while a
+/// program replaces, removes or holds the file (5, 32 and 33).
+fn for_a_moment(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// What is said of a file or folder that could not be read. A refusal that can
+/// pass is noted for `at_one_moment`.
+fn not_read(path: &Path, e: &std::io::Error) -> String {
+    let why = format!("{} could not be read: {e}", path.display());
+    if for_a_moment(e) {
+        REFUSED.set(Some((path.to_path_buf(), why.clone())));
+    }
+    why
 }
 
 /// The folders and the one file of the git folder that are read through have to
@@ -283,12 +309,17 @@ fn check_git_dir(tree: &Path, git_dir: &Path) -> Result<(), String> {
 }
 
 /// What `read` says, once it says the same before and after `copy`, and the
-/// number of bytes of that round.
+/// number of bytes of that round. A round in which a file went away or was
+/// refused for the moment is one in which the repository changed. When every
+/// round ends with the same file refused, the answer is what is said of it.
 fn at_one_moment<T: PartialEq>(
     mut read: impl FnMut(&mut u64) -> Result<T, String>,
     mut copy: impl FnMut(&T, &mut u64) -> Result<(), String>,
 ) -> Result<(T, u64), String> {
-    for _ in 0..READ_ATTEMPTS {
+    let (mut refused, mut every_time) = (None::<(PathBuf, String)>, true);
+    for n in 0..READ_ATTEMPTS {
+        REFUSED.set(None);
+        let mut now = None;
         let mut total = 0;
         let mut round = || {
             let before = read(&mut total)?;
@@ -304,10 +335,18 @@ fn at_one_moment<T: PartialEq>(
             Ok(Some(before)) => return Ok((before, total)),
             Ok(None) => {}
             Err(e) if e == GONE => {}
-            Err(e) => return Err(e),
+            Err(e) => match REFUSED.take() {
+                Some((path, why)) if why == e => now = Some((path, why)),
+                _ => return Err(e),
+            },
         }
+        every_time &= now.as_ref().is_some_and(|(path, _)| n == 0 || refused.as_ref().is_some_and(|(last, _)| last == path));
+        refused = now;
     }
-    Err("the repository kept changing while it was read".into())
+    match refused {
+        Some((_, why)) if every_time => Err(why),
+        _ => Err("the repository kept changing while it was read".into()),
+    }
 }
 
 fn head_of(git_dir: &Path, total: &mut u64) -> Result<String, String> {
@@ -324,7 +363,7 @@ fn state_of(git_dir: &Path, total: &mut u64) -> Result<Vec<(PathBuf, Option<Vec<
     }
     let mut folders = vec![git_dir.join("refs")];
     while let Some(folder) = folders.pop() {
-        let unreadable = |e: std::io::Error| format!("{} could not be read: {e}", folder.display());
+        let unreadable = |e: std::io::Error| not_read(&folder, &e);
         let entries = match std::fs::read_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             entries => entries.map_err(unreadable)?,
@@ -807,7 +846,7 @@ fn git_run(tree: &Path, env: &[(&str, &Path)], args: &[&str], input: Option<Vec<
 
 /// The parts of a split index.
 fn shared_index_files(git_dir: &Path) -> Result<Vec<String>, String> {
-    let unreadable = |e: std::io::Error| format!("{} could not be read: {e}", git_dir.display());
+    let unreadable = |e: std::io::Error| not_read(git_dir, &e);
     let mut names = Vec::new();
     for entry in std::fs::read_dir(git_dir).map_err(unreadable)? {
         let name = entry.map_err(unreadable)?.file_name();
@@ -821,7 +860,7 @@ fn shared_index_files(git_dir: &Path) -> Result<Vec<String>, String> {
 /// The content of a plain file, or `None` when there is none. Counts towards
 /// the run's total.
 fn read_plain(path: &Path, total: &mut u64) -> Result<Option<Vec<u8>>, String> {
-    let failed = |e: std::io::Error| format!("{} could not be read: {e}", path.display());
+    let failed = |e: std::io::Error| not_read(path, &e);
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -836,9 +875,14 @@ fn read_plain(path: &Path, total: &mut u64) -> Result<Option<Vec<u8>>, String> {
             f(path)
         }
     });
-    let file = match std::fs::File::open(path) {
+    let opened = std::fs::File::open(path);
+    #[cfg(test)]
+    let opened = OPEN_ANSWER.with_borrow_mut(|f| f.as_mut().and_then(|f| f(path))).map_or(opened, Err);
+    let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(GONE.into()),
+        // A folder where the file was refuses every time: not for a moment.
+        Err(e) if path.is_dir() => return Err(format!("{} could not be read: {e}", path.display())),
         Err(e) => return Err(failed(e)),
     };
     let mut bytes = Vec::new();
@@ -1669,6 +1713,83 @@ mod tests {
         BEFORE_OPEN.set(None);
         let why = taken.unwrap_err();
         assert!(why.contains("main.lock could not be read"), "{why}");
+    }
+
+    /// `refused_in_turn` for `main.lock` alone.
+    #[cfg(windows)]
+    fn refused_while_read(answers: &[Option<i32>], then: Option<i32>) -> (Result<Private, String>, usize, tempfile::TempDir) {
+        refused_in_turn(&["main.lock"], answers, then)
+    }
+
+    /// A snapshot while the system gives `answers`, one after the other and
+    /// then `then`, each to an opening of the next of `names` (lock files of
+    /// branches); also the number of answers given.
+    #[cfg(windows)]
+    fn refused_in_turn(
+        names: &'static [&'static str],
+        answers: &[Option<i32>],
+        then: Option<i32>,
+    ) -> (Result<Private, String>, usize, tempfile::TempDir) {
+        let (t, ws, root) = repository();
+        for name in names {
+            std::fs::write(ws.join(".git/refs/heads").join(name), "").unwrap();
+        }
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, answers) = (opened.clone(), answers.to_vec());
+        OPEN_ANSWER.set(Some(Box::new(move |path: &Path| {
+            let n = count.get();
+            if !path.ends_with(names[n % names.len()]) {
+                return None;
+            }
+            count.set(n + 1);
+            answers.get(n).copied().unwrap_or(then).map(std::io::Error::from_raw_os_error)
+        })));
+        let taken = snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Include));
+        OPEN_ANSWER.set(None);
+        (taken, opened.get(), t)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_once_is_read_again() {
+        for code in [5, 32, 33] {
+            let (taken, opened, _t) = refused_while_read(&[Some(code)], None);
+            assert!(taken.is_ok() && opened > 1, "{code}: {taken:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_in_every_round_is_named() {
+        let (taken, opened, _t) = refused_while_read(&[], Some(32));
+        let why = taken.unwrap_err();
+        assert!(why.contains("main.lock could not be read") && why.contains("os error 32"), "{why}");
+        assert_eq!(opened, READ_ATTEMPTS);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_once_and_gone_after_that_is_a_changing_repository() {
+        // 2: the file is not there.
+        let (taken, opened, _t) = refused_while_read(&[Some(5)], Some(2));
+        assert_eq!(taken.unwrap_err(), "the repository kept changing while it was read");
+        assert_eq!(opened, READ_ATTEMPTS);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_in_the_last_round_only_is_a_changing_repository() {
+        let (taken, opened, _t) = refused_while_read(&[Some(2), Some(2), Some(2), Some(2)], Some(5));
+        assert_eq!(taken.unwrap_err(), "the repository kept changing while it was read");
+        assert_eq!(opened, READ_ATTEMPTS);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn different_files_refused_in_the_rounds_are_a_changing_repository() {
+        let (taken, opened, _t) = refused_in_turn(&["main.lock", "other.lock"], &[], Some(5));
+        assert_eq!(taken.unwrap_err(), "the repository kept changing while it was read");
+        assert_eq!(opened, READ_ATTEMPTS);
     }
 
     /// Ends the owner's loop, also when the test fails.

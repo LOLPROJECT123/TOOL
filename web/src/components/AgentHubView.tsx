@@ -3,6 +3,10 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
 import { BOT_STOP_FAILED, BOT_STOPPED, HANDOFF_STOPPED, isStoppedReply, MAY_STILL_RUN, Run, STILL_RUNNING } from '../stops';
 import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords, type SendResult } from './botSend';
+import {
+  BUILTIN, BUILTIN_HINT, LIST_REQUEST, LIST_UNREAD, STILL_LOOKING, choiceKey, chosen, editChoices, listLines, modelName, offered, readModelList, writtenBy,
+  type ModelList,
+} from './botModels';
 
 interface BotProfile {
   id: string;
@@ -55,15 +59,6 @@ const AVATAR_SHAPES = [
 const AVATAR_COLORS = [
   '#1a73e8', '#10a37f', '#8e44ad', '#e67e22', '#e74c3c',
   '#00acc1', '#f39c12', '#2ecc71', '#ec407a', '#5c6bc0', '#455a64',
-];
-
-const MODEL_OPTIONS = [
-  { provider: 'gemini', model: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (320 tok/s)' },
-  { provider: 'openrouter', model: 'openai/gpt-4.1', label: 'GPT-4.1 (OpenRouter)' },
-  { provider: 'openrouter', model: 'openai/gpt-4.1-mini', label: 'GPT-4.1 Mini (OpenRouter)' },
-  { provider: 'openrouter', model: 'anthropic/claude-sonnet-5', label: 'Claude Sonnet 5 (OpenRouter)' },
-  { provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash-1214', label: 'DeepSeek V4.1 Flash' },
-  { provider: 'openrouter', model: 'qwen/qwen3.8-max-prime', label: 'Qwen 3.8 Max Prime' },
 ];
 
 const HARNESS_ADAPTERS = [
@@ -164,7 +159,12 @@ export const AgentHubView: React.FC = () => {
   const [newShape, setNewShape] = useState('waddle');
   const [newColor, setNewColor] = useState('#1a73e8');
   const [newHarness, setNewHarness] = useState('native_gateway');
-  const [newModelIdx, setNewModelIdx] = useState(0);
+  // Null until a model is picked in the dialog.
+  const [newModel, setNewModel] = useState<string | null>(null);
+  // The model picker's list. Null while it is read, or if it cannot be.
+  const [models, setModels] = useState<ModelList | null>(null);
+  const [listFailed, setListFailed] = useState(false);
+  const newestList = useRef(0);
 
   // Memory & Routine inputs
   const [newMemory, setNewMemory] = useState('');
@@ -215,8 +215,30 @@ export const AgentHubView: React.FC = () => {
     }
   };
 
+  // The picker's ordinary read: it loads, starts and sends no model. Nothing
+  // in the chat waits for it.
+  const loadModels = async () => {
+    const mine = ++newestList.current;
+    let list: ModelList | null = null;
+    try {
+      const res = await fetch('/api/model-picker', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(LIST_REQUEST),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (res.ok) list = readModelList(await res.json());
+    } catch {
+      // The page says that the list could not be read.
+    }
+    if (mine !== newestList.current) return;
+    setModels(list);
+    setListFailed(!list);
+  };
+
   useEffect(() => {
     loadBots();
+    void loadModels();
   }, []);
 
   useEffect(() => {
@@ -367,7 +389,7 @@ export const AgentHubView: React.FC = () => {
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
-    const chosen = MODEL_OPTIONS[newModelIdx] || MODEL_OPTIONS[0];
+    const picked = chosen(models, newModel);
     const res = await fetch('/api/bots', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -377,8 +399,8 @@ export const AgentHubView: React.FC = () => {
         avatar_shape: newShape,
         avatar_color: newColor,
         harness_adapter: newHarness,
-        provider: chosen.provider,
-        model: chosen.model,
+        provider: picked.provider,
+        model: picked.model,
         screen_enabled: true,
       }),
     });
@@ -387,6 +409,10 @@ export const AgentHubView: React.FC = () => {
       setShowNewBotModal(false);
       setNewName('');
       setNewJob('');
+      setNewShape('waddle');
+      setNewColor('#1a73e8');
+      setNewHarness('native_gateway');
+      setNewModel(null);
       await loadBots();
       setActiveBotId(created.id);
     }
@@ -503,7 +529,13 @@ export const AgentHubView: React.FC = () => {
           <button
             type="button"
             className="btn primary"
-            onClick={() => setShowNewBotModal(true)}
+            onClick={() => {
+              setShowNewBotModal(true);
+              // Paid models may have been turned off since the last read.
+              setModels(null);
+              setListFailed(false);
+              void loadModels();
+            }}
             style={{ padding: '5px 11px', fontSize: 12, borderRadius: 999 }}
           >
             + New Bot
@@ -559,7 +591,7 @@ export const AgentHubView: React.FC = () => {
                     )}
                   </div>
                   <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {b.model}
+                    {modelName(b.provider, b.model)}
                   </div>
                 </div>
               </button>
@@ -613,7 +645,7 @@ export const AgentHubView: React.FC = () => {
               </button>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span className="pill-subtle" style={{ fontSize: 11.5 }}>{activeBot.model}</span>
+                <span className="pill-subtle" style={{ fontSize: 11.5 }}>{modelName(activeBot.provider, activeBot.model)}</span>
                 <button
                   type="button"
                   className="btn"
@@ -684,7 +716,7 @@ export const AgentHubView: React.FC = () => {
                         {!isUser && (
                           <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 4, display: 'flex', gap: 8 }}>
                             <span>{m.sender_label}</span>
-                            {m.model_used && <span>· {m.model_used}</span>}
+                            {m.model_used && <span>· {writtenBy(m.model_used)}</span>}
                             {typeof m.cost_usd === 'number' && m.cost_usd > 0 && <span>· ${m.cost_usd.toFixed(5)}</span>}
                           </div>
                         )}
@@ -745,6 +777,10 @@ export const AgentHubView: React.FC = () => {
                   >
                     {notices[activeBot.id]}
                   </div>
+                )}
+
+                {activeBot.provider === BUILTIN.provider && (
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{BUILTIN_HINT}</div>
                 )}
 
                 <form
@@ -870,18 +906,26 @@ export const AgentHubView: React.FC = () => {
                 <label style={{ fontSize: 12, fontWeight: 600, display: 'flex', flexDirection: 'column', gap: 4 }}>
                   Exact Model
                   <select
-                    value={activeBot.model}
+                    value={choiceKey(activeBot)}
+                    onFocus={() => {
+                      if (listFailed || (models && !models.ready)) void loadModels();
+                    }}
                     onChange={(e) => {
-                      const opt = MODEL_OPTIONS.find((o) => o.model === e.target.value);
+                      const opt = editChoices(models, activeBot).find((o) => choiceKey(o) === e.target.value);
                       if (opt) updateBotConfig({ model: opt.model, provider: opt.provider });
                     }}
                     style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-surface-subtle)', fontSize: 12.5 }}
                   >
-                    {MODEL_OPTIONS.map((o) => (
-                      <option key={o.model} value={o.model}>{o.label}</option>
+                    {editChoices(models, activeBot).map((o) => (
+                      <option key={choiceKey(o)} value={choiceKey(o)}>{o.label}</option>
                     ))}
                   </select>
                 </label>
+                {(listFailed || (models && !models.ready)) && (
+                  <div role="status" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {listFailed ? LIST_UNREAD : STILL_LOOKING}
+                  </div>
+                )}
                 <label style={{ fontSize: 12, fontWeight: 600, display: 'flex', flexDirection: 'column', gap: 4 }}>
                   Harness Adapter
                   <select
@@ -1128,6 +1172,7 @@ export const AgentHubView: React.FC = () => {
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
               <select
+                aria-label="Harness Adapter"
                 value={newHarness}
                 onChange={(e) => setNewHarness(e.target.value)}
                 style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
@@ -1137,15 +1182,21 @@ export const AgentHubView: React.FC = () => {
                 ))}
               </select>
               <select
-                value={newModelIdx}
-                onChange={(e) => setNewModelIdx(Number(e.target.value))}
-                style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
+                aria-label="Model"
+                value={choiceKey(chosen(models, newModel))}
+                onChange={(e) => setNewModel(e.target.value)}
+                style={{ minWidth: 0, padding: 8, borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
               >
-                {MODEL_OPTIONS.map((o, idx) => (
-                  <option key={o.model} value={idx}>{o.label}</option>
+                {offered(models).map((o) => (
+                  <option key={choiceKey(o)} value={choiceKey(o)}>{o.label}</option>
                 ))}
               </select>
             </div>
+            {listLines(models, listFailed).map((line) => (
+              <p key={line} role="status" style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
+                {line}
+              </p>
+            ))}
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn" onClick={() => setShowNewBotModal(false)}>Cancel</button>

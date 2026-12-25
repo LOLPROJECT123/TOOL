@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { BOT_STOP_FAILED, CHANNEL_STOPPED, isStoppedReply, MAY_STILL_RUN, NOTHING_SENT, Run, STILL_RUNNING } from '../stops';
 import { arrived, clearAcceptedInput, notTaken, postMessage, silentBots } from './botSend';
+import { BAD_LIMIT, limitText, NO_LIMIT, readLimit, saveLimit, UNCONFIRMED_LIMIT, unconfirmedText, usedText, ZERO_NOTE } from './botLimit';
 
 interface Member {
   id: string;
@@ -9,10 +10,24 @@ interface Member {
   display_name: string;
   kind: string;
   role: string;
-  monthly_budget_usd: number;
-  spent_this_month_usd: number;
+  /** Null when it could not be read. */
+  monthly_budget_usd: number | null;
+  /** False: nothing records what this member spends. */
+  spend_tracked: boolean;
+  /** This calendar month (UTC); null when it is not tracked or could not be read. */
+  spent_this_month_usd: number | null;
+  unconfirmed_usd: number | null;
+  /** The bot this member is, when it is one. */
+  bot_id?: string | null;
   can_use_shared_keys: boolean;
   can_use_local_gpu: boolean;
+}
+
+interface UnlimitedBot {
+  id: string;
+  name: string;
+  spent_this_month_usd: number | null;
+  unconfirmed_usd: number | null;
 }
 
 interface Channel {
@@ -47,8 +62,17 @@ interface Ticket {
 
 export const TeamWorkspacePanel: React.FC = () => {
   const [members, setMembers] = useState<Member[]>([]);
-  const [poolBudget, setPoolBudget] = useState(0);
-  const [poolSpent, setPoolSpent] = useState(0);
+  const [poolBudget, setPoolBudget] = useState<number | null>(0);
+  const [poolSpent, setPoolSpent] = useState<number | null>(0);
+  const [poolUnconfirmed, setPoolUnconfirmed] = useState<number | null>(0);
+  const [unlimitedBots, setUnlimitedBots] = useState<UnlimitedBot[]>([]);
+  // Saved limits the list has not been read with yet.
+  const [savedLimits, setSavedLimits] = useState<Record<string, number>>({});
+  // By bot: what was typed (absent: the stored figure), what was said of the
+  // last save, and the one being saved.
+  const [limitDrafts, setLimitDrafts] = useState<Record<string, string>>({});
+  const [limitNotes, setLimitNotes] = useState<Record<string, string>>({});
+  const [savingLimit, setSavingLimit] = useState('');
   const [channels, setChannels] = useState<Channel[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string>('');
   const [messages, setMessages] = useState<ChannelMsg[]>([]);
@@ -87,8 +111,11 @@ export const TeamWorkspacePanel: React.FC = () => {
       if (mRes.ok) {
         const md = await mRes.json();
         setMembers(md.members || []);
-        setPoolBudget(md.total_pool_budget_usd || 0);
-        setPoolSpent(md.total_pool_spent_usd || 0);
+        setPoolBudget(md.total_pool_budget_usd ?? null);
+        setPoolSpent(md.total_pool_spent_usd ?? null);
+        setPoolUnconfirmed(md.total_pool_unconfirmed_usd ?? null);
+        setUnlimitedBots(md.bots_without_limit || []);
+        setSavedLimits({});
       }
       if (cRes.ok) {
         const cd = await cRes.json();
@@ -284,6 +311,66 @@ export const TeamWorkspacePanel: React.FC = () => {
     await loadAll();
   };
 
+  const submitLimit = async (e: React.FormEvent, botId: string, text: string) => {
+    e.preventDefault();
+    if (savingLimit) return;
+    const limit = readLimit(text);
+    if (limit === null) {
+      setLimitNotes((all) => ({ ...all, [botId]: BAD_LIMIT }));
+      return;
+    }
+    setSavingLimit(botId);
+    setLimitNotes((all) => ({ ...all, [botId]: '' }));
+    const outcome = await saveLimit(botId, limit);
+    // Kept on screen if the list cannot be read after this.
+    const kept = outcome.limit;
+    if (kept !== undefined) setSavedLimits((all) => ({ ...all, [botId]: kept }));
+    // Saved or not known: what is stored is read again, and shown.
+    await loadAll();
+    // A refused figure stays in the field; otherwise the field shows what is stored.
+    if (outcome.saved || outcome.said === UNCONFIRMED_LIMIT) {
+      setLimitDrafts((all) => Object.fromEntries(Object.entries(all).filter(([id]) => id !== botId)));
+    }
+    setLimitNotes((all) => ({ ...all, [botId]: outcome.said }));
+    setSavingLimit('');
+  };
+
+  // `stored` is null for a bot without a limit.
+  const limitControl = (botId: string, name: string, stored: number | null) => {
+    const draft = limitDrafts[botId];
+    const text = draft ?? (stored === null ? null : String(stored));
+    return (
+      <div style={{ width: '100%', display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center', gap: 6 }}>
+        {text === null ? (
+          <button type="button" className="btn sm" onClick={() => setLimitDrafts((all) => ({ ...all, [botId]: '' }))}>
+            Set a limit
+          </button>
+        ) : (
+          <form onSubmit={(e) => submitLimit(e, botId, text)} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
+              Monthly limit
+              <input
+                type="text"
+                inputMode="decimal"
+                aria-label={`Monthly limit in dollars for ${name}`}
+                className="text-input"
+                style={{ width: 90 }}
+                value={text}
+                onChange={(e) => setLimitDrafts((all) => ({ ...all, [botId]: e.target.value }))}
+              />
+            </label>
+            <button type="submit" className="btn sm" disabled={savingLimit !== ''}>
+              {savingLimit === botId ? 'Saving…' : 'Save'}
+            </button>
+          </form>
+        )}
+        <span role="status" style={{ width: '100%', textAlign: 'right', fontSize: 11.5, overflowWrap: 'anywhere' }}>
+          {limitNotes[botId]}
+        </span>
+      </div>
+    );
+  };
+
   const addMember = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMemberHandle.trim() || !newMemberName.trim()) return;
@@ -295,7 +382,8 @@ export const TeamWorkspacePanel: React.FC = () => {
         display_name: newMemberName,
         kind: 'human',
         role: 'member',
-        monthly_budget_usd: parseFloat(newMemberCap) || 5.0,
+        // A typed 0 is a limit of 0, not an empty box.
+        monthly_budget_usd: Number.isFinite(parseFloat(newMemberCap)) ? parseFloat(newMemberCap) : 5.0,
       }),
     });
     setNewMemberHandle('');
@@ -420,18 +508,50 @@ export const TeamWorkspacePanel: React.FC = () => {
             <div className="card-header">
               <h3 className="card-title">Shared Usage Pool &amp; Monthly Caps</h3>
               <span className="badge local">
-                ${poolSpent.toFixed(4)} / ${poolBudget.toFixed(2)}
+                {typeof poolSpent === 'number' ? `Spent ${usedText(poolSpent)}` : usedText(poolSpent)}
+                {' · '}
+                {typeof poolBudget === 'number' ? `limits add up to ${limitText(poolBudget)}` : 'a limit could not be read'}
               </span>
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
+              Spent this calendar month (UTC). {unconfirmedText(poolUnconfirmed) && `The total ${unconfirmedText(poolUnconfirmed)}. `}
+              Limits hold for bots only. {ZERO_NOTE}
             </div>
             <div className="kv-list" style={{ marginBottom: 12 }}>
               {members.map((m) => (
-                <div className="kv-row" key={m.id}>
+                <div className="kv-row" key={m.id} style={{ flexWrap: 'wrap' }}>
                   <span>
                     <strong>@{m.handle}</strong> ({m.display_name} · {m.role})
                   </span>
                   <span className="mono">
-                    ${m.spent_this_month_usd.toFixed(4)} / ${m.monthly_budget_usd.toFixed(2)}
+                    {m.spend_tracked === false ? 'not tracked' : usedText(m.spent_this_month_usd)}
+                    {' / '}
+                    {limitText(savedLimits[m.bot_id ?? ''] ?? m.monthly_budget_usd)}
                   </span>
+                  {unconfirmedText(m.unconfirmed_usd) && (
+                    <span style={{ width: '100%', textAlign: 'right', fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      {unconfirmedText(m.unconfirmed_usd)}
+                    </span>
+                  )}
+                  {m.bot_id && limitControl(m.bot_id, m.display_name, savedLimits[m.bot_id] ?? m.monthly_budget_usd)}
+                </div>
+              ))}
+              {unlimitedBots.map((b) => (
+                <div className="kv-row" key={b.id} style={{ flexWrap: 'wrap' }}>
+                  <span>
+                    <strong>@{b.id}</strong> ({b.name})
+                  </span>
+                  <span className="mono">
+                    {usedText(b.spent_this_month_usd)}
+                    {' / '}
+                    {savedLimits[b.id] === undefined ? NO_LIMIT : limitText(savedLimits[b.id])}
+                  </span>
+                  {unconfirmedText(b.unconfirmed_usd) && (
+                    <span style={{ width: '100%', textAlign: 'right', fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      {unconfirmedText(b.unconfirmed_usd)}
+                    </span>
+                  )}
+                  {limitControl(b.id, b.name, savedLimits[b.id] ?? null)}
                 </div>
               ))}
             </div>

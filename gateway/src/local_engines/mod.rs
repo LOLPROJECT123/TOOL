@@ -1,5 +1,4 @@
 pub mod adapter;
-pub mod spec_decoding;
 
 use crate::detect::{find_program, host_env, nvidia_smi, probe_blocking};
 use chrono::Utc;

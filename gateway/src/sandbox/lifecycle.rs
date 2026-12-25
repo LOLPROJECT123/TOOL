@@ -814,7 +814,7 @@ pub(crate) async fn spawn(
         Ok(h) => h,
         Err(e) => {
             mgr.release(&id);
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not prepare the command's home folder ({}). Nothing was run.", e));
+            return err(StatusCode::INTERNAL_SERVER_ERROR, crate::sandbox::whole_line_or(e, |e| format!("Could not prepare the command's home folder ({}). Nothing was run.", e)));
         }
     };
 

@@ -117,11 +117,6 @@ export interface InboxSummary {
   openCards: InboxCard[];
 }
 
-export interface OverviewSummary {
-  rosterCount: number;
-  inboxCount: number;
-}
-
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
@@ -375,16 +370,6 @@ export function normalizeInboxSummary(raw: unknown): InboxSummary {
         }))
     : [];
   return { needsYou, working, unread, openCards };
-}
-
-export function normalizeOverview(raw: unknown): OverviewSummary {
-  if (!isRecord(raw) || !Array.isArray(raw.roster) || !Array.isArray(raw.inbox)) {
-    throw new Error('Could not read agents overview from the gateway.');
-  }
-  return {
-    rosterCount: raw.roster.length,
-    inboxCount: raw.inbox.length,
-  };
 }
 
 export function statusBadgeForLifecycle(state: string): StatusBadge {

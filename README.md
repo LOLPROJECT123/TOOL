@@ -10,10 +10,10 @@ Harness unifies a **Gemini-style plain-English Chat workspace**, a **Codex-style
 
 1. **Auto-Detection of OS, Hardware & Local Inference Engines (`GET /api/discovery`, `GET /api/inference/engines`)**
    - Detects OS/kernel/WSL2, CPU SIMD & core topology, RAM/swap, GPUs (NVIDIA, Apple Silicon, AMD, Intel), and NVMe/SSD headroom.
-   - **Universal Local Engine Routing:** Automatically routes **Basalt** (`127.0.0.1:8080/v1`, NVFP4/STQ + speculative drafters on NVIDIA Blackwell GPUs) + **Magnitude** (`127.0.0.1:11435/v1`, GPU VRAM + System RAM + read-only NVMe SSD streaming for *any* GGUF model on *any* Mac/PC/CPU) + **Ollama / llama.cpp / LM Studio / vLLM / MLX**.
+   - **Local engines:** Looks for Ollama, llama.cpp, LM Studio, vLLM, MLX (Apple Silicon), Basalt and Magnitude on this computer. The [model picker](docs/model-picker.md) lists local models, and TOOL can [start and stop an installed `llama-server`](docs/engine-host.md).
 
-2. **All Major Cloud & Enterprise BYOK Providers Wired (`POST /api/providers/key`, `/v1/chat/completions`)**
-   - Google Gemini, OpenRouter (470+ models), Anthropic Claude, OpenAI, DeepSeek, MiniMax, Xiaomi MiMo, Alibaba Qwen, Amazon Bedrock, Azure AI Foundry, Databricks Mosaic AI, OpenCode Zen, and custom OpenAI-compatible endpoints.
+2. **Cloud and enterprise providers with your own key (`POST /api/providers/key`, `/v1/chat/completions`)**
+   - Google Gemini, OpenRouter, Anthropic Claude, OpenAI, DeepSeek, MiniMax, Alibaba Qwen, Amazon Bedrock, Azure AI Foundry, Databricks Mosaic AI, OpenCode Zen, and custom OpenAI-compatible endpoints (for example Xiaomi MiMo or LiteLLM).
    - Hard `Local Only` privacy enforcement blocks outbound third-party calls when enabled.
    - **Name the provider on `/v1`:** without `"provider"`, names starting with `gemini`, `claude`, `gpt-`, `o1` or `o3` (lowercase letters, digits, `.` and `-` only; not `gpt-oss` or `.gguf`) mean the hosted provider. Anything else needs `"provider"` unless `GET /v1/models` lists it; otherwise TOOL answers 400 and sends nothing. A listed `vendor/name` means OpenRouter, so if you run a model with such a name locally (LM Studio uses the same spelling), name the provider.
    - **Where a model runs:** before sending to a local engine or a custom endpoint on your computer or network, TOOL asks it whether the model runs there. A model that Ollama would run on another computer (including `:cloud` and `-cloud` names) is refused in every privacy class and nothing is sent. If Ollama cannot be asked, nothing is sent. A server that is not Ollama is used as it is: TOOL cannot tell where such a server computes. The first-token and reply times of a request do not include this check; whole-run timings (cascade, decide, benchmark) do.
@@ -22,14 +22,14 @@ Harness unifies a **Gemini-style plain-English Chat workspace**, a **Codex-style
    - Builtin offline rate catalog by default — **no phone-home on startup**. Live OpenRouter catalog sync is opt-in (`HARNESS_PRICING_SYNC=1` or authenticated `POST /api/pricing/sync`, egress-logged). Tracks Input, Output, Cache Read, Cache Write, and Reasoning tokens (`tok/s`, TTFT labeled measured vs upper-bound, cold-load ms, cache hit %, estimated USD cost from catalog rates; not invoice-verified).
    - Configurable hard per-provider budget caps (`HARNESS_BUDGET_CAP_GEMINI`, `HARNESS_BUDGET_CAP_OPENROUTER`) + **OMP 10% quota-reserve fallback**.
 
-4. **37 Harness Engine Optimizations (per `active_optimizations_count`) (`GET /api/harness/engine`)**
+4. **Harness Engine features**
    - **Verifier-Gated Cascade (`POST /api/cascade/solve`):** Fast tier-1 draft + zero-cost local sandbox test + escalation only on test failure (local test-gated escalation; benchmark on your hardware).
    - **OMP & Pi:** 2-char Hashline content-hash edits (`/api/tools/hashline/*`), in-process 4 ms Rust code search (`/api/tools/search`), post-edit compiler diagnostics (`/api/tools/diagnostics`), minimal 4-tool leaf worker profile, `pi-context-kit` zero-LLM context pruning (`/api/context/prune`), and non-destructive session branching.
-   - **DeepSeek & MiniMax/MiMo:** Byte-stable KV prefix fingerprint guard + interleaved `<think>` / `reasoning_content` history preservation + shared HTTP/2 connection pool.
+   - **DeepSeek & MiniMax/MiMo:** Byte-stable KV prefix fingerprint guard + shared HTTP/2 connection pool. Earlier reasoning is sent back to Claude only.
    - **T3 Code & Orca:** Isolated git worktrees (`/api/worktrees`), 4-tier per-thread permission modes (`supervised`, `auto_accept_edits`, `auto`, `full_access`), and external CLI discovery (`claude`, `codex`, `opencode`, `pi`, `omp`, `gemini`, `aider`, `goose`, `cursor-agent`).
    - **Nanocode 1.0, Octomind & Herdr:** Batched **Code Mode** (`/api/tools/code-mode`), SQLite **GateLog** crash-recovery replay (`/api/gatelog/*`), event-driven agent states (`working`, `idle`, `done`, `blocked`), portable agent manifests, and persistent project memory.
    - **SuperBot, OpenBot, Oh My Hermes, Optimus, Mika, Coder & OpenUU:** Named teammate Bots with 12×11 Squish robot avatars, per-Bot memory & cron routines, Bot-to-Bot delegation, Optimus secret/2FA Owner Tasks, OMH model fallback chains & evidence-aware completion gate, Mika `same_state`/`state_cycle` loop guard & task-to-skill promotion, Coder circuit breakers, OpenUU plain-language Link Check, and secret-scrubbed team export.
-   - **Buzz, OpenAgents & Paperclip Team Sharing:** Shared usage pool with per-member & per-agent monthly USD caps (`/api/workspace/members`), `@mention` Bot routing inside shared channels (`/api/channels/{id}/messages`), and Goal/Ticket board with cost-per-ticket (`/api/tickets`).
+   - **Buzz, OpenAgents & Paperclip Team Sharing:** Shared usage pool with monthly USD limits for Bots (`/api/workspace/members`): a Bot's paid call that could take it past its limit for the calendar month (UTC) is refused before anything is sent (the starting Bots have limits of $5, $5, $3 and $2, and this month's earlier paid calls count), `@mention` Bot routing inside shared channels (`/api/channels/{id}/messages`), and Goal/Ticket board with cost-per-ticket (`/api/tickets`).
 
 ---
 
