@@ -101,12 +101,13 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             ON strategist_step_trials(session_id);
         "#,
     )?;
-    // A step still marked as running was cut off when the gateway stopped. Its
-    // reservation stays counted.
+    // A step still marked as running was cut off when the gateway stopped.
+    // Whether it had been sent is not known, so its ledger reservation stays
+    // counted and it is shown as possibly billed.
     conn.execute(
         "UPDATE strategist_step_trials
          SET status = 'cancelled', score_source = 'interrupted', decision = 'cancelled',
-             reason = 'The gateway stopped while this step was running.'
+             reason = 'The gateway stopped while this step was running. It may have been billed; what was reserved for it stays counted.'
          WHERE status = 'in_flight'",
         [],
     )?;

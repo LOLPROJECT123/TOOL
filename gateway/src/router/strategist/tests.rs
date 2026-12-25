@@ -1048,10 +1048,19 @@ fn dropping_a_step_never_panics() {
 async fn a_step_left_running_by_a_stopped_gateway_is_marked_at_the_next_start() {
     let e = env();
     insert_running(&e.state, "left-over");
+    run_sql(
+        &e.state,
+        "UPDATE strategist_step_trials SET ledger_run_id = 'run_left';
+         INSERT INTO spend_ledger (id, run_id, principal, provider, model_id, paid, reserved_usd, status, created_at)
+         VALUES ('spend_left', 'run_left', 'owner', 'openai', 'm', 1, 0.25, 'reserved', '2000')",
+    );
     let (_state2, app2) = open_env(e.dir.path());
     let row = entries(&app2, "guard-s1").await.remove(0);
     assert_eq!(row["status"], "cancelled");
     assert_eq!(row["score_source"], "interrupted");
+    assert!(row["reason"].as_str().unwrap().contains("may have been billed"), "{row}");
+    assert_eq!(row["cost_usd"], 0.25);
+    assert_eq!(row["cost_confirmed"], false);
 }
 
 async fn stop(app: &Router, id: &str) -> (StatusCode, Value) {

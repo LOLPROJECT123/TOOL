@@ -35,6 +35,8 @@ A step can be stopped like a chat reply: send an `x-run-id` header and call
   is stopped after sending, the reservation stays counted and the step's tokens
   are shown as not measured.
 - One step of a session runs at a time.
+- A step that was running when the gateway stopped is shown as possibly billed,
+  and what was reserved for it stays counted.
 - The 200 most recently used sessions are kept. An older one is forgotten with
   its steps; the spend ledger keeps the money.
 
