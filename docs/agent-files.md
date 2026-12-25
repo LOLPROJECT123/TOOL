@@ -11,7 +11,9 @@ file. TOOL does not stop that, but it notices before an agent writes over it.
 - If the file's content changed since that read, the answer is
   `blocked_file_changed`. The agent reads it again and then writes.
 - The check is made before you are asked to approve the write, and again at the
-  write. A write refused this way does not use up an approval.
+  write. If the first check refuses, no approval is used up. If the file changes
+  in the short time after that, the approval is used and the agent has to ask
+  again.
 - A read counts only for the agent that made it, in that chat. A helper reads
   for itself.
 - After its own write an agent can write again. After an edit it can too, if it

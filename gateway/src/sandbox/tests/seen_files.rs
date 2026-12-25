@@ -308,6 +308,14 @@ async fn other_spellings_of_a_path_are_the_same_file() {
         assert_eq!(r.status, "blocked_file_changed", "{path}: {}", r.reason);
         assert_eq!(e.get("d/a.txt"), "three\n", "{path}");
     }
+    // A new file made under a stream spelling is the same file afterwards.
+    if cfg!(windows) {
+        for (path, text) in [("n.txt::$DATA", "one\n"), ("n.txt", "two\n")] {
+            let r = e.effect(&writes("agent:a", path, text)).await;
+            assert_eq!(r.status, "executed", "{path}: {}", r.reason);
+            assert_eq!(e.get("n.txt"), text, "{path}");
+        }
+    }
 }
 
 // 10
