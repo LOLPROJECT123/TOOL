@@ -149,22 +149,74 @@ fn audit(db: &Database, outcome: &str, path: &str, reason: &str) {
     let _ = db.record_audit("model_integrity", "gateway", "model_integrity", path, "n/a", None, None, outcome, reason);
 }
 
-/// Full check of one model file: hash it and compare with the stored
-/// baseline. First sighting stores the baseline as `unverified`.
-pub fn observe(db: &Database, path: &Path) -> Result<ModelFileRecord> {
+/// What a check writes to the audit log once the record is stored.
+type Notes = Vec<(&'static str, String)>;
+
+fn write_notes(db: &Database, path: &str, notes: Notes) {
+    for (outcome, reason) in notes {
+        audit(db, outcome, path, &reason);
+    }
+}
+
+/// One reading of the file: its facts, and why the GGUF scan refuses it.
+struct Reading {
+    facts: FileFacts,
+    refused: Option<String>,
+}
+
+fn read_and_scan(path: &Path) -> Result<Reading> {
     if !is_gguf_path(path) {
         return Err(anyhow!("Only .gguf files are tracked."));
     }
     let facts = inspect_file(path)?;
-    let key = path.to_string_lossy().to_string();
-    let now = Utc::now().to_rfc3339();
-    let existing = db.get_model_file(&key)?;
+    // Static pre-load GGUF scan (chat_template SSTI + trailing-bytes after tensors):
+    // fail-closed — both findings AND scanner I/O/parse errors quarantine the model.
+    let refused = facts.gguf_version.and_then(|_| match scanner::scan_gguf_file(path) {
+        Ok(scan) if !scan.clean => {
+            let summary = scan
+                .findings
+                .iter()
+                .map(|f| f.detail.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!(
+                "Quarantined by GGUF pre-load scanner: {} Requests naming this model are refused.",
+                summary
+            ))
+        }
+        Err(e) => Some(format!(
+            "Quarantined by GGUF pre-load scanner (fail-closed on scan error: {}). Requests naming this model are refused.",
+            e
+        )),
+        Ok(_) => None,
+    });
+    Ok(Reading { facts, refused })
+}
 
-    let mut rec = match existing {
+fn take_contents(rec: &mut ModelFileRecord, facts: &FileFacts) {
+    rec.size = facts.size;
+    rec.mtime_unix = facts.mtime_unix;
+    rec.sha256 = facts.sha256.clone();
+    rec.gguf_version = facts.gguf_version.map(|v| v as i64);
+}
+
+fn changed_detail(recorded: &str, now: &str) -> String {
+    format!(
+        "Contents changed since the gateway recorded this file (SHA-256 was {}, now {}). Requests that name it are refused. If you replaced it on purpose, accept the new version.",
+        short(recorded),
+        short(now)
+    )
+}
+
+/// The record after a reading, given the record as it is stored now.
+fn checked(stored: Option<ModelFileRecord>, path: &Path, read: &Reading, notes: &mut Notes) -> ModelFileRecord {
+    let facts = &read.facts;
+    let now = Utc::now().to_rfc3339();
+    let mut rec = match stored {
         None => {
-            let (status, detail) = baseline_status(&facts, None);
+            let (status, detail) = baseline_status(facts, None);
             let rec = ModelFileRecord {
-                path: key.clone(),
+                path: path.to_string_lossy().to_string(),
                 file_name: file_name_of(path),
                 size: facts.size,
                 mtime_unix: facts.mtime_unix,
@@ -176,72 +228,48 @@ pub fn observe(db: &Database, path: &Path) -> Result<ModelFileRecord> {
                 last_checked: now,
                 detail,
             };
-            audit(db, "model_first_seen", &key, &format!("{} sha256={}", rec.detail, rec.sha256));
+            notes.push(("model_first_seen", format!("{} sha256={}", rec.detail, rec.sha256)));
             rec
         }
         Some(mut rec) => {
             rec.last_checked = now;
-            if facts.sha256 == rec.sha256 {
-                // Same contents as the baseline (perhaps only touched):
-                // refresh size/mtime and recompute the status.
-                rec.size = facts.size;
-                rec.mtime_unix = facts.mtime_unix;
-                let (status, detail) = baseline_status(&facts, rec.expected_sha256.as_deref());
-                rec.status = status;
-                rec.detail = detail;
-            } else if rec.expected_sha256.as_deref() == Some(facts.sha256.as_str()) && facts.gguf_version.is_some() {
-                // Changed, but into exactly the file the owner said to expect.
-                rec.size = facts.size;
-                rec.mtime_unix = facts.mtime_unix;
-                rec.sha256 = facts.sha256.clone();
-                rec.gguf_version = facts.gguf_version.map(|v| v as i64);
-                let (status, detail) = baseline_status(&facts, rec.expected_sha256.as_deref());
+            // The same contents as the baseline (perhaps only touched), or
+            // changed into exactly the file the owner said to expect.
+            let expected_file = facts.gguf_version.is_some() && rec.expected_sha256.as_deref() == Some(facts.sha256.as_str());
+            if facts.sha256 == rec.sha256 || expected_file {
+                take_contents(&mut rec, facts);
+                let (status, detail) = baseline_status(facts, rec.expected_sha256.as_deref());
                 rec.status = status;
                 rec.detail = detail;
             } else {
                 rec.status = STATUS_CHANGED.into();
-                rec.detail = format!(
-                    "Contents changed since the gateway recorded this file (SHA-256 was {}, now {}). Requests that name it are refused. If you replaced it on purpose, accept the new version.",
-                    short(&rec.sha256),
-                    short(&facts.sha256)
-                );
-                audit(db, "model_changed", &key, &rec.detail);
+                rec.detail = changed_detail(&rec.sha256, &facts.sha256);
+                notes.push(("model_changed", rec.detail.clone()));
             }
             rec
         }
     };
-
-    // Static pre-load GGUF scan (chat_template SSTI + trailing-bytes after tensors):
-    // fail-closed — both findings AND scanner I/O/parse errors quarantine the model.
-    if facts.gguf_version.is_some() && !is_blocking(&rec.status) {
-        match scanner::scan_gguf_file(path) {
-            Ok(scan) if !scan.clean => {
-                let summary = scan
-                    .findings
-                    .iter()
-                    .map(|f| f.detail.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                rec.status = STATUS_QUARANTINED.into();
-                rec.detail = format!(
-                    "Quarantined by GGUF pre-load scanner: {} Requests naming this model are refused.",
-                    summary
-                );
-                audit(db, "model_quarantined", &key, &rec.detail);
-            }
-            Err(e) => {
-                rec.status = STATUS_QUARANTINED.into();
-                rec.detail = format!(
-                    "Quarantined by GGUF pre-load scanner (fail-closed on scan error: {}). Requests naming this model are refused.",
-                    e
-                );
-                audit(db, "model_quarantined", &key, &rec.detail);
-            }
-            Ok(_) => {}
-        }
+    if let Some(why) = read.refused.as_ref().filter(|_| !is_blocking(&rec.status)) {
+        rec.status = STATUS_QUARANTINED.into();
+        rec.detail = why.clone();
+        notes.push(("model_quarantined", rec.detail.clone()));
     }
+    rec
+}
 
-    db.upsert_model_file(&rec)?;
+/// Full check of one model file: hash it and compare with the stored
+/// baseline. First sighting stores the baseline as `unverified`.
+///
+/// The record is read after the file, which can take minutes, so that what
+/// the owner set meanwhile counts.
+pub fn observe(db: &Database, path: &Path) -> Result<ModelFileRecord> {
+    let read = read_and_scan(path)?;
+    #[cfg(test)]
+    run_hook(&AFTER_CHECK_READ);
+    let mut notes = Notes::new();
+    let key = path.to_string_lossy().to_string();
+    let rec = db.change_model_file(&key, |stored| checked(stored, path, &read, &mut notes))?;
+    write_notes(db, &key, notes);
     Ok(rec)
 }
 
@@ -249,24 +277,73 @@ fn short(h: &str) -> &str {
     &h[..h.len().min(12)]
 }
 
-/// Owner action: make the file's current contents the new baseline.
+#[cfg(test)]
+type Hook = std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test act between `accept_current` reading the file and checking it.
+    static BEFORE_ACCEPT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Lets a test act after `observe` has read the file.
+    static AFTER_CHECK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Lets a test act after the chat gate has seen a different size or time.
+    static IN_GATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+#[cfg(test)]
+fn run_hook(hook: &'static Hook) {
+    if let Some(act) = hook.with(|c| c.borrow_mut().take()) {
+        act();
+    }
+}
+
+/// Owner action: make the file's current contents the new baseline. The file
+/// is read, then checked with a second reading (with the scan), and counts as
+/// accepted only if that leaves it usable. Otherwise, and until then, it is
+/// blocked and the stored baseline stays the old one.
 pub fn accept_current(db: &Database, path: &Path) -> Result<ModelFileRecord> {
     let key = path.to_string_lossy().to_string();
-    let mut rec = match db.get_model_file(&key)? {
-        Some(r) => r,
-        None => return observe(db, path),
+    let Some(tracked) = db.get_model_file(&key)? else {
+        return observe(db, path);
     };
-    let facts = inspect_file(path)?;
-    rec.size = facts.size;
-    rec.mtime_unix = facts.mtime_unix;
-    rec.sha256 = facts.sha256.clone();
-    rec.gguf_version = facts.gguf_version.map(|v| v as i64);
-    rec.last_checked = Utc::now().to_rfc3339();
-    let (status, detail) = baseline_status(&facts, rec.expected_sha256.as_deref());
-    rec.status = status;
-    rec.detail = detail;
-    db.upsert_model_file(&rec)?;
-    audit(db, "model_accepted", &key, &format!("Owner accepted current contents sha256={}", rec.sha256));
+    let first = inspect_file(path)?;
+    let blocked = db.change_model_file(&key, |stored| {
+        let mut rec = stored.unwrap_or(tracked);
+        rec.last_checked = Utc::now().to_rfc3339();
+        rec.status = STATUS_CHANGED.into();
+        rec.detail = "Being checked before it is accepted. Requests that name it are refused until then.".into();
+        rec
+    })?;
+    #[cfg(test)]
+    run_hook(&BEFORE_ACCEPT_CHECK);
+    let read = read_and_scan(path)?;
+    let mut notes = Notes::new();
+    let mut hash = String::new();
+    let rec = db.change_model_file(&key, |stored| {
+        let recorded = stored.unwrap_or(blocked);
+        let mut proposed = recorded.clone();
+        take_contents(&mut proposed, &first);
+        let mut rec = checked(Some(proposed), path, &read, &mut notes);
+        // What was being accepted, for the log.
+        hash = rec.sha256.clone();
+        if is_blocking(&rec.status) {
+            if rec.status == STATUS_CHANGED {
+                rec.detail = changed_detail(&recorded.sha256, &read.facts.sha256);
+            }
+            rec.size = recorded.size;
+            rec.mtime_unix = recorded.mtime_unix;
+            rec.sha256 = recorded.sha256;
+            rec.gguf_version = recorded.gguf_version;
+        }
+        rec
+    })?;
+    let (outcome, what) = if is_blocking(&rec.status) {
+        ("model_accept_refused", "Not accepted: the file did not pass its check")
+    } else {
+        ("model_accepted", "Owner accepted current contents")
+    };
+    notes.push((outcome, format!("{what} sha256={hash}")));
+    write_notes(db, &key, notes);
     Ok(rec)
 }
 
@@ -277,9 +354,12 @@ pub fn set_expected_hash(db: &Database, path: &Path, sha256: &str) -> Result<Mod
     if db.get_model_file(&key)?.is_none() {
         observe(db, path)?;
     }
-    let mut rec = db.get_model_file(&key)?.ok_or_else(|| anyhow!("Model file not tracked."))?;
-    rec.expected_sha256 = Some(expected);
-    db.upsert_model_file(&rec)?;
+    let tracked = db.get_model_file(&key)?.ok_or_else(|| anyhow!("Model file not tracked."))?;
+    db.change_model_file(&key, |stored| {
+        let mut rec = stored.unwrap_or(tracked);
+        rec.expected_sha256 = Some(expected);
+        rec
+    })?;
     // Re-check the current contents against the new expectation.
     let rec = observe(db, path)?;
     audit(db, "model_expected_hash_set", &key, &rec.detail);
@@ -336,11 +416,26 @@ pub fn gate_chat_request(db: &Database, session_id: &str, model_ids: &[&str]) ->
             if !is_blocking(&rec.status) {
                 if let Ok((size, mtime)) = metadata_facts(Path::new(&rec.path)) {
                     if size != rec.size || mtime != rec.mtime_unix {
-                        rec.status = STATUS_CHANGED.into();
-                        rec.last_checked = Utc::now().to_rfc3339();
-                        rec.detail = "File size or modified time changed since the gateway hashed it. Requests that name it are refused until it is re-verified (verify) or accepted.".into();
-                        let _ = db.upsert_model_file(&rec);
-                        audit(db, "model_changed", &rec.path, &rec.detail);
+                        #[cfg(test)]
+                        run_hook(&IN_GATE);
+                        // Decided on the record as it is stored now.
+                        let (path, name, listed) = (rec.path.clone(), rec.file_name.clone(), rec);
+                        let mut marked = false;
+                        rec = db
+                            .change_model_file(&path, |stored| {
+                                let mut now = stored.unwrap_or(listed);
+                                if !is_blocking(&now.status) && (size != now.size || mtime != now.mtime_unix) {
+                                    now.status = STATUS_CHANGED.into();
+                                    now.last_checked = Utc::now().to_rfc3339();
+                                    now.detail = "File size or modified time changed since the gateway hashed it. Requests that name it are refused until it is re-verified (verify) or accepted.".into();
+                                    marked = true;
+                                }
+                                now
+                            })
+                            .map_err(|e| format!("Refused: the integrity record of the local model file '{}' could not be updated ({}).", name, e))?;
+                        if marked {
+                            audit(db, "model_changed", &rec.path, &rec.detail);
+                        }
                     }
                 }
             }
@@ -432,6 +527,237 @@ mod tests {
         let rec = accept_current(&db, &p).unwrap();
         assert_eq!(rec.status, STATUS_UNVERIFIED);
         assert!(gate_chat_request(&db, "s1", &["tiny-q4"]).is_ok());
+    }
+
+    #[test]
+    fn a_replaced_file_is_scanned_before_it_counts_as_accepted() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("mi.db")).unwrap();
+        let p = dir.path().join("m.gguf");
+        std::fs::write(&p, gguf_bytes(b"good")).unwrap();
+        observe(&db, &p).unwrap();
+
+        std::fs::write(&p, scanner::build_test_gguf(Some("{{ ''.__class__.__mro__[1].__subclasses__() }}"), &[])).unwrap();
+        let rec = accept_current(&db, &p).unwrap();
+        assert_eq!(rec.status, STATUS_QUARANTINED);
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+        let audits = db.list_audit_log().unwrap();
+        assert!(!audits.iter().any(|a| a["outcome"] == "model_accepted"));
+        assert!(audits.iter().any(|a| a["outcome"] == "model_accept_refused"));
+    }
+
+    #[test]
+    fn a_file_changed_while_it_is_being_accepted_is_not_accepted() {
+        let dir = tempdir().unwrap();
+        let db = std::sync::Arc::new(Database::open(&dir.path().join("mi.db")).unwrap());
+        let p = dir.path().join("m.gguf");
+        std::fs::write(&p, gguf_bytes(b"first")).unwrap();
+        observe(&db, &p).unwrap();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+
+        let (path, during) = (p.clone(), db.clone());
+        BEFORE_ACCEPT_CHECK.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move || {
+                // Blocked while the check is still to come.
+                assert!(gate_chat_request(&during, "s", &["m"]).is_err());
+                std::fs::write(&path, gguf_bytes(b"third!")).unwrap();
+            }))
+        });
+        let rec = accept_current(&db, &p).unwrap();
+        assert_eq!(rec.status, STATUS_CHANGED);
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+
+        // The contents that were read first were never accepted.
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        assert_eq!(observe(&db, &p).unwrap().status, STATUS_CHANGED);
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+    }
+
+    #[test]
+    fn an_acceptance_that_breaks_off_leaves_the_file_blocked() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("mi.db")).unwrap();
+        let p = dir.path().join("m.gguf");
+        std::fs::write(&p, gguf_bytes(b"first")).unwrap();
+        observe(&db, &p).unwrap();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+
+        let path = p.clone();
+        BEFORE_ACCEPT_CHECK.with(|c| *c.borrow_mut() = Some(Box::new(move || std::fs::remove_file(&path).unwrap())));
+        assert!(accept_current(&db, &p).is_err());
+
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        assert_eq!(observe(&db, &p).unwrap().status, STATUS_CHANGED);
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+        assert!(!db.list_audit_log().unwrap().iter().any(|a| a["outcome"] == "model_accepted"));
+    }
+
+    /// A database, and a tracked file holding `first`.
+    fn tracked() -> (tempfile::TempDir, std::sync::Arc<Database>, std::path::PathBuf) {
+        let dir = tempdir().unwrap();
+        let db = std::sync::Arc::new(Database::open(&dir.path().join("mi.db")).unwrap());
+        let p = dir.path().join("m.gguf");
+        std::fs::write(&p, gguf_bytes(b"first")).unwrap();
+        observe(&db, &p).unwrap();
+        (dir, db, p)
+    }
+
+    fn during(hook: &'static Hook, act: impl FnOnce() + 'static) {
+        hook.with(|c| *c.borrow_mut() = Some(Box::new(act)));
+    }
+
+    fn stored(db: &Database, p: &Path) -> ModelFileRecord {
+        db.get_model_file(&p.to_string_lossy()).unwrap().unwrap()
+    }
+
+    fn outcomes(db: &Database, outcome: &str) -> Vec<String> {
+        let rows = db.list_audit_log().unwrap();
+        rows.iter().filter(|a| a["outcome"] == outcome).map(|a| a["reason"].to_string()).collect()
+    }
+
+    /// Replace the file with other contents of the same size and modified
+    /// time, so the chat check alone sees no difference.
+    fn replace_unnoticed(db: &Database, p: &Path) {
+        let time = std::fs::metadata(p).unwrap().modified().unwrap();
+        std::fs::write(p, gguf_bytes(b"other")).unwrap();
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(time).unwrap();
+        assert!(!is_blocking(&stored(db, p).status));
+        assert!(gate_chat_request(db, "s", &["m"]).is_ok());
+    }
+
+    #[test]
+    fn a_usable_file_is_blocked_while_its_acceptance_is_checked() {
+        let (_dir, db, p) = tracked();
+        replace_unnoticed(&db, &p);
+        let (d, path) = (db.clone(), p.clone());
+        during(&BEFORE_ACCEPT_CHECK, move || {
+            assert!(is_blocking(&stored(&d, &path).status), "{}", stored(&d, &path).status);
+            assert!(gate_chat_request(&d, "s", &["m"]).is_err());
+        });
+        assert_eq!(accept_current(&db, &p).unwrap().status, STATUS_UNVERIFIED);
+        assert!(gate_chat_request(&db, "s", &["m"]).is_ok());
+    }
+
+    #[test]
+    fn a_usable_file_stays_blocked_when_its_acceptance_breaks_off() {
+        let (_dir, db, p) = tracked();
+        replace_unnoticed(&db, &p);
+        let path = p.clone();
+        during(&BEFORE_ACCEPT_CHECK, move || std::fs::remove_file(&path).unwrap());
+        assert!(accept_current(&db, &p).is_err());
+        assert!(is_blocking(&stored(&db, &p).status), "{}", stored(&db, &p).status);
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+    }
+
+    #[test]
+    fn an_expected_hash_set_during_a_check_stays_and_counts() {
+        let (_dir, db, p) = tracked();
+        let (d, path, other) = (db.clone(), p.clone(), "0".repeat(64));
+        let set = other.clone();
+        during(&AFTER_CHECK_READ, move || {
+            set_expected_hash(&d, &path, &set).unwrap();
+        });
+        let rec = observe(&db, &p).unwrap();
+        assert_eq!(rec.status, STATUS_MISMATCH);
+        assert_eq!(stored(&db, &p).expected_sha256, Some(other));
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+    }
+
+    #[test]
+    fn an_expected_hash_set_during_an_acceptance_stays_and_counts() {
+        let (_dir, db, p) = tracked();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        let (d, path, other) = (db.clone(), p.clone(), "0".repeat(64));
+        let set = other.clone();
+        during(&BEFORE_ACCEPT_CHECK, move || {
+            set_expected_hash(&d, &path, &set).unwrap();
+        });
+        let rec = accept_current(&db, &p).unwrap();
+        assert!(is_blocking(&rec.status), "{}", rec.status);
+        assert_eq!(stored(&db, &p).expected_sha256, Some(other));
+        assert!(outcomes(&db, "model_accepted").is_empty());
+    }
+
+    #[test]
+    fn an_acceptance_during_a_check_holds() {
+        let (_dir, db, p) = tracked();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        let (d, path) = (db.clone(), p.clone());
+        during(&AFTER_CHECK_READ, move || {
+            accept_current(&d, &path).unwrap();
+        });
+        let rec = observe(&db, &p).unwrap();
+        assert_eq!(rec.status, STATUS_UNVERIFIED);
+        assert_eq!(stored(&db, &p).sha256, sha(&gguf_bytes(b"second")));
+        assert!(gate_chat_request(&db, "s", &["m"]).is_ok());
+    }
+
+    #[test]
+    fn a_refused_acceptance_keeps_the_recorded_file() {
+        let (_dir, db, p) = tracked();
+        let bad = scanner::build_test_gguf(Some("{{ ''.__class__.__mro__[1].__subclasses__() }}"), &[]);
+        std::fs::write(&p, &bad).unwrap();
+        assert_eq!(accept_current(&db, &p).unwrap().status, STATUS_QUARANTINED);
+        assert_eq!(stored(&db, &p).sha256, sha(&gguf_bytes(b"first")));
+        assert!(outcomes(&db, "model_accept_refused")[0].contains(&sha(&bad)));
+
+        std::fs::write(&p, gguf_bytes(b"first")).unwrap();
+        assert_eq!(observe(&db, &p).unwrap().status, STATUS_UNVERIFIED);
+    }
+
+    #[test]
+    fn a_change_during_acceptance_is_named_by_its_hashes() {
+        let (_dir, db, p) = tracked();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        let path = p.clone();
+        during(&BEFORE_ACCEPT_CHECK, move || std::fs::write(&path, gguf_bytes(b"third!")).unwrap());
+        let rec = accept_current(&db, &p).unwrap();
+        let [first, second, third] = [b"first".as_slice(), b"second", b"third!"].map(|c| sha(&gguf_bytes(c)));
+        let row = outcomes(&db, "model_accept_refused").remove(0);
+        assert!(row.contains(&second) && !row.contains(&first), "{row}");
+        let named = format!("was {}, now {}", short(&first), short(&third));
+        assert!(rec.detail.contains(&named), "{}", rec.detail);
+    }
+
+    #[test]
+    fn expected_hash_set_while_the_gate_looks() {
+        let (_dir, db, p) = tracked();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        let (d, path, other) = (db.clone(), p.clone(), "0".repeat(64));
+        let set = other.clone();
+        during(&IN_GATE, move || {
+            set_expected_hash(&d, &path, &set).unwrap();
+        });
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+        assert_eq!(stored(&db, &p).expected_sha256, Some(other));
+        accept_current(&db, &p).unwrap();
+        assert!(gate_chat_request(&db, "s", &["m"]).is_err());
+    }
+
+    #[test]
+    fn acceptance_while_the_gate_looks() {
+        let (_dir, db, p) = tracked();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        let (d, path) = (db.clone(), p.clone());
+        during(&IN_GATE, move || {
+            accept_current(&d, &path).unwrap();
+        });
+        assert!(gate_chat_request(&db, "s", &["m"]).is_ok());
+        assert_eq!(stored(&db, &p).status, STATUS_UNVERIFIED);
+        assert!(outcomes(&db, "model_changed").is_empty());
+    }
+
+    #[test]
+    fn the_gate_refuses_when_the_record_cannot_be_updated() {
+        let (dir, db, p) = tracked();
+        rusqlite::Connection::open(dir.path().join("mi.db"))
+            .unwrap()
+            .execute_batch("CREATE TRIGGER no_write BEFORE INSERT ON model_files BEGIN SELECT RAISE(ABORT, 'no writes'); END;")
+            .unwrap();
+        std::fs::write(&p, gguf_bytes(b"second")).unwrap();
+        let why = gate_chat_request(&db, "s", &["m"]).unwrap_err();
+        assert!(why.contains("could not be updated"), "{why}");
+        assert!(outcomes(&db, "model_changed").is_empty());
     }
 
     #[test]

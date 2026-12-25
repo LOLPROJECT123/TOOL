@@ -1,7 +1,7 @@
 pub mod autotuner;
 pub mod fit;
 #[cfg(test)]
-mod probe_tests;
+pub(crate) mod probe_tests;
 
 use crate::providers::model_origin;
 use chrono::Utc;
@@ -79,11 +79,19 @@ pub struct GpuDevice {
     pub name: String,
     pub vram_total_gb: f64,
     pub vram_free_gb: f64,
+    /// False when the free memory could not be read; `vram_free_gb` is then 0
+    /// and means nothing.
+    #[serde(default = "known")]
+    pub vram_free_known: bool,
     pub unified: bool,
     pub primary_backend: String,  // CUDA | Metal/MLX | ROCm | Vulkan | OpenVINO/SYCL | CPU
     pub fallback_backend: String,
     pub driver_version: Option<String>,
     pub est_bandwidth_gbps: f64,
+}
+
+fn known() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,14 +156,18 @@ pub struct SystemDiscoveryReport {
 
 /// Run a sacrificial subprocess probe with a strict timeout so a bad GPU driver never crashes the daemon.
 ///
-/// Every probe starts in a neutral folder with a scrubbed environment and is
-/// ended if it outlives its timeout.
-async fn run_isolated_probe(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
-    // `vars_os`: a variable that is not valid Unicode is left out, not a panic.
-    let base: Vec<(String, String)> = std::env::vars_os()
+/// Every probe starts in a neutral folder with a scrubbed environment, is
+/// started by absolute path (see `find_program`) and is ended if it outlives
+/// its timeout.
+pub(crate) async fn run_isolated_probe(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+    run_probe_with_env(program, args, timeout_ms, host_env()).await
+}
+
+/// `vars_os`: a variable that is not valid Unicode is left out, not a panic.
+pub(crate) fn host_env() -> Vec<(String, String)> {
+    std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
-    run_probe_with_env(program, args, timeout_ms, base).await
+        .collect()
 }
 
 /// `run_isolated_probe` with the environment to scrub passed in.
@@ -166,7 +178,16 @@ async fn run_probe_with_env(
     base: Vec<(String, String)>,
 ) -> Option<String> {
     let env = probe_env(program, base);
-    let mut std_cmd = std::process::Command::new(program);
+    launch(program, args, timeout_ms, env).await
+}
+
+async fn launch(program: &str, args: &[&str], timeout_ms: u64, env: Vec<(String, String)>) -> Option<String> {
+    #[cfg(test)]
+    if let Some(stand_in) = probe_tests::stand_in() {
+        return stand_in(program, args, &env, timeout_ms);
+    }
+    let path = find_program(program, std::env::consts::OS, &env)?;
+    let mut std_cmd = std::process::Command::new(path);
     std_cmd.current_dir(probe_dir(&env)).env_clear().envs(env);
     let mut cmd = Command::from(std_cmd);
     cmd.args(args)
@@ -184,13 +205,122 @@ async fn run_probe_with_env(
     }
 }
 
+fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+fn system_root(env: &[(String, String)]) -> PathBuf {
+    env_value(env, "SYSTEMROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// The absolute paths where `program` is looked for, in order.
+///
+/// The programs that read the hardware have fixed places on Windows and macOS.
+/// Everything else is looked for in the absolute folders of `PATH`; nothing is
+/// ever looked for in the current folder.
+fn program_candidates(program: &str, os: &str, env: &[(String, String)]) -> Vec<PathBuf> {
+    match (os, program) {
+        ("windows", "nvidia-smi") => {
+            let mut found = vec![system_root(env).join("System32").join("nvidia-smi.exe")];
+            // Where drivers before the current packaging put it.
+            if let Some(files) = env_value(env, "ProgramW6432").or_else(|| env_value(env, "ProgramFiles")) {
+                let nvsmi = Path::new(files).join("NVIDIA Corporation").join("NVSMI");
+                found.push(nvsmi.join("nvidia-smi.exe"));
+            }
+            found.retain(|p| p.is_absolute());
+            found
+        }
+        ("windows", "powershell") => {
+            vec![system_root(env).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe")]
+        }
+        ("macos", "sysctl") => vec![PathBuf::from("/usr/sbin/sysctl")],
+        _ => {
+            let file = if os == "windows" { format!("{program}.exe") } else { program.to_string() };
+            let mut folders: Vec<PathBuf> =
+                env_value(env, "PATH").map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+            if program == "nvidia-smi" {
+                // The usual places, also under WSL and NixOS.
+                folders.extend(["/usr/bin", "/usr/local/bin", "/usr/lib/wsl/lib", "/run/current-system/sw/bin"].map(PathBuf::from));
+            }
+            folders.into_iter().filter(|f| f.is_absolute()).map(|f| f.join(&file)).collect()
+        }
+    }
+}
+
+/// Whether `path` is a file that can be started: not a folder, and on Linux
+/// and macOS one with execute permission.
+pub(crate) fn is_program(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    // Windows app aliases are links that `is_file` cannot follow.
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
+    }
+}
+
+/// The program to start, or `None` when it is not installed where TOOL looks.
+pub(crate) fn find_program(program: &str, os: &str, env: &[(String, String)]) -> Option<PathBuf> {
+    let given = Path::new(program);
+    if given.is_absolute() {
+        return Some(given.to_path_buf()).filter(|p| is_program(p));
+    }
+    if program.contains(['/', '\\']) {
+        return None;
+    }
+    program_candidates(program, os, env).into_iter().find(|p| is_program(p))
+}
+
+/// Ask `nvidia-smi`. On Linux it first runs without `LD_LIBRARY_PATH`; only
+/// when that gives no answer and the owner's environment has one does it run
+/// again with its absolute entries.
+pub(crate) async fn nvidia_smi(args: &[&str], base: Vec<(String, String)>, linux: bool, timeout_ms: u64) -> Option<String> {
+    let plain = probe_env("nvidia-smi", base.clone());
+    if let Some(out) = launch("nvidia-smi", args, timeout_ms, plain).await {
+        return Some(out);
+    }
+    if !linux {
+        return None;
+    }
+    let with_libraries = probe_env("nvidia-smi+libraries", base);
+    env_value(&with_libraries, "LD_LIBRARY_PATH")?;
+    launch("nvidia-smi", args, timeout_ms, with_libraries).await
+}
+
+/// Run a probe from code that is not async, on a thread of its own.
+pub(crate) fn probe_blocking<F>(probe: impl FnOnce() -> F + Send) -> Option<String>
+where
+    F: std::future::Future<Output = Option<String>>,
+{
+    #[cfg(test)]
+    let stand_in = probe_tests::stand_in();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                #[cfg(test)]
+                probe_tests::set_stand_in(stand_in);
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+                runtime.block_on(probe())
+            })
+            .join()
+            .ok()
+            .flatten()
+    })
+}
+
 /// Variables one probe needs on top of the toolchain allowlist, by exact name.
 fn probe_extra_env(program: &str) -> &'static [&'static str] {
     match program {
-        // `ollama --version` asks the server it is configured to talk to.
-        "ollama" => &["OLLAMA_HOST"],
         // Engines built against libraries (CUDA, ROCm) outside the loader's default folders.
         "llama-server" | "basalt" | "magnitude" => &["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"],
+        // Only for the second try in `nvidia_smi`.
+        "nvidia-smi+libraries" => &["LD_LIBRARY_PATH"],
         _ => &[],
     }
 }
@@ -200,11 +330,7 @@ fn probe_extra_env(program: &str) -> &'static [&'static str] {
 fn probe_env(program: &str, base: Vec<(String, String)>) -> Vec<(String, String)> {
     let extra: Vec<(String, String)> = base
         .iter()
-        .filter(|(k, v)| {
-            probe_extra_env(program).iter().any(|name| k.eq_ignore_ascii_case(name))
-                // A host written as user:password@host carries a credential.
-                && !v.contains('@')
-        })
+        .filter(|(k, _)| probe_extra_env(program).iter().any(|name| k.eq_ignore_ascii_case(name)))
         .cloned()
         .collect();
     let mut env = crate::sandbox::scrubbed_host_env(base);
@@ -218,6 +344,8 @@ fn probe_env(program: &str, base: Vec<(String, String)>) -> Vec<(String, String)
                 .unwrap_or_default();
         }
     }
+    // An empty library path says nothing; leave the variable out.
+    env.retain(|(k, v)| !v.is_empty() || !k.to_ascii_uppercase().ends_with("LD_LIBRARY_PATH"));
     env
 }
 
@@ -226,11 +354,7 @@ fn probe_dir(env: &[(String, String)]) -> PathBuf {
     if !cfg!(windows) {
         return PathBuf::from("/");
     }
-    env.iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("SYSTEMROOT"))
-        .map(|(_, v)| PathBuf::from(v))
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    system_root(env)
 }
 
 /// Exits 0 and prints `ok` when the module named by the first argument is
@@ -428,33 +552,85 @@ fn detect_memory(sys: &System, os: &OsInfo) -> CapabilityField<MemoryInfo> {
 }
 
 async fn detect_gpus(os: &OsInfo, mem: &MemoryInfo) -> CapabilityField<Vec<GpuDevice>> {
+    detect_gpus_in(os, mem, Path::new("/sys/class/drm")).await
+}
+
+/// AMD graphics cards as the Linux kernel lists them (no program needed).
+fn amd_sysfs_gpus(drm: &Path) -> Vec<GpuDevice> {
+    let mut devices = Vec::new();
+    let Ok(entries) = std::fs::read_dir(drm) else {
+        return devices;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !fname.starts_with("card") || fname.contains('-') {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let vendor_id = std::fs::read_to_string(dev_dir.join("vendor")).unwrap_or_default();
+        if vendor_id.trim() != "0x1002" {
+            continue;
+        }
+        let gb = |name: &str| {
+            std::fs::read_to_string(dev_dir.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0))
+        };
+        let total = gb("mem_info_vram_total");
+        let free = total.zip(gb("mem_info_vram_used")).map(|(t, used)| (t - used).max(0.0));
+        devices.push(GpuDevice {
+            vendor: "AMD".into(),
+            name: format!("AMD Radeon ({})", fname),
+            vram_total_gb: round2(total.unwrap_or(0.0)),
+            vram_free_gb: round2(free.unwrap_or(0.0)),
+            vram_free_known: free.is_some(),
+            unified: false,
+            primary_backend: "Vulkan".into(),
+            fallback_backend: "ROCm".into(),
+            driver_version: None,
+            est_bandwidth_gbps: 384.0,
+        });
+    }
+    devices
+}
+
+async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> CapabilityField<Vec<GpuDevice>> {
     let mut devices = Vec::new();
     let mut sources = Vec::new();
+    // Said when no card is found, so that "none" is not read as "there is none".
+    let mut unanswered = Vec::new();
 
     // 1. NVIDIA probe via isolated nvidia-smi subprocess
-    if let Some(out) = run_isolated_probe(
-        "nvidia-smi",
+    let nvidia = nvidia_smi(
         &[
             "--query-gpu=name,memory.total,memory.free,driver_version",
             "--format=csv,noheader,nounits",
         ],
+        host_env(),
+        os.family == "linux",
         800,
     )
-    .await
-    {
+    .await;
+    if nvidia.is_none() {
+        unanswered.push("no answer from nvidia-smi (not found, or it failed)");
+    }
+    if let Some(out) = nvidia {
         for line in out.lines() {
             let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
             if parts.len() >= 4 {
                 let name = parts[0].to_string();
                 let total_mb: f64 = parts[1].parse().unwrap_or(0.0);
-                let free_mb: f64 = parts[2].parse().unwrap_or(total_mb);
+                // `[N/A]`, for one, when the driver cannot say.
+                let free_mb: Option<f64> = parts[2].parse().ok();
                 let driver = parts[3].to_string();
                 let est_bw = estimate_nvidia_bandwidth(&name);
                 devices.push(GpuDevice {
                     vendor: "NVIDIA".into(),
                     name,
                     vram_total_gb: round2(total_mb / 1024.0),
-                    vram_free_gb: round2(free_mb / 1024.0),
+                    vram_free_gb: round2(free_mb.unwrap_or(0.0) / 1024.0),
+                    vram_free_known: free_mb.is_some(),
                     unified: false,
                     primary_backend: "CUDA".into(),
                     fallback_backend: "Vulkan".into(),
@@ -470,15 +646,18 @@ async fn detect_gpus(os: &OsInfo, mem: &MemoryInfo) -> CapabilityField<Vec<GpuDe
 
     // 2. Apple Silicon unified GPU probe
     if os.family == "macos" && os.arch == "aarch64" {
-        let chip = run_isolated_probe("sysctl", &["-n", "machdep.cpu.brand_string"], 500)
-            .await
-            .unwrap_or_else(|| "Apple Silicon GPU".into());
+        let chip = run_isolated_probe("sysctl", &["-n", "machdep.cpu.brand_string"], 500).await;
+        if chip.is_none() {
+            sources.push("chip name unknown: no answer from sysctl");
+        }
+        let chip = chip.unwrap_or_else(|| "Apple Silicon GPU".into());
         let est_bw = estimate_apple_bandwidth(&chip);
         devices.push(GpuDevice {
             vendor: "Apple".into(),
             name: chip,
             vram_total_gb: mem.usable_for_models_gb,
             vram_free_gb: mem.usable_for_models_gb,
+            vram_free_known: true,
             unified: true,
             primary_backend: "Metal/MLX".into(),
             fallback_backend: "CPU".into(),
@@ -490,48 +669,16 @@ async fn detect_gpus(os: &OsInfo, mem: &MemoryInfo) -> CapabilityField<Vec<GpuDe
 
     // 3. AMD Linux DRM sysfs probe (works even without ROCm installed)
     if os.family == "linux" {
-        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-            for entry in entries.flatten() {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if !fname.starts_with("card") || fname.contains('-') {
-                    continue;
-                }
-                let dev_dir = entry.path().join("device");
-                let vendor_id = std::fs::read_to_string(dev_dir.join("vendor"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if vendor_id == "0x1002" {
-                    let vram_total: f64 = std::fs::read_to_string(dev_dir.join("mem_info_vram_total"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0))
-                        .unwrap_or(0.0);
-                    let vram_used: f64 = std::fs::read_to_string(dev_dir.join("mem_info_vram_used"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0))
-                        .unwrap_or(0.0);
-                    devices.push(GpuDevice {
-                        vendor: "AMD".into(),
-                        name: format!("AMD Radeon ({})", fname),
-                        vram_total_gb: round2(vram_total),
-                        vram_free_gb: round2((vram_total - vram_used).max(0.0)),
-                        unified: false,
-                        primary_backend: "Vulkan".into(),
-                        fallback_backend: "ROCm".into(),
-                        driver_version: None,
-                        est_bandwidth_gbps: 384.0,
-                    });
-                    sources.push("linux-amdgpu-sysfs");
-                }
-            }
+        let amd = amd_sysfs_gpus(drm);
+        if !amd.is_empty() {
+            sources.push("linux-amdgpu-sysfs");
         }
+        devices.extend(amd);
     }
 
     // 4. Windows PowerShell/CIM GPU probe fallback if nvidia-smi wasn't present
     if os.family == "windows" && devices.is_empty() {
-        if let Some(out) = run_isolated_probe(
+        let cim = run_isolated_probe(
             "powershell",
             &[
                 "-NoProfile",
@@ -540,8 +687,11 @@ async fn detect_gpus(os: &OsInfo, mem: &MemoryInfo) -> CapabilityField<Vec<GpuDe
             ],
             1000,
         )
-        .await
-        {
+        .await;
+        if cim.is_none() {
+            unanswered.push("no answer from the Windows graphics query (PowerShell)");
+        }
+        if let Some(out) = cim {
             for line in out.lines().skip(1) {
                 let cleaned = line.replace('"', "");
                 let parts: Vec<&str> = cleaned.split(',').collect();
@@ -563,6 +713,7 @@ async fn detect_gpus(os: &OsInfo, mem: &MemoryInfo) -> CapabilityField<Vec<GpuDe
                         name,
                         vram_total_gb: round2(ram_bytes / (1024.0 * 1024.0 * 1024.0)),
                         vram_free_gb: round2((ram_bytes * 0.85) / (1024.0 * 1024.0 * 1024.0)),
+                        vram_free_known: true,
                         unified: vendor == "Intel",
                         primary_backend: primary.into(),
                         fallback_backend: fallback.into(),
@@ -579,7 +730,8 @@ async fn detect_gpus(os: &OsInfo, mem: &MemoryInfo) -> CapabilityField<Vec<GpuDe
 
     let confidence = if devices.is_empty() {
         sources.push("cpu-fallback");
-        Confidence::High
+        sources.extend(unanswered);
+        Confidence::Low
     } else {
         Confidence::High
     };

@@ -552,13 +552,15 @@ pub(super) fn hardware(report: &SystemDiscoveryReport, free_ram_gb: f64) -> Hard
     let unified = memory.unified_memory || (!gpus.is_empty() && gpus.iter().all(|g| g.unified));
     // One shared pool is RAM: it is not counted again as graphics memory.
     let cards: Vec<_> = gpus.iter().filter(|g| !unified && !g.unified).collect();
-    // A card with no total could not be read; that is not the same as 0 GB.
-    let free_gpu_gb = cards.iter().filter(|g| g.vram_total_gb > 0.0).map(|g| g.vram_free_gb).max_by(f64::total_cmp);
+    // A card with no total or no free memory could not be read; that is not the
+    // same as 0 GB.
+    let read = |g: &&crate::detect::GpuDevice| g.vram_total_gb > 0.0 && g.vram_free_known;
+    let free_gpu_gb = cards.iter().copied().filter(read).map(|g| g.vram_free_gb).max_by(f64::total_cmp);
     Hardware {
         free_ram_gb,
         free_gpu_gb,
         gpu_reading_reliable: unified
-            || (!report.gpus.source.contains("windows-cim") && cards.iter().all(|g| g.vram_total_gb > 0.0)),
+            || (!report.gpus.source.contains("windows-cim") && cards.iter().all(read)),
         cards: cards.len(),
         unified,
         kept_free_gb: (memory.total_gb > 0.0).then(|| round2((memory.available_gb - memory.usable_for_models_gb).max(0.0))),

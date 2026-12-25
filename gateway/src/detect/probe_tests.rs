@@ -2,6 +2,201 @@
 //! module lookup. None of these change the test process's folder or environment.
 
 use super::*;
+use std::sync::{Arc, Mutex};
+
+type Answer = Arc<dyn Fn(&str, &[&str], &[(String, String)], u64) -> Option<String> + Send + Sync>;
+
+thread_local! {
+    static STAND_IN: std::cell::RefCell<Option<Answer>> = Default::default();
+}
+
+pub(super) fn stand_in() -> Option<Answer> {
+    STAND_IN.with(|s| s.borrow().clone())
+}
+
+pub(super) fn set_stand_in(answer: Option<Answer>) {
+    STAND_IN.with(|s| *s.borrow_mut() = answer);
+}
+
+/// What was asked of the stand-in: program, arguments, environment.
+#[derive(Clone, Default)]
+pub(crate) struct Asked(Arc<Mutex<Vec<(String, Vec<String>, Vec<(String, String)>)>>>, Arc<Mutex<Vec<u64>>>);
+
+impl Asked {
+    pub(crate) fn programs(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().map(|a| a.0.clone()).collect()
+    }
+
+    /// The time limit of each, in milliseconds.
+    pub(crate) fn timeouts(&self) -> Vec<u64> {
+        self.1.lock().unwrap().clone()
+    }
+}
+
+/// From now on, on this thread, probes start nothing and get `answer`.
+pub(crate) fn answer_with(
+    answer: impl Fn(&str, &[&str], &[(String, String)]) -> Option<String> + Send + Sync + 'static,
+) -> Asked {
+    let asked = Asked::default();
+    let log = asked.clone();
+    set_stand_in(Some(Arc::new(move |program, args, env, timeout_ms| {
+        log.1.lock().unwrap().push(timeout_ms);
+        log.0.lock().unwrap().push((program.into(), args.iter().map(|a| a.to_string()).collect(), env.to_vec()));
+        answer(program, args, env)
+    })));
+    asked
+}
+
+/// A stand-in program: an empty file that may be executed, which is enough to
+/// be found.
+pub(crate) fn put(folder: &Path, file: &str) -> PathBuf {
+    std::fs::create_dir_all(folder).unwrap();
+    let path = folder.join(file);
+    std::fs::write(&path, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[test]
+fn windows_hardware_programs_come_from_their_own_folders_not_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (windows, files, elsewhere) = (dir.path().join("win"), dir.path().join("pf"), dir.path().join("work"));
+    let mut env = Vec::new();
+    for (k, v) in [("SystemRoot", &windows), ("ProgramFiles", &files), ("PATH", &elsewhere)] {
+        env = with(env, k, v.to_str().unwrap());
+    }
+    put(&elsewhere, "nvidia-smi.exe");
+    put(&elsewhere, "powershell.exe");
+    assert_eq!(find_program("nvidia-smi", "windows", &env), None);
+    assert_eq!(find_program("powershell", "windows", &env), None);
+
+    let old = put(&files.join("NVIDIA Corporation").join("NVSMI"), "nvidia-smi.exe");
+    assert_eq!(find_program("nvidia-smi", "windows", &env), Some(old));
+    let system = put(&windows.join("System32"), "nvidia-smi.exe");
+    assert_eq!(find_program("nvidia-smi", "windows", &env), Some(system));
+    let shell = put(&windows.join("System32").join("WindowsPowerShell").join("v1.0"), "powershell.exe");
+    assert_eq!(find_program("powershell", "windows", &env), Some(shell));
+}
+
+#[test]
+fn other_programs_come_from_absolute_path_folders_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = if cfg!(windows) { "ollama.exe" } else { "ollama" };
+    let os = std::env::consts::OS;
+    let installed = put(dir.path(), file);
+    let env = with(Vec::new(), "PATH", dir.path().to_str().unwrap());
+    assert_eq!(find_program("ollama", os, &env), Some(installed));
+
+    // Cargo runs tests in the crate's folder, so "src" is a relative entry
+    // that does hold a file of this name.
+    let relative = with(Vec::new(), "PATH", "src");
+    assert_eq!(find_program("main.rs", "linux", &relative), None);
+    assert_eq!(find_program("src/main.rs", "linux", &env), None);
+    for path in program_candidates("nvidia-smi", "linux", &relative) {
+        assert!(path.has_root(), "{path:?}");
+    }
+    assert_eq!(program_candidates("sysctl", "macos", &env), [PathBuf::from("/usr/sbin/sysctl")]);
+}
+
+#[test]
+fn a_program_in_a_relative_path_folder_is_not_found() {
+    // Cargo runs tests in the crate's folder, so this folder can be named both
+    // ways.
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let name = dir.path().file_name().unwrap().to_str().unwrap();
+    put(dir.path(), if cfg!(windows) { "ollama.exe" } else { "ollama" });
+    let os = std::env::consts::OS;
+    let absolute = std::env::current_dir().unwrap().join(name);
+    let env = with(Vec::new(), "PATH", absolute.to_str().unwrap());
+    assert!(find_program("ollama", os, &env).is_some(), "setup: it is a program");
+    assert_eq!(find_program("ollama", os, &with(Vec::new(), "PATH", name)), None);
+}
+
+#[tokio::test]
+async fn nvidia_smi_gets_the_library_path_only_after_failing_without_it() {
+    let lib = std::env::temp_dir().to_string_lossy().into_owned();
+    let list = std::env::join_paths([lib.as_str(), "relative"]).unwrap().into_string().unwrap();
+    let base = with(Vec::new(), "LD_LIBRARY_PATH", &list);
+    let paths = |asked: &Asked| -> Vec<Option<String>> {
+        asked.0.lock().unwrap().iter().map(|a| value(&a.2, "LD_LIBRARY_PATH").map(String::from)).collect()
+    };
+
+    let asked = answer_with(|_, _, _| Some("fine".into()));
+    assert_eq!(nvidia_smi(&[], base.clone(), true, 800).await.as_deref(), Some("fine"));
+    assert_eq!(paths(&asked), [None]);
+
+    let asked = answer_with(|_, _, env| value(env, "LD_LIBRARY_PATH").map(|_| "with".into()));
+    assert_eq!(nvidia_smi(&[], base.clone(), true, 800).await.as_deref(), Some("with"));
+    assert_eq!(paths(&asked), [None, Some(lib.clone())]);
+
+    // Not on Windows, and not without one in the environment.
+    for (base, linux) in [(base, false), (Vec::new(), true), (with(Vec::new(), "LD_LIBRARY_PATH", "relative"), true)] {
+        let asked = answer_with(|_, _, _| None);
+        assert_eq!(nvidia_smi(&[], base, linux, 800).await, None);
+        assert_eq!(paths(&asked), [None]);
+    }
+}
+
+fn os(family: &str, arch: &str) -> OsInfo {
+    let mut os = detect_os().value;
+    os.family = family.into();
+    os.arch = arch.into();
+    os
+}
+
+#[tokio::test]
+async fn the_mlx_check_is_the_isolated_module_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    for (answer, status) in [(Some("ok"), "installed"), (None, "not_found")] {
+        let asked = answer_with(move |program, _, _| answer.filter(|_| program == "python3").map(String::from));
+        let (runtimes, _) = detect_runtimes_and_models(dir.path(), &os("macos", "aarch64")).await;
+        assert_eq!(runtimes.iter().find(|r| r.id == "mlx").unwrap().status, status);
+        let asked = asked.0.lock().unwrap();
+        let python = asked.iter().find(|a| a.0 == "python3").expect("python3 was asked");
+        assert_eq!(python.1, module_probe_args("mlx_lm"));
+    }
+}
+
+fn amd_card(drm: &Path, total: Option<&str>, used: Option<&str>) {
+    let device = drm.join("card0").join("device");
+    std::fs::create_dir_all(&device).unwrap();
+    std::fs::write(device.join("vendor"), "0x1002\n").unwrap();
+    for (name, value) in [("mem_info_vram_total", total), ("mem_info_vram_used", used)] {
+        if let Some(v) = value {
+            std::fs::write(device.join(name), v).unwrap();
+        }
+    }
+}
+
+#[test]
+fn amd_used_memory_that_cannot_be_read_is_unknown() {
+    const GB8: &str = "8589934592";
+    const GB2: &str = "2147483648";
+    for (used, free, known) in [(Some(GB2), 6.0, true), (None, 0.0, false), (Some("?"), 0.0, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        amd_card(dir.path(), Some(GB8), used);
+        let gpus = amd_sysfs_gpus(dir.path());
+        assert_eq!((gpus[0].vram_total_gb, gpus[0].vram_free_gb, gpus[0].vram_free_known), (8.0, free, known), "{used:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_card_found_says_what_gave_no_answer() {
+    let _asked = answer_with(|_, _, _| None);
+    let dir = tempfile::tempdir().unwrap();
+    let mem = detect_memory(&System::new(), &os("linux", "x86_64")).value;
+    for family in ["linux", "windows"] {
+        let found = detect_gpus_in(&os(family, "x86_64"), &mem, dir.path()).await;
+        assert!(found.value.is_empty());
+        assert_eq!(found.confidence, Confidence::Low);
+        assert!(found.source.contains("no answer from nvidia-smi"), "{}", found.source);
+        assert_eq!(found.source.contains("PowerShell"), family == "windows", "{}", found.source);
+    }
+}
 
 /// Long enough for a process to start on a busy CI runner.
 const GENEROUS_MS: u64 = 30_000;
@@ -94,8 +289,9 @@ fn each_probe_gets_only_the_extra_variables_named_for_it() {
     base = with(base, "LD_LIBRARY_PATH", &lib_list);
     base = with(base, "PATH", &lib_list);
 
+    // `ollama --version` asks this computer only.
     let ollama = probe_env("ollama", base.clone());
-    assert_eq!(value(&ollama, "OLLAMA_HOST"), Some("127.0.0.1:11500"));
+    assert_eq!(value(&ollama, "OLLAMA_HOST"), None);
     assert_eq!(value(&ollama, "LD_LIBRARY_PATH"), None);
 
     let engine = probe_env("llama-server", base.clone());
@@ -263,4 +459,40 @@ async fn real_probe_reports_a_module_that_is_installed() {
     assert_eq!(found.as_deref(), Some("ok"));
     let missing = run_probe_with_env(python, &module_probe_args(MODULE), GENEROUS_MS, own_env()).await;
     assert_eq!(missing, None);
+}
+
+#[test]
+fn a_name_with_a_separator_and_a_folder_are_not_programs() {
+    let dir = tempfile::tempdir().unwrap();
+    let os = std::env::consts::OS;
+    let file = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let env = with(Vec::new(), "PATH", dir.path().to_str().unwrap());
+
+    // The file really is below the `PATH` folder.
+    put(&dir.path().join("sub"), &file("tool"));
+    assert_eq!(find_program("sub/tool", os, &env), None);
+
+    std::fs::create_dir(dir.path().join(file("ollama"))).unwrap();
+    assert_eq!(find_program("ollama", os, &env), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_executed_does_not_hide_a_program_later_in_the_path() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(first.path().join("ollama"), "").unwrap();
+    let program = put(second.path(), "ollama");
+    let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+    let env = with(Vec::new(), "PATH", path.to_str().unwrap());
+    assert_eq!(find_program("ollama", std::env::consts::OS, &env), Some(program));
+}
+
+#[tokio::test]
+async fn free_memory_the_driver_cannot_say_is_unknown() {
+    let _asked = answer_with(|program, _, _| (program == "nvidia-smi").then(|| "NVIDIA GeForce RTX 4060, 8192, [N/A], 551.0".into()));
+    let dir = tempfile::tempdir().unwrap();
+    let mem = detect_memory(&System::new(), &os("linux", "x86_64")).value;
+    let found = detect_gpus_in(&os("linux", "x86_64"), &mem, dir.path()).await;
+    let card = &found.value[0];
+    assert_eq!((card.vram_total_gb, card.vram_free_gb, card.vram_free_known), (8.0, 0.0, false));
 }
