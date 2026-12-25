@@ -174,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
     // revoked outside this process) are stopped within a few seconds.
     bg_procs.spawn_reaper(state.db.clone(), crate::sandbox::lifecycle::REAP_EVERY);
     settle_turns_cut_off_by_restart(&state);
+    let council_db = state.db.clone();
     let app = build_router(state);
     if cfg.auth_token_source == "generated" {
         eprintln!(
@@ -199,6 +200,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // Only now, so a second start that fails on the port does not touch them. A
+    // second gateway on another port with the same data folder does mark the
+    // first one's reviews; each is still saved when it ends.
+    ensemble::council_gate::mark_interrupted_at_start(&council_db);
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
