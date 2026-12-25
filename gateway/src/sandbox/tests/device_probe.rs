@@ -638,11 +638,17 @@ mod windows {
         let dirs = crate::sandbox::sandbox_search_dirs(&root, &ws);
         let git = crate::sandbox::win_appcontainer::resolve_program("git", &dirs).expect("git on PATH");
         if crate::sandbox::user_profile_dir().is_some_and(|home| git.starts_with(home)) {
+            assert!(
+                !crate::sandbox::sandbox_required_for_test(),
+                "HARNESS_REQUIRE_SANDBOX=1 but git is installed for one user ({})",
+                git.display()
+            );
             println!("SH_IN_SANDBOX not tried: git is installed for one user, which the sandbox cannot run");
             return;
         }
         // A repository, so git does not look for one in the folders above,
-        // which the sandbox cannot read. Automatic housekeeping is off.
+        // which the sandbox cannot read. The settings that turn automatic
+        // housekeeping off count for this `init` only; they are not saved.
         let init = crate::sandbox::scrubbed_host_command(&git)
             .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0", "init", "-q"])
             .current_dir(&ws)
