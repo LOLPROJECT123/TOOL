@@ -192,7 +192,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::autocompact::routes())
         // Provider balances (#145): owner only, off until turned on.
         .merge(crate::balances::routes())
-        // Small-strategist loop (#44): owner only.
+        // Strategist step (#44): owner only.
         .merge(crate::router::strategist::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))

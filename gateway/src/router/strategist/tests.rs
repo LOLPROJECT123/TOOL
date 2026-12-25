@@ -602,6 +602,61 @@ async fn a_failure_after_sending_keeps_the_reservation() {
 }
 
 #[tokio::test]
+async fn what_an_unreported_step_reserved_counts_at_the_next_one() {
+    let e = env();
+    let mut silent = scored(0.4);
+    silent.usage = None;
+    local(&e.state, silent).await;
+    let (st, first) = step(&e.app, ask("held-s1")).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let (st, second) = step(&e.app, ask("held-s1")).await;
+    assert_eq!(st, StatusCode::OK, "{second}");
+    let reserved = |v: &Value| v["entry"]["tokens_reserved"].as_u64().unwrap();
+    assert_eq!(
+        second["cumulative_tokens"].as_u64().unwrap(),
+        reserved(&first) + reserved(&second)
+    );
+}
+
+#[tokio::test]
+async fn a_step_whose_end_cannot_be_written_says_sent_and_is_not_called_running() {
+    let e = env();
+    let mock = local(&e.state, scored(0.4)).await;
+    run_sql(
+        &e.state,
+        "CREATE TRIGGER no_end BEFORE UPDATE OF status ON strategist_step_trials
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+    );
+    let (st, v) = step(&e.app, ask("unwritten-s1")).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["sent"], true);
+    let (st, v) = step(&e.app, ask("unwritten-s1")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Could not confirm how the last step ended"), "{v}");
+    assert_eq!(mock.hits(), 1);
+}
+
+#[tokio::test]
+async fn a_new_session_refused_for_too_few_tokens_is_bounded_too() {
+    let e = env();
+    local(&e.state, scored(0.4)).await;
+    let mut sql = String::new();
+    for i in 0..MAX_SESSIONS {
+        sql.push_str(&format!(
+            "INSERT INTO strategist_step_sessions VALUES ('old-{i}', 12, 1000, 1.0, 3, 'api_ok', NULL, '2000', '2000-{i:05}');"
+        ));
+    }
+    run_sql(&e.state, &sql);
+    let body = with(ask("tiny-s1"), "budget", json!({ "max_total_tokens": 256 }));
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(
+        number(&e.state, "SELECT COUNT(*) FROM strategist_step_sessions"),
+        MAX_SESSIONS as f64
+    );
+}
+
+#[tokio::test]
 async fn a_declined_step_halts_the_session() {
     let e = env();
     let mut declined = reply("refused");
@@ -766,24 +821,31 @@ fn concurrent_paid_steps_cannot_pass_the_session_dollar_limit() {
         "budget",
         json!({ "max_total_cost_usd": 0.03 }),
     );
-    let answers = runtime.block_on(async {
+    let barrier = std::sync::Barrier::new(4);
+    let answers: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..4)
             .map(|_| {
-                let (app, body) = (e.app.clone(), body.clone());
-                tokio::spawn(async move { step(&app, body).await })
+                scope.spawn(|| {
+                    crate::providers::set_test_base_url(MODEL, Some(mock.base.clone()));
+                    barrier.wait();
+                    runtime.block_on(step(&e.app, body.clone()))
+                })
             })
             .collect();
-        let mut answers = Vec::new();
-        for h in handles {
-            answers.push(h.await.unwrap());
-        }
-        answers
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let ok = answers.iter().filter(|(st, _)| *st == StatusCode::OK).count();
     assert_eq!(ok, 1, "{answers:?}");
+    // One that came while the first ran is told so; one that came after it
+    // ended, on a slow machine, meets the dollar limit. Neither sends.
     for (st, v) in answers.iter().filter(|(st, _)| *st != StatusCode::OK) {
-        assert_eq!(*st, StatusCode::CONFLICT, "{v}");
-        assert!(v["error"].as_str().unwrap().contains("still running"), "{v}");
+        match *st {
+            StatusCode::CONFLICT => {
+                assert!(v["error"].as_str().unwrap().contains("still running"), "{v}")
+            }
+            StatusCode::PAYMENT_REQUIRED => assert_eq!(v["sent"], false, "{v}"),
+            other => panic!("unexpected status {other}: {v}"),
+        }
     }
     assert_eq!(mock.hits(), 1);
 }
@@ -1054,7 +1116,12 @@ async fn a_step_left_running_by_a_stopped_gateway_is_marked_at_the_next_start() 
          INSERT INTO spend_ledger (id, run_id, principal, provider, model_id, paid, reserved_usd, status, created_at)
          VALUES ('spend_left', 'run_left', 'owner', 'openai', 'm', 1, 0.25, 'reserved', '2000')",
     );
-    let (_state2, app2) = open_env(e.dir.path());
+    // Another open of the database, as a second process does, changes nothing.
+    let (state2, app2) = open_env(e.dir.path());
+    let row = entries(&app2, "guard-s1").await.remove(0);
+    assert_eq!(row["status"], "in_flight");
+
+    assert_eq!(fail_interrupted_steps(&state2.db).unwrap(), 1);
     let row = entries(&app2, "guard-s1").await.remove(0);
     assert_eq!(row["status"], "cancelled");
     assert_eq!(row["score_source"], "interrupted");

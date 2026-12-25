@@ -38,7 +38,10 @@ A step can be stopped like a chat reply: send an `x-run-id` header and call
 - A step that was running when the gateway stopped is shown as possibly billed,
   and what was reserved for it stays counted.
 - The 200 most recently used sessions are kept. An older one is forgotten with
-  its steps; the spend ledger keeps the money.
+  its steps, its budget and its kept privacy class (the gateway lock and a
+  chat's class still apply); the spend ledger keeps the money.
+- If TOOL cannot write how a step ended, the session says so and takes no step
+  until TOOL is restarted.
 
 ## What comes back
 

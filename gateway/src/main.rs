@@ -125,6 +125,9 @@ async fn main() -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "Could not sweep stale running sessions"),
     }
+    if let Err(e) = router::strategist::fail_interrupted_steps(&db) {
+        tracing::warn!(error = %e, "Could not sweep cut-off strategist steps");
+    }
     let durable = DurableStore::open(&cfg.db_path)?;
     let superbot = SuperBotStore::open(&cfg.db_path)?;
     let collab = CollabStore::open(&cfg.db_path)?;

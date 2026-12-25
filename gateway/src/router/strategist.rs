@@ -100,18 +100,34 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_strategist_step_trials_session
             ON strategist_step_trials(session_id);
         "#,
-    )?;
-    // A step still marked as running was cut off when the gateway stopped.
-    // Whether it had been sent is not known, so its ledger reservation stays
-    // counted and it is shown as possibly billed.
-    conn.execute(
-        "UPDATE strategist_step_trials
-         SET status = 'cancelled', score_source = 'interrupted', decision = 'cancelled',
-             reason = 'The gateway stopped while this step was running. It may have been billed; what was reserved for it stays counted.'
-         WHERE status = 'in_flight'",
-        [],
-    )?;
-    Ok(())
+    )
+}
+
+/// For the gateway's start only, not for every `Database::open`: a step still
+/// marked as running was cut off when the gateway stopped. Whether it had been
+/// sent is not known, so its ledger reservation stays counted and it is shown
+/// as possibly billed.
+pub fn fail_interrupted_steps(db: &crate::db::Database) -> anyhow::Result<usize> {
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE strategist_step_trials
+             SET status = 'cancelled', score_source = 'interrupted', decision = 'cancelled',
+                 reason = 'The gateway stopped while this step was running. It may have been billed; what was reserved for it stays counted.'
+             WHERE status = 'in_flight'",
+            [],
+        )?)
+    })
+}
+
+/// Steps whose end could not be written. Their rows still say running.
+static UNCLOSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn note_unclosed(trial_id: &str) {
+    UNCLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(trial_id.to_string());
+}
+
+fn is_unclosed(trial_id: &str) -> bool {
+    UNCLOSED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t == trial_id)
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -388,13 +404,14 @@ impl StepGuard {
     fn discard(mut self) {
         self.done = true;
         if let Err(e) = self.remove_unsent() {
+            note_unclosed(&self.trial_id);
             tracing::error!(error = %e, "a strategist step that was not sent could not be removed");
         }
     }
 
     fn finish(mut self, session_id: &str, end: Ending<'_>) -> anyhow::Result<()> {
         self.done = true;
-        self.db.with_conn(|conn| {
+        let written = self.db.with_conn(|conn| {
             let tx = crate::db::begin_step(conn)?;
             tx.execute(
                 "UPDATE strategist_step_trials
@@ -420,7 +437,11 @@ impl StepGuard {
             }
             tx.commit()?;
             Ok(())
-        })
+        });
+        if written.is_err() {
+            note_unclosed(&self.trial_id);
+        }
+        written
     }
 }
 
@@ -454,6 +475,7 @@ impl Drop for StepGuard {
             Ok(Err(e)) => e.to_string(),
             Err(_) => "the database lock is unusable".to_string(),
         };
+        note_unclosed(&self.trial_id);
         tracing::error!(error = %failed, "a strategist step could not be closed; it stays counted");
     }
 }
@@ -464,6 +486,15 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
 
 fn unavailable(e: impl std::fmt::Display) -> Response {
     err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+}
+
+/// `unavailable` once the call has gone out.
+fn unavailable_after_send(e: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": e.to_string(), "sent": true })),
+    )
+        .into_response()
 }
 
 /// Request text as a message shows it.
@@ -719,7 +750,8 @@ struct Used {
     /// Measured where known, else what was reserved.
     tokens: usize,
     unmeasured: usize,
-    running: bool,
+    /// The id of the step whose row says it is running.
+    running: Option<String>,
     cost_usd: f64,
     /// Scores of the steps that were answered, oldest first.
     scores: Vec<Option<f64>>,
@@ -738,7 +770,7 @@ impl Used {
 fn session_used(conn: &Connection, session_id: &str) -> anyhow::Result<Used> {
     let mut used = Used::default();
     let mut stmt = conn.prepare(
-        "SELECT status, tokens_used, tokens_reserved, score FROM strategist_step_trials
+        "SELECT status, tokens_used, tokens_reserved, score, trial_id FROM strategist_step_trials
          WHERE session_id = ?1 ORDER BY rowid",
     )?;
     let rows = stmt.query_map(params![session_id], |r| {
@@ -747,10 +779,11 @@ fn session_used(conn: &Connection, session_id: &str) -> anyhow::Result<Used> {
             r.get::<_, Option<i64>>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, Option<f64>>(3)?,
+            r.get::<_, String>(4)?,
         ))
     })?;
     for row in rows {
-        let (status, measured, reserved, score) = row?;
+        let (status, measured, reserved, score, trial_id) = row?;
         let tokens = measured.unwrap_or(reserved);
         anyhow::ensure!(tokens >= 0, "A stored token count is unusable.");
         used.trials += 1;
@@ -759,7 +792,7 @@ fn session_used(conn: &Connection, session_id: &str) -> anyhow::Result<Used> {
             used.unmeasured += 1;
         }
         match status.as_str() {
-            "in_flight" => used.running = true,
+            "in_flight" => used.running = Some(trial_id),
             "done" => used.scores.push(score),
             _ => {}
         }
@@ -1262,13 +1295,19 @@ async fn step_handler(
             None
         };
         if let Some(why) = why {
+            // A refused new session is kept too, so the bound applies here.
+            prune_sessions(&tx, &req.session_id)?;
             tx.commit()?;
             return Ok(Err(halt_refusal(&used, why)));
         }
-        if used.running {
+        if let Some(trial) = &used.running {
             return Ok(Err(err_resp(
                 StatusCode::CONFLICT,
-                "A step of this session is still running. Wait for it, or stop it.",
+                if is_unclosed(trial) {
+                    "Could not confirm how the last step ended. Restart TOOL, then try again."
+                } else {
+                    "A step of this session is still running. Wait for it, or stop it."
+                },
             )));
         }
         let max_output = MAX_OUTPUT_TOKENS.min(left - input_bound);
@@ -1367,7 +1406,7 @@ async fn step_handler(
                         reason,
                     },
                 ) {
-                    return unavailable(e);
+                    return unavailable_after_send(e);
                 }
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -1400,7 +1439,7 @@ async fn step_handler(
                     reason: "The model call failed after it was sent. What was reserved for it stays counted.",
                 },
             ) {
-                return unavailable(e);
+                return unavailable_after_send(e);
             }
             return (
                 StatusCode::BAD_GATEWAY,
@@ -1433,7 +1472,7 @@ async fn step_handler(
     // row yet.
     let spent = match state.db.with_conn(|conn| session_spent(conn, &req.session_id)) {
         Ok(s) => s,
-        Err(e) => return unavailable(e),
+        Err(e) => return unavailable_after_send(e),
     };
     let used_trials = before.trials + 1;
     let used_tokens = before
@@ -1463,15 +1502,15 @@ async fn step_handler(
             reason: &reason,
         },
     ) {
-        return unavailable(e);
+        return unavailable_after_send(e);
     }
     let entry = state.db.with_conn(|conn| {
         Ok(load_ledger(conn, None, Some(&trial_id))?.into_iter().next())
     });
     let entry = match entry {
         Ok(Some(entry)) => entry,
-        Ok(None) => return unavailable("The step could not be read back."),
-        Err(e) => return unavailable(e),
+        Ok(None) => return unavailable_after_send("The step could not be read back."),
+        Err(e) => return unavailable_after_send(e),
     };
     (
         StatusCode::OK,
