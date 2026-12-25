@@ -8,6 +8,10 @@
 pub mod choose;
 pub mod gather;
 pub mod load;
+pub mod remember;
+pub mod resolve;
+#[cfg(test)]
+mod auto_tests;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +56,8 @@ fn router(loads: load::Loads) -> Router<AppState> {
         .route("/model-picker", post(list))
         .route("/model-picker/use", post(use_model))
         .route("/model-picker/pin", get(read_pin).put(set_pin))
+        .route("/model-picker/chat", get(remember::read_chat).put(remember::set_chat))
+        .route("/model-picker/resolve", post(resolve::resolve))
         .route("/model-picker/allow-paid", put(set_allow_paid))
         .route("/model-picker/starting-model", get(starting_model))
         .route("/model-picker/loads", get(load::view))
