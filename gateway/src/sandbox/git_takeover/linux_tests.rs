@@ -64,6 +64,110 @@ fn a_real_kill_at_each_step_is_recovered() {
     }
 }
 
+/// Written past the test harness's capture, so that it is in the log at once.
+fn tell(text: &str) {
+    std::io::Write::write_all(&mut std::io::stderr(), format!("{text}\n").as_bytes()).unwrap();
+}
+
+/// `text`, cut to at most `most` characters.
+fn cut(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
+
+/// What `objects/` holds: each folder of loose objects with its count, the
+/// packs with their sizes and ages, whether housekeeping holds its lock, and
+/// what `gc.pid` beside `objects/` says.
+fn objects_listing(objects: &Path) -> String {
+    let (mut loose, mut packs) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(objects).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() == 2 {
+            let count = std::fs::read_dir(entry.path()).map_or(0, |files| files.count());
+            loose.push(format!("{name}:{count}"));
+        }
+    }
+    for entry in std::fs::read_dir(objects.join("pack")).into_iter().flatten().flatten() {
+        let (size, age) = entry.metadata().map_or((0, None), |meta| {
+            (meta.len(), meta.modified().ok().and_then(|at| at.elapsed().ok()))
+        });
+        packs.push(format!("{} {size} bytes, written {age:?} ago", entry.file_name().to_string_lossy()));
+    }
+    loose.sort();
+    packs.sort();
+    packs.truncate(60);
+    let lock = objects.join("maintenance.lock").exists();
+    let gc = std::fs::read_to_string(objects.with_file_name("gc.pid")).ok();
+    format!("objects/: {}\npack/:\n{}\nmaintenance.lock: {lock}\ngc.pid: {gc:?}", loose.join(" "), packs.join("\n"))
+}
+
+/// Whether the owner's housekeeping is still at work. An older git's `gc` goes on
+/// in the background after `maintenance.lock` is gone, with `gc.log.lock` and
+/// `gc.pid` of its own. A `gc.pid` whose process is gone says nothing.
+fn housekeeping_runs(git_dir: &Path) -> bool {
+    let gc = std::fs::read_to_string(git_dir.join("gc.pid")).ok().is_some_and(|text| {
+        let pid = text.split_whitespace().next().and_then(|word| word.parse::<i32>().ok());
+        // SAFETY: signal 0 sends nothing, it only asks whether the process is there.
+        pid.is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+    });
+    gc || git_dir.join("objects/maintenance.lock").exists() || git_dir.join("gc.log.lock").exists()
+}
+
+/// Whether this line of a trace file is its process ending.
+fn is_atexit(line: &str) -> bool {
+    line.contains("\"event\":\"atexit\"")
+}
+
+/// The trace lines of the owner's git processes that wrote since `since` or
+/// have not ended, its background ones among them: how each began, and its last
+/// lines. One has ended when its last line is `atexit`: the housekeeping that
+/// goes on in the background writes into its parent's file after that one.
+fn processes_since(trace: &Path, since: std::time::SystemTime) -> String {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(trace).into_iter().flatten().flatten() {
+        let text = String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap_or_default()).into_owned();
+        let ended = text.lines().last().is_some_and(is_atexit);
+        let Ok(at) = entry.metadata().and_then(|meta| meta.modified()) else { continue };
+        // A second earlier: a file's time is coarser than the clock.
+        if !ended || at + Duration::from_secs(1) >= since {
+            found.push((!ended, at, entry.file_name().to_string_lossy().into_owned(), text));
+        }
+    }
+    // Those not ended first, then the newest.
+    found.sort();
+    let mut said = format!("{} processes wrote a trace since the command began or have not ended", found.len());
+    for (running, _, name, text) in found.iter().rev().take(40) {
+        let lines: Vec<&str> = text.lines().collect();
+        said.push_str(&format!("\n-- {name} (ended: {})", !running));
+        let start = lines.iter().position(|line| line.contains("\"event\":\"start\""));
+        let last = lines.len().saturating_sub(4);
+        for line in start.filter(|at| *at < last).into_iter().chain(last..lines.len()) {
+            said.push_str(&format!("\n{}", cut(lines[line], 400)));
+        }
+    }
+    said
+}
+
+/// The errors in the traces of the processes the owner's commands started (the
+/// session id of such a one has a `/`), the housekeeping among them.
+fn housekeeping_errors(trace: &Path) -> String {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(trace).into_iter().flatten().flatten() {
+        let text = String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap_or_default()).into_owned();
+        for line in text.lines().filter(|line| line.contains("\"event\":\"error\"")) {
+            let session = line.split("\"sid\":\"").nth(1).and_then(|rest| rest.split('"').next());
+            if session.is_some_and(|id| id.contains('/')) {
+                found.push(cut(line, 400));
+            }
+        }
+    }
+    found.sort();
+    let mut said = format!("{} error events in the traces of the owner's background housekeeping", found.len());
+    for line in found.iter().take(40) {
+        said.push_str(&format!("\n{line}"));
+    }
+    said
+}
+
 /// The owner keeps working while runs are taken over.
 #[test]
 fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
@@ -87,45 +191,82 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
     // The owner's git as owners have it: a commit starts housekeeping in the
     // background (`git maintenance run --auto`), which may pack the refs or
     // lock a file later, also while a private folder is made. The snapshot reads
-    // again, and the owner's commands may find a lock.
+    // again, and the owner's commands may find a lock. Every process of the
+    // owner's, those in the background too, writes a trace into `trace`.
+    let trace = run.ws.with_file_name("owner-trace");
+    std::fs::create_dir(&trace).unwrap();
+    let owner_git = |args: &[&str]| {
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(ws)
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()
+            .expect("git")
+    };
+    // `Err` is the command that failed, with what was seen at that moment.
     let git = |args: &[&str]| {
         while making.load(Ordering::SeqCst) && !stopped.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1));
         }
         let _gate = closed();
+        let began = std::time::SystemTime::now();
         steps.fetch_add(1, Ordering::SeqCst);
-        let out = host_git(args, ws, &[]);
+        let out = owner_git(args);
         steps.fetch_add(1, Ordering::SeqCst);
-        out
+        if out.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string()));
+        }
+        let said = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+        // A take-over or the housekeeping may hold a lock at that moment, or a
+        // run that began after the add may have taken the file into its own
+        // commit. A file or folder that went away is neither, and `log` takes no
+        // lock: its failure is never one of these.
+        let gone = said.contains("Invalid argument") || said.contains("No such file or directory");
+        if args[0] != "log" && !gone && (said.contains("lock") || said.contains("nothing")) {
+            return Ok(None);
+        }
+        let failure = format!("the owner's `git {}` failed, {}:\n{said}", args.join(" "), out.status);
+        // Before anything else changes what is there.
+        let listing = objects_listing(&run.git_dir.join("objects"));
+        let processes = processes_since(&trace, began);
+        let settings = owner_git(&["config", "--get-regexp", "^(maintenance|gc|core\\.fsync)"]);
+        let settings = String::from_utf8_lossy(&settings.stdout).into_owned();
+        tell(&format!("{failure}\n{listing}\n{processes}\nsettings:\n{settings}"));
+        Err((failure, args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()))
     };
     let work = || {
         let (mut added, mut committed) = (Vec::new(), Vec::new());
-        for n in 0.. {
-            if stopped.load(Ordering::Relaxed) {
-                break;
-            }
-            let file = format!("owner-{n}.txt");
-            std::fs::write(ws.join(&file), "o\n").unwrap();
-            // A take-over may hold a lock at that moment, or a run that began
-            // after the add may have taken the file into its own commit.
-            let may_fail = |out: std::process::Output| {
-                let said = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
-                assert!(out.status.success() || said.contains("lock") || said.contains("nothing"), "{said}");
-                out.status.success()
-            };
-            may_fail(git(&["status", "--porcelain"]));
-            if may_fail(git(&["add", &file])) {
-                added.push(file.clone());
-                if may_fail(git(&["commit", "-qm", &file])) {
-                    let id = git(&["log", "-1", "--format=%H", "--", &file]);
-                    assert!(id.status.success(), "{}", String::from_utf8_lossy(&id.stderr));
-                    committed.push(String::from_utf8_lossy(&id.stdout).trim_end().to_string());
+        let failed = 'work: {
+            for n in 0.. {
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let file = format!("owner-{n}.txt");
+                std::fs::write(ws.join(&file), "o\n").unwrap();
+                if let Err(failed) = git(&["status", "--porcelain"]) {
+                    break 'work Some(failed);
+                }
+                match git(&["add", &file]) {
+                    Ok(Some(_)) => added.push(file.clone()),
+                    Ok(None) => continue,
+                    Err(failed) => break 'work Some(failed),
+                }
+                match git(&["commit", "-qm", &file]) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(failed) => break 'work Some(failed),
+                }
+                match git(&["log", "-1", "--format=%H", "--", &file]) {
+                    Ok(id) => committed.extend(id),
+                    Err(failed) => break 'work Some(failed),
                 }
             }
-        }
-        (added, committed)
+            None
+        };
+        (added, committed, failed)
     };
-    let (made, added, committed) = std::thread::scope(|scope| {
+    let (made, added, committed, failed, rounds, overlapped) = std::thread::scope(|scope| {
         let owner = scope.spawn(work);
         let _halt = Halt(&stop);
         let seen = Seen { settings: Settings::Include, objects: run.git_dir.join("objects"), hooks: run.git_dir.join("hooks") };
@@ -134,7 +275,15 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
         let mut overlapped = 0;
         // How many applied the run's commit to a branch, and how many held one.
         let (mut applied, mut held) = (0, 0);
-        for n in 1..=100 {
+        // At least a hundred, and on until the owner's git has run during
+        // enough of them: how often it does depends on the computer. The limits
+        // are for the rounds after the hundredth.
+        let (from, mut rounds) = (Instant::now(), 0);
+        while !owner.is_finished()
+            && (rounds < 100 || overlapped < 50 && rounds < 500 && from.elapsed() < Duration::from_secs(600))
+        {
+            rounds += 1;
+            let n = rounds;
             let name = format!("loop-{n}");
             making.store(true, Ordering::SeqCst);
             let private = {
@@ -158,17 +307,36 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
             overlapped += usize::from(steps.load(Ordering::SeqCst) != before);
         }
         // Written past the test harness's capture: the log of a passing run has it.
-        let counts = format!("of 100 take-overs: the owner's git ran during {overlapped}, {applied} applied, {held} ended as held\n");
+        let counts = format!("of {rounds} take-overs: the owner's git ran during {overlapped}, {applied} applied, {held} ended as held\n");
         std::io::Write::write_all(&mut std::io::stderr(), counts.as_bytes()).unwrap();
-        assert!(overlapped >= 50, "no overlap: the owner's git ran during {overlapped} of 100 take-overs");
         stop.store(true, Ordering::Relaxed);
-        let (added, committed) = owner.join().unwrap();
-        (made, added, committed)
+        let (added, committed, failed) = owner.join().unwrap();
+        (made, added, committed, failed, rounds, overlapped)
     });
     let counts = format!("beside them the owner made {} commits\n", committed.len());
     std::io::Write::write_all(&mut std::io::stderr(), counts.as_bytes()).unwrap();
-    assert!(!committed.is_empty(), "the owner's git never got through");
+    // What follows is checked also after a command of the owner's failed, once
+    // the housekeeping in the background has ended.
+    let since = Instant::now();
+    while housekeeping_runs(&run.git_dir) && since.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    tell(&housekeeping_errors(&trace));
+    // After a failed command the test fails below, commits or none.
+    assert!(failed.is_some() || !committed.is_empty(), "the owner's git never got through");
     assert!(!run.git_dir.join("index.lock").exists());
+    let mut locks = Vec::new();
+    let mut folders = vec![run.git_dir.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+            } else if entry.path().extension().is_some_and(|end| end == "lock") {
+                locks.push(entry.path());
+            }
+        }
+    }
+    assert!(locks.is_empty(), "a lock is left: {locks:?}");
     run.owner(&["fsck", "--connectivity-only"]);
     // Nothing the owner staged is gone.
     for file in &added {
@@ -182,6 +350,17 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
     for id in &made {
         assert!(!run.owner(&["for-each-ref", "--contains", id]).is_empty(), "a run's commit is gone: {id}");
     }
+    if let Some((failure, args)) = failed {
+        // Only to know: the test has failed either way.
+        let again = owner_git(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        let said = String::from_utf8_lossy(&again.stderr).into_owned() + &String::from_utf8_lossy(&again.stdout);
+        tell(&format!("the same command run again: {}\n{}", again.status, cut(&said, 2000)));
+        panic!("after {rounds} take-overs, {failure}");
+    }
+    assert!(
+        rounds >= 100 && overlapped >= 50,
+        "no overlap: the owner's git ran during {overlapped} of {rounds} take-overs"
+    );
 }
 
 #[test]
