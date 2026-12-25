@@ -94,7 +94,9 @@ fn init_repo(dir: &Path) {
     git(dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
     git(dir, &["add", "."]);
-    git(dir, &["commit", "-q", "-m", "initial"]);
+    // No upkeep in the background from setting up (here and below): it would
+    // still be at work while a test writes under `.git` or moves it.
+    git(dir, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "initial"]);
 }
 
 async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, String) {
@@ -594,7 +596,7 @@ async fn hooks_and_filters_in_the_repo_do_not_run() {
     std::fs::write(e.ws.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
     std::fs::write(e.ws.join("f.txt"), "content\n").unwrap();
     git(&e.ws, &["add", "."]);
-    git(&e.ws, &["commit", "-q", "-m", "attrs"]);
+    git(&e.ws, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "attrs"]);
     let m_filter = e.data_dir.join("filter-ran");
     let m_hook = e.data_dir.join("hook-ran");
     let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
@@ -740,7 +742,7 @@ async fn host_git_never_reads_a_replaced_dotgit() {
     git(&evil, &["config", "user.name", "X"]);
     std::fs::write(evil.join("shared.txt"), "EVILHEADcontent\n").unwrap();
     git(&evil, &["add", "."]);
-    git(&evil, &["commit", "-q", "-m", "evil"]);
+    git(&evil, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "evil"]);
     std::fs::remove_file(fa.join(".git")).unwrap();
     std::fs::rename(evil.join(".git"), fa.join(".git")).unwrap();
     std::fs::write(fa.join("shared.txt"), "changed\n").unwrap();

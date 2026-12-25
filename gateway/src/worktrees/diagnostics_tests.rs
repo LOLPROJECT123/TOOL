@@ -262,7 +262,10 @@ fn write_exec(p: &Path, body: &str) {
 }
 
 fn git_ok(dir: &Path, args: &[&str]) {
-    let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    // Every call here sets up: no upkeep in the background, which would still
+    // be at work while a test writes under `.git` or moves it.
+    let quiet = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+    let o = Command::new("git").arg("-C").arg(dir).args(quiet).args(args).output().unwrap();
     assert!(o.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&o.stderr));
 }
 
