@@ -62,7 +62,8 @@ describe('a failed switch of the lock', () => {
     const screen = source('./HomeScreen.tsx');
     assert.match(screen, /lockLine\(chat\.privacy, chat\.gatewayLock, chat\.lockWarn\)/);
     assert.match(screen, /lockLine\(chat\.privacy, chat\.gatewayLock, true\)/);
-    assert.match(screen, /if \(privacyOpen\) void readLock\(\);/);
+    assert.match(screen, /useReadOnOpen\(privacyOpen, readLock\);/);
+    assert.match(screen, /useReadOnOpen\(props\.active, readLock\);/);
   });
 });
 
