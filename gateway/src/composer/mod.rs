@@ -26,7 +26,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::po
 use serde::Deserialize;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/prompt/improve", post(improve_handler))
+    Router::new().route("/prompt/improve", post(improve_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)))
 }
 
 const OPEN: char = '\u{27E6}'; // ⟦
