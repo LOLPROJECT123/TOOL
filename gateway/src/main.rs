@@ -34,6 +34,7 @@ mod model_integrity;
 mod model_picker;
 mod offline;
 mod packages;
+mod plan_usage;
 mod policy;
 mod pr_feedback;
 mod pricing;
@@ -97,6 +98,7 @@ fn run_pair_command() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    plan_usage::forward_if_requested();
     sandbox::device_probe::run_child_if_requested();
     if std::env::args().nth(1).as_deref() == Some("pair") {
         return run_pair_command();
@@ -174,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
     // revoked outside this process) are stopped within a few seconds.
     bg_procs.spawn_reaper(state.db.clone(), crate::sandbox::lifecycle::REAP_EVERY);
     settle_turns_cut_off_by_restart(&state);
+    let db = state.db.clone();
     let app = build_router(state);
     if cfg.auth_token_source == "generated" {
         eprintln!(
@@ -199,6 +202,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // Only now: a second start that cannot take the port changes nothing.
+    if let Err(e) = router::strategist::fail_interrupted_steps(&db) {
+        tracing::warn!(error = %e, "Could not sweep cut-off strategist steps");
+    }
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
