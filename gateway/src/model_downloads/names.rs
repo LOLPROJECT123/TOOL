@@ -154,29 +154,49 @@ fn lock_of(dest: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// A held download, let go when this is dropped. It is unlocked and not only
+/// closed: a program that another thread is starting has a copy of the open
+/// file for a moment, and the lock would last as long as that copy.
+pub struct Hold(File);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold the download of `dest`, so that a second TOOL on the same data folder
 /// leaves it alone. A file beside the `.part` is locked, not the `.part`:
 /// Windows would keep the check from reading a locked file.
-pub fn lock(dest: &Path) -> Result<File, &'static str> {
+pub fn lock(dest: &Path) -> Result<Hold, &'static str> {
     const CANNOT: &str = "TOOL could not lock the download.";
     let path = lock_of(dest);
     plain_len(&path)?;
     let file = OpenOptions::new().write(true).create(true).truncate(false).open(path).map_err(|_| CANNOT)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Hold(file)),
         Err(TryLockError::WouldBlock) => Err(IN_USE),
         // A system without file locks: the limit the docs name.
-        Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Ok(file),
+        Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Ok(Hold(file)),
         Err(_) => Err(CANNOT),
     }
 }
 
 /// Does someone else hold it now? Makes nothing.
 pub fn locked_elsewhere(dest: &Path) -> bool {
-    OpenOptions::new()
-        .write(true)
-        .open(lock_of(dest))
-        .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+    OpenOptions::new().write(true).open(lock_of(dest)).is_ok_and(|f| held_through_another(&f))
+}
+
+/// Whether another open of this file has it locked. A lock taken to find out
+/// is given back at once, for the same reason as in `Hold`.
+fn held_through_another(file: &File) -> bool {
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(e) => matches!(e, TryLockError::WouldBlock),
+    }
 }
 
 /// The lock file, once no partial file is left.
@@ -254,4 +274,45 @@ pub fn disk_space(path: &Path) -> Option<Space> {
         .filter(|d| real.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
         .map(|d| Space { free: d.available_space(), total: d.total_space() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new folder, and the name of a model in it.
+    fn model(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tool-hold-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("m.gguf");
+        (dir, dest)
+    }
+
+    #[test]
+    fn a_hold_that_is_let_go_is_free_while_a_copy_of_its_file_is_open() {
+        let (dir, dest) = model("held");
+        let held = lock(&dest).unwrap();
+        // What a program that is being started has for a moment.
+        let copy = held.0.try_clone().unwrap();
+        assert!(locked_elsewhere(&dest));
+        assert!(matches!(lock(&dest), Err(IN_USE)));
+        drop(held);
+        assert!(!locked_elsewhere(&dest));
+        assert!(lock(&dest).is_ok());
+        drop(copy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn looking_leaves_no_lock_while_a_copy_of_the_looked_at_file_is_open() {
+        let (dir, dest) = model("looked");
+        drop(lock(&dest).unwrap());
+        let looked = OpenOptions::new().write(true).open(lock_of(&dest)).unwrap();
+        let copy = looked.try_clone().unwrap();
+        assert!(!held_through_another(&looked));
+        drop(looked);
+        assert!(lock(&dest).is_ok());
+        drop(copy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

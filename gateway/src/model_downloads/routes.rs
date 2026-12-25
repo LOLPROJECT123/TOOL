@@ -175,7 +175,7 @@ struct Claim {
     cancel: Arc<AtomicBool>,
     done: tokio::sync::watch::Sender<bool>,
     /// The hold on the download against a second TOOL.
-    lock: Option<std::fs::File>,
+    lock: Option<names::Hold>,
 }
 
 impl Claim {
