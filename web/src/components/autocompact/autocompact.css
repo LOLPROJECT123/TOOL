@@ -4,20 +4,41 @@
 .ac-choices { display: flex; flex-wrap: wrap; gap: 0.25rem; }
 .ac-note { font-size: 0.875rem; color: var(--text-muted, #585858); }
 .ac-problem { color: var(--danger-text, #b00020); overflow-wrap: anywhere; }
-/* On the page it gives way, like the line about the lock: the box stays whole. */
-/* Beside a notice the line about the lock gives way too. */
-.m-root .m-main:has(> .ac-notice) > .m-lockline { flex-shrink: 100; }
+/*
+ * All notices share one height and scroll in it. They give way first, like the
+ * line about the lock, so that the box below stays whole.
+ */
+.m-root .m-main:has(> .ac-notices) > .m-lockline { flex-shrink: 100; }
+/*
+ * A note by the box (the privacy note, an error) together with a notice: the
+ * chat above gives up its few lines, and the note keeps the height of its
+ * button.
+ */
+.m-root .m-main:has(> .ac-notices):has(> .m-home-dock > .m-error) > .m-scroll { min-height: 0; }
+.m-root .m-main:has(> .ac-notices) > .m-home-dock > .m-error { min-height: 44px; }
+/*
+ * On a short page that is not enough: the chips and the usage strip make room
+ * too, so that the box stays above the tab bar. Both are back after Close or ×.
+ */
+@media (max-height: 480px) {
+  .m-root .m-main:has(> .ac-notices):has(> .m-home-dock > .m-error) > .m-chips { display: none; }
+  .m-root .m-main:has(> .ac-notices):has(> .m-home-dock > .m-error) > .m-home-dock > .um-anchor > .um-strip { display: none; }
+}
+.ac-notices {
+  flex: 0 100 auto;
+  min-height: 44px;
+  max-height: max(44px, 20dvh);
+  overflow-y: auto;
+  /* The newest is on top and stays in sight. */
+  overflow-anchor: none;
+}
 p.ac-problem.ac-notice {
   display: flex;
   align-items: flex-start;
   column-gap: 0.25rem;
-  /* It gives way first, so that the box below is not squeezed. */
-  flex: 0 100 auto;
   /* One whole line of the words, at any text size. */
   line-height: 1.5;
   min-height: max(44px, 1.5em);
-  max-height: 20dvh;
-  overflow-y: auto;
   margin: 0;
   padding: 0 0.25rem 0 0.75rem;
 }
