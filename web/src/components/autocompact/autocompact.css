@@ -1,0 +1,68 @@
+.ac { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; overflow-wrap: anywhere; }
+.ac p, .ac h3 { margin: 0; }
+.ac h3, .ac h4 { margin: 0; font-size: 1rem; }
+.ac-choices { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.ac-note { font-size: 0.875rem; color: var(--text-muted, #585858); }
+.ac-problem { color: var(--danger-text, #b00020); overflow-wrap: anywhere; }
+/* On the page it gives way, like the line about the lock: the box stays whole. */
+/* Beside a notice the line about the lock gives way too. */
+.m-root .m-main:has(> .ac-notice) > .m-lockline { flex-shrink: 100; }
+p.ac-problem.ac-notice {
+  display: flex;
+  align-items: flex-start;
+  column-gap: 0.25rem;
+  /* It gives way first, so that the box below is not squeezed. */
+  flex: 0 100 auto;
+  /* One whole line of the words, at any text size. */
+  line-height: 1.5;
+  min-height: max(44px, 1.5em);
+  max-height: 20dvh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 0.25rem 0 0.75rem;
+}
+.ac-notice > .ac-words { flex: 1; min-width: 0; }
+/* In sight without scrolling, and it stays while the words scroll. */
+.ac-dismiss {
+  position: sticky;
+  top: 0;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+/* The whole failure, for screen readers, where the eye gets a cut name. */
+.ac-full { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.ac-button {
+  flex: none;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0.25rem 1rem;
+  border: 1px solid var(--border, #dcdcdc);
+  border-radius: 999px;
+  background: var(--bg-surface, #fff);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.ac-button[aria-disabled='true'] { opacity: 0.6; cursor: default; }
+.ac-main { background: var(--accent, #111); border-color: var(--accent, #111); color: var(--m-on-accent, #fff); font-weight: 600; }
+.ac-form { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.ac-form input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 0.75rem;
+  border: 1px solid var(--border, #dcdcdc);
+  border-radius: 999px;
+  background: var(--bg-surface-subtle, #f2f2f2);
+  color: inherit;
+  font: inherit;
+}

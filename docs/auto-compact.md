@@ -54,6 +54,10 @@ Putting messages back pauses automatic compaction for that chat until you turn
 it on again. A later round's list holds the earlier rounds' lines, so rounds
 are put back newest first.
 
+## Where the switch is
+
+On the phone layout, open a chat, tap the Model button above the message box and then "Long chats: shorten automatically". The panel has the choice for that chat (as in all chats, on, off), below it the setting for all chats, the chat's own limit, and what would happen at the next send. The full desktop layout has no switch yet.
+
 ## Routes (owner only)
 
 | Route | What it does |
