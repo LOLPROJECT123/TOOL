@@ -3,7 +3,7 @@
 # Why: on Windows Server 2022 and 2025 (the GitHub windows-2022 and
 # windows-latest images) two device DACLs have no entry for ALL APPLICATION
 # PACKAGES (S-1-15-2-1) or ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2),
-# which Windows 11 (24H2 and later) has by default:
+# which both have on the one Windows 11 computer tested:
 #   * NUL (\Device\Null): Windows 11 allows both SIDs 0x1201bf (generic read
 #     + write, no WRITE_DAC/WRITE_OWNER/DELETE). Without it git, which opens
 #     /dev/null at start, dies in the AppContainer with "could not open
@@ -18,8 +18,8 @@
 #
 # The grants are job-wide (device DACLs are global until reboot), so every
 # Windows result from this job is evidence for Windows 11-class NUL and mount
-# point manager DACLs, not for stock Windows Server. The product's own probe
-# and opt-in setup are issue #111.
+# point manager DACLs, not for stock Windows Server. The product's own device
+# check is in gateway/src/sandbox/device_probe.rs (issue #111).
 #
 # Behaviour, per device: read the current DACL, keep every existing ACE and
 # the protected flag, append an allow ACE for each of the two SIDs that lacks

@@ -256,12 +256,12 @@ jobs:
       #   NUL: git opens /dev/null at start, so it cannot run in the sandbox;
       #   MountPointManager: git cannot find its working directory
       #   (GetFinalPathNameByHandleW VOLUME_NAME_DOS is denied).
-      # This adds the same allow ACEs as Windows 11 (NUL 0x1201bf, mount
+      # This adds the allow ACEs seen there (NUL 0x1201bf, mount
       # point manager 0x1200a0), keeping every existing entry, and fails if
       # it cannot. It is job-wide: the Windows evidence below is for Windows
       # 11-class device DACLs, NOT for stock Windows Server. The steps above
       # and below run the product's check without and with it (issue #111).
-      - name: Grant AppContainers NUL and the mount point manager, as on Windows 11 (Windows, CI only)
+      - name: Grant AppContainers NUL and the mount point manager (Windows, CI only)
         if: runner.os == 'Windows'
         shell: powershell
         run: |
