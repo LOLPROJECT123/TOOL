@@ -488,6 +488,168 @@ async fn failure_output_is_short_and_has_no_secrets() {
     assert!(out.contains("key was [REDACTED_SECRET]"), "{out}");
 }
 
+/// A port another program holds, as one that took it before the server could.
+fn taken_port() -> u16 {
+    let other = std::net::TcpListener::bind((HOST, 0)).unwrap();
+    let port = other.local_addr().unwrap().port();
+    std::thread::spawn(move || other.incoming().for_each(drop));
+    port
+}
+
+impl T {
+    fn use_ports(&self, ports: &[u16]) {
+        self.host.shared.ports.lock().unwrap().extend(ports.iter().copied());
+    }
+    /// The port and key of every process spawned.
+    fn spawned(&self) -> Vec<(u16, String)> {
+        self.host.shared.spawned.lock().unwrap().clone()
+    }
+    fn nothing_is_left(&self) {
+        let inner = self.host.shared.inner.lock().unwrap();
+        assert!(inner.live.is_none() && inner.stuck.is_none() && inner.busy == 0);
+    }
+    /// Actions in the audit log, counted by name.
+    fn audited(&self, action: &str) -> usize {
+        self.audit().matches(&format!("\\\"{action}\\\"")).count()
+    }
+}
+
+#[tokio::test]
+async fn a_port_taken_once_gives_a_start_on_another() {
+    let t = setup("ok");
+    let blocked = taken_port();
+    t.use_ports(&[blocked]);
+    let (port, key) = t.ready().await;
+    let spawned = t.spawned();
+    // A third start if the free port was taken as well.
+    assert!((2..=3).contains(&spawned.len()), "{}", spawned.len());
+    assert_eq!(spawned[0].0, blocked);
+    assert_ne!(spawned[0].1, key, "each start has its own key");
+    assert_eq!(spawned.last(), Some(&(port, key.clone())));
+    assert_ne!(port, blocked);
+    let status = t.host.status().await;
+    assert_eq!(status.endpoint, Some(format!("http://127.0.0.1:{port}/v1")));
+    assert!(key_for(&reqwest::Url::parse(&format!("http://127.0.0.1:{blocked}/v1")).unwrap()).is_none());
+    assert_eq!((t.audited("start"), t.audited("exit")), (1, 0), "{}", t.audit());
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_port_taken_every_time_is_told_plainly_after_three_starts() {
+    // `die` says nothing about ports: the port is seen to be taken.
+    let t = setup("die");
+    let blocked = [taken_port(), taken_port(), taken_port()];
+    t.use_ports(&blocked);
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert_eq!(s.reason.as_deref(), Some("The engine could not get a free local port. Try again."));
+    assert!(s.endpoint.is_none() && !s.can_stop);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let spawned = t.spawned();
+    assert_eq!(spawned.iter().map(|s| s.0).collect::<Vec<_>>(), blocked);
+    assert!(spawned[0].1 != spawned[1].1 && spawned[1].1 != spawned[2].1 && spawned[0].1 != spawned[2].1);
+    t.nothing_is_left();
+    assert_eq!(t.audited("exit"), 1, "{}", t.audit());
+}
+
+#[tokio::test]
+async fn a_server_that_says_its_port_is_in_use_is_started_again() {
+    let t = setup("cantbind");
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("free local port"));
+    assert_eq!(t.spawned().len(), 3);
+    let hashed = t.host.shared.hashed.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(hashed, 1, "an unchanged model file was hashed again");
+    assert_eq!((t.audited("start"), t.audited("exit")), (1, 1), "{}", t.audit());
+    t.nothing_is_left();
+}
+
+impl T {
+    /// Holds the next start before its model check: `recv` says it got there,
+    /// `send` lets it go on.
+    fn hold_next_start(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        *self.host.shared.pause.lock().unwrap() = Some((reached_tx, go_rx));
+        (reached, go)
+    }
+
+    /// Start, and wait until the repeat is being held.
+    async fn until_the_repeat_is_held(&self) -> std::sync::mpsc::Sender<()> {
+        let (first, go_first) = self.hold_next_start();
+        let (host, db, data, req) = (self.host.clone(), self.db.clone(), self.data.clone(), self.request());
+        let start = tokio::spawn(async move { host.start(db, data, "owner".into(), req).await });
+        first.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (second, go_second) = self.hold_next_start();
+        go_first.send(()).unwrap();
+        start.await.unwrap().unwrap();
+        second.recv_timeout(Duration::from_secs(30)).unwrap();
+        go_second
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deadline_that_passes_during_a_repeat_starts_nothing_more() {
+    let t = setup_with("cantbind", Duration::from_secs(5));
+    let go = t.until_the_repeat_is_held().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    go.send(()).unwrap();
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("not ready within 5 seconds"));
+    assert_eq!(t.spawned().len(), 1, "a server was started after the deadline");
+    assert_eq!((t.audited("start"), t.audited("exit")), (1, 1), "{}", t.audit());
+    t.nothing_is_left();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_changed_before_a_repeat_is_not_started() {
+    let t = setup("cantbind");
+    let go = t.until_the_repeat_is_held().await;
+    std::fs::write(&t.model, build_test_gguf(Some("{{ messages }} changed"), &[])).unwrap();
+    go.send(()).unwrap();
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("failed its integrity check"));
+    assert_eq!(t.spawned().len(), 1);
+    assert_eq!((t.audited("start"), t.audited("exit")), (1, 1), "{}", t.audit());
+    t.nothing_is_left();
+}
+
+#[tokio::test]
+async fn a_server_that_listened_and_then_died_is_not_started_again() {
+    let t = setup("healthythendies");
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("ended on its own with code 4"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(t.spawned().len(), 1);
+}
+
+#[tokio::test]
+async fn another_early_failure_is_not_started_again() {
+    let t = setup("die");
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("ended on its own with code 3"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(t.spawned().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_between_two_starts_starts_nothing_more() {
+    let t = setup("cantbind");
+    let go = t.until_the_repeat_is_held().await;
+    let status = t.host.status().await;
+    assert!(status.state == Phase::Starting && status.can_stop);
+    t.host.stop(&t.db, "owner").await;
+    go.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(t.spawned().len(), 1, "a server was started after Stop");
+    assert_eq!(t.host.status().await.state, Phase::Stopped);
+    assert_eq!((t.audited("start"), t.audited("exit")), (1, 0), "{}", t.audit());
+    t.nothing_is_left();
+}
+
 #[tokio::test]
 async fn stop_ends_the_processes_the_server_started() {
     let t = setup("children");

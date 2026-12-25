@@ -69,6 +69,11 @@ fn main() {
         eprintln!("api_keys: {key}");
         std::process::exit(3);
     }
+    // As llama-server says it, with no other program on the port.
+    if mode == "cantbind" {
+        eprintln!("main: couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 1");
+        std::process::exit(1);
+    }
     if mode == "children" {
         std::process::Command::new(std::env::current_exe().unwrap()).arg("--sleeper").spawn().unwrap();
     }
@@ -172,6 +177,11 @@ fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str) {
         "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
         reply.len()
     );
+    // Listens, says it is healthy, and then ends.
+    if mode == "healthythendies" && path == "/health" {
+        let _ = conn.flush();
+        std::process::exit(4);
+    }
 }
 
 fn header(head: &str, name: &str) -> Option<String> {
