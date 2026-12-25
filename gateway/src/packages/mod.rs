@@ -81,7 +81,7 @@ pub fn run_security_audit(bind_addr: &str, telemetry_enabled: bool) -> SecurityA
             "This audit does not test it.".into(),
         ),
         row(
-            "Full, messaging-only and offline modes work",
+            "Full and offline modes work",
             CheckStatus::NotChecked,
             "This audit does not test them.".into(),
         ),

@@ -137,6 +137,8 @@ async fn phone_is_refused_everywhere_but_its_routes() {
     let denied: &[(&str, &str)] = &[
         ("GET", "/api/approvals"),
         ("POST", "/api/approvals/ABCDEF123456/decide"),
+        ("GET", "/api/messaging/channels"),
+        ("POST", "/api/messaging/inbound"),
         ("GET", "/api/inbox"),
         ("GET", "/api/inbox/stream"),
         ("GET", "/api/inbox/lanes"),

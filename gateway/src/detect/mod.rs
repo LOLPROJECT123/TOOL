@@ -49,7 +49,6 @@ pub struct OsInfo {
     pub kernel: String,
     pub arch: String,     // x86_64 | aarch64
     pub is_wsl2: bool,
-    pub recommended_channel: String,
     pub topology_note: String,
 }
 
@@ -438,24 +437,8 @@ fn detect_os() -> CapabilityField<OsInfo> {
         && (kernel.to_lowercase().contains("microsoft")
             || std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists());
 
-    let (recommended_channel, topology_note) = match family.as_str() {
-        "macos" => (
-            "iMessage (primary) + WhatsApp (backup)".to_string(),
-            "macOS host supports Metal/MLX unified-memory inference and native iMessage bridge.".to_string(),
-        ),
-        "windows" => (
-            "WhatsApp (dedicated number) or Messenger; pair a small Mac for iMessage".to_string(),
-            "Windows host excels at NVIDIA CUDA / Vulkan inference. Pair any 8GB Mac (e.g. M1 Mac mini or MacBook Neo) if you want iMessage.".to_string(),
-        ),
-        _ => (
-            "WhatsApp (dedicated number) or Messenger; pair a small Mac for iMessage".to_string(),
-            if is_wsl2 {
-                "WSL2 detected: store GGUF models on ext4 (never /mnt/c) to avoid a 3-5x I/O cliff.".to_string()
-            } else {
-                "Linux host is ideal for always-on daemon, CUDA/ROCm/Vulkan inference, and subnet-router/exit-node duties.".to_string()
-            },
-        ),
-    };
+    // Only what detection found; empty means the page shows no line.
+    let topology_note = if is_wsl2 { "WSL2 detected." } else { "" }.to_string();
 
     CapabilityField::new(
         OsInfo {
@@ -465,7 +448,6 @@ fn detect_os() -> CapabilityField<OsInfo> {
             kernel,
             arch,
             is_wsl2,
-            recommended_channel,
             topology_note,
         },
         "sysinfo+os_consts",
@@ -1260,5 +1242,22 @@ mod ollama_tags_tests {
         assert_eq!(elsewhere, 3);
         assert_eq!(elsewhere_note(0), None);
         assert_eq!(elsewhere_note(3).unwrap(), "3 Ollama models run elsewhere and aren't listed as local.");
+    }
+}
+
+#[cfg(test)]
+mod stored_report_tests {
+    use super::*;
+
+    /// A report saved while `recommended_channel` existed can still be read.
+    #[test]
+    fn an_old_os_answer_with_a_channel_still_reads() {
+        let old = serde_json::json!({
+            "family": "linux", "name": "l", "version": "1", "kernel": "1", "arch": "x86_64",
+            "is_wsl2": false, "recommended_channel": "WhatsApp", "topology_note": "n"
+        });
+        let info: OsInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.family, "linux");
+        assert!(serde_json::to_value(&info).unwrap().get("recommended_channel").is_none());
     }
 }
