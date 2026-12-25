@@ -62,44 +62,7 @@ impl Default for AgentState {
     fn default() -> Self {
         Self {
             runs: sessions::RunHub::default(),
-            roster: Arc::new(RwLock::new(vec![
-                AgentCard {
-                    id: "agent_chief".into(),
-                    name: "Chief of Staff".into(),
-                    role: "triage & scheduling".into(),
-                    status: "idle".into(),
-                    current_task: "Monitoring universal inbox & calendar".into(),
-                    model_id: "qwen3-4b-local".into(),
-                    efficiency_mode: "Low".into(),
-                    fleet_device: "This computer".into(),
-                    memory_notes: vec!["Quiet hours: 22:00-07:00 local time".into()],
-                    est_cost_usd: 0.0,
-                },
-                AgentCard {
-                    id: "agent_career".into(),
-                    name: "Job Hunt Assistant".into(),
-                    role: "job finding + draft tailoring".into(),
-                    status: "idle".into(),
-                    current_task: "Ready for role discovery (always stops before submit)".into(),
-                    model_id: "qwen3-8b-local".into(),
-                    efficiency_mode: "High".into(),
-                    fleet_device: "This computer".into(),
-                    memory_notes: vec!["Rule: truthful profile facts only; never invent pay or GPA".into()],
-                    est_cost_usd: 0.0,
-                },
-                AgentCard {
-                    id: "agent_comms".into(),
-                    name: "Message Drafter".into(),
-                    role: "draft replies + approval queue".into(),
-                    status: "idle".into(),
-                    current_task: "Drafts only — cannot send unapproved".into(),
-                    model_id: "qwen3-4b-local".into(),
-                    efficiency_mode: "Medium".into(),
-                    fleet_device: "This computer".into(),
-                    memory_notes: vec!["Never share private DM facts across contacts".into()],
-                    est_cost_usd: 0.0,
-                },
-            ])),
+            roster: Arc::new(RwLock::new(Vec::new())),
             inbox: Arc::new(RwLock::new(Vec::new())),
         }
     }
@@ -254,6 +217,13 @@ pub fn handle_screen_takeover(req: &ScreenActionReq) -> serde_json::Value {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_fresh_start_has_no_agents() {
+        let state = AgentState::default();
+        assert!(state.roster.read().unwrap().is_empty());
+        assert!(state.inbox.read().unwrap().is_empty());
+    }
 
     /// Phase 5 Acceptance Test: Job automation runs end-to-end to a DRAFT application and stops for approval;
     /// message automation drafts and CANNOT send unapproved.
