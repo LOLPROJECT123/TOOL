@@ -16,7 +16,6 @@ pub struct WorkspaceMember {
     pub kind: String, // "human" | "agent"
     pub role: String, // "owner" | "member" | "guest" | "agent"
     pub monthly_budget_usd: f64,
-    pub spent_this_month_usd: f64,
     pub can_use_shared_keys: bool,
     pub can_use_local_gpu: bool,
     pub created_at: String,
@@ -65,6 +64,24 @@ pub fn parse_mentions(text: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// The monthly limit of the member whose handle is `handle`, ignoring case,
+/// read on the caller's connection so that it can be part of the caller's
+/// transaction. `None`: there is no such member. A limit that cannot be read
+/// is an error, never "no limit".
+pub(crate) fn monthly_limit_conn(conn: &Connection, handle: &str) -> Result<Option<f64>> {
+    let mut stmt = conn.prepare("SELECT monthly_budget_usd FROM workspace_members WHERE lower(handle) = lower(?1)")?;
+    let mut limit: Option<f64> = None;
+    for row in stmt.query_map(params![handle], |r| r.get::<_, f64>(0))? {
+        let v = row?;
+        // The strictest of the matches; one that is not a number stays.
+        limit = Some(match limit {
+            Some(seen) if !seen.is_finite() || (v.is_finite() && seen <= v) => seen,
+            _ => v,
+        });
+    }
+    Ok(limit)
 }
 
 #[derive(Clone)]
@@ -165,15 +182,16 @@ impl CollabStore {
             kind: kind.to_string(),
             role: role.to_string(),
             monthly_budget_usd: monthly_budget_usd.max(0.0),
-            spent_this_month_usd: 0.0,
             can_use_shared_keys,
             can_use_local_gpu,
             created_at: Utc::now().to_rfc3339(),
         };
         let conn = self.conn.lock().unwrap();
+        // `spent_this_month_usd` is not used (what was spent is read from the
+        // spend ledger); the column takes no empty value.
         conn.execute(
             "INSERT INTO workspace_members (id, handle, display_name, kind, role, monthly_budget_usd, spent_this_month_usd, can_use_shared_keys, can_use_local_gpu, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)",
             params![
                 m.id,
                 m.handle,
@@ -181,7 +199,6 @@ impl CollabStore {
                 m.kind,
                 m.role,
                 m.monthly_budget_usd,
-                m.spent_this_month_usd,
                 if m.can_use_shared_keys { 1 } else { 0 },
                 if m.can_use_local_gpu { 1 } else { 0 },
                 m.created_at
@@ -193,7 +210,7 @@ impl CollabStore {
     pub fn list_members(&self) -> Result<Vec<WorkspaceMember>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, handle, display_name, kind, role, monthly_budget_usd, spent_this_month_usd, can_use_shared_keys, can_use_local_gpu, created_at
+            "SELECT id, handle, display_name, kind, role, monthly_budget_usd, can_use_shared_keys, can_use_local_gpu, created_at
              FROM workspace_members ORDER BY kind DESC, handle ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -203,11 +220,12 @@ impl CollabStore {
                 display_name: r.get(2)?,
                 kind: r.get(3)?,
                 role: r.get(4)?,
-                monthly_budget_usd: r.get(5)?,
-                spent_this_month_usd: r.get(6)?,
-                can_use_shared_keys: r.get::<_, i64>(7)? != 0,
-                can_use_local_gpu: r.get::<_, i64>(8)? != 0,
-                created_at: r.get(9)?,
+                // One unreadable limit does not hide the list: it is NaN
+                // here, which an answer shows as null.
+                monthly_budget_usd: r.get::<_, f64>(5).unwrap_or(f64::NAN),
+                can_use_shared_keys: r.get::<_, i64>(6)? != 0,
+                can_use_local_gpu: r.get::<_, i64>(7)? != 0,
+                created_at: r.get(8)?,
             })
         })?;
         let mut out = Vec::new();
@@ -217,31 +235,31 @@ impl CollabStore {
         Ok(out)
     }
 
-    /// Enforce monthly per-member / per-agent budget cap (Paperclip + LibreChat pattern).
-    pub fn record_member_spend(&self, handle: &str, amount_usd: f64) -> Result<WorkspaceMember> {
-        let clean = handle.trim().trim_start_matches('@').to_lowercase();
-        let mut member = self
-            .list_members()?
-            .into_iter()
-            .find(|m| m.handle == clean)
-            .ok_or_else(|| anyhow!("Member '@{}' not found", clean))?;
-
-        if member.spent_this_month_usd + amount_usd > member.monthly_budget_usd + 1e-9 {
-            return Err(anyhow!(
-                "Monthly budget cap exceeded for @{}: ${:.4} + ${:.4} > ${:.2}",
-                member.handle,
-                member.spent_this_month_usd,
-                amount_usd,
-                member.monthly_budget_usd
-            ));
-        }
-        member.spent_this_month_usd += amount_usd;
+    /// Set the monthly limit of the bot `bot_id`: on the member whose handle
+    /// is that id (ignoring case), or on a new member with the bot's name.
+    /// Looking and writing are one transaction, so two calls at once make one
+    /// member. Returns the limit as stored.
+    pub fn set_monthly_limit(&self, bot_id: &str, bot_name: &str, limit_usd: f64) -> Result<f64> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE workspace_members SET spent_this_month_usd = ?1 WHERE id = ?2",
-            params![member.spent_this_month_usd, member.id],
+        let step = crate::db::begin_step(&conn)?;
+        let changed = step.execute(
+            "UPDATE workspace_members SET monthly_budget_usd = ?2 WHERE lower(handle) = lower(?1)",
+            params![bot_id, limit_usd],
         )?;
-        Ok(member)
+        if changed == 0 {
+            step.execute(
+                "INSERT INTO workspace_members (id, handle, display_name, kind, role, monthly_budget_usd, spent_this_month_usd, can_use_shared_keys, can_use_local_gpu, created_at)
+                 VALUES (?1, ?2, ?3, 'agent', 'agent', ?4, 0, 1, 1, ?5)",
+                params![Uuid::new_v4().to_string(), bot_id.to_lowercase(), bot_name, limit_usd, Utc::now().to_rfc3339()],
+            )?;
+        }
+        let stored = step.query_row(
+            "SELECT monthly_budget_usd FROM workspace_members WHERE lower(handle) = lower(?1)",
+            params![bot_id],
+            |r| r.get(0),
+        )?;
+        step.commit()?;
+        Ok(stored)
     }
 
     pub fn append_channel_message(
@@ -421,20 +439,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_usage_pool_enforces_per_member_monthly_cap() {
-        let db = std::env::temp_dir().join(format!("harness_collab_cap_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db);
-        let store = CollabStore::open(&db).unwrap();
-
-        store
-            .add_member("alex", "Alex (Teammate)", "human", "member", 2.00, true, true)
-            .unwrap();
-        let ok = store.record_member_spend("alex", 1.50).unwrap();
-        assert!((ok.spent_this_month_usd - 1.50).abs() < 1e-6);
-
-        // Exceeding $2.00 monthly cap must be rejected
-        assert!(store.record_member_spend("alex", 0.75).is_err());
-        let _ = std::fs::remove_file(&db);
+    fn a_members_monthly_limit_is_found_by_handle_in_any_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CollabStore::open(&dir.path().join("collab.db")).unwrap();
+        store.add_member("Alex", "Alex", "human", "member", 2.00, true, true).unwrap();
+        let limit = |handle: &str| monthly_limit_conn(&store.conn.lock().unwrap(), handle);
+        assert_eq!(limit("ALEX").unwrap(), Some(2.00));
+        assert_eq!(limit("nobody").unwrap(), None);
+        store.conn.lock().unwrap().execute("UPDATE workspace_members SET monthly_budget_usd = 'lots'", []).unwrap();
+        assert!(limit("alex").is_err());
+        let listed = store.list_members().unwrap();
+        assert!(listed.iter().all(|m| m.monthly_budget_usd.is_nan()), "the list is still read");
     }
 
     #[test]
