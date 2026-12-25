@@ -280,6 +280,9 @@ pub(crate) fn private_git_dir(map: &GitMap, root: &Path, home: Option<&Path>) ->
     if root.starts_with(&map.workspace) || home.is_some_and(|h| root.starts_with(h)) {
         return Some(Err("TOOL's data folder is inside a folder the command can write".into()));
     }
+    if std::fs::symlink_metadata(git_dir.join("reftable")).is_ok() {
+        return Some(Err("it stores its refs as reftable".into()));
+    }
     let alternates = std::fs::read_to_string(git_dir.join("objects/info/alternates")).unwrap_or_default();
     let relative = alternates.lines().any(|l| !l.is_empty() && !l.starts_with('#') && !Path::new(l).is_absolute());
     if relative {
@@ -344,6 +347,8 @@ impl PrivateRun {
     pub(crate) fn launching(&mut self) -> Result<(), String> {
         if let Some(proc) = run_first::proc_root() {
             let boot = run_first::boot_id(&proc).ok_or("the computer's start could not be read")?;
+            let namespace = run_first::pid_namespace(&proc).ok_or("the process namespace could not be read")?;
+            git_private::note(&self.folder(), run_first::NAMESPACE, &namespace)?;
             git_private::note(&self.folder(), run_first::BOOT, &boot)?;
         }
         self.followed = Followed::Lost;
@@ -371,14 +376,19 @@ impl PrivateRun {
         }
     }
 
-    /// Records the run's first process and lets the launcher go on.
+    /// Records the run's first process. Gives what lets the launcher go on,
+    /// only when it was recorded and `stop` does not say otherwise.
     #[cfg(target_os = "linux")]
-    pub(crate) fn follow(&mut self, report: run_first::Report, launcher: Option<u32>) {
-        let (pid, release) = report.started();
-        if let (Some(pid), Some(launcher)) = (pid, launcher) {
-            self.launched(pid, launcher);
-        }
-        self._status = Some(release.release());
+    pub(crate) fn follow(&mut self, report: run_first::Report, launcher: Option<u32>, stop: &dyn Fn() -> bool) -> Option<run_first::Release> {
+        let (pid, release) = report.started(stop, run_first::limit());
+        self.launched(pid?, launcher?);
+        (matches!(self.followed, Followed::First(_)) && !stop()).then_some(release)
+    }
+
+    /// What the launcher reports to is held until the run is over.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hold(&mut self, status: std::fs::File) {
+        self._status = Some(status);
     }
 
     /// For a test's stand-in, which no launcher starts.
@@ -390,6 +400,9 @@ impl PrivateRun {
     /// The command was never started.
     pub(crate) fn discard(mut self) {
         self.done = true;
+        if let Followed::First(first) = &self.followed {
+            let _ = first.kill();
+        }
         if let Err(e) = git_private::discard(&self.root, &self.name) {
             tracing::warn!(error = %e, "A private git folder could not be deleted");
         }
@@ -402,15 +415,24 @@ impl PrivateRun {
     pub(crate) fn end(mut self, timed_out: bool, cancelled: bool, exit_code: Option<i32>) -> Option<String> {
         let folder = self.folder();
         // Seen from outside: nothing of the run is going any more.
-        let unseen = match &self.followed {
-            Followed::Not => None,
-            Followed::Lost => Some("its processes could not be followed".to_string()),
-            Followed::First(first) => first.wait_end(run_first::limit()).err(),
+        // `over`: whether it is known that nothing of it is going.
+        let (unseen, over) = match &self.followed {
+            Followed::Not => (None, true),
+            Followed::Lost => (Some("its processes could not be followed".to_string()), false),
+            Followed::First(first) => match first.wait_end(run_first::limit()) {
+                Ok(()) => (None, true),
+                // Ended through the handle first, then kept.
+                Err(why) => (Some(why), first.kill().and_then(|()| first.wait_end(run_first::limit())).is_ok()),
+            },
         };
         let line = match not_taken_over(timed_out, cancelled, exit_code).map(String::from).or(unseen) {
             Some(why) => {
-                if let Err(e) = git_private::keep(&self.root, &self.name) {
-                    tracing::warn!(error = %e, "A private git folder could not be marked as kept");
+                // One that may still be going is not marked, so no sweep takes
+                // its folder: the next start of a gateway looks at it.
+                if over {
+                    if let Err(e) = git_private::keep(&self.root, &self.name) {
+                        tracing::warn!(error = %e, "A private git folder could not be marked as kept");
+                    }
                 }
                 Some(one_line(&format!("Git: nothing was taken over because {why}; kept in {}.", folder.display())))
             }
@@ -424,7 +446,18 @@ impl PrivateRun {
 
 impl Drop for PrivateRun {
     fn drop(&mut self) {
-        if !self.done {
+        if self.done {
+            return;
+        }
+        let over = match &self.followed {
+            Followed::Not => true,
+            Followed::Lost => false,
+            Followed::First(first) => {
+                let _ = first.kill();
+                first.wait_end(Duration::from_millis(500)).is_ok()
+            }
+        };
+        if over {
             if let Err(e) = git_private::keep(&self.root, &self.name) {
                 tracing::warn!(error = %e, "A private git folder could not be marked as kept");
             }
@@ -497,9 +530,17 @@ fn has_no_record(folder: &Path) -> bool {
     look.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// What to do about a run that cannot commit.
+const COMMIT_ELSEWHERE: &str = "If this repository is yours, commit in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.";
+
 /// The line for a run that has no private folder.
 pub(crate) fn no_private_line(why: &str) -> String {
-    one_line(&format!("Git: no private git folder for this run ({why}), so this command cannot commit. Commit from a normal terminal."))
+    one_line(&format!("Git: no private git folder for this run ({why}), so this command cannot commit. {COMMIT_ELSEWHERE}"))
+}
+
+/// The same line where the take-over gives the reason as a sentence of its own.
+pub(crate) fn read_only_git_line(sentence: &str) -> String {
+    one_line(&format!("Git: {sentence} {COMMIT_ELSEWHERE}"))
 }
 
 /// Text on one line, whatever it was made of.

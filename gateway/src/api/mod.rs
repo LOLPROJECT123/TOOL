@@ -1259,7 +1259,7 @@ async fn answer_message(
             "assistant_event": assistant_event,
             "metrics": metrics,
             "compaction": compaction,
-            "auto_compaction_notice": auto_notice
+            "auto_compaction_notice": auto.told(auto_notice)
         }))
         .into_response(),
         Ok(Err(e)) => match e.downcast_ref::<Declined>() {
@@ -1815,18 +1815,21 @@ pub(crate) async fn stream_message(
       let emit = |event: &str, data: serde_json::Value| hub_bg.publish(&sid_bg, &epoch_bg, event, data);
       // Producer body keeps its previous indentation so the diff stays reviewable.
       let produce = async {
-        emit(
+        let sent = emit(
             "meta",
             serde_json::json!({
                 "session_id": sid_bg,
                 "user_event": user_event,
                 "compaction": compaction,
-                "auto_compaction_notice": auto_notice,
+                "auto_compaction_notice": auto.in_first_frame(&auto_notice),
                 "provider": gen_req.provider,
                 "model": gen_req.model_id,
                 "privacy_class": gen_req.privacy_class,
             }),
         );
+        if sent {
+            auto.told(auto_notice.clone());
+        }
 
         #[cfg(test)]
         panic_at(&sid_bg, "writing");

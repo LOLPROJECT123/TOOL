@@ -211,7 +211,42 @@ pub fn history(
     cut: Option<&small_window::TruncationContract>,
     current_stored: bool,
 ) -> Result<History> {
-    let all = db.list_events_since(session_id, 0)?;
+    history_of(db.list_events_since(session_id, 0)?, limit, cut, current_stored)
+}
+
+/// For the settings answer only: the history as the next send will find it,
+/// with one more message, the shortest there can be. That message is not
+/// stored: it has no id and takes no place in the log.
+pub fn history_with_expected_message(
+    db: &Database,
+    session_id: &str,
+    limit: Option<SummaryLimit>,
+    cut: Option<&small_window::TruncationContract>,
+) -> Result<History> {
+    let mut all = db.list_events_since(session_id, 0)?;
+    all.push(EventRecord {
+        id: String::new(),
+        session_id: session_id.to_string(),
+        seq: i64::MAX,
+        ts: String::new(),
+        actor_kind: "user".to_string(),
+        actor_id: String::new(),
+        event_type: "message".to_string(),
+        payload: serde_json::json!({ "text": "" }),
+        pinned: false,
+        compacted: false,
+        hash: String::new(),
+        prev_hash: String::new(),
+    });
+    history_of(all, limit, cut, true)
+}
+
+fn history_of(
+    all: Vec<EventRecord>,
+    limit: Option<SummaryLimit>,
+    cut: Option<&small_window::TruncationContract>,
+    current_stored: bool,
+) -> Result<History> {
     let active = active_events(&all);
     let none = HashMap::new();
     // A small window cuts every message but the user's current one. Before

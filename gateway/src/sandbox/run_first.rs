@@ -8,12 +8,15 @@
 
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The files of a run folder that say when and as what it was started. Both
 /// are written by TOOL alone; `boot` before the launcher is started.
 pub(crate) const BOOT: &str = "boot";
 pub(crate) const PROCESS: &str = "process";
+/// Which process namespace the numbers in `process` belong to; written with
+/// `boot`.
+pub(crate) const NAMESPACE: &str = "pidns";
 
 /// Longest the end of a run's first process is waited for.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -47,6 +50,50 @@ pub(crate) fn boot_id(proc: &Path) -> Option<String> {
     Some(id.trim().to_string()).filter(|id| !id.is_empty())
 }
 
+/// When the computer was started, to the second.
+fn computer_start(proc: &Path) -> Option<SystemTime> {
+    let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+    let seconds = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+/// What names the process namespace this gateway is in.
+pub(crate) fn pid_namespace(proc: &Path) -> Option<String> {
+    let at = proc.join("self/ns/pid");
+    let name = match std::fs::read_link(&at) {
+        Ok(to) => to.to_string_lossy().into_owned(),
+        // A test's `/proc` has a plain file.
+        Err(_) => std::fs::read_to_string(&at).ok()?,
+    };
+    Some(name.trim().to_string()).filter(|name| !name.is_empty())
+}
+
+/// What one look at the launcher's report gave.
+pub(crate) enum Next {
+    Data(Vec<u8>),
+    Nothing,
+    End,
+}
+
+/// The first process's number, from a report read piece by piece. Given up
+/// when `stop` says so, after `limit`, and at its end; only a whole report
+/// counts.
+pub(crate) fn collect_report(mut next: impl FnMut() -> Next, stop: &dyn Fn() -> bool, limit: Duration) -> Option<u32> {
+    let end = Instant::now() + limit;
+    let mut report = Vec::new();
+    while !report.contains(&b'}') {
+        if stop() || Instant::now() >= end || report.len() >= 4096 {
+            return None;
+        }
+        match next() {
+            Next::Data(part) => report.extend(part),
+            Next::Nothing => {}
+            Next::End => return None,
+        }
+    }
+    child_pid(&String::from_utf8_lossy(&report))
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Stat {
     pub(crate) state: char,
@@ -73,7 +120,7 @@ pub(crate) fn child_pid(report: &str) -> Option<u32> {
 
 /// Whether the launcher, going by its help text, can say what it started.
 pub(crate) fn reports_on_runs(help: &str) -> bool {
-    help.contains("--json-status-fd") && help.contains("--block-fd")
+    ["--json-status-fd", "--block-fd", "--sync-fd"].iter().all(|option| help.contains(option))
 }
 
 /// A handle on one process: its open `/proc` folder, which never comes to mean
@@ -135,7 +182,7 @@ impl First {
     }
 
     /// SIGKILL, through the handle.
-    fn kill(&self) -> Result<(), String> {
+    pub(crate) fn kill(&self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -166,11 +213,21 @@ pub(crate) fn end_earlier_run(folder: &Path) -> Result<(), String> {
     let proc = proc_root().ok_or("its processes cannot be looked at here")?;
     let now = boot_id(&proc).ok_or("the computer's start could not be read")?;
     if boot.trim().is_empty() {
-        return Err("when it was started could not be read".into());
+        // Which start it was made in is not said. A file written before this
+        // one has nothing going that belongs to it.
+        let written = std::fs::metadata(folder.join(BOOT)).and_then(|file| file.modified()).ok();
+        return match (written, computer_start(&proc)) {
+            (Some(written), Some(start)) if written < start => Ok(()),
+            _ => Err("when it was started could not be read".into()),
+        };
     }
     // The computer has restarted since.
     if boot.trim() != now {
         return Ok(());
+    }
+    let here = pid_namespace(&proc).ok_or("the process namespace could not be read")?;
+    if std::fs::read_to_string(folder.join(NAMESPACE)).ok().as_deref() != Some(here.as_str()) {
+        return Err("it was started in another process namespace, so it is kept until the computer has restarted".into());
     }
     let (pid, start) = std::fs::read_to_string(folder.join(PROCESS))
         .ok()
@@ -193,7 +250,8 @@ pub(crate) fn end_earlier_run(folder: &Path) -> Result<(), String> {
 }
 
 /// The two pipes of one start: what the launcher reports, and the byte it
-/// waits for before it goes on to the command.
+/// waits for before it goes on to the command. The launcher gets both ends of
+/// the second one, so that a gateway that ends first leaves it waiting.
 #[cfg(target_os = "linux")]
 pub(crate) struct Report {
     status: std::fs::File,
@@ -219,35 +277,49 @@ impl Report {
         Ok(Report { status: status.into(), status_in, hold, release: release.into() })
     }
 
-    /// The launcher's options for the two.
-    pub(crate) fn options(&self) -> [String; 4] {
-        let [status, hold] = self.inherited().map(|fd| fd.to_string());
-        ["--json-status-fd".into(), status, "--block-fd".into(), hold]
+    /// The launcher's options for them. `--sync-fd` is kept open by the
+    /// launcher's own processes and closed for the command.
+    pub(crate) fn options(&self) -> [String; 6] {
+        let [status, hold, release] = self.inherited().map(|fd| fd.to_string());
+        ["--json-status-fd".into(), status, "--block-fd".into(), hold, "--sync-fd".into(), release]
     }
 
-    /// The descriptors the launcher has to get.
-    pub(crate) fn inherited(&self) -> [i32; 2] {
+    /// The descriptors the launcher has to get. They are these files' for as
+    /// long as this is not dropped.
+    pub(crate) fn inherited(&self) -> [i32; 3] {
         use std::os::fd::AsRawFd;
-        [self.status_in.as_raw_fd(), self.hold.as_raw_fd()]
+        [self.status_in.as_raw_fd(), self.hold.as_raw_fd(), self.release.as_raw_fd()]
     }
 
     /// After the start: the first process's number, when reported, and what
     /// lets the launcher go on. The reading end stays open with `Release`, so
     /// the launcher can go on writing.
-    pub(crate) fn started(self) -> (Option<u32>, Release) {
+    pub(crate) fn started(self, stop: &dyn Fn() -> bool, limit: Duration) -> (Option<u32>, Release) {
         use std::io::Read;
+        use std::os::fd::AsRawFd;
         let Report { mut status, status_in, hold, release } = self;
         drop((status_in, hold));
-        let (mut report, mut part) = (Vec::new(), [0; 256]);
-        while !report.contains(&b'}') && report.len() < 4096 {
-            match status.read(&mut part) {
-                Ok(0) => break,
-                Ok(n) => report.extend_from_slice(&part[..n]),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break,
+        let fd = status.as_raw_fd();
+        let next = || {
+            let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one entry, which lives through the call.
+            match unsafe { libc::poll(&mut ready, 1, 50) } {
+                0 => Next::Nothing,
+                n if n < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted => Next::Nothing,
+                n if n < 0 => Next::End,
+                _ => {
+                    let mut part = [0; 256];
+                    match status.read(&mut part) {
+                        Ok(0) => Next::End,
+                        Ok(n) => Next::Data(part[..n].to_vec()),
+                        Err(e) if e.kind() == ErrorKind::Interrupted => Next::Nothing,
+                        Err(_) => Next::End,
+                    }
+                }
             }
-        }
-        (child_pid(&String::from_utf8_lossy(&report)), Release { status, release })
+        };
+        let pid = collect_report(next, stop, limit);
+        (pid, Release { status, release })
     }
 }
 
@@ -259,7 +331,8 @@ pub(crate) struct Release {
 
 #[cfg(target_os = "linux")]
 impl Release {
-    /// Lets the launcher go on. Gives what has to stay open until it is over.
+    /// Lets the launcher go on; dropped without this, it never does. Gives what
+    /// has to stay open until it is over.
     pub(crate) fn release(mut self) -> std::fs::File {
         use std::io::Write;
         // A launcher that has ended already has no reader left.

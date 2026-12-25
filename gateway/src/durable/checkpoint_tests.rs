@@ -60,7 +60,9 @@ fn init(dir: &Path) {
 
 fn commit_all(dir: &Path) {
     git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "c"]);
+    // No upkeep in the background from setting up: it would still be at work
+    // while a test reads and compares `.git`.
+    git(dir, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "c"]);
 }
 
 fn env() -> Env {

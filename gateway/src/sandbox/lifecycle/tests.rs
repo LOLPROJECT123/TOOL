@@ -1076,7 +1076,9 @@ fn git_ws(e: &Env) -> PathBuf {
     git(&ws, &["config", "user.name", "Test"]);
     std::fs::write(ws.join("base.txt"), "base\n").unwrap();
     git(&ws, &["add", "."]);
-    git(&ws, &["commit", "-q", "-m", "initial"]);
+    // No upkeep in the background from setting up: it would still be at work
+    // while a test writes under `.git` by hand.
+    git(&ws, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "initial"]);
     ws
 }
 
