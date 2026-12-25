@@ -14,7 +14,7 @@ use crate::messaging::{
     channel_wizard_options, handle_inbound_message, InboundTextRequest, MessagingState,
 };
 use crate::offline::OfflineState;
-use crate::packages::{builtin_tool_packages, run_security_audit};
+use crate::packages::run_security_audit;
 use crate::policy::{evaluate_high_stakes_policy, HighStakesCheckRequest};
 use crate::providers::{generate_completion, Declined, GenerationRequest, SecretVault};
 use crate::router::{decide_route, RouteRequest};
@@ -147,7 +147,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
-        .route("/autotune", get(get_autotune_plan))
         .route("/autotune/bench", post(run_autotune_bench))
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
@@ -227,12 +226,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/offline/preflight", post(offline_preflight))
         .route("/offline/outbox", get(offline_outbox_list).post(offline_outbox_enqueue))
         .route("/offline/reconnect", post(offline_reconnect))
-        // Phase 9: Tool Packages, Platform Matrix, Security Audit
-        .route("/packages", get(packages_list))
+        // Phase 9: Security Audit
         .route("/hardening/audit", get(hardening_audit))
         // Live Pricing Catalog (400+ models), Verifier-Gated Cascade & Harness Engine (Pi/OMP/DeepSeek/MiniMax/T3Code/Orca)
         .route("/pricing/catalog", get(get_pricing_catalog))
-        .route("/catalog/v2", get(get_catalog_v2))
         .route("/pricing/sync", post(sync_pricing_catalog))
         .route("/cascade/solve", post(cascade::cascade_solve))
         .route("/harness/engine", get(get_harness_engine_status))
@@ -287,9 +284,6 @@ pub fn build_router(state: AppState) -> Router {
         // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
         .route("/inference/route-model", post(route_local_model_handler))
-        .route("/inference/spec-pairs", get(list_spec_pairs_handler))
-        .route("/inference/spec-pairs/validate", post(validate_spec_pair_handler))
-        .route("/inference/spec-pairs/metrics", post(spec_pair_metrics_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -375,38 +369,6 @@ struct AutotuneBenchReq {
     endpoint: String,
     model_id: String,
     engine: String,
-}
-
-async fn get_autotune_plan(State(state): State<AppState>) -> impl IntoResponse {
-    let cached = state.discovery.read().unwrap().clone();
-    let report = if let Some(cached) = cached {
-        cached
-    } else {
-        let model_dir = state.config.data_dir.join("models");
-        let rep = discover_system(&model_dir, &state.vault.configured_providers()).await;
-        *state.discovery.write().unwrap() = Some(rep.clone());
-        rep
-    };
-
-    let primary_gpu = report.gpus.value.first();
-    let unified = report.memory.value.unified_memory
-        || primary_gpu.map(|g| g.unified).unwrap_or(false);
-    let hw = crate::detect::autotuner::HardwareFixture {
-        gpu_vendor: primary_gpu
-            .map(|g| g.vendor.to_ascii_lowercase())
-            .unwrap_or_else(|| "cpu_only".into()),
-        vram_gb: primary_gpu.map(|g| g.vram_total_gb).unwrap_or(0.0),
-        ram_gb: report.memory.value.total_gb,
-        has_nvme_ssd: !report.storage.value.disk_kind.contains("HDD"),
-        mem_bw_gbps: primary_gpu.map(|g| g.est_bandwidth_gbps).unwrap_or(60.0),
-        unified_memory: unified,
-    };
-
-    let plan = crate::detect::autotuner::autotune_for_hardware(&hw);
-    Json(serde_json::json!({
-        "hardware": hw,
-        "plan": plan,
-    }))
 }
 
 async fn run_autotune_bench(Json(req): Json<AutotuneBenchReq>) -> impl IntoResponse {
@@ -843,57 +805,6 @@ async fn truncate_small_window_handler(
         &profile.truncation,
     );
     Json(out)
-}
-
-#[derive(Debug, Deserialize)]
-struct ValidateSpecPairReq {
-    pair: crate::local_engines::spec_decoding::SpeculativeDrafterPair,
-    baseline_tokens: Option<Vec<u32>>,
-    speculative_tokens: Option<Vec<u32>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SpecMetricsReq {
-    drafted_tokens: usize,
-    accepted_tokens: usize,
-    wall_ms_baseline: f64,
-    wall_ms_spec: f64,
-}
-
-async fn spec_pair_metrics_handler(Json(req): Json<SpecMetricsReq>) -> impl IntoResponse {
-    let m = crate::local_engines::spec_decoding::compute_acceptance_metrics(
-        req.drafted_tokens,
-        req.accepted_tokens,
-        req.wall_ms_baseline,
-        req.wall_ms_spec,
-        false, // client-supplied timings are labeled "reported", never "measured"
-    );
-    Json(m)
-}
-
-async fn list_spec_pairs_handler() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "pairs": crate::local_engines::spec_decoding::curated_spec_pairs()
-    }))
-}
-
-async fn validate_spec_pair_handler(Json(req): Json<ValidateSpecPairReq>) -> impl IntoResponse {
-    if let Err(e) = crate::local_engines::spec_decoding::validate_drafter_pair(&req.pair) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
-        )
-            .into_response();
-    }
-    let greedy = match (req.baseline_tokens.as_deref(), req.speculative_tokens.as_deref()) {
-        (Some(b), Some(s)) => Some(crate::local_engines::spec_decoding::verify_greedy_equality(b, s)),
-        _ => None,
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "valid": true, "greedy_equality": greedy })),
-    )
-        .into_response()
 }
 
 /// The two routes that may load a model, without the gateway's allowlist in
@@ -2922,11 +2833,7 @@ async fn offline_reconnect(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-// ---------- Phase 9 Handlers: Tool Packages, Platform Matrix, Security Audit ----------
-
-async fn packages_list() -> impl IntoResponse {
-    Json(builtin_tool_packages())
-}
+// ---------- Phase 9 Handlers: Security Audit ----------
 
 async fn hardening_audit(State(state): State<AppState>) -> impl IntoResponse {
     Json(run_security_audit(
@@ -2944,44 +2851,6 @@ async fn hardening_audit(State(state): State<AppState>) -> impl IntoResponse {
 struct PricingQuery {
     q: Option<String>,
     limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogV2Query {
-    include_blocked: Option<bool>,
-    quant: Option<String>,
-    kv_type: Option<String>,
-    ctx: Option<usize>,
-}
-
-async fn get_catalog_v2(
-    State(state): State<AppState>,
-    Query(q): Query<CatalogV2Query>,
-) -> impl IntoResponse {
-    let report = state.discovery.read().unwrap().clone();
-    let usable_vram = report
-        .as_ref()
-        .map(|r| r.recommendations.usable_compute_gb)
-        .unwrap_or(16.0)
-        .max(4.0);
-    let mem_bw = report
-        .as_ref()
-        .map(|r| r.recommendations.est_memory_bandwidth_gbps)
-        .unwrap_or(200.0)
-        .max(50.0);
-    let entries = crate::catalog::query_catalog_v2(
-        q.include_blocked.unwrap_or(false),
-        usable_vram,
-        mem_bw,
-        q.quant.as_deref().unwrap_or("Q4_K_M"),
-        q.kv_type.as_deref().unwrap_or("q8_0"),
-        q.ctx.unwrap_or(8192),
-    );
-    Json(serde_json::json!({
-        "usable_vram_gb": usable_vram,
-        "est_memory_bandwidth_gbps": mem_bw,
-        "entries": entries,
-    }))
 }
 
 async fn get_pricing_catalog(
@@ -3257,51 +3126,6 @@ async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoRe
     let gem_route = crate::harness_engine::route_with_quota_reserve("gemini", gem_spent, gem_cap, "local_builtin");
 
     let mut status = serde_json::json!({
-            "optimizations": {
-                "omp_hashline_edits": true,
-                "omp_quota_reserve_10pct": true,
-                "omp_in_process_fast_search": true,
-                "omp_post_edit_diagnostics": true,
-                "pi_minimal_4_tool_core": true,
-                "pi_non_destructive_session_branching": true,
-                "deepseek_byte_stable_kv_prefix": true,
-                // #64: reasoning is split out and stored, but only replayed
-                // to Claude (exact provider/model/endpoint/privacy/system
-                // match). MiniMax/MiMo/DeepSeek reasoning is not replayed.
-                "minimax_mimo_interleaved_thinking": false,
-                "t3code_four_tier_permission_modes": true,
-                "t3code_lean_worker_profile": true,
-                "t3code_orca_isolated_git_worktrees": true,
-                "t3code_orca_external_cli_control_plane": true,
-                "nanocode_gatelog_durable_replay": true,
-                "nanocode_code_mode_batched_tools": true,
-                "herdr_event_driven_lifecycle_states": true,
-                "octomind_declarative_agent_manifests": true,
-                "octobrain_optimus_project_memory": true,
-                "pikit_synchronized_code_chat_rewind": true,
-                "pi_context_kit_zero_llm_pruning": true,
-                "omh_editable_model_fallback_chains": true,
-                "omh_evidence_aware_completion_gate": true,
-                "optimus_reversible_action_and_owner_tasks": true,
-                "swarms_aop_agent_as_mcp_tools": true,
-                "superbot_teammates_memory_routines_delegation": true,
-                "openbot_shared_channels_with_task_owner": true,
-                "openbot_crash_safe_fifo_queue": true,
-                "openbot_single_call_host_state": true,
-                "openbot_hot_reload_theme_palettes": true,
-                "openbot_secret_scrubbed_team_export": true,
-                "basalt_blackwell_local_engine": true,
-                "magnitude_universal_vram_ram_ssd_engine": true,
-                "mika_state_cycle_loop_guard": true,
-                "mika_task_to_skill_promotion": true,
-                "coder_provider_circuit_breaker": true,
-                "openuu_plain_language_link_check": true,
-                "paperclip_shared_usage_pool_monthly_caps": true,
-                "openagents_buzz_channel_mention_routing": true,
-                "paperclip_goal_ticket_board_cost_tracking": true,
-                "http2_persistent_connection_pool": true,
-                "verifier_gated_cascade": true
-            },
             "stable_prefix_sha256_short": prefix_hash,
             "core_tools": crate::harness_engine::tools_schema_for_role(true),
             "coordinator_tools": crate::harness_engine::tools_schema_for_role(false),
@@ -4803,7 +4627,6 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
                 "openrouter_spent_usd": or_spent,
                 "gemini_spent_usd": gem_spent
             },
-            "active_optimizations_count": 37,
             "ts": Utc::now().to_rfc3339()
         })),
     )

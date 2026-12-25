@@ -62,7 +62,7 @@ type Tab =
   | 'settings';
 
 const BUILTIN_MODELS = [
-  { provider: 'gemini', model_id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (320+ tok/s · BYOK)', residency: 'Third-party API' },
+  { provider: 'gemini', model_id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (BYOK)', residency: 'Third-party API' },
   { provider: 'gemini', model_id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (BYOK)', residency: 'Third-party API' },
   { provider: 'openrouter', model_id: 'openai/gpt-4.1', label: 'OpenRouter — GPT-4.1 (BYOK)', residency: 'Third-party API' },
   { provider: 'openrouter', model_id: 'openai/gpt-4.1-mini', label: 'OpenRouter — GPT-4.1 Mini (BYOK)', residency: 'Third-party API' },
@@ -102,6 +102,9 @@ async function readPin(sessionId: string): Promise<Key | null> {
   return (await res.json()).pin;
 }
 
+/** A key that is there, not one that was tried. */
+const keyBadge = (source: string) => (source === 'env_var' ? 'Key from environment' : 'Key saved');
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [tab, setTab] = useState<Tab>('chat');
@@ -123,8 +126,6 @@ export default function App() {
 
   const [discovery, setDiscovery] = useState<SystemDiscoveryReport | null>(null);
   const [scanning, setScanning] = useState(false);
-  const [activeProfile, setActiveProfile] = useState('Balanced');
-  const [profilePinned, setProfilePinned] = useState(false);
 
   const [keyProvider, setKeyProvider] = useState<string>('openrouter');
   const [apiKeyInput, setApiKeyInput] = useState('');
@@ -134,7 +135,8 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [usage, setUsage] = useState<UsageRecord[]>([]);
-  const [adapters, setAdapters] = useState<RuntimeAdapterInfo[]>([]);
+  // undefined while it is being read, null when it could not be.
+  const [adapters, setAdapters] = useState<RuntimeAdapterInfo[] | null>();
   const [warmPool, setWarmPool] = useState<WarmModelEntry[]>([]);
 
   // Composer controls
@@ -269,9 +271,8 @@ export default function App() {
       if (lock.enabled) setPrivacyClass('local_only');
     };
     try {
-      const [discRes, profRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
+      const [discRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
         fetch('/api/discovery'),
-        fetch('/api/settings/profile'),
         fetch('/api/sessions'),
         fetch('/api/runtime/adapters'),
         fetch('/api/warm-pool'),
@@ -337,11 +338,6 @@ export default function App() {
           }
         })();
       }
-      if (profRes.ok) {
-        const p = await profRes.json();
-        if (p?.setting?.profile) setActiveProfile(p.setting.profile);
-        setProfilePinned(Boolean(p?.pinned));
-      }
       if (sessRes.ok) {
         const list: SessionRecord[] = await sessRes.json();
         setSessions(list);
@@ -349,11 +345,12 @@ export default function App() {
           setActiveSessionId(list[0].id);
         }
       }
-      if (adaptRes.ok) setAdapters(await adaptRes.json());
+      setAdapters(adaptRes.ok ? await adaptRes.json() : null);
       if (warmRes.ok) setWarmPool(await warmRes.json());
       if (useRes.ok) setUsage(await useRes.json());
     } catch {
       // Gateway may still be booting
+      setAdapters((now) => now ?? null);
     }
   };
 
@@ -461,16 +458,6 @@ export default function App() {
     } finally {
       setScanning(false);
     }
-  };
-
-  const handleSelectProfile = async (profileName: string, pinned: boolean) => {
-    setActiveProfile(profileName);
-    setProfilePinned(pinned);
-    await fetch('/api/settings/profile', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ profile: profileName, pinned }),
-    });
   };
 
   const handleSaveKey = async () => {
@@ -1207,7 +1194,7 @@ export default function App() {
             ['terminal','>_','Terminal','Sandbox'],
             ['context','▥','Context','Chat'],
             ['benchmark','◈','Benchmark · Eval','Arena'],
-            ['packages','▤','Packages','Audit'],
+            ['packages','▤','Security audit',''],
           ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
             <button key={id} id={`nav-${id}`} className={`nav-btn ${tab===id?'active':''}`} onClick={() => { setTab(id); if (window.innerWidth<=840) setSidebarOpen(false); }}>
               <span className="nav-label"><span className="nav-icon" aria-hidden>{icon}</span>{label}</span><span className="mono">{pill}</span>
@@ -1279,7 +1266,7 @@ export default function App() {
               {tab === 'fleet' && 'Other devices'}
               {tab === 'agents' && 'Agents · SuperBot Teammates'}
               {tab === 'blackboard' && 'Blackboard & Offline'}
-              {tab === 'packages' && 'Packages & Audit'}
+              {tab === 'packages' && 'Security audit'}
               {tab === 'metrics' && 'Metrics, Usage & Pricing'}
               {tab === 'providers' && 'Providers & BYOK Vault'}
               {tab === 'settings' && 'Settings'}
@@ -1315,8 +1302,8 @@ export default function App() {
                 <>
                   <section className="summary-banner">
                     <div>
-                      <h2>First-Launch Auto-Configuration ({discovery.probe_duration_ms} ms)</h2>
-                      <p>{discovery.recommendations.summary_plain_language}</p>
+                      <h2>What TOOL found on this computer ({discovery.probe_duration_ms} ms)</h2>
+                      <p>{discovery.os.value.name} ({discovery.os.value.arch}), {discovery.memory.value.total_gb} GB of memory, graphics processors: {discovery.gpus.value.length}, local models: {discovery.local_models.length}.</p>
                     </div>
                     <button className="btn primary" onClick={() => setTab('chat')}>
                       Open Chat
@@ -1401,7 +1388,7 @@ export default function App() {
                     </div>
                     {discovery.gpus.value.length === 0 ? (
                       <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                        No discrete GPU detected in this environment — automatically configured for CPU inference ({discovery.recommendations.selected_backend}) with smaller Q4_K_M models and zero swap thrash.
+                        No graphics processor was detected.
                       </p>
                     ) : (
                       <table className="data-table">
@@ -1427,64 +1414,6 @@ export default function App() {
                         </tbody>
                       </table>
                     )}
-                  </div>
-
-                  <h3 style={{ margin: '0 0 12px', fontSize: 15 }}>Recommended Local Models (Deterministic Fit Math)</h3>
-                  <div className="grid-3">
-                    {discovery.recommendations.picks.map((pick) => (
-                      <div className="card" key={`${pick.label}-${pick.model_id}`}>
-                        <div className="card-header">
-                          <span className="badge local">{pick.label}</span>
-                          <span className="mono">{pick.license_spdx}</span>
-                        </div>
-                        <h4 style={{ margin: '4px 0 8px', fontSize: 15 }}>
-                          {pick.display_name} ({pick.quant})
-                        </h4>
-                        <div className="kv-list">
-                          <div className="kv-row">
-                            <span className="kv-key">Memory (Weights + KV)</span>
-                            <span className="kv-val">{pick.weights_gb} + {pick.kv_gb} GB</span>
-                          </div>
-                          <div className="kv-row">
-                            <span className="kv-key">Context / KV Type</span>
-                            <span className="kv-val">{Math.round(pick.context_tokens / 1024)}K · {pick.kv_cache_type}</span>
-                          </div>
-                          <div className="kv-row">
-                            <span className="kv-key">Placement / Est. Speed</span>
-                            <span className="kv-val">{pick.placement} · ~{pick.est_decode_tok_s} tok/s</span>
-                          </div>
-                        </div>
-                        <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 10, marginBottom: 0 }}>
-                          {pick.plain_language_why}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <h3 style={{ margin: '0 0 12px', fontSize: 15 }}>Performance Profiles (Pin Override Supported)</h3>
-                  <div className="grid-2">
-                    {discovery.recommendations.profiles.map((p) => {
-                      const isActive = activeProfile === p.name;
-                      return (
-                        <div className="card" key={p.name}>
-                          <div className="card-header">
-                            <h4 className="card-title">{p.name}</h4>
-                            <div className="control-group">
-                              <button
-                                className={`btn sm ${isActive ? 'primary' : ''}`}
-                                onClick={() => handleSelectProfile(p.name, true)}
-                              >
-                                {isActive && profilePinned ? 'Pinned' : isActive ? 'Active (Pin)' : 'Select & Pin'}
-                              </button>
-                            </div>
-                          </div>
-                          <p style={{ margin: '0 0 8px', fontSize: 13, color: 'var(--text-secondary)' }}>{p.description}</p>
-                          <div className="mono" style={{ color: 'var(--text-muted)' }}>
-                            Quant: {p.quant_preference} · KV: {p.kv_cache_type} · SSD wear cap: {p.wear_budget_gb_per_day} GB/day
-                          </div>
-                        </div>
-                      );
-                    })}
                   </div>
 
                   <div className="grid-2">
@@ -1537,18 +1466,18 @@ export default function App() {
 
                     <div className="card">
                       <div className="card-header">
-                        <h3 className="card-title">BYOK API Providers (All Wired)</h3>
+                        <h3 className="card-title">API providers (your own key)</h3>
                         <span className="badge api">Third-party API</span>
                       </div>
                       <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys are kept in your system&apos;s key store, or in memory only when it can&apos;t keep them, and are hard-blocked on Local Only sessions.
+                        Add a key for the providers you use. A saved key has not been tested. Azure AI Foundry and Databricks need your own address, which cannot be set here yet. A key for a custom server is used in Eval Arena. Keys are kept in your system&apos;s key store, or in memory only when it can&apos;t keep them, and are hard-blocked on Local Only sessions.
                       </p>
                       <div className="kv-list" style={{ marginBottom: 10 }}>
                         {discovery.api_providers.map((ap) => (
                           <div className="kv-row" key={ap.provider}>
                             <span>{ap.display_name}</span>
                             <span className={`badge ${ap.configured ? 'local' : ''}`}>
-                              {ap.configured ? `Ready (${ap.auth_source})` : 'Not configured'}
+                              {ap.configured ? keyBadge(ap.auth_source) : 'Not configured'}
                             </span>
                           </div>
                         ))}
@@ -1562,7 +1491,7 @@ export default function App() {
                           onChange={(e) => setKeyProvider(e.target.value)}
                         >
                           <option value="gemini">Google Gemini</option>
-                          <option value="openrouter">OpenRouter (470+ Models)</option>
+                          <option value="openrouter">OpenRouter</option>
                           <option value="claude">Anthropic Claude</option>
                           <option value="openai">OpenAI</option>
                           <option value="deepseek">DeepSeek</option>
@@ -1921,21 +1850,13 @@ export default function App() {
               <div className="grid-2">
                 <div className="card">
                   <div className="card-header">
-                    <h3 className="card-title">Pluggable Agent Runtime Adapters (All 3)</h3>
-                    <span className="badge local">Unified Event Log</span>
+                    <h3 className="card-title">Agent runtime</h3>
                   </div>
-                  {adapters.map((a) => (
-                    <div key={a.id} style={{ padding: '10px 0', borderBottom: '1px solid var(--border)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <strong style={{ fontSize: 14 }}>{a.name}</strong>
-                        <span className={`badge ${a.status === 'active_default' ? 'local' : ''}`}>
-                          {a.status} · {a.license}
-                        </span>
-                      </div>
-                      <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                        {a.description}
-                      </p>
-                    </div>
+                  {adapters === null && <p style={{ margin: 0, fontSize: 13 }}>Could not be loaded.</p>}
+                  {adapters?.filter((a) => a.status === 'active_default').map((a) => (
+                    <p key={a.id} style={{ margin: 0, fontSize: 13 }}>
+                      {a.name} · {a.license}
+                    </p>
                   ))}
                 </div>
 
@@ -2031,11 +1952,7 @@ export default function App() {
               <p>Local models are free and stay on your devices. Paid providers are optional, use your own key, and are blocked in Local Only mode. Keys go to the gateway vault — never stored as plaintext in the browser.</p>
             </div><span className={`badge ${privacyClass==='local_only'?'local':'api'}`}>{privacyClass==='local_only'?'Local Only ON':'API allowed (BYOK)'}</span></section>
             <div className="grid-2">
-              <div className="card"><div className="card-header"><h3 className="card-title">Universal local inference routing</h3><span className="badge local">$0 local</span></div>
-                <div className="kv-list">
-                  {[['Basalt — Blackwell NVFP4/STQ','127.0.0.1:8080/v1'],['Magnitude — VRAM + RAM + NVMe GGUF','127.0.0.1:11435/v1'],['Ollama / llama.cpp / LM Studio','auto-probed'],['vLLM / MLX','auto-probed']].map(([a,b])=>(
-                    <div className="kv-row" key={a}><span>{a}</span><span className="kv-val">{b}</span></div>))}
-                </div>
+              <div className="card"><div className="card-header"><h3 className="card-title">Local models</h3></div>
                 <p className="muted-sm">Auto-detected on this machine: {discovery ? `${discovery.local_models.length} local model(s), ${discovery.runtimes.filter(r=>r.status==='running').length} runtime(s) running` : 'scanning…'}</p>
                 <button className="btn sm" onClick={()=>setTab('discovery')}>Open Hardware &amp; Models</button>
               </div>
@@ -2043,7 +1960,7 @@ export default function App() {
                 <div className="chip-wrap">{['Gemini','Claude','OpenAI','OpenRouter','DeepSeek','MiniMax','Xiaomi MiMo','Qwen','AWS Bedrock','Azure Foundry','Databricks','OpenCode','Custom OpenAI-compatible'].map(n=><span className="chip" key={n}>{n}</span>)}</div>
                 <div className="kv-list" style={{marginTop:12}}>
                   {(discovery?.api_providers ?? []).map(ap=>(
-                    <div className="kv-row" key={ap.provider}><span>{ap.display_name}</span><span className={`badge ${ap.configured?'local':''}`}>{ap.configured?`Ready (${ap.auth_source})`:'Not configured'}</span></div>))}
+                    <div className="kv-row" key={ap.provider}><span>{ap.display_name}</span><span className={`badge ${ap.configured?'local':''}`}>{ap.configured?keyBadge(ap.auth_source):'Not configured'}</span></div>))}
                 </div>
                 <div className="input-row">
                   <select className="select-pill" aria-label="Choose API provider" value={keyProvider} onChange={(e)=>setKeyProvider(e.target.value)}>
@@ -2054,9 +1971,6 @@ export default function App() {
                 </div>
                 {keyStatus && <p className="muted-sm">{keyStatus}</p>}
               </div>
-            </div>
-            <div className="card"><div className="card-header"><button className="btn sm" onClick={()=>setTab('metrics')}>See metrics &amp; pricing</button></div>
-              <p className="muted-sm">Live status and pricing come from the gateway Metrics tab.</p>
             </div>
           </div></div>
         )}
@@ -2071,14 +1985,13 @@ export default function App() {
               <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
               <div className="kv-row"><span>Explanation depth</span><select className="select-pill" value={explanationLevel} onChange={(e)=>setExplanationLevel(e.target.value as typeof explanationLevel)}><option>Simple</option><option>Standard</option><option>Technical</option><option>Expert</option></select></div>
               <div className="kv-row"><span>Efficiency mode</span><select className="select-pill" value={efficiencyMode} onChange={(e)=>setEfficiencyMode(e.target.value as typeof efficiencyMode)}><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Max</option></select></div>
-              <div className="kv-row"><span>Performance profile</span><span className="kv-val">{activeProfile}{profilePinned?' (pinned)':''}</span></div>
               <div className="kv-row"><span>Model</span><span className="kv-val">{selectedModel?.label}</span></div>
               <div className="kv-row"><span>Cost rule</span><span className="kv-val">Free · internet + electricity + optional paid models</span></div>
             </div>
             <div className="control-group" style={{marginTop:14}}>
               <button className="btn sm" onClick={handleRescan} disabled={scanning}>{scanning?'Probing…':'Rescan hardware & models'}</button>
               <button className="btn sm" onClick={()=>setTab('providers')}>Providers & BYOK Vault</button>
-              <button className="btn sm" onClick={()=>setTab('packages')}>Packages & audit</button>
+              <button className="btn sm" onClick={()=>setTab('packages')}>Security audit</button>
             </div></div>
           </div></div>
         )}

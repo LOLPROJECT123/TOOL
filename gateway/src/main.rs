@@ -6,7 +6,6 @@ mod balances;
 mod benchmark;
 mod blackboard;
 mod btw;
-mod catalog;
 mod chat_branch;
 mod chat_queue;
 mod commands;

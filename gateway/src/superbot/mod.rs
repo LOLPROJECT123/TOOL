@@ -16,6 +16,11 @@ pub const AVATAR_COLORS: &[&str] = &[
     "#00acc1", "#f39c12", "#2ecc71", "#ec407a", "#5c6bc0", "#455a64",
 ];
 
+/// The model built into the gateway: it runs on this computer and costs
+/// nothing. A bot gets it unless a request names another one.
+const BUILTIN_PROVIDER: &str = "local_builtin";
+const BUILTIN_MODEL: &str = "qwen3-4b-local";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotProfile {
     pub id: String,
@@ -168,8 +173,8 @@ impl SuperBotStore {
                 avatar_shape: "orb".into(),
                 avatar_color: "#1a73e8".into(),
                 harness_adapter: "native_gateway".into(),
-                provider: "gemini".into(),
-                model: "gemini-3.5-flash-lite".into(),
+                provider: BUILTIN_PROVIDER.into(),
+                model: BUILTIN_MODEL.into(),
                 status: "idle".into(),
                 is_main: true,
                 screen_enabled: true,
@@ -182,8 +187,8 @@ impl SuperBotStore {
                 avatar_shape: "cube".into(),
                 avatar_color: "#10a37f".into(),
                 harness_adapter: "codex_cli".into(),
-                provider: "openrouter".into(),
-                model: "openai/gpt-4.1".into(),
+                provider: BUILTIN_PROVIDER.into(),
+                model: BUILTIN_MODEL.into(),
                 status: "idle".into(),
                 is_main: false,
                 screen_enabled: true,
@@ -196,8 +201,8 @@ impl SuperBotStore {
                 avatar_shape: "owl".into(),
                 avatar_color: "#8e44ad".into(),
                 harness_adapter: "pi_agent".into(),
-                provider: "gemini".into(),
-                model: "gemini-3.5-flash-lite".into(),
+                provider: BUILTIN_PROVIDER.into(),
+                model: BUILTIN_MODEL.into(),
                 status: "idle".into(),
                 is_main: false,
                 screen_enabled: true,
@@ -210,8 +215,8 @@ impl SuperBotStore {
                 avatar_shape: "cloud".into(),
                 avatar_color: "#e67e22".into(),
                 harness_adapter: "hermes_agent".into(),
-                provider: "openrouter".into(),
-                model: "anthropic/claude-sonnet-5".into(),
+                provider: BUILTIN_PROVIDER.into(),
+                model: BUILTIN_MODEL.into(),
                 status: "idle".into(),
                 is_main: false,
                 screen_enabled: false,
@@ -230,7 +235,7 @@ impl SuperBotStore {
             "SuperBot",
             "Hi! I'm **SuperBot**, your main coordinator. Message me like a teammate—I can handle tasks directly or hand work off to **Developer**, **Researcher**, or **Inbox** on your shared workspace. Click my name above anytime to inspect my memory, routines, model, or live screen.",
             None,
-            Some("gemini-3.5-flash-lite"),
+            Some(BUILTIN_MODEL),
             Some(0.0),
         )?;
         self.add_memory("superbot", "Always present results in clear, easy-to-understand plain English like Gemini.")?;
@@ -282,6 +287,15 @@ impl SuperBotStore {
         if clean_name.is_empty() {
             return Err(anyhow!("Bot name cannot be empty"));
         }
+        // Without a model the bot gets the built-in one, whatever provider is
+        // named. A model is never given a provider the request did not name.
+        // A blank value names nothing.
+        let named = |value: &&str| !value.trim().is_empty();
+        let (provider, model) = match (provider.filter(named), model.filter(named)) {
+            (_, None) => (BUILTIN_PROVIDER, BUILTIN_MODEL),
+            (Some(provider), Some(model)) => (provider, model),
+            (None, Some(_)) => return Err(anyhow!("Name the provider of the model too")),
+        };
         let slug: String = clean_name
             .to_lowercase()
             .chars()
@@ -295,8 +309,8 @@ impl SuperBotStore {
             avatar_shape: avatar_shape.unwrap_or("waddle").to_string(),
             avatar_color: avatar_color.unwrap_or("#1a73e8").to_string(),
             harness_adapter: harness_adapter.unwrap_or("native_gateway").to_string(),
-            provider: provider.unwrap_or("gemini").to_string(),
-            model: model.unwrap_or("gemini-3.5-flash-lite").to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
             status: "idle".to_string(),
             is_main: false,
             screen_enabled: screen_enabled.unwrap_or(true),
@@ -915,6 +929,83 @@ mod tests {
         assert_eq!(store.list_routines(&custom.id).unwrap().len(), 0);
 
         let _ = std::fs::remove_file(&db_file);
+    }
+
+    fn pair(bot: &BotProfile) -> (&str, &str) {
+        (&bot.provider, &bot.model)
+    }
+
+    fn make(store: &SuperBotStore, provider: Option<&str>, model: Option<&str>) -> Result<BotProfile> {
+        store.create_bot("Helper", "Helps", None, None, None, provider, model, None)
+    }
+
+    #[test]
+    fn a_new_bot_without_a_model_gets_the_built_in_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SuperBotStore::open(&dir.path().join("bots.db")).unwrap();
+        for provider in [None, Some("openrouter")] {
+            let made = make(&store, provider, None).unwrap();
+            assert_eq!(pair(&made), ("local_builtin", "qwen3-4b-local"));
+            let stored = store.get_bot(&made.id).unwrap().unwrap();
+            assert_eq!(pair(&stored), ("local_builtin", "qwen3-4b-local"));
+        }
+    }
+
+    #[test]
+    fn a_blank_provider_or_model_names_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SuperBotStore::open(&dir.path().join("bots.db")).unwrap();
+        for (provider, model) in [(Some(""), Some(" ")), (Some("openrouter"), Some("")), (Some("  "), None)] {
+            let made = make(&store, provider, model).unwrap();
+            assert_eq!(pair(&made), ("local_builtin", "qwen3-4b-local"), "{provider:?} {model:?}");
+        }
+        assert!(make(&store, Some(" "), Some("openai/gpt-4.1")).is_err());
+    }
+
+    #[test]
+    fn a_new_bot_keeps_the_model_the_request_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SuperBotStore::open(&dir.path().join("bots.db")).unwrap();
+        let made = make(&store, Some("openrouter"), Some("openai/gpt-4.1")).unwrap();
+        assert_eq!(pair(&store.get_bot(&made.id).unwrap().unwrap()), ("openrouter", "openai/gpt-4.1"));
+        let before = store.list_bots().unwrap().len();
+        assert!(make(&store, None, Some("openai/gpt-4.1")).is_err());
+        assert_eq!(store.list_bots().unwrap().len(), before);
+    }
+
+    #[test]
+    fn the_first_bots_of_a_fresh_install_use_the_built_in_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SuperBotStore::open(&dir.path().join("bots.db")).unwrap();
+        let bots = store.list_bots().unwrap();
+        assert_eq!(bots.len(), 4);
+        for bot in &bots {
+            assert_eq!(pair(bot), ("local_builtin", "qwen3-4b-local"), "{}", bot.id);
+        }
+        let greeting = &store.list_messages("superbot").unwrap()[0];
+        assert_eq!(greeting.model_used.as_deref(), Some("qwen3-4b-local"));
+    }
+
+    #[test]
+    fn opening_again_leaves_stored_models_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bots.db");
+        let paid = [
+            ("superbot", "gemini", "gemini-3.5-flash-lite"),
+            ("developer", "openrouter", "openai/gpt-4.1"),
+            ("researcher", "gemini", "gemini-3.5-flash-lite"),
+            ("inbox", "openrouter", "anthropic/claude-sonnet-5"),
+        ];
+        let store = SuperBotStore::open(&path).unwrap();
+        for (id, provider, model) in paid {
+            store.update_bot_config(id, Some(provider), Some(model), None, None, None).unwrap();
+        }
+        drop(store);
+        let store = SuperBotStore::open(&path).unwrap();
+        assert_eq!(store.list_bots().unwrap().len(), paid.len());
+        for (id, provider, model) in paid {
+            assert_eq!(pair(&store.get_bot(id).unwrap().unwrap()), (provider, model), "{id}");
+        }
     }
 
     #[test]
