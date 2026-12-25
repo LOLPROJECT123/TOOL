@@ -16,6 +16,9 @@ export function stoppedNote(paid: boolean): string {
     : 'Stopped. TOOL ended the request. The local model may need a moment to stop.';
 }
 
+/** A team run whose answer was lost or could not be read. */
+export const TEAM_LOST = 'The connection was lost. The team run may still be going, and paid calls may be billed.';
+
 /** For a notice that already speaks of the bill. */
 export const STILL_RUNNING = 'It may still be running.';
 
@@ -29,6 +32,8 @@ const COUNTED = 'What was already used stays counted.';
 export const BOT_STOPPED = `Stopped. Your message was sent; this bot did not reply. ${COUNTED}`;
 export const HANDOFF_STOPPED = `Stopped. The task was handed off; the bot did not reply. ${COUNTED}`;
 export const CHANNEL_STOPPED = `Stopped. Your message was posted. Replies already shown stay; no other bot will reply. ${COUNTED}`;
+
+export const TEAM_STOPPED = `Stopped. No result was kept. Calls already made stay counted.`;
 
 /** The reply of a request that was stopped. */
 export const isStoppedReply = (status: number, data: unknown): boolean =>

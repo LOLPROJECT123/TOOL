@@ -194,7 +194,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
         .route("/router/decisions", get(list_router_decisions))
-        .route("/teams/run", post(teams_run))
+        .route("/teams/run", post(teams_run).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/teams/runs", get(list_teams_runs))
         // Phase 3: Tool sandbox, exec approvals, audit log, egress verification, high-stakes policy
         .route("/sandbox/exec", post(sandbox_exec))

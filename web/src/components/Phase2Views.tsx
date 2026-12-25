@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
 
 interface RouteDecision {
   id: string;
@@ -121,6 +122,12 @@ export function TeamsAndRouterView() {
   const [teamResult, setTeamResult] = useState<TeamResult | null>(null);
   const [teamError, setTeamError] = useState<string | null>(null);
   const [runningTeam, setRunningTeam] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  // What a Stop did, or why it could not be confirmed.
+  const [stopNote, setStopNote] = useState<{ text: string; failed?: boolean } | null>(null);
+  // The team run a Stop would end.
+  const running = useRef<Run | null>(null);
+  const taskRef = useRef<HTMLInputElement>(null);
 
   const runRouter = async (overridePrompt?: string) => {
     setRouting(true);
@@ -167,13 +174,40 @@ export function TeamsAndRouterView() {
     ]);
   };
 
+  const release = () => {
+    running.current = null;
+    setRunningTeam(false);
+    setStopping(false);
+  };
+
+  const stop = async () => {
+    const run = running.current;
+    if (!run) return;
+    setStopNote(null);
+    taskRef.current?.focus();
+    const result = await run.stop(() => setStopping(true));
+    if (result === null || running.current !== run) return;
+    if (result === 'stopped') {
+      release();
+      setStopNote({ text: TEAM_STOPPED });
+      return;
+    }
+    setStopping(false);
+    if (result === 'failed') setStopNote({ text: BOT_STOP_FAILED, failed: true });
+  };
+
   const runTeam = async () => {
+    const run = new Run();
+    running.current = run;
     setRunningTeam(true);
     setTeamError(null);
+    // An earlier result is not shown as if it were this run's.
+    setTeamResult(null);
+    setStopNote(null);
     try {
       const res = await fetch('/api/teams/run', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...run.headers() },
         body: JSON.stringify({
           task: teamTask,
           strategy: teamStrategy,
@@ -185,14 +219,27 @@ export function TeamsAndRouterView() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) {
+      // Already stopped: nothing that comes now is shown.
+      if (run.over) return;
+      if (isStoppedReply(res.status, data)) {
+        setStopNote({ text: TEAM_STOPPED });
+      } else if (!data || (res.ok && !data.admission)) {
+        // An answer with nothing in it says no more than a lost one.
+        setTeamError(TEAM_LOST);
+      } else if (!res.ok) {
         setTeamError(data.error || 'Team run blocked');
-        setTeamResult(null);
       } else {
         setTeamResult(data);
       }
+    } catch {
+      if (!run.over) setTeamError(TEAM_LOST);
     } finally {
-      setRunningTeam(false);
+      run.finish();
+      if (running.current === run) {
+        release();
+        // The run is over: "could not confirm the stop" is no longer the news.
+        setStopNote((note) => (note?.failed ? null : note));
+      }
     }
   };
 
@@ -305,6 +352,7 @@ export function TeamsAndRouterView() {
 
           <div className="input-row" style={{ marginBottom: 10 }}>
             <input
+              ref={taskRef}
               id="team-task-input"
               className="text-input"
               value={teamTask}
@@ -318,9 +366,31 @@ export function TeamsAndRouterView() {
               onChange={(e) => setSteering(e.target.value)}
               placeholder="Optional human steer/constraint…"
             />
-            <button id="run-team-btn" className="btn primary" onClick={runTeam} disabled={runningTeam}>
-              {runningTeam ? 'Running Team…' : 'Run Team Project'}
-            </button>
+            {runningTeam ? (
+              <button
+                key="stop"
+                type="button"
+                className="btn"
+                disabled={stopping}
+                style={{ minHeight: 44, minWidth: 44 }}
+                // The second click of a double click on Run lands here.
+                onClick={(e) => {
+                  if (e.detail < 2) void stop();
+                }}
+              >
+                {stopping ? 'Stopping…' : 'Stop'}
+              </button>
+            ) : (
+              <button key="run" id="run-team-btn" className="btn primary" onClick={runTeam}>
+                Run Team Project
+              </button>
+            )}
+          </div>
+          <div role="status" aria-live="polite" style={{ marginBottom: 10, overflowWrap: 'anywhere' }}>
+            {runningTeam && (stopping ? 'Stopping…' : 'Running Team…')}
+            {stopNote && (
+              <span style={stopNote.failed ? { color: 'var(--danger-text)' } : undefined}> {stopNote.text}</span>
+            )}
           </div>
 
           <table className="data-table" style={{ marginBottom: 14 }}>
@@ -362,7 +432,7 @@ export function TeamsAndRouterView() {
           </table>
 
           {teamError && (
-            <div className="badge warn" style={{ marginBottom: 12 }}>
+            <div className="badge warn" role="alert" style={{ marginBottom: 12, whiteSpace: 'normal' }}>
               {teamError}
             </div>
           )}
