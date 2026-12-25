@@ -178,6 +178,12 @@ pub const TYPES: &[FailureType] = &[
         "An approval used a second time.",
     ),
     refusal(
+        "gate_file",
+        "File changed or not read",
+        "Audit outcome blocked_not_read or blocked_file_changed.",
+        "An agent wrote over a file that changed after it was read.",
+    ),
+    refusal(
         "gate_workspace_state",
         "Workspace state check",
         "Audit outcome blocked_workspace_state.",
@@ -283,6 +289,7 @@ pub fn audit_type(tool: &str, outcome: &str) -> Option<&'static str> {
         | "blocked_approval_mismatch"
         | "blocked_invalid_approval"
         | "blocked_journal_conflict" => "gate_approval",
+        "blocked_not_read" | "blocked_file_changed" => "gate_file",
         "blocked_workspace_state" => "gate_workspace_state",
         "blocked_model_integrity" => "gate_model_integrity",
         "blocked_lora_adapter" => "gate_adapter",
