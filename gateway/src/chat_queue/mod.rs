@@ -396,18 +396,25 @@ fn refuse(db: &Database, session_id: &str, item: &Item, why: &str) {
 
 /// Wait for the run of a sent message and record how it ended.
 async fn watch(state: &AppState, session_id: &str, item: &Item, epoch: &str) {
-    let failed = loop {
+    let (failed, kept) = loop {
         match state.agents.runs.snapshot(session_id) {
             Some(r) if r.epoch == epoch && r.state == RunState::Working => tokio::time::sleep(POLL).await,
-            Some(r) if r.epoch == epoch && r.state == RunState::Failed => break Some(r.error.unwrap_or_default()),
-            _ => break None,
+            Some(r) if r.epoch == epoch && r.state == RunState::Failed => {
+                break (Some(r.error.unwrap_or_default()), r.kept_partial)
+            }
+            _ => break (None, false),
         }
     };
     let _gate = lock(state, session_id).await;
     match failed {
-        Some(why) => refuse(&state.db, session_id, item, &why),
-        None => {
+        Some(why) if !kept => refuse(&state.db, session_id, item, &why),
+        // With part of the reply saved, the message counts as sent, so that
+        // Continue does not send it again. The queue pauses, as after Stop.
+        failed => {
             let _ = store::mark_sent(&state.db, &item.id);
+            if failed.is_some() {
+                let _ = pause(&state.db, session_id, REPLY_FAILED);
+            }
             let _ = tidy(&state.db, session_id);
             audit(&state.db, session_id, "sent");
         }

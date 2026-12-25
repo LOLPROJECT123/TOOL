@@ -54,19 +54,16 @@ pub struct LoadConfig {
     /// How often the engine is asked again before the answer is taken.
     pub confirm_tries: u32,
     pub confirm_pause: Duration,
-    /// A request open longer than this may only be a leftover record.
-    pub stale_after: Duration,
 }
 
 impl Default for LoadConfig {
     fn default() -> Self {
         LoadConfig {
-            load_limit: Duration::from_secs(300),
+            load_limit: crate::providers::net::waits().model_load,
             request_limit: Duration::from_secs(10),
             cooldown: Duration::from_secs(60),
             confirm_tries: 10,
             confirm_pause: Duration::from_millis(300),
-            stale_after: Duration::from_secs(1800),
         }
     }
 }
@@ -278,6 +275,13 @@ impl Loads {
         }
     }
 
+    /// A gateway that has been running since `since`.
+    #[cfg(test)]
+    pub(crate) fn running_since(mut self, since: DateTime<Utc>) -> Loads {
+        self.since = since;
+        self
+    }
+
     fn slot(&self, engine: &'static str, model: &str, action: &'static str) -> Result<Slot, Response> {
         let mut inner = lock(&self.inner);
         if inner.busy.contains_key(engine) {
@@ -298,8 +302,8 @@ impl Loads {
     /// Is a local model with this name answering a request TOOL sent? Chats
     /// and other calls through the spend gate hold a reservation until the
     /// reply ends, fails or is stopped. A reservation can be left behind by a
-    /// gateway that ended, so an old one only may be answering. Benchmarks and
-    /// other programs' requests are not seen.
+    /// gateway that ended, so one from before this run only may be answering.
+    /// Benchmarks and other programs' requests are not seen.
     fn in_use(&self, db: &Database, model: &str) -> InUse {
         let rows: anyhow::Result<Vec<(String, String, String)>> = db.with_conn(|c| {
             let mut q = c.prepare("SELECT provider, model_id, created_at FROM spend_ledger WHERE status = 'reserved'")?;
@@ -307,10 +311,8 @@ impl Loads {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         });
         let Ok(rows) = rows else { return InUse::Maybe };
-        let fresh = |at: &str| {
-            DateTime::parse_from_rfc3339(at)
-                .is_ok_and(|at| at >= self.since && (Utc::now() - at.with_timezone(&Utc)).to_std().map_or(true, |age| age < self.config.stale_after))
-        };
+        // However long ago: a reply that keeps arriving has no total limit.
+        let fresh = |at: &str| DateTime::parse_from_rfc3339(at).is_ok_and(|at| at >= self.since);
         rows.iter()
             .filter(|(provider, id, _)| (crate::providers::is_local_engine(provider) || provider == "openai_compat") && same_model(id, model))
             .map(|(_, _, at)| if fresh(at) { InUse::Yes } else { InUse::Maybe })

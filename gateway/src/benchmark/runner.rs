@@ -286,7 +286,7 @@ impl Job {
             .map_err(|e| CallFail::Stop(Stop::new("stopped_spend", e.to_string())))?;
         let mut cancel = self.cancel.clone();
         let result = tokio::select! {
-            r = generate_completion(&req, &permit, &self.vault, true, 0.0) => Some(r),
+            r = crate::providers::net::with_stop(generate_completion(&req, &permit, &self.vault, true, 0.0)) => Some(r),
             _ = async { let _ = cancel.wait_for(|c| *c).await; } => None,
         };
         let mut resp = match result {
