@@ -1,7 +1,4 @@
-use crate::agents::{
-    handle_screen_takeover, run_automation_playbook, AgentState, PlaybookRunRequest,
-    ScreenActionReq,
-};
+use crate::agents::AgentState;
 use crate::agents::sessions::{
     is_terminal_event, session_status, Attachment, CancelOutcome, Cursor, Frame, RunHub,
     RunSnapshot, RunState,
@@ -218,10 +215,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/policy/high-stakes/check", post(high_stakes_check))
         // Other computers: none can be linked yet, owner only.
         .nest("/fleet", crate::fleet::routes())
-        // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
-        .route("/agents/overview", get(agents_overview))
-        .route("/agents/playbooks/run", post(agents_run_playbook))
-        .route("/agents/screen", post(agents_screen))
         // Phase 6: Messaging Mode 2 & Group Chats
         .route("/messaging/channels", get(messaging_channels))
         .route("/messaging/inbound", post(messaging_inbound))
@@ -2828,31 +2821,6 @@ async fn high_stakes_check(Json(req): Json<HighStakesCheckRequest>) -> impl Into
     };
     (status, Json(res)).into_response()
 }
-
-// ---------- Phase 5 Handlers: Agents, Playbooks, Screen Takeover ----------
-
-async fn agents_overview(State(state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "roster": state.agents.roster.read().unwrap().clone(),
-        "inbox": state.agents.inbox.read().unwrap().clone()
-    }))
-}
-
-async fn agents_run_playbook(
-    State(state): State<AppState>,
-    Json(req): Json<PlaybookRunRequest>,
-) -> impl IntoResponse {
-    match run_automation_playbook(&state.db, &state.agents, &req) {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
-async fn agents_screen(Json(req): Json<ScreenActionReq>) -> impl IntoResponse {
-    Json(handle_screen_takeover(&req))
-}
-
-// ---------- Phase 6 Handlers: Messaging Mode 2 & Group Chats ----------
 
 async fn messaging_channels() -> impl IntoResponse {
     Json(channel_wizard_options())
@@ -5470,29 +5438,62 @@ mod security_tests {
 
     // ---------- Issue #13: approval code hardening ----------
 
-    /// Playbook runs must not hand the approval code to the caller, neither in
-    /// the run result nor in the agents inbox; the owner's approvals inbox
-    /// still has it, and the decide route's reply does not echo it.
+    /// The playbook, screen and agents overview addresses are gone. The outer
+    /// fallback stands in for the static file service, so a POST that fell
+    /// through to it would answer 405.
     #[tokio::test]
-    async fn playbook_code_only_in_owner_inbox_over_http() {
+    async fn removed_agents_addresses_answer_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path())).fallback(|| async { StatusCode::METHOD_NOT_ALLOWED });
+        for uri in ["/api/agents/overview", "/api/agents/playbooks/run", "/api/agents/screen"] {
+            for method in ["GET", "POST"] {
+                let (st, _) = send(&app, authed_json(method, uri, serde_json::json!({}))).await;
+                assert_eq!(st, StatusCode::NOT_FOUND, "{method} {uri}");
+            }
+        }
+    }
+
+    /// The one who asks must not learn the approval code: not from the answer
+    /// that asks for approval, not from asking again, and not from the reply to
+    /// the decision. Only the owner's approvals inbox carries it.
+    #[tokio::test]
+    async fn approval_code_only_in_owner_inbox_over_http() {
         let dir = tempfile::tempdir().unwrap();
         let app = build_router(test_state(dir.path()));
-        let (st, run) = send(
-            &app,
-            authed_json(
-                "POST",
-                "/api/agents/playbooks/run",
-                serde_json::json!({ "playbook_id": "job_apply", "target": "Rust role" }),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{}", run);
+        let exec = serde_json::json!({
+            "session_id": "s1",
+            "actor": "owner",
+            "tool_name": "shell_exec",
+            "command": "mkdir newdir",
+            "source_trust": "user",
+            "sandbox_mode": "workspace_write",
+            "approval_policy": "untrusted",
+        });
+        let (st, asked) = send(&app, authed_json("POST", "/api/sandbox/exec", exec.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{}", asked);
+        assert_eq!(asked["status"], "approval_required", "{}", asked);
+        let id = asked["approval"]["id"].as_str().expect("approval id").to_string();
+
         let (_, owner) = send(&app, authed_json("GET", "/api/approvals", serde_json::Value::Null)).await;
+        assert_eq!(owner[0]["id"], id.as_str());
         let code = owner[0]["code"].as_str().expect("owner inbox has code").to_string();
         assert_eq!(code.len(), crate::db::APPROVAL_CODE_LEN);
-        assert!(!run.to_string().contains(&code), "run result leaks code: {}", run);
-        let (_, overview) = send(&app, authed_json("GET", "/api/agents/overview", serde_json::Value::Null)).await;
-        assert!(!overview.to_string().contains(&code), "agents inbox leaks code: {}", overview);
+        assert!(!asked.to_string().contains(&code), "the answer leaks the code: {}", asked);
+
+        // Asking again with the public id, before the owner decided.
+        let mut again = exec;
+        again["approval_id"] = id.as_str().into();
+        let (_, waiting) = send(&app, authed_json("POST", "/api/sandbox/exec", again)).await;
+        assert!(!waiting.to_string().contains(&code), "the second answer leaks the code: {}", waiting);
+        assert_eq!(waiting["approval"]["usable"], false, "{}", waiting);
+
+        // The other places that list the request.
+        for uri in ["/api/inbox", "/api/audit", "/api/phone/approvals"] {
+            let (st, seen) = send(&app, authed_json("GET", uri, serde_json::Value::Null)).await;
+            assert_eq!(st, StatusCode::OK, "{} {}", uri, seen);
+            assert!(seen.to_string().contains("mkdir newdir"), "{} does not list the request: {}", uri, seen);
+            assert!(!seen.to_string().contains(&code), "{} leaks the code: {}", uri, seen);
+        }
 
         let (st, decided) = send(
             &app,
