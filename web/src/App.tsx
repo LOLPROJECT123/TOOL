@@ -10,7 +10,7 @@ import type {
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ImprovePromptButton } from './components/ImprovePromptButton';
-import { cacheLabel, prefixLabel } from './components/cacheMetrics';
+import { cacheLabel, prefixLabel, speedLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
@@ -20,6 +20,9 @@ import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
+import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
+import { DesktopMeter } from './components/DesktopMeter';
+import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
 import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
@@ -425,19 +428,15 @@ export default function App() {
     if (found.problem) return { error: UNAVAILABLE_MESSAGE };
     // A choice from the picker is checked again, even if the chat lists it too.
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
-    const res = await fetch('/api/model-picker/use', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
+    const answer = await askToUse({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id, hosted: want.hosted });
+    if ('unconfirmed' in answer) return { error: MODEL_NOT_CONFIRMED };
+    if ('why' in answer) {
       if (shown()) setRefused(modelKey(want));
-      const why = data.error || UNAVAILABLE_MESSAGE;
+      const why = answer.why || UNAVAILABLE_MESSAGE;
       return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
     }
     if (shown()) setRefused(null);
-    const picked = data as PickedModel;
+    const picked = answer.picked;
     return {
       model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: picked.endpoint ?? undefined },
     };
@@ -471,7 +470,15 @@ export default function App() {
       body: JSON.stringify({ provider: keyProvider, api_key: apiKeyInput }),
     });
     if (res.ok) {
-      setKeyStatus(`Saved ${keyProvider} key in in-memory vault (never stored plaintext; re-enter after restart).`);
+      const answer: { kept?: boolean; notice?: string } | null = await res.json().catch(() => null);
+      const where =
+        answer?.kept === true
+          ? " in your system's key store. It stays after a restart."
+          : answer?.kept === false
+            ? ' in memory only. Enter it again after a restart.'
+            : '.';
+      const done = apiKeyInput.trim() ? `Saved the ${keyProvider} key${where}` : `Removed the ${keyProvider} key.`;
+      setKeyStatus(answer?.notice ? `${done} ${answer.notice}` : done);
       setApiKeyInput('');
       handleRescan();
     }
@@ -1142,19 +1149,6 @@ export default function App() {
     },
   });
 
-  const latestMetrics = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].payload?.metrics) return events[i].payload.metrics;
-    }
-    return null;
-  }, [events]);
-
-  // Messages without figures, as in a copied chat: unknown, not zero.
-  const contextUnknown = !latestMetrics && events.some((e) => e.event_type === 'message');
-  const contextPct = latestMetrics
-    ? Math.min(100, Math.round((latestMetrics.context_used / Math.max(1, latestMetrics.context_limit)) * 100))
-    : 0;
-
   return (
     <div className={`app-shell ${sidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`}>
       <aside className="sidebar" aria-label="Main navigation">
@@ -1409,9 +1403,9 @@ export default function App() {
                             <tr key={i}>
                               <td>{g.vendor}</td>
                               <td className="mono">{g.name}</td>
-                              <td className="mono">{g.vram_free_gb} / {g.vram_total_gb} GB</td>
+                              <td className="mono">{gpuMemory(g, discovery.gpus.source)}</td>
                               <td>{g.primary_backend} / {g.fallback_backend}</td>
-                              <td className="mono">{g.est_bandwidth_gbps} GB/s</td>
+                              <td className="mono">{gpuBandwidth(g)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1531,7 +1525,7 @@ export default function App() {
                         <span className="badge api">Third-party API</span>
                       </div>
                       <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys stay in memory only (OS keychain planned) and are hard-blocked on Local Only sessions.
+                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys are kept in your system&apos;s key store, or in memory only when it can&apos;t keep them, and are hard-blocked on Local Only sessions.
                       </p>
                       <div className="kv-list" style={{ marginBottom: 10 }}>
                         {discovery.api_providers.map((ap) => (
@@ -1677,10 +1671,10 @@ export default function App() {
                       {((ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off || (ev.payload as { cut_off?: boolean } | undefined)?.cut_off) && <span className="metrics-chip">Cut off · reached the length limit</span>}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
-                          {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
+                          {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source)} · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
                           {' · '}{cacheLabel(ev.payload.metrics)}
                           {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
-                          {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
+                          {' · '}{replyCost(ev.payload.metrics)}
                         </span>
                       )}
                     </div>
@@ -1721,17 +1715,14 @@ export default function App() {
                   </button>
                 </div>
               )}
+              <DesktopMeter
+                chatId={activeSessionId}
+                selectedModel={selectedModel.model_id}
+                selectedProvider={selectedModel.provider}
+                sending={sending}
+                refreshKey={events.length}
+              />
               <div className="context-meter">
-                <div className="control-group">
-                  <span>
-                    Context: {latestMetrics ? `${latestMetrics.context_used} / ${latestMetrics.context_limit} tok (${contextPct}%)` : contextUnknown ? 'not known yet' : '0 / 16384 tok'}
-                  </span>
-                  {!contextUnknown && (
-                    <div className="meter-bar" aria-label="Context usage meter">
-                      <div className="meter-fill" style={{ width: `${contextPct}%` }} />
-                    </div>
-                  )}
-                </div>
                 <div className="control-group">
                   <button className="btn sm" onClick={handleManualCompact} disabled={!activeSessionId}>
                     Tuck away earlier messages
@@ -1997,7 +1988,7 @@ export default function App() {
                           </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
                           <td className="mono">{u.ttft_ms}ms</td>
-                          <td className="mono">{u.cost_source === 'free_destination' ? '$0 (free: not sent to a paid service)' : `$${u.est_cost_usd.toFixed(5)}`}</td>
+                          <td className="mono">{replyCost(u)}</td>
                         </tr>
                       ))}
                     </tbody>

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import { ContextTuckChip } from '../../components/ContextTuckChip';
-import { cacheLabel, prefixLabel } from '../../components/cacheMetrics';
+import { cacheLabel, prefixLabel, speedLabel } from '../../components/cacheMetrics';
 import type { EventRecord } from '../../types';
 import type { Chat } from './useChat';
+import { replyMarks } from './normalize';
 
 function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: string) => Promise<void> }) {
   const [copied, setCopied] = useState(false);
@@ -30,10 +31,12 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
       </div>
       {!mine && !tucked && (
         <div className="m-meta">
-          {(p as { stopped_early?: boolean }).stopped_early && <span>Stopped early · tokens and cost not reported</span>}
+          {replyMarks(p).map((mark) => (
+            <span key={mark}>{mark}</span>
+          ))}
           {metrics && (
             <span>
-              {hasTok ? `${metrics.tok_per_sec} tok/s (reported)` : '— tok/s'} · {hasTtft ? `TTFT ${metrics.ttft_ms}ms (reported)` : 'TTFT n/a'} ·{' '}
+              {hasTok ? speedLabel(metrics.tok_per_sec, metrics.tok_per_sec_source) : '— tok/s'} · {hasTtft ? `TTFT ${metrics.ttft_ms}ms (reported)` : 'TTFT n/a'} ·{' '}
               {cacheLabel(metrics)}
               {prefixLabel(metrics.prefix) && ` · ${prefixLabel(metrics.prefix)}`}
               {hasCost ? ` · $${metrics.est_cost_usd.toFixed(5)}` : ''}

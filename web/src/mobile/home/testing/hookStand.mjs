@@ -1,6 +1,8 @@
 // Runs the real `useChat` in Node. A stand-in for the hooks of React that it
 // calls, and for the components it takes its helpers from.
 //
+// Needs Node 22.15 or later (`module.registerHooks`).
+//
 // Not imitated: rendering anything, batching and the order React runs things
 // in, strict mode's double effects, layout effects, other hooks, timing of
 // real browser events, and the model picker, queue and slash commands (they
@@ -11,7 +13,12 @@ import { registerHooks } from 'node:module';
 const STUBS = {
   '/ModelPicker': `
     export const UNAVAILABLE_MESSAGE = 'unavailable';
-    export const resolveSelection = (options, want) => ({ model: { label: 'm', ...want }, problem: null, listed: true });
+    export const resolveSelection = (options, want, gone) => {
+      const key = (m) => m.provider + ':' + m.model_id;
+      const listed = options.some((m) => key(m) === key(want));
+      const missing = !listed && (!want.fromPicker || gone === key(want));
+      return { model: { label: 'm', ...want }, problem: missing ? 'unavailable' : null, listed };
+    };
     export const useTypingLoads = () => false;`,
   '/EngineHostPanel': `
     export const HOSTED_STOPPED_MESSAGE = 'stopped';
@@ -19,7 +26,7 @@ const STUBS = {
     export const modelKey = (m) => m.provider + ':' + m.model_id;
     export const useHostedModel = () => null;`,
   '/ChatQueue': `export const useChatQueue = () => ({ add: async (...a) => (globalThis.standInQueued.push(a), null), show() {}, panel: null });`,
-  '/CommandMenu': `export const useSlashCommands = (o) => ({ submit: async () => o.send() });`,
+  '/CommandMenu': `export const useSlashCommands = (o) => ({ submit: async () => { await globalThis.standInParsing; o.send(); } });`,
 };
 const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 
@@ -105,9 +112,12 @@ export function mount(hook) {
   };
   /** Lets the answers arrive and shows what the hook says then. */
   view.settle = async () => {
+    // Counted turns, not a length of time, so that a slow computer only takes
+    // longer. Every tenth waits for timers; all of them doing so would take
+    // about 15 ms each on Windows.
     for (let i = 0; i < 40; i++) {
       if (dirty) render();
-      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => (i % 10 === 9 ? setTimeout(r, 1) : setImmediate(r)));
     }
     if (dirty) render();
     return view.now;

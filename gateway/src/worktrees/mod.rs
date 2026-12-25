@@ -1820,18 +1820,19 @@ pub fn fast_search(
     case_sensitive: bool,
     max_matches: usize,
 ) -> Result<FastSearchResult> {
-    fast_search_impl(root, query, case_sensitive, max_matches, true)
+    fast_search_impl(root, query, case_sensitive, max_matches, true, false)
 }
 
 /// `fast_search` that never follows symbolic links or junctions, so a link
-/// inside a confined root cannot expose files outside it.
+/// inside a confined root cannot expose files outside it. This is the search of
+/// the model's tools: it matches and returns lines as their file is shown.
 pub fn fast_search_no_links(
     root: &Path,
     query: &str,
     case_sensitive: bool,
     max_matches: usize,
 ) -> Result<FastSearchResult> {
-    fast_search_impl(root, query, case_sensitive, max_matches, false)
+    fast_search_impl(root, query, case_sensitive, max_matches, false, true)
 }
 
 fn fast_search_impl(
@@ -1840,6 +1841,7 @@ fn fast_search_impl(
     case_sensitive: bool,
     max_matches: usize,
     follow_links: bool,
+    as_shown: bool,
 ) -> Result<FastSearchResult> {
     if query.trim().is_empty() {
         return Err(anyhow!("Search query cannot be empty"));
@@ -1901,13 +1903,21 @@ fn fast_search_impl(
                 .to_string_lossy()
                 .to_string();
 
-            for (idx, line) in text.lines().enumerate() {
-                let hay = if case_sensitive {
-                    line.to_string()
+            let holds = |line: &str| {
+                if case_sensitive {
+                    line.contains(&needle)
                 } else {
-                    line.to_lowercase()
-                };
-                if hay.contains(&needle) {
+                    line.to_lowercase().contains(&needle)
+                }
+            };
+            let mut shown = None;
+            for (idx, line) in text.lines().enumerate() {
+                if !holds(line) {
+                    continue;
+                }
+                // Before the limit, so that a hit on hidden text takes no place.
+                let line = if as_shown { crate::egress::shown_line(&mut shown, text, idx) } else { line };
+                if holds(line) {
                     let h = line_hash(line);
                     let ln = idx + 1;
                     matches.push(SearchMatch {

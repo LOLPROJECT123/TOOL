@@ -54,6 +54,9 @@ fn main() {
             if mode == "nokeyenv" {
                 help = help.replace("(env: LLAMA_API_KEY)", "");
             }
+            if mode.starts_with("jsonl") {
+                help.push_str("--log-jsonl, --no-log-jsonl\n");
+            }
             return println!("{help}");
         }
         _ => {}
@@ -69,6 +72,18 @@ fn main() {
         eprintln!("api_keys: {key}");
         std::process::exit(3);
     }
+    if mode == "jsonl-die" {
+        println!("{}", entry("info", "loading weights\n"));
+        println!("{}", entry("info", &format!("key was {key}\n")));
+        println!("{}", entry("error", "error: out of memory\n"));
+        eprintln!("a warning beside the log");
+        std::process::exit(3);
+    }
+    // As llama-server says it, with no other program on the port.
+    if mode == "cantbind" {
+        eprintln!("main: couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 1");
+        std::process::exit(1);
+    }
     if mode == "children" {
         std::process::Command::new(std::env::current_exe().unwrap()).arg("--sleeper").spawn().unwrap();
     }
@@ -81,9 +96,93 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(20));
     });
+    // Without the option it serves like any other build.
+    let jsonl = args.iter().any(|a| a == "--log-jsonl");
+    if jsonl {
+        let port = listener.local_addr().unwrap().port();
+        publish(&dir.join("port"), &port.to_string());
+        let (dir, mode) = (dir.clone(), mode.clone());
+        std::thread::spawn(move || announce(&dir, &mode, port));
+    }
     for conn in listener.incoming().flatten() {
+        if jsonl {
+            let _ = std::fs::write(dir.join("hit"), "");
+        }
         let (dir, mode, key) = (dir.clone(), mode.clone(), key.clone());
         std::thread::spawn(move || answer(conn, &dir, &mode, &key));
+    }
+}
+
+/// One line of the log, as `--log-jsonl` writes it.
+fn entry(level: &str, msg: &str) -> String {
+    let msg = msg.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    format!(r#"{{"type":"log","time":0,"level":"{level}","msg":"{msg}"}}"#)
+}
+
+fn listening(host: &str, port: u16) -> String {
+    format!("srv  llama_server: listening on http://{host}:{port}\n")
+}
+
+/// A port that is not the server's, noting whether anything connects to it.
+fn other_port(dir: &Path) -> u16 {
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    let hit = dir.join("other-hit");
+    std::thread::spawn(move || {
+        for _ in other.incoming() {
+            let _ = std::fs::write(&hit, "");
+        }
+    });
+    port
+}
+
+/// Writes the log lines for this mode.
+fn announce(dir: &Path, mode: &str, port: u16) {
+    let host = if mode == "jsonl-localhost" { "localhost" } else { "127.0.0.1" };
+    let line = entry("info", &listening(host, port));
+    match mode {
+        "jsonl-loading" | "jsonl-mute" => {}
+        // Still loading when a short deadline passes.
+        "jsonl-slow" => {
+            std::thread::sleep(Duration::from_secs(60));
+            println!("{line}");
+        }
+        // The whole line but its end, then the end once the test says.
+        "jsonl-split" => {
+            print!("{line}");
+            std::io::stdout().flush().unwrap();
+            while !dir.join("say-end").exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!();
+        }
+        // More than the kept output before the line and after it, at once.
+        "jsonl-late" => {
+            let other = format!("{}\n", entry("info", "loading a tensor of the model\n")).repeat(600);
+            print!("{other}{line}\n{other}");
+        }
+        "jsonl-quoted" => {
+            let words = listening("127.0.0.1", other_port(dir));
+            for msg in [
+                format!("srv  llama_server: an example address\n{words}"),
+                format!("srv  llama_server: for example, {words}"),
+                format!("\n{words}"),
+                format!("{words}more\n"),
+            ] {
+                println!("{}", entry("info", &msg));
+            }
+            println!("{line}");
+            println!("{}", entry("info", &words));
+        }
+        "jsonl-wrong" => {
+            let words = listening("127.0.0.1", other_port(dir));
+            eprintln!("{}", entry("info", &words));
+            eprint!("{words}");
+            println!("{}", entry("warn", &words));
+            println!("{}", entry("info", &words).replace("\"log\"", "\"progress\""));
+            print!("{words}");
+        }
+        _ => println!("{line}"),
     }
 }
 
@@ -172,6 +271,11 @@ fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str) {
         "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
         reply.len()
     );
+    // Listens, says it is healthy, and then ends.
+    if mode == "healthythendies" && path == "/health" {
+        let _ = conn.flush();
+        std::process::exit(4);
+    }
 }
 
 fn header(head: &str, name: &str) -> Option<String> {

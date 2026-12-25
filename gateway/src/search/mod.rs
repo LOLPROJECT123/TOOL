@@ -15,7 +15,7 @@
 //!
 //! These are gateway HTTP search channels. They are **not** MCP servers; nothing here speaks MCP.
 
-use crate::egress::redact_secrets_and_pii;
+use crate::egress::{redact_secrets_and_pii, shown_line};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -326,6 +326,7 @@ fn search_workspace_blocking(
     let mut files = Vec::new();
     collect_workspace_files(&root_canon, workspace, &mut files, 500);
 
+    // Score, source, line number and snippet.
     let mut scored: Vec<(usize, String, usize, String)> = Vec::new();
     for file in files {
         let Ok(content) = std::fs::read_to_string(&file) else {
@@ -336,13 +337,20 @@ fn search_workspace_blocking(
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        for (idx, line) in content.lines().enumerate() {
+        let count = |line: &str| {
             let lower = line.to_ascii_lowercase();
-            let hits_count = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+            terms.iter().filter(|t| lower.contains(t.as_str())).count()
+        };
+        let mut shown = None;
+        for (idx, line) in content.lines().enumerate() {
+            if count(line) == 0 {
+                continue;
+            }
+            // Only what the line as shown holds counts, before the hit limit.
+            let line = shown_line(&mut shown, &content, idx);
+            let hits_count = count(line);
             if hits_count > 0 {
-                let (clean, _) = redact_secrets_and_pii(line.trim());
-                let snippet: String = clean.chars().take(200).collect();
-                scored.push((hits_count, rel.clone(), idx + 1, snippet));
+                scored.push((hits_count, rel.clone(), idx + 1, line.trim().chars().take(200).collect()));
             }
         }
     }
@@ -357,12 +365,8 @@ fn search_workspace_blocking(
     scored
         .into_iter()
         .enumerate()
-        .map(|(i, (score, source, line_number, snippet))| CitedSearchHit {
-            citation_id: format!("[{}]", i + 1),
-            source,
-            line_number,
-            snippet,
-            score,
+        .map(|(i, (score, source, line_number, snippet))| {
+            CitedSearchHit { citation_id: format!("[{}]", i + 1), source, line_number, snippet, score }
         })
         .collect()
 }
@@ -547,6 +551,47 @@ mod tests {
         ] {
             assert!(validated_search_url(bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn walk_cites_lines_as_the_whole_file_shows_them() {
+        let ws = tempdir().unwrap();
+        // Made-up: a key block and a token, put together while the test runs.
+        let body = "Qz7mK2pX".repeat(7);
+        let token = ["gh", "p_", &"a1B2".repeat(9)].concat();
+        let text = format!(
+            "needle first\r\n{}\r\n{body}needle\r\n{body}\r\n{}\r\ntoken {token} needle\r\n",
+            ["-----BEGIN ", "PRIVATE KEY", "-----"].concat(),
+            ["-----END ", "PRIVATE KEY", "-----"].concat(),
+        );
+        std::fs::write(ws.path().join("notes.md"), text).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50);
+        let shown: Vec<(usize, &str)> = hits.iter().map(|h| (h.line_number, h.snippet.as_str())).collect();
+        // Line 3 holds the word only in hidden text.
+        let wanted = vec![(1, "needle first"), (6, "token [REDACTED_SECRET] needle")];
+        assert!(shown == wanted, "{} hits, or one is not the shown line", shown.len());
+        // A hit on hidden text takes no place under the limit.
+        let first_two: Vec<usize> = search_workspace_blocking(ws.path(), "needle", 2).iter().map(|h| h.line_number).collect();
+        assert!(first_two == [1, 6], "a hidden hit took a place");
+    }
+
+    /// Run by hand: the time of a search with a hit in each of 500 files.
+    #[test]
+    #[ignore]
+    fn cited_search_timing() {
+        let ws = tempdir().unwrap();
+        // Made-up: a token, put together while the test runs.
+        let token = ["gh", "p_", &"a1B2".repeat(9)].concat();
+        let filler = "an ordinary line of a file, nothing in it\n".repeat(390);
+        for n in 0..500 {
+            let text = format!("{filler}token {token} needle\n");
+            std::fs::write(ws.path().join(format!("f{n:03}.txt")), text).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let hits = search_workspace_blocking(ws.path(), "needle", 500);
+        println!("500 files of 16 KB, a hit in each: {:?}", started.elapsed());
+        assert!(hits.len() == 500, "{} hits", hits.len());
+        assert!(hits.iter().all(|h| h.snippet == "token [REDACTED_SECRET] needle"), "a line is not marked");
     }
 
     #[test]

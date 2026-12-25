@@ -55,7 +55,9 @@ impl Project {
     fn start(&self) -> PrivateRun {
         let map = scan(&self.ws).unwrap();
         let git_dir = private_git_dir(&map, &self.root, None).expect("a repository").expect("a private folder");
-        PrivateRun::start(&self.root, &map, &self.ws, git_dir).unwrap()
+        let mut run = PrivateRun::start(&self.root, &map, &self.ws, git_dir).unwrap();
+        run.no_launcher();
+        run
     }
 
     /// A commit as a command makes one: in the private folder, reading the
@@ -524,6 +526,59 @@ fn a_gateway_start_ends_only_what_it_can_tell_is_over() {
     }
 }
 
+#[test]
+fn a_new_run_is_not_taken_over_until_it_is_known_how_it_was_started() {
+    let p = project();
+    let before = p.head();
+    let map = scan(&p.ws).unwrap();
+    let git_dir = private_git_dir(&map, &p.root, None).expect("a repository").expect("a private folder");
+    let run = PrivateRun::start(&p.root, &map, &p.ws, git_dir).unwrap();
+    p.commit_in(&run);
+    let line = run.end(false, false, Some(0)).expect("a line");
+    assert!(line.contains("could not be followed"), "{line}");
+    assert_eq!(p.head(), before, "{line}");
+}
+
+#[test]
+fn a_run_folder_is_deleted_only_when_its_record_is_not_there() {
+    use crate::sandbox::git_rules::TEST_RECORD_LOOK;
+    let p = project();
+    for (look, there) in [(None, false), (Some(std::io::ErrorKind::PermissionDenied), true)] {
+        let folder = p.root.join(format!("run-{there}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        TEST_RECORD_LOOK.set(look);
+        end_unfinished_runs(&p.root, vec![folder.clone()]);
+        TEST_RECORD_LOOK.set(None);
+        assert_eq!(folder.is_dir(), there, "{look:?}");
+    }
+}
+
+#[test]
+fn a_run_whose_start_id_cannot_be_read_is_left_as_it_is() {
+    let _proc = FakeProc::new(100);
+    let p = project();
+    let mut run = p.start();
+    let folder = run.folder();
+    run.launching().unwrap();
+    std::mem::forget(run);
+    std::fs::write(folder.join("boot"), "\n").unwrap();
+    let lines = end_unfinished_runs(&p.root, unfinished_runs(&p.root));
+    assert!(lines.len() == 1 && lines[0].contains("when it was started could not be read"), "{lines:?}");
+    assert_eq!(unfinished_runs(&p.root), [folder]);
+}
+
+#[test]
+fn a_data_folder_that_cannot_be_resolved_gives_no_private_folder() {
+    use crate::sandbox::{start_git_runs, TEST_NO_ONE_NAME, TEST_PRIVATE_FOLDERS};
+    let data = tempfile::tempdir().unwrap();
+    TEST_PRIVATE_FOLDERS.with(|on| on.set(true));
+    TEST_NO_ONE_NAME.set(true);
+    assert!(start_git_runs(data.path()).is_none());
+    TEST_NO_ONE_NAME.set(false);
+    TEST_PRIVATE_FOLDERS.with(|on| on.set(false));
+    assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0, "nothing was made in it");
+}
+
 /// Names the data folder to the process that holds its lock.
 const HOLDER_DIR: &str = "TOOL_TEST_LOCK_DIR";
 
@@ -659,7 +714,43 @@ fn only_one_gateway_of_a_data_folder_ends_its_runs() {
     assert!(start_git_runs(data.path()).is_none());
     assert!(unfinished.is_dir() && !unfinished.join("kept").exists());
     drop(held);
-    assert!(lock_git_runs(data.path()).is_some(), "free again");
+    // A program another test starts just now has a copy of the file until it runs.
+    let dropped = std::time::Instant::now();
+    while lock_git_runs(data.path()).is_none() {
+        assert!(dropped.elapsed() < std::time::Duration::from_secs(10), "not free again after {:?}", dropped.elapsed());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn at_a_gateway_start_the_lock_is_asked_for_again_for_a_moment() {
+    use crate::sandbox::{lock_git_runs, lock_git_runs_at_start};
+    use std::time::{Duration, Instant};
+    let data = tempfile::tempdir().unwrap();
+    let wait = Duration::from_millis(500);
+    // Held for longer than the wait: none.
+    let held = lock_git_runs(data.path()).expect("the first");
+    let started = Instant::now();
+    assert!(lock_git_runs_at_start(data.path(), wait).is_none());
+    assert!(started.elapsed() >= wait);
+    // Released meanwhile: taken.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    let taken = lock_git_runs_at_start(data.path(), Duration::from_secs(10)).expect("free by then");
+    release.join().unwrap();
+    assert!(lock_git_runs(data.path()).is_none());
+    drop(taken);
+    // Several asking at once: one of them gets it.
+    let asking: Vec<_> = (0..4)
+        .map(|_| {
+            let dir = data.path().to_path_buf();
+            std::thread::spawn(move || lock_git_runs_at_start(&dir, wait))
+        })
+        .collect();
+    let got: Vec<_> = asking.into_iter().map(|asked| asked.join().unwrap()).collect();
+    assert_eq!(got.iter().filter(|lock| lock.is_some()).count(), 1);
 }
 
 #[test]

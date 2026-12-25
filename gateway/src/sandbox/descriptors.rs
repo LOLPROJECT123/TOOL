@@ -15,13 +15,18 @@ pub(crate) fn only_standard(command: &mut Command, kept: &[i32]) {
 }
 
 fn mark(command: &mut Command, kept: &[i32], at_once: bool) {
-    let (kept, end) = (kept.to_vec(), end());
+    mark_up_to(command, kept, at_once, end())
+}
+
+fn mark_up_to(command: &mut Command, kept: &[i32], at_once: bool, end: Option<i32>) {
+    let kept = kept.to_vec();
     // SAFETY: the closure makes system calls alone and allocates nothing, so
     // it may run between fork and exec.
     unsafe {
         command.pre_exec(move || {
             if !(at_once && all_at_once()?) {
-                one_by_one(end)?;
+                // No end that covers every open one: nothing is started.
+                one_by_one(end.ok_or_else(|| io::Error::from_raw_os_error(libc::EMFILE))?)?;
             }
             for &fd in &kept {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
@@ -33,21 +38,44 @@ fn mark(command: &mut Command, kept: &[i32], at_once: bool) {
     }
 }
 
-/// The end for the one-by-one way: the open-file limit, no further than
-/// `MOST`, and past every descriptor open now. Read before the fork.
-fn end() -> i32 {
+/// What to say when `error` kept a command from starting because no end covers
+/// every open descriptor. `None` for any other failure.
+pub(crate) fn not_started(error: &io::Error) -> Option<&'static str> {
+    refusal(error, end())
+}
+
+fn refusal(error: &io::Error, end: Option<i32>) -> Option<&'static str> {
+    (error.raw_os_error() == Some(libc::EMFILE) && end.is_none()).then_some(
+        "This command was not started: TOOL could not make sure that none of its own open files reach the command. Start TOOL with an open-file limit of 65536 or less (`ulimit -n 65536`) and try again.",
+    )
+}
+
+/// The end for the one-by-one way, from the soft open-file limit and the
+/// descriptors open now. Read before the fork.
+fn end() -> Option<i32> {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: room for the answer.
-    let limit = match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
-        0 => limit.rlim_cur.min(MOST),
-        _ => MOST,
-    };
-    let open = std::fs::read_dir("/dev/fd")
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .max();
-    (limit as i32).max(open.map_or(0, |fd| fd + 1))
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
+    end_of(known.then_some(limit.rlim_cur), open_now().as_deref())
+}
+
+/// The descriptors in `/dev/fd`, or `None` when the whole list cannot be read.
+fn open_now() -> Option<Vec<i32>> {
+    let names = std::fs::read_dir("/dev/fd").ok()?.map(|entry| Some(entry.ok()?.file_name()));
+    names.map(|name| name?.to_str()?.parse().ok()).collect()
+}
+
+/// The limit, no further than `MOST`, and past every listed descriptor.
+/// Without the list, only a limit that is known and no higher than `MOST` says
+/// where to stop.
+fn end_of(limit: Option<libc::rlim_t>, listed: Option<&[i32]>) -> Option<i32> {
+    match listed {
+        Some(listed) => {
+            let past = listed.iter().max().map_or(0, |fd| fd.saturating_add(1));
+            Some((limit.map_or(MOST, |l| l.min(MOST)) as i32).max(past))
+        }
+        None => limit.filter(|l| *l <= MOST).map(|l| l as i32),
+    }
 }
 
 /// Whether one call of the system did it. `false` where there is no such call.
@@ -115,6 +143,42 @@ mod tests {
                 assert!([0, 1, 2].iter().all(|n| listed.contains(n)), "{listed:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_one_by_one_way_stops_past_every_open_descriptor() {
+        let most = MOST as i32;
+        let cases: [(Option<libc::rlim_t>, Option<&[i32]>, Option<i32>); 9] = [
+            (Some(1024), Some(&[0, 1, 2]), Some(1024)),
+            (Some(1024), Some(&[0, 5000]), Some(5001)),
+            (Some(libc::RLIM_INFINITY), Some(&[0, 3]), Some(most)),
+            (None, Some(&[70_000]), Some(70_001)),
+            (Some(1024), None, Some(1024)),
+            (Some(MOST), None, Some(most)),
+            (Some(MOST + 1), None, None),
+            (Some(libc::RLIM_INFINITY), None, None),
+            (None, None, None),
+        ];
+        for (limit, listed, end) in cases {
+            assert_eq!(end_of(limit, listed), end, "{limit:?} {listed:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_start_without_an_end_says_how_to_go_on() {
+        let many = io::Error::from_raw_os_error(libc::EMFILE);
+        assert!(refusal(&many, None).is_some_and(|why| why.contains("ulimit -n 65536")));
+        // A real shortage of descriptors, with a known end, keeps its own text.
+        assert_eq!(refusal(&many, Some(1024)), None);
+        assert_eq!(refusal(&io::Error::from_raw_os_error(libc::ENOENT), None), None);
+    }
+
+    #[test]
+    fn without_an_end_the_one_by_one_way_starts_nothing() {
+        let mut ls = Command::new("ls");
+        mark_up_to(&mut ls, &[], false, None);
+        let error = ls.spawn().expect_err("started");
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE), "{error}");
     }
 
     #[test]

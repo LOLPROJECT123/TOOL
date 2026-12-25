@@ -489,7 +489,10 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
         Ok(s) => s,
         Err(err) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
-    let n = src.matches(e.old_string.as_str()).count();
+    let (n, updated, carried) = crate::egress::replace_visible(&src, &e.old_string, &e.new_string, e.replace_all);
+    if n == 0 && git_guard::holds_placeholder(&e.old_string) {
+        return effect_err("error", "old_string holds a placeholder. Use only the text beside it.".into());
+    }
     if n == 0 {
         return effect_err("error", "old_string was not found in the file; nothing was changed.".into());
     }
@@ -499,12 +502,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
         );
     }
-    let updated = if e.replace_all {
-        src.replace(e.old_string.as_str(), &e.new_string)
-    } else {
-        src.replacen(e.old_string.as_str(), &e.new_string, 1)
-    };
-    match git_guard::write_file(&target, updated.as_bytes()) {
+    match git_guard::write_edit(&target, updated.as_bytes(), &src, git_guard::holds_placeholder(&e.new_string), &carried) {
         Ok(()) => (
             "executed".into(),
             Some(0),
@@ -586,7 +584,8 @@ pub fn register_secret_value(value: &str) {
 fn is_secret_env_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     n == "HARNESS_TOKEN"
-        || n.ends_with("_API_KEY")
+        || n == "AWS_BEARER_TOKEN_BEDROCK"
+        || n.contains("_API_KEY")
         || n.ends_with("_KEY")
         || n.ends_with("_TOKEN")
         || n.contains("SECRET")
@@ -594,15 +593,63 @@ fn is_secret_env_name(name: &str) -> bool {
         || n.contains("CREDENTIAL")
 }
 
+/// Passwords that are common knowledge. Marking one would mark an ordinary
+/// word wherever it stands.
+fn is_well_known_default(value: &str) -> bool {
+    const DEFAULTS: &[&str] = &[
+        "password",
+        "password1",
+        "password123",
+        "passw0rd",
+        "postgres",
+        "postgresql",
+        "changeme",
+        "change-me",
+        "change_me",
+        "changeit",
+        "localhost",
+        "development",
+        "production",
+        "administrator",
+        "secretpassword",
+        "supersecret",
+        "12345678",
+        "123456789",
+        "qwerty123",
+        "lm-studio",
+        "not-needed",
+        "no-key-required",
+        "sk-no-key-required",
+        "your-api-key",
+        "placeholder",
+        "anything",
+    ];
+    DEFAULTS.iter().any(|known| value.eq_ignore_ascii_case(known))
+}
+
+/// Why a saved key is not marked in messages, in words for the page.
+pub(crate) fn why_not_hidden(key: &str) -> Option<&'static str> {
+    let key = key.trim();
+    if is_well_known_default(key) {
+        Some("This key is a common word, so TOOL does not hide it in messages.")
+    } else if !key.is_empty() && key.len() < 8 {
+        Some("This key is too short for TOOL to hide it in messages.")
+    } else {
+        None
+    }
+}
+
 /// The known secret values, longest first: secret-named env vars such as
-/// provider keys and HARNESS_TOKEN, plus registered values. These are the real
-/// values, for the code that marks them; never log or return them.
+/// provider keys and HARNESS_TOKEN, plus registered values, without the
+/// well-known defaults. These are the real values, for the code that marks
+/// them; never log or return them.
 pub(crate) fn secret_values() -> Vec<String> {
     let mut values: Vec<String> = std::env::vars()
         .filter(|(k, v)| is_secret_env_name(k) && v.len() >= 8)
         .map(|(_, v)| v)
         .collect();
     values.extend(secret_registry().lock().unwrap().iter().cloned());
+    values.retain(|value| !is_well_known_default(value));
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     values
 }
@@ -610,12 +657,27 @@ pub(crate) fn secret_values() -> Vec<String> {
 /// Redact secrets from text that will be persisted or returned: the values
 /// above, then secret/PII shapes, then the workspace canary.
 pub fn redact_persisted(input: &str) -> String {
-    let mut out = input.to_string();
-    for v in secret_values() {
-        if out.contains(&v) {
-            out = out.replace(&v, "[REDACTED_SECRET]");
-        }
+    redact_known(input, &secret_values())
+}
+
+/// `redact_persisted` with the known values already read, for a caller that
+/// has many texts.
+pub(crate) fn redact_known(input: &str, known: &[String]) -> String {
+    // Values and shapes are all looked for in the text as it is, so that
+    // marking one cannot keep another from being found.
+    let ranges = crate::egress::hidden_ranges_with(input, known);
+    if ranges.is_empty() {
+        return input.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
     }
+    let mut out = String::with_capacity(input.len());
+    let mut kept = 0;
+    for (start, end) in ranges {
+        out.push_str(&input[kept..start]);
+        out.push_str("[REDACTED_SECRET]");
+        kept = end;
+    }
+    out.push_str(&input[kept..]);
+    // Once more: a mark can make the word around it long enough to count.
     let (clean, _) = redact_secrets_and_pii(&out);
     clean.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
 }
@@ -1097,6 +1159,34 @@ pub(crate) struct LaunchOutput {
 /// Output kept per stream when the caller does not choose a limit.
 pub(crate) const DEFAULT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
+/// Bytes kept before the cut, so that a value that lies across it is seen
+/// whole.
+const CUT_MARGIN: usize = 16 * 1024;
+
+/// Writes `data` from `cut` on into `out` with its hidden values marked, or
+/// nothing at all when there is none to mark. The values are looked for in the
+/// whole of `data`, so that one is known by what stands before the cut too.
+fn mark_from(data: &[u8], cut: usize, out: &mut Vec<u8>) -> bool {
+    let text = String::from_utf8_lossy(data);
+    let at = String::from_utf8_lossy(&data[..cut]).len();
+    let mut kept = at;
+    for (start, end) in crate::egress::hidden_ranges(&text) {
+        if end <= at {
+            continue;
+        }
+        if start > kept {
+            out.extend_from_slice(text[kept..start].as_bytes());
+        }
+        out.extend_from_slice(b"[REDACTED_SECRET]");
+        kept = end;
+    }
+    // Every range that was marked ends after `at`.
+    if kept == at {
+        return false;
+    }
+    out.extend_from_slice(text[kept..].as_bytes());
+    true
+}
 /// Keeps the last `cap` bytes of a stream and counts what was dropped, so a
 /// chatty command can neither fill the gateway's memory nor block on a full
 /// pipe (the reader keeps draining and simply forgets old bytes).
@@ -1113,13 +1203,14 @@ impl CappedBuf {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        if bytes.len() >= self.cap {
-            self.dropped += (self.data.len() + bytes.len() - self.cap) as u64;
+        let keep = self.cap.saturating_add(CUT_MARGIN);
+        if bytes.len() >= keep {
+            self.dropped += (self.data.len() + bytes.len() - keep) as u64;
             self.data.clear();
-            self.data.extend(&bytes[bytes.len() - self.cap..]);
+            self.data.extend(&bytes[bytes.len() - keep..]);
             return;
         }
-        let over = (self.data.len() + bytes.len()).saturating_sub(self.cap);
+        let over = (self.data.len() + bytes.len()).saturating_sub(keep);
         if over > 0 {
             self.data.drain(..over);
             self.dropped += over as u64;
@@ -1127,13 +1218,34 @@ impl CappedBuf {
         self.data.extend(bytes);
     }
 
-    /// The kept bytes, after a one-line note when earlier output was dropped.
-    pub fn contents(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.data.len() + 48);
-        if self.dropped > 0 {
-            out.extend_from_slice(format!("[{} earlier bytes not kept]\n", self.dropped).as_bytes());
+    /// The first byte from `at` on that does not continue a character.
+    fn border(&self, mut at: usize) -> usize {
+        while self.data.get(at).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            at += 1;
         }
-        out.extend(self.data.iter());
+        at
+    }
+
+    /// The last `cap` bytes, after a one-line note when earlier output was
+    /// dropped. A cut does not go through a character, and what is left of a
+    /// value that it goes through is marked.
+    pub fn contents(&self) -> Vec<u8> {
+        let mut start = self.data.len().saturating_sub(self.cap);
+        if start > 0 {
+            start = self.border(start);
+        }
+        let dropped = self.dropped + start as u64;
+        let mut out = Vec::with_capacity(self.data.len() - start + 64);
+        if dropped > 0 {
+            out.extend_from_slice(format!("[{dropped} earlier bytes not kept]\n").as_bytes());
+        }
+        if start > 0 {
+            let data: Vec<u8> = self.data.iter().copied().collect();
+            if mark_from(&data, start, &mut out) {
+                return out;
+            }
+        }
+        out.extend(self.data.range(start..));
         out
     }
 }
@@ -1589,6 +1701,9 @@ async fn run_isolated_inner(
     };
     #[cfg(test)]
     if let Some(stand_in) = STAND_IN.with(|s| s.get()) {
+        if let Some(run) = git.private.as_mut() {
+            run.no_launcher();
+        }
         cmd = stand_in(workspace_dir, git.private.as_ref().map(|run| run.private_git_folder()));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
@@ -1617,6 +1732,10 @@ async fn run_isolated_inner(
         Err(e) => {
             if let Some(run) = git.private.take() {
                 run.discard();
+            }
+            #[cfg(unix)]
+            if let Some(why) = descriptors::not_started(&e) {
+                return Err(why.into());
             }
             return Err(format!("Failed to launch binary '{}': {}", parts[0], e));
         }
@@ -2287,6 +2406,22 @@ fn lock_git_runs(data_dir: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// The lock at a gateway's start, asked for again until `wait` is over: for a
+/// moment after an earlier gateway has ended, its lock can still be taken.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lock_git_runs_at_start(data_dir: &Path, wait: Duration) -> Option<std::fs::File> {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        if let Some(lock) = lock_git_runs(data_dir) {
+            return Some(lock);
+        }
+        if std::time::Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Where the private git folders of runs are made (Linux). Set by
 /// `init_sandbox_cleanup`, once for the process: of the tests, only one may
 /// reach that point of `start_git_runs`.
@@ -2296,6 +2431,12 @@ static GIT_RUNS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static TEST_GIT_RUNS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+// What a test has the look for the data folder's one name give.
+#[cfg(test)]
+thread_local! {
+    static TEST_NO_ONE_NAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // Only a test can turn the switch on, for its own thread.
@@ -2324,14 +2465,21 @@ fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     if !private_folders_ready() {
         return None;
     }
+    // Without the folder's one name there is no saying where runs are.
+    let data = std::fs::canonicalize(data_dir).map(|d| strip_verbatim_prefix(&d));
+    #[cfg(test)]
+    let data = if TEST_NO_ONE_NAME.get() { Err(std::io::ErrorKind::PermissionDenied.into()) } else { data };
+    let Ok(data) = data else {
+        tracing::info!("Sandbox: TOOL's data folder could not be resolved; runs get no private git folder");
+        return None;
+    };
     // Without the lock, runs that are going on would be taken for unfinished.
-    let Some(lock) = lock_git_runs(data_dir) else {
+    let Some(lock) = lock_git_runs_at_start(data_dir, Duration::from_secs(1)) else {
         tracing::info!("Sandbox: the lock for private git folders is not free; runs get none");
         return None;
     };
     let _ = RUNS_LOCK.set(lock);
-    let data = std::fs::canonicalize(data_dir).map(|d| strip_verbatim_prefix(&d));
-    let runs = data.unwrap_or_else(|_| data_dir.to_path_buf()).join("git-runs");
+    let runs = data.join("git-runs");
     let _ = GIT_RUNS.set(runs.clone());
     // Listed now, before any run; ended beside the start.
     let left = git_rules::unfinished_runs(&runs);

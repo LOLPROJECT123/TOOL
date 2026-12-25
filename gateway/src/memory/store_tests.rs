@@ -232,6 +232,22 @@ fn dump_db(path: &Path) -> String {
 }
 
 #[test]
+fn overlapping_known_values_are_not_stored() {
+    // Made-up values that share their middle.
+    let first = ["zzmem-left-", "zzmem-shared"].concat();
+    let second = ["zzmem-shared", "-zzmem-right"].concat();
+    crate::sandbox::register_secret_value(&first);
+    crate::sandbox::register_secret_value(&second);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = MemoryStore::open(&path).unwrap();
+    let text = "keep zzmem-left-zzmem-shared-zzmem-right keep";
+    let item = store.remember(NewMemory::note(bot("bot_a"), text)).unwrap();
+    assert!(item.content == "keep [REDACTED_SECRET] keep", "a part of a value is left");
+    assert!(!dump_db(&path).contains("zzmem"), "a part of a value is stored");
+}
+
+#[test]
 fn secrets_and_canary_redacted_on_write() {
     crate::sandbox::register_secret_value(REGISTERED);
     let dir = tempdir().unwrap();

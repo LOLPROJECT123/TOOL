@@ -4,6 +4,7 @@ import { afterEach, describe, it } from 'node:test';
 import { mount } from './testing/hookStand.mjs';
 
 const { useChat } = await import('./useChat.ts');
+const { useReadOnOpen } = await import('./useReadOnOpen.ts');
 const { lockLine, switchFailure, switchResult } = await import('./normalize.ts');
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -44,10 +45,10 @@ function gateway() {
 }
 const gone = () => Promise.reject(new TypeError('gone'));
 
-async function open() {
+async function open({ chatId = 's1', chatPrivacy = null } = {}) {
   const options = {
-    chatId: 's1',
-    chatPrivacy: null,
+    chatId,
+    chatPrivacy,
     setChatId: () => {},
     reachable: true,
     onListChanged: () => {},
@@ -112,7 +113,7 @@ describe('the lock in the chat', () => {
     const chat = await change('api_ok');
     assert.equal(chat.privacy, 'local_only');
     assert.equal(chat.gatewayLock, 'on');
-    assert.match(chat.error, /the lock is still on/);
+    assert.match(chat.error, /^Could not allow online models: .* the lock is still on/);
   });
 
   it('takes a refusal as locked by the computer', async () => {
@@ -132,6 +133,50 @@ describe('the lock in the chat', () => {
     };
     const chat = await change('local_only');
     assert.match(chat.error, /The lock on the computer is on now\.$/);
+  });
+
+  it('stays on "API allowed" when choosing it again is answered with an error', async () => {
+    const g = gateway();
+    await openApi(g);
+    g.answers['PUT /api/settings/local-only'] = () => json({ error: 'Busy.' }, 500);
+    const chat = await change('api_ok');
+    assert.equal(chat.privacy, 'api_ok');
+    assert.equal(chat.gatewayLock, 'off');
+    assert.equal(chat.lockWarn, false);
+    assert.equal(chat.error, 'Could not allow online models: Busy. The lock on the computer is off.');
+  });
+
+  it('warns no more once "API allowed" turned the lock off', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    const chat = await change('api_ok');
+    assert.deepEqual([chat.privacy, chat.gatewayLock, chat.lockWarn], ['api_ok', 'off', false]);
+  });
+
+  it('keeps the full warning after "New chat"', async () => {
+    const g = gateway();
+    await openApi(g);
+    await change('local_only');
+    g.lock = false;
+    await read();
+    view.now.newChat();
+    const chat = await view.settle();
+    assert.equal(chat.lockWarn, true);
+    assert.match(lockLine(chat.privacy, chat.gatewayLock, chat.lockWarn), /Bots and other devices/);
+  });
+
+  it('reads the lock past the browser cache', async () => {
+    const g = gateway();
+    await open(g);
+    const caches = [];
+    const answer = globalThis.fetch;
+    globalThis.fetch = (address, init = {}) => {
+      if (!init.method) caches.push(init.cache);
+      return answer(address, init);
+    };
+    await read();
+    assert.deepEqual(caches, ['no-store']);
   });
 
   it('asks to choose again when a lost answer turned the lock off', async () => {
@@ -222,6 +267,266 @@ describe('the lock in the chat', () => {
     assert.equal((await read()).lockWarn, true);
     g.answers['PUT /api/settings/local-only'] = () => json({ enabled: true });
     assert.equal((await change('api_ok')).lockWarn, false);
+  });
+});
+
+// Words that leave: the level they go with, wherever it is named.
+describe('the level a message goes with', () => {
+  const LOCK = 'GET /api/settings/local-only';
+  const USE = 'POST /api/model-picker/use';
+  const PUT = 'PUT /api/settings/local-only';
+  const STREAM = '/messages/stream';
+  /** A gateway that takes the chat's creation and refuses the message itself. */
+  const sending = () => {
+    const g = gateway();
+    g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+    g.answers['POST /api/sessions'] = () => json({ id: 'n1' });
+    for (const sid of ['s1', 'n1']) g.answers[`POST /api/sessions/${sid}/messages/stream`] = () => json({ error: 'No.' }, 500);
+    return g;
+  };
+  /** What each request and queued message said about the level. */
+  const levels = (g) => [
+    ...g.sent.filter((r) => r.method === 'POST' && (r.path.endsWith(STREAM) || r.path === '/api/sessions' || r.path.endsWith('/use')))
+      .map((r) => `${r.path.split('/').at(-1)} ${r.body.privacy_class}`),
+    ...globalThis.standInQueued.map((q) => `queued ${q[3].privacy_class}`),
+  ];
+  /** Waits for the thing itself, so that a slow computer only takes longer. */
+  const until = async (there) => {
+    for (let i = 0; i < 50 && !there(); i++) await view.settle();
+  };
+  const press = async (how = 'send') => {
+    globalThis.standInQueued.length = 0;
+    view.now.changePrompt('hello');
+    await view.settle();
+    const done = how === 'send' ? view.now.slash.submit() : view.now.queueDraft('queue');
+    await view.settle();
+    return done;
+  };
+  /** An answer to hold back: when it was asked for, and how to give it. */
+  const hold = (g, what, body) => {
+    const held = {};
+    held.asked = new Promise((asked) => {
+      g.answers[what] = () => {
+        delete g.answers[what];
+        return new Promise((r) => {
+          held.give = () => r(json(body));
+          asked();
+        });
+      };
+    });
+    return held;
+  };
+
+  it('is Local Only while either switch is unanswered', async () => {
+    for (const next of ['local_only', 'api_ok']) {
+      const g = sending();
+      if (next === 'local_only') await openApi(g);
+      else await open(g);
+      g.sent.length = 0;
+      g.answers[PUT] = () => new Promise(() => {});
+      void view.now.changePrivacy(next);
+      await view.settle();
+      await press();
+      await until(() => levels(g).length >= 2);
+      assert.deepEqual(levels(g), ['use local_only', 'stream local_only'], next);
+      view.unmount();
+    }
+  });
+
+  it('is Local Only on a page just opened', async () => {
+    const g = sending();
+    await open(g);
+    await press();
+    await until(() => levels(g).length >= 2);
+    assert.deepEqual(levels(g), ['use local_only', 'stream local_only']);
+  });
+
+  it("is never wider than the chat's own", async () => {
+    const g = sending();
+    await open({ chatPrivacy: 'local_only' });
+    await change('api_ok');
+    g.sent.length = 0;
+    await press();
+    await until(() => levels(g).length >= 2);
+    assert.deepEqual(levels(g), ['use local_only', 'stream local_only']);
+  });
+
+  it('stays Local Only when the lock was unreadable at the press and reads off a moment later', async () => {
+    for (const how of ['send', 'queue']) {
+      const g = sending();
+      await openApi(g);
+      g.answers[LOCK] = () => json({}, 500);
+      assert.equal((await read()).lockUnknown, true);
+      delete g.answers[LOCK];
+      g.sent.length = 0;
+      await press(how);
+      await until(() => levels(g).length >= 2);
+      assert.equal(view.now.lockUnknown, false);
+      const expected = how === 'send' ? ['use local_only', 'stream local_only'] : ['use local_only', 'queued local_only'];
+      assert.deepEqual(levels(g), expected, how);
+      view.unmount();
+    }
+  });
+
+  it('stays Local Only when "API allowed" is chosen while the message is being checked', async () => {
+    const cases = [
+      ['send', 's1', ['use local_only', 'stream local_only']],
+      ['send', null, ['sessions local_only', 'stream local_only']],
+      ['queue', 's1', ['use local_only', 'queued local_only']],
+    ];
+    for (const [how, chatId, expected] of cases) {
+      const g = sending();
+      await open({ chatId });
+      g.sent.length = 0;
+      const held = hold(g, LOCK, { enabled: false });
+      const done = press(how);
+      // Only now was Send certainly pressed, and the message is being checked.
+      await held.asked;
+      assert.equal((await change('api_ok')).privacy, 'api_ok');
+      held.give();
+      await done;
+      await until(() => levels(g).length >= expected.length);
+      assert.deepEqual(levels(g), expected, `${how} ${chatId}`);
+      view.unmount();
+    }
+  });
+
+  it('starts a new chat as Local Only when the lock stops being readable on the way', async () => {
+    const g = sending();
+    await open({ chatId: null });
+    await change('api_ok');
+    g.sent.length = 0;
+    g.answers[LOCK] = () => json({}, 500);
+    await press();
+    await until(() => levels(g).length >= 2);
+    assert.deepEqual(levels(g), ['sessions local_only', 'stream local_only']);
+  });
+
+  const EXPLAINED = /Checked as Local Only, as shown when you pressed Send\. Press Send again\.$/;
+  /** A gateway that refuses an online model asked for as Local Only. */
+  const refusing = () => {
+    const g = sending();
+    g.pin = { pin: null };
+    g.answers[USE] = (body) =>
+      body.privacy_class === 'local_only' ? json({ error: 'Local Only allows no online model.' }, 409) : json(body);
+    return g;
+  };
+  const picked = async () => {
+    view.now.chooseModel({ provider: 'openai', model_id: 'not-listed', name: 'x' });
+    await view.settle();
+  };
+  const uses = (g) => g.sent.filter((r) => r.path.endsWith('/use')).map((r) => r.body.privacy_class);
+
+  it('does not mark a model refused only for the level at the press', async () => {
+    for (const chatId of ['s1', null]) {
+      for (const why of ['unreadable', 'chosen meanwhile']) {
+        const g = refusing();
+        await open({ chatId });
+        let held;
+        if (why === 'unreadable') {
+          await change('api_ok');
+          g.answers[LOCK] = () => json({}, 500);
+          await read();
+          delete g.answers[LOCK];
+          await picked();
+          await press();
+        } else {
+          await picked();
+          held = hold(g, LOCK, { enabled: false });
+          const done = press();
+          await held.asked;
+          await change('api_ok');
+          held.give();
+          await done;
+        }
+        await until(() => view.now.error !== null);
+        assert.match(view.now.error, EXPLAINED, `${why} ${chatId}`);
+        g.sent.length = 0;
+        await press();
+        await until(() => levels(g).some((l) => l.startsWith('stream')));
+        assert.deepEqual(uses(g), ['api_ok'], `${why} ${chatId}`);
+        view.unmount();
+      }
+    }
+  });
+
+  it('still marks a model refused at the level the page has', async () => {
+    const g = refusing();
+    await open({ chatId: null });
+    await picked();
+    await press();
+    await until(() => view.now.error !== null);
+    assert.doesNotMatch(view.now.error, EXPLAINED);
+    g.sent.length = 0;
+    await press();
+    await view.settle();
+    assert.deepEqual(uses(g), []);
+  });
+
+  it('notes the level before the box is read as a command', async () => {
+    const g = sending();
+    await open(g);
+    let parsed;
+    globalThis.standInParsing = new Promise((r) => (parsed = r));
+    try {
+      g.sent.length = 0;
+      view.now.changePrompt('//hello');
+      await view.settle();
+      const done = view.now.slash.submit();
+      await change('api_ok');
+      parsed();
+      await done;
+      await until(() => levels(g).length >= 2);
+      assert.deepEqual(levels(g), ['use local_only', 'stream local_only']);
+    } finally {
+      globalThis.standInParsing = undefined;
+    }
+  });
+
+  it('queues at the level of the press after "a reply is being written"', async () => {
+    const g = sending();
+    await open();
+    let answer;
+    g.answers['POST /api/sessions/s1/messages/stream'] = () => new Promise((r) => (answer = () => r(json({ status: 'working' }, 409))));
+    g.sent.length = 0;
+    await press();
+    await until(() => answer);
+    await change('api_ok');
+    answer();
+    await until(() => globalThis.standInQueued.length > 0);
+    assert.equal(globalThis.standInQueued[0][3].privacy_class, 'local_only');
+  });
+
+  it('reads the lock again once "API allowed" worked', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    g.sent.length = 0;
+    await change('api_ok');
+    assert.deepEqual(g.sent.filter((r) => r.path === '/api/settings/local-only').map((r) => r.method), ['PUT', 'GET']);
+  });
+});
+
+describe('reading on opening', () => {
+  it('reads each time it opens, and not while open or closed', async () => {
+    let reads = 0;
+    const read = () => void (reads += 1);
+    const sheet = mount(() => {
+      const [open, setOpen] = globalThis.standInReact.useState(false);
+      useReadOnOpen(open, read);
+      return setOpen;
+    });
+    view = sheet;
+    const set = async (open) => {
+      sheet.now(open);
+      await sheet.settle();
+      return reads;
+    };
+    assert.equal(reads, 0);
+    assert.equal(await set(true), 1);
+    assert.equal(await set(true), 1);
+    assert.equal(await set(false), 1);
+    assert.equal(await set(true), 2);
   });
 });
 

@@ -178,7 +178,7 @@ export function switchResult(next: Level, was: Level, status: number, data: unkn
   if (next === 'local_only' && !answer.enabled) return unsure('Harness answered that the lock is still off.');
   const error =
     next === 'api_ok' && answer.enabled
-      ? 'Harness answered that the lock is still on, so nothing from here goes to an online model.'
+      ? 'Could not allow online models: Harness answered that the lock is still on, so nothing from here goes to an online model.'
       : null;
   return { level: answer.enabled ? 'local_only' : 'api_ok', lock: lockWord(answer.enabled), source: answer.source, error, unsure: false };
 }
@@ -212,4 +212,16 @@ export function privacyShortLabel(privacyClass: unknown): string {
     default:
       return 'Privacy unknown';
   }
+}
+
+/**
+ * The words under a reply that did not end by itself, the same as in the full
+ * layout. A copied reply says `cut_off` itself, another one in its metrics.
+ */
+export function replyMarks(payload: unknown): string[] {
+  if (!isRecord(payload)) return [];
+  const marks: string[] = [];
+  if (payload.stopped_early) marks.push('Stopped early · tokens and cost not reported');
+  if ((isRecord(payload.metrics) && payload.metrics.cut_off) || payload.cut_off) marks.push('Cut off · reached the length limit');
+  return marks;
 }

@@ -429,25 +429,26 @@ async fn search_redacts_each_matching_line_before_serializing() {
     let ant = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEf";
     let ghp = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
     let canary = crate::egress::WORKSPACE_CANARY_TOKEN;
-    std::fs::write(e.ws.join("keys.txt"), format!("{ant}\n{ghp}\n{canary}\n")).unwrap();
-    let bodies = ["AbCdEfGhIjKlMnOp", "ant-api03", "ghp_", "CANARY"];
-    for q in bodies {
+    std::fs::write(e.ws.join("keys.txt"), format!("needle {ant}\nneedle {ghp}\nneedle {canary}\n")).unwrap();
+    // A word beside the keys is found; a word that only the keys hold is not.
+    // The mark of the last line holds "CANARY", so that word is shown text.
+    let queries = [("needle", true), ("AbCdEfGhIjKlMnOp", false), ("ant-api03", false), ("ghp_", false), ("CANARY", true)];
+    let hidden = |s: &str| !s.contains("QrStUvWxYz0123456789") && !s.contains(canary);
+    for (n, (q, found)) in queries.into_iter().enumerate() {
         let (_, v) = call(&e, &body("search", json!({"query": q}), "s", "read_only")).await;
-        assert_eq!(v["status"], "executed", "{v}");
-        let s = v.to_string();
-        assert!(!s.contains("QrStUvWxYz0123456789") && !s.contains(canary), "{q}: {s}");
-        // Still well-formed JSON with the match present (only its text redacted).
+        assert!(v["status"] == "executed", "query {n}: not executed");
+        assert!(hidden(&v.to_string()), "query {n}: not marked");
+        // Still well-formed JSON, the match present with only its text redacted.
         let out: Value = serde_json::from_str(v["stdout"].as_str().unwrap()).unwrap();
-        assert!(!out["matches"].as_array().unwrap().is_empty(), "{q}: {out}");
+        assert!(out["matches"].as_array().unwrap().is_empty() != found, "query {n}: matches");
     }
     let journal = serde_json::to_string(&e.db.list_journal().unwrap()).unwrap();
-    assert!(!journal.contains("QrStUvWxYz0123456789") && !journal.contains(canary), "{journal}");
+    assert!(hidden(&journal), "the journal is not marked");
 
-    for q in bodies {
+    for (n, (q, found)) in queries.into_iter().enumerate() {
         let (_, v) = code_mode_call(&e, json!({"ops": [{"op": "search", "query": q}]}), None);
-        assert!(!v["results"][0]["data"]["matches"].as_array().unwrap().is_empty(), "{v}");
-        let s = v.to_string();
-        assert!(!s.contains("QrStUvWxYz0123456789") && !s.contains(canary), "{q}: {s}");
+        assert!(v["results"][0]["data"]["matches"].as_array().unwrap().is_empty() != found, "query {n}: code mode matches");
+        assert!(hidden(&v.to_string()), "query {n}: code mode not marked");
     }
 }
 
