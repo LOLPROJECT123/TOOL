@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { BOT_STOP_FAILED, CHANNEL_STOPPED, isStoppedReply, MAY_STILL_RUN, NOTHING_SENT, Run, STILL_RUNNING } from '../stops';
+import { arrived, clearAcceptedInput, notTaken, postMessage, silentBots } from './botSend';
 
 interface Member {
   id: string;
@@ -51,7 +53,21 @@ export const TeamWorkspacePanel: React.FC = () => {
   const [activeChannelId, setActiveChannelId] = useState<string>('');
   const [messages, setMessages] = useState<ChannelMsg[]>([]);
   const [msgInput, setMsgInput] = useState('Hey @developer and @researcher, summarize our release readiness.');
+  // Why a post to a channel did not go, by channel.
+  const [notices, setNotices] = useState<Record<string, string>>({});
+  // The channel on screen, for answers that arrive after it was left.
+  const shownChannel = useRef('');
+  // The lines of the channel on screen, as last read. Null when that is not known.
+  const known = useRef<{ cid: string; ids: Set<string> } | null>(null);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  // What a Stop did, for the channel it was said about ('' for none yet).
+  const [stopNote, setStopNote] = useState<{ cid: string; text: string; failed?: boolean } | null>(null);
+  // The channel whose post is running: Stop is shown there only.
+  const [workingChannel, setWorkingChannel] = useState('');
+  // The post a Stop would end, and its channel once known.
+  const running = useRef<{ run: Run; cid: string; sentText: string } | null>(null);
+  const messageRef = useRef<HTMLInputElement>(null);
 
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [newTicketTitle, setNewTicketTitle] = useState('');
@@ -96,12 +112,26 @@ export const TeamWorkspacePanel: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!activeChannelId) return;
-    fetch(`/api/channels/${encodeURIComponent(activeChannelId)}/messages`)
-      .then((r) => r.json())
-      .then((d) => setMessages(d.messages || []))
-      .catch(() => {});
+    shownChannel.current = activeChannelId;
+    setMessages([]);
+    if (activeChannelId) void loadMessages(activeChannelId);
   }, [activeChannelId]);
+
+  const loadMessages = async (cid: string) => {
+    try {
+      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
+      if (!r.ok) return;
+      const data = await r.json();
+      // Another channel was opened meanwhile: these are not its messages.
+      if (shownChannel.current !== cid) return;
+      setMessages(data.messages || []);
+      known.current = { cid, ids: new Set((data.messages || []).map((m: ChannelMsg) => m.id)) };
+    } catch {
+      // ignore offline
+    }
+  };
+
+  const setNotice = (cid: string, notice: string) => setNotices((all) => ({ ...all, [cid]: notice }));
 
   const ensureDefaultChannel = async (): Promise<string> => {
     if (activeChannelId) return activeChannelId;
@@ -116,33 +146,114 @@ export const TeamWorkspacePanel: React.FC = () => {
       }),
     });
     const created: Channel = await res.json();
+    if (!res.ok || !created.id) throw new Error('no channel');
     await loadAll();
+    shownChannel.current = created.id;
+    // A channel just made has no lines yet.
+    known.current = { cid: created.id, ids: new Set() };
     setActiveChannelId(created.id);
     return created.id;
   };
 
+  const release = () => {
+    running.current = null;
+    setSending(false);
+    setStopping(false);
+  };
+
+  // What is stored may have changed, whether the bots answered or were stopped.
+  const reload = (cid: string) => Promise.all([loadMessages(cid), loadAll()]);
+
   const postChannelMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!msgInput.trim() || sending) return;
+    const sentText = msgInput;
+    if (!sentText.trim() || sending) return;
+    const run = new Run();
+    const current = { run, cid: '', sentText };
+    running.current = current;
+    setNotice(activeChannelId, '');
+    setWorkingChannel(activeChannelId);
     setSending(true);
+    setStopNote(null);
     try {
-      const cid = await ensureDefaultChannel();
-      await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender_handle: 'you',
-          sender_kind: 'human',
-          content: msgInput,
-        }),
-      });
-      setMsgInput('');
-      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
-      if (r.ok) setMessages((await r.json()).messages || []);
-      await loadAll();
+      let cid: string;
+      try {
+        cid = await ensureDefaultChannel();
+      } catch {
+        if (!run.over) setNotice(activeChannelId, 'Could not send: no channel could be opened.');
+        return;
+      }
+      // Stopped before it was sent.
+      if (run.over) return;
+      current.cid = cid;
+      setWorkingChannel(cid);
+      // The ids read before this post. A later post needs a later read.
+      const before = known.current?.cid === cid ? known.current.ids : null;
+      known.current = null;
+      const result = await postMessage(
+        `/api/channels/${encodeURIComponent(cid)}/messages`,
+        { sender_handle: 'you', sender_kind: 'human', content: sentText },
+        run.headers(),
+      );
+      // Already stopped: nothing that comes now is shown.
+      if (run.over) return;
+      const stopped = isStoppedReply(result.status, result.data);
+      // A lost answer can leave the post in the channel.
+      const there =
+        !result.sent &&
+        !result.reason &&
+        result.data?.held_back !== true &&
+        (await arrived(
+          `/api/channels/${encodeURIComponent(cid)}/messages`,
+          before,
+          (m) => m.sender_kind === 'human' && m.content.trim() === sentText.trim(),
+        ));
+      // A Stop during that read says what happened.
+      if (run.over) return;
+      // The box is emptied only of what was posted.
+      if (stopped || result.sent || there) setMsgInput((prev) => clearAcceptedInput(prev, sentText));
+      // A lost answer: the gateway may still be at it.
+      const lost = !result.sent && !result.reason && result.data?.held_back !== true;
+      const said = there ? 'Your post is in the channel, but the answer was lost. Bots you named may have replied or may still be working. A paid model may still bill it.' : result.reason ? result.notice : notTaken(result, there);
+      if (stopped) setStopNote({ cid, text: CHANNEL_STOPPED });
+      else if (result.sent) setNotice(cid, silentBots(result.data?.agent_errors));
+      else {
+        // A notice for a stored post already says that the bots may still be working.
+        const more = !lost ? '' : said === result.notice ? MAY_STILL_RUN : there === null ? STILL_RUNNING : '';
+        setNotice(cid, more ? `${said} ${more}` : said);
+      }
+      await reload(cid);
     } finally {
-      setSending(false);
+      run.finish();
+      if (running.current === current) {
+        release();
+        // The post is over: "could not confirm the stop" is no longer the news.
+        setStopNote((note) => (note?.failed ? null : note));
+      }
     }
+  };
+
+  const stop = async () => {
+    const current = running.current;
+    if (!current) return;
+    setStopNote(null);
+    messageRef.current?.focus();
+    const result = await current.run.stop(() => setStopping(true));
+    if (result === null || running.current !== current) return;
+    if (result === 'unsent') {
+      release();
+      setStopNote({ cid: current.cid, text: NOTHING_SENT });
+      return;
+    }
+    if (result === 'stopped') {
+      release();
+      setStopNote({ cid: current.cid, text: CHANNEL_STOPPED });
+      setMsgInput((prev) => clearAcceptedInput(prev, current.sentText));
+      await reload(current.cid);
+      return;
+    }
+    setStopping(false);
+    if (result === 'failed') setStopNote({ cid: current.cid, text: BOT_STOP_FAILED, failed: true });
   };
 
   const createTicket = async (e: React.FormEvent) => {
@@ -245,8 +356,26 @@ export const TeamWorkspacePanel: React.FC = () => {
             )}
           </div>
 
+          {notices[activeChannelId] && (
+            <div
+              role="alert"
+              style={{
+                fontSize: 12.5,
+                color: 'var(--danger-text)',
+                background: 'rgba(217, 48, 37, 0.08)',
+                border: '1px solid rgba(217, 48, 37, 0.25)',
+                borderRadius: 10,
+                padding: '7px 12px',
+                marginBottom: 8,
+              }}
+            >
+              {notices[activeChannelId]}
+            </div>
+          )}
+
           <form onSubmit={postChannelMessage} style={{ display: 'flex', gap: 8 }}>
             <input
+              ref={messageRef}
               type="text"
               className="text-input"
               value={msgInput}
@@ -254,10 +383,35 @@ export const TeamWorkspacePanel: React.FC = () => {
               placeholder="Message team channel with @developer or @researcher..."
               style={{ flex: 1 }}
             />
-            <button type="submit" className="btn primary" disabled={sending}>
-              {sending ? 'Dispatching…' : 'Post to Channel'}
-            </button>
+            {sending && workingChannel === activeChannelId ? (
+              <button
+                key="stop"
+                type="button"
+                className="btn"
+                disabled={stopping}
+                style={{ minHeight: 44, minWidth: 44 }}
+                // The second click of a double click on Post lands here.
+                onClick={(e) => {
+                  if (e.detail < 2) void stop();
+                }}
+              >
+                {stopping ? 'Stopping…' : 'Stop'}
+              </button>
+            ) : (
+              <button key="post" type="submit" className="btn primary" disabled={sending}>
+                Post to Channel
+              </button>
+            )}
           </form>
+          <div role="status" aria-live="polite" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
+            {sending &&
+              (workingChannel !== activeChannelId
+                ? `A post to #${channels.find((c) => c.id === workingChannel)?.name ?? 'another channel'} is still being answered. You can stop it there.`
+                : stopping ? 'Stopping…' : 'Dispatching…')}
+            {stopNote && (!stopNote.cid || stopNote.cid === activeChannelId) && (
+              <span style={stopNote.failed ? { color: 'var(--danger-text)' } : undefined}> {stopNote.text}</span>
+            )}
+          </div>
         </div>
 
         <div className="grid-2">

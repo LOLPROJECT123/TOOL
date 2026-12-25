@@ -668,6 +668,49 @@ async fn the_export_is_otlp_json_and_shows_what_it_holds_first() {
 }
 
 #[test]
+fn the_preview_list_names_every_field_a_span_can_write() {
+    // Every column is filled. There is no `..`, so a new one has to be added here.
+    let row = |kind: &str| Row {
+        span_id: "0123456789abcdef".into(),
+        trace_id: "0123456789abcdef0123456789abcdef".into(),
+        parent_id: Some("fedcba9876543210".into()),
+        session_id: "s".into(),
+        kind: kind.into(),
+        status: "declined".into(),
+        start_ns: 1,
+        duration_ns: Some(1),
+        provider: Some("claude".into()),
+        model_asked: Some("asked".into()),
+        model_served: Some("served".into()),
+        input_tokens: Some(1),
+        output_tokens: Some(1),
+        cached_tokens: Some(1),
+        ttft_ms: Some(1.0),
+        ttft_source: Some("measured".into()),
+        error_class: Some("provider_declined".into()),
+        retry_count: Some(1),
+        harness_version: "1".into(),
+        privacy_class: Some("api_ok".into()),
+        left_computer: Some(true),
+        decline_category: Some("other".into()),
+        served_tracked: true,
+    };
+    // Some fields are written for one kind of span only.
+    let rows = [row("turn"), row("model_call"), row("compaction")];
+    let doc = export::otlp(&rows);
+    let written: std::collections::BTreeSet<&str> = doc["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["attributes"].as_array().unwrap())
+        .map(|a| a["key"].as_str().unwrap())
+        .collect();
+    let listed: std::collections::BTreeSet<&str> = export::FIELDS.iter().copied().collect();
+    assert_eq!(written, listed);
+    assert_eq!(export::present_fields(&rows), export::FIELDS);
+}
+
+#[test]
 fn the_module_has_no_way_to_send_anything() {
     for source in [include_str!("mod.rs"), include_str!("store.rs"), include_str!("export.rs"), include_str!("routes.rs")] {
         for name in ["reqwest", "TcpStream", "UdpSocket", "hyper::", "http_client"] {

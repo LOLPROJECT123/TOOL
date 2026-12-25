@@ -320,9 +320,15 @@ export const NeedsYouInboxPanel: React.FC = () => {
       body: JSON.stringify({ payload_hash: card.payload_hash, secret: val }),
     });
     const d = await res.json().catch(() => ({}));
+    const where =
+      d.kept === true
+        ? " in your system's key store. It stays after a restart."
+        : d.kept === false
+          ? ' in memory only. Enter it again after a restart.'
+          : '.';
     setFeedback(
       res.ok
-        ? 'Secret stored directly in OS keychain vault (omitted from logs & transcripts).'
+        ? [`Saved the ${card.provider} key${where}`, d.notice].filter(Boolean).join(' ')
         : d.error || 'Failed to store secret.',
     );
     await loadInbox();
@@ -349,7 +355,7 @@ export const NeedsYouInboxPanel: React.FC = () => {
           <h3 className="card-title">Needs you</h3>
           <p className="muted" style={{ margin: '4px 0 0' }}>
             Approvals, questions and key requests from your chats. Approving needs the approval's one-time code.
-            Keys you enter go to the system keychain, never to chats or logs.
+            Keys you enter go to your system&apos;s key store, or stay in memory if it can&apos;t keep them. They never go to chats or logs.
           </p>
         </div>
         <div className="control-group" style={{ flexWrap: 'wrap', gap: 8 }}>

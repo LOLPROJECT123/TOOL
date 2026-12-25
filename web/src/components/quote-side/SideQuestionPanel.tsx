@@ -415,6 +415,8 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
 
     setBusy(true);
     setError(null);
+    // Once it has left, a lost connection does not say what became of it.
+    let sent = false;
     try {
       let model = picked;
       if (!model) {
@@ -427,6 +429,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
         if (isLocalBtwModel(checked.model)) model = checked.model;
       }
 
+      sent = true;
       const res = await fetch('/api/btw/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -460,7 +463,11 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = ({
       if (!isRequestCurrent(seq, askSeqRef.current, activeRef.current)) {
         return;
       }
-      setError("Can't reach Harness. The question was not answered.");
+      setError(
+        sent
+          ? "Could not reach the gateway, so TOOL can't tell whether the question was answered. A paid model may still bill it."
+          : "Can't reach Harness. The question was not answered.",
+      );
     } finally {
       if (isRequestCurrent(seq, askSeqRef.current, activeRef.current)) {
         setBusy(false);

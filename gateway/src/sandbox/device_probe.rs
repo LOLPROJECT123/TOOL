@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The one argument that makes the gateway act as the check's child.
 pub const CHILD_ARG: &str = "__sandbox-device-probe";
@@ -43,6 +43,15 @@ const FOLDER_PREFIX: &str = "harness-device-check-";
 const CHECKER: &str = "harness-device-check.exe";
 /// A younger folder may belong to a check that is still running.
 const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
+/// How long a "could not check" answer is used before a git command checks
+/// again: after the first check, and after each one that follows.
+const FIRST_WAIT: Duration = Duration::from_secs(5 * 60);
+const LATER_WAIT: Duration = Duration::from_secs(30 * 60);
+/// Checks that git commands may start, the first one included. After these
+/// only the owner's "Check again" checks.
+const AUTOMATIC_TRIES: u32 = 3;
+/// Said when "Check again" could not check and a refusal stays.
+const EARLIER_KEPT: &str = "This check could not be done. The earlier answer is kept.";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -81,9 +90,35 @@ impl DeviceCheck {
             return None;
         }
         Some(format!(
-            "Not run: this Windows computer does not let sandboxed programs open {}. git needs that, so git is not started in the sandbox. Nothing on this computer was changed. Commands that do not need it still work. The owner can check again: Terminal & Sandbox > Sandbox health > Check again.",
+            "Not run: this Windows computer does not let sandboxed programs open {}. git needs that, so git is not started in the sandbox. Nothing on this computer was changed, and TOOL does not change Windows to make it work. Commands that do not need it still work. The owner can use git in a normal terminal. The owner can check again: Terminal & Sandbox > Sandbox health > Check again.",
             denied.join(" or ")
         ))
+    }
+
+    /// An answer that stays: git is refused, or both devices work. Anything
+    /// else has a "could not check" in it and no refusal.
+    fn is_settled(&self) -> bool {
+        self.git_refusal().is_some()
+            || (self.nul == DeviceState::Works && self.mount_point_manager == DeviceState::Works)
+    }
+
+    /// What the owner can do, as plain sentences. `tries_used_up`: no git
+    /// command will check again.
+    pub(crate) fn what_to_do(&self, tries_used_up: bool) -> Vec<String> {
+        let steps: &[&str] = if self.git_refusal().is_some() {
+            &[
+                "Windows decides this, not TOOL.",
+                "TOOL does not change Windows to make it work, and it never runs a command outside the sandbox instead.",
+                "You can still use git in a normal terminal.",
+            ]
+        } else if self.is_settled() {
+            &[]
+        } else if tries_used_up {
+            &["You can press Check again."]
+        } else {
+            &["TOOL tries the check again with a later git command. You can also press Check again."]
+        };
+        steps.iter().map(|s| s.to_string()).collect()
     }
 
     /// One plain sentence for the owner.
@@ -185,38 +220,99 @@ where
     }
 }
 
-/// The answer, kept for the life of the process. Only one check runs at a
-/// time.
+/// A kept answer.
+#[derive(Clone, Copy)]
+struct Answer {
+    check: DeviceCheck,
+    found_at: Instant,
+    /// Checks so far that count towards `AUTOMATIC_TRIES`. The owner's
+    /// "Check again" starts the count over, as a first check does.
+    tries: u32,
+    /// The last "Check again" could not check, so this is the answer from
+    /// before it.
+    earlier_kept: bool,
+}
+
+impl Answer {
+    fn tries_used_up(&self) -> bool {
+        !self.check.is_settled() && self.tries >= AUTOMATIC_TRIES
+    }
+
+    /// Whether a git command goes by this answer instead of checking again.
+    fn is_usable(&self, now: Instant) -> bool {
+        let wait = if self.tries <= 1 { FIRST_WAIT } else { LATER_WAIT };
+        self.check.is_settled() || self.tries_used_up() || now.duration_since(self.found_at) < wait
+    }
+}
+
+/// The answer, and when it was found. An answer that says "works" or
+/// "denied" stays until the owner checks again; "could not check" is tried
+/// again, with a limit. A refusal is not replaced by "could not check".
+/// Only one check runs at a time.
 pub(crate) struct Gate {
     lock: tokio::sync::Mutex<()>,
-    last: RwLock<Option<DeviceCheck>>,
+    last: RwLock<Option<Answer>>,
+    /// Tests only: seconds added to the clock.
+    #[cfg(test)]
+    skew: std::sync::atomic::AtomicU64,
 }
 
 impl Gate {
     pub const fn new() -> Self {
-        Self { lock: tokio::sync::Mutex::const_new(()), last: RwLock::new(None) }
+        Self {
+            lock: tokio::sync::Mutex::const_new(()),
+            last: RwLock::new(None),
+            #[cfg(test)]
+            skew: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
-    pub fn last(&self) -> Option<DeviceCheck> {
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + Duration::from_secs(self.skew.load(Ordering::SeqCst));
+        now
+    }
+
+    /// Tests only: let time pass for this gate.
+    #[cfg(test)]
+    pub(crate) fn advance(&self, by: Duration) {
+        self.skew.fetch_add(by.as_secs(), Ordering::SeqCst);
+    }
+
+    fn kept(&self) -> Option<Answer> {
         *self.last.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The kept answer, or the result of running the check now.
-    /// `again` runs it even when there is an answer.
+    pub fn last(&self) -> Option<DeviceCheck> {
+        self.kept().map(|a| a.check)
+    }
+
+    /// The kept answer while it is usable, or the result of running the
+    /// check now. `again` runs it even then.
     pub async fn check<F, Fut>(&self, again: bool, deadline: Duration, launch: F) -> DeviceCheck
     where
         F: FnOnce(Arc<AtomicBool>) -> Fut,
         Fut: Future<Output = Result<LaunchOutput, String>>,
     {
         let _one = self.lock.lock().await;
-        if !again {
-            if let Some(c) = self.last() {
-                return c;
+        let kept = self.kept();
+        if let Some(a) = kept {
+            if !again && a.is_usable(self.now()) {
+                return a.check;
             }
         }
         let found = check_devices(deadline, launch).await;
-        *self.last.write().unwrap_or_else(|e| e.into_inner()) = Some(found);
-        found
+        let tries = match kept {
+            Some(a) if !again => a.tries + 1,
+            _ => 1,
+        };
+        // Only "Check again" gets here with a refusal already kept.
+        let earlier = kept.filter(|a| a.check.git_refusal().is_some() && !found.is_settled());
+        let check = earlier.map_or(found, |a| a.check);
+        let answer = Answer { check, found_at: self.now(), tries, earlier_kept: earlier.is_some() };
+        *self.last.write().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+        check
     }
 
     /// Why `program` must not be started, if it must not. The check runs
@@ -268,7 +364,7 @@ async fn stopped(cancel: &AtomicBool) {
 /// The last look before a start: a Stop wins over a refusal.
 fn stopped_or_refused(cancel: &AtomicBool, why: Option<String>) -> Option<Result<LaunchOutput, String>> {
     if cancel.load(Ordering::SeqCst) {
-        let nothing = LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: false, cancelled: true };
+        let nothing = LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: false, cancelled: true, tool_lines: Vec::new() };
         return Some(Ok(nothing));
     }
     why.map(Err)
@@ -317,6 +413,15 @@ fn describe_launch(
 /// The last answer, without running anything.
 pub fn last_check() -> Option<DeviceCheck> {
     GATE.last()
+}
+
+/// The gate the owner's status page reads.
+fn status_gate() -> &'static Gate {
+    #[cfg(test)]
+    if let Some(gate) = TEST_GATE.get() {
+        return gate;
+    }
+    &GATE
 }
 
 /// Called before a command is started in the AppContainer.
@@ -431,12 +536,17 @@ pub(crate) fn remove_leftovers(temp: &Path, now: SystemTime) -> usize {
 /// At start-up. Only Windows makes these folders.
 pub fn remove_leftovers_in_background() {
     #[cfg(target_os = "windows")]
-    std::thread::spawn(|| {
-        let removed = remove_leftovers(&std::env::temp_dir(), SystemTime::now());
-        if removed > 0 {
-            tracing::info!(removed, "Removed old sandbox check folders");
+    {
+        let started = std::thread::Builder::new().spawn(|| {
+            let removed = remove_leftovers(&std::env::temp_dir(), SystemTime::now());
+            if removed > 0 {
+                tracing::info!(removed, "Removed old sandbox check folders");
+            }
+        });
+        if let Err(e) = started {
+            tracing::warn!(error = %e, "Could not start removing old sandbox check folders");
         }
-    });
+    }
 }
 
 /// True for exactly `<gateway> __sandbox-device-probe`.
@@ -489,18 +599,33 @@ pub struct DeviceReport {
     pub applies: bool,
     pub devices: Option<DeviceCheck>,
     pub message: String,
+    /// What the owner can do about the message; empty when nothing is needed.
+    pub what_to_do: Vec<String>,
     /// Filled by "Check again".
     pub programs: Vec<ProgramCheck>,
 }
 
-fn report(devices: Option<DeviceCheck>, programs: Vec<ProgramCheck>) -> DeviceReport {
+fn report(devices: Option<DeviceCheck>, tries_used_up: bool, programs: Vec<ProgramCheck>) -> DeviceReport {
     let applies = cfg!(target_os = "windows");
     let message = match (applies, &devices) {
         (false, _) => "This check is not needed on this system.",
         (true, None) => "Not checked yet. It is checked before the first git command in the sandbox.",
         (true, Some(c)) => c.summary(),
     };
-    DeviceReport { applies, devices: devices.filter(|_| applies), message: message.into(), programs }
+    let devices = devices.filter(|_| applies);
+    let what_to_do = devices.map(|c| c.what_to_do(tries_used_up)).unwrap_or_default();
+    DeviceReport { applies, devices, message: message.into(), what_to_do, programs }
+}
+
+/// The report on what `gate` holds. Runs nothing.
+fn gate_report(gate: &Gate, programs: Vec<ProgramCheck>) -> DeviceReport {
+    let kept = gate.kept();
+    let tries_used_up = kept.is_some_and(|a| a.tries_used_up());
+    let mut shown = report(kept.map(|a| a.check), tries_used_up, programs);
+    if shown.applies && kept.is_some_and(|a| a.earlier_kept) {
+        shown.message = format!("{} {}", EARLIER_KEPT, shown.message);
+    }
+    shown
 }
 
 const PROGRAM_OK: &str = "HARNESS_PROGRAM_OK";
@@ -619,12 +744,12 @@ mod real {
                 program_row(name, run_program(parts).await)
             });
         }
-        report(Some(devices), programs)
+        gate_report(&GATE, programs)
     }
 }
 
 async fn status_handler(_owner: crate::principal::OwnerOnly) -> Json<DeviceReport> {
-    Json(report(last_check(), Vec::new()))
+    Json(gate_report(status_gate(), Vec::new()))
 }
 
 /// "Check again".
@@ -632,7 +757,7 @@ async fn recheck_handler(_owner: crate::principal::OwnerOnly) -> Json<DeviceRepo
     #[cfg(target_os = "windows")]
     return Json(real::full().await);
     #[cfg(not(target_os = "windows"))]
-    Json(report(None, Vec::new()))
+    Json(report(None, false, Vec::new()))
 }
 
 /// Owner only.

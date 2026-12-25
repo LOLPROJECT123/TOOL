@@ -874,6 +874,13 @@ impl Permit {
         actual
     }
 
+    /// The same permit with a reservation for at most `max_in` prompt tokens.
+    #[cfg(test)]
+    pub fn with_input_bound_for_test(mut self, max_in: i64) -> Permit {
+        self.max_in = max_in;
+        self
+    }
+
     /// A permit for tests that call a provider directly. Not metered.
     #[cfg(test)]
     pub fn unmetered_for_test(req: &GenerationRequest) -> Permit {

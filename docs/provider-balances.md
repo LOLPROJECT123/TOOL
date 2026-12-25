@@ -49,7 +49,18 @@ spend record.
 
 ## Turning it on and off
 
-Use these requests as the owner:
+In the desktop layout, open **Metrics & Usage**, find the panel "Utility models,
+prices and model suggestion" and press **Show balances** under "Provider
+balances". Opening this, and each change or question there, asks the providers
+you switched on. Each is asked at most every 15 minutes, unless you press **Ask
+now**. Nothing is asked while it stays closed, and nothing repeats on a timer. Each provider has a
+switch, with what turning it on does written beside it, its amounts and how old
+they are, and **Ask now**. The Ollama Cloud key is stored in the same place.
+
+The card does not know which chat you are in. It follows Local Only for the whole
+gateway (Settings, Privacy), not the Local Only switch at the side.
+
+The same with requests, as the owner:
 
 | Request | What it does |
 | --- | --- |
@@ -62,8 +73,8 @@ to the first and last to apply that chat's privacy setting too.
 
 Keys are stored with `POST /api/providers/key` and
 `{"provider": "...", "api_key": "..."}`. DeepSeek and OpenRouter can also be
-picked in Settings. Ollama Cloud: store its key with the request above, as
-`ollama_cloud`. It is separate
+picked under Providers & BYOK Vault. Ollama Cloud: store its key in the card above, or with this
+request, as `ollama_cloud`. It is separate
 from `ollama`, the engine on your computer: the cloud key is never sent there,
 and storing it adds no model to any list.
 

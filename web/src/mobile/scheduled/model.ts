@@ -198,6 +198,23 @@ export interface BuildPayloadOptions {
   nowMs?: number;
 }
 
+/**
+ * A task's content and schedule, comparable between what was sent and what is
+ * listed. The gateway writes a time in another form, and fills in the cron
+ * line of an hourly, daily or weekly task.
+ */
+export const taskContent = (t: TaskPayload | ScheduledTask) =>
+  JSON.stringify([
+    t.title,
+    t.prompt,
+    t.schedule_kind,
+    t.interval ?? null,
+    t.interval ? null : (t.cron_expr ?? null),
+    t.event_trigger ?? null,
+    t.notify_channel,
+    t.run_at ? Date.parse(t.run_at) : null,
+  ]);
+
 /** Validate a draft and build the API request payload, or return an error string. */
 export function buildTaskPayload(
   draft: TaskDraft,

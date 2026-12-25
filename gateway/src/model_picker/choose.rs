@@ -313,30 +313,106 @@ fn price_of(e: &Entry) -> f64 {
     e.price.as_ref().map_or(0.0, |p| p.input_per_m + p.output_per_m)
 }
 
-/// Best first: local before paid, then fit, pass rate, already loaded,
-/// price, measured speed, and the name so ties are stable.
-fn compare(input: &Input, a: &Entry, b: &Entry) -> (std::cmp::Ordering, &'static str) {
-    use std::cmp::Ordering::Equal;
-    let steps: [(std::cmp::Ordering, &'static str); 6] = [
-        (a.paid.cmp(&b.paid), "It costs money; a model on your own hardware comes first."),
-        (fit_rank(a.fit.badge).cmp(&fit_rank(b.fit.badge)), "It fits this computer less well."),
-        (
-            pass_rate(input, b).cmp(&pass_rate(input, a)),
-            "It passed fewer code tests here, or has too few runs to tell.",
-        ),
-        ((b.loaded.value == Some(true)).cmp(&(a.loaded.value == Some(true))), "It is not loaded, so it starts slower."),
-        (price_of(a).total_cmp(&price_of(b)), "It costs more."),
-        (
-            b.tok_per_sec.value.unwrap_or(0.0).total_cmp(&a.tok_per_sec.value.unwrap_or(0.0)),
-            "It was slower here, or its speed is not measured.",
-        ),
-    ];
-    for (ord, why) in steps {
-        if ord != Equal {
-            return (ord, why);
+/// How much the automatic choice should weigh speed or size. It changes the
+/// order only, never which models may be chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Max,
+    Auto,
+}
+
+impl Effort {
+    pub fn parse(word: &str) -> Option<Effort> {
+        match word {
+            "low" => Some(Effort::Low),
+            "medium" => Some(Effort::Medium),
+            "high" => Some(Effort::High),
+            "max" => Some(Effort::Max),
+            "auto" => Some(Effort::Auto),
+            _ => None,
         }
     }
-    ((&a.provider, &a.model_id).cmp(&(&b.provider, &b.model_id)), "Equal in every way we know; chosen by name.")
+
+    /// The level used for this task: a high-stakes one counts as at least high.
+    pub fn for_task(self, task: &TaskType) -> Effort {
+        match self {
+            Effort::Low | Effort::Medium | Effort::Auto if *task == TaskType::HighStakes => Effort::High,
+            other => other,
+        }
+    }
+
+    fn order(self) -> Order {
+        match self {
+            Effort::Low => Order::Fastest,
+            Effort::Medium | Effort::Auto => Order::Usual,
+            Effort::High | Effort::Max => Order::Larger,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Usual,
+    Fastest,
+    Larger,
+}
+
+type Step = (std::cmp::Ordering, &'static str);
+
+const SMALLER: &str = "It is a smaller model, or its size is not known; a larger model (estimate) comes first.";
+
+/// The first thing known that puts one of the two ahead. None: equal rank.
+/// Local before paid comes first in every order.
+fn difference(input: &Input, order: Order, a: &Entry, b: &Entry) -> Option<Step> {
+    let paid: Step = (a.paid.cmp(&b.paid), "It costs money; a model on your own hardware comes first.");
+    let fit: Step = (fit_rank(a.fit.badge).cmp(&fit_rank(b.fit.badge)), "It fits this computer less well.");
+    let tests: Step = (
+        pass_rate(input, b).cmp(&pass_rate(input, a)),
+        "It passed fewer code tests here, or has too few runs to tell.",
+    );
+    // Size alone does not get a model chosen, so it must not put first one that
+    // cannot be chosen ahead of one that can.
+    let evidence: Step = (has_evidence(input, b).cmp(&has_evidence(input, a)), "Not enough is known about it.");
+    // As `tests`, but none passed ranks after not tried.
+    let key = |e: &Entry| pass_rate(input, e).map_or(1, |r| if r == 0 { 0 } else { r + 1 });
+    let tests_or_none: Step = (
+        key(b).cmp(&key(a)),
+        if pass_rate(input, b) == Some(0) { "It passed none of its code tests here." } else { tests.1 },
+    );
+    let loaded: Step =
+        ((b.loaded.value == Some(true)).cmp(&(a.loaded.value == Some(true))), "It is not loaded, so it starts slower.");
+    let price: Step = (price_of(a).total_cmp(&price_of(b)), "It costs more.");
+    let speed: Step = (
+        b.tok_per_sec.value.unwrap_or(0.0).total_cmp(&a.tok_per_sec.value.unwrap_or(0.0)),
+        "It was slower here, or its speed is not measured.",
+    );
+    let size: Step = (b.disk_gb.value.unwrap_or(0.0).total_cmp(&a.disk_gb.value.unwrap_or(0.0)), SMALLER);
+    let steps = match order {
+        Order::Usual => [Some(paid), Some(fit), Some(tests), Some(loaded), Some(price), Some(speed), None, None],
+        Order::Fastest => [Some(paid), Some(speed), Some(fit), Some(tests), Some(loaded), Some(price), None, None],
+        Order::Larger => [
+            Some(paid),
+            Some(evidence),
+            Some(tests_or_none),
+            Some(size),
+            Some(fit),
+            Some(loaded),
+            Some(price),
+            Some(speed),
+        ],
+    };
+    steps.into_iter().flatten().find(|(ord, _)| *ord != std::cmp::Ordering::Equal)
+}
+
+/// Best first, and the name so ties are stable.
+fn compare(input: &Input, order: Order, a: &Entry, b: &Entry) -> Step {
+    difference(input, order, a, b).unwrap_or_else(|| {
+        ((&a.provider, &a.model_id).cmp(&(&b.provider, &b.model_id)), "Equal in every way we know; chosen by name.")
+    })
 }
 
 /// Is anything known about this entry that could justify picking it?
@@ -375,7 +451,53 @@ fn describe(input: &Input, e: &Entry) -> Vec<String> {
     r
 }
 
+/// The usual automatic choice.
 pub fn choose(input: &Input) -> Choice {
+    run(input, Order::Usual, None)
+}
+
+/// The choice for an effort level. `last` is the model the chat was last
+/// given: it is kept while nothing known ranks another one higher.
+pub fn choose_for(input: &Input, effort: Effort, last: Option<&Key>) -> Choice {
+    let order = effort.order();
+    let mut choice = run(input, order, last);
+    if choice.status == "chosen" {
+        if let Some(why) = order_reason(input, order, &choice) {
+            choice.reasons.insert(0, why);
+        }
+    }
+    choice
+}
+
+/// What the effort level compared to get this pick.
+fn order_reason(input: &Input, order: Order, choice: &Choice) -> Option<String> {
+    let pick = choice.pick.as_ref()?;
+    let best = input.entries.iter().find(|e| pick.is(e))?;
+    match order {
+        Order::Usual => None,
+        Order::Fastest => Some(match best.tok_per_sec.value {
+            Some(_) => "Low effort: known speed is compared first.".into(),
+            None => "Low effort: no speed is known for it, so speed did not decide.".into(),
+        }),
+        Order::Larger => {
+            let gb = best.disk_gb.value?;
+            let by_size = input
+                .entries
+                .iter()
+                .filter(|e| privacy_allows(input.privacy_class, e) && excluded(input, e).is_none())
+                .any(|e| difference(input, order, best, e).is_some_and(|(_, why)| why == SMALLER));
+            let source = match best.disk_gb.source {
+                Source::Measured => "measured",
+                Source::Reported => "reported",
+                Source::Estimated => "estimated",
+                Source::Unknown => "source unknown",
+            };
+            by_size.then(|| format!("Larger model (estimate): its file is {gb} GB ({source})."))
+        }
+    }
+}
+
+fn run(input: &Input, order: Order, last: Option<&Key>) -> Choice {
     // The privacy level comes first: nothing it forbids is ever ranked.
     let allowed: Vec<&Entry> = input.entries.iter().filter(|e| privacy_allows(input.privacy_class, e)).collect();
 
@@ -417,18 +539,27 @@ pub fn choose(input: &Input) -> Choice {
             None => eligible.push(e),
         }
     }
-    eligible.sort_by(|a, b| compare(input, a, b).0);
+    eligible.sort_by(|a, b| compare(input, order, a, b).0);
+    if let Some(i) = last.and_then(|l| eligible.iter().position(|e| l.is(e))) {
+        if i > 0 && difference(input, order, eligible[i], eligible[0]).is_none() {
+            let kept = eligible.remove(i);
+            eligible.insert(0, kept);
+        }
+    }
 
-    // `kept`: the winner is the current model, not the best of a ranking.
-    let others = |winner: Option<&Entry>, kept: bool| -> Vec<RunnerUp> {
+    // `kept`: why the winner is the one kept, not the best of a ranking.
+    let others = |winner: Option<&Entry>, kept: Option<&'static str>| -> Vec<RunnerUp> {
         let ranked = eligible
             .iter()
             .filter(|e| winner.map_or(true, |w| Key::of(w) != Key::of(e)))
             .map(|e| RunnerUp {
                 model: Key::of(e),
                 why_not: match winner {
-                    Some(_) if kept => "Your current model was kept.".into(),
-                    Some(w) => compare(input, w, e).1.into(),
+                    Some(_) if kept.is_some() => kept.unwrap_or_default().into(),
+                    Some(w) if difference(input, order, w, e).is_none() && last.is_some_and(|l| l.is(w)) => {
+                        "Equal in every way we know; the chat keeps its last model.".into()
+                    }
+                    Some(w) => compare(input, order, w, e).1.into(),
                     None => "Not enough is known about it.".into(),
                 },
             });
@@ -443,13 +574,18 @@ pub fn choose(input: &Input) -> Choice {
             status: "chosen",
             pick: Some(Key::of(best)),
             reasons: describe(input, best),
-            runners_up: others(Some(best), false),
+            runners_up: others(Some(best), None),
         },
         _ => {
-            let fallback = input.default.and_then(|d| eligible.iter().find(|e| d.is(e)));
+            let fallback = [last, input.default].into_iter().flatten().find_map(|d| eligible.iter().find(|e| d.is(e)));
+            // `last` is only given by `choose_for`.
+            let kept = match fallback {
+                Some(e) if last.is_some_and(|l| l.is(e)) => "The model this chat used last was kept.",
+                _ => "Your current model was kept.",
+            };
             let reasons = match fallback {
                 Some(e) => {
-                    let mut r = vec!["Your current model was kept.".to_string()];
+                    let mut r = vec![kept.to_string()];
                     r.extend(describe(input, e));
                     r
                 }
@@ -460,7 +596,7 @@ pub fn choose(input: &Input) -> Choice {
                 status: if fallback.is_some() { "default" } else { "none" },
                 pick: fallback.map(|e| Key::of(e)),
                 reasons,
-                runners_up: others(fallback.copied(), true),
+                runners_up: others(fallback.copied(), Some(kept)),
             }
         }
     }

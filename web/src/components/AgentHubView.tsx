@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
+import { BOT_STOP_FAILED, BOT_STOPPED, HANDOFF_STOPPED, isStoppedReply, MAY_STILL_RUN, Run, STILL_RUNNING } from '../stops';
+import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords, type SendResult } from './botSend';
 
 interface BotProfile {
   id: string;
@@ -138,8 +140,20 @@ export const AgentHubView: React.FC = () => {
   const [messages, setMessages] = useState<BotMessage[]>([]);
   const [memories, setMemories] = useState<BotMemoryEntry[]>([]);
   const [routines, setRoutines] = useState<BotRoutine[]>([]);
-  const [composer, setComposer] = useState('');
+  // What is typed, and what did not go, belong to their bot. Memory only.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [notices, setNotices] = useState<Record<string, string>>({});
+  // The bot on screen, for answers that arrive after it was left.
+  const shownBot = useRef('superbot');
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  // The bot whose turn is running: Stop is shown in its chat only.
+  const [workingBot, setWorkingBot] = useState('');
+  // What a Stop did, or why it did not, for the bot it was said about.
+  const [stopNote, setStopNote] = useState<{ botId: string; text: string; failed?: boolean } | null>(null);
+  // The turn a Stop would end.
+  const running = useRef<{ run: Run; botId: string; stopped: string } | null>(null);
+  const composerRef = useRef<HTMLInputElement>(null);
   const [detailsOpen, setDetailsOpen] = useState(true);
   const [detailsTab, setDetailsTab] = useState<'overview' | 'memory' | 'routines' | 'screen'>('overview');
 
@@ -158,6 +172,8 @@ export const AgentHubView: React.FC = () => {
   const [newRoutineCron, setNewRoutineCron] = useState('0 9 * * 1-5');
   const [newRoutinePrompt, setNewRoutinePrompt] = useState('');
 
+  // The lines of the chat on screen, as last read. Null when that is not known.
+  const known = useRef<{ botId: string; ids: Set<string> } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const loadBots = async () => {
@@ -183,9 +199,17 @@ export const AgentHubView: React.FC = () => {
         fetch(`/api/bots/${encodeURIComponent(botId)}/memory`),
         fetch(`/api/bots/${encodeURIComponent(botId)}/routines`),
       ]);
-      if (mRes.ok) setMessages((await mRes.json()).messages || []);
-      if (memRes.ok) setMemories((await memRes.json()).memories || []);
-      if (rtRes.ok) setRoutines((await rtRes.json()).routines || []);
+      const [said, kept, planned] = await Promise.all(
+        [mRes, memRes, rtRes].map((r) => (r.ok ? r.json() : null)),
+      );
+      // Another bot was opened meanwhile: this is not its conversation.
+      if (shownBot.current !== botId) return;
+      if (said) {
+        setMessages(said.messages || []);
+        known.current = { botId, ids: new Set((said.messages || []).map((m: BotMessage) => m.id)) };
+      }
+      if (kept) setMemories(kept.memories || []);
+      if (planned) setRoutines(planned.routines || []);
     } catch {
       // ignore offline
     }
@@ -196,6 +220,10 @@ export const AgentHubView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    shownBot.current = activeBotId;
+    setMessages([]);
+    setMemories([]);
+    setRoutines([]);
     if (activeBotId) loadActiveBotData(activeBotId);
   }, [activeBotId]);
 
@@ -205,37 +233,135 @@ export const AgentHubView: React.FC = () => {
 
   const activeBot = bots.find((b) => b.id === activeBotId) || bots[0];
 
+  const composer = drafts[activeBotId] ?? '';
+  const setDraft = (botId: string, change: (current: string) => string) =>
+    setDrafts((all) => ({ ...all, [botId]: change(all[botId] ?? '') }));
+  const setNotice = (botId: string, notice: string) => setNotices((all) => ({ ...all, [botId]: notice }));
+  // The open bot is read again, and the list, whatever became of the send.
+  const reread = (botId: string) =>
+    Promise.all([shownBot.current === botId ? loadActiveBotData(botId) : null, loadBots()]);
+
+  // The ids read before a send. A later send needs a later read.
+  const takeKnown = (botId: string) => {
+    const ids = known.current?.botId === botId ? known.current.ids : null;
+    known.current = null;
+    return ids;
+  };
+  const messagesUrl = (botId: string) => `/api/bots/${encodeURIComponent(botId)}/messages`;
+
   const sendMessage = async (e?: React.FormEvent, overrideText?: string) => {
     if (e) e.preventDefault();
     const text = (overrideText ?? composer).trim();
     if (!text || !activeBot || sending) return;
-    setComposer('');
-    setSending(true);
-    try {
-      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text }),
-      });
-      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
-    } finally {
-      setSending(false);
-    }
+    const botId = activeBot.id;
+    const name = activeBot.name;
+    const before = takeKnown(botId);
+    const fromBox = overrideText === undefined;
+    if (fromBox) setDraft(botId, () => '');
+    await runTurn(botId, 'messages', { content: text }, BOT_STOPPED, async (result) => {
+      const there =
+        result.data?.held_back !== true &&
+        (await arrived(messagesUrl(botId), before, (m) => m.sender === 'user' && m.content.trim() === text));
+      return {
+        words: !there && fromBox ? text : undefined,
+        unseen: there === null,
+        notice: !there
+          ? notTaken(result, there)
+          : result.reason
+            ? `Your message is in the chat, but ${name} did not reply: ${result.reason}`
+            : `Your message is in the chat, but the answer was lost. ${name} ${MAY_STILL_WORK}`,
+      };
+    });
   };
 
   const delegateToBot = async (targetBotId: string, task: string) => {
     if (!activeBot || sending) return;
+    const botId = activeBot.id;
+    const before = takeKnown(botId);
+    await runTurn(botId, 'delegate', { target_bot_id: targetBotId, task }, HANDOFF_STOPPED, async (result) => {
+      const there =
+        result.data?.held_back !== true &&
+        (await arrived(
+          messagesUrl(botId),
+          before,
+          (m) => m.sender === 'handoff' && m.content.startsWith('Handed off to') && m.content.endsWith(`: ${task}`),
+        ));
+      return {
+        unseen: there === null,
+        notice: !there
+          ? notTaken(result, there)
+          : result.reason
+            ? `The task was handed off, but no result came back: ${result.reason}`
+            : `The task was handed off, but the answer was lost. The other bot ${MAY_STILL_WORK}`,
+      };
+    });
+  };
+
+  const release = () => {
+    running.current = null;
+    setSending(false);
+    setStopping(false);
+  };
+
+  // `failed` says what to tell of a turn that did not answer, and which words
+  // go back into the bot's box.
+  const runTurn = async (
+    botId: string,
+    path: string,
+    payload: object,
+    stopped: string,
+    failed: (result: SendResult) => Promise<{ notice: string; words?: string; unseen?: boolean }>,
+  ) => {
+    const run = new Run();
+    running.current = { run, botId, stopped };
+    setWorkingBot(botId);
+    setNotice(botId, '');
     setSending(true);
+    setStopNote(null);
     try {
-      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/delegate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target_bot_id: targetBotId, task }),
-      });
-      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
+      const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/${path}`, payload, run.headers());
+      // Already stopped: nothing that comes now is shown.
+      if (run.over) return;
+      if (isStoppedReply(result.status, result.data)) setStopNote({ botId, text: stopped });
+      else if (!result.sent) {
+        const said = await failed(result);
+        // A Stop during that read says what happened.
+        if (run.over) return;
+        const { words } = said;
+        if (words !== undefined) setDraft(botId, (current) => restoreWords(current, words));
+        // A lost answer: the gateway may still be at it.
+        const lost = !result.reason && result.data?.held_back !== true;
+        // A notice for a stored message already says that the bot may still be working.
+        const more = !lost ? '' : said.notice === result.notice ? MAY_STILL_RUN : said.unseen ? STILL_RUNNING : '';
+        setNotice(botId, more ? `${said.notice} ${more}` : said.notice);
+      }
+      await reread(botId);
     } finally {
-      setSending(false);
+      run.finish();
+      if (running.current?.run === run) {
+        release();
+        // The turn is over: "could not confirm the stop" is no longer the news.
+        setStopNote((note) => (note?.failed ? null : note));
+      }
     }
+  };
+
+  const stop = async () => {
+    const current = running.current;
+    if (!current) return;
+    const { run, botId } = current;
+    setStopNote(null);
+    composerRef.current?.focus();
+    const result = await run.stop(() => setStopping(true));
+    if (result === null || running.current !== current) return;
+    if (result === 'stopped') {
+      release();
+      setStopNote({ botId, text: current.stopped });
+      await reread(botId);
+      return;
+    }
+    setStopping(false);
+    if (result === 'failed') setStopNote({ botId, text: BOT_STOP_FAILED, failed: true });
   };
 
   const handleCreateBot = async (e: React.FormEvent) => {
@@ -605,6 +731,22 @@ export const AgentHubView: React.FC = () => {
                     ))}
                 </div>
 
+                {notices[activeBot.id] && (
+                  <div
+                    role="alert"
+                    style={{
+                      fontSize: 12.5,
+                      color: 'var(--danger-text)',
+                      background: 'rgba(217, 48, 37, 0.08)',
+                      border: '1px solid rgba(217, 48, 37, 0.25)',
+                      borderRadius: 12,
+                      padding: '7px 12px',
+                    }}
+                  >
+                    {notices[activeBot.id]}
+                  </div>
+                )}
+
                 <form
                   onSubmit={(e) => sendMessage(e)}
                   style={{
@@ -619,9 +761,10 @@ export const AgentHubView: React.FC = () => {
                   }}
                 >
                   <input
+                    ref={composerRef}
                     type="text"
                     value={composer}
-                    onChange={(e) => setComposer(e.target.value)}
+                    onChange={(e) => setDraft(activeBotId, () => e.target.value)}
                     placeholder={`Message ${activeBot.name} like a teammate...`}
                     style={{
                       flex: 1,
@@ -632,15 +775,42 @@ export const AgentHubView: React.FC = () => {
                       color: 'var(--text-primary)',
                     }}
                   />
-                  <button
-                    type="submit"
-                    className="btn primary"
-                    disabled={sending || !composer.trim()}
-                    style={{ borderRadius: 999, padding: '8px 16px', fontSize: 13 }}
-                  >
-                    {sending ? 'Working…' : 'Send'}
-                  </button>
+                  {sending && workingBot === activeBot.id ? (
+                    <button
+                      key="stop"
+                      type="button"
+                      className="btn"
+                      disabled={stopping}
+                      // The second click of a double click on Send lands here.
+                      onClick={(e) => {
+                        if (e.detail < 2) void stop();
+                      }}
+                      style={{ borderRadius: 999, padding: '8px 16px', fontSize: 13, minHeight: 44, minWidth: 44 }}
+                    >
+                      {stopping ? 'Stopping…' : 'Stop'}
+                    </button>
+                  ) : (
+                    <button
+                      key="send"
+                      type="submit"
+                      className="btn primary"
+                      disabled={sending || !composer.trim()}
+                      style={{ borderRadius: 999, padding: '8px 16px', fontSize: 13 }}
+                    >
+                      Send
+                    </button>
+                  )}
                 </form>
+
+                <div role="status" aria-live="polite" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
+                  {sending &&
+                    (workingBot !== activeBot.id
+                      ? `${bots.find((b) => b.id === workingBot)?.name ?? 'Another bot'} is still working. You can stop it in its chat.`
+                      : stopping ? 'Stopping…' : 'Working…')}
+                  {stopNote && stopNote.botId === activeBot.id && (
+                    <span style={stopNote.failed ? { color: 'var(--danger-text)' } : undefined}> {stopNote.text}</span>
+                  )}
+                </div>
 
                 <div style={{ textAlign: 'center', fontSize: 11.5, color: 'var(--text-secondary)' }}>
                   SuperBot coordinates your Bots on one shared workspace · Draft-before-send &amp; Optimus secret guardrails active

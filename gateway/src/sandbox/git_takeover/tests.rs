@@ -42,12 +42,22 @@ impl Run {
         for (name, value) in [("user.name", "owner"), ("user.email", "o@example.invalid"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
             done_with(&["config", name, value], &ws, &[]);
         }
+        // No housekeeping in the background while the repository is set up: it
+        // would go on beside the test. The settings are taken out again below,
+        // so the owner's git has it on, as owners do.
+        let housekeeping = [("maintenance.auto", "false"), ("gc.auto", "0")];
+        for (name, value) in housekeeping {
+            done_with(&["config", name, value], &ws, &[]);
+        }
         std::fs::write(ws.join("a.txt"), "a\n").unwrap();
         done_with(&["add", "."], &ws, &[]);
         done_with(&["commit", "-qm", "one"], &ws, &[]);
         done_with(&["branch", "side"], &ws, &[]);
         done_with(&["tag", "v1"], &ws, &[]);
         prepare(&ws);
+        for (name, _) in housekeeping {
+            done_with(&["config", "--unset", name], &ws, &[]);
+        }
         let git_dir = ws.join(".git");
         let root = temp.path().join("runs");
         let seen = Seen { settings: Settings::Include, objects: git_dir.join("objects"), hooks: git_dir.join("hooks") };

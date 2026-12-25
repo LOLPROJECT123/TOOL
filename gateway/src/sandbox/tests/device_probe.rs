@@ -20,7 +20,7 @@ fn device_child() {
 }
 
 fn out(stdout: &str) -> LaunchOutput {
-    LaunchOutput { exit_code: Some(0), stdout: stdout.as_bytes().to_vec(), stderr: Vec::new(), timed_out: false, cancelled: false }
+    LaunchOutput { exit_code: Some(0), stdout: stdout.as_bytes().to_vec(), stderr: Vec::new(), timed_out: false, cancelled: false, tool_lines: Vec::new() }
 }
 
 fn lines(read: &str, write: &str, mount: &str) -> String {
@@ -212,6 +212,276 @@ async fn agents_helpers_and_phones_are_refused() {
     assert!(crate::principal::AGENT_ROUTES.iter().all(|r| !r.path.contains("device-check")));
 }
 
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// Ask `gate` the way a git command does, counting the checks it starts in
+/// `runs`.
+async fn ask(gate: &Gate, runs: &AtomicUsize, answer: &str) -> DeviceCheck {
+    let answer = out(answer);
+    gate.check(false, Duration::from_secs(5), |_| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        async move { Ok(answer) }
+    })
+    .await
+}
+
+/// "Check again", counted like `ask`.
+async fn ask_again(gate: &Gate, runs: &AtomicUsize, answer: &str) -> DeviceCheck {
+    let answer = out(answer);
+    gate.check(true, Duration::from_secs(5), |_| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        async move { Ok(answer) }
+    })
+    .await
+}
+
+fn count(runs: &AtomicUsize) -> usize {
+    runs.load(Ordering::SeqCst)
+}
+
+fn used_up(gate: &Gate) -> bool {
+    gate.kept().is_some_and(|a| a.tries_used_up())
+}
+
+#[tokio::test]
+async fn check_again_that_cannot_check_keeps_a_refusal() {
+    let denied = lines("err 5", "err 5", "ok");
+    // No answer at all, and one that knows only part.
+    for failed in [String::new(), lines("ok", "ok", "err 2")] {
+        let (gate, runs) = (new_gate(), AtomicUsize::new(0));
+        ask(gate, &runs, &denied).await;
+        assert_eq!(ask_again(gate, &runs, &failed).await, NUL_DENIED);
+        assert_eq!(gate.last(), Some(NUL_DENIED));
+        assert_eq!(gate.kept().unwrap().tries, 1);
+        let shown = read_status(gate).await;
+        let said = shown["message"].as_str().unwrap().starts_with(EARLIER_KEPT);
+        assert_eq!(said, cfg!(target_os = "windows"), "{shown}");
+        // The refusal is still there for git, with no further check.
+        assert_eq!(ask(gate, &runs, "").await, NUL_DENIED);
+        assert_eq!(count(&runs), 2);
+    }
+}
+
+#[tokio::test]
+async fn check_again_with_an_answer_replaces_a_refusal() {
+    let denied = lines("err 5", "err 5", "ok");
+    let mount_denied = DeviceCheck { nul: DeviceState::Works, mount_point_manager: DeviceState::Denied { code: 5 } };
+    for (answer, found) in [(lines("ok", "ok", "ok"), WORKS), (lines("ok", "ok", "err 5"), mount_denied)] {
+        let (gate, runs) = (new_gate(), AtomicUsize::new(0));
+        ask(gate, &runs, &denied).await;
+        ask_again(gate, &runs, "").await;
+        assert_eq!(ask_again(gate, &runs, &answer).await, found);
+        assert_eq!(gate.last(), Some(found));
+        let shown = read_status(gate).await;
+        assert!(!shown["message"].as_str().unwrap().contains(EARLIER_KEPT), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn could_not_check_is_tried_again_after_a_wait_and_only_three_times() {
+    let (gate, runs) = (Gate::new(), AtomicUsize::new(0));
+    // No answer from the child: "could not check".
+    assert_eq!(ask(&gate, &runs, "").await, DeviceCheck::UNKNOWN);
+    gate.advance(4 * MINUTE);
+    ask(&gate, &runs, "").await;
+    assert_eq!(count(&runs), 1, "checked again before 5 minutes");
+    gate.advance(MINUTE);
+    ask(&gate, &runs, "").await;
+    assert_eq!(count(&runs), 2, "not checked again after 5 minutes");
+    gate.advance(29 * MINUTE);
+    ask(&gate, &runs, "").await;
+    assert_eq!(count(&runs), 2, "checked again before 30 minutes");
+    assert!(!used_up(&gate));
+    gate.advance(MINUTE);
+    ask(&gate, &runs, "").await;
+    assert_eq!(count(&runs), 3, "not checked again after 30 minutes");
+    assert!(used_up(&gate));
+    for _ in 0..3 {
+        gate.advance(24 * 60 * MINUTE);
+        assert_eq!(ask(&gate, &runs, "").await, DeviceCheck::UNKNOWN);
+    }
+    assert_eq!(count(&runs), 3, "more than three automatic tries");
+}
+
+#[tokio::test]
+async fn check_again_starts_the_count_over() {
+    let (gate, runs) = (Gate::new(), AtomicUsize::new(0));
+    for _ in 0..3 {
+        ask(&gate, &runs, "").await;
+        gate.advance(30 * MINUTE);
+    }
+    ask(&gate, &runs, "").await;
+    assert_eq!(count(&runs), 3);
+    ask_again(&gate, &runs, "").await;
+    assert_eq!(count(&runs), 4);
+    assert!(!used_up(&gate));
+    gate.advance(5 * MINUTE);
+    ask(&gate, &runs, "").await;
+    assert_eq!(count(&runs), 5, "no automatic try after \"Check again\"");
+}
+
+#[tokio::test]
+async fn an_answer_found_on_a_later_try_is_kept() {
+    for (answer, found) in [(lines("ok", "ok", "ok"), WORKS), (lines("err 5", "err 5", "ok"), NUL_DENIED)] {
+        let (gate, runs) = (Gate::new(), AtomicUsize::new(0));
+        ask(&gate, &runs, "").await;
+        gate.advance(5 * MINUTE);
+        assert_eq!(ask(&gate, &runs, &answer).await, found);
+        gate.advance(60 * MINUTE);
+        assert_eq!(ask(&gate, &runs, "").await, found);
+        assert_eq!(count(&runs), 2);
+    }
+}
+
+#[tokio::test]
+async fn works_and_denied_are_kept() {
+    // The last one is denied on one device and not known on the other.
+    for answer in [lines("ok", "ok", "ok"), lines("err 5", "err 5", "ok"), lines("err 5", "err 5", "err 2")] {
+        let (gate, runs) = (Gate::new(), AtomicUsize::new(0));
+        let first = ask(&gate, &runs, &answer).await;
+        gate.advance(60 * MINUTE);
+        assert_eq!(ask(&gate, &runs, "").await, first);
+        assert_eq!(count(&runs), 1, "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn parallel_callers_after_the_wait_check_once() {
+    let (gate, runs) = (Gate::new(), AtomicUsize::new(0));
+    ask(&gate, &runs, "").await;
+    gate.advance(5 * MINUTE);
+    let launch = |_| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(out(""))
+        }
+    };
+    let t = Duration::from_secs(5);
+    tokio::join!(gate.check(false, t, launch), gate.check(false, t, launch), gate.check(false, t, launch));
+    assert_eq!(count(&runs), 2);
+}
+
+#[tokio::test]
+async fn a_stop_during_a_later_check_ends_the_wait_and_keeps_the_check() {
+    let (gate, runs) = (new_gate(), AtomicUsize::new(0));
+    ask(gate, &runs, "").await;
+    gate.advance(5 * MINUTE);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (release, started, launch) = held_launch(&lines("ok", "ok", "ok"));
+    let flag = cancel.clone();
+    let first = tokio::spawn(async move { gate.before_run("git", &flag, DEADLINE, launch).await });
+    let check_kill = soon(started).await.unwrap();
+    let second = tokio::spawn(async move {
+        gate.before_run("git", &AtomicBool::new(false), DEADLINE, |_| async { Err("a second check".to_string()) }).await
+    });
+    cancel.store(true, Ordering::SeqCst);
+    assert!(is_stopped(soon(first).await.unwrap()));
+    assert!(!check_kill.load(Ordering::SeqCst), "the Stop ended the check");
+    assert_eq!(gate.last(), Some(DeviceCheck::UNKNOWN), "a Stop was stored as an answer");
+    release.send(()).unwrap();
+    assert!(soon(second).await.unwrap().is_none());
+    assert_eq!(gate.last(), Some(WORKS));
+}
+
+/// The owner's GET, reading `gate`.
+async fn read_status(gate: &'static Gate) -> serde_json::Value {
+    TEST_GATE.set(Some(gate));
+    let owner = Principal::Owner(OwnerPrincipal { session_id: None });
+    let app: Router = routes().layer(axum::Extension(owner));
+    let req = Request::builder().uri("/sandbox/device-check").body(Body::empty()).unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    TEST_GATE.set(None);
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn reading_the_state_starts_no_check() {
+    let gate = new_gate();
+    read_status(gate).await;
+    assert_eq!(gate.last(), None);
+    // Nor when the kept answer is old enough for a git command to check.
+    let runs = AtomicUsize::new(0);
+    ask(gate, &runs, "").await;
+    gate.advance(5 * MINUTE);
+    read_status(gate).await;
+    ask(gate, &runs, "").await;
+    assert_eq!(count(&runs), 2, "reading the state used up the wait");
+}
+
+#[tokio::test]
+async fn the_state_says_what_the_owner_can_do() {
+    let (gate, runs) = (new_gate(), AtomicUsize::new(0));
+    ask(gate, &runs, "").await;
+    let steps = |v: &serde_json::Value| v["what_to_do"].as_array().expect("a list").clone();
+    let now = read_status(gate).await;
+    for _ in 0..2 {
+        gate.advance(30 * MINUTE);
+        ask(gate, &runs, "").await;
+    }
+    let used_up = read_status(gate).await;
+    if cfg!(target_os = "windows") {
+        assert_eq!(steps(&now), DeviceCheck::UNKNOWN.what_to_do(false));
+        assert_eq!(steps(&used_up), DeviceCheck::UNKNOWN.what_to_do(true));
+    } else {
+        assert!(steps(&now).is_empty() && steps(&used_up).is_empty());
+    }
+}
+
+#[test]
+fn what_to_do_is_there_only_when_something_is_wrong() {
+    let denied = NUL_DENIED.what_to_do(false);
+    assert_eq!(denied.len(), 3, "{denied:?}");
+    assert!(denied.iter().any(|s| s.contains("normal terminal")), "{denied:?}");
+    let unknown = DeviceCheck::UNKNOWN.what_to_do(false);
+    assert!(unknown.iter().any(|s| s.contains("later git command") && s.contains("Check again")), "{unknown:?}");
+    assert_eq!(DeviceCheck::UNKNOWN.what_to_do(true), ["You can press Check again."]);
+    assert!(WORKS.what_to_do(false).is_empty());
+    let shown = report(Some(NUL_DENIED), false, Vec::new());
+    assert_eq!(shown.what_to_do.is_empty(), !cfg!(target_os = "windows"));
+    assert!(report(Some(WORKS), false, Vec::new()).what_to_do.is_empty());
+    assert!(report(None, false, Vec::new()).what_to_do.is_empty());
+}
+
+#[test]
+fn no_text_tells_anybody_to_change_windows() {
+    let why = NUL_DENIED.git_refusal().expect("refused");
+    for part in ["NUL device (Windows error 5)", "Nothing on this computer was changed", "Check again"] {
+        assert!(why.contains(part), "{why}");
+    }
+    let mut texts = vec![why];
+    for check in [WORKS, NUL_DENIED, DeviceCheck::UNKNOWN] {
+        texts.push(check.summary().to_string());
+        for used_up in [false, true] {
+            texts.extend(check.what_to_do(used_up));
+            texts.push(report(Some(check), used_up, Vec::new()).message);
+        }
+    }
+    texts.push(report(None, false, Vec::new()).message);
+    texts.push(EARLIER_KEPT.to_string());
+    for text in texts {
+        let lower = text.to_ascii_lowercase();
+        for word in ["administrator", "icacls", "setup"] {
+            assert!(!lower.contains(word), "{text}");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_held_folder_cannot_be_renamed() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = leftover(temp.path());
+    let other = temp.path().join("moved");
+    let held = open_folder(&dir).unwrap();
+    assert!(std::fs::rename(&dir, &other).is_err(), "a held folder was renamed");
+    assert!(dir.join(CHECKER).exists());
+    drop(held);
+    std::fs::rename(&dir, &other).unwrap();
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
@@ -281,6 +551,116 @@ mod windows {
         for program in ["git.exe", "python.exe"] {
             let r = run_as(program, DeviceCheck::UNKNOWN).await;
             assert!(ran_confined(&r), "{program}: {r:?}");
+        }
+    }
+
+    /// A new folder to run sandboxed commands in.
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = crate::sandbox::strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap());
+        (dir, ws)
+    }
+
+    /// Run `parts` in the sandbox, with the product's own device check.
+    async fn sandboxed(ws: &Path, parts: &[&str]) -> Result<LaunchOutput, String> {
+        let tier = SandboxTier::WindowsAppContainer;
+        run_isolated(&tier, &SandboxMode::ReadOnly, ws, parts, Duration::from_secs(60)).await
+    }
+
+    /// How a run ended, on one line and bounded.
+    fn shown(r: &Result<LaunchOutput, String>) -> String {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().chars().take(300).collect::<String>();
+        match r {
+            Ok(o) => format!("exit {:?} stdout {:?} stderr {:?}", o.exit_code, text(&o.stdout), text(&o.stderr)),
+            Err(e) => format!("not run: {e:?}"),
+        }
+    }
+
+    /// The device check and git on a CI Windows image. CI runs it before the
+    /// device grant (the image as installed) and after it;
+    /// `HARNESS_STOCK_DEVICE_CHECK` says which answer is expected.
+    #[tokio::test]
+    #[ignore = "runs only in its own CI steps"]
+    async fn stock_windows_device_check() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"), "this test runs only in GitHub Actions");
+        let expected = std::env::var("HARNESS_STOCK_DEVICE_CHECK").expect("set HARNESS_STOCK_DEVICE_CHECK");
+        assert!(matches!(expected.as_str(), "denied" | "works"), "HARNESS_STOCK_DEVICE_CHECK is denied or works");
+        assert!(crate::sandbox::real_sandbox_or_skip("stock_windows_device_check"), "no OS sandbox here");
+
+        let devices = GATE.check(true, DEADLINE, super::super::real::probe).await;
+        println!("STOCK_DEVICE_CHECK {}", serde_json::to_string(&devices).unwrap());
+        let known = |s: DeviceState| !matches!(s, DeviceState::CouldNotCheck { .. });
+        assert!(
+            known(devices.nul) && known(devices.mount_point_manager),
+            "could not check: {devices:?}; launch: {}",
+            TEST_LAUNCH.with(|t| t.borrow().clone())
+        );
+        let refusal = devices.git_refusal();
+        let got = if refusal.is_some() { "denied" } else { "works" };
+        assert_eq!(got, expected, "the runner image changed, or this step now runs after the CI grant");
+
+        let (_dir, ws) = workspace();
+        let git = sandboxed(&ws, &["git", "--version"]).await;
+        let Some(refusal) = refusal else {
+            let ran = git.as_ref().is_ok_and(|o| o.exit_code == Some(0) && o.stdout.starts_with(b"git version "));
+            assert!(ran, "git: {}", shown(&git));
+            return;
+        };
+        // `Err` means nothing was run.
+        assert_eq!(git.as_ref().err(), Some(&refusal), "git: {}", shown(&git));
+        let other = sandboxed(&ws, &["whoami.exe", "/groups"]).await;
+        assert!(ran_confined(&other), "{}", shown(&other));
+        // What other programs do with NUL here is printed, not judged.
+        let discard = "import os; open(os.devnull, 'w').write('x'); print('HARNESS_NUL_OK')";
+        for (label, parts) in [
+            ("STOCK_NUL_CMD", &["cmd.exe", "/D", "/C", "echo x> NUL"][..]),
+            ("STOCK_NUL_PYTHON", &["python", "-I", "-c", discard]),
+        ] {
+            let ran = sandboxed(&ws, parts).await;
+            println!("{label} {}", shown(&ran));
+            assert!(ran.is_ok(), "{label} was not started");
+        }
+    }
+
+    /// Whether git can start a shell in the sandbox, which hooks, `!` aliases
+    /// and some helpers need. It runs with the full suite, after the CI grant.
+    #[tokio::test]
+    async fn git_starting_a_shell_in_the_sandbox() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            println!("SH_IN_SANDBOX not tried: this is checked in GitHub Actions only");
+            return;
+        }
+        if !crate::sandbox::real_sandbox_or_skip("git_starting_a_shell_in_the_sandbox") {
+            return;
+        }
+        let (_dir, ws) = workspace();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let dirs = crate::sandbox::sandbox_search_dirs(&root, &ws);
+        let git = crate::sandbox::win_appcontainer::resolve_program("git", &dirs).expect("git on PATH");
+        if crate::sandbox::user_profile_dir().is_some_and(|home| git.starts_with(home)) {
+            println!("SH_IN_SANDBOX not tried: git is installed for one user, which the sandbox cannot run");
+            return;
+        }
+        // A repository, so git does not look for one in the folders above,
+        // which the sandbox cannot read. Automatic housekeeping is off.
+        let init = crate::sandbox::scrubbed_host_command(&git)
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0", "init", "-q"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
+
+        let ran = sandboxed(&ws, &["git", "-c", "alias.x=!echo ok", "x"]).await;
+        let out = ran.as_ref().unwrap_or_else(|_| panic!("git was not started: {}", shown(&ran)));
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // The error of the MSYS shell that comes with Git for Windows.
+        let denied = ["NtCreateDirectoryObject", "msys-2.0", "0xC0000022"].iter().all(|part| said.contains(part));
+        if out.exit_code == Some(0) && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
+            println!("SH_IN_SANDBOX works");
+        } else if out.exit_code != Some(0) && denied {
+            println!("SH_IN_SANDBOX named_object_denied");
+        } else {
+            panic!("an answer that is neither: {}", shown(&ran));
         }
     }
 }

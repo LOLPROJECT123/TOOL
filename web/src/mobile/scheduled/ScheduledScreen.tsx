@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { changeBoard, getJson, messageOf, NO_CHANGES, postJson, shortName, stillRunning } from '../shell/reach';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { changeBoard, failuresFor, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import {
@@ -17,6 +17,7 @@ import {
   SCHEDULE_KIND_LABELS,
   scheduleSummary,
   STATUS_LABELS,
+  taskContent,
   type EventTrigger,
   type RecurringInterval,
   type ScheduledRunRecord,
@@ -97,13 +98,15 @@ const actionsRowStyle: React.CSSProperties = {
   paddingTop: '0.25rem',
 };
 
+// Changes in flight and failed, by task ('new' is the task being created).
+// It lives as long as the page, not the screen.
+const board = changeBoard<TaskDraft>();
+
 export default function ScheduledScreen() {
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  // Changes in flight and failed, by task ('new' is the task being created).
-  const [changes, setChanges] = useState(NO_CHANGES);
-  const [board] = useState(() => changeBoard(setChanges));
+  const changes = useSyncExternalStore(board.subscribe, board.get);
 
   // Create / Edit Sheet state
   const [editingTask, setEditingTask] = useState<ScheduledTask | 'new' | null>(null);
@@ -131,23 +134,33 @@ export default function ScheduledScreen() {
 
   // Delete confirm Sheet state
   const [deleteTarget, setDeleteTarget] = useState<ScheduledTask | null>(null);
+  // The open form was filled with words kept from a failed save.
+  const usedKeptRef = useRef(false);
+
+  // The list has been read: later reads replace it without hiding it, so it
+  // and the focus stay while they run, and when they fail.
+  const listedRef = useRef(false);
 
   const loadTasks = useCallback(async () => {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
-    setLoading(true);
-    setError(null);
+    const quiet = listedRef.current;
+    if (!quiet) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks');
       if (seq !== loadSeqRef.current || !mountedRef.current) return;
       if (!Array.isArray(data?.tasks)) {
-        setError('Could not read scheduled tasks.');
+        if (!quiet) setError('Could not read scheduled tasks.');
         return;
       }
       setTasks(data.tasks);
+      listedRef.current = true;
     } catch (e) {
       if (seq !== loadSeqRef.current || !mountedRef.current) return;
-      setError(messageOf(e, 'Could not load scheduled tasks.'));
+      if (!quiet) setError(messageOf(e, 'Could not load scheduled tasks.'));
     } finally {
       if (seq === loadSeqRef.current && mountedRef.current) {
         setLoading(false);
@@ -207,23 +220,35 @@ export default function ScheduledScreen() {
     }
   };
 
+  useEffect(() => {
+    const unwatch = board.watch(() => void loadTasks());
+    return () => {
+      unwatch();
+      board.leaveScreen();
+    };
+  }, [loadTasks]);
+
   const openNew = () => {
     formGenRef.current += 1;
     const fresh = emptyDraft();
+    const kept = board.draft('new');
+    usedKeptRef.current = kept !== undefined;
     setFormError(null);
     setConfirmDiscard(false);
     setInitialDraft(fresh);
-    setDraft(fresh);
+    setDraft(kept ?? fresh);
     setEditingTask('new');
   };
 
   const openEdit = (task: ScheduledTask) => {
     formGenRef.current += 1;
     const fromTask = draftFromTask(task);
+    const kept = board.draft(task.id);
+    usedKeptRef.current = kept !== undefined;
     setFormError(null);
     setConfirmDiscard(false);
     setInitialDraft(fromTask);
-    setDraft(fromTask);
+    setDraft(kept ?? fromTask);
     setEditingTask(task);
   };
 
@@ -235,11 +260,18 @@ export default function ScheduledScreen() {
     setEditingTask(null);
   };
 
+  const discardForm = () => {
+    if (usedKeptRef.current) board.forget(formKey);
+    closeForm();
+  };
+
   const requestCloseForm = () => {
     if (!saving && !draftsEqual(draft, initialDraft)) {
       setConfirmDiscard(true);
       return;
     }
+    // Kept words the owner emptied again do not come back.
+    if (!saving && usedKeptRef.current) board.forget(formKey);
     closeForm();
   };
 
@@ -262,7 +294,22 @@ export default function ScheduledScreen() {
     setConfirmDiscard(false);
     await board.run(
       formKey,
-      { running: stillRunning('saving', name), failed, fresh: creating },
+      {
+        running: stillRunning('saving', name),
+        failed,
+        action: 'save',
+        same: creating ? draft.title.trim() : undefined,
+        check: creating
+          ? listCheck(name, 'the list', taskContent(built.payload), async (readMs) => {
+              const data = await getJson<{ tasks: ScheduledTask[] }>('/api/scheduled', 'Could not load scheduled tasks', undefined, readMs);
+              if (!Array.isArray(data?.tasks)) throw new Error('unreadable tasks');
+              return data.tasks.map((t) => ({ id: t.id, content: taskContent(t) }));
+            })
+          : undefined,
+        lost: () => {
+          if (formGenRef.current === gen) setEditingTask(null);
+        },
+      },
       async () => {
         const res = await getJson<{ task: ScheduledTask }>(
           creating ? '/api/scheduled' : `/api/scheduled/${encodeURIComponent(target.id)}`,
@@ -273,12 +320,15 @@ export default function ScheduledScreen() {
         setTasks((prev) =>
           creating ? [res.task, ...prev] : prev.map((t) => (t.id === res.task.id ? res.task : t)),
         );
+        // Read again: a list asked for earlier and answered later would drop it.
+        void loadTasks();
         if (formGenRef.current === gen) {
           setConfirmDiscard(false);
           setEditingTask(null);
         }
       },
       () => (formGenRef.current === gen ? setFormError : null),
+      draft,
     );
   };
 
@@ -288,7 +338,7 @@ export default function ScheduledScreen() {
     const failed = `Could not ${action} "${name}"`;
     await board.run(
       task.id,
-      { running: stillRunning(action === 'pause' ? 'pausing' : 'resuming', name), failed },
+      { running: stillRunning(action === 'pause' ? 'pausing' : 'resuming', name), failed, action },
       async () => {
         const res = await getJson<{ task: ScheduledTask }>(
           `/api/scheduled/${encodeURIComponent(task.id)}/${action}`,
@@ -303,6 +353,7 @@ export default function ScheduledScreen() {
 
   const openDelete = (task: ScheduledTask) => {
     deleteGenRef.current += 1;
+    board.seen(task.id);
     setDeleteTarget(task);
   };
 
@@ -318,7 +369,7 @@ export default function ScheduledScreen() {
     const gen = deleteGenRef.current;
     const name = shortName(deleteTarget.title);
     const failed = `Could not delete "${name}"`;
-    await board.run(id, { running: stillRunning('deleting', name), failed }, async () => {
+    await board.run(id, { running: stillRunning('deleting', name), failed, action: 'delete' }, async () => {
       await getJson<{ deleted: boolean }>(`/api/scheduled/${encodeURIComponent(id)}`, failed, {
         method: 'DELETE',
       });
@@ -357,17 +408,13 @@ export default function ScheduledScreen() {
         </button>
       </div>
 
-      {Object.entries(changes.running).map(
-        ([key, change]) =>
-          change.left && (
-            <p key={key} className="m-note" role="status" style={{ marginBottom: '0.5rem', overflowWrap: 'anywhere' }}>
-              {change.text}
-            </p>
-          ),
-      )}
+      {/* Always here, so that a screen reader hears its words change. */}
+      <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+        {statusText(changes)}
+      </p>
       {Object.entries(changes.failed).map(([key, text]) => (
         <div key={key} className="m-strip" style={{ marginBottom: '0.5rem' }}>
-          <span className="m-problem" role="alert">{text}</span>
+          <span className="m-problem" role={board.role(key)}>{text}</span>
           <button type="button" className="m-pill" aria-label={`Dismiss: ${text}`} onClick={() => board.dismiss(key)}>
             Dismiss
           </button>
@@ -500,7 +547,7 @@ export default function ScheduledScreen() {
                     type="button"
                     className="m-pill"
                     style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-text)', fontWeight: 600 }}
-                    onClick={closeForm}
+                    onClick={discardForm}
                   >
                     Discard
                   </button>
@@ -685,9 +732,12 @@ export default function ScheduledScreen() {
                 {formError}
               </p>
             )}
-            {formChange?.left && (
-              <p className="m-note" role="status" style={{ overflowWrap: 'anywhere' }}>{formChange.text}</p>
-            )}
+            {failuresFor(changes, formKey).map(([key, text]) => (
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
+            ))}
+            <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+              {formChange?.left ? formChange.text : ''}
+            </p>
 
             <div className="m-bottom-bar" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               <button type="button" className="m-pill" onClick={requestCloseForm}>
@@ -748,6 +798,9 @@ export default function ScheduledScreen() {
             <p style={{ overflowWrap: 'anywhere' }}>
               Remove <strong>{deleteTarget.title}</strong> and its run history? This cannot be undone.
             </p>
+            {failuresFor(changes, deleteTarget.id).map(([key, text]) => (
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
+            ))}
             <div className="m-bottom-bar" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               <button
                 type="button"

@@ -180,7 +180,7 @@ fn scan_with(workspace: &Path, max_entries: usize, outer: &[PathBuf]) -> Result<
 fn scan_in(workspace: &Path, max_entries: usize, outer: &[PathBuf], homes: Vec<PathBuf>) -> Result<GitMap, String> {
     let ws = canonical(workspace).map_err(|e| format!("the workspace could not be read: {}", e))?;
     let mut s = Scan { ws: ws.clone(), left: max_entries, max: max_entries, homes, ..Default::default() };
-    if looks_like_git_dir(&ws) && ws.join("objects").is_dir() {
+    if root_is_a_git_folder(&ws) {
         s.add_git_dir(ws.clone());
     }
     s.walk()?;
@@ -493,10 +493,7 @@ impl Scan {
         let mut todo = vec![self.ws.clone()];
         while let Some(dir) = todo.pop() {
             let entries = self.list(&dir)?;
-            let has = |name: &str, folder: bool| {
-                entries.iter().any(|(n, k)| n.eq_ignore_ascii_case(name) && if folder { k.is_dir() } else { k.is_file() })
-            };
-            if dir != self.ws && has("HEAD", false) && has("objects", true) && has("refs", true) {
+            if dir != self.ws && holds_a_git_folder(&entries) {
                 self.add_git_dir(dir);
                 continue;
             }
@@ -1191,6 +1188,21 @@ fn canonical(p: &Path) -> std::io::Result<PathBuf> {
 
 fn join(base: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(base.to_path_buf(), |p, part| p.join(part))
+}
+
+/// Whether a folder below the workspace with these entries is kept as a git
+/// folder: `HEAD` a file, `objects` and `refs` folders. The look after a run
+/// asks the same.
+pub(super) fn holds_a_git_folder(entries: &[(std::ffi::OsString, FileType)]) -> bool {
+    let has = |name: &str, folder: bool| {
+        entries.iter().any(|(n, k)| n.eq_ignore_ascii_case(name) && if folder { k.is_dir() } else { k.is_file() })
+    };
+    has("HEAD", false) && has("objects", true) && has("refs", true)
+}
+
+/// The same for the workspace itself.
+pub(super) fn root_is_a_git_folder(ws: &Path) -> bool {
+    looks_like_git_dir(ws) && ws.join("objects").is_dir()
 }
 
 pub(super) fn is_dot_git(name: &OsStr) -> bool {

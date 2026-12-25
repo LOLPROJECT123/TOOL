@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const MARK: &str = "[REDACTED_SECRET]";
+pub(super) const MARK: &str = "[REDACTED_SECRET]";
 
 /// A made-up value, known to the gateway and in no form the scanner knows.
 fn known() -> String {
@@ -24,7 +24,7 @@ fn claude_ok() -> String {
     reply("200 OK", &json!({ "content": [{ "type": "text", "text": "ok" }], "usage": { "input_tokens": 1, "output_tokens": 1 } }).to_string())
 }
 
-fn chat_ok() -> String {
+pub(super) fn chat_ok() -> String {
     reply("200 OK", &json!({ "choices": [{ "message": { "content": "ok" } }] }).to_string())
 }
 
@@ -37,7 +37,7 @@ fn whole_length(got: &[u8]) -> Option<usize> {
 }
 
 /// Answers chat requests in turn from `answers` and keeps the body of each.
-async fn stand_in(answers: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+pub(super) async fn stand_in(answers: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen: Arc<Mutex<Vec<String>>> = Default::default();
@@ -62,11 +62,11 @@ async fn stand_in(answers: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     (base, seen)
 }
 
-fn msg(role: &str, content: &str) -> ChatMessage {
+pub(super) fn msg(role: &str, content: &str) -> ChatMessage {
     ChatMessage { role: role.into(), content: content.into() }
 }
 
-fn request(provider: &str, model: &str, endpoint: Option<String>, messages: Vec<ChatMessage>) -> GenerationRequest {
+pub(super) fn request(provider: &str, model: &str, endpoint: Option<String>, messages: Vec<ChatMessage>) -> GenerationRequest {
     GenerationRequest {
         provider: provider.into(),
         model_id: model.into(),
@@ -80,7 +80,7 @@ fn request(provider: &str, model: &str, endpoint: Option<String>, messages: Vec<
     }
 }
 
-fn says_the_value(value: &str) -> Vec<ChatMessage> {
+pub(super) fn says_the_value(value: &str) -> Vec<ChatMessage> {
     vec![msg("user", &format!("use {value} here"))]
 }
 
@@ -91,7 +91,7 @@ async fn send(req: &GenerationRequest, history: &ReplayHistory) -> Result<Comple
 }
 
 /// The `n` bodies the stand-in got, each with the mark and without the value.
-fn marked_bodies(seen: &Mutex<Vec<String>>, value: &str, n: usize) -> Vec<Value> {
+pub(super) fn marked_bodies(seen: &Mutex<Vec<String>>, value: &str, n: usize) -> Vec<Value> {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), n, "requests");
     seen.iter()

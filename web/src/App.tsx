@@ -10,7 +10,7 @@ import type {
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ImprovePromptButton } from './components/ImprovePromptButton';
-import { cacheLabel, prefixLabel } from './components/cacheMetrics';
+import { cacheLabel, firstTokenLabel, prefixLabel, speedLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
@@ -183,7 +183,7 @@ export default function App() {
     tokPerSec: number | null;
     tokSource: 'measured' | 'reported' | 'estimated';
     ttftMs: number | null;
-    ttftSource: 'measured' | 'reported' | 'estimated';
+    ttftSource?: string;
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   /** Held by the call that is sending or queueing the draft, until it is taken. */
@@ -470,7 +470,15 @@ export default function App() {
       body: JSON.stringify({ provider: keyProvider, api_key: apiKeyInput }),
     });
     if (res.ok) {
-      setKeyStatus(`Saved ${keyProvider} key in in-memory vault (never stored plaintext; re-enter after restart).`);
+      const answer: { kept?: boolean; notice?: string } | null = await res.json().catch(() => null);
+      const where =
+        answer?.kept === true
+          ? " in your system's key store. It stays after a restart."
+          : answer?.kept === false
+            ? ' in memory only. Enter it again after a restart.'
+            : '.';
+      const done = apiKeyInput.trim() ? `Saved the ${keyProvider} key${where}` : `Removed the ${keyProvider} key.`;
+      setKeyStatus(answer?.notice ? `${done} ${answer.notice}` : done);
       setApiKeyInput('');
       handleRescan();
     }
@@ -635,12 +643,7 @@ export default function App() {
         accText += delta;
         setStreamingText(accText);
         const elapsedSec = Math.max((performance.now() - reqStart) / 1000, 0.05);
-        const ttftSource: 'measured' | 'reported' | 'estimated' =
-          payload.ttft_source === 'measured'
-            ? 'measured'
-            : payload.ttft_source === 'upper_bound_full_response'
-              ? 'reported'
-              : 'estimated';
+        const ttftSource = typeof payload.ttft_source === 'string' ? payload.ttft_source : undefined;
         const tokSource: 'measured' | 'reported' | 'estimated' =
           payload.tok_per_sec_source === 'measured'
             ? 'measured'
@@ -1517,7 +1520,7 @@ export default function App() {
                         <span className="badge api">Third-party API</span>
                       </div>
                       <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys stay in memory only (OS keychain planned) and are hard-blocked on Local Only sessions.
+                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys are kept in your system&apos;s key store, or in memory only when it can&apos;t keep them, and are hard-blocked on Local Only sessions.
                       </p>
                       <div className="kv-list" style={{ marginBottom: 10 }}>
                         {discovery.api_providers.map((ap) => (
@@ -1663,7 +1666,7 @@ export default function App() {
                       {((ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off || (ev.payload as { cut_off?: boolean } | undefined)?.cut_off) && <span className="metrics-chip">Cut off · reached the length limit</span>}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
-                          {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
+                          {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source)} · {firstTokenLabel(ev.payload.metrics.ttft_ms, ev.payload.metrics.ttft_source)}
                           {' · '}{cacheLabel(ev.payload.metrics)}
                           {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
                           {' · '}{replyCost(ev.payload.metrics)}
@@ -1687,9 +1690,7 @@ export default function App() {
                             ? `${streamMetrics.tokPerSec} tok/s (${streamMetrics.tokSource})`
                             : '— tok/s'}
                           {' · '}
-                          {streamMetrics.ttftMs !== null
-                            ? `TTFT ${streamMetrics.ttftMs}ms (${streamMetrics.ttftSource})`
-                            : 'TTFT n/a'}
+                          {firstTokenLabel(streamMetrics.ttftMs, streamMetrics.ttftSource)}
                         </span>
                       </div>
                     )}
@@ -1956,7 +1957,7 @@ export default function App() {
                         <th>In / Out / Cached</th>
                         <th>Prompt cache</th>
                         <th>Speed</th>
-                        <th>Time to first token</th>
+                        <th>Time to first token<div className="muted" style={{ textTransform: 'none' }}>TOOL did not store how these were timed.</div></th>
                         <th>Cost</th>
                       </tr>
                     </thead>
@@ -1979,7 +1980,7 @@ export default function App() {
                             )}
                           </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
-                          <td className="mono">{u.ttft_ms}ms</td>
+                          <td className="mono">{firstTokenLabel(u.ttft_ms)}</td>
                           <td className="mono">{replyCost(u)}</td>
                         </tr>
                       ))}
@@ -2023,9 +2024,8 @@ export default function App() {
                 {keyStatus && <p className="muted-sm">{keyStatus}</p>}
               </div>
             </div>
-            <div className="card"><div className="card-header"><h3 className="card-title">Active harness engine optimizations</h3><button className="btn sm" onClick={()=>setTab('metrics')}>See metrics &amp; pricing</button></div>
-              <div className="chip-wrap">{['hashline edits','verifier cascade','KV prefix guard','thinking preservation','quota reserve','context pruning','Mika loop guard','coder breaker','secret scrub','context compaction','cost-per-ticket'].map(n=><span className="chip" key={n}>✓ {n}</span>)}</div>
-              <p className="muted-sm">Live status and pricing come from the gateway Metrics tab; chips here are the feature map from the combined workspace.</p>
+            <div className="card"><div className="card-header"><button className="btn sm" onClick={()=>setTab('metrics')}>See metrics &amp; pricing</button></div>
+              <p className="muted-sm">Live status and pricing come from the gateway Metrics tab.</p>
             </div>
           </div></div>
         )}

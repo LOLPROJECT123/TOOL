@@ -2123,6 +2123,10 @@ fn diagnostics_plan(ws: &Path) -> std::result::Result<(&'static str, Vec<Vec<Str
     }
 }
 
+fn with_lines(lines: &[String], message: String) -> String {
+    lines.iter().map(|l| format!("{l}\n")).chain([message]).collect()
+}
+
 /// What one launch tells us.
 #[derive(Debug, PartialEq, Eq)]
 enum DiagLaunch {
@@ -2250,11 +2254,13 @@ where
         );
     }
     let mut reasons: Vec<String> = Vec::new();
+    // TOOL's own lines about what a checker made, kept whatever it says.
+    let mut named: Vec<String> = Vec::new();
     for parts in lines {
         let name = parts[0].clone();
         match launch(tier.clone(), ws.clone(), parts, timeout).await {
             Err(e) => reasons.push(format!("{}: {}", name, tail(&e, 600))),
-            Ok(out) => match classify_diagnostics(&out, timeout) {
+            Ok(out) => match { named.extend(out.tool_lines.iter().cloned()); classify_diagnostics(&out, timeout) } {
                 DiagLaunch::NotStarted(detail) => reasons.push(format!("{}: {}", name, detail)),
                 DiagLaunch::Ran { status, items, exit_code } => {
                     let message = if status == DIAG_CLEAN {
@@ -2271,7 +2277,7 @@ where
                         detector: detector.to_string(),
                         ok: status == DIAG_CLEAN,
                         status: status.to_string(),
-                        message,
+                        message: with_lines(&named, message),
                         sandbox_tier: tier,
                         diagnostics: items,
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -2284,12 +2290,15 @@ where
         &ws,
         detector,
         tier,
-        tail(
-            &format!(
-                "Not checked: the checker could not run inside the sandbox, so nothing was checked. Details: {}",
-                reasons.join(" | ")
+        with_lines(
+            &named,
+            tail(
+                &format!(
+                    "Not checked: the checker could not run inside the sandbox, so nothing was checked. Details: {}",
+                    reasons.join(" | ")
+                ),
+                1500,
             ),
-            1500,
         ),
         started,
     )

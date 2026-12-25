@@ -267,6 +267,14 @@ export function checks(show: (at: string | null) => void) {
 }
 
 /**
+ * What a screen reader is told while a choice is being checked: the changed
+ * words of a button alone are not read out. `at` is the chat and button that
+ * `checks` shows; another chat's check is not said.
+ */
+export const checkingStatus = (at: string | null, chat: string | null): string =>
+  at?.startsWith(`${chat}|`) ? 'Checking…' : '';
+
+/**
  * Holds back a request only while the very same one is on its way, and only for
  * a load: everything else, above all Cancel and Unload, is always sent.
  * Returns what to call when the request is over, or null when it is held back.

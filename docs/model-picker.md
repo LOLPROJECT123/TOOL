@@ -80,6 +80,41 @@ A model you pin to a chat is never replaced. If it disappears or is blocked,
 the picker says so and asks. If the saved pin cannot be read, nothing is sent
 until you remove it.
 
+## Automatic per chat
+
+The gateway can keep, per chat, a choice between **Automatic** and a fixed
+model, with an effort level. A chat with nothing stored is fixed. No page uses
+this yet. All three routes are for the owner only.
+
+- `GET /model-picker/chat?session=…` returns `mode`, `effort` and
+  `last_model`. Before anything is stored, `effort` is the chat's efficiency
+  word if it is one of the levels, otherwise `auto`.
+- `PUT /model-picker/chat` takes `session_id`, `mode` (`auto` or `fixed`) and,
+  optionally, `effort` (`low`, `medium`, `high`, `max` or `auto`).
+- `POST /model-picker/resolve` takes `session_id`, `privacy_class` and
+  `prompt`, for a chat set to Automatic. It returns the model, the reasons, up
+  to two others with why not, and the effort used, or one reason why there is
+  none. Nothing is sent to a model, started or loaded. The message is looked at
+  in memory only. Sending it afterwards passes the usual checks.
+
+A pinned model beats Automatic. The stricter of the chat's privacy level and
+the request's applies, and the same models are skipped as described above. No
+effort level allows a paid model. Effort changes the order only; models on your
+own hardware still come before paid ones.
+
+| Effort | Order |
+| --- | --- |
+| Low | Fastest known speed first; unknown speeds after those |
+| Medium, Auto | The order under Automatic choice |
+| High, Max | Models something is known about; for coding, test results (3 runs or more; a model that passed none ranks below untried ones); then the larger file, "larger model (estimate)" |
+
+High and Max currently give the same order. Size does not tell how good a model
+is. A task recognised from its words as high-stakes counts as at least High.
+Where two models rank equally, the chat keeps its last one.
+
+The stored choice stays until you change it. A branched chat starts without
+one.
+
 ## In the chat
 
 Open **Model picker** beside the model list. The chat keeps the model you chose.

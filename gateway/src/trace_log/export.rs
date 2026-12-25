@@ -17,6 +17,8 @@ pub const FIELDS: &[&str] = &[
     "gen_ai.usage.output_tokens",
     "gen_ai.usage.cache_read.input_tokens",
     "error.type",
+    // The category a provider gave when it declined a request.
+    "harness.decline_category",
     "harness.status",
     "harness.ttft_ms",
     "harness.ttft_source",

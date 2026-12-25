@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/btw/quote", post(quote_handler))
-        .route("/btw/ask", post(ask_handler))
+        .route("/btw/ask", post(ask_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/btw/history/{session_id}", get(history_handler))
 }
 

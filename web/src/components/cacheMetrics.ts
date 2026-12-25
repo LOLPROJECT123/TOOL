@@ -22,6 +22,36 @@ const REASONS: Record<string, string> = {
   history_shortened: 'earlier messages were removed',
 };
 
+/**
+ * A saved reply's speed, with how the number is known. `source` is
+ * `tok_per_sec_source`, or `engine_reported` for an engine's own figure.
+ * Older replies do not say, so they get no label.
+ */
+export function speedLabel(tokPerSec: number, source?: string): string {
+  const how =
+    source === 'estimated'
+      ? ' (estimated)'
+      : source === 'whole_reply' || source === 'engine_reported'
+        ? ' (reported)'
+        : '';
+  return `${tokPerSec} tok/s${how}`;
+}
+
+/**
+ * A reply's first-token time, with how the number is known. `source` is the
+ * gateway's `ttft_source`. A reply that came in one piece has only the time for
+ * the whole reply, and an estimated time is not shown as a number.
+ */
+export function firstTokenLabel(ms: unknown, source?: unknown): string {
+  if (source === 'estimated' || typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
+    return 'first words: not measured';
+  }
+  const time = `${Math.round(ms).toLocaleString('en-US')} ms`;
+  if (source === 'measured') return `first words after ${time}`;
+  if (source === 'upper_bound_full_response') return `whole reply took ${time}`;
+  return `${time}, timing method not recorded`;
+}
+
 export function prefixLabel(p?: {
   status?: PrefixReport['status'] | null;
   divergence_index?: number | null;

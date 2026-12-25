@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import { ContextTuckChip } from '../../components/ContextTuckChip';
-import { cacheLabel, prefixLabel } from '../../components/cacheMetrics';
+import { cacheLabel, firstTokenLabel, prefixLabel, speedLabel } from '../../components/cacheMetrics';
 import type { EventRecord } from '../../types';
 import type { Chat } from './useChat';
 import { replyMarks } from './normalize';
@@ -15,7 +15,6 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
   if (!tucked && !text) return null;
   const metrics = p?.metrics && typeof p.metrics === 'object' ? p.metrics : null;
   const hasTok = metrics !== null && typeof metrics.tok_per_sec === 'number' && Number.isFinite(metrics.tok_per_sec);
-  const hasTtft = metrics !== null && typeof metrics.ttft_ms === 'number' && Number.isFinite(metrics.ttft_ms);
   const hasCost = metrics !== null && typeof metrics.est_cost_usd === 'number' && Number.isFinite(metrics.est_cost_usd);
   return (
     <li className={mine ? 'm-msg m-mine' : 'm-msg'}>
@@ -36,7 +35,7 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
           ))}
           {metrics && (
             <span>
-              {hasTok ? `${metrics.tok_per_sec} tok/s (reported)` : '— tok/s'} · {hasTtft ? `TTFT ${metrics.ttft_ms}ms (reported)` : 'TTFT n/a'} ·{' '}
+              {hasTok ? speedLabel(metrics.tok_per_sec, metrics.tok_per_sec_source) : '— tok/s'} · {firstTokenLabel(metrics.ttft_ms, metrics.ttft_source)} ·{' '}
               {cacheLabel(metrics)}
               {prefixLabel(metrics.prefix) && ` · ${prefixLabel(metrics.prefix)}`}
               {hasCost ? ` · $${metrics.est_cost_usd.toFixed(5)}` : ''}
@@ -95,7 +94,7 @@ export function Messages({ chat }: { chat: Chat }) {
                 <span>
                   {metrics.tokPerSec !== null ? `${metrics.tokPerSec} tok/s (${metrics.tokSource})` : '— tok/s'}
                   {' · '}
-                  {metrics.ttftMs !== null ? `TTFT ${metrics.ttftMs}ms (${metrics.ttftSource})` : 'TTFT n/a'}
+                  {firstTokenLabel(metrics.ttftMs, metrics.ttftSource)}
                 </span>
               </div>
             )}

@@ -4,17 +4,16 @@ import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { getJson, messageOf, postJson } from '../shell/reach';
+import { changeBoard, chatCheck, getJson, onPaired, onSignOut, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
-import { chatSends, namedFailure } from '../projects/projects';
 import {
   TEMPLATES,
+  SIGNED_OUT_COPY,
   UNSAVED_WARNING_COPY,
   USER_LOCAL_ATTRIBUTION,
   addArtifactToSession,
   applyTemplateToComposer,
   buildExportMarkdown,
-  chatCreationFailureMessage,
   clearArtifactDraft,
   clearComposerDraft,
   computeLineDiff,
@@ -27,6 +26,7 @@ import {
   getSessionArtifacts,
   isArtifactDraftDirty,
   isComposerDraftDirty,
+  isSignedOut,
   kindLabel,
   markArtifactExported,
   restoreVersion,
@@ -55,13 +55,17 @@ const EMPTY_COMPOSER: ComposerDraft = {
 
 ensureBeforeUnloadListener();
 
-// Chat failures live as long as the page, until they are dismissed.
-const chatFailures = chatSends();
+// Chats being made for artifacts, and their failures. It lives as long as the
+// page, not the screen.
+const chats = changeBoard();
 
 export default function ArtifactsScreen() {
   const [tab, setTab] = useState<Tab>('explore');
   const [artifacts, setArtifacts] = useState<Artifact[]>(() => getSessionArtifacts());
-  const { failed: notices } = useSyncExternalStore(chatFailures.subscribe, chatFailures.get);
+  const changes = useSyncExternalStore(chats.subscribe, chats.get);
+  // The artifact whose chat the open form is waiting for.
+  const chatForRef = useRef('');
+  useEffect(() => () => chats.leaveScreen(), []);
 
   const [composerOpen, setComposerOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
@@ -94,6 +98,23 @@ export default function ArtifactsScreen() {
   const [diffVersion, setDiffVersion] = useState<number | null>(null);
   const [confirmRestoreVersion, setConfirmRestoreVersion] = useState<number | null>(null);
   const [copyState, setCopyState] = useState<CopyState>('idle');
+
+  const [signedOutNow, setSignedOutNow] = useState(isSignedOut);
+  useEffect(() => onSignOut(() => setSignedOutNow(true)), []);
+  // A new pairing empties the documents and drafts; the screen follows.
+  useEffect(
+    () =>
+      onPaired(() => {
+        setSignedOutNow(false);
+        setArtifacts(getSessionArtifacts());
+        setComposer(EMPTY_COMPOSER);
+        setComposerOpen(false);
+        setActiveId(null);
+        setEditText('');
+        setEditNote('');
+      }),
+    [],
+  );
 
   const activeArtifact = useMemo(
     () => artifacts.find((a) => a.id === activeId) ?? null,
@@ -132,6 +153,7 @@ export default function ArtifactsScreen() {
   const closeComposer = () => {
     // Draft stays stored in memory and restores on reopen.
     createGenRef.current += 1;
+    chats.leave(chatForRef.current);
     setCreating(false);
     setComposerProblem(null);
     setComposerOpen(false);
@@ -201,10 +223,29 @@ export default function ArtifactsScreen() {
     }
 
     if (composer.alsoStartChat) {
-      try {
+      const name = shortName(created.title);
+      const failed = `"${name}": Artifact created, but the chat was not created`;
+      chatForRef.current = created.id;
+      const words = {
+        running: stillRunning('creating the chat for', name),
+        failed,
+        action: 'chat',
+        // The artifact is here; only its chat is looked for on the gateway.
+        check: {
+          ...chatCheck(name, created.title),
+          found: (count: number) =>
+            count === 1
+              ? `“${name}”: Artifact created, and its chat is in your recent chats now.`
+              : `“${name}”: Artifact created, and ${count} new chats with its name are in your recent chats now.`,
+          present: `“${name}”: Artifact created. A chat with its name is already in your recent chats.`,
+          missing: `“${name}”: Artifact created. Its chat is not in your recent chats.`,
+          unread: `“${name}”: Artifact created, but could not confirm that the chat was created. Check your recent chats.`,
+        },
+      };
+      await chats.run(created.id, words, async () => {
         await getJson<SessionRecord>(
           '/api/sessions',
-          'Could not create the chat.',
+          failed,
           postJson({
             title: created.title,
             privacy_class: 'local_only',
@@ -215,11 +256,7 @@ export default function ArtifactsScreen() {
             runtime_adapter: 'native',
           }),
         );
-      } catch (err) {
-        chatFailures.keep(
-          namedFailure(`"${created.title}"`, chatCreationFailureMessage(messageOf(err, 'Could not create the chat.'))),
-        );
-      }
+      });
     }
 
     if (!mountedRef.current) return;
@@ -232,14 +269,23 @@ export default function ArtifactsScreen() {
     }
   };
 
-  const chatNotes = notices.map((message, i) => (
-    <p key={`${i}:${message}`} className="m-problem">
-      <span role="alert">{message}</span>{' '}
-      <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => chatFailures.dismiss(i)}>
-        Dismiss
-      </button>
+  const chatStatus = (text: string) => (
+    <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+      {text}
     </p>
-  ));
+  );
+  const chatNotes = (
+    <>
+      {Object.entries(changes.failed).map(([key, message]) => (
+        <p key={key} className="m-problem">
+          <span role={chats.role(key)}>{message}</span>{' '}
+          <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => chats.dismiss(key)}>
+            Dismiss
+          </button>
+        </p>
+      ))}
+    </>
+  );
 
   const handleSaveVersion = () => {
     if (!activeArtifact) return;
@@ -341,7 +387,15 @@ export default function ArtifactsScreen() {
         </button>
       </div>
 
+      {/* Always here, so that a screen reader hears its words change. Empty
+          while a sheet, which has its own, is over the page. */}
+      {chatStatus(composerOpen || activeArtifact ? '' : statusText(changes))}
       {!composerOpen && !activeArtifact && chatNotes}
+      {signedOutNow && (
+        <p className="m-problem" role="alert">
+          {SIGNED_OUT_COPY}
+        </p>
+      )}
 
       {tab === 'explore' ? (
         <>
@@ -499,6 +553,7 @@ export default function ArtifactsScreen() {
                 {composerProblem}
               </p>
             )}
+            {chatStatus(statusText(changes))}
             {chatNotes}
 
             <div className="m-art-actions">
@@ -523,6 +578,7 @@ export default function ArtifactsScreen() {
         >
           <div className="m-scroll">
             <p className="m-note">{UNSAVED_WARNING_COPY}</p>
+            {chatStatus(statusText(changes))}
             {chatNotes}
             <div className="m-art-badges">
               <span className={activeArtifact.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>

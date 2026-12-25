@@ -81,7 +81,10 @@ So that hook tools do not try to install hooks, sandboxed commands get
   `~/.gitconfig` linked into a dotfiles repository you opened) stops commands
   that may write: keep a copy outside the project instead of the link.
 - A new repository that a command makes in the project is part of the command's
-  work: look at it before you run git in it.
+  work: look at it before you run git in it. After a command that may write, TOOL looks
+  through the project and names new repositories whose settings or hooks could
+  start programs, or says that it could not look. It names what commands make or
+  point at, not a repository-like folder that a project ships and nobody points at.
 - Each folder above a git or hooks folder is its own mount for the command: a
   direct rename or hard link across it fails with "cross-device", while `mv`
   works.

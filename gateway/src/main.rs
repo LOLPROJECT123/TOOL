@@ -47,6 +47,7 @@ mod scheduled;
 mod search;
 mod skill_packs;
 mod spend;
+mod stops;
 mod superbot;
 mod temp_chat;
 mod tools;

@@ -55,6 +55,7 @@ mod context_tests;
 mod phone;
 #[cfg(test)]
 mod spend_tests;
+mod v1_provider;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -140,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         // Mobile Images & Library (#138): owner only.
         .merge(crate::images::routes())
         .merge(crate::library::routes())
+        .route("/stops/{run_id}", post(crate::stops::stop_handler))
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
@@ -193,7 +195,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
         .route("/router/decisions", get(list_router_decisions))
-        .route("/teams/run", post(teams_run))
+        .route("/teams/run", post(teams_run).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/teams/runs", get(list_teams_runs))
         // Phase 3: Tool sandbox, exec approvals, audit log, egress verification, high-stakes policy
         .route("/sandbox/exec", post(sandbox_exec))
@@ -276,8 +278,8 @@ pub fn build_router(state: AppState) -> Router {
         // SuperBot (Open-source Grok Bot teammates, memory, routines, bot-to-bot delegation)
         .route("/bots", get(list_bots_handler).post(create_bot_handler))
         .route("/bots/{id}/config", post(update_bot_config_handler))
-        .route("/bots/{id}/messages", get(list_bot_messages_handler).post(send_bot_message_handler))
-        .route("/bots/{id}/delegate", post(delegate_bot_handler))
+        .route("/bots/{id}/messages", post(send_bot_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_bot_messages_handler))
+        .route("/bots/{id}/delegate", post(delegate_bot_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/bots/{id}/memory", get(list_bot_memory_handler).post(add_bot_memory_handler))
         .route("/bots/{id}/routines", get(list_bot_routines_handler).post(add_bot_routine_handler))
         .route("/bots/{id}/routines/{routine_id}", delete(delete_bot_routine_handler))
@@ -303,7 +305,7 @@ pub fn build_router(state: AppState) -> Router {
         // Buzz / OpenAgents / Paperclip: Shared Usage Pool, @mention Channel Routing & Goal/Ticket Board
         .route("/workspace/members", get(list_workspace_members_handler).post(add_workspace_member_handler))
         .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
-        .route("/channels/{id}/messages", get(list_channel_messages_handler).post(post_channel_message_handler))
+        .route("/channels/{id}/messages", post(post_channel_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_channel_messages_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
         .route("/tickets/{id}/update", post(update_ticket_handler));
 
@@ -594,7 +596,8 @@ async fn set_local_only_lock(
     }
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug`: it would print the key.
+#[derive(Deserialize)]
 struct ProviderKeyReq {
     provider: String, // claude | gemini | openai | openrouter
     api_key: String,
@@ -604,14 +607,29 @@ async fn set_provider_key(
     State(state): State<AppState>,
     Json(req): Json<ProviderKeyReq>,
 ) -> impl IntoResponse {
-    state.vault.set_key(&req.provider, req.api_key);
+    let removing = req.api_key.trim().is_empty();
+    let notice = if removing {
+        Some("If TOOL was already hiding this key, it goes on until it restarts.")
+    } else {
+        crate::sandbox::why_not_hidden(&req.api_key)
+    };
+    let kept = state.vault.set_key(&req.provider, req.api_key);
+    let note = if removing {
+        "Key removed."
+    } else if kept {
+        "Stored in the system's key store. Never written to plaintext config or logs."
+    } else {
+        "Kept in memory only. Never written to plaintext config or logs."
+    };
     crate::balances::key_stored(&state.db, &req.provider);
     // Invalidate discovery cache so api_providers reflects configured status immediately
     *state.discovery.write().unwrap() = None;
     Json(serde_json::json!({
         "ok": true,
         "provider": req.provider,
-        "note": "Stored in in-memory vault only (OS keychain planned) (never written to plaintext config or logs)."
+        "notice": notice,
+        "kept": kept,
+        "note": note
     }))
 }
 
@@ -1948,6 +1966,7 @@ pub(crate) async fn stream_message(
                         // What the engine says about the model and why it stopped (#48).
                         let mut answered: Option<String> = None;
                         let mut stop = crate::providers::replay::Stop::Complete;
+                        let mut engine_timings = None;
 
                         'read: while let Some(chunk_res) = byte_stream.next().await {
                             let bytes = match chunk_res {
@@ -1968,6 +1987,7 @@ pub(crate) async fn stream_message(
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
                                         answered = answered.or_else(|| crate::providers::reported_model(&v["model"]));
+                                        crate::providers::engine_timings::note(&mut engine_timings, &gen_req.provider, gen_req.endpoint.as_deref(), &v);
                                         {
                                             use crate::providers::replay::Stop;
                                             match (crate::providers::replay::openai_stop(&v["choices"][0]), &mut stop) {
@@ -2064,6 +2084,9 @@ pub(crate) async fn stream_message(
                                 ttft_source: "measured".into(),
                                 cold_load_ms,
                                 tok_per_sec,
+                                // The stream path counts the tokens itself.
+                                tok_per_sec_source: crate::providers::engine_timings::ESTIMATED.into(),
+                                engine_timings,
                                 cache_hit_rate: 0.0,
                                 context_used: plan.approx_input_tokens + est_out,
                                 context_limit: gen_req.context_limit,
@@ -2128,7 +2151,7 @@ pub(crate) async fn stream_message(
                                 "delta": piece,
                                 "ttft_ms": gen_resp.metrics.ttft_ms,
                                 "ttft_source": ttft_src,
-                                "tok_per_sec_source": "estimated",
+                                "tok_per_sec_source": gen_resp.metrics.tok_per_sec_source,
                             }),
                         ) {
                             return RunOutcome::Cancelled;
@@ -2551,7 +2574,8 @@ async fn create_inbox_card(
     }
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug`: it would print the secret.
+#[derive(Deserialize)]
 struct SubmitInboxSecretReq {
     payload_hash: String,
     secret: String,
@@ -2567,11 +2591,12 @@ async fn submit_inbox_secret(
         .inbox
         .submit_secret(&card_id, &req.payload_hash, &req.secret, &state.vault, &state.db)
     {
-        Ok(card) => {
+        Ok((card, kept)) => {
             if let Some(provider) = &card.provider {
                 crate::balances::key_stored(&state.db, provider);
             }
-            Json(serde_json::json!({ "ok": true, "card": card })).into_response()
+            let notice = crate::sandbox::why_not_hidden(&req.secret);
+            Json(serde_json::json!({ "ok": true, "card": card, "notice": notice, "kept": kept })).into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -3078,31 +3103,20 @@ struct OpenAiV1ChatReq {
     privacy_class: Option<String>,
 }
 
-fn infer_provider_from_model(model: &str) -> String {
-    if model.contains('/') {
-        "openrouter".to_string()
-    } else if model.starts_with("gemini") {
-        "gemini".to_string()
-    } else if model.starts_with("claude") {
-        "claude".to_string()
-    } else if model.starts_with("gpt-") || model.starts_with("o1") || model.starts_with("o3") {
-        "openai".to_string()
-    } else if model.contains("local") {
-        "local_builtin".to_string()
-    } else {
-        "openrouter".to_string()
-    }
-}
-
 async fn openai_v1_chat_completions(
     State(state): State<AppState>,
     principal: crate::principal::Principal,
     Json(req): Json<OpenAiV1ChatReq>,
 ) -> impl IntoResponse {
-    let provider = req
-        .provider
-        .clone()
-        .unwrap_or_else(|| infer_provider_from_model(&req.model));
+    // The list is read only when the request names no provider.
+    let listed = match req.provider {
+        Some(_) => Vec::new(),
+        None => state.pricing.snapshot(None, 500).models,
+    };
+    let provider = match v1_provider::resolve(req.provider.as_deref(), &req.model, &listed) {
+        Ok(p) => p,
+        Err(refused) => return refused.into_response(),
+    };
 
     if let Err(reason) = crate::model_integrity::gate_chat_request(&state.db, "openai_v1", &[&req.model]) {
         return (
@@ -5209,6 +5223,73 @@ mod security_tests {
         }
     }
 
+    /// A store that cannot keep a key, so that saving one logs a line.
+    struct Refusing;
+
+    impl crate::providers::keychain::KeychainBackend for Refusing {
+        fn label(&self) -> &'static str {
+            "refusing"
+        }
+        fn is_persistent(&self) -> bool {
+            false
+        }
+        fn set_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("refused"))
+        }
+        fn get_secret(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_key_is_in_no_log_line_answer_or_database() {
+        let logs = Lines::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // With a second dispatcher alive, a log line first reached by another
+        // test is not switched off for this one.
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        state.vault = SecretVault::with_backend(Arc::new(Refusing));
+        let key = ["zzmade-up-", "key-saved-by-the-page"].concat();
+        let req = ProviderKeyReq { provider: "deepseek".into(), api_key: key.clone() };
+        let res = set_provider_key(State(state.clone()), Json(req)).await.into_response();
+        let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&answer).contains(&key), "the answer holds the key");
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert!(answer["kept"] == false, "a refused key is said to be kept");
+        let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(logged.contains("Failed to persist key"), "nothing was logged");
+        assert!(!logged.contains(&key), "a log line holds the key");
+        let mut databases = 0;
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()), "a file holds the key");
+            if bytes.starts_with(b"SQLite format 3") {
+                databases += 1;
+            }
+        }
+        assert!(databases >= 1, "no database file was read");
+    }
+
     #[tokio::test]
     async fn unauthenticated_api_rejected_and_foreign_origin_blocked() {
         let dir = tempfile::tempdir().unwrap();
@@ -6151,6 +6232,64 @@ mod security_tests {
             .filter(|e| e.actor_kind == "assistant")
             .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
             .collect()
+    }
+
+    /// The engine's own timings come with the end of a stream and are carried
+    /// by the reply's `done` event, beside TOOL's estimate (#145).
+    #[tokio::test]
+    async fn a_streamed_reply_carries_the_engines_timings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let parts = [
+                    r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+                    r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"cache_n":30,"prompt_n":6,"prompt_ms":30.0,"prompt_per_second":200.0,"predicted_n":35,"predicted_ms":700.0,"predicted_per_second":50.0}}"#,
+                    "[DONE]",
+                ];
+                let body: String = parts.iter().map(|p| format!("data: {p}\n\n")).collect();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let sid = new_ollama_session(&app).await;
+        let resp = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "hello",
+                    "provider": "ollama",
+                    "model_id": "llama3",
+                    "endpoint": format!("http://{}", addr),
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        let events = read_sse_to_end(&mut resp.into_body()).await;
+        let done = events.iter().find(|e| e.event == "done").expect("a done event");
+        let metrics = &done.data["metrics"];
+        // The figures are saved with the reply, like its other figures.
+        let saved = db.list_events_since(&sid, 0).unwrap().pop().unwrap();
+        assert_eq!(saved.actor_kind, "assistant");
+        assert_eq!(saved.payload["metrics"]["engine_timings"], metrics["engine_timings"]);
+        assert_eq!(metrics["engine_timings"]["source"], "engine_reported", "{metrics}");
+        assert_eq!(metrics["engine_timings"]["write_tok_per_sec"], 50.0);
+        assert_eq!(metrics["engine_timings"]["prompt_tokens_cached"], 30);
+        // TOOL counted the streamed tokens itself.
+        assert_eq!(metrics["tok_per_sec_source"], "estimated");
     }
 
     /// Acceptance: "reattach after browser close".

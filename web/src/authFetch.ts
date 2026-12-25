@@ -13,6 +13,8 @@
 // This wrapper patches window.fetch so every existing fetch('/api/...')
 // call site sends the session token without changes.
 
+import { paired, signedOut } from './mobile/shell/reach'
+
 const STORAGE_KEY = 'harness-owner-session'
 const LEGACY_KEY = 'harness-auth-token'
 const BANNER_ID = 'harness-pair-banner'
@@ -46,7 +48,10 @@ function hideBanner() {
 }
 
 const NOT_SIGNED_IN =
-  'This window is not signed in to Harness. In a terminal, run "harnessd pair" and open the link it prints. The link works once, for 10 minutes.'
+  'This window is not signed in to Harness. In a terminal, run "harnessd pair" and open the link it prints. The link works once, for 10 minutes. What was already open stays visible until you reload.'
+
+// This page has worked with a token, so it may show that session's things.
+let usedToken = false
 
 async function pair(code: string): Promise<string | null> {
   try {
@@ -67,8 +72,19 @@ async function pair(code: string): Promise<string | null> {
     }
     const data = await res.json()
     if (typeof data?.token === 'string' && data.token) {
+      // Whatever the page still holds may be another owner's.
+      paired()
       localStorage.setItem(STORAGE_KEY, data.token)
       hideBanner()
+      // Open forms and chats would keep their words, so start the page afresh.
+      // The token is stored and the code is gone from the address: no loop.
+      if (usedToken) {
+        window.location.reload()
+        // What the old page still asks for waits here until the page is gone,
+        // and is not sent with the new token.
+        return await new Promise<never>(() => {})
+      }
+      usedToken = true
       return data.token
     }
   } catch {
@@ -82,7 +98,9 @@ let tokenPromise: Promise<string | null> | null = null
 function getToken(): Promise<string | null> {
   if (!tokenPromise) {
     const code = readPairCode()
-    tokenPromise = code ? pair(code) : Promise.resolve(localStorage.getItem(STORAGE_KEY))
+    const stored = code ? null : localStorage.getItem(STORAGE_KEY)
+    if (stored) usedToken = true
+    tokenPromise = code ? pair(code) : Promise.resolve(stored)
   }
   return tokenPromise
 }
@@ -108,8 +126,12 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   }
   const res = await originalFetch(input, { ...init, headers })
   if (res.status === 401) {
-    // Never paired, or the session was removed or expired.
-    localStorage.removeItem(STORAGE_KEY)
+    // Never paired, or the session was removed or expired. Empty the page once
+    // per session: later 401s must not remove what was said about the first.
+    if (token && localStorage.getItem(STORAGE_KEY) === token) {
+      localStorage.removeItem(STORAGE_KEY)
+      signedOut()
+    }
     tokenPromise = null
     showBanner(NOT_SIGNED_IN)
   }

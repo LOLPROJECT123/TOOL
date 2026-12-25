@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { AutoCompactNotices, AutoCompactPanel } from '../../components/autocompact/AutoCompactPanel';
 import { ModelPicker } from '../../components/ModelPicker';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
@@ -41,6 +42,9 @@ export function HomeScreen(props: Props) {
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelNote, setModelNote] = useState('');
+  /** The chat whose "Long chats" panel is open. */
+  const [compactFor, setCompactFor] = useState<string | null>(null);
+  const chatName = sessions?.find((s) => s.id === chatId)?.title ?? 'this chat';
   // Home is shown again: the lock may have changed meanwhile.
   const { readLock } = chat;
   useReadOnOpen(props.active, readLock);
@@ -134,6 +138,7 @@ export function HomeScreen(props: Props) {
               {offLine}
             </p>
           )}
+          <AutoCompactNotices active={props.active && !props.modelsOpen && compactFor === null && !settingsOpen && !privacyOpen} />
           {!chat.ready && !chat.setupProblem && !props.signedOut && props.reachable && (
             <p className="m-note" role="status">
               Looking for models…
@@ -190,6 +195,18 @@ export function HomeScreen(props: Props) {
                 {modelNote}
               </p>
             )}
+            {chatId && (
+              <button
+                type="button"
+                className="m-row"
+                onClick={() => {
+                  setModelsOpen(false);
+                  setCompactFor(chatId);
+                }}
+              >
+                <span>Long chats: shorten automatically</span>
+              </button>
+            )}
             <ModelPicker
               sessionId={chatId}
               privacyClass={chat.privacy}
@@ -201,6 +218,19 @@ export function HomeScreen(props: Props) {
                 else setModelsOpen(false);
               }}
               onPinChange={chat.pinChanged}
+            />
+          </div>
+        </Sheet>
+      )}
+      {compactFor !== null && compactFor === chatId && (
+        <Sheet title="Long chats" onClose={() => setCompactFor(null)}>
+          <div className="m-scroll">
+            <AutoCompactPanel
+              key={compactFor}
+              sid={compactFor}
+              chatName={chatName}
+              provider={chat.selected.provider}
+              modelId={chat.selected.model_id}
             />
           </div>
         </Sheet>

@@ -3,8 +3,8 @@
 //! sends back the digest of what was shown. Nothing is saved on its own or
 //! sent anywhere.
 
+use super::chat_turns;
 use super::finder::{clip, scan_all, Limits};
-use super::taxonomy;
 use crate::db::Database;
 use crate::sandbox::redact_persisted;
 use anyhow::Result;
@@ -104,7 +104,7 @@ pub fn draft(db: &Database, table: &str, row_id: &str, type_id: &str) -> Result<
     let Some(f) = findings.into_iter().find(|f| f.table == table && f.row_id == row_id && f.type_id == type_id) else {
         return Ok(None);
     };
-    let Some(kind) = taxonomy::get(f.type_id) else { return Ok(None) };
+    let Some(kind) = chat_turns::get(f.type_id) else { return Ok(None) };
     Ok(Some(Draft {
         type_id: f.type_id.into(),
         origin_table: f.table.into(),

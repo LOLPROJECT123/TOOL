@@ -1,4 +1,5 @@
 pub mod cache_usage;
+pub mod engine_timings;
 pub mod keychain;
 pub mod model_origin;
 pub mod net;
@@ -6,6 +7,8 @@ pub mod prefix;
 pub mod replay;
 #[cfg(test)]
 mod known_value_tests;
+#[cfg(test)]
+mod saved_key_tests;
 #[cfg(test)]
 pub(crate) mod limits_tests;
 #[cfg(test)]
@@ -60,7 +63,15 @@ pub struct GenerationMetrics {
     #[serde(default)]
     pub ttft_source: String,
     pub cold_load_ms: f64,
+    /// Output tokens over the whole wait for the reply.
     pub tok_per_sec: f64,
+    /// whole_reply | estimated (the token count itself is an estimate).
+    #[serde(default)]
+    pub tok_per_sec_source: String,
+    /// The engine's own figures, beside `tok_per_sec` (#145). Only from an
+    /// engine of the owner's that reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_timings: Option<engine_timings::EngineTimings>,
     pub cache_hit_rate: f64,
     pub context_used: i64,
     pub context_limit: i64,
@@ -316,18 +327,29 @@ impl SecretVault {
         self.backend.is_persistent()
     }
 
-    pub fn set_key(&self, provider: &str, key: String) {
+    /// A saved key is made known to the gateway, so that it is marked in what a
+    /// model is sent. It stays known until the gateway restarts, also after it
+    /// is changed or removed, since copies of it may still be around.
+    ///
+    /// Says whether the system's key store kept the key, so that it is there
+    /// after a restart.
+    pub fn set_key(&self, provider: &str, key: String) -> bool {
+        // Before it goes anywhere.
+        crate::sandbox::register_secret_value(key.trim());
         let mut map = self.keys.write().unwrap();
         if key.trim().is_empty() {
             map.remove(provider);
             if let Err(e) = self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider) {
                 tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to delete key from keychain backend");
             }
+            false
         } else {
-            if let Err(e) = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key) {
+            let stored = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key);
+            if let Err(e) = &stored {
                 tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to persist key in keychain backend; keeping in memory only");
             }
             map.insert(provider.to_string(), key);
+            stored.is_ok() && self.backend.is_persistent()
         }
     }
 
@@ -339,6 +361,9 @@ impl SecretVault {
         }
         if let Ok(Some(k)) = self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
             if !k.trim().is_empty() {
+                // Known from its first use on. Nothing is read at start, since
+                // a read can make the system ask the owner.
+                crate::sandbox::register_secret_value(k.trim());
                 self.keys.write().unwrap().insert(provider.to_string(), k.clone());
                 return Some(k);
             }
@@ -1123,12 +1148,15 @@ async fn dispatch_untraced(
     if let Some(ep) = req.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
         validate_endpoint(&req.provider, ep, local_only)?;
     }
+    // The key is read before the gate, so that the gate knows it already in the
+    // first message after a start.
+    let key_missing = is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none();
     let redacted = egress_gate(req)?;
     let req = &redacted;
 
     // A paid provider without a key fails here, before the permit counts
     // the call as sent (so its reservation is released, not kept).
-    if is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none() {
+    if key_missing {
         return Err(anyhow!(
             "{} API key not configured. Add your BYOK key in Settings -> Providers.",
             req.provider
@@ -1477,6 +1505,15 @@ pub fn settle_declined(req: &GenerationRequest, permit: &crate::spend::Permit, d
     tracing::info!(provider = %d.provider, category = log_category(d.category.as_deref()), "provider declined the request");
 }
 
+/// What a speed worked out from `output_tokens` is: measured over the whole
+/// reply, or resting on TOOL's own guess at the token count.
+fn speed_source(reported_output_tokens: &serde_json::Value) -> String {
+    match cache_usage::token_count(reported_output_tokens) {
+        Some(_) => engine_timings::WHOLE_REPLY.into(),
+        None => engine_timings::ESTIMATED.into(),
+    }
+}
+
 /// Record a streamed session turn's prefix in its metrics.
 pub fn observe_session_prefix(session_id: &str, metrics: &mut GenerationMetrics, fp: prefix::Fingerprint) {
     metrics.prefix = Some(prefix::observe(session_id, fp));
@@ -1557,6 +1594,7 @@ async fn call_anthropic_claude(
     let out_tok = cache_usage::token_count(&json["usage"]["output_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
     let (est_cost, cost_source) = cache_usage::claude_cost(&req.model_id, &usage, out_tok);
+    let speed_source = speed_source(&json["usage"]["output_tokens"]);
     let tok_per_sec = if elapsed_ms > 0.0 {
         (out_tok as f64) / (elapsed_ms / 1000.0)
     } else {
@@ -1581,6 +1619,8 @@ async fn call_anthropic_claude(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings: None,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(usage.input_total, out_tok),
             context_limit: req.context_limit,
@@ -1675,6 +1715,7 @@ async fn call_google_gemini(
         .unwrap_or_else(|| approx_tokens(&text));
     let thoughts_tok = cache_usage::token_count(&json["usageMetadata"]["thoughtsTokenCount"]).unwrap_or(0);
     let out_tok = cache_usage::sum(cand_tok, thoughts_tok);
+    let speed_source = speed_source(&json["usageMetadata"]["candidatesTokenCount"]);
     let cached_tok = usage.cache_read;
 
     // Official Gemini API rates (USD per 1M tokens)
@@ -1719,6 +1760,8 @@ async fn call_google_gemini(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings: None,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
@@ -1825,6 +1868,8 @@ async fn call_remote_openai_compat(
     let in_tok = usage.input_total;
     let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
+    let speed_source = speed_source(&json["usage"]["completion_tokens"]);
+    let engine_timings = engine_timings::from_reply(&req.provider, req.endpoint.as_deref(), &json);
     let cached_tok = usage.cache_read;
     let deepseek = if provider_id == "deepseek" {
         cache_usage::deepseek_rates(&req.model_id, chrono::Utc::now())
@@ -1891,6 +1936,8 @@ async fn call_remote_openai_compat(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
@@ -1971,6 +2018,8 @@ async fn call_local_openai_compat(
     let in_tok = usage.input_total;
     let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
+    let speed_source = speed_source(&json["usage"]["completion_tokens"]);
+    let engine_timings = engine_timings::from_reply(&req.provider, req.endpoint.as_deref(), &json);
     let tok_per_sec = if elapsed_ms > 0.0 {
         (out_tok as f64) / (elapsed_ms / 1000.0)
     } else {
@@ -1995,6 +2044,8 @@ async fn call_local_openai_compat(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
@@ -2068,6 +2119,8 @@ async fn call_local_builtin(
             ttft_source: "estimated".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: engine_timings::ESTIMATED.into(),
+            engine_timings: None,
             cache_hit_rate: 0.0,
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
