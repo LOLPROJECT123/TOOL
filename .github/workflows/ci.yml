@@ -350,6 +350,8 @@ jobs:
             cd src/gateway
             cargo test --locked -- sandbox::git_takeover:: --nocapture 2>&1 | tee ../test.log
             grep -E "^test result: ok\. [1-9][0-9]+ passed" ../test.log
+            # The take-over test beside a working owner ran.
+            grep "take-overs: the owner.s git ran during" ../test.log
           '
 
   # macOS in its own job: macos-latest (arm64) jobs have waited 15 minutes

@@ -23,7 +23,9 @@ fn repo(root: &Path, name: &str) -> PathBuf {
     git(&r, &["init", "-q"]);
     std::fs::write(r.join("a.txt"), "a\n").unwrap();
     git(&r, &["add", "."]);
-    git(&r, &["commit", "-q", "-m", "one"]);
+    // No upkeep in the background from setting up: it would still be at work
+    // while the test writes under `.git` by hand.
+    git(&r, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "one"]);
     r
 }
 
@@ -533,7 +535,8 @@ fn a_branch_in_use_in_another_worktree_is_kept() {
     git(&r, &["worktree", "add", "-q", &own.to_string_lossy(), "-b", "harness/x"]);
     std::fs::write(own.join("b.txt"), "b\n").unwrap();
     git(&own, &["add", "."]);
-    git(&own, &["commit", "-q", "-m", "two"]);
+    // Setting up too, so with no upkeep in the background.
+    git(&own, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "two"]);
     let kept = |branch: &str| {
         let note = delete_branch(&at, branch, true).expect("the branch stays").note();
         assert!(note.contains("is in use by a worktree"), "{note}");

@@ -47,7 +47,9 @@ fn project() -> Project {
     git(&ws, &[], &["init", "-q", "-b", "main"]);
     std::fs::write(ws.join("a.txt"), "a\n").unwrap();
     git(&ws, &[], &["add", "."]);
-    git(&ws, &[], &["commit", "-qm", "one"]);
+    // No upkeep in the background from setting up: it would still be writing
+    // under `.git` while a test compares the folder.
+    git(&ws, &[], &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-qm", "one"]);
     Project { _temp: temp, ws, root: base.join("git-runs") }
 }
 
