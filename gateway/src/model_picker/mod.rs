@@ -18,7 +18,7 @@ mod tests;
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use axum::{
-    extract::{Query, State},
+    extract::{rejection::JsonRejection, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -71,6 +71,16 @@ fn router(loads: load::Loads) -> Router<AppState> {
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+/// The request a route expects, or a fixed answer: the extractor's own words
+/// can quote the body, so they are never passed on.
+fn typed<T>(body: Result<Json<T>, JsonRejection>, why: &'static str) -> Result<T, Response> {
+    match body {
+        Ok(Json(req)) => Ok(req),
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.")),
+        Err(_) => Err(fail(StatusCode::BAD_REQUEST, why)),
+    }
 }
 
 /// The chat's class and the caller's, the stricter one. With neither, Local Only.

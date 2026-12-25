@@ -6,12 +6,12 @@
 use super::choose::{choose_for, privacy_allows, Choice, Effort, Input, Key};
 use super::gather::{self, Engines};
 use super::remember::{self, Mode};
-use super::{allow_paid, fail, history_tokens, pin_of, privacy_for, unchecked, DEFAULT_CONTEXT, REPLY_RESERVE};
+use super::{allow_paid, fail, history_tokens, pin_of, privacy_for, typed, unchecked, DEFAULT_CONTEXT, REPLY_RESERVE};
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use crate::router::TaskType;
 use axum::{
-    extract::State,
+    extract::{rejection::JsonRejection, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Extension, Json,
@@ -27,7 +27,7 @@ const NOT_SCANNED: &str = "The hardware scan has not finished, so no model can b
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResolveReq {
+pub(super) struct ResolveReq {
     session_id: String,
     privacy_class: String,
     prompt: String,
@@ -37,11 +37,11 @@ pub(super) async fn resolve(
     _o: OwnerOnly,
     State(state): State<AppState>,
     Extension(engines): Extension<Engines>,
-    Json(body): Json<serde_json::Value>,
+    body: Result<Json<ResolveReq>, JsonRejection>,
 ) -> Response {
-    // A fixed message: a parse error could repeat part of the request.
-    let Ok(req) = serde_json::from_value::<ResolveReq>(body) else {
-        return fail(StatusCode::BAD_REQUEST, "Send session_id, privacy_class and prompt, and nothing else.");
+    let req = match typed(body, "Send session_id, privacy_class and prompt, and nothing else.") {
+        Ok(r) => r,
+        Err(r) => return r,
     };
     let id = req.session_id.as_str();
     let session = match state.db.get_session(id) {
