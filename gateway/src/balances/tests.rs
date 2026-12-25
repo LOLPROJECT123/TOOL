@@ -504,6 +504,21 @@ async fn a_local_only_chat_sends_nothing() {
 }
 
 #[tokio::test]
+async fn linked_devices_and_my_own_computers_ask_no_provider() {
+    let e = env().await;
+    e.on("deepseek").await;
+    for class in ["fleet", "self_hosted"] {
+        let sid = e.state.db.create_session("c", class, "m", "claude", "Auto", "Standard", "native").unwrap().id;
+        e.list(&format!("?session={sid}")).await;
+        let (st, v) = call(&e.app, "POST", &format!("/provider-balances/deepseek/refresh?session={sid}"), ROOT, None).await;
+        assert_eq!(st, StatusCode::OK, "{class}");
+        assert_eq!(state_of(&v), "This chat's privacy does not allow the internet, so nothing is sent.", "{class}");
+        assert!(e.audit().iter().any(|r| r["outcome"] == "denied" && r["reason"] == "Privacy level"), "{class}");
+        assert_eq!(e.stand_in.total(), 0, "{class}");
+    }
+}
+
+#[tokio::test]
 async fn local_only_turned_on_just_before_the_send_stops_it() {
     let e = env().await;
     e.on("deepseek").await;

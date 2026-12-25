@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { OFFERED, ONLY_HERE, choiceName, levelName, type Level } from './privacyLevel';
 import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
 
 interface RouteDecision {
@@ -82,7 +83,7 @@ export function TeamsAndRouterView() {
     'Design a system architecture and migration strategy for our multi-region SQLite sync.'
   );
   const [routeMode, setRouteMode] = useState('Auto');
-  const [routePrivacy, setRoutePrivacy] = useState<'local_only' | 'api_ok'>('local_only');
+  const [routePrivacy, setRoutePrivacy] = useState<Level>('local_only');
   const [routeDecision, setRouteDecision] = useState<RouteDecision | null>(null);
   const [routing, setRouting] = useState(false);
 
@@ -91,7 +92,7 @@ export function TeamsAndRouterView() {
     'Design a rate-limited cache with deterministic eviction and privacy receipts.'
   );
   const [teamStrategy, setTeamStrategy] = useState('proposer_critic_revise');
-  const [teamPrivacy, setTeamPrivacy] = useState<'local_only' | 'api_ok'>('local_only');
+  const [teamPrivacy, setTeamPrivacy] = useState<Level>('local_only');
   const [steering, setSteering] = useState('');
   const [participants, setParticipants] = useState<TeamParticipant[]>([
     {
@@ -291,16 +292,18 @@ export function TeamsAndRouterView() {
             <select
               className="select-pill"
               value={routePrivacy}
-              onChange={(e) => setRoutePrivacy(e.target.value as 'local_only' | 'api_ok')}
+              onChange={(e) => setRoutePrivacy(e.target.value as Level)}
             >
-              <option value="api_ok">API Allowed</option>
-              <option value="local_only">Local Only</option>
+              {OFFERED.map((level) => (
+                <option key={level} value={level}>{choiceName(level, 'API Allowed')}</option>
+              ))}
             </select>
             <button id="router-decide-btn" className="btn primary" onClick={() => runRouter()} disabled={routing}>
               {routing ? 'Routing…' : 'Explain Route'}
             </button>
           </div>
 
+          {routePrivacy === 'local_only' && <p className="muted-sm">{ONLY_HERE} The lock is in Settings, Privacy.</p>}
           {routeDecision && (
             <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
               <div className="control-group" style={{ marginBottom: 8 }}>
@@ -347,14 +350,16 @@ export function TeamsAndRouterView() {
               <select
                 className="select-pill"
                 value={teamPrivacy}
-                onChange={(e) => setTeamPrivacy(e.target.value as 'local_only' | 'api_ok')}
+                onChange={(e) => setTeamPrivacy(e.target.value as Level)}
               >
-                <option value="api_ok">API Allowed (Mixed Team)</option>
-                <option value="local_only">Local Only (Blocks Paid)</option>
+                {OFFERED.map((level) => (
+                  <option key={level} value={level}>{choiceName(level, 'API Allowed (Mixed Team)')}</option>
+                ))}
               </select>
             </div>
           </div>
 
+          {teamPrivacy === 'local_only' && <p className="muted-sm">{ONLY_HERE} The lock is in Settings, Privacy.</p>}
           <div className="input-row" style={{ marginBottom: 10 }}>
             <input
               ref={taskRef}
@@ -391,9 +396,9 @@ export function TeamsAndRouterView() {
               </button>
             )}
           </div>
-          {!runningTeam && paidOnTeam && teamPrivacy === 'local_only' && (
+          {!runningTeam && paidOnTeam && teamPrivacy !== 'api_ok' && (
             <p style={{ margin: '0 0 10px', fontSize: 13 }}>
-              A paid participant is on the team while the level is Local Only, so the team cannot run. To use it, choose
+              A paid participant is on the team while the level is {levelName(teamPrivacy)}, so the team cannot run. To use it, choose
               API Allowed (Mixed Team).
             </p>
           )}

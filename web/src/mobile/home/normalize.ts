@@ -1,5 +1,6 @@
 import type { Key } from '../../components/ModelPicker';
 import { problemText } from '../shell/reach.ts';
+import { lockNotTurned, lockUnconfirmed, shortName } from '../../components/privacyLevel.ts';
 import type { DetectedLocalModel, EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -144,12 +145,8 @@ export const lockLine = (page: string, gateway: GatewayLock, warn: boolean): str
       ? 'This page sends as Local Only, but the lock on the computer is off. Bots and other devices may still use online models.'
       : "Only this page is Local Only. The computer's lock is off.";
 
-type Level = 'local_only' | 'api_ok';
-
-/** What an answer to a change of the lock means. */
+/** What an answer to a turn of the lock's switch means. It never names a level for the page. */
 export interface SwitchResult {
-  /** The page's level from now on. Never wider than the owner had or chose. */
-  level: Level;
   lock: GatewayLock;
   /** Where the lock comes from, when the answer says. */
   source?: string | null;
@@ -158,60 +155,36 @@ export interface SwitchResult {
   unsure: boolean;
 }
 
-/** `PUT /api/settings/local-only`. `status` 0: no answer arrived. */
-export function switchResult(next: Level, was: Level, status: number, data: unknown): SwitchResult {
+/** `PUT /api/settings/local-only` asking for `on`. `status` 0: no answer arrived. */
+export function switchResult(on: boolean, status: number, data: unknown): SwitchResult {
   const answer = parseLocalOnlyPut(data);
-  const unsure = (error: string, level: Level = next === 'local_only' ? 'local_only' : was): SwitchResult => ({
-    level,
-    lock: 'unknown',
-    error,
-    unsure: true,
-  });
+  const unsure = (error: string): SwitchResult => ({ lock: 'unknown', error, unsure: true });
   if (status === 409) {
     const error = answer.error || 'Local Only is locked on by the computer running Harness.';
-    return { level: 'local_only', lock: 'on', source: answer.source || 'env', error, unsure: false };
+    return { lock: 'on', source: answer.source || 'env', error, unsure: false };
   }
-  if (status === 0) return unsure('Could not reach Harness to change the privacy level.');
-  if (status < 200 || status > 299) return unsure(problemText(status, data, 'Could not change the privacy level.'));
-  if (answer.enabled === null) return unsure('Could not confirm the privacy level from Harness.', 'local_only');
-  // Asked for Local Only and told it is off: the page stays strict.
-  if (next === 'local_only' && !answer.enabled) return unsure('Harness answered that the lock is still off.');
-  const error =
-    next === 'api_ok' && answer.enabled
-      ? 'Could not allow online models: Harness answered that the lock is still on, so nothing from here goes to an online model.'
-      : null;
-  return { level: answer.enabled ? 'local_only' : 'api_ok', lock: lockWord(answer.enabled), source: answer.source, error, unsure: false };
+  if (status === 0) return unsure(lockUnconfirmed(on));
+  if (status < 200 || status > 299) return unsure(lockNotTurned(on, problemText(status, data, '')));
+  if (answer.enabled === null) return unsure(lockUnconfirmed(on));
+  if (on && !answer.enabled) return unsure(lockNotTurned(on));
+  const error = !on && answer.enabled ? lockNotTurned(on) : null;
+  return { lock: lockWord(answer.enabled), source: answer.source, error, unsure: false };
 }
 
-/** Said when a change of the lock failed, after the lock was read again. */
-export function switchFailure(next: Level, why: string, gateway: GatewayLock, page: Level): string {
-  const what = next === 'local_only' ? 'Could not turn on Local Only' : 'Could not allow online models';
+/** Said when a turn of the switch failed, after the lock was read again. */
+export function switchFailure(why: string, gateway: GatewayLock): string {
   const now =
     gateway === 'on'
       ? 'The lock on the computer is on now.'
       : gateway === 'off'
         ? 'The lock on the computer is off.'
         : 'It is not known whether the lock on the computer is on.';
-  // The lock went off although the answer was lost: the page itself stayed strict.
-  const again =
-    next === 'api_ok' && gateway === 'off' && page === 'local_only' ? ' Choose API allowed again to use them here.' : '';
-  return `${what}: ${why}${/[.!?]$/.test(why) ? '' : '.'} ${now}${again}`;
+  return `${why}${/[.!?]$/.test(why) ? '' : '.'} ${now}`;
 }
 
 /** Short label for a chat's privacy class in list rows. */
 export function privacyShortLabel(privacyClass: unknown): string {
-  switch (privacyClass) {
-    case 'local_only':
-      return 'Local';
-    case 'fleet':
-      return 'Fleet';
-    case 'self_hosted':
-      return 'Self-hosted';
-    case 'api_ok':
-      return 'API OK';
-    default:
-      return 'Privacy unknown';
-  }
+  return typeof privacyClass === 'string' && privacyClass ? shortName(privacyClass) : 'Privacy unknown';
 }
 
 /**

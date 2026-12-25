@@ -132,19 +132,9 @@ fn conflict(msg: impl Into<String>) -> Refused {
 }
 
 /// Why this provider may not be sent anything under `class` (the effective
-/// class right now), or `None`. An internet destination needs `api_ok`.
+/// class right now), or `None`.
 pub fn privacy_refusal(provider: &str, endpoint: Option<&str>, class: &str) -> Option<String> {
-    let dest = destination(provider, endpoint);
-    let local_only = class == crate::privacy::LOCAL_ONLY;
-    let blocked = (local_only && (is_third_party_api(provider) || dest.is_paid()))
-        || (class != crate::privacy::API_OK && dest.is_paid());
-    blocked.then(|| {
-        if local_only {
-            format!("Local Only is on, so nothing is sent to {provider}. Pick a local model, or allow the provider for this run and turn Local Only off.")
-        } else {
-            format!("This run may not send data to {provider}: its privacy class is {class}.")
-        }
-    })
+    crate::providers::privacy_refusal_for(class, provider, endpoint).map(|r| r.to_string())
 }
 
 /// The approved, active version of a skill and its text.
@@ -284,7 +274,7 @@ pub fn build(db: &Database, vault: &SecretVault, req: &RunRequest) -> Result<Pla
         if ep.len() > 300 {
             return Err(bad("The server address is too long."));
         }
-        validate_endpoint(&provider, ep, effective == crate::privacy::LOCAL_ONLY).map_err(|e| bad(e.to_string()))?;
+        validate_endpoint(&provider, ep, false).map_err(|e| bad(e.to_string()))?;
     }
     if let Some(why) = privacy_refusal(&provider, endpoint.as_deref(), &effective) {
         return Err(Refused(StatusCode::FORBIDDEN, why));

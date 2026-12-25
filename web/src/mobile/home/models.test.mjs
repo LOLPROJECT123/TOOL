@@ -162,11 +162,11 @@ describe('effectivePrivacy', () => {
   it('picks the stricter level across local_only < fleet < self_hosted < api_ok', () => {
     assert.deepEqual(effectivePrivacy('api_ok', 'self_hosted'), {
       level: 'self_hosted',
-      name: 'Self-hosted only',
+      name: 'My own computers',
     });
     assert.deepEqual(effectivePrivacy('self_hosted', 'fleet'), {
       level: 'fleet',
-      name: 'Fleet only',
+      name: 'Linked devices: this computer until devices can be linked',
     });
     assert.deepEqual(effectivePrivacy('fleet', 'local_only'), {
       level: 'local_only',
@@ -184,7 +184,7 @@ describe('effectivePrivacy', () => {
 
   it('uses chosen when chat privacy is null or undefined', () => {
     assert.deepEqual(effectivePrivacy('api_ok', null), { level: 'api_ok', name: 'API allowed' });
-    assert.deepEqual(effectivePrivacy('fleet', undefined), { level: 'fleet', name: 'Fleet only' });
+    assert.deepEqual(effectivePrivacy('fleet', undefined), { level: 'fleet', name: 'Linked devices: this computer until devices can be linked' });
   });
 
   it('fails closed to local_only for unknown privacy strings', () => {
@@ -194,7 +194,7 @@ describe('effectivePrivacy', () => {
     });
     assert.deepEqual(effectivePrivacy('api_ok', 'mystery'), {
       level: 'local_only',
-      name: 'Local Only',
+      name: 'Privacy unknown',
     });
     assert.deepEqual(effectivePrivacy('mystery', null), {
       level: 'local_only',

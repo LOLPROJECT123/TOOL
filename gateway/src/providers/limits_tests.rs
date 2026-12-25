@@ -417,7 +417,7 @@ fn named(provider: &str, host: &str, base: &str) -> GenerationRequest {
     let mut req = own_address(provider, &format!("http://{host}:{port}"));
     // openai_compat counts as a provider whatever its address.
     if provider != "openai_compat" {
-        req.privacy_class = "local_only".into();
+        req.privacy_class = "self_hosted".into();
     }
     req
 }
@@ -433,8 +433,8 @@ async fn only_local_addresses_of_a_local_name_are_used() {
     ];
     for (host, kept) in [
         ("f5a-filter.local", ips(&["127.0.0.1", "192.168.1.20", "100.64.0.9", "fd00::5"])),
-        ("f5a-filter.localhost", ips(&["127.0.0.1"])),
-        ("f5a-filter-dot.localhost.", ips(&["127.0.0.1"])),
+        ("f5a-filter.localhost", ips(&["127.0.0.1", "::1"])),
+        ("f5a-filter-dot.localhost.", ips(&["127.0.0.1", "::1"])),
     ] {
         net::test_names::set(host, &[&mixed]);
         let route = net::route(&format!("http://{host}:1/v1")).await.unwrap();
@@ -445,9 +445,8 @@ async fn only_local_addresses_of_a_local_name_are_used() {
 #[tokio::test]
 async fn a_local_name_without_a_local_address_gets_nothing() {
     let (base, seen) = stand_in(reply("200 OK", "", HI)).await;
-    let cases: [(&str, &[&str], &str); 3] = [
+    let cases: [(&str, &[&str], &str); 2] = [
         ("f5a-public.local", &["203.0.113.7", "2001:db8::7"], "nothing was sent"),
-        ("f5a-private.localhost", &["192.168.1.20"], "nothing was sent"),
         ("f5a-none.local", &[], "nothing was sent"),
     ];
     for (host, addresses, expected) in cases {
@@ -462,6 +461,12 @@ async fn a_local_name_without_a_local_address_gets_nothing() {
         assert!(!permit.was_sent());
     }
     assert!(seen.lock().unwrap().is_empty());
+    // A `localhost` name is never looked up: this answer is not asked for and
+    // not used, and the request goes to this computer.
+    let host = "f5a-private.localhost";
+    net::test_names::set(host, &[&["192.168.1.20"]]);
+    assert_eq!(send(&named("ollama", host, &base)).await.expect(host).text, "hi");
+    assert_eq!(net::test_names::look_ups(host), 0);
 }
 
 /// One look-up covers the model check and the call, and the next request

@@ -156,9 +156,8 @@ describe('the start of the full layout', () => {
   it('hands over what the owner has done and what the gateway said', () => {
     assert.match(block, /const chose = \(\) =>\s*chosenNow\.current !== waiting \|\| privacyTouched\.current \|\| started\.current;/);
     assert.match(block, /scanFoundLocal: Boolean\(d\.local_models\?\.length\), locked: !gatewayOff,/);
-    assert.match(app, /gatewayOff = lockData\?\.enabled === false;/);
+    assert.match(app, /const gatewayOff = lockData\?\.enabled === false;/);
     assert.match(app, /pinNow\.current = Boolean\(pinModel\);/);
-    assert.match(app, /let gatewayOff = false;/);
   });
 
   it('counts a send, a queued draft and a new or opened chat as started', () => {

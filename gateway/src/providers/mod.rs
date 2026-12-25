@@ -13,6 +13,8 @@ mod saved_key_tests;
 pub(crate) mod limits_tests;
 #[cfg(test)]
 mod prefix_tests;
+#[cfg(test)]
+mod privacy_gate_tests;
 
 use anyhow::{anyhow, Result};
 use keychain::{default_keychain_backend, KeychainBackend, KEYCHAIN_SERVICE_NAME};
@@ -121,7 +123,7 @@ pub struct Declined {
     pub metrics: GenerationMetrics,
 }
 
-fn provider_title(provider: &str) -> &str {
+pub(crate) fn provider_title(provider: &str) -> &str {
     match provider {
         "claude" => "Claude",
         "gemini" => "Gemini",
@@ -807,8 +809,7 @@ pub fn parse_endpoint(url: &str) -> Result<reqwest::Url> {
 
 /// Validate a provider endpoint URL before any data is sent to it.
 /// - Cloud-metadata / link-local and unusable destinations are always blocked (SSRF).
-/// - Local providers under Local Only must resolve to loopback / private LAN /
-///   mesh / mDNS names — a public URL cannot masquerade as "local".
+/// - With `local_only`, the host must be this computer.
 /// - Known third-party providers must use https to a public host (an endpoint
 ///   override pointing at loopback/LAN would leak the BYOK key inward).
 /// Custom OpenAI-compatible endpoints may be LAN/self-hosted (still never metadata).
@@ -825,8 +826,16 @@ pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<
         ));
     }
     if class == HostClass::Unusable {
+        let hint = if host == "0.0.0.0" { " Use 127.0.0.1 instead." } else { "" };
         return Err(anyhow!(
-            "Blocked: endpoint host '{}' is not a usable destination (unspecified, multicast, broadcast, reserved, or a translated address that hides a private one).",
+            "Blocked: endpoint host '{}' is not a usable destination (unspecified, multicast, broadcast, reserved, or a translated address that hides a private one).{}",
+            host,
+            hint
+        ));
+    }
+    if local_only && !crate::privacy::may_send(crate::privacy::LOCAL_ONLY, host_destination(host), false) {
+        return Err(anyhow!(
+            "Local Only is on, so messages only go to models on this computer. '{}' is not this computer.",
             host
         ));
     }
@@ -839,12 +848,6 @@ pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<
             class,
             HostClass::Loopback | HostClass::PrivateLan | HostClass::Mesh | HostClass::LocalName
         );
-        if local_only && !local_class {
-            return Err(anyhow!(
-                "Blocked by Local Only: local provider '{}' endpoint host '{}' is not loopback/private-LAN/mesh. Data would leave this network under a Local label.",
-                provider, host
-            ));
-        }
         if !local_class {
             tracing::warn!(
                 provider = %provider, host = %host,
@@ -930,7 +933,7 @@ pub enum Destination {
     InProcess,
     /// Loopback: this computer.
     ThisComputer,
-    /// Private LAN, mesh (100.64/10) or an mDNS / `.localhost` name.
+    /// Private LAN, mesh (100.64/10) or an mDNS (`.local`) name.
     LocalNetwork,
     /// Anything else, including names we cannot place and endpoints that do
     /// not parse cleanly (fail closed): billed as a third-party API.
@@ -974,11 +977,68 @@ pub fn destination(provider: &str, endpoint: Option<&str>) -> Destination {
     let Ok(parsed) = parse_endpoint(&base) else {
         return Destination::Internet;
     };
-    match parsed.host_str().map(classify_host) {
-        Some(HostClass::Loopback) => Destination::ThisComputer,
-        Some(HostClass::PrivateLan | HostClass::Mesh | HostClass::LocalName) => Destination::LocalNetwork,
-        _ => Destination::Internet,
+    parsed.host_str().map_or(Destination::Internet, host_destination)
+}
+
+/// Where a host, as written in an address, leads.
+pub(crate) fn host_destination(host: &str) -> Destination {
+    match classify_host(host) {
+        HostClass::Loopback => Destination::ThisComputer,
+        HostClass::LocalName if net::is_localhost(host) => Destination::ThisComputer,
+        HostClass::PrivateLan | HostClass::Mesh | HostClass::LocalName => Destination::LocalNetwork,
+        HostClass::Public | HostClass::UnknownName | HostClass::Metadata | HostClass::Unusable => Destination::Internet,
     }
+}
+
+/// The address a request to `provider` uses: the one named, or the engine's
+/// default one. `None`: the vendor's own.
+fn address_of(provider: &str, endpoint: Option<&str>) -> Option<String> {
+    endpoint
+        .filter(|e| !e.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| default_local_endpoint(provider))
+}
+
+/// Why `class` may not send to `provider` at `endpoint`, or `None`.
+pub fn privacy_refusal_for(class: &str, provider: &str, endpoint: Option<&str>) -> Option<crate::privacy::Refused> {
+    let to = destination(provider, endpoint);
+    if crate::privacy::may_send(class, to, is_third_party_api(provider)) {
+        return None;
+    }
+    Some(crate::privacy::refused(class, to, provider, address_of(provider, endpoint).as_deref()))
+}
+
+/// `privacy_refusal_for` what a request is about to use. An address that no
+/// level may send to gives `None`: `validate_endpoint` refuses it with a
+/// message about the address.
+pub fn privacy_refusal_at(class: &str, provider: &str, endpoint: Option<&str>) -> Option<crate::privacy::Refused> {
+    if destination(provider, endpoint) == Destination::InProcess {
+        return None;
+    }
+    let never_sent_to = address_of(provider, endpoint).is_some_and(|address| {
+        parse_endpoint(&address).map_or(true, |url| {
+            matches!(url.host_str().map(classify_host), Some(HostClass::Metadata | HostClass::Unusable))
+        })
+    });
+    if never_sent_to {
+        return None;
+    }
+    privacy_refusal_for(class, provider, endpoint)
+}
+
+/// `privacy_refusal_at` for a request.
+pub fn privacy_refusal(req: &GenerationRequest) -> Option<crate::privacy::Refused> {
+    privacy_refusal_at(&req.privacy_class, &req.provider, req.endpoint.as_deref())
+}
+
+/// The same question about where the route leads, judged by the address as
+/// written. `net::route` limits which addresses a local name is pinned to.
+fn route_refusal(req: &GenerationRequest, route: &net::Route, address: &str) -> Option<crate::privacy::Refused> {
+    let to = route.reach();
+    if crate::privacy::may_send(&req.privacy_class, to, is_third_party_api(&req.provider)) {
+        return None;
+    }
+    Some(crate::privacy::refused(&req.privacy_class, to, &req.provider, Some(address)))
 }
 
 /// Set `residency` from the destination, and for a free destination the
@@ -1140,19 +1200,18 @@ async fn dispatch_untraced(
     // was reserved for exactly this provider, model, endpoint and output limit.
     permit.claim(req)?;
 
-    // Hard privacy-class gate: local_only workspaces NEVER route to third-party APIs
-    if req.privacy_class == "local_only" && is_third_party_api(&req.provider) {
-        return Err(anyhow!(
-            "Blocked by privacy policy: this session is set to Local Only, so data cannot be sent to {}. Switch the session privacy class to 'API Allowed' or pick a local model.",
-            req.provider
-        ));
+    // In-process labels send nothing, whatever address they carry.
+    let sends = is_local_engine(&req.provider) || is_third_party_api(&req.provider);
+    // The address that will really be used. One that no level may send to is
+    // refused first, with a message about the address.
+    let address = user_base(req).filter(|_| sends);
+    if let Some(address) = &address {
+        validate_endpoint(&req.provider, address, false)?;
     }
-
-    // Endpoint validation (metadata always blocked; Local Only local-provider
-    // endpoints must be loopback/LAN/mesh) + in-path egress redaction/canary.
-    let local_only = req.privacy_class == "local_only";
-    if let Some(ep) = req.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
-        validate_endpoint(&req.provider, ep, local_only)?;
+    // The privacy level, before the key is read, a name looked up or the
+    // engine asked anything.
+    if let Some(refusal) = privacy_refusal(req) {
+        return Err(refusal.into());
     }
     // The key is read before the gate, so that the gate knows it already in the
     // first message after a start.
@@ -1169,11 +1228,15 @@ async fn dispatch_untraced(
         ));
     }
     // Where a request to an address the user or an engine gives will go: looked
-    // up once, so the check below and the call use the same addresses.
-    // In-process labels send nothing, whatever address they carry.
-    let sends = is_local_engine(&req.provider) || is_third_party_api(&req.provider);
-    let route = match user_base(req).filter(|_| sends) {
-        Some(base) => Some(net::route(&base).await?),
+    // up once, so the checks below and the call use the same addresses.
+    let route = match &address {
+        Some(address) => {
+            let route = net::route(address).await?;
+            if let Some(refusal) = route_refusal(req, &route, address) {
+                return Err(refusal.into());
+            }
+            Some(route)
+        }
         None => None,
     };
     // A model the engine would run on another computer is refused here.
@@ -1438,8 +1501,11 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     else {
         return LocalStreamStart::Failed(anyhow!("'{}' has no local engine address.", req.provider));
     };
-    if let Err(e) = validate_endpoint(&req.provider, &ep, req.privacy_class == "local_only") {
+    if let Err(e) = validate_endpoint(&req.provider, &ep, false) {
         return LocalStreamStart::Failed(e);
+    }
+    if let Some(refusal) = privacy_refusal(req) {
+        return LocalStreamStart::Blocked(refusal.to_string());
     }
     // Same egress gate and the same messages as the non-streamed path (#68).
     let plan = match plan_local_stream(req) {
@@ -1453,6 +1519,9 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     // measured times. Both use the same addresses as the call.
     let checked = async {
         let route = net::route(&ep).await?;
+        if let Some(refusal) = route_refusal(req, &route, &ep) {
+            return Err(anyhow::Error::new(refusal));
+        }
         model_origin::check_request_via(req, &route).await?;
         Ok::<_, anyhow::Error>(route)
     };
@@ -1991,7 +2060,7 @@ async fn call_local_openai_compat(
     cold_load_ms: f64,
 ) -> Result<Sent> {
     let base = user_base(req).ok_or_else(|| anyhow!("'{}' has no local engine address.", req.provider))?;
-    validate_endpoint(&req.provider, &base, req.privacy_class == "local_only")?;
+    validate_endpoint(&req.provider, &base, false)?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
     let msgs = local_openai_messages(req);
@@ -2164,9 +2233,9 @@ mod security_tests {
     fn local_only_blocks_public_local_provider_endpoint() {
         assert!(validate_endpoint("ollama", "https://evil.example/v1", true).is_err());
         assert!(validate_endpoint("ollama", "http://127.0.0.1:11434/v1", true).is_ok());
-        assert!(validate_endpoint("ollama", "http://192.168.1.50:11434/v1", true).is_ok());
-        assert!(validate_endpoint("ollama", "http://100.101.2.3:11434/v1", true).is_ok());
-        assert!(validate_endpoint("ollama", "http://my-mac.local:11434/v1", true).is_ok());
+        assert!(validate_endpoint("ollama", "http://192.168.1.50:11434/v1", true).is_err());
+        assert!(validate_endpoint("ollama", "http://100.101.2.3:11434/v1", true).is_err());
+        assert!(validate_endpoint("ollama", "http://my-mac.local:11434/v1", true).is_err());
     }
 
     #[test]
@@ -2368,9 +2437,15 @@ mod security_tests {
             assert!(validate_endpoint("openai_compat", &format!("http://{}/v1", host), false).is_err(), "openai_compat accepted {}", host);
             assert!(validate_endpoint("openai", &format!("https://{}/v1", host), false).is_err(), "BYOK accepted {}", host);
         }
-        // Local, so fine under Local Only, but never a BYOK destination.
-        for host in ["[fec0::1]", "foo.localhost", "localhost.", "[::ffff:127.0.0.1]", "127.1", "[fd00:ec2::253]"] {
+        // This computer, so fine under Local Only, but never a BYOK destination.
+        for host in ["foo.localhost", "localhost.", "[::ffff:127.0.0.1]", "127.1"] {
             assert!(validate_endpoint("ollama", &format!("http://{}:11434/v1", host), true).is_ok(), "Local Only refused {}", host);
+            assert!(validate_endpoint("openai", &format!("https://{}/v1", host), false).is_err(), "BYOK accepted {}", host);
+        }
+        // The local network: not this computer, and never a BYOK destination.
+        for host in ["[fec0::1]", "[fd00:ec2::253]"] {
+            assert!(validate_endpoint("ollama", &format!("http://{}:11434/v1", host), true).is_err(), "Local Only accepted {}", host);
+            assert!(validate_endpoint("ollama", &format!("http://{}:11434/v1", host), false).is_ok(), "ollama refused {}", host);
             assert!(validate_endpoint("openai", &format!("https://{}/v1", host), false).is_err(), "BYOK accepted {}", host);
         }
         // Public through NAT64 is not local.

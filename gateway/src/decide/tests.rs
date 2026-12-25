@@ -313,7 +313,8 @@ fn decide_slot_must_be_a_local_engine_on_a_local_address() {
     let e = env();
     let db = &e.state.db;
     assert!(crate::spend::slots::set(db, "decide", "ollama", "q", Some("http://127.0.0.1:11434/v1"), "owner").is_ok());
-    assert!(crate::spend::slots::set(db, "decide", "llamacpp", "q", Some("http://192.168.1.20:8080/v1"), "owner").is_ok());
+    assert!(crate::spend::slots::set(db, "decide", "llamacpp", "q", Some("http://192.168.1.20:8080/v1"), "owner").is_err());
+    assert!(crate::spend::slots::set(db, "decide", "llamacpp", "q", Some("http://localhost:8080/v1"), "owner").is_ok());
     for (p, ep) in [
         ("local_builtin", None),
         ("openai", None),

@@ -478,19 +478,24 @@ fn gh_get_json(v: &Value, ptr: &str) -> Option<String> {
     v.pointer(ptr).and_then(Value::as_str).map(String::from)
 }
 
-/// Build a snapshot from GitHub through the egress proxy. Local Only (the
-/// gateway lock or the chat's class) refuses before any lookup or send,
-/// even for a loopback mirror.
+/// Build a snapshot from GitHub through the egress proxy. A privacy level that
+/// does not allow the internet (the gateway lock or the chat's) refuses before
+/// any lookup or send, even for a loopback mirror.
 pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner: &Principal, req: &FetchReq) -> Result<Snapshot, E> {
     if !valid_repo(&req.repo) || req.pr_number < 1 || req.pr_number > 1_000_000_000 {
         return Err(bad("repo must be owner/name and pr_number a PR number."));
     }
     let session = env.db.get_session(&req.session_id).map_err(internal)?.ok_or_else(|| bad("session_id is not a known chat."))?;
-    if crate::privacy::effective(env.db, &[&session.privacy_class]) == crate::privacy::LOCAL_ONLY {
-        audit(env.db, &format!("fetch {}#{}", req.repo, req.pr_number), "denied", "Local Only");
+    let class = crate::privacy::effective(env.db, &[&session.privacy_class]);
+    if !crate::privacy::may_send(&class, crate::providers::Destination::Internet, false) {
+        let (reason, why) = match class.as_str() {
+            "fleet" | "self_hosted" => ("Privacy level", "This chat's privacy does not allow the internet"),
+            _ => ("Local Only", "Local Only is on (for this chat or the whole gateway)"),
+        };
+        audit(env.db, &format!("fetch {}#{}", req.repo, req.pr_number), "denied", reason);
         return Err((
             StatusCode::FORBIDDEN,
-            "Local Only is on (for this chat or the whole gateway), so nothing is fetched from GitHub. Paste the PR's state into ingest instead.".into(),
+            format!("{why}, so nothing is fetched from GitHub. Paste the PR's state into ingest instead."),
         ));
     }
     let entry = crate::egress::cred_proxy::load(env.db)

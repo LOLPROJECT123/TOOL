@@ -51,7 +51,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
     <div className="m-dock m-home-dock" data-short={short || undefined}>
       {chat.error && (
         <div className="m-problem m-error">
-          <span role="alert">{chat.error}</span>
+          <span role="alert">{chat.error}{chat.errorHint && <><br />{chat.errorHint}</>}</span>
           {sending ? null : (chat.streamingText !== null || chat.unsure) && (
             <button type="button" className="m-text-button" onClick={chat.reconnect}>
               Look again

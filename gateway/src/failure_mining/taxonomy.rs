@@ -242,7 +242,7 @@ pub const TYPES: &[FailureType] = &[
     unclear(
         "pr_not_completed",
         "Pull request feedback action",
-        "Audit outcome denied from pull request feedback. The same word is written for a Local Only refusal and for a pull request that changed after approval.",
+        "Audit outcome denied from pull request feedback. The same word is written for a Local Only or privacy level refusal and for a pull request that changed after approval.",
         "New commits arrived before the action was confirmed.",
     ),
 ];

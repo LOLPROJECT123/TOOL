@@ -147,6 +147,18 @@ async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+/** Whether an address is one of another computer. A blank one is this computer's default. */
+function elsewhere(address: string): boolean {
+  if (!address) return false;
+  try {
+    const host = new URL(address.includes('://') ? address : `http://${address}`).hostname.toLowerCase();
+    return !(host === 'localhost' || host.endsWith('.localhost') || host.startsWith('127.') || host === '[::1]' || host === '0.0.0.0');
+  } catch {
+    // The gateway says what is wrong with it.
+    return false;
+  }
+}
+
 const post = (body: unknown): RequestInit => ({
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -167,6 +179,8 @@ export function EvalArenaPanel() {
   const [model, setModel] = useState('');
   const [endpoint, setEndpoint] = useState('');
   const [allowSend, setAllowSend] = useState(false);
+  // The address said to be on another computer of the owner's. Another address asks again.
+  const [ownServer, setOwnServer] = useState<string | null>(null);
   const [change, setChange] = useState<Change>('strategy');
   const [strategy, setStrategy] = useState('solo');
   const [temperature, setTemperature] = useState('0.2');
@@ -255,6 +269,8 @@ export function EvalArenaPanel() {
 
   const local = providers.find((p) => p.id === provider)?.local ?? false;
   const takesAddress = local || provider === 'openai_compat';
+  const otherComputer = local && elsewhere(endpoint.trim());
+  const onMyComputers = otherComputer && ownServer === endpoint.trim();
 
   const request = () => {
     const a: Record<string, unknown> = { strategy, temperature: Number(temperature), max_tokens: Number(maxTokens) };
@@ -263,7 +279,7 @@ export function EvalArenaPanel() {
       provider,
       model_id: model.trim(),
       endpoint: takesAddress && endpoint.trim() ? endpoint.trim() : null,
-      privacy_class: !local && allowSend ? 'api_ok' : 'local_only',
+      privacy_class: !local && allowSend ? 'api_ok' : onMyComputers ? 'self_hosted' : 'local_only',
       a,
       b: { ...a, [change]: value },
       trials: Number(trials),
@@ -450,6 +466,16 @@ export function EvalArenaPanel() {
                 />,
               )}
           </div>
+          {otherComputer && (
+            <label style={{ display: 'block', marginBottom: 10 }}>
+              <input
+                type="checkbox"
+                checked={onMyComputers}
+                onChange={(e) => edit(setOwnServer)(e.target.checked ? endpoint.trim() : null)}
+              />{' '}
+              This server is on another of my computers
+            </label>
+          )}
           {provider && !local && (
             <label style={{ display: 'block', marginBottom: 10 }}>
               <input type="checkbox" checked={allowSend} onChange={(e) => edit(setAllowSend)(e.target.checked)} /> Allow

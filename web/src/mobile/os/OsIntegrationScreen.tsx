@@ -328,7 +328,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             </p>
           )}
           <p style={{ margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }}>
-            Computer Local Only:{' '}
+            Local Only lock:{' '}
             {localOnlyState.kind === 'loading'
               ? 'Checking…'
               : localOnlyState.kind === 'error'

@@ -270,3 +270,21 @@ describe('askLeaves', () => {
     assert.equal(await askLeaves('ollama'), true);
   });
 });
+
+describe('a privacy refusal', () => {
+  const refused = { class: 'local_only', destination: 'your_network' };
+  const answerWith = async (status, type) => {
+    const real = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'No.', type, sent: false, privacy_refused: refused }), { status });
+    try {
+      return await askTemporary({ provider: 'ollama', model_id: 'm', privacy_class: 'local_only', messages: [], allow_paid: false }, new AbortController().signal);
+    } finally {
+      globalThis.fetch = real;
+    }
+  };
+
+  it('is passed on for a way on, but not for the refusal of a paid or outside model', async () => {
+    assert.deepEqual((await answerWith(502, 'model_refused')).refused, refused);
+    assert.equal((await answerWith(409, 'local_only')).refused, undefined);
+  });
+});

@@ -96,7 +96,7 @@ export function formatTimestamp(unixSecs: number | null): string {
 }
 
 export function localOnlyStateLabel(data: LocalOnlyStatus | null, loading: boolean): string {
-  if (loading) return 'Reading…';
+  if (loading) return 'Checking…';
   if (!data) return 'Unknown';
   return data.enabled ? 'On' : 'Off';
 }

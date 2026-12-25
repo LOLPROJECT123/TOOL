@@ -227,7 +227,8 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
         TaskType::Coding | TaskType::Planning | TaskType::Research => 700,
         _ => 350,
     };
-    let local_only = req.privacy_class == "local_only";
+    // Whether the level refuses outside providers.
+    let api_refused = crate::providers::privacy_refusal_for(&req.privacy_class, "claude", None).is_some();
     let budget_cap = req.max_budget_usd.unwrap_or(5.0);
 
     let has_claude = req.available_api_providers.iter().any(|p| p == "claude");
@@ -267,13 +268,13 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
     for (prov, mid, tier, in_r, out_r) in &raw_pool {
         let est_cost = ((est_in as f64) * in_r + (est_out as f64) * out_r) / 1_000_000.0;
         let is_api = is_third_party_api(prov);
-        let eligible = if is_api && local_only {
+        let eligible = if is_api && api_refused {
             false
         } else {
             est_cost <= budget_cap
         };
-        let note = if is_api && local_only {
-            "Blocked by Local Only privacy pin".into()
+        let note = if is_api && api_refused {
+            "Blocked by this privacy level".into()
         } else if est_cost > budget_cap {
             format!("Exceeds budget cap ${:.4}", budget_cap)
         } else if is_api {
@@ -314,7 +315,7 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
             "Medium mode: balanced local model with verifier-gated cascade on doubt.",
         ),
         "High" => (
-            if local_only {
+            if api_refused {
                 Tier::StrongLocal
             } else {
                 Tier::StrongApi
@@ -323,7 +324,7 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
             "High mode: strong reasoning tier with deterministic verifier.",
         ),
         "Max" => (
-            if local_only {
+            if api_refused {
                 Tier::StrongLocal
             } else {
                 Tier::StrongApi
@@ -340,7 +341,7 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
                     "Auto mode: extraction/formatting routed to cheap fast tier (low stakes, schema-verifiable).",
                 ),
                 TaskType::Planning | TaskType::HighStakes => (
-                    if local_only {
+                    if api_refused {
                         Tier::StrongLocal
                     } else {
                         Tier::StrongApi
@@ -349,7 +350,7 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
                     "Auto mode: planning/high-stakes routed to strong tier for architecture & judgment.",
                 ),
                 TaskType::Coding => (
-                    if local_only {
+                    if api_refused {
                         Tier::MidLocal
                     } else {
                         Tier::StrongApi
@@ -358,7 +359,7 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
                     "Auto mode: coding routed to code-capable tier with test/verifier cascade.",
                 ),
                 TaskType::Research => (
-                    if local_only {
+                    if api_refused {
                         Tier::MidLocal
                     } else {
                         Tier::CheapApi
@@ -386,7 +387,7 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
 
     let mut escalation_path = vec!["local_builtin:qwen3-4b-local".to_string()];
     escalation_path.push("local_builtin:qwen3-30b-a3b-local".to_string());
-    if !local_only {
+    if !api_refused {
         escalation_path.push(format!("{}:{}", cheap_api.0, cheap_api.1));
         escalation_path.push(format!("{}:{}", strong_api.0, strong_api.1));
     }
@@ -397,8 +398,8 @@ pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &
         req.measured_spec_acceptance,
     );
 
-    let privacy_note = if local_only {
-        "Local-only privacy pin enforced (API tiers excluded)."
+    let privacy_note = if api_refused {
+        "Privacy level enforced (API tiers excluded)."
     } else {
         "API tiers eligible within budget cap."
     };
@@ -479,5 +480,26 @@ mod tests {
         });
         assert_eq!(plan_local.tier, Tier::StrongLocal);
         assert!(!is_third_party_api(&plan_local.chosen_provider));
+    }
+
+    #[test]
+    fn linked_devices_and_my_own_computers_keep_outside_providers_out() {
+        for class in ["fleet", "self_hosted"] {
+            let plan = decide_route(&RouteRequest {
+                prompt: "Design a system architecture and migration strategy for our multi-region database.".into(),
+                mode: "Auto".into(),
+                privacy_class: class.into(),
+                step_role: None,
+                max_budget_usd: Some(2.0),
+                active_concurrency: Some(1),
+                measured_spec_acceptance: None,
+                available_api_providers: vec!["claude".into(), "gemini".into()],
+            });
+            assert_eq!(plan.tier, Tier::StrongLocal, "{class}");
+            assert!(!is_third_party_api(&plan.chosen_provider), "{class}");
+            assert!(plan.candidates.iter().all(|c| !c.eligible || !is_third_party_api(&c.provider)), "{class}");
+            assert!(plan.escalation_path.iter().all(|step| step.starts_with("local_builtin:")), "{class}");
+            assert!(plan.reason.contains("Privacy level enforced"), "{class}: {}", plan.reason);
+        }
     }
 }

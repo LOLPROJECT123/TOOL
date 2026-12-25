@@ -143,11 +143,12 @@ test('buildProjects keeps waitingCount null when inbox could not be read', () =>
 
 test('privacyLabel matches Home names and modelLabel reports unknown when empty', () => {
   assert.equal(privacyLabel('local_only'), 'Local Only');
-  assert.equal(privacyLabel('fleet'), 'Fleet only');
-  assert.equal(privacyLabel('self_hosted'), 'Self-hosted only');
+  assert.equal(privacyLabel('fleet'), 'Linked devices: this computer until devices can be linked');
+  assert.equal(privacyLabel('self_hosted'), 'My own computers');
   assert.equal(privacyLabel('api_ok'), 'API allowed');
   assert.equal(privacyLabel(null), 'Unknown');
   assert.equal(privacyLabel(42), 'Unknown');
+  assert.equal(privacyLabel('mystery'), 'Privacy unknown');
   assert.equal(modelLabel(''), 'unknown');
   assert.equal(modelLabel(null), 'unknown');
   assert.equal(modelLabel('qwen3-4b-local'), 'qwen3-4b-local');

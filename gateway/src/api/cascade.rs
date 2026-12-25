@@ -5,10 +5,11 @@
 //!
 //! - passed: done.
 //! - failed: escalate to the strong model; if that model is paid, only when
-//!   the user explicitly allowed paid escalation and Local Only is off.
+//!   the user explicitly allowed paid escalation and the privacy level allows
+//!   the internet.
 //! - not verified (no sandbox or interpreter): return "not verified". A paid
-//!   escalation happens only when the user explicitly allowed it and Local
-//!   Only is off; never on its own.
+//!   escalation happens only when the user explicitly allowed it and the
+//!   privacy level allows the internet; never on its own.
 //!
 //! There is no default paid model: the draft model comes from the request
 //! or the `draft` utility slot, and the strong model only from the request.
@@ -61,18 +62,32 @@ pub(crate) enum Next {
     Escalate,
 }
 
+/// The `stopped_reason` when this level keeps a paid model, which is on the
+/// internet, out.
+fn keeps_paid_out(privacy_class: &str) -> Option<&'static str> {
+    if crate::privacy::may_send(privacy_class, crate::providers::Destination::Internet, false) {
+        None
+    } else if crate::privacy::normalize(privacy_class) == crate::privacy::LOCAL_ONLY {
+        Some("local_only_blocks_paid_escalation")
+    } else {
+        Some("privacy_blocks_paid_escalation")
+    }
+}
+
 /// What to do after the draft's sandbox verdict.
-pub(crate) fn next_step(verdict: Verdict, has_strong: bool, strong_paid: bool, allow_paid: bool, local_only: bool) -> Next {
-    let paid_ok = allow_paid && !local_only;
+pub(crate) fn next_step(verdict: Verdict, has_strong: bool, strong_paid: bool, allow_paid: bool, kept_out: Option<&'static str>) -> Next {
+    let paid_ok = allow_paid && kept_out.is_none();
     match verdict {
         Verdict::Passed => Next::Stop("verified"),
         Verdict::NotVerified if has_strong && strong_paid && paid_ok => Next::Escalate,
         Verdict::NotVerified => Next::Stop("not_verified"),
         Verdict::Failed if !has_strong => Next::Stop("failed_no_strong_model"),
         Verdict::Failed if !strong_paid => Next::Escalate,
-        Verdict::Failed if local_only => Next::Stop("local_only_blocks_paid_escalation"),
-        Verdict::Failed if !allow_paid => Next::Stop("paid_escalation_not_chosen"),
-        Verdict::Failed => Next::Escalate,
+        Verdict::Failed => match kept_out {
+            Some(reason) => Next::Stop(reason),
+            None if !allow_paid => Next::Stop("paid_escalation_not_chosen"),
+            None => Next::Escalate,
+        },
     }
 }
 
@@ -156,7 +171,7 @@ pub(super) async fn cascade_solve(
         &state.db,
         &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
     );
-    let local_only = privacy_class == crate::privacy::LOCAL_ONLY;
+    let kept_out = keeps_paid_out(&privacy_class);
 
     let mut models: Vec<&str> = vec![&fast_model];
     if let Some((_, m)) = &strong {
@@ -220,7 +235,7 @@ pub(super) async fn cascade_solve(
     let mut spend_refused: Option<&'static str> = None;
 
     let strong_paid = strong.as_ref().is_some_and(|(p, _)| crate::spend::is_paid(p, None));
-    let stopped_reason = match next_step(verification.verdict, strong.is_some(), strong_paid, req.allow_paid_escalation, local_only) {
+    let stopped_reason = match next_step(verification.verdict, strong.is_some(), strong_paid, req.allow_paid_escalation, kept_out) {
         Next::Stop(reason) => reason,
         Next::Escalate => {
             let (strong_prov, strong_model) = strong.clone().expect("next_step escalates only with a strong model");
@@ -331,27 +346,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_paid_model_needs_a_level_that_allows_the_internet() {
+        for class in ["local_only", "something else"] {
+            assert_eq!(keeps_paid_out(class), Some("local_only_blocks_paid_escalation"), "{class}");
+        }
+        for class in ["fleet", "self_hosted"] {
+            assert_eq!(keeps_paid_out(class), Some("privacy_blocks_paid_escalation"), "{class}");
+        }
+        assert_eq!(keeps_paid_out("api_ok"), None);
+    }
+
+    #[test]
     fn sandbox_verdict_decides_escalation() {
         use Verdict::*;
-        // (verdict, has_strong, strong_paid, allow_paid, local_only) -> next
+        let lo = Some("local_only_blocks_paid_escalation");
+        let level = Some("privacy_blocks_paid_escalation");
+        // (verdict, has_strong, strong_paid, allow_paid, kept_out) -> next
         let cases = [
-            (Passed, true, true, true, false, Next::Stop("verified")),
+            (Passed, true, true, true, None, Next::Stop("verified")),
             // Not verified: never escalates by itself.
-            (NotVerified, true, true, false, false, Next::Stop("not_verified")),
-            (NotVerified, true, false, true, false, Next::Stop("not_verified")),
-            (NotVerified, true, true, true, true, Next::Stop("not_verified")),
-            (NotVerified, false, false, true, false, Next::Stop("not_verified")),
-            // ... only on an explicit paid choice with Local Only off.
-            (NotVerified, true, true, true, false, Next::Escalate),
+            (NotVerified, true, true, false, None, Next::Stop("not_verified")),
+            (NotVerified, true, false, true, None, Next::Stop("not_verified")),
+            (NotVerified, true, true, true, lo, Next::Stop("not_verified")),
+            (NotVerified, false, false, true, None, Next::Stop("not_verified")),
+            // ... only on an explicit paid choice at a level that allows it.
+            (NotVerified, true, true, true, None, Next::Escalate),
             // Failed: a local strong model is free to try.
-            (Failed, true, false, false, true, Next::Escalate),
-            (Failed, true, true, false, false, Next::Stop("paid_escalation_not_chosen")),
-            (Failed, true, true, true, true, Next::Stop("local_only_blocks_paid_escalation")),
-            (Failed, true, true, true, false, Next::Escalate),
-            (Failed, false, false, true, false, Next::Stop("failed_no_strong_model")),
+            (Failed, true, false, false, lo, Next::Escalate),
+            (Failed, true, true, false, None, Next::Stop("paid_escalation_not_chosen")),
+            (Failed, true, true, true, lo, Next::Stop("local_only_blocks_paid_escalation")),
+            (Failed, true, true, true, level, Next::Stop("privacy_blocks_paid_escalation")),
+            (Failed, true, true, true, None, Next::Escalate),
+            (Failed, false, false, true, None, Next::Stop("failed_no_strong_model")),
         ];
-        for (v, s, sp, ap, lo, want) in cases {
-            assert_eq!(next_step(v, s, sp, ap, lo), want, "{:?} strong={} paid={} allow={} local_only={}", v, s, sp, ap, lo);
+        for (v, s, sp, ap, out, want) in cases {
+            assert_eq!(next_step(v, s, sp, ap, out), want, "{:?} strong={} paid={} allow={} kept_out={:?}", v, s, sp, ap, out);
         }
     }
 }

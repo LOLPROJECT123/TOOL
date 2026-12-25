@@ -1,9 +1,10 @@
-//! Effective privacy-class resolution ("the stricter class always wins").
+//! Effective privacy-class resolution ("the stricter class always wins"), and
+//! the one answer to "may a request at this level go to this destination".
 //!
-//! The provider layer hard-blocks third-party APIs only when a request's
-//! `privacy_class` is exactly `"local_only"`. Every call site that builds a
-//! `GenerationRequest` must therefore resolve its class through this module
-//! so that:
+//! `may_send` is the only table. The provider layer asks it for every model
+//! call, and the picker, router, teams, eval runs and small-job models ask it
+//! too (see `providers::privacy_refusal`). Every call site that builds a
+//! `GenerationRequest` resolves its class through this module so that:
 //!   * a stricter class can never be overridden by a looser one
 //!     (session `local_only` + request `api_ok` => `local_only`);
 //!   * unknown / misspelled classes fail closed to `local_only`;
@@ -18,6 +19,7 @@
 //!     (toggled with `PUT /api/settings/local-only`).
 
 use crate::db::Database;
+use crate::providers::{classify_host, endpoint_for_display, is_third_party_api, parse_endpoint, Destination, HostClass};
 use rusqlite::OptionalExtension;
 
 pub const LOCAL_ONLY: &str = "local_only";
@@ -53,6 +55,98 @@ pub fn stricter(a: &str, b: &str) -> &'static str {
     } else {
         normalize(b)
     }
+}
+
+/// May a request at this privacy level be sent to this destination?
+/// `outside_label`: the provider is one of `providers::is_third_party_api`.
+///
+/// "Linked devices" (`fleet`) allows this computer only until devices can be
+/// linked. An unknown word counts as Local Only.
+pub fn may_send(class: &str, to: Destination, outside_label: bool) -> bool {
+    match normalize(class) {
+        "api_ok" => match to {
+            Destination::InProcess | Destination::ThisComputer | Destination::LocalNetwork | Destination::Internet => true,
+        },
+        "self_hosted" => match to {
+            Destination::InProcess | Destination::ThisComputer | Destination::LocalNetwork => true,
+            Destination::Internet => false,
+        },
+        _ => match to {
+            Destination::InProcess => true,
+            Destination::ThisComputer => !outside_label,
+            Destination::LocalNetwork | Destination::Internet => false,
+        },
+    }
+}
+
+/// A request that its privacy level does not let go where it would go.
+/// `Display` is the sentence the owner reads.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    pub class: &'static str,
+    pub to: Destination,
+    text: String,
+}
+
+impl Refused {
+    /// The destination as the chat routes name it to the page.
+    pub fn destination_word(&self) -> &'static str {
+        match self.to {
+            Destination::InProcess | Destination::ThisComputer => "this_computer",
+            Destination::LocalNetwork => "your_network",
+            Destination::Internet => "internet",
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The refusal of `provider` at `endpoint` (the address that would be used;
+/// `None`: the vendor's own). An address appears only as scheme, host, port.
+pub(crate) fn refused(class: &str, to: Destination, provider: &str, endpoint: Option<&str>) -> Refused {
+    let class = normalize(class);
+    let shown = endpoint_for_display(endpoint.unwrap_or_default());
+    let name = crate::providers::provider_title(provider);
+    // A vendor's address is a public one; any other name may be anywhere.
+    let custom = provider == "openai_compat";
+    let unplaceable = (custom || !is_third_party_api(provider))
+        && endpoint
+            .and_then(|e| parse_endpoint(e).ok())
+            .is_some_and(|u| u.host_str().map(classify_host) == Some(HostClass::UnknownName));
+    // Each text stays under 300 characters, the most a queued message keeps.
+    // Never said of a custom server, which is refused on this computer too.
+    let here = if custom { "" } else { " If that is this computer, use 127.0.0.1." };
+    let engines = "Use Ollama, llama.cpp, LM Studio or vLLM.";
+    let text = if class == "self_hosted" {
+        let lead = "This chat's privacy is \"My own computers\": messages only go to this computer and your own network.";
+        if unplaceable {
+            format!("{lead} TOOL cannot tell where {shown} leads, so it counts as the internet and nothing was sent. Use an IP address or a .local name.")
+        } else {
+            format!("{lead} {name} is on the internet, so nothing was sent. Choose a model on your computers, or a chat that allows outside providers.")
+        }
+    } else {
+        let lead = if class == "fleet" {
+            "This chat's privacy is \"linked devices\" (none can be linked yet), so messages only go to models on this computer."
+        } else {
+            "Local Only is on (for this chat or the whole gateway), so messages only go to models on this computer."
+        };
+        match to {
+            // On this computer, only an outside provider's kind is refused.
+            Destination::InProcess | Destination::ThisComputer if custom => format!("{lead} TOOL cannot tell if the custom server at {shown} passes them on, so nothing was sent. {engines}"),
+            Destination::InProcess | Destination::ThisComputer => format!("{lead} {name} counts as an outside provider, so nothing was sent. {engines}"),
+            Destination::LocalNetwork => format!("{lead} {shown} is on your network, so nothing was sent.{here} For another computer, allow your own computers."),
+            Destination::Internet if unplaceable && custom => format!("{lead} TOOL cannot tell where {shown} leads, so nothing was sent. {engines}"),
+            Destination::Internet if unplaceable => format!("{lead} TOOL cannot tell where {shown} leads, so nothing was sent.{here}"),
+            Destination::Internet => format!("{lead} {name} is on the internet, so nothing was sent. Choose a model on this computer."),
+        }
+    };
+    Refused { class, to, text }
 }
 
 /// True if an env-var value means "on".
@@ -127,12 +221,79 @@ mod tests {
         assert_eq!(stricter("api_ok", "fleet"), "fleet");
         assert_eq!(stricter("self_hosted", "fleet"), "fleet");
         assert_eq!(stricter("api_ok", "api_ok"), "api_ok");
-        // Case/whitespace variants are canonicalised so the provider gate
-        // (exact "local_only" match) still fires.
+        // Case/whitespace variants are canonicalised.
         assert_eq!(stricter(" Local_Only ", "api_ok"), "local_only");
         // Unknown classes (e.g. the old branch default "Standard") fail closed.
         assert_eq!(stricter("Standard", "api_ok"), "local_only");
         assert_eq!(normalize(""), "local_only");
+    }
+
+    #[test]
+    fn may_send_table() {
+        use Destination::{InProcess, Internet, LocalNetwork, ThisComputer};
+        const Y: bool = true;
+        const N: bool = false;
+        // In-process, this computer, local network, internet; first without,
+        // then with an outside label.
+        type Row = (&'static str, [bool; 4], [bool; 4]);
+        const ALL: [bool; 4] = [Y, Y, Y, Y];
+        const OWN: [bool; 4] = [Y, Y, Y, N];
+        const HERE: [bool; 4] = [Y, Y, N, N];
+        const HERE_OUTSIDE: [bool; 4] = [Y, N, N, N];
+        let rows: [Row; 7] = [
+            ("api_ok", ALL, ALL),
+            ("self_hosted", OWN, OWN),
+            ("fleet", HERE, HERE_OUTSIDE),
+            ("local_only", HERE, HERE_OUTSIDE),
+            ("", HERE, HERE_OUTSIDE),
+            ("api-ok", HERE, HERE_OUTSIDE),
+            ("API_OK", ALL, ALL),
+        ];
+        for (class, plain, outside) in rows {
+            for (i, to) in [InProcess, ThisComputer, LocalNetwork, Internet].into_iter().enumerate() {
+                assert_eq!(may_send(class, to, false), plain[i], "{class:?} {to:?}");
+                assert_eq!(may_send(class, to, true), outside[i], "{class:?} {to:?} outside label");
+            }
+        }
+    }
+
+    #[test]
+    fn refusals_show_no_path_query_or_user() {
+        let address = "http://192.168.1.50:11434/private-path/v1";
+        for class in ["local_only", "fleet", "self_hosted"] {
+            for to in [Destination::ThisComputer, Destination::LocalNetwork, Destination::Internet] {
+                for provider in ["ollama", "openai_compat", "claude"] {
+                    for endpoint in [None, Some(address), Some("http://user:pw@nas:1/private-path?key=1")] {
+                        let text = refused(class, to, provider, endpoint).to_string();
+                        assert!(text.contains("messages only go to"), "{text}");
+                        for part in ["private-path", "key=1", "user:pw", "Blocked by privacy policy"] {
+                            assert!(!text.contains(part), "{part}: {text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_refusal_fits_in_a_queue_note() {
+        // The longest is the linked devices text for a full IPv6 address, at
+        // 298 characters: do not lengthen it.
+        let ipv6 = "http://[fd00:1234:5678:9abc:def0:1234:5678:9abc]:11434/v1";
+        let name = "http://the-computer-in-the-back-office:11434/v1";
+        for class in ["local_only", "fleet", "self_hosted"] {
+            for to in [Destination::ThisComputer, Destination::LocalNetwork, Destination::Internet] {
+                for provider in ["ollama", "openai_compat", "azure_foundry", "claude"] {
+                    for endpoint in [None, Some(ipv6), Some(name)] {
+                        let text = refused(class, to, provider, endpoint).to_string();
+                        assert!(text.chars().count() < 300, "{} {text}", text.chars().count());
+                        if provider != "openai_compat" {
+                            assert!(!text.contains("custom server"), "{text}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

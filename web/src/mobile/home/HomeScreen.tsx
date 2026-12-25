@@ -10,6 +10,7 @@ import { Composer } from './Composer';
 import { Messages } from './Messages';
 import { NeedsYou } from './NeedsYou';
 import { ChatRows } from './Sidebar';
+import { LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, badgeWords, choiceName, type LockState } from '../../components/privacyLevel';
 import { lockLine } from './normalize';
 import type { Chat } from './useChat';
 import { useReadOnOpen } from './useReadOnOpen';
@@ -58,7 +59,8 @@ export function HomeScreen(props: Props) {
   const [hello] = useState(() => greeting(new Date().getHours()));
   const fresh = !chatId && chat.streamingText === null;
   const known = chat.ready && !chat.lockUnknown;
-  const privacyName = known ? chat.effective.name : 'Privacy unknown';
+  const lockState: LockState = chat.gatewayLock !== 'unknown' ? chat.gatewayLock : chat.lockUnknown ? 'unreadable' : 'loading';
+  const privacyName = known ? badgeWords(chat.effective.level, lockState, sessions?.find((s) => s.id === chatId)?.privacy_class) : 'Privacy unknown';
   const stricter = known && chat.effective.level !== chat.privacy;
   // Said as long as it holds, also before the models have been found.
   const offLine = lockLine(chat.privacy, chat.gatewayLock, chat.lockWarn);
@@ -238,26 +240,40 @@ export function HomeScreen(props: Props) {
       {privacyOpen && (
         <Sheet title="Privacy" onClose={() => setPrivacyOpen(false)}>
           <div className="m-scroll">
-            <p>This sets the Local Only lock on the computer running Harness, for every device and bot.</p>
+
             {chat.lockUnknown && <p>The lock can't be read right now. Messages go as Local Only.</p>}
             {offLine && <p>{lockLine(chat.privacy, chat.gatewayLock, true)}</p>}
             {stricter && <p>This chat is {chat.effective.name}, which is stricter than your choice here, so that is what it is sent with.</p>}
-            {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
-            {(['local_only', 'api_ok'] as const).map((value) => (
+            {OFFERED.map((value) => (
               <button
                 key={value}
                 type="button"
                 className="m-row"
                 aria-pressed={!chat.lockUnknown && chat.privacy === value}
-                disabled={chat.lockSource === 'env'}
+                disabled={lockState === 'on'}
                 onClick={() => {
-                  void chat.changePrivacy(value);
+                  chat.chooseLevel(value);
                   setPrivacyOpen(false);
                 }}
               >
-                <span>{value === 'local_only' ? 'Local Only' : 'API allowed (your own key)'}</span>
+                <span>{choiceName(value, 'API allowed (your own key)')}</span>
               </button>
             ))}
+            <p>{ONLY_HERE}</p>
+            <p role="status">Local Only lock: {LOCK_WORDS[lockState]}</p>
+            {lockState === 'on' && <p>{LOCK_RULES}</p>}
+            {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
+            {(lockState === 'on' || lockState === 'off') && chat.lockSource !== 'env' && (
+              <button type="button" className="m-pill" onClick={() => void chat.setLock(lockState === 'off')}>
+                {LOCK_BUTTON[lockState]}
+              </button>
+            )}
+            {lockState === 'unreadable' && (
+              <button type="button" className="m-pill" onClick={() => void chat.readLock()}>
+                Read again
+              </button>
+            )}
+            {chat.error && <p role="alert">{chat.error}</p>}
           </div>
         </Sheet>
       )}

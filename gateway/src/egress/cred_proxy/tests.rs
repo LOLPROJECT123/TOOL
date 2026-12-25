@@ -644,6 +644,35 @@ async fn proxy_environment_is_ignored() {
     assert_eq!(hit.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn linked_devices_and_my_own_computers_reach_this_computer_only() {
+    let e = env();
+    // No key stored and a private answer: with a broken check the request
+    // still could not leave this computer.
+    register_via_router(&e.app, &entry("api.example.test")).await;
+    for class in ["fleet", "self_hosted"] {
+        let chat = session(&e.db, class);
+        let tok = agent(&e.app, "alpha", &chat, &["egress.proxy"]).await;
+        let r = install_resolver(&["10.0.0.5"]);
+        let (st, b) = proxy_call(&e.app, &tok, &chat, "GET", "https://api.example.test/v1/x", None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{class}: {b}");
+        assert!(b.contains("does not allow the internet"), "{class}: {b}");
+        assert_eq!(r.calls.load(Ordering::SeqCst), 0, "{class}: no lookup");
+    }
+    net::TEST_RESOLVER.with(|t| *t.borrow_mut() = None);
+
+    e.vault.set_key("egress:demo", SECRET.into());
+    let (addr, seen) = server(|_| http_ok("ok", "")).await;
+    let mut here = entry(&addr.to_string());
+    here.id = "api".into();
+    register_via_router(&e.app, &here).await;
+    let chat = session(&e.db, "self_hosted");
+    let tok = agent(&e.app, "alpha", &chat, &["egress.proxy"]).await;
+    let (st, b) = proxy_call(&e.app, &tok, &chat, "GET", &format!("http://{}/v1/x", addr), None).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert!(!seen.lock().unwrap().is_empty());
+}
+
 /// Guard: Local Only (session class and gateway lock) before lookup and key.
 #[tokio::test]
 async fn local_only_refuses_before_lookup_for_both_kinds() {

@@ -461,6 +461,60 @@ async fn local_only_and_the_gateway_lock_only_tighten() {
 }
 
 #[tokio::test]
+async fn only_a_refusal_for_privacy_says_so() {
+    let e = env();
+    let remote = model().await;
+    let id = "temptest-privacyfield";
+    price(&e, id, &remote, 2.0);
+    let (_, out) = send(&e, with(paid(id), "privacy_class", json!("self_hosted"))).await;
+    assert_eq!(out["type"], "local_only", "{out}");
+    assert_eq!(out["privacy_refused"], json!({ "class": "self_hosted", "destination": "internet" }), "{out}");
+
+    // Not paid, so it is the provider layer that refuses.
+    let name = "temptest-lanengine.local";
+    crate::providers::net::test_names::set(name, &[&["127.0.0.1"]]);
+    let lan = json!({ "provider": "ollama", "model_id": "qwen3", "endpoint": remote.endpoint.replace("127.0.0.1", name),
+                      "messages": messages() });
+    let (status, out) = send(&e, lan).await;
+    assert_eq!((status, out["type"].as_str()), (StatusCode::BAD_GATEWAY, Some("model_refused")), "{out}");
+    assert_eq!(out["sent"], false, "{out}");
+    assert_eq!(out["privacy_refused"], json!({ "class": "local_only", "destination": "your_network" }), "{out}");
+
+    let (_, out) = send(&e, with(paid(id), "allow_paid", json!(false))).await;
+    assert_eq!(out["type"], "paid_not_chosen", "{out}");
+    assert!(out.get("privacy_refused").is_none(), "{out}");
+    let (_, out) = send(&e, with(paid(id), "model_id", json!(""))).await;
+    assert_eq!(out["type"], "no_model", "{out}");
+    assert!(out.get("privacy_refused").is_none(), "{out}");
+    assert_eq!(remote.hits(), 0);
+}
+
+/// A custom server on your network is third-party, and "My own computers"
+/// may send to it.
+#[tokio::test]
+async fn a_custom_server_on_your_network_follows_the_privacy_level() {
+    let e = env();
+    let m = model().await;
+    let name = "temptest-lanserver.local";
+    crate::providers::net::test_names::set(name, &[&["127.0.0.1"]]);
+    e.state.vault.set_key("openai_compat", "sk-test-not-real".into());
+    let ask = json!({ "provider": "openai_compat", "model_id": "temptest-lan", "privacy_class": "self_hosted",
+                      "endpoint": m.endpoint.replace("127.0.0.1", name), "messages": messages() });
+
+    let (status, out) = send(&e, ask.clone()).await;
+    assert_eq!((status, out["type"].as_str()), (StatusCode::CONFLICT, Some("paid_not_chosen")), "{out}");
+    let chosen = with(ask, "allow_paid", json!(true));
+    let (status, out) = send(&e, chosen.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(m.hits(), 1);
+
+    let (status, out) = send(&e, with(chosen, "privacy_class", json!("fleet"))).await;
+    assert_eq!((status, out["type"].as_str()), (StatusCode::CONFLICT, Some("local_only")), "{out}");
+    assert_eq!(out["privacy_refused"], json!({ "class": "fleet", "destination": "your_network" }), "{out}");
+    assert_eq!(m.hits(), 1);
+}
+
+#[tokio::test]
 async fn a_paid_model_needs_the_choice_and_is_metered_once() {
     let e = env();
     let remote = model().await;

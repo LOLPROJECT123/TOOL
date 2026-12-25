@@ -273,8 +273,8 @@ tokio::task_local! {
 pub struct Turn(Option<Arc<Inner>>);
 
 impl Turn {
-    /// Call once the user's message is stored: a request refused before that
-    /// leaves no span.
+    /// Call once the user's message is stored. A message refused for privacy is
+    /// not stored: its turn is started and closed at once as refused.
     pub fn start(db: &Database, session_id: &str, provider: &str, model: &str, privacy_class: &str) -> Self {
         let Some(file) = store::file_if_enabled(db) else { return Turn(None) };
         let start_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);

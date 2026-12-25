@@ -390,6 +390,18 @@ async fn cascade_escalates_to_paid_only_when_chosen() {
     assert_eq!(body["escalated"], false, "{body}");
     assert_eq!(strong_hits.load(Ordering::SeqCst), 0);
 
+    // Chosen, at a level that does not allow the internet: still nothing.
+    for class in ["fleet", "self_hosted"] {
+        let (st, body) =
+            call(&e.app, "POST", "/api/cascade/solve", ROOT, Some(run(json!({ "allow_paid_escalation": true, "privacy_class": class })))).await;
+        assert_eq!(st, StatusCode::OK, "{class}: {body}");
+        assert!(
+            ["privacy_blocks_paid_escalation", "not_verified"].contains(&body["stopped_reason"].as_str().unwrap()),
+            "{class}: {body}"
+        );
+        assert_eq!(strong_hits.load(Ordering::SeqCst), 0, "{class}");
+    }
+
     // Chosen but the run cap is spent: escalation is refused and reported.
     let (st, body) =
         call(&e.app, "POST", "/api/cascade/solve", ROOT, Some(run(json!({ "allow_paid_escalation": true, "max_budget_usd": 0.0 })))).await;

@@ -3,6 +3,7 @@ import type { ScreenProps } from '../shell/entries';
 import { Icon } from '../shell/icons';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
+import { LOCK_RULES, LOCK_WORDS } from '../../components/privacyLevel';
 import {
   formatCount,
   formatTimestamp,
@@ -233,20 +234,18 @@ export default function SettingsScreen(_props: ScreenProps) {
             <div className="ms-item-main">
               <span className="ms-item-label">Local Only lock</span>
               {localOnly.loading ? (
-                <span className="ms-item-sub">Reading…</span>
-              ) : localOnly.error ? (
+                <span className="ms-item-sub">{LOCK_WORDS.loading}</span>
+              ) : !localOnly.data ? (
                 <span role="alert" className="ms-item-error">
-                  {localOnly.error}
+                  {LOCK_WORDS.unreadable}
                 </span>
               ) : (
                 <span className="ms-item-sub">
-                  {!localOnly.data
-                    ? 'Status could not be read.'
-                    : localOnly.data.lockedByEnv
-                      ? `Locked on by ${localOnly.data.envVar ?? 'environment'}.`
-                      : localOnly.data.enabled
-                        ? 'Blocks all third-party and paid API calls.'
-                        : 'Third-party API calls are allowed when configured.'}
+                  {localOnly.data.lockedByEnv
+                    ? `Locked on by ${localOnly.data.envVar ?? 'environment'}.`
+                    : localOnly.data.enabled
+                      ? LOCK_RULES
+                      : "The lock is off. Each chat's own level decides where its messages go; bots may use online models."}
                 </span>
               )}
               <span className="ms-item-sub">Change it on Home, under the privacy button.</span>

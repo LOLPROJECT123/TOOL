@@ -1,6 +1,7 @@
 // One request, one reply. Nothing here writes anything on the device.
 
 import { GatewayProblem, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
+import type { Level } from '../../components/privacyLevel';
 
 export interface Turn {
   role: 'user' | 'assistant';
@@ -51,12 +52,12 @@ export interface Ask {
   provider: string;
   model_id: string;
   endpoint?: string;
-  privacy_class: 'local_only' | 'api_ok';
+  privacy_class: Level;
   messages: Turn[];
   allow_paid: boolean;
 }
 
-export type Answer = { reply: Reply } | { problem: string; sent: boolean };
+export type Answer = { reply: Reply } | { problem: string; sent: boolean; refused?: unknown };
 
 /** The request for one reply. Only a model the owner picked may cost money. */
 export function buildAsk(
@@ -110,7 +111,10 @@ export async function askTemporary(ask: Ask, signal: AbortSignal): Promise<Answe
   if (data === null && (res.ok || res.status === 422 || res.status === 502)) {
     return { problem: 'The reply was lost on the way.', sent: true };
   }
-  return { problem: problemText(res.status, data, 'No reply.'), sent: data?.sent === true };
+  const failed = { problem: problemText(res.status, data, 'No reply.'), sent: data?.sent === true };
+  // `local_only` is the refusal of a paid or outside model: no level of the
+  // owner's computers is a way on there.
+  return data?.privacy_refused && data.type !== 'local_only' ? { ...failed, refused: data.privacy_refused } : failed;
 }
 
 /** Whether the words go out to the internet, as the gateway judges it. When unsure, yes. */

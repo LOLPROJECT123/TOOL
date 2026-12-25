@@ -155,10 +155,10 @@ describe('parseInboxLanes', () => {
 describe('privacyShortLabel', () => {
   it('maps known privacy classes and falls back to Privacy unknown', () => {
     assert.equal(privacyShortLabel('local_only'), 'Local');
-    assert.equal(privacyShortLabel('fleet'), 'Fleet');
-    assert.equal(privacyShortLabel('self_hosted'), 'Self-hosted');
+    assert.equal(privacyShortLabel('fleet'), 'Linked devices');
+    assert.equal(privacyShortLabel('self_hosted'), 'My computers');
     assert.equal(privacyShortLabel('api_ok'), 'API OK');
-    for (const unknown of [undefined, null, '', 'other', 123]) {
+    for (const unknown of [undefined, null, '', 123, 'other']) {
       assert.equal(privacyShortLabel(unknown), 'Privacy unknown');
     }
   });
