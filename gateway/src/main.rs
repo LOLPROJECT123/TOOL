@@ -53,6 +53,7 @@ mod temp_chat;
 mod tools;
 mod trace_log;
 mod usage_meter;
+mod usage_report;
 mod voice;
 mod workspace_collab;
 mod worktrees;
