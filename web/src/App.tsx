@@ -681,8 +681,9 @@ export default function App() {
       } else if (currentEvent === 'error') {
         outcome = 'error';
         setChatError(payload.error || 'Streaming error');
-        // A declined reply is not kept, so what was shown of it goes too.
-        if (payload.declined) setStreamingText(null);
+        // A declined reply is not kept, so what was shown of it goes too. So
+        // does one the chat holds: the live copy would be a second one.
+        if (payload.declined || payload.saved === true) setStreamingText(null);
         onError?.(payload.error || '');
       } else if (currentEvent === 'cancelled') {
         outcome = 'cancelled';
