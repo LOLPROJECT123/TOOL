@@ -652,16 +652,60 @@ mod windows {
 
         let ran = sandboxed(&ws, &["git", "-c", "alias.x=!echo ok", "x"]).await;
         let out = ran.as_ref().unwrap_or_else(|_| panic!("git was not started: {}", shown(&ran)));
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        // The error of the MSYS shell that comes with Git for Windows.
-        let denied = ["NtCreateDirectoryObject", "msys-2.0", "0xC0000022"].iter().all(|part| said.contains(part));
-        if out.exit_code == Some(0) && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
-            println!("SH_IN_SANDBOX works");
-        } else if out.exit_code != Some(0) && denied {
-            println!("SH_IN_SANDBOX named_object_denied");
-        } else {
-            panic!("an answer that is neither: {}", shown(&ran));
+        match shell_answer(out.exit_code, &out.stdout, &out.stderr) {
+            Some(answer) => println!("SH_IN_SANDBOX {answer} exit {:?}", out.exit_code),
+            None => panic!("an answer that is none of the known ones: {}", shown(&ran)),
         }
+    }
+}
+
+/// What a run of `git -c "alias.x=!echo ok" x` says about starting a shell,
+/// or `None` for an answer that is not known. Every answer but "works" means
+/// git could not start a shell.
+fn shell_answer(exit_code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Option<&'static str> {
+    let said = format!("{}{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr));
+    // The error of the MSYS shell that comes with Git for Windows.
+    let denied = ["NtCreateDirectoryObject", "msys-2.0", "0xC0000022"].iter().all(|part| said.contains(part));
+    if exit_code == Some(0) && String::from_utf8_lossy(stdout).trim() == "ok" {
+        Some("works")
+    } else if exit_code != Some(0) && denied {
+        Some("named_object_denied")
+    } else if exit_code == Some(66) && stdout.is_empty() && stderr.is_empty() {
+        // The exit code that has come with that error, without its text.
+        Some("shell_ended_without_a_message")
+    } else {
+        None
+    }
+}
+
+const SHELL_ERROR: &[u8] = b"sh.exe: *** fatal error - NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0S5): 0xC0000022";
+
+#[test]
+fn a_shell_that_answers_is_read_as_works() {
+    assert_eq!(shell_answer(Some(0), b"ok\n", b""), Some("works"));
+    for (code, stdout) in [(Some(0), &b""[..]), (Some(0), b"not ok"), (Some(1), b"ok"), (None, b"ok")] {
+        assert_eq!(shell_answer(code, stdout, b""), None, "{code:?}");
+    }
+}
+
+#[test]
+fn the_shell_error_is_read_from_either_stream() {
+    assert_eq!(shell_answer(Some(66), b"", SHELL_ERROR), Some("named_object_denied"));
+    assert_eq!(shell_answer(Some(1), SHELL_ERROR, b""), Some("named_object_denied"));
+    assert_eq!(shell_answer(Some(0), b"", SHELL_ERROR), None);
+    // Part of the error is some other text.
+    assert_eq!(shell_answer(Some(66), b"", b"NtCreateDirectoryObject: 0xC0000022"), None);
+}
+
+#[test]
+fn only_exit_code_66_with_no_output_counts_as_a_shell_that_said_nothing() {
+    assert_eq!(shell_answer(Some(66), b"", b""), Some("shell_ended_without_a_message"));
+    for code in [None, Some(0), Some(1), Some(65), Some(67), Some(128)] {
+        assert_eq!(shell_answer(code, b"", b""), None, "{code:?}");
+    }
+    for text in [&b"x"[..], b" ", b"\n"] {
+        assert_eq!(shell_answer(Some(66), text, b""), None, "{text:?}");
+        assert_eq!(shell_answer(Some(66), b"", text), None, "{text:?}");
     }
 }
 
