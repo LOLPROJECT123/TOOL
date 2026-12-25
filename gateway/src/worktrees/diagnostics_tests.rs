@@ -4,8 +4,23 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[tokio::test]
+async fn tools_own_lines_stay_when_a_checker_is_stopped_or_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("go.mod"), "module x\n").unwrap();
+    for (timed_out, code) in [(true, None), (false, Some(0))] {
+        let report = run_diagnostics_with(SandboxTier::LinuxBubblewrap, dir.path(), Duration::from_secs(1), |_, _, _, _| async move {
+            let mut o = out("", "", code, timed_out);
+            o.tool_lines = vec!["TOOL: a line".into()];
+            Ok(o)
+        })
+        .await;
+        assert!(report.message.starts_with("TOOL: a line\n"), "{}", report.message);
+    }
+}
+
 fn out(stdout: &str, stderr: &str, code: Option<i32>, timed_out: bool) -> LaunchOutput {
-    LaunchOutput { exit_code: code, stdout: stdout.as_bytes().to_vec(), stderr: stderr.as_bytes().to_vec(), timed_out, cancelled: false }
+    LaunchOutput { exit_code: code, stdout: stdout.as_bytes().to_vec(), stderr: stderr.as_bytes().to_vec(), timed_out, cancelled: false, tool_lines: Vec::new() }
 }
 
 fn rust_project(dir: &Path, outside_marker: &Path) {

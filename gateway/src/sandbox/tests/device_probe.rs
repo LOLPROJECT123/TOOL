@@ -20,7 +20,7 @@ fn device_child() {
 }
 
 fn out(stdout: &str) -> LaunchOutput {
-    LaunchOutput { exit_code: Some(0), stdout: stdout.as_bytes().to_vec(), stderr: Vec::new(), timed_out: false, cancelled: false }
+    LaunchOutput { exit_code: Some(0), stdout: stdout.as_bytes().to_vec(), stderr: Vec::new(), timed_out: false, cancelled: false, tool_lines: Vec::new() }
 }
 
 fn lines(read: &str, write: &str, mount: &str) -> String {

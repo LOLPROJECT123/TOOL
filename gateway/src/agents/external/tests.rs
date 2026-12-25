@@ -41,7 +41,7 @@ fn break_audit(db: &crate::db::Database, only_outcome_rows: bool) {
 }
 
 fn fake_output(code: i32) -> LaunchOutput {
-    LaunchOutput { exit_code: Some(code), stdout: b"0.0.0-test".to_vec(), stderr: Vec::new(), timed_out: false, cancelled: false }
+    LaunchOutput { exit_code: Some(code), stdout: b"0.0.0-test".to_vec(), stderr: Vec::new(), timed_out: false, cancelled: false, tool_lines: Vec::new() }
 }
 
 fn state(dir: &Path) -> crate::api::AppState {
