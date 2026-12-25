@@ -419,6 +419,25 @@ async fn unknown_fields_words_and_chats_are_refused() {
 }
 
 #[tokio::test]
+async fn a_request_that_does_not_fit_gets_a_fixed_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[]));
+    let sid = session(&s, "local_only", "Auto");
+    let put = json!({"session_id": sid, "mode": {"marker-word": 1}});
+    let post = json!({"session_id": sid, "privacy_class": "local_only", "prompt": "hi", "marker-word": 1});
+    for (method, uri, body) in [("PUT", "/model-picker/chat", put), ("POST", "/model-picker/resolve", post)] {
+        let (status, answer) = call(&s, closed(), owner(&s), method, uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", uri);
+        assert!(answer["error"].as_str().unwrap().starts_with("Send session_id"), "{}", answer);
+        assert!(!answer.to_string().contains("marker-word"), "{}", answer);
+    }
+    // The size limit of the server keeps its own status.
+    let long = json!({"session_id": sid, "privacy_class": "local_only", "prompt": "a".repeat(3 << 20)});
+    let (status, _) = call(&s, closed(), owner(&s), "POST", "/model-picker/resolve", long).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn agents_helpers_and_phones_cannot_use_automatic() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path(), discovery(&[]));
