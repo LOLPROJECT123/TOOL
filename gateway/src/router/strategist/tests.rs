@@ -1,6 +1,5 @@
-//! Integration tests for the small-strategist loop (issue #44).
-//! Every model call hits a counting loopback HTTP mock server; no real
-//! external provider is ever contacted.
+//! Tests of the strategist step (issue #44) on the real handler. Every model
+//! call goes to a stand-in on 127.0.0.1; no provider is contacted.
 
 use super::*;
 use crate::api::{build_router, AppState};
@@ -10,10 +9,13 @@ use axum::http::Request;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tower::ServiceExt;
 
 const ROOT: &str = "rootSTRATEGISTtoken0123456789abcdef01234";
+const STEP: &str = "/api/router/strategist/step";
+const LEDGER: &str = "/api/router/strategist/ledger";
 
 struct Env {
     dir: tempfile::TempDir,
@@ -61,22 +63,26 @@ fn env() -> Env {
     Env { dir, state, app }
 }
 
-async fn call(
+async fn send(
     app: &Router,
     method: &str,
     uri: &str,
     token: &str,
-    body: Option<Value>,
+    run_id: Option<&str>,
+    body: Option<String>,
 ) -> (StatusCode, Value) {
-    let b = Request::builder()
+    let mut b = Request::builder()
         .method(method)
         .uri(uri)
         .header("host", "127.0.0.1:7700")
         .header("authorization", format!("Bearer {}", token));
+    if let Some(id) = run_id {
+        b = b.header("x-run-id", id);
+    }
     let req = match body {
         Some(v) => b
             .header("content-type", "application/json")
-            .body(Body::from(v.to_string()))
+            .body(Body::from(v))
             .unwrap(),
         None => b.body(Body::empty()).unwrap(),
     };
@@ -89,40 +95,95 @@ async fn call(
     (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
-async fn mock_openai_with_delay(
-    reply: &str,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    finish_reason: Option<&str>,
-    delay_ms: u64,
-) -> (String, Arc<AtomicUsize>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut choice = json!({ "message": { "role": "assistant", "content": reply } });
-    if let Some(fr) = finish_reason {
-        choice["finish_reason"] = json!(fr);
-    }
-    let body = json!({
-        "choices": [choice],
-        "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens }
+async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+    send(app, method, uri, token, None, body.map(|v| v.to_string())).await
+}
+
+async fn step(app: &Router, body: Value) -> (StatusCode, Value) {
+    call(app, "POST", STEP, ROOT, Some(body)).await
+}
+
+/// A step request for `sid` with the draft slot's model.
+fn ask(sid: &str) -> Value {
+    json!({ "session_id": sid, "prompt": "test", "target_score": 0.9 })
+}
+
+/// A step request that names a paid model and allows it.
+fn ask_paid(sid: &str, model: &str) -> Value {
+    json!({
+        "session_id": sid, "prompt": "test", "target_score": 0.9,
+        "provider": "openai", "model_id": model, "allow_paid": true
     })
-    .to_string();
+}
+
+fn with(mut body: Value, key: &str, value: Value) -> Value {
+    body[key] = value;
+    body
+}
+
+/// What a stand-in answers.
+#[derive(Clone)]
+struct Reply {
+    status: u16,
+    content: String,
+    usage: Option<(u64, u64)>,
+    finish: Option<&'static str>,
+    delay_ms: u64,
+    /// Never answer the engine's "where does this model run" question.
+    hang_show: bool,
+}
+
+fn reply(content: &str) -> Reply {
+    Reply {
+        status: 200,
+        content: content.to_string(),
+        usage: Some((120, 80)),
+        finish: None,
+        delay_ms: 0,
+        hang_show: false,
+    }
+}
+
+fn scored(score: f64) -> Reply {
+    reply(&format!("{{\"score\":{score}}}"))
+}
+
+struct Mock {
+    base: String,
+    /// Model calls received.
+    hits: Arc<AtomicUsize>,
+    shows: Arc<AtomicUsize>,
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Mock {
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+async fn stand_in(reply: Reply) -> Mock {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_bg = hits.clone();
+    let mock = Mock {
+        base: format!("http://{}/v1", addr),
+        hits: Arc::default(),
+        shows: Arc::default(),
+        bodies: Arc::default(),
+    };
+    let (hits, shows, bodies) = (mock.hits.clone(), mock.shows.clone(), mock.bodies.clone());
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) =
-                crate::providers::model_origin::tests::accept_chat(&listener).await
-            else {
+            let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            let hits = hits_bg.clone();
-            let body = body.clone();
+            let (hits, shows, bodies, reply) =
+                (hits.clone(), shows.clone(), bodies.clone(), reply.clone());
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
-                loop {
+                let split = loop {
                     let n = sock.read(&mut chunk).await.unwrap_or(0);
                     if n == 0 {
                         return;
@@ -139,291 +200,275 @@ async fn mock_openai_with_delay(
                             })
                             .unwrap_or(0);
                         if buf.len() >= split + 4 + len {
-                            break;
+                            break split;
                         }
                     }
-                }
-                hits.fetch_add(1, Ordering::SeqCst);
-                if delay_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                }
+                };
+                let (status, body) = if buf.starts_with(b"POST /api/show ") {
+                    shows.fetch_add(1, Ordering::SeqCst);
+                    if reply.hang_show {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    (200, "{}".to_string())
+                } else {
+                    bodies
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&buf[split + 4..]).unwrap_or(Value::Null));
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
+                    let mut choice = json!({ "message": { "role": "assistant", "content": reply.content } });
+                    if let Some(fr) = reply.finish {
+                        choice["finish_reason"] = json!(fr);
+                    }
+                    let mut body = json!({ "choices": [choice] });
+                    if let Some((p, c)) = reply.usage {
+                        body["usage"] = json!({ "prompt_tokens": p, "completion_tokens": c });
+                    }
+                    (reply.status, body.to_string())
+                };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             });
         }
     });
-    (format!("http://{}/v1", addr), hits)
+    mock
 }
 
-async fn mock_openai(
-    reply: &str,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-) -> (String, Arc<AtomicUsize>) {
-    mock_openai_with_delay(reply, prompt_tokens, completion_tokens, None, 0).await
-}
-
-async fn set_draft_mock(
-    state: &AppState,
-    model_id: &str,
-    reply: &str,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-) -> (String, Arc<AtomicUsize>) {
-    let (base, hits) = mock_openai(reply, prompt_tokens, completion_tokens).await;
-    crate::spend::slots::set(&state.db, "draft", "ollama", model_id, Some(&base), "owner")
+/// A local model in the draft slot.
+async fn local(state: &AppState, reply: Reply) -> Mock {
+    let mock = stand_in(reply).await;
+    crate::spend::slots::set(&state.db, "draft", "ollama", "qwen3-8b", Some(&mock.base), "owner")
         .unwrap();
-    (base, hits)
+    mock
+}
+
+fn price(state: &AppState, provider: &str, model: &str, per_m: f64) {
+    let today = Utc::now().date_naive();
+    let day = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+    crate::spend::prices::upsert(
+        &state.db,
+        crate::spend::prices::PriceRow {
+            provider: provider.into(),
+            model_pattern: model.into(),
+            match_kind: "exact".into(),
+            input_per_m: per_m,
+            output_per_m: per_m,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+            source: "test".into(),
+            effective_from: day(today - chrono::Duration::days(1)),
+            expires_on: day(today + chrono::Duration::days(30)),
+        },
+    )
+    .unwrap();
+}
+
+fn allow_paid_setting(state: &AppState) {
+    state
+        .db
+        .set_setting("model_picker.allow_paid", &json!(true), false)
+        .unwrap();
+}
+
+/// A paid model, allowed in Settings, priced at `per_m` dollars per million
+/// tokens and answered by a stand-in.
+async fn paid(state: &AppState, model: &str, per_m: f64, reply: Reply) -> Mock {
+    let mock = stand_in(reply).await;
+    crate::providers::set_test_base_url(model, Some(mock.base.clone()));
+    price(state, "openai", model, per_m);
+    allow_paid_setting(state);
+    mock
+}
+
+fn lock(state: &AppState, on: bool) {
+    state
+        .db
+        .set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": on }), false)
+        .unwrap();
+}
+
+fn number(state: &AppState, sql: &str) -> f64 {
+    state
+        .db
+        .with_conn(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+        .unwrap()
+}
+
+fn step_rows(state: &AppState) -> i64 {
+    number(state, "SELECT COUNT(*) FROM strategist_step_trials") as i64
+}
+
+fn run_sql(state: &AppState, sql: &str) {
+    state.db.with_conn(|c| Ok(c.execute_batch(sql)?)).unwrap();
+}
+
+/// (status, actual_usd, price_source) of every spend row.
+fn spend_rows(state: &AppState) -> Vec<(String, Option<f64>, Option<String>)> {
+    state
+        .db
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT status, actual_usd, price_source FROM spend_ledger ORDER BY rowid")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+}
+
+async fn entries(app: &Router, sid: &str) -> Vec<Value> {
+    let (st, v) = call(app, "GET", &format!("{LEDGER}?session_id={sid}"), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["entries"].as_array().unwrap().clone()
+}
+
+async fn until(what: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if what() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the expected state was not reached");
 }
 
 #[tokio::test]
-async fn real_mock_call_records_server_measured_metrics_and_sqlite_row() {
+async fn a_step_records_measured_metrics_and_a_suggestion() {
     let e = env();
-    let (_, hits) = set_draft_mock(
+    let mock = local(
         &e.state,
-        "qwen3-8b",
-        r#"{"score":0.45,"action_hint":"refine","plan":"try step 2"}"#,
-        120,
-        80,
+        reply(r#"{"score":0.45,"action_hint":"refine","plan":"try step 2"}"#),
     )
     .await;
-
-    let (st, v) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "strat-s1",
-            "prompt": "Optimize the cache lookup strategy",
-            "target_score": 0.9,
-            "budget": {
-                "max_trials": 4,
-                "max_total_tokens": 1000,
-                "max_total_cost_usd": 0.50,
-                "stagnation_limit": 2
-            }
-        })),
-    )
-    .await;
+    let (st, v) = step(&e.app, ask("strat-s1")).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert_eq!(v["model_called"], true);
+    assert_eq!(mock.hits(), 1);
     assert_eq!(v["decision"], "continue_local");
+    assert!(v["reason"].as_str().unwrap().contains("Suggestion:"), "{v}");
+    assert_eq!(v["halted"], false);
     assert_eq!(v["cumulative_trials"], 1);
     assert_eq!(v["cumulative_tokens"], 200);
+    assert_eq!(v["cumulative_tokens_source"], "measured");
     assert_eq!(v["entry"]["status"], "done");
     assert_eq!(v["entry"]["score"], 0.45);
     assert_eq!(v["entry"]["score_source"], "model_stated");
     assert_eq!(v["entry"]["tokens_used"], 200);
-    assert_eq!(v["entry"]["provider"], "ollama");
-    assert_eq!(v["entry"]["strategist_model"], "qwen3-8b");
+    assert_eq!(v["entry"]["tokens_source"], "measured");
+    assert_eq!(v["entry"]["cost_usd"], 0.0);
+    assert_eq!(v["entry"]["cost_confirmed"], true);
     assert!(v["entry"]["wall_ms"].is_u64());
     assert_eq!(v["action_hint"], "refine");
     assert_eq!(v["plan"], "try step 2");
-
-    // Verify ledger endpoint returns persisted row
-    let (st, ledger) = call(
-        &e.app,
-        "GET",
-        "/api/router/strategist/ledger?session_id=strat-s1",
-        ROOT,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{ledger}");
-    assert_eq!(ledger["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(entries(&e.app, "strat-s1").await.len(), 1);
 }
 
 #[tokio::test]
-async fn sqlite_persists_budget_and_cumulative_usage_across_restart() {
+async fn budget_and_use_survive_a_restart_and_a_halted_session_takes_no_more_steps() {
     let e = env();
-    let (base, hits) = mock_openai(r#"{"score":0.3}"#, 100, 50).await;
-    crate::spend::slots::set(&e.state.db, "draft", "ollama", "qwen3-8b", Some(&base), "owner")
-        .unwrap();
+    let mock = local(&e.state, scored(0.3)).await;
+    let body = with(ask("persist-s1"), "budget", json!({ "max_trials": 2, "max_total_tokens": 5000 }));
+    let (st, v) = step(&e.app, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 
-    let body = json!({
-        "session_id": "persist-s1",
-        "prompt": "Solve task",
-        "target_score": 0.9,
-        "budget": {
-            "max_trials": 2,
-            "max_total_tokens": 500,
-            "max_total_cost_usd": 0.50,
-            "stagnation_limit": 2
-        }
-    });
-
-    let (st, v1) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(body.clone())).await;
-    assert_eq!(st, StatusCode::OK, "{v1}");
-    assert_eq!(v1["cumulative_trials"], 1);
-    assert_eq!(v1["cumulative_tokens"], 150);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    // Simulate process restart by reopening Database / AppState on the same directory
     let (_state2, app2) = open_env(e.dir.path());
+    let raise = with(ask("persist-s1"), "budget", json!({ "max_trials": 5 }));
+    let (st, v) = step(&app2, raise).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(mock.hits(), 1);
 
-    // Attempting to raise locked max_trials after restart must fail closed with 0 mock hits
-    let (st_raise, v_raise) = call(
-        &app2,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "persist-s1",
-            "prompt": "Solve task",
-            "target_score": 0.9,
-            "budget": {
-                "max_trials": 5,
-                "max_total_tokens": 500,
-                "max_total_cost_usd": 0.50,
-                "stagnation_limit": 2
-            }
-        })),
-    )
-    .await;
-    assert_eq!(st_raise, StatusCode::BAD_REQUEST, "{v_raise}");
-    assert_eq!(v_raise["sent"], false);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let (st, v) = step(&app2, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cumulative_trials"], 2);
+    assert_eq!(v["cumulative_tokens"], 400);
+    assert_eq!(v["decision"], "halt_budget_exceeded");
+    assert_eq!(v["halted"], true);
 
-    // Trial 2 hits max_trials = 2 (cumulative preserved across restart!)
-    let (st2, v2) = call(&app2, "POST", "/api/router/strategist/step", ROOT, Some(body.clone())).await;
-    assert_eq!(st2, StatusCode::OK, "{v2}");
-    assert_eq!(v2["cumulative_trials"], 2);
-    assert_eq!(v2["cumulative_tokens"], 300);
-    assert_eq!(v2["decision"], "halt_budget_exceeded");
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-    // Trial 3 is blocked BEFORE calling the model (429, model_called: false, 0 extra hits)
-    let (st3, v3) = call(&app2, "POST", "/api/router/strategist/step", ROOT, Some(body)).await;
-    assert_eq!(st3, StatusCode::TOO_MANY_REQUESTS, "{v3}");
-    assert_eq!(v3["decision"], "halt_budget_exceeded");
-    assert_eq!(v3["model_called"], false);
-    assert_eq!(v3["sent"], false);
-    assert_eq!(v3["cumulative_trials"], 2);
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let (st, v) = step(&app2, body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("This session has stopped"), "{v}");
+    assert_eq!(v["sent"], false);
+    assert_eq!(mock.hits(), 2);
 }
 
 #[tokio::test]
-async fn zero_negative_nonfinite_and_above_ceiling_budgets_rejected_with_zero_calls() {
+async fn reaching_the_target_counts_before_reaching_a_limit() {
     let e = env();
-    let (_, hits) = set_draft_mock(&e.state, "qwen3-8b", r#"{"score":0.5}"#, 10, 10).await;
+    let mock = local(&e.state, scored(0.95)).await;
+    let body = with(ask("conv-s1"), "budget", json!({ "max_trials": 1 }));
+    let (st, v) = step(&e.app, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["decision"], "halt_converged");
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(mock.hits(), 1);
+}
 
+#[tokio::test]
+async fn invalid_budgets_are_refused_with_no_call() {
+    let e = env();
+    let mock = local(&e.state, scored(0.5)).await;
     for bad in [
-        StrategistHardBudget { max_trials: 0, ..Default::default() },
-        StrategistHardBudget { max_trials: SERVER_MAX_TRIALS + 1, ..Default::default() },
-        StrategistHardBudget { max_total_tokens: 0, ..Default::default() },
-        StrategistHardBudget { max_total_tokens: 255, ..Default::default() },
-        StrategistHardBudget { max_total_tokens: SERVER_MAX_TOTAL_TOKENS + 1, ..Default::default() },
-        StrategistHardBudget { max_total_cost_usd: 0.0, ..Default::default() },
-        StrategistHardBudget { max_total_cost_usd: -1.0, ..Default::default() },
         StrategistHardBudget { max_total_cost_usd: f64::NAN, ..Default::default() },
         StrategistHardBudget { max_total_cost_usd: f64::INFINITY, ..Default::default() },
-        StrategistHardBudget { max_total_cost_usd: SERVER_MAX_TOTAL_COST_USD + 0.01, ..Default::default() },
-        StrategistHardBudget { stagnation_limit: 0, ..Default::default() },
-        StrategistHardBudget { stagnation_limit: SERVER_MAX_STAGNATION + 1, ..Default::default() },
     ] {
         assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
     }
-
-    let bad_payloads = [
-        json!({ "max_trials": 0, "max_total_tokens": 1000, "max_total_cost_usd": 0.5, "stagnation_limit": 2 }),
-        json!({ "max_trials": 13, "max_total_tokens": 1000, "max_total_cost_usd": 0.5, "stagnation_limit": 2 }),
-        json!({ "max_trials": 2, "max_total_tokens": 0, "max_total_cost_usd": 0.5, "stagnation_limit": 2 }),
-        json!({ "max_trials": 2, "max_total_tokens": 100, "max_total_cost_usd": 0.5, "stagnation_limit": 2 }),
-        json!({ "max_trials": 2, "max_total_tokens": 150_001, "max_total_cost_usd": 0.5, "stagnation_limit": 2 }),
-        json!({ "max_trials": 2, "max_total_tokens": 1000, "max_total_cost_usd": 0.0, "stagnation_limit": 2 }),
-        json!({ "max_trials": 2, "max_total_tokens": 1000, "max_total_cost_usd": -1.0, "stagnation_limit": 2 }),
-        json!({ "max_trials": 2, "max_total_tokens": 1000, "max_total_cost_usd": 5.0, "stagnation_limit": 2 }),
-        json!({ "max_trials": 2, "max_total_tokens": 1000, "max_total_cost_usd": 0.5, "stagnation_limit": 0 }),
-        json!({ "max_trials": 2, "max_total_tokens": 1000, "max_total_cost_usd": 0.5, "stagnation_limit": 6 }),
-    ];
-
-    for (i, budget) in bad_payloads.iter().enumerate() {
-        let (st, v) = call(
-            &e.app,
-            "POST",
-            "/api/router/strategist/step",
-            ROOT,
-            Some(json!({
-                "session_id": format!("bad-b-{}", i),
-                "prompt": "test",
-                "target_score": 0.9,
-                "budget": budget
-            })),
-        )
-        .await;
+    for (i, budget) in [
+        json!({ "max_trials": 0 }),
+        json!({ "max_trials": 13 }),
+        json!({ "max_total_tokens": 0 }),
+        json!({ "max_total_tokens": 100 }),
+        json!({ "max_total_tokens": 150_001 }),
+        json!({ "max_total_cost_usd": 0.0 }),
+        json!({ "max_total_cost_usd": -1.0 }),
+        json!({ "max_total_cost_usd": 5.0 }),
+        json!({ "stagnation_limit": 0 }),
+        json!({ "stagnation_limit": 6 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (st, v) = step(&e.app, with(ask(&format!("bad-b-{i}")), "budget", budget.clone())).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "budget {budget}: {v}");
         assert_eq!(v["sent"], false);
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.hits(), 0);
 }
 
 #[tokio::test]
-async fn local_only_blocks_third_party_api_and_never_escalates_frontier() {
+async fn local_only_blocks_third_party_and_only_suggests_local_steps() {
     let e = env();
-    let paid_model = "strategist-paid-test";
-    let (mock_url, api_hits) = mock_openai(r#"{"score":0.9}"#, 10, 10).await;
-    crate::providers::set_test_base_url(paid_model, Some(mock_url));
-
-    // Local Only must refuse third-party API provider before sending anything
-    let (st, v) = call(
+    let api = paid(&e.state, "strategist-lo", 1.0, scored(0.9)).await;
+    let (st, v) = step(
         &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "lo-block",
-            "prompt": "test",
-            "target_score": 0.9,
-            "provider": "openai",
-            "model_id": paid_model,
-            "privacy_class": "local_only"
-        })),
+        with(ask_paid("lo-block", "strategist-lo"), "privacy_class", json!("local_only")),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert_eq!(v["sent"], false);
-    assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+    assert!(v["error"].as_str().unwrap().contains("Local Only"), "{v}");
+    assert_eq!(api.hits(), 0);
 
-    // Local Only stagnation emits compact_and_retry, never escalate_frontier
-    let (_, local_hits) = set_draft_mock(&e.state, "qwen3-8b", r#"{"score":0.4}"#, 50, 50).await;
-    let req = json!({
-        "session_id": "lo-stag",
-        "prompt": "test",
-        "target_score": 0.9,
-        "privacy_class": "local_only",
-        "budget": {
-            "max_trials": 5,
-            "max_total_tokens": 5000,
-            "max_total_cost_usd": 0.50,
-            "stagnation_limit": 2
-        }
-    });
-    let (st1, v1) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(req.clone())).await;
-    assert_eq!(st1, StatusCode::OK, "{v1}");
-    assert_eq!(v1["decision"], "continue_local");
-
-    let (st2, v2) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(req.clone())).await;
-    assert_eq!(st2, StatusCode::OK, "{v2}");
-    assert_eq!(v2["decision"], "continue_local");
-
-    let (st3, v3) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(req)).await;
-    assert_eq!(st3, StatusCode::OK, "{v3}");
-    assert_eq!(v3["decision"], "compact_and_retry");
-    assert_eq!(local_hits.load(Ordering::SeqCst), 3);
-
-    crate::providers::set_test_base_url(paid_model, None);
+    let mock = local(&e.state, scored(0.4)).await;
+    let body = with(
+        with(ask("lo-stag"), "privacy_class", json!("local_only")),
+        "budget",
+        json!({ "stagnation_limit": 2 }),
+    );
+    for want in ["continue_local", "continue_local", "compact_and_retry"] {
+        let (st, v) = step(&e.app, body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["decision"], want);
+        assert!(v["reason"].as_str().unwrap().contains("Suggestion:"), "{v}");
+    }
+    assert_eq!(mock.hits(), 3);
 }
 
 #[tokio::test]
 async fn agent_and_device_tokens_get_403() {
     let e = env();
-    let (_, hits) = set_draft_mock(&e.state, "qwen3-8b", r#"{"score":0.5}"#, 10, 10).await;
+    let mock = local(&e.state, scored(0.5)).await;
     let sid = e
         .state
         .db
@@ -439,8 +484,7 @@ async fn agent_and_device_tokens_get_403() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    let agent_tok = v["token"].as_str().unwrap().to_string();
-
+    let agent = v["token"].as_str().unwrap().to_string();
     let (st, v) = call(
         &e.app,
         "POST",
@@ -450,744 +494,786 @@ async fn agent_and_device_tokens_get_403() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    let phone_tok = v["token"].as_str().unwrap().to_string();
+    let phone = v["token"].as_str().unwrap().to_string();
 
-    for tok in [&agent_tok, &phone_tok] {
-        let (st_step, _) = call(
-            &e.app,
-            "POST",
-            "/api/router/strategist/step",
-            tok,
-            Some(json!({
-                "session_id": "auth-test",
-                "prompt": "test",
-                "target_score": 0.9
-            })),
-        )
-        .await;
-        assert_eq!(st_step, StatusCode::FORBIDDEN);
-
-        let (st_ledger, _) = call(&e.app, "GET", "/api/router/strategist/ledger", tok, None).await;
-        assert_eq!(st_ledger, StatusCode::FORBIDDEN);
+    for tok in [&agent, &phone] {
+        let (st, _) = call(&e.app, "POST", STEP, tok, Some(ask("auth-test"))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&e.app, "GET", LEDGER, tok, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.hits(), 0);
 }
 
 #[tokio::test]
-async fn malformed_reply_scores_zero_and_never_converges_at_target_zero() {
+async fn an_unreadable_reply_has_no_score_and_never_converges() {
     let e = env();
-    let (_, hits) = set_draft_mock(&e.state, "qwen3-8b", "not valid json at all", 40, 20).await;
-
-    let (st, v) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "malformed-s1",
-            "prompt": "test",
-            "target_score": 0.0,
-            "budget": {
-                "max_trials": 4,
-                "max_total_tokens": 5000,
-                "max_total_cost_usd": 0.50,
-                "stagnation_limit": 2
-            }
-        })),
-    )
-    .await;
+    local(&e.state, reply("not valid json at all")).await;
+    let (st, v) = step(&e.app, with(ask("malformed-s1"), "target_score", json!(0.0))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert_eq!(v["entry"]["score"], 0.0);
+    assert_eq!(v["entry"]["score"], Value::Null);
     assert_eq!(v["entry"]["score_source"], "unparseable_reply");
-    assert_ne!(v["decision"], "halt_converged");
     assert_eq!(v["decision"], "continue_local");
 
-    assert_eq!(parse_model_reply(r#"{"score":0.5,"extra":1}"#).1, "unparseable_reply");
-    assert_eq!(parse_model_reply(r#"{"score":1.2}"#).1, "unparseable_reply");
-    assert_eq!(parse_model_reply(r#"{"score":-0.1}"#).1, "unparseable_reply");
-    assert_eq!(parse_model_reply(r#"{"score":0.7,"score":0.8}"#).1, "unparseable_reply");
+    for bad in [
+        r#"{"score":0.5,"extra":1}"#,
+        r#"{"score":1.2}"#,
+        r#"{"score":-0.1}"#,
+        r#"{"score":0.7,"score":0.8}"#,
+    ] {
+        assert_eq!(parse_model_reply(bad).1, "unparseable_reply", "{bad}");
+    }
 }
 
 #[tokio::test]
-async fn token_budget_exhaustion_halts_without_calling_model() {
+async fn the_token_limit_halts_the_session() {
     let e = env();
-    let (_, hits) = set_draft_mock(&e.state, "qwen3-8b", r#"{"score":0.4}"#, 200, 100).await;
+    let mut big = scored(0.4);
+    big.usage = Some((4000, 1000));
+    let mock = local(&e.state, big).await;
+    let body = with(ask("tok-s1"), "budget", json!({ "max_total_tokens": 4000 }));
+    let (st, v) = step(&e.app, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cumulative_tokens"], 5000);
+    assert_eq!(v["decision"], "halt_budget_exceeded");
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(mock.hits(), 1);
+}
 
-    let body = json!({
-        "session_id": "tok-s1",
-        "prompt": "test",
-        "target_score": 0.9,
-        "budget": {
-            "max_trials": 5,
-            "max_total_tokens": 300,
-            "max_total_cost_usd": 0.50,
-            "stagnation_limit": 3
-        }
-    });
+#[tokio::test]
+async fn a_question_that_does_not_fit_the_token_limit_is_not_sent() {
+    let e = env();
+    let mock = local(&e.state, scored(0.4)).await;
+    let body = with(
+        with(ask("fit-s1"), "prompt", json!("word ".repeat(600))),
+        "budget",
+        json!({ "max_total_tokens": 1500 }),
+    );
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("Too few tokens left"), "{v}");
+    assert_eq!(v["model_called"], false);
+    assert_eq!(mock.hits(), 0);
+    assert_eq!(step_rows(&e.state), 0);
+    assert!(spend_rows(&e.state).is_empty());
+}
 
-    let (st1, v1) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(body.clone())).await;
-    assert_eq!(st1, StatusCode::OK, "{v1}");
-    assert_eq!(v1["cumulative_tokens"], 300);
-    assert_eq!(v1["decision"], "halt_budget_exceeded");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+#[tokio::test]
+async fn the_answer_is_limited_to_what_is_left_and_unreported_use_stays_counted() {
+    let e = env();
+    let mut silent = scored(0.4);
+    silent.usage = None;
+    let mock = local(&e.state, silent).await;
+    let body = with(ask("left-s1"), "budget", json!({ "max_total_tokens": 1500 }));
+    let (st, v) = step(&e.app, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let max_tokens = mock.bodies.lock().unwrap()[0]["max_tokens"].as_u64().unwrap();
+    assert!((512..1500).contains(&max_tokens), "max_tokens {max_tokens}");
+    assert_eq!(v["entry"]["tokens_reserved"], 1500);
+    assert_eq!(v["entry"]["tokens_used"], Value::Null);
+    assert_eq!(v["entry"]["tokens_source"], "not_measured");
+    assert_eq!(v["cumulative_tokens"], 1500);
+    assert_eq!(v["cumulative_tokens_source"], "includes_reserved");
+    assert_eq!(v["decision"], "halt_budget_exceeded");
+}
 
-    let (st2, v2) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(body)).await;
-    assert_eq!(st2, StatusCode::TOO_MANY_REQUESTS, "{v2}");
-    assert_eq!(v2["model_called"], false);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+#[tokio::test]
+async fn a_failure_after_sending_keeps_the_reservation() {
+    let e = env();
+    let mut broken = scored(0.4);
+    broken.status = 500;
+    let api = paid(&e.state, "strategist-fails", 10.0, broken).await;
+    let (st, v) = step(&e.app, ask_paid("fail-s1", "strategist-fails")).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(v["sent"], true);
+    let row = entries(&e.app, "fail-s1").await.remove(0);
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["decision"], "provider_error");
+    assert_eq!(row["score"], Value::Null);
+    assert_eq!(row["tokens_used"], Value::Null);
+    assert!(row["cost_usd"].as_f64().unwrap() > 0.0, "{row}");
+    assert_eq!(row["cost_confirmed"], false);
+    assert_eq!(spend_rows(&e.state)[0].0, "unconfirmed");
+    // Not a halt: the owner may try again.
+    let (st, v) = step(&e.app, ask_paid("fail-s1", "strategist-fails")).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(api.hits(), 2);
+}
+
+#[tokio::test]
+async fn a_declined_step_halts_the_session() {
+    let e = env();
+    let mut declined = reply("refused");
+    declined.finish = Some("content_filter");
+    let mock = local(&e.state, declined).await;
+    let (st, v) = step(&e.app, ask("decline-s1")).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let row = entries(&e.app, "decline-s1").await.remove(0);
+    assert_eq!(row["status"], "declined");
+    assert_eq!(row["decision"], "halt_declined");
+    assert_eq!(row["score"], Value::Null);
+    let (st, v) = step(&e.app, ask("decline-s1")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(mock.hits(), 1);
+}
+
+#[tokio::test]
+async fn a_paid_model_needs_the_request_and_the_setting() {
+    let e = env();
+    let api = paid(&e.state, "strategist-allow", 1.0, scored(0.4)).await;
+    for (i, (in_request, in_settings)) in [(false, false), (true, false), (false, true)]
+        .into_iter()
+        .enumerate()
+    {
+        e.state
+            .db
+            .set_setting("model_picker.allow_paid", &json!(in_settings), false)
+            .unwrap();
+        let body = with(
+            ask_paid(&format!("allow-{i}"), "strategist-allow"),
+            "allow_paid",
+            json!(in_request),
+        );
+        let (st, v) = step(&e.app, body).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{in_request} {in_settings}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("paid model"), "{v}");
+    }
+    // The paid draft slot is held to the same rule.
+    crate::spend::slots::set(&e.state.db, "draft", "openai", "strategist-allow", None, "owner").unwrap();
+    let (st, v) = step(&e.app, ask("allow-slot")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(api.hits(), 0);
+    assert_eq!(step_rows(&e.state), 0);
+    assert!(spend_rows(&e.state).is_empty());
+
+    allow_paid_setting(&e.state);
+    let (st, v) = step(&e.app, with(ask("allow-slot"), "allow_paid", json!(true))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(api.hits(), 1);
+}
+
+#[tokio::test]
+async fn the_run_dollar_limit_counts_for_the_whole_session() {
+    let e = env();
+    let mut silent = scored(0.4);
+    silent.usage = None;
+    // Each step reserves about $0.19; the gateway's run limit is $0.50.
+    let api = paid(&e.state, "strategist-runcap", 80.0, silent).await;
+    let body = ask_paid("runcap-s1", "strategist-runcap");
+    let mut total = 0.0;
+    for _ in 0..2 {
+        let (st, v) = step(&e.app, body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        total = v["cumulative_cost_usd"].as_f64().unwrap();
+    }
+    let ledger = number(&e.state, "SELECT SUM(reserved_usd) FROM spend_ledger");
+    assert!((total - ledger).abs() < 1e-9, "{total} != {ledger}");
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::PAYMENT_REQUIRED, "{v}");
+    assert_eq!(v["spend_refused"], "run_cap");
+    assert_eq!(api.hits(), 2);
+}
+
+#[tokio::test]
+async fn the_session_dollar_limit_counts_what_earlier_steps_hold() {
+    let e = env();
+    let mut silent = scored(0.4);
+    silent.usage = None;
+    let api = paid(&e.state, "strategist-usd", 10.0, silent).await;
+    let body = with(
+        ask_paid("usd-s1", "strategist-usd"),
+        "budget",
+        json!({ "max_total_cost_usd": 0.03 }),
+    );
+    let (st, v) = step(&e.app, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::PAYMENT_REQUIRED, "{v}");
+    assert_eq!(v["sent"], false);
+    assert_eq!(api.hits(), 1);
+    assert_eq!(step_rows(&e.state), 1);
+}
+
+#[tokio::test]
+async fn the_run_step_limit_counts_for_the_whole_session() {
+    let e = env();
+    let mock = local(&e.state, scored(0.4)).await;
+    let steps = crate::spend::DEFAULT_RUN_MAX_STEPS;
+    for i in 1..=steps {
+        let (st, v) = step(&e.app, ask("steps-s1")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["halted"], i == steps, "step {i}: {v}");
+    }
+    let (st, v) = step(&e.app, ask("steps-s1")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(mock.hits(), steps as usize);
 }
 
 #[tokio::test]
 async fn concurrent_steps_respect_max_trials_one() {
     let e = env();
-    let (base, hits) =
-        mock_openai_with_delay(r#"{"score":0.4}"#, 20, 10, None, 150).await;
-    crate::spend::slots::set(&e.state.db, "draft", "ollama", "qwen3-8b", Some(&base), "owner")
-        .unwrap();
-
-    let body = json!({
-        "session_id": "race-s1",
-        "prompt": "race test",
-        "target_score": 0.9,
-        "budget": {
-            "max_trials": 1,
-            "max_total_tokens": 2000,
-            "max_total_cost_usd": 0.50,
-            "stagnation_limit": 2
-        }
-    });
-
+    let mut slow = scored(0.4);
+    slow.delay_ms = 150;
+    let mock = local(&e.state, slow).await;
+    let body = with(ask("race-s1"), "budget", json!({ "max_trials": 1 }));
     let mut handles = Vec::new();
     for _ in 0..4 {
-        let app = e.app.clone();
-        let body = body.clone();
-        handles.push(tokio::spawn(async move {
-            call(&app, "POST", "/api/router/strategist/step", ROOT, Some(body)).await
-        }));
+        let (app, body) = (e.app.clone(), body.clone());
+        handles.push(tokio::spawn(async move { step(&app, body).await }));
     }
-    let mut ok_count = 0;
-    let mut too_many = 0;
+    let mut ok = 0;
     for h in handles {
         let (st, v) = h.await.unwrap();
         match st {
-            StatusCode::OK => ok_count += 1,
-            StatusCode::TOO_MANY_REQUESTS => {
-                assert_eq!(v["model_called"], false);
-                too_many += 1;
-            }
+            StatusCode::OK => ok += 1,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::CONFLICT => assert_eq!(v["sent"], false),
             other => panic!("unexpected status {other}: {v}"),
         }
     }
-    assert_eq!(ok_count, 1);
-    assert_eq!(too_many, 3);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ok, 1);
+    assert_eq!(mock.hits(), 1);
 }
 
-#[tokio::test]
-async fn arbitrary_endpoint_on_named_provider_rejected_400() {
-    let e = env();
-    let (mock_url, hits) = mock_openai(r#"{"score":0.5}"#, 10, 10).await;
-
-    let (st, v) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "byok-exfil",
-            "prompt": "test",
-            "target_score": 0.9,
-            "provider": "deepseek",
-            "model_id": "deepseek-chat",
-            "endpoint": mock_url
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-    assert_eq!(v["sent"], false);
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-    // openai_compat without endpoint also rejected 400
-    let (st2, v2) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "compat-no-ep",
-            "prompt": "test",
-            "target_score": 0.9,
-            "provider": "openai_compat",
-            "model_id": "custom"
-        })),
-    )
-    .await;
-    assert_eq!(st2, StatusCode::BAD_REQUEST, "{v2}");
-    assert_eq!(v2["sent"], false);
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn declined_call_advances_trials_and_triggers_max_trials() {
-    let e = env();
-    let (base, hits) =
-        mock_openai_with_delay("refused", 30, 10, Some("content_filter"), 0).await;
-    crate::spend::slots::set(&e.state.db, "draft", "ollama", "qwen3-8b", Some(&base), "owner")
+/// Real threads. The stand-in for a paid provider is set per thread, so every
+/// worker gets it.
+#[test]
+fn concurrent_paid_steps_cannot_pass_the_session_dollar_limit() {
+    const MODEL: &str = "strategist-concurrent-usd";
+    // The stand-in runs on a runtime of its own, so that its address is known
+    // before the workers that send to it start.
+    let server = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut slow = scored(0.4);
+    slow.delay_ms = 500;
+    let mock = server.block_on(stand_in(slow));
+    let base = mock.base.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || crate::providers::set_test_base_url(MODEL, Some(base.clone())))
+        .build()
         .unwrap();
 
-    let body = json!({
-        "session_id": "decline-s1",
-        "prompt": "test",
-        "target_score": 0.9,
-        "budget": {
-            "max_trials": 1,
-            "max_total_tokens": 2000,
-            "max_total_cost_usd": 0.50,
-            "stagnation_limit": 2
+    let e = env();
+    price(&e.state, "openai", MODEL, 10.0);
+    allow_paid_setting(&e.state);
+    let body = with(
+        ask_paid("race-usd-s1", MODEL),
+        "budget",
+        json!({ "max_total_cost_usd": 0.03 }),
+    );
+    let answers = runtime.block_on(async {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (app, body) = (e.app.clone(), body.clone());
+                tokio::spawn(async move { step(&app, body).await })
+            })
+            .collect();
+        let mut answers = Vec::new();
+        for h in handles {
+            answers.push(h.await.unwrap());
         }
+        answers
     });
-
-    let (st1, v1) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(body.clone())).await;
-    assert_eq!(st1, StatusCode::UNPROCESSABLE_ENTITY, "{v1}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    let (st2, v2) = call(&e.app, "POST", "/api/router/strategist/step", ROOT, Some(body)).await;
-    assert_eq!(st2, StatusCode::TOO_MANY_REQUESTS, "{v2}");
-    assert_eq!(v2["model_called"], false);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    // Ledger shows the declined trial row
-    let (st_l, ledger) = call(
-        &e.app,
-        "GET",
-        "/api/router/strategist/ledger?session_id=decline-s1",
-        ROOT,
-        None,
-    )
-    .await;
-    assert_eq!(st_l, StatusCode::OK, "{ledger}");
-    let entries = ledger["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["status"], "declined");
+    let ok = answers.iter().filter(|(st, _)| *st == StatusCode::OK).count();
+    assert_eq!(ok, 1, "{answers:?}");
+    for (st, v) in answers.iter().filter(|(st, _)| *st != StatusCode::OK) {
+        assert_eq!(*st, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("still running"), "{v}");
+    }
+    assert_eq!(mock.hits(), 1);
 }
 
 #[tokio::test]
-async fn fleet_and_self_hosted_block_paid_and_privacy_is_monotonic() {
+async fn the_gateway_lock_setting_applies_and_is_not_kept_by_the_session() {
     let e = env();
-    let paid_model = "strategist-paid-priv";
-    let (mock_url, api_hits) = mock_openai(r#"{"score":0.9}"#, 10, 10).await;
-    crate::providers::set_test_base_url(paid_model, Some(mock_url));
+    let api = paid(&e.state, "strategist-lock", 1.0, scored(0.4)).await;
+    let mock = local(&e.state, scored(0.4)).await;
+    lock(&e.state, true);
+    let (st, v) = step(&e.app, ask_paid("lock-s1", "strategist-lock")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Local Only"), "{v}");
+    let (st, v) = step(&e.app, ask("lock-s1")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(mock.hits(), 1);
+    assert_eq!(api.hits(), 0);
 
-    for priv_cls in ["fleet", "self_hosted"] {
-        let (st, v) = call(
-            &e.app,
-            "POST",
-            "/api/router/strategist/step",
-            ROOT,
-            Some(json!({
-                "session_id": format!("priv-block-{priv_cls}"),
-                "prompt": "test",
-                "target_score": 0.9,
-                "provider": "openai",
-                "model_id": paid_model,
-                "privacy_class": priv_cls
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CONFLICT, "{priv_cls}: {v}");
+    lock(&e.state, false);
+    let (st, v) = step(&e.app, ask_paid("lock-s1", "strategist-lock")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(api.hits(), 1);
+}
+
+#[tokio::test]
+async fn the_class_of_the_chat_with_the_same_id_applies() {
+    let e = env();
+    let api = paid(&e.state, "strategist-chat", 1.0, scored(0.4)).await;
+    for class in ["local_only", "fleet"] {
+        let sid = e
+            .state
+            .db
+            .create_session("c", class, "qwen3", "ollama", "Auto", "Standard", "native")
+            .unwrap()
+            .id;
+        let (st, v) = step(&e.app, ask_paid(&sid, "strategist-chat")).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{class}: {v}");
+    }
+    assert_eq!(api.hits(), 0);
+    assert!(spend_rows(&e.state).is_empty());
+}
+
+#[tokio::test]
+async fn a_class_that_became_stricter_before_sending_stops_the_step() {
+    let e = env();
+    let api = paid(&e.state, "strategist-late", 1.0, scored(0.4)).await;
+    let chat = e
+        .state
+        .db
+        .create_session("c", "api_ok", "qwen3", "ollama", "Auto", "Standard", "native")
+        .unwrap()
+        .id;
+    let changes: [(&str, Box<dyn FnOnce(&AppState) + Send>); 3] = [
+        (
+            chat.as_str(),
+            Box::new({
+                let chat = chat.clone();
+                move |s: &AppState| run_sql(s, &format!("UPDATE sessions SET privacy_class = 'local_only' WHERE id = '{chat}'"))
+            }),
+        ),
+        (
+            "late-row",
+            Box::new(|s: &AppState| {
+                run_sql(s, "UPDATE strategist_step_sessions SET privacy_class = 'fleet' WHERE session_id = 'late-row'")
+            }),
+        ),
+        ("late-lock", Box::new(|s: &AppState| lock(s, true))),
+    ];
+    for (sid, change) in changes {
+        let state = e.state.clone();
+        BEFORE_SEND
+            .lock()
+            .unwrap()
+            .push((sid.to_string(), Box::new(move || change(&state))));
+        let (st, v) = step(&e.app, ask_paid(sid, "strategist-late")).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{sid}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("became stricter"), "{v}");
         assert_eq!(v["sent"], false);
     }
-    assert_eq!(api_hits.load(Ordering::SeqCst), 0);
-
-    // Monotonic privacy: session starts local_only, later request asking api_ok must stay local_only and block paid
-    let (_, local_hits) = set_draft_mock(&e.state, "qwen3-8b", r#"{"score":0.4}"#, 20, 10).await;
-    let (st1, v1) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "mono-priv",
-            "prompt": "first local",
-            "target_score": 0.9,
-            "privacy_class": "local_only",
-            "budget": {
-                "max_trials": 5,
-                "max_total_tokens": 5000,
-                "max_total_cost_usd": 0.50,
-                "stagnation_limit": 2
-            }
-        })),
-    )
-    .await;
-    assert_eq!(st1, StatusCode::OK, "{v1}");
-    assert_eq!(local_hits.load(Ordering::SeqCst), 1);
-
-    // Attempt downgrade to api_ok with paid provider -> refused!
-    let (st2, v2) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "mono-priv",
-            "prompt": "try downgrade",
-            "target_score": 0.9,
-            "provider": "openai",
-            "model_id": paid_model,
-            "privacy_class": "api_ok"
-        })),
-    )
-    .await;
-    assert_eq!(st2, StatusCode::CONFLICT, "{v2}");
-    assert_eq!(v2["sent"], false);
-    assert_eq!(api_hits.load(Ordering::SeqCst), 0);
-
-    crate::providers::set_test_base_url(paid_model, None);
+    assert_eq!(api.hits(), 0);
+    assert_eq!(step_rows(&e.state), 0);
+    let rows = spend_rows(&e.state);
+    assert_eq!(rows.len(), 3);
+    for (status, actual, source) in rows {
+        assert_eq!((status.as_str(), actual, source.as_deref()), ("settled", Some(0.0), Some("not sent")));
+    }
 }
 
 #[tokio::test]
-async fn sub_half_cent_thousandth_cost_persists_unrounded() {
+async fn a_model_file_that_failed_its_check_is_not_used() {
     let e = env();
-    let paid_model = "strategist-micro-cost";
-    let (mock_url, hits) = mock_openai(r#"{"score":0.4}"#, 10, 5).await;
-    crate::providers::set_test_base_url(paid_model, Some(mock_url));
-    // Set price: $1.00 per 1M tokens -> 15 tokens = $0.000015 (< $0.00005, which 4-decimal rounding zeroes)
-    let today = Utc::now().date_naive();
-    crate::spend::prices::upsert(
-        &e.state.db,
-        crate::spend::prices::PriceRow {
-            provider: "openai".into(),
-            model_pattern: paid_model.into(),
-            match_kind: "exact".into(),
-            input_per_m: 1.0,
-            output_per_m: 1.0,
-            cache_read_per_m: None,
-            cache_write_per_m: None,
-            source: "test".into(),
-            effective_from: (today - chrono::Duration::days(1)).format("%Y-%m-%d").to_string(),
-            expires_on: (today + chrono::Duration::days(30)).format("%Y-%m-%d").to_string(),
-        },
-    )
-    .unwrap();
+    let mock = local(&e.state, scored(0.4)).await;
+    let now = Utc::now().to_rfc3339();
+    e.state
+        .db
+        .upsert_model_file(&crate::db::model_files::ModelFileRecord {
+            path: "missing/blocked.gguf".into(),
+            file_name: "blocked.gguf".into(),
+            size: 1,
+            mtime_unix: 1,
+            sha256: "00".into(),
+            gguf_version: None,
+            status: "mismatch".into(),
+            expected_sha256: None,
+            first_seen: now.clone(),
+            last_checked: now,
+            detail: "test".into(),
+        })
+        .unwrap();
+    let body = with(with(ask("gate-s1"), "provider", json!("ollama")), "model_id", json!("blocked"));
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["type"], "model_integrity");
+    assert_eq!(mock.hits(), 0);
+    assert_eq!(step_rows(&e.state), 0);
+}
 
-    let (st, v) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "micro-s1",
-            "prompt": "micro",
-            "target_score": 0.9,
-            "provider": "openai",
-            "model_id": paid_model,
-            "privacy_class": "api_ok"
-        })),
-    )
-    .await;
-    crate::providers::set_test_base_url(paid_model, None);
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    let cost = v["entry"]["cost_usd"].as_f64().unwrap();
-    assert!(cost > 0.0 && cost < 0.00005, "expected unrounded sub-0.00005 cost, got {cost}");
+#[tokio::test]
+async fn a_plain_refusal_reaches_the_owner_as_it_is() {
+    let e = env();
+    price(&e.state, "qwen", "strategist-nokey", 1.0);
+    allow_paid_setting(&e.state);
+    let body = with(ask_paid("nokey-s1", "strategist-nokey"), "provider", json!("qwen"));
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("API key not configured"), "{v}");
+    assert_eq!(v["sent"], false);
+    assert_eq!(step_rows(&e.state), 0);
+    assert_eq!(spend_rows(&e.state)[0].2.as_deref(), Some("not sent"));
+}
+
+#[tokio::test]
+async fn requests_are_typed_and_answers_do_not_repeat_them() {
+    let e = env();
+    local(&e.state, scored(0.4)).await;
+    let marker = "zzz_not_echoed";
+    for body in [
+        with(ask("typed-s1"), "budget", json!({ marker: 1 })),
+        with(ask("typed-s1"), marker, json!(1)),
+    ] {
+        let (st, v) = step(&e.app, body).await;
+        assert!(st.is_client_error(), "{v}");
+        assert_eq!(v["sent"], false, "{v}");
+        assert!(!v.to_string().contains(marker), "{v}");
+    }
+    let (st, v) = send(&e.app, "POST", STEP, ROOT, None, Some(format!("{{{marker}"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(!v.to_string().contains(marker), "{v}");
+
+    let (st, v) = call(&e.app, "GET", &format!("{LEDGER}?{marker}=1"), ROOT, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(!v.to_string().contains(marker), "{v}");
+
+    let long = "p".repeat(500);
+    let body = with(with(ask("typed-s2"), "provider", json!(long)), "model_id", json!("m"));
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().len() < 200, "{v}");
+}
+
+#[tokio::test]
+async fn a_budget_field_left_out_keeps_the_sessions_value() {
+    let e = env();
+    local(&e.state, scored(0.4)).await;
+    for budget in [json!({ "max_trials": 3 }), json!({ "max_total_tokens": 50_000 }), json!({})] {
+        let (st, v) = step(&e.app, with(ask("part-s1"), "budget", budget.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{budget}: {v}");
+    }
+    assert_eq!(
+        number(&e.state, "SELECT max_trials FROM strategist_step_sessions"),
+        3.0
+    );
+}
+
+#[tokio::test]
+async fn the_list_is_newest_first_and_the_tables_are_bounded() {
+    let e = env();
+    local(&e.state, scored(0.4)).await;
+    let mut sql = String::new();
+    for i in 0..MAX_SESSIONS {
+        sql.push_str(&format!(
+            "INSERT INTO strategist_step_sessions VALUES ('old-{i}', 12, 1000, 1.0, 3, 'api_ok', NULL, '2000', '2000-{i:05}');"
+        ));
+    }
+    // The longest unused session still has a running step.
+    sql.push_str(
+        "INSERT INTO strategist_step_trials (trial_id, session_id, strategist_model, provider, status, score_source, tokens_reserved, reason, created_at)
+         VALUES ('running', 'old-0', 'm', 'ollama', 'in_flight', 'in_flight', 1, 'running', '2000');
+         INSERT INTO strategist_step_trials (trial_id, session_id, strategist_model, provider, status, score_source, tokens_reserved, reason, created_at)
+         VALUES ('finished', 'old-1', 'm', 'ollama', 'done', 'x', 1, 'done', '2000');",
+    );
+    run_sql(&e.state, &sql);
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (st, v) = step(&e.app, ask("new-s1")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        ids.push(v["entry"]["trial_id"].clone());
+    }
+    let count = |id: &str| {
+        number(&e.state, &format!("SELECT COUNT(*) FROM strategist_step_sessions WHERE session_id = '{id}'"))
+    };
+    assert_eq!(number(&e.state, "SELECT COUNT(*) FROM strategist_step_sessions"), MAX_SESSIONS as f64);
+    assert_eq!(count("old-0"), 1.0, "a running session was dropped");
+    assert_eq!(count("old-1"), 0.0);
+    assert_eq!(number(&e.state, "SELECT COUNT(*) FROM strategist_step_trials WHERE trial_id = 'finished'"), 0.0);
+
+    let (_, v) = call(&e.app, "GET", LEDGER, ROOT, None).await;
+    assert_eq!(v["entries"][0]["trial_id"], ids[1]);
+    assert_eq!(v["entries"][1]["trial_id"], ids[0]);
+}
+
+fn insert_running(state: &AppState, trial: &str) {
+    run_sql(
+        state,
+        &format!(
+            "INSERT INTO strategist_step_trials (trial_id, session_id, strategist_model, provider, status, score_source, tokens_reserved, reason, created_at)
+             VALUES ('{trial}', 'guard-s1', 'm', 'ollama', 'in_flight', 'in_flight', 40, 'running', '2000')"
+        ),
+    );
 }
 
 #[test]
-fn stagnation_and_convergence_logic_regressions() {
+fn a_dropped_step_is_removed_if_unsent_and_kept_if_sent() {
+    let e = env();
+    insert_running(&e.state, "unsent");
+    drop(StepGuard::new(e.state.db.clone(), "unsent".into()));
+    assert_eq!(step_rows(&e.state), 0);
+
+    insert_running(&e.state, "sent");
+    let mut guard = StepGuard::new(e.state.db.clone(), "sent".into());
+    guard.sent = true;
+    guard.tokens = Some(33);
+    drop(guard);
+    let row = e
+        .state
+        .db
+        .with_conn(|c| Ok(load_ledger(c, None, Some("sent"))?))
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.status, "cancelled");
+    assert_eq!(row.decision, Some(StrategistAction::Cancelled));
+    assert_eq!(row.tokens_used, Some(33));
+    assert_eq!(row.score, None);
+}
+
+#[test]
+fn dropping_a_step_never_panics() {
+    let e = env();
+    let db = e.state.db.clone();
+    let broken = std::thread::spawn(move || {
+        let _ = db.with_conn(|_| -> anyhow::Result<()> { panic!("leave the database lock unusable") });
+    });
+    assert!(broken.join().is_err());
+    drop(StepGuard::new(e.state.db.clone(), "unsent".into()));
+    let mut guard = StepGuard::new(e.state.db.clone(), "sent".into());
+    guard.sent = true;
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_step_left_running_by_a_stopped_gateway_is_marked_at_the_next_start() {
+    let e = env();
+    insert_running(&e.state, "left-over");
+    let (_state2, app2) = open_env(e.dir.path());
+    let row = entries(&app2, "guard-s1").await.remove(0);
+    assert_eq!(row["status"], "cancelled");
+    assert_eq!(row["score_source"], "interrupted");
+}
+
+async fn stop(app: &Router, id: &str) -> (StatusCode, Value) {
+    call(app, "POST", &format!("/api/stops/{id}"), ROOT, None).await
+}
+
+#[tokio::test]
+async fn stopping_a_sent_step_keeps_what_was_reserved() {
+    const ID: &str = "0123456789abcdef0123456789abcde1";
+    let e = env();
+    let mut slow = scored(0.4);
+    slow.delay_ms = 60_000;
+    let api = paid(&e.state, "strategist-stop", 10.0, slow).await;
+    let app = e.app.clone();
+    let body = ask_paid("stop-s1", "strategist-stop").to_string();
+    let running = tokio::spawn(async move { send(&app, "POST", STEP, ROOT, Some(ID), Some(body)).await });
+    until(|| api.hits() == 1).await;
+    let (st, v) = stop(&e.app, ID).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = running.await.unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["stopped"], true);
+
+    let row = entries(&e.app, "stop-s1").await.remove(0);
+    assert_eq!(row["status"], "cancelled");
+    assert_eq!(row["score"], Value::Null);
+    assert_eq!(row["tokens_used"], Value::Null);
+    assert!(row["cost_usd"].as_f64().unwrap() > 0.0, "{row}");
+    assert_eq!(spend_rows(&e.state)[0].0, "unconfirmed");
+}
+
+#[tokio::test]
+async fn stopping_before_anything_was_sent_costs_nothing() {
+    const ID: &str = "0123456789abcdef0123456789abcde2";
+    let e = env();
+    let mut silent = scored(0.4);
+    silent.hang_show = true;
+    let mock = local(&e.state, silent).await;
+    let app = e.app.clone();
+    let body = ask("stop-s2").to_string();
+    let running = tokio::spawn(async move { send(&app, "POST", STEP, ROOT, Some(ID), Some(body)).await });
+    until(|| mock.shows.load(Ordering::SeqCst) == 1).await;
+    stop(&e.app, ID).await;
+    let (st, v) = running.await.unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(mock.hits(), 0);
+    assert_eq!(step_rows(&e.state), 0);
+    let rows = spend_rows(&e.state);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].1, rows[0].2.as_deref()), (Some(0.0), Some("not sent")));
+}
+
+#[tokio::test]
+async fn fleet_and_self_hosted_block_paid_and_a_class_is_never_loosened() {
+    let e = env();
+    let api = paid(&e.state, "strategist-priv", 1.0, scored(0.9)).await;
+    for class in ["fleet", "self_hosted"] {
+        let body = with(
+            ask_paid(&format!("priv-{class}"), "strategist-priv"),
+            "privacy_class",
+            json!(class),
+        );
+        let (st, v) = step(&e.app, body).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{class}: {v}");
+    }
+    local(&e.state, scored(0.4)).await;
+    let (st, v) = step(&e.app, with(ask("mono"), "privacy_class", json!("local_only"))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let body = with(ask_paid("mono", "strategist-priv"), "privacy_class", json!("api_ok"));
+    let (st, v) = step(&e.app, body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(api.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_sub_half_cent_cost_is_not_rounded_away() {
+    let e = env();
+    let mut small = scored(0.4);
+    small.usage = Some((10, 5));
+    paid(&e.state, "strategist-micro", 1.0, small).await;
+    let (st, v) = step(&e.app, ask_paid("micro-s1", "strategist-micro")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let cost = v["entry"]["cost_usd"].as_f64().unwrap();
+    assert!(cost > 0.0 && cost < 0.00005, "got {cost}");
+    assert_eq!(v["entry"]["cost_confirmed"], true);
+}
+
+#[test]
+fn what_is_suggested_after_a_step() {
     let budget = StrategistHardBudget {
         max_trials: 10,
         max_total_tokens: 10_000,
         max_total_cost_usd: 1.0,
         stagnation_limit: 3,
     };
-
-    // [0.2, 0.5, 0.8] then 0.7 -> only 1 non-improving trial, NOT stagnating
-    let prior = vec![
-        (0.2, "model_stated".to_string()),
-        (0.5, "model_stated".to_string()),
-        (0.8, "model_stated".to_string()),
-    ];
-    let (act, _) = decide_next(&budget, &prior, 4, 400, 0.01, 0.7, "model_stated", 0.95, false, false);
-    assert_eq!(act, StrategistAction::ContinueLocal);
-
-    // sandbox_not_verified at target_score: 0.0 NEVER converges or escalates
-    let (act_nv, _) = decide_next(&budget, &prior, 4, 400, 0.01, 0.0, "sandbox_not_verified", 0.0, true, false);
-    assert_eq!(act_nv, StrategistAction::ContinueLocal);
-
-    // sandbox_failed at target_score: 0.0 NEVER converges
-    let (act_f, _) = decide_next(&budget, &[], 1, 100, 0.01, 0.0, "sandbox_failed", 0.0, true, false);
-    assert_eq!(act_f, StrategistAction::ContinueLocal);
-
-    // sandbox_passed at target_score: 0.9 DOES converge
-    let (act_p, _) = decide_next(&budget, &[], 1, 100, 0.01, 1.0, "sandbox_passed", 0.9, true, false);
-    assert_eq!(act_p, StrategistAction::HaltConverged);
-
-    // restricted privacy suppresses EscalateFrontier -> CompactAndRetry
-    let flat = vec![
-        (0.4, "model_stated".to_string()),
-        (0.4, "model_stated".to_string()),
-        (0.4, "model_stated".to_string()),
-    ];
-    let (act_esc_blocked, _) = decide_next(&budget, &flat, 4, 400, 0.01, 0.4, "model_stated", 0.9, false, true);
-    assert_eq!(act_esc_blocked, StrategistAction::CompactAndRetry);
+    let next = |prior: &[Option<f64>], score: Option<f64>, source: &str, target: f64, tests: bool, restricted: bool| {
+        decide_next(&budget, prior, 4, 400, 0.01, score, source, target, tests, restricted).0
+    };
+    let rising = [Some(0.2), Some(0.5), Some(0.8)];
+    assert_eq!(next(&rising, Some(0.7), "model_stated", 0.95, false, false), StrategistAction::ContinueLocal);
+    assert_eq!(next(&rising, None, "sandbox_not_verified", 0.0, true, false), StrategistAction::HaltNotVerified);
+    assert_eq!(next(&[], Some(0.0), "sandbox_failed", 0.0, true, false), StrategistAction::ContinueLocal);
+    assert_eq!(next(&[], Some(1.0), "sandbox_passed", 0.9, true, false), StrategistAction::HaltConverged);
+    let flat = [Some(0.4), Some(0.4), Some(0.4)];
+    assert_eq!(next(&flat, Some(0.4), "model_stated", 0.9, false, true), StrategistAction::CompactAndRetry);
+    assert_eq!(next(&flat, Some(0.4), "model_stated", 0.9, false, false), StrategistAction::EscalateFrontier);
 }
 
 #[tokio::test]
-async fn invalid_session_id_and_provider_model_and_ledger_query_rejected_400() {
+async fn invalid_session_id_provider_and_model_are_refused() {
     let e = env();
-
-    for bad_sid in [" lead", "trail ", "has space", "zero\u{200b}width", "ctl\nchar"] {
-        let (st, v) = call(
-            &e.app,
-            "POST",
-            "/api/router/strategist/step",
-            ROOT,
-            Some(json!({
-                "session_id": bad_sid,
-                "prompt": "test",
-                "target_score": 0.9
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "sid={bad_sid:?}: {v}");
+    for bad in [" lead", "trail ", "has space", "zero\u{200b}width", "ctl\nchar"] {
+        let (st, v) = step(&e.app, ask(bad)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad:?}: {v}");
     }
-
-    for (prov, model) in [
+    for (provider, model) in [
         ("local_builtin", "builtin"),
         ("OpenAI", "gpt-4o"),
         ("unknown_prov", "m"),
         ("ollama", "   "),
         ("ollama", "bad\nmodel"),
     ] {
-        let (st, v) = call(
-            &e.app,
-            "POST",
-            "/api/router/strategist/step",
-            ROOT,
-            Some(json!({
-                "session_id": "bad-pm",
-                "prompt": "test",
-                "target_score": 0.9,
-                "provider": prov,
-                "model_id": model
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "prov={prov:?} model={model:?}: {v}");
+        let body = with(with(ask("bad-pm"), "provider", json!(provider)), "model_id", json!(model));
+        let (st, v) = step(&e.app, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{provider:?} {model:?}: {v}");
     }
-
-    // Unknown query parameter on ledger endpoint rejected 400
-    let (st_l, _) = call(
-        &e.app,
-        "GET",
-        "/api/router/strategist/ledger?extra=nope",
-        ROOT,
-        None,
-    )
-    .await;
-    assert_eq!(st_l, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
-async fn test_code_path_runs_without_converging_on_failure_or_unverified() {
+async fn a_server_address_on_a_named_provider_is_refused() {
     let e = env();
-    let (_, hits) = set_draft_mock(
-        &e.state,
-        "qwen3-8b",
-        "```python\ndef add(a, b):\n    return a - b\n```",
-        30,
-        20,
-    )
-    .await;
-
-    let (st, v) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "test-code-s1",
-            "prompt": "Write add(a, b)",
-            "target_score": 0.0,
-            "test_code": "assert add(2, 3) == 5",
-            "budget": {
-                "max_trials": 3,
-                "max_total_tokens": 2000,
-                "max_total_cost_usd": 0.50,
-                "stagnation_limit": 2
-            }
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    let src = v["entry"]["score_source"].as_str().unwrap();
-    assert!(
-        matches!(src, "sandbox_failed" | "sandbox_not_verified"),
-        "unexpected score_source: {src}"
-    );
-    assert_ne!(v["decision"], "halt_converged");
+    let mock = stand_in(scored(0.5)).await;
+    for body in [
+        json!({ "session_id": "named-provider-endpoint", "prompt": "test", "target_score": 0.9,
+                "provider": "deepseek", "model_id": "deepseek-chat", "endpoint": mock.base }),
+        json!({ "session_id": "compat-no-ep", "prompt": "test", "target_score": 0.9,
+                "provider": "openai_compat", "model_id": "custom" }),
+    ] {
+        let (st, v) = step(&e.app, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["sent"], false);
+    }
+    assert_eq!(mock.hits(), 0);
 }
 
 #[tokio::test]
-async fn guard_drop_unsent_deletes_in_flight_and_does_not_wedge_max_trials_one() {
+async fn the_draft_slot_is_held_to_the_same_address_rules() {
     let e = env();
-    let (_, hits) = set_draft_mock(&e.state, "qwen3-8b", r#"{"score":0.5}"#, 10, 10).await;
-
-    let sid = "drop-unsent-s1";
-    let tid = "trial-unsent-1";
-    e.state
-        .db
-        .with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO strategist_trials
-                    (trial_id, session_id, strategist_model, provider, status, reserved_cost_usd,
-                     score, score_source, tokens_used, cost_usd, wall_ms, decision, reason, created_at)
-                 VALUES (?1, ?2, 'qwen3-8b', 'ollama', 'in_flight', 0.0, 0.0, 'in_flight', 50, 0.0, 0, 'continue_local', 'in_flight', ?3)",
-                params![tid, sid, Utc::now().to_rfc3339()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    // Drop guard before send -> row must be deleted.
-    {
-        let _guard = TrialReservationGuard::new(e.state.db.clone(), tid.to_string(), 50);
-    }
-
-    let remaining: i64 = e
-        .state
-        .db
-        .with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM strategist_trials WHERE trial_id = ?1",
-                params![tid],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(remaining, 0);
-
-    // Session with max_trials: 1 must NOT be wedged.
-    let (st, v) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": sid,
-            "prompt": "recover after unsent drop",
-            "target_score": 0.9,
-            "budget": {
-                "max_trials": 1,
-                "max_total_tokens": 2000,
-                "max_total_cost_usd": 0.50,
-                "stagnation_limit": 2
-            }
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn guard_drop_sent_with_settled_marks_failed_and_preserves_cost_and_tokens() {
-    let e = env();
-    let insert_in_flight = |tid: &str| {
+    let mock = stand_in(scored(0.5)).await;
+    for (provider, model, endpoint) in [
+        ("deepseek", "deepseek-chat", Some(mock.base.clone())),
+        ("openai_compat", "custom-model", None),
+    ] {
+        // Written directly, past the slot API's own checks.
         e.state
             .db
             .with_conn(|conn| {
                 conn.execute(
-                    "INSERT INTO strategist_trials
-                        (trial_id, session_id, strategist_model, provider, status, reserved_cost_usd,
-                         score, score_source, tokens_used, cost_usd, wall_ms, decision, reason, created_at)
-                     VALUES (?1, 'drop-sent-s1', 'gpt-4o', 'openai', 'in_flight', 0.0, 0.0, 'in_flight', 40, 0.0, 0, 'continue_local', 'in_flight', ?2)",
-                    params![tid, Utc::now().to_rfc3339()],
+                    "INSERT OR REPLACE INTO utility_slots (slot, provider, model_id, endpoint, updated_at, updated_by)
+                     VALUES ('draft', ?1, ?2, ?3, '2000', 'owner')",
+                    params![provider, model, endpoint],
                 )?;
                 Ok(())
             })
             .unwrap();
-    };
-    let fetch = |tid: &str| -> (String, i64, f64, String) {
-        e.state
-            .db
-            .with_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT status, tokens_used, cost_usd, reason FROM strategist_trials WHERE trial_id = ?1",
-                    params![tid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )?)
-            })
-            .unwrap()
-    };
-
-    // Case 1: settled cost > reserved cost
-    insert_in_flight("t-settled-higher");
-    {
-        let mut guard = TrialReservationGuard::new(e.state.db.clone(), "t-settled-higher".into(), 40);
-        guard.set_reserved_cost_usd(0.01);
-        guard.mark_sent_conservative();
-        guard.set_settled(123, 0.04);
+        let (st, v) = step(&e.app, ask("draft-ep")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
     }
-    let (status, tokens, cost, reason) = fetch("t-settled-higher");
-    assert_eq!(status, "failed");
-    assert_eq!(tokens, 123);
-    assert!((cost - 0.04).abs() < 1e-12, "got {cost}");
-    assert_eq!(reason, "cancelled_mid_flight");
+    assert_eq!(mock.hits(), 0);
+}
 
-    // Case 2: reserved cost > settled cost -> keeps reserved_cost_usd
-    insert_in_flight("t-reserved-higher");
-    {
-        let mut guard = TrialReservationGuard::new(e.state.db.clone(), "t-reserved-higher".into(), 40);
-        guard.set_reserved_cost_usd(0.09);
-        guard.mark_sent_conservative();
-        guard.set_settled(77, 0.02);
-    }
-    let (status, tokens, cost, reason) = fetch("t-reserved-higher");
-    assert_eq!(status, "failed");
-    assert_eq!(tokens, 77);
-    assert!((cost - 0.09).abs() < 1e-12, "got {cost}");
-    assert_eq!(reason, "cancelled_mid_flight");
+const ADD: &str = "```python\ndef add(a, b):\n    return a + b\n```";
+
+fn ask_code(sid: &str) -> Value {
+    with(ask(sid), "test_code", json!("assert add(2, 3) == 5"))
 }
 
 #[tokio::test]
-async fn draft_slot_with_arbitrary_endpoint_or_missing_compat_endpoint_rejected_400() {
+async fn code_that_cannot_run_in_a_sandbox_halts_without_a_score() {
     let e = env();
-    let (mock_url, hits) = mock_openai(r#"{"score":0.5}"#, 10, 10).await;
-
-    // Directly populate draft slot bypassing slot API validation to test resolve_model defense-in-depth.
-    e.state
-        .db
-        .with_conn(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO utility_slots (slot, provider, model_id, endpoint, updated_at, updated_by)
-                 VALUES ('draft', 'deepseek', 'deepseek-chat', ?1, ?2, 'owner')",
-                params![mock_url, Utc::now().to_rfc3339()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    let (st, v) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "draft-deepseek-ep",
-            "prompt": "test",
-            "target_score": 0.9
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-    assert_eq!(v["sent"], false);
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-    // openai_compat in draft slot with missing endpoint
-    e.state
-        .db
-        .with_conn(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO utility_slots (slot, provider, model_id, endpoint, updated_at, updated_by)
-                 VALUES ('draft', 'openai_compat', 'custom-model', NULL, ?1, 'owner')",
-                params![Utc::now().to_rfc3339()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    let (st2, v2) = call(
-        &e.app,
-        "POST",
-        "/api/router/strategist/step",
-        ROOT,
-        Some(json!({
-            "session_id": "draft-compat-no-ep",
-            "prompt": "test",
-            "target_score": 0.9
-        })),
-    )
-    .await;
-    assert_eq!(st2, StatusCode::BAD_REQUEST, "{v2}");
-    assert_eq!(v2["sent"], false);
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let mock = local(&e.state, reply(ADD)).await;
+    crate::sandbox::set_tier_override_for_test(Some(crate::sandbox::fallback_tier_for_test()));
+    let answer = step(&e.app, ask_code("nosandbox-s1")).await;
+    crate::sandbox::set_tier_override_for_test(None);
+    let (st, v) = answer;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["entry"]["score"], Value::Null);
+    assert_eq!(v["entry"]["score_source"], "sandbox_not_verified");
+    assert_eq!(v["decision"], "halt_not_verified");
+    let (st, v) = step(&e.app, ask_code("nosandbox-s1")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(mock.hits(), 1);
 }
 
 #[tokio::test]
-async fn concurrent_paid_requests_cannot_exceed_usd_budget() {
+async fn code_is_checked_by_running_it_in_the_sandbox() {
+    const NAME: &str = "code_is_checked_by_running_it_in_the_sandbox";
+    if !crate::sandbox::real_sandbox_or_skip(NAME) {
+        return;
+    }
+    // A sandbox without a Python interpreter runs nothing.
+    let probe = code_verify::verify_python_code("x = 1", "assert x == 1").await;
+    if probe.verdict != Verdict::Passed {
+        assert!(
+            !(cfg!(unix) && crate::sandbox::sandbox_required_for_test()),
+            "python did not run in the sandbox: {}",
+            probe.message
+        );
+        eprintln!("SKIPPED: {NAME}: {}", probe.message);
+        return;
+    }
     let e = env();
-    let paid_model = "strategist-concurrent-usd";
-    let (mock_url, hits) =
-        mock_openai_with_delay(r#"{"score":0.4}"#, 100, 50, None, 150).await;
-    crate::providers::set_test_base_url(paid_model, Some(mock_url));
+    local(&e.state, reply(ADD)).await;
+    let (st, v) = step(&e.app, ask_code("sandbox-pass")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["entry"]["score_source"], "sandbox_passed");
+    assert_eq!(v["decision"], "halt_converged");
 
-    // Set price so each reservation (max_tokens=2048 at $10/1M output = $0.02048+ > $0.02)
-    // allows at most 1 concurrent call under max_total_cost_usd = 0.03.
-    let today = Utc::now().date_naive();
-    crate::spend::prices::upsert(
-        &e.state.db,
-        crate::spend::prices::PriceRow {
-            provider: "openai".into(),
-            model_pattern: paid_model.into(),
-            match_kind: "exact".into(),
-            input_per_m: 10.0,
-            output_per_m: 10.0,
-            cache_read_per_m: None,
-            cache_write_per_m: None,
-            source: "test".into(),
-            effective_from: (today - chrono::Duration::days(1)).format("%Y-%m-%d").to_string(),
-            expires_on: (today + chrono::Duration::days(30)).format("%Y-%m-%d").to_string(),
-        },
-    )
-    .unwrap();
-
-    let body = json!({
-        "session_id": "race-usd-s1",
-        "prompt": "concurrent paid race test",
-        "target_score": 0.9,
-        "provider": "openai",
-        "model_id": paid_model,
-        "privacy_class": "api_ok",
-        "budget": {
-            "max_trials": 5,
-            "max_total_tokens": 50_000,
-            "max_total_cost_usd": 0.03,
-            "stagnation_limit": 2
-        }
-    });
-
-    let mut handles = Vec::new();
-    for _ in 0..4 {
-        let app = e.app.clone();
-        let body = body.clone();
-        handles.push(tokio::spawn(async move {
-            call(&app, "POST", "/api/router/strategist/step", ROOT, Some(body)).await
-        }));
-    }
-
-    let mut ok_count = 0;
-    let mut refused_count = 0;
-    for h in handles {
-        let (st, v) = h.await.unwrap();
-        match st {
-            StatusCode::OK => ok_count += 1,
-            StatusCode::TOO_MANY_REQUESTS => {
-                assert_eq!(v["model_called"], false);
-                refused_count += 1;
-            }
-            StatusCode::PAYMENT_REQUIRED => {
-                assert_eq!(v["sent"], false);
-                refused_count += 1;
-            }
-            other => panic!("unexpected status {other}: {v}"),
-        }
-    }
-    crate::providers::set_test_base_url(paid_model, None);
-    assert_eq!(ok_count, 1, "expected exactly 1 paid call to succeed");
-    assert_eq!(refused_count, 3, "expected 3 concurrent calls refused before send");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    local(&e.state, reply(&ADD.replace("a + b", "a - b"))).await;
+    let (st, v) = step(&e.app, ask_code("sandbox-fail")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["entry"]["score_source"], "sandbox_failed");
+    assert_eq!(v["entry"]["score"], 0.0);
+    assert_eq!(v["decision"], "continue_local");
 }

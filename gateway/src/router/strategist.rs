@@ -1,7 +1,10 @@
-//! Small-strategist loop (issue #44): executes one real, spend-gated,
-//! privacy-enforced strategist step, records server-measured metrics and
-//! honest scores in SQLite, and applies a deterministic decision head under
-//! fail-closed, monotonic session budgets.
+//! The strategist step (issue #44): the owner asks a small model once, the
+//! answer is checked, and a suggestion for the next step comes back. Nothing
+//! is repeated or started on its own.
+//!
+//! Every step passes the privacy, paid, file-check and spend gates. What a
+//! session has used is read from the spend ledger (money) and the step rows
+//! (tokens), and a session that has halted takes no more steps.
 
 #[cfg(test)]
 mod tests;
@@ -12,12 +15,16 @@ use crate::db::UsageRecord;
 use crate::principal::OwnerOnly;
 use crate::providers::{
     destination, generate_completion, is_local_engine, is_third_party_api, replay::ReplayHistory,
-    validate_endpoint, ChatMessage, Declined, GenerationRequest, GenerationResponse,
+    scrub_upstream_error, validate_endpoint, ChatMessage, Declined, GenerationRequest,
+    GenerationResponse,
 };
 use axum::{
-    extract::{Query, State},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Query, State,
+    },
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -33,89 +40,80 @@ pub const SERVER_MAX_TOTAL_COST_USD: f64 = 1.00;
 pub const SERVER_MAX_STAGNATION: usize = 5;
 
 const MIN_TOTAL_TOKENS: usize = 256;
+/// The shortest answer a step asks for. Every provider path asks for at least
+/// this, so a session with less left is refused.
+const MIN_OUTPUT_TOKENS: usize = 512;
+const MAX_OUTPUT_TOKENS: usize = 2048;
 const MAX_SESSION_ID_CHARS: usize = 128;
 const MAX_PROMPT_CHARS: usize = 32_000;
 const MAX_MODEL_ID_LEN: usize = 200;
 const MAX_ENDPOINT_CHARS: usize = 300;
 const MAX_LEDGER_LIMIT: i64 = 500;
+/// The most sessions kept. A session holds at most `SERVER_MAX_TRIALS` step
+/// rows, so this bounds both tables.
+const MAX_SESSIONS: i64 = 200;
+/// How much of a refusal's text is passed on, in characters.
+const MAX_REFUSAL_CHARS: usize = 600;
 const EPS_USD: f64 = 1e-12;
-const FEATURE: &str = "The strategist loop";
+const SCORE_EPS: f64 = 1e-6;
+const FEATURE: &str = "The strategist step";
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/router/strategist/step", post(step_handler))
+        .route(
+            "/router/strategist/step",
+            post(step_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)),
+        )
         .route("/router/strategist/ledger", get(ledger_handler))
-}
-
-fn ensure_column(conn: &Connection, table: &str, col: &str, ddl_suffix: &str) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|r| r.ok())
-        .any(|name| name == col);
-    if !exists {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {col} {ddl_suffix}"),
-            [],
-        )?;
-    }
-    Ok(())
 }
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         r#"
-        CREATE TABLE IF NOT EXISTS strategist_sessions (
+        CREATE TABLE IF NOT EXISTS strategist_step_sessions (
             session_id TEXT PRIMARY KEY,
             max_trials INTEGER NOT NULL,
             max_total_tokens INTEGER NOT NULL,
             max_total_cost_usd REAL NOT NULL,
             stagnation_limit INTEGER NOT NULL,
-            privacy_class TEXT NOT NULL DEFAULT 'api_ok',
-            created_at TEXT NOT NULL
+            privacy_class TEXT NOT NULL,
+            halted TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS strategist_trials (
+        CREATE TABLE IF NOT EXISTS strategist_step_trials (
             trial_id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,
             strategist_model TEXT NOT NULL,
             provider TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'done',
-            reserved_cost_usd REAL NOT NULL DEFAULT 0.0,
-            score REAL NOT NULL,
+            status TEXT NOT NULL,
+            ledger_run_id TEXT,
+            score REAL,
             score_source TEXT NOT NULL,
-            tokens_used INTEGER NOT NULL,
-            cost_usd REAL NOT NULL,
-            wall_ms INTEGER NOT NULL,
-            decision TEXT NOT NULL,
+            tokens_used INTEGER,
+            tokens_reserved INTEGER NOT NULL,
+            wall_ms INTEGER,
+            decision TEXT,
             reason TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_strategist_trials_session
-            ON strategist_trials(session_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_strategist_step_trials_session
+            ON strategist_step_trials(session_id);
         "#,
     )?;
-    ensure_column(
-        conn,
-        "strategist_sessions",
-        "privacy_class",
-        "TEXT NOT NULL DEFAULT 'api_ok'",
-    )?;
-    ensure_column(
-        conn,
-        "strategist_trials",
-        "status",
-        "TEXT NOT NULL DEFAULT 'done'",
-    )?;
-    ensure_column(
-        conn,
-        "strategist_trials",
-        "reserved_cost_usd",
-        "REAL NOT NULL DEFAULT 0.0",
+    // A step still marked as running was cut off when the gateway stopped. Its
+    // reservation stays counted.
+    conn.execute(
+        "UPDATE strategist_step_trials
+         SET status = 'cancelled', score_source = 'interrupted', decision = 'cancelled',
+             reason = 'The gateway stopped while this step was running.'
+         WHERE status = 'in_flight'",
+        [],
     )?;
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct StrategistHardBudget {
     pub max_trials: usize,
     pub max_total_tokens: usize,
@@ -176,16 +174,31 @@ impl StrategistHardBudget {
             || self.max_total_cost_usd > locked.max_total_cost_usd + EPS_USD
             || self.stagnation_limit > locked.stagnation_limit
     }
+}
 
-    fn is_tighter_than(&self, locked: &Self) -> bool {
-        self.max_trials < locked.max_trials
-            || self.max_total_tokens < locked.max_total_tokens
-            || self.max_total_cost_usd + EPS_USD < locked.max_total_cost_usd
-            || self.stagnation_limit < locked.stagnation_limit
+/// A budget as a request sends it. A field left out keeps the session's value,
+/// or the server's default for a new session.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetRequest {
+    pub max_trials: Option<usize>,
+    pub max_total_tokens: Option<usize>,
+    pub max_total_cost_usd: Option<f64>,
+    pub stagnation_limit: Option<usize>,
+}
+
+impl BudgetRequest {
+    fn over(&self, base: &StrategistHardBudget) -> StrategistHardBudget {
+        StrategistHardBudget {
+            max_trials: self.max_trials.unwrap_or(base.max_trials),
+            max_total_tokens: self.max_total_tokens.unwrap_or(base.max_total_tokens),
+            max_total_cost_usd: self.max_total_cost_usd.unwrap_or(base.max_total_cost_usd),
+            stagnation_limit: self.stagnation_limit.unwrap_or(base.stagnation_limit),
+        }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StrategistAction {
     ContinueLocal,
@@ -193,6 +206,10 @@ pub enum StrategistAction {
     EscalateFrontier,
     HaltConverged,
     HaltBudgetExceeded,
+    HaltNotVerified,
+    HaltDeclined,
+    ProviderError,
+    Cancelled,
 }
 
 impl StrategistAction {
@@ -203,34 +220,65 @@ impl StrategistAction {
             StrategistAction::EscalateFrontier => "escalate_frontier",
             StrategistAction::HaltConverged => "halt_converged",
             StrategistAction::HaltBudgetExceeded => "halt_budget_exceeded",
+            StrategistAction::HaltNotVerified => "halt_not_verified",
+            StrategistAction::HaltDeclined => "halt_declined",
+            StrategistAction::ProviderError => "provider_error",
+            StrategistAction::Cancelled => "cancelled",
         }
     }
 
-    fn from_db(s: &str) -> StrategistAction {
-        match s {
-            "continue_local" => StrategistAction::ContinueLocal,
-            "compact_and_retry" => StrategistAction::CompactAndRetry,
-            "escalate_frontier" => StrategistAction::EscalateFrontier,
-            "halt_converged" => StrategistAction::HaltConverged,
-            "halt_budget_exceeded" => StrategistAction::HaltBudgetExceeded,
-            _ => StrategistAction::HaltBudgetExceeded,
-        }
+    fn from_db(s: &str) -> Option<StrategistAction> {
+        use StrategistAction::*;
+        [
+            ContinueLocal,
+            CompactAndRetry,
+            EscalateFrontier,
+            HaltConverged,
+            HaltBudgetExceeded,
+            HaltNotVerified,
+            HaltDeclined,
+            ProviderError,
+            Cancelled,
+        ]
+        .into_iter()
+        .find(|a| a.as_str() == s)
+    }
+
+    /// No further step of the session is taken after one of these.
+    fn halts(&self) -> bool {
+        matches!(
+            self,
+            StrategistAction::HaltConverged
+                | StrategistAction::HaltBudgetExceeded
+                | StrategistAction::HaltNotVerified
+                | StrategistAction::HaltDeclined
+        )
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TrialEntry {
     pub trial_id: String,
     pub session_id: String,
     pub strategist_model: String,
     pub provider: String,
     pub status: String,
-    pub score: f64,
+    /// `None`: there is no score (running, failed, declined, not readable or
+    /// not checked).
+    pub score: Option<f64>,
     pub score_source: String,
-    pub tokens_used: usize,
-    pub cost_usd: f64,
-    pub wall_ms: u64,
-    pub decision: StrategistAction,
+    /// `None`: the provider did not report it.
+    pub tokens_used: Option<usize>,
+    /// "measured" or "not_measured".
+    pub tokens_source: &'static str,
+    /// Held against the session's token limit until the use is measured.
+    pub tokens_reserved: usize,
+    /// What the spend ledger counts for this step.
+    pub cost_usd: Option<f64>,
+    /// False: `cost_usd` is what stays reserved, not a known charge.
+    pub cost_confirmed: bool,
+    pub wall_ms: Option<u64>,
+    pub decision: Option<StrategistAction>,
     pub reason: String,
     pub created_at: String,
 }
@@ -252,17 +300,25 @@ pub struct StrategistStepRequest {
     #[serde(default)]
     pub privacy_class: Option<String>,
     #[serde(default)]
-    pub budget: Option<StrategistHardBudget>,
+    pub budget: Option<BudgetRequest>,
+    /// Allows a paid model for this step, beside the owner's own setting.
+    #[serde(default)]
+    pub allow_paid: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StrategistStepOutput {
-    pub entry: Option<TrialEntry>,
+    pub entry: TrialEntry,
     pub decision: StrategistAction,
     pub reason: String,
     pub model_called: bool,
+    /// True: the session takes no more steps.
+    pub halted: bool,
     pub cumulative_trials: usize,
+    /// Counted against the session's token limit.
     pub cumulative_tokens: usize,
+    /// "measured", or "includes_reserved" when a step's use is not known.
+    pub cumulative_tokens_source: &'static str,
     pub cumulative_cost_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_hint: Option<String>,
@@ -276,142 +332,145 @@ struct LedgerQuery {
     session_id: Option<String>,
 }
 
-struct TrialReservationGuard {
+/// One running step. Dropped without `finish` (an error, Stop, a closed
+/// connection): its row is removed if nothing was sent, else kept as
+/// cancelled. The permit settles the money by the same rule.
+struct StepGuard {
     db: crate::db::Database,
     trial_id: String,
-    finalized: bool,
-    reserved_tokens: usize,
-    reserved_cost_usd: f64,
-    sent_before_return: bool,
-    settled: Option<(usize, f64)>,
+    permit: Option<crate::spend::Permit>,
+    /// Set once the permit is used up by `settle`.
+    sent: bool,
+    /// Measured token use, once known.
+    tokens: Option<usize>,
+    done: bool,
 }
 
-impl TrialReservationGuard {
-    fn new(db: crate::db::Database, trial_id: String, reserved_tokens: usize) -> Self {
+/// How a sent step ended.
+struct Ending<'a> {
+    status: &'a str,
+    score: Option<f64>,
+    score_source: &'a str,
+    tokens: Option<usize>,
+    wall_ms: u64,
+    decision: StrategistAction,
+    reason: &'a str,
+}
+
+impl StepGuard {
+    fn new(db: crate::db::Database, trial_id: String) -> Self {
         Self {
             db,
             trial_id,
-            finalized: false,
-            reserved_tokens,
-            reserved_cost_usd: 0.0,
-            sent_before_return: false,
-            settled: None,
+            permit: None,
+            sent: false,
+            tokens: None,
+            done: false,
         }
     }
 
-    fn set_reserved_cost_usd(&mut self, cost_usd: f64) {
-        self.reserved_cost_usd = cost_usd.max(0.0);
+    fn was_sent(&self) -> bool {
+        self.sent || self.permit.as_ref().is_some_and(|p| p.was_sent())
     }
 
-    fn mark_sent_conservative(&mut self) {
-        self.sent_before_return = true;
-    }
-
-    fn set_sent(&mut self, sent: bool) {
-        self.sent_before_return = sent;
-    }
-
-    fn set_settled(&mut self, tokens_used: usize, cost_usd: f64) {
-        self.settled = Some((tokens_used, cost_usd.max(0.0)));
-    }
-
-    fn delete_unsent(mut self) {
-        self.finalized = true;
-        let _ = self.db.with_conn(|conn| {
+    fn remove_unsent(&self) -> anyhow::Result<()> {
+        self.db.with_conn(|conn| {
             conn.execute(
-                "DELETE FROM strategist_trials WHERE trial_id = ?1 AND status = 'in_flight'",
+                "DELETE FROM strategist_step_trials WHERE trial_id = ?1 AND status = 'in_flight'",
                 params![self.trial_id],
             )?;
             Ok(())
-        });
+        })
     }
 
-    fn update_terminal(
-        mut self,
-        status: &str,
-        score: f64,
-        score_source: &str,
-        tokens_used: usize,
-        cost_usd: f64,
-        wall_ms: u64,
-        decision: &str,
-        reason: &str,
-    ) -> Result<(), String> {
-        self.finalized = true;
-        self.db
-            .with_conn(|conn| {
-                let tx = crate::db::begin_step(conn)?;
+    /// Nothing was sent: the step leaves no row and costs nothing.
+    fn discard(mut self) {
+        self.done = true;
+        if let Err(e) = self.remove_unsent() {
+            tracing::error!(error = %e, "a strategist step that was not sent could not be removed");
+        }
+    }
+
+    fn finish(mut self, session_id: &str, end: Ending<'_>) -> anyhow::Result<()> {
+        self.done = true;
+        self.db.with_conn(|conn| {
+            let tx = crate::db::begin_step(conn)?;
+            tx.execute(
+                "UPDATE strategist_step_trials
+                 SET status = ?1, score = ?2, score_source = ?3, tokens_used = ?4,
+                     wall_ms = ?5, decision = ?6, reason = ?7
+                 WHERE trial_id = ?8",
+                params![
+                    end.status,
+                    end.score,
+                    end.score_source,
+                    end.tokens.map(|t| t as i64),
+                    end.wall_ms as i64,
+                    end.decision.as_str(),
+                    end.reason,
+                    self.trial_id,
+                ],
+            )?;
+            if end.decision.halts() {
                 tx.execute(
-                    "UPDATE strategist_trials
-                     SET status = ?1,
-                         score = ?2,
-                         score_source = ?3,
-                         tokens_used = ?4,
-                         cost_usd = ?5,
-                         wall_ms = ?6,
-                         decision = ?7,
-                         reason = ?8
-                     WHERE trial_id = ?9",
-                    params![
-                        status,
-                        score,
-                        score_source,
-                        tokens_used as i64,
-                        cost_usd,
-                        wall_ms as i64,
-                        decision,
-                        reason,
-                        self.trial_id,
-                    ],
+                    "UPDATE strategist_step_sessions SET halted = ?1 WHERE session_id = ?2",
+                    params![end.reason, session_id],
                 )?;
-                tx.commit()?;
-                Ok(())
-            })
-            .map_err(|e| e.to_string())
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 }
 
-impl Drop for TrialReservationGuard {
+impl Drop for StepGuard {
     fn drop(&mut self) {
-        if self.finalized {
+        if self.done {
             return;
         }
-        if !self.sent_before_return {
-            let _ = self.db.with_conn(|conn| {
+        // As in `spend::Permit::drop`: a panic while the database was held
+        // leaves its lock unusable, and a panic leaving a drop during another
+        // one ends the process, so it stops here. The row stays `in_flight`,
+        // which the limits count.
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !self.was_sent() {
+                return self.remove_unsent();
+            }
+            self.db.with_conn(|conn| {
                 conn.execute(
-                    "DELETE FROM strategist_trials WHERE trial_id = ?1 AND status = 'in_flight'",
-                    params![self.trial_id],
+                    "UPDATE strategist_step_trials
+                     SET status = 'cancelled', score_source = 'cancelled', tokens_used = ?1,
+                         decision = 'cancelled',
+                         reason = 'Stopped or cut off after the call was sent. What was reserved for it stays counted.'
+                     WHERE trial_id = ?2 AND status = 'in_flight'",
+                    params![self.tokens.map(|t| t as i64), self.trial_id],
                 )?;
                 Ok(())
-            });
-        } else {
-            let (settled_tokens, settled_cost) = match self.settled {
-                Some((t, c)) => (Some(t), Some(c)),
-                None => (None, None),
-            };
-            let tokens = settled_tokens.unwrap_or(self.reserved_tokens);
-            let cost = settled_cost.unwrap_or(0.0).max(self.reserved_cost_usd);
-            let _ = self.db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE strategist_trials
-                     SET status = 'failed',
-                         score = 0.0,
-                         score_source = 'cancelled_mid_flight',
-                         tokens_used = ?1,
-                         cost_usd = ?2,
-                         decision = 'halt_budget_exceeded',
-                         reason = 'cancelled_mid_flight'
-                     WHERE trial_id = ?3 AND status = 'in_flight'",
-                    params![tokens as i64, cost, self.trial_id],
-                )?;
-                Ok(())
-            });
-        }
+            })
+        }));
+        let failed = match written {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the database lock is unusable".to_string(),
+        };
+        tracing::error!(error = %failed, "a strategist step could not be closed; it stays counted");
     }
 }
 
-fn err_resp(status: StatusCode, msg: impl Into<String>) -> axum::response::Response {
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into(), "sent": false }))).into_response()
+}
+
+fn unavailable(e: impl std::fmt::Display) -> Response {
+    err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+}
+
+/// Request text as a message shows it.
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(40) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 fn validate_session_id(session_id: &str) -> Result<(), String> {
@@ -450,55 +509,89 @@ fn validate_request(req: &StrategistStepRequest) -> Result<(), String> {
         return Err("target_score must be a finite number in 0.0..=1.0.".into());
     }
     if let Some(b) = &req.budget {
-        b.validate()?;
+        b.over(&StrategistHardBudget::default()).validate()?;
     }
     Ok(())
 }
 
-fn validate_db_usize(val: i64, field: &str, max: usize) -> Result<usize, (StatusCode, String)> {
-    if val < 0 || (val as usize) > max {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("Invalid stored session {field} value."),
-        ));
-    }
-    Ok(val as usize)
-}
-
-fn validate_db_cost(val: f64, field: &str) -> Result<f64, (StatusCode, String)> {
-    if !val.is_finite() || val < 0.0 {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("Invalid stored {field} value."),
-        ));
-    }
-    Ok(val)
-}
-
-/// Reads existing locked privacy class for a strategist session without mutating DB.
 fn read_session_privacy(conn: &Connection, session_id: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
-        "SELECT privacy_class FROM strategist_sessions WHERE session_id = ?1",
+        "SELECT privacy_class FROM strategist_step_sessions WHERE session_id = ?1",
         params![session_id],
         |r| r.get::<_, String>(0),
     )
     .optional()
 }
 
-/// Loads or creates the locked budget and privacy_class for `session_id` inside
-/// the caller's `BEGIN IMMEDIATE` transaction. Subsequent requests may only
-/// tighten the locked budget or privacy_class; any attempt to raise a budget
-/// field fails closed with 400 Bad Request.
+/// The privacy classes of a step as they are now.
+#[derive(Debug, Clone, Copy)]
+struct Classes {
+    /// From the request, the chat of this id and the strategist session. This
+    /// one is kept with the session.
+    own: &'static str,
+    /// `own`, or Local Only while the gateway-wide lock is on. The lock is not
+    /// kept: turning it off again frees the session.
+    in_force: &'static str,
+}
+
+fn classes_now(state: &AppState, session_id: &str, requested: &str) -> anyhow::Result<Classes> {
+    let mut own = crate::privacy::normalize(requested);
+    if let Some(chat) = state.db.get_session(session_id)? {
+        own = crate::privacy::stricter(own, &chat.privacy_class);
+    }
+    if let Some(kept) = state
+        .db
+        .with_conn(|conn| Ok(read_session_privacy(conn, session_id)?))?
+    {
+        own = crate::privacy::stricter(own, &kept);
+    }
+    let in_force = if crate::privacy::local_only_locked(&state.db) {
+        crate::privacy::LOCAL_ONLY
+    } else {
+        own
+    };
+    Ok(Classes { own, in_force })
+}
+
+/// Why `class` may not send to `provider` at `endpoint`, or `None`.
+fn privacy_refusal(class: &str, provider: &str, endpoint: Option<&str>) -> Option<String> {
+    let local_only = class == crate::privacy::LOCAL_ONLY;
+    if local_only && is_third_party_api(provider) {
+        return Some(format!(
+            "Local Only mode blocks third-party API provider '{}'.",
+            provider
+        ));
+    }
+    if let Some(ep) = endpoint {
+        if let Err(e) = validate_endpoint(provider, ep, local_only) {
+            return Some(e.to_string());
+        }
+    }
+    if class != crate::privacy::API_OK && destination(provider, endpoint).is_paid() {
+        return Some(format!(
+            "Privacy class '{}' blocks paid provider '{}'.",
+            class, provider
+        ));
+    }
+    None
+}
+
+/// Loads or creates the locked budget and privacy class for `session_id` inside
+/// the caller's transaction. Later requests may only tighten them; raising a
+/// budget field is refused. Returns the budget and why the session halted.
 fn lock_or_check_session(
     conn: &Connection,
     session_id: &str,
-    requested: Option<&StrategistHardBudget>,
-    effective_privacy: &str,
-) -> Result<(StrategistHardBudget, &'static str), (StatusCode, String)> {
-    let existing: Option<(StrategistHardBudget, String)> = conn
+    requested: Option<&BudgetRequest>,
+    own_class: &str,
+) -> Result<(StrategistHardBudget, Option<String>), (StatusCode, String)> {
+    fn db(e: rusqlite::Error) -> (StatusCode, String) {
+        (StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+    }
+    let existing = conn
         .query_row(
-            "SELECT max_trials, max_total_tokens, max_total_cost_usd, stagnation_limit, privacy_class
-             FROM strategist_sessions WHERE session_id = ?1",
+            "SELECT max_trials, max_total_tokens, max_total_cost_usd, stagnation_limit, privacy_class, halted
+             FROM strategist_step_sessions WHERE session_id = ?1",
             params![session_id],
             |r| {
                 Ok((
@@ -509,132 +602,188 @@ fn lock_or_check_session(
                         stagnation_limit: r.get::<_, i64>(3)? as usize,
                     },
                     r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-
-    match existing {
-        None => {
-            let eff = requested.cloned().unwrap_or_default();
-            eff.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-            let priv_canon = crate::privacy::normalize(effective_privacy);
-            conn.execute(
-                "INSERT INTO strategist_sessions
-                    (session_id, max_trials, max_total_tokens, max_total_cost_usd, stagnation_limit, privacy_class, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    session_id,
-                    eff.max_trials as i64,
-                    eff.max_total_tokens as i64,
-                    eff.max_total_cost_usd,
-                    eff.stagnation_limit as i64,
-                    priv_canon,
-                    Utc::now().to_rfc3339(),
-                ],
-            )
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-            Ok((eff, priv_canon))
-        }
-        Some((mut locked, locked_privacy)) => {
-            // Re-validate DB row fail-closed.
+        .map_err(db)?;
+    let now = Utc::now().to_rfc3339();
+    let base = match &existing {
+        None => StrategistHardBudget::default(),
+        Some((locked, ..)) => {
             locked.validate().map_err(|_| {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Stored session budget is corrupted.".to_string(),
                 )
             })?;
-            let new_privacy = crate::privacy::stricter(&locked_privacy, effective_privacy);
-            let mut changed = new_privacy != crate::privacy::normalize(&locked_privacy);
-
-            if let Some(req_b) = requested {
-                req_b.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                if req_b.exceeds(&locked) {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Cannot raise a locked session budget; only tightening is allowed.".into(),
-                    ));
-                }
-                if req_b.is_tighter_than(&locked) {
-                    locked = req_b.clone();
-                    changed = true;
-                }
+            locked.clone()
+        }
+    };
+    let budget = requested.map_or_else(|| base.clone(), |r| r.over(&base));
+    budget.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    match existing {
+        None => {
+            conn.execute(
+                "INSERT INTO strategist_step_sessions
+                    (session_id, max_trials, max_total_tokens, max_total_cost_usd, stagnation_limit, privacy_class, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    session_id,
+                    budget.max_trials as i64,
+                    budget.max_total_tokens as i64,
+                    budget.max_total_cost_usd,
+                    budget.stagnation_limit as i64,
+                    own_class,
+                    now,
+                ],
+            )
+            .map_err(db)?;
+            Ok((budget, None))
+        }
+        Some((locked, kept_class, halted)) => {
+            if budget.exceeds(&locked) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Cannot raise a locked session budget; only tightening is allowed.".into(),
+                ));
             }
-            if changed {
-                conn.execute(
-                    "UPDATE strategist_sessions
-                     SET max_trials = ?1, max_total_tokens = ?2, max_total_cost_usd = ?3,
-                         stagnation_limit = ?4, privacy_class = ?5
-                     WHERE session_id = ?6",
-                    params![
-                        locked.max_trials as i64,
-                        locked.max_total_tokens as i64,
-                        locked.max_total_cost_usd,
-                        locked.stagnation_limit as i64,
-                        new_privacy,
-                        session_id,
-                    ],
-                )
-                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-            }
-            Ok((locked, new_privacy))
+            conn.execute(
+                "UPDATE strategist_step_sessions
+                 SET max_trials = ?1, max_total_tokens = ?2, max_total_cost_usd = ?3,
+                     stagnation_limit = ?4, privacy_class = ?5, updated_at = ?6
+                 WHERE session_id = ?7",
+                params![
+                    budget.max_trials as i64,
+                    budget.max_total_tokens as i64,
+                    budget.max_total_cost_usd,
+                    budget.stagnation_limit as i64,
+                    crate::privacy::stricter(&kept_class, own_class),
+                    now,
+                    session_id,
+                ],
+            )
+            .map_err(db)?;
+            Ok((budget, halted))
         }
     }
 }
 
-fn load_session_totals(
-    conn: &Connection,
-    session_id: &str,
-) -> Result<(usize, usize, f64, Vec<(f64, String)>), (StatusCode, String)> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT status, tokens_used, cost_usd, reserved_cost_usd, score, score_source
-             FROM strategist_trials
-             WHERE session_id = ?1
-             ORDER BY rowid ASC",
-        )
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+/// Drop the longest unused sessions above `MAX_SESSIONS`. One with a running
+/// step, and `current`, are kept.
+fn prune_sessions(conn: &Connection, current: &str) -> rusqlite::Result<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM strategist_step_sessions", [], |r| r.get(0))?;
+    if count <= MAX_SESSIONS {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM strategist_step_sessions WHERE session_id IN (
+             SELECT s.session_id FROM strategist_step_sessions s
+             WHERE s.session_id != ?1 AND NOT EXISTS (
+                 SELECT 1 FROM strategist_step_trials t
+                 WHERE t.session_id = s.session_id AND t.status = 'in_flight')
+             ORDER BY s.updated_at, s.rowid LIMIT ?2)",
+        params![current, count - MAX_SESSIONS],
+    )?;
+    conn.execute(
+        "DELETE FROM strategist_step_trials
+         WHERE session_id NOT IN (SELECT session_id FROM strategist_step_sessions)",
+        [],
+    )?;
+    Ok(())
+}
 
-    let rows = stmt
-        .query_map(params![session_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, f64>(2)?,
-                r.get::<_, f64>(3)?,
-                r.get::<_, f64>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+/// What the spend ledger counts for a row: a settled call's cost, else what is
+/// reserved for it (never less than a cost that was recorded).
+const COUNTED_SQL: &str = "CASE WHEN l.status = 'settled' THEN COALESCE(l.actual_usd, l.reserved_usd) ELSE MAX(l.reserved_usd, COALESCE(l.actual_usd, 0.0)) END";
 
-    let mut trials = 0usize;
-    let mut tokens = 0usize;
-    let mut cost = 0.0_f64;
-    let mut scores = Vec::new();
-    for row in rows {
-        let (status, t, c, res_c, s, src) =
-            row.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-        let t_usize = validate_db_usize(t, "tokens_used", usize::MAX)?;
-        let c_ok = validate_db_cost(c, "cost_usd")?;
-        let res_ok = validate_db_cost(res_c, "reserved_cost_usd")?;
-        trials = trials.saturating_add(1);
-        tokens = tokens.saturating_add(t_usize);
-        if status == "in_flight" {
-            cost += c_ok.max(res_ok);
+/// The session's money, from the spend ledger.
+fn session_spent(conn: &Connection, session_id: &str) -> anyhow::Result<f64> {
+    let spent: f64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM({COUNTED_SQL}), 0.0) FROM strategist_step_trials t
+             JOIN spend_ledger l ON l.run_id = t.ledger_run_id WHERE t.session_id = ?1"
+        ),
+        params![session_id],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(spent.is_finite() && spent >= 0.0, "The spending ledger holds an unusable amount.");
+    Ok(spent)
+}
+
+#[derive(Debug, Default)]
+struct Used {
+    trials: usize,
+    /// Measured where known, else what was reserved.
+    tokens: usize,
+    unmeasured: usize,
+    running: bool,
+    cost_usd: f64,
+    /// Scores of the steps that were answered, oldest first.
+    scores: Vec<Option<f64>>,
+}
+
+impl Used {
+    fn tokens_source(&self) -> &'static str {
+        if self.unmeasured == 0 {
+            "measured"
         } else {
-            cost += c_ok;
-        }
-        if status == "done" {
-            scores.push((s, src));
+            "includes_reserved"
         }
     }
-    Ok((trials, tokens, cost, scores))
 }
 
-fn load_ledger(conn: &Connection, session_id: Option<&str>) -> rusqlite::Result<Vec<TrialEntry>> {
-    let map_row = |r: &rusqlite::Row<'_>| {
+fn session_used(conn: &Connection, session_id: &str) -> anyhow::Result<Used> {
+    let mut used = Used::default();
+    let mut stmt = conn.prepare(
+        "SELECT status, tokens_used, tokens_reserved, score FROM strategist_step_trials
+         WHERE session_id = ?1 ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map(params![session_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<f64>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (status, measured, reserved, score) = row?;
+        let tokens = measured.unwrap_or(reserved);
+        anyhow::ensure!(tokens >= 0, "A stored token count is unusable.");
+        used.trials += 1;
+        used.tokens = used.tokens.saturating_add(tokens as usize);
+        if measured.is_none() {
+            used.unmeasured += 1;
+        }
+        match status.as_str() {
+            "in_flight" => used.running = true,
+            "done" => used.scores.push(score),
+            _ => {}
+        }
+    }
+    used.cost_usd = session_spent(conn, session_id)?;
+    Ok(used)
+}
+
+/// Newest first. `only` narrows to one session, `one` to one step.
+fn load_ledger(
+    conn: &Connection,
+    only: Option<&str>,
+    one: Option<&str>,
+) -> rusqlite::Result<Vec<TrialEntry>> {
+    let sql = format!(
+        "SELECT t.trial_id, t.session_id, t.strategist_model, t.provider, t.status, t.score,
+                t.score_source, t.tokens_used, t.tokens_reserved, t.wall_ms, t.decision,
+                t.reason, t.created_at, {COUNTED_SQL}, l.status
+         FROM strategist_step_trials t LEFT JOIN spend_ledger l ON l.run_id = t.ledger_run_id
+         WHERE (?1 IS NULL OR t.session_id = ?1) AND (?2 IS NULL OR t.trial_id = ?2)
+         ORDER BY t.rowid DESC LIMIT ?3"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![only, one, MAX_LEDGER_LIMIT], |r| {
+        let tokens_used = r.get::<_, Option<i64>>(7)?.map(|t| t.max(0) as usize);
         Ok(TrialEntry {
             trial_id: r.get(0)?,
             session_id: r.get(1)?,
@@ -643,39 +792,20 @@ fn load_ledger(conn: &Connection, session_id: Option<&str>) -> rusqlite::Result<
             status: r.get(4)?,
             score: r.get(5)?,
             score_source: r.get(6)?,
-            tokens_used: r.get::<_, i64>(7)?.max(0) as usize,
-            cost_usd: r.get(8)?,
-            wall_ms: r.get::<_, i64>(9)?.max(0) as u64,
-            decision: StrategistAction::from_db(&r.get::<_, String>(10)?),
+            tokens_used,
+            tokens_source: if tokens_used.is_some() { "measured" } else { "not_measured" },
+            tokens_reserved: r.get::<_, i64>(8)?.max(0) as usize,
+            wall_ms: r.get::<_, Option<i64>>(9)?.map(|w| w.max(0) as u64),
+            decision: r
+                .get::<_, Option<String>>(10)?
+                .and_then(|d| StrategistAction::from_db(&d)),
             reason: r.get(11)?,
             created_at: r.get(12)?,
+            cost_usd: r.get(13)?,
+            cost_confirmed: r.get::<_, Option<String>>(14)?.as_deref() == Some("settled"),
         })
-    };
-    match session_id {
-        Some(sid) => {
-            let mut stmt = conn.prepare(
-                "SELECT trial_id, session_id, strategist_model, provider, status, score, score_source,
-                        tokens_used, cost_usd, wall_ms, decision, reason, created_at
-                 FROM strategist_trials
-                 WHERE session_id = ?1
-                 ORDER BY rowid ASC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![sid, MAX_LEDGER_LIMIT], map_row)?;
-            rows.collect()
-        }
-        None => {
-            let mut stmt = conn.prepare(
-                "SELECT trial_id, session_id, strategist_model, provider, status, score, score_source,
-                        tokens_used, cost_usd, wall_ms, decision, reason, created_at
-                 FROM strategist_trials
-                 ORDER BY rowid ASC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![MAX_LEDGER_LIMIT], map_row)?;
-            rows.collect()
-        }
-    }
+    })?;
+    rows.collect()
 }
 
 fn strip_fence(s: &str) -> &str {
@@ -703,147 +833,124 @@ fn extract_code_block(text: &str) -> String {
     text.to_string()
 }
 
+/// A score and what it rests on, with the model's hint and plan.
+type Scored = (Option<f64>, &'static str, Option<String>, Option<String>);
+
+const UNPARSEABLE: Scored = (None, "unparseable_reply", None, None);
+
 /// Strictly parses a model-stated JSON reply:
 /// `{"score": <0.0..=1.0>, "action_hint": "...", "plan": "..."}`
-/// Rejects extra unknown fields, duplicate keys, non-object JSON, or
-/// missing/non-finite/out-of-range scores fail-closed as `(0.0, "unparseable_reply")`.
-fn parse_model_reply(reply: &str) -> (f64, &'static str, Option<String>, Option<String>) {
+/// Extra or duplicate keys, a reply that is not an object, or a missing or
+/// out-of-range score give no score.
+fn parse_model_reply(reply: &str) -> Scored {
     let Ok(val) = crate::tools::json::parse_strict(strip_fence(reply)) else {
-        return (0.0, "unparseable_reply", None, None);
+        return UNPARSEABLE;
     };
     let Some(obj) = val.as_object() else {
-        return (0.0, "unparseable_reply", None, None);
+        return UNPARSEABLE;
     };
     if obj
         .keys()
         .any(|k| !matches!(k.as_str(), "score" | "action_hint" | "plan"))
     {
-        return (0.0, "unparseable_reply", None, None);
+        return UNPARSEABLE;
     }
     let Some(score) = obj
         .get("score")
         .and_then(|v| v.as_f64())
         .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
     else {
-        return (0.0, "unparseable_reply", None, None);
+        return UNPARSEABLE;
     };
-    let action_hint = match obj.get("action_hint") {
-        None => None,
-        Some(v) => match v.as_str() {
-            Some(s) => Some(s.to_string()),
-            None => return (0.0, "unparseable_reply", None, None),
-        },
+    let text = |key: &str| match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or(()),
     };
-    let plan = match obj.get("plan") {
-        None => None,
-        Some(v) => match v.as_str() {
-            Some(s) => Some(s.to_string()),
-            None => return (0.0, "unparseable_reply", None, None),
-        },
-    };
-    (score, "model_stated", action_hint, plan)
+    match (text("action_hint"), text("plan")) {
+        (Ok(hint), Ok(plan)) => (Some(score), "model_stated", hint, plan),
+        _ => UNPARSEABLE,
+    }
 }
 
+/// What to suggest after an answered step. `used` counts this step.
 #[allow(clippy::too_many_arguments)]
 fn decide_next(
     eff: &StrategistHardBudget,
-    prior_scores: &[(f64, String)],
-    cumulative_trials: usize,
-    cumulative_tokens: usize,
-    cumulative_cost_usd: f64,
-    score: f64,
+    prior_scores: &[Option<f64>],
+    used_trials: usize,
+    used_tokens: usize,
+    used_cost_usd: f64,
+    score: Option<f64>,
     score_source: &str,
     target_score: f64,
     has_tests: bool,
     restrict_egress: bool,
 ) -> (StrategistAction, String) {
-    // Walk forward tracking running best; count only trailing consecutive
-    // non-improving verified/model-stated trials since the last strict improvement.
-    let mut running_best: Option<f64> = None;
-    let mut non_improving = 0usize;
-    for &(s, ref src) in prior_scores {
-        if src == "sandbox_not_verified" {
-            continue;
-        }
-        match running_best {
-            None => {
-                running_best = Some(s);
-                non_improving = 0;
-            }
-            Some(best) if s > best + 1e-6 => {
-                running_best = Some(s);
-                non_improving = 0;
-            }
-            Some(_) => {
-                non_improving += 1;
-            }
-        }
-    }
-    if score_source != "sandbox_not_verified" {
-        match running_best {
-            None => {
-                non_improving = 0;
-            }
-            Some(best) if score > best + 1e-6 => {
-                non_improving = 0;
-            }
-            Some(_) => {
-                non_improving += 1;
-            }
-        }
-    }
-
     let can_converge = if has_tests {
         score_source == "sandbox_passed"
     } else {
         score_source == "model_stated"
     };
+    // Steps since the score last rose. A step without a score is not progress.
+    let mut best: Option<f64> = None;
+    let mut non_improving = 0usize;
+    for s in prior_scores.iter().copied().chain([score]) {
+        match s {
+            Some(s) if best.map_or(true, |b| s > b + SCORE_EPS) => {
+                best = Some(s);
+                non_improving = 0;
+            }
+            _ => non_improving += 1,
+        }
+    }
 
-    if cumulative_cost_usd >= eff.max_total_cost_usd - EPS_USD {
+    if score_source == "sandbox_not_verified" {
         (
-            StrategistAction::HaltBudgetExceeded,
-            format!(
-                "Hard USD budget (${:.2}) reached (spent ${:.6}).",
-                eff.max_total_cost_usd, cumulative_cost_usd
-            ),
+            StrategistAction::HaltNotVerified,
+            "The code could not be run in a sandbox, so it was not checked. This session stops here.".into(),
         )
-    } else if cumulative_tokens >= eff.max_total_tokens {
-        (
-            StrategistAction::HaltBudgetExceeded,
-            format!(
-                "Hard token budget ({}) reached (used {}).",
-                eff.max_total_tokens, cumulative_tokens
-            ),
-        )
-    } else if cumulative_trials >= eff.max_trials {
-        (
-            StrategistAction::HaltBudgetExceeded,
-            format!("Hard trial budget ({}) reached.", eff.max_trials),
-        )
-    } else if score_source == "sandbox_not_verified" {
-        (
-            StrategistAction::ContinueLocal,
-            "Sandbox verification could not run (sandbox_not_verified); not counting as converged or stagnant.".into(),
-        )
-    } else if can_converge && score >= target_score {
+    } else if can_converge && score.is_some_and(|s| s >= target_score) {
         (
             StrategistAction::HaltConverged,
             format!(
                 "Target score {:.2} reached (score {:.2}, source {}).",
-                target_score, score, score_source
+                target_score,
+                score.unwrap_or_default(),
+                score_source
             ),
+        )
+    } else if used_cost_usd > 0.0 && used_cost_usd >= eff.max_total_cost_usd - EPS_USD {
+        (
+            StrategistAction::HaltBudgetExceeded,
+            format!(
+                "USD limit (${:.2}) reached (${:.6} used or reserved).",
+                eff.max_total_cost_usd, used_cost_usd
+            ),
+        )
+    } else if used_tokens >= eff.max_total_tokens {
+        (
+            StrategistAction::HaltBudgetExceeded,
+            format!(
+                "Token limit ({}) reached ({} used or reserved).",
+                eff.max_total_tokens, used_tokens
+            ),
+        )
+    } else if used_trials >= eff.max_trials {
+        (
+            StrategistAction::HaltBudgetExceeded,
+            format!("Step limit ({}) reached.", eff.max_trials),
         )
     } else if non_improving >= eff.stagnation_limit {
         if restrict_egress {
             (
                 StrategistAction::CompactAndRetry,
-                "Stagnation detected under restricted privacy mode: compacting context and retrying locally (frontier escalation blocked).".into(),
+                "The score has stopped rising. Suggestion: shorten the context and try again with a local model (a paid model is blocked by the privacy setting).".into(),
             )
         } else {
             (
                 StrategistAction::EscalateFrontier,
                 format!(
-                    "Stagnation across {} trials; escalating single step to frontier verifier.",
+                    "The score has not risen for {} steps. Suggestion: ask a stronger model to check once.",
                     non_improving
                 ),
             )
@@ -851,7 +958,7 @@ fn decide_next(
     } else {
         (
             StrategistAction::ContinueLocal,
-            "Within hard budgets and making progress; continue local strategist.".into(),
+            "Within the limits. Suggestion: take another step with the local model.".into(),
         )
     }
 }
@@ -879,11 +986,18 @@ fn usage_row(resp: &GenerationResponse) -> UsageRecord {
     }
 }
 
+/// The provider's own token counts, or nothing.
+fn measured_tokens(metrics: &crate::providers::GenerationMetrics) -> Option<usize> {
+    metrics.usage_reported.then(|| {
+        (metrics.input_tokens.max(0) as usize).saturating_add(metrics.output_tokens.max(0) as usize)
+    })
+}
+
 fn validate_provider_model_endpoint(
     raw_provider: &str,
     raw_model_id: &str,
     raw_endpoint: Option<&str>,
-) -> Result<(String, String, Option<String>), axum::response::Response> {
+) -> Result<(String, String, Option<String>), Response> {
     let provider = raw_provider.trim().to_string();
     let model_id = raw_model_id.trim().to_string();
     let endpoint = raw_endpoint
@@ -896,7 +1010,7 @@ fn validate_provider_model_endpoint(
             StatusCode::BAD_REQUEST,
             format!(
                 "Unsupported provider '{}'. Use a local engine or a supported third-party API provider.",
-                provider
+                cut(&provider)
             ),
         ));
     }
@@ -941,7 +1055,7 @@ fn validate_provider_model_endpoint(
 fn resolve_model(
     state: &AppState,
     req: &StrategistStepRequest,
-) -> Result<(String, String, Option<String>), axum::response::Response> {
+) -> Result<(String, String, Option<String>), Response> {
     let raw_ep = req
         .endpoint
         .as_deref()
@@ -965,7 +1079,7 @@ fn resolve_model(
                     StatusCode::CONFLICT,
                     "No draft model is set. Pick one in Settings > Utility models, or send provider and model_id. No paid model is chosen for you.",
                 )),
-                Err(e) => Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
+                Err(e) => Err(unavailable(e)),
             }
         }
         _ => Err(err_resp(
@@ -975,92 +1089,94 @@ fn resolve_model(
     }
 }
 
+/// Test seam: run something between the reservation and the last check before
+/// sending, for one session id.
+#[cfg(test)]
+type Hook = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+static BEFORE_SEND: std::sync::Mutex<Vec<(String, Hook)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+fn before_send(session_id: &str) {
+    let hook = {
+        let mut hooks = BEFORE_SEND.lock().unwrap_or_else(|e| e.into_inner());
+        hooks
+            .iter()
+            .position(|(id, _)| id == session_id)
+            .map(|i| hooks.remove(i).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn halt_refusal(used: &Used, reason: String) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "entry": null,
+            "decision": StrategistAction::HaltBudgetExceeded,
+            "reason": reason,
+            "error": reason,
+            "model_called": false,
+            "sent": false,
+            "cumulative_trials": used.trials,
+            "cumulative_tokens": used.tokens,
+            "cumulative_cost_usd": used.cost_usd,
+        })),
+    )
+        .into_response()
+}
+
 async fn step_handler(
     OwnerOnly(owner): OwnerOnly,
     State(state): State<AppState>,
-    Json(req): Json<StrategistStepRequest>,
-) -> impl IntoResponse {
-    // 1. Read-only request validation (never creates/tightens a session row on 400).
+    body: Result<Json<StrategistStepRequest>, JsonRejection>,
+) -> Response {
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(e) => {
+            return err_resp(
+                e.status(),
+                "The request is not a strategist step: send JSON with session_id, prompt and target_score, and no unknown fields.",
+            )
+        }
+    };
     if let Err(msg) = validate_request(&req) {
         return err_resp(StatusCode::BAD_REQUEST, msg);
     }
-
-    // 2. Resolve and validate model/provider/endpoint (read-only, 400/409).
     let (provider, model_id, endpoint) = match resolve_model(&state, &req) {
         Ok(x) => x,
         Err(resp) => return resp,
     };
 
-    // 3. Read-only privacy folding: request class + persisted strategist session +
-    //    chat session (if present) + gateway-wide Local Only lock.
-    let prior_privacy =
-        match state.db.with_conn(|conn| Ok(read_session_privacy(conn, &req.session_id)?)) {
-            Ok(p) => p,
-            Err(e) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
-        };
-    let chat_privacy = match state.db.get_session(&req.session_id) {
-        Ok(s) => s.map(|r| r.privacy_class),
-        Err(e) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    let requested_class = req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK);
+    let classes = match classes_now(&state, &req.session_id, requested_class) {
+        Ok(c) => c,
+        Err(e) => return unavailable(e),
     };
-    let req_privacy = req
-        .privacy_class
-        .as_deref()
-        .map(crate::privacy::normalize)
-        .unwrap_or(crate::privacy::API_OK);
-    let mut folded_privacy = req_privacy;
-    if let Some(p) = prior_privacy.as_deref() {
-        folded_privacy = crate::privacy::stricter(folded_privacy, p);
-    }
-    if let Some(p) = chat_privacy.as_deref() {
-        folded_privacy = crate::privacy::stricter(folded_privacy, p);
-    }
-    let effective_privacy = crate::privacy::effective(&state.db, &[folded_privacy]);
-    let local_only = effective_privacy == crate::privacy::LOCAL_ONLY;
-    let restrict_egress = effective_privacy != crate::privacy::API_OK;
-
-    if local_only && is_third_party_api(&provider) {
-        return err_resp(
-            StatusCode::CONFLICT,
-            format!(
-                "Local Only mode blocks third-party API provider '{}'.",
-                provider
-            ),
-        );
-    }
-    let endpoint = if local_only {
-        if let Some(ep) = endpoint.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Err(e) = validate_endpoint(&provider, ep, true) {
-                return err_resp(StatusCode::CONFLICT, e.to_string());
-            }
-            Some(ep.to_string())
-        } else {
+    let local_only = classes.in_force == crate::privacy::LOCAL_ONLY;
+    let endpoint = match endpoint {
+        None if local_only && !is_third_party_api(&provider) => {
             match crate::spend::slots::local_only_target_for(FEATURE, &provider, None) {
                 Ok(ep) => Some(ep),
                 Err(msg) => return err_resp(StatusCode::CONFLICT, msg),
             }
         }
-    } else if let Some(ep) = endpoint.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Err(e) = validate_endpoint(&provider, ep, false) {
-            return err_resp(StatusCode::BAD_REQUEST, e.to_string());
-        }
-        Some(ep.to_string())
-    } else {
-        None
+        other => other,
     };
-
-    if restrict_egress && destination(&provider, endpoint.as_deref()).is_paid() {
+    if let Some(why) = privacy_refusal(classes.in_force, &provider, endpoint.as_deref()) {
+        return err_resp(StatusCode::CONFLICT, why);
+    }
+    if destination(&provider, endpoint.as_deref()).is_paid()
+        && !(req.allow_paid && crate::model_picker::allow_paid(&state))
+    {
         return err_resp(
             StatusCode::CONFLICT,
-            format!(
-                "Privacy class '{}' blocks paid provider '{}'.",
-                effective_privacy, provider
-            ),
+            "This is a paid model. A step uses it only when the request sends allow_paid and paid models are allowed in Settings. Nothing was sent.",
         );
     }
-
-    // 4. Model integrity gate (read-only/audit, before creating/tightening session row).
     if let Err(reason) =
-        crate::model_integrity::gate_chat_request(&state.db, "strategist_step", &[&model_id])
+        crate::model_integrity::gate_chat_request(&state.db, &req.session_id, &[&model_id])
     {
         return (
             StatusCode::CONFLICT,
@@ -1069,323 +1185,222 @@ async fn step_handler(
             .into_response();
     }
 
-    // 5. Build prompt & generation request and compute input token bound.
-    let has_tests = req
-        .test_code
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty());
-    let messages = if has_tests {
-        vec![ChatMessage {
-            role: "user".to_string(),
-            content: req.prompt.clone(),
-        }]
-    } else {
-        vec![
+    let test_code = req.test_code.as_deref().filter(|t| !t.trim().is_empty());
+    let mut messages = vec![ChatMessage {
+        role: "user".to_string(),
+        content: req.prompt.clone(),
+    }];
+    if test_code.is_none() {
+        messages.insert(
+            0,
             ChatMessage {
                 role: "system".to_string(),
                 content: "Reply with one JSON object and nothing else: {\"score\": <0.0..=1.0>, \"action_hint\": \"...\", \"plan\": \"...\"}. No other keys.".to_string(),
             },
-            ChatMessage {
-                role: "user".to_string(),
-                content: req.prompt.clone(),
-            },
-        ]
-    };
-
+        );
+    }
     let mut gen_req = GenerationRequest {
         provider: provider.clone(),
         model_id: model_id.clone(),
         endpoint,
-        privacy_class: effective_privacy.clone(),
+        privacy_class: classes.in_force.to_string(),
         explanation_level: "Technical".to_string(),
         messages,
         temperature: 0.2,
-        max_tokens: 2048,
+        max_tokens: MAX_OUTPUT_TOKENS as u32,
         context_limit: 32_000,
     };
+    let input_bound =
+        crate::providers::input_token_bound(&gen_req, &ReplayHistory::default()).max(0) as usize;
+    let limits = match crate::spend::RunLimits::from_env() {
+        Ok(l) => l,
+        Err(e) => return (e.status(), Json(e.to_json())).into_response(),
+    };
 
-    let input_bound = crate::providers::input_token_bound(&gen_req, &ReplayHistory::default())
-        .max(0) as usize;
-
-    // 6. Atomic BEGIN IMMEDIATE reservation: lock/tighten budget & privacy_class,
-    //    re-check provider/endpoint against locked_privacy, sum ALL rows
-    //    (including in_flight), pre-check limits + input token bound,
-    //    and pre-insert the 'in_flight' trial row BEFORE calling any model.
+    // One transaction: lock the session's limits, add up what it has used, and
+    // insert this step as running. One step of a session runs at a time, so
+    // what is read here cannot be used twice.
     let trial_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().to_rfc3339();
-    let reserve_res = state.db.with_conn(|conn| {
+    let started = state.db.with_conn(|conn| {
         let tx = crate::db::begin_step(conn)?;
-        let (eff, locked_privacy) = match lock_or_check_session(
+        let (mut eff, halted) = match lock_or_check_session(
             &tx,
             &req.session_id,
             req.budget.as_ref(),
-            &effective_privacy,
+            classes.own,
         ) {
             Ok(x) => x,
-            Err(pair) => return Ok(Err(pair)),
+            Err((status, msg)) => return Ok(Err(err_resp(status, msg))),
         };
-
-        // Re-check (provider, endpoint) against the locked privacy class under
-        // the write lock so a concurrent downgrade/tighten race cannot slip a
-        // paid/external call through before inserting 'in_flight'.
-        let locked_local_only = locked_privacy == crate::privacy::LOCAL_ONLY;
-        let locked_restrict_egress = locked_privacy != crate::privacy::API_OK;
-        if locked_local_only && is_third_party_api(&provider) {
-            return Ok(Err((
+        if let Some(why) = halted {
+            return Ok(Err(err_resp(
                 StatusCode::CONFLICT,
-                format!(
-                    "Local Only mode blocks third-party API provider '{}'.",
-                    provider
-                ),
+                format!("This session has stopped, so no more steps are taken: {why} Use a new session_id to start over."),
             )));
         }
-        if let Some(ep) = gen_req.endpoint.as_deref() {
-            if let Err(e) = validate_endpoint(&provider, ep, locked_local_only) {
-                return Ok(Err((StatusCode::CONFLICT, e.to_string())));
-            }
-        }
-        if locked_restrict_egress && destination(&provider, gen_req.endpoint.as_deref()).is_paid() {
-            return Ok(Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "Privacy class '{}' blocks paid provider '{}'.",
-                    locked_privacy, provider
-                ),
-            )));
-        }
-
-        let (prev_trials, prev_tokens, prev_cost, prior_scores) =
-            match load_session_totals(&tx, &req.session_id) {
-                Ok(x) => x,
-                Err(pair) => return Ok(Err(pair)),
-            };
-
-        let pre_halt_reason = if prev_cost >= eff.max_total_cost_usd - EPS_USD {
+        // The gateway's run limits count for the whole session.
+        eff.max_trials = eff.max_trials.min(limits.max_steps as usize);
+        eff.max_total_cost_usd = eff.max_total_cost_usd.min(limits.max_usd);
+        let used = session_used(&tx, &req.session_id)?;
+        let left = eff.max_total_tokens.saturating_sub(used.tokens);
+        let spent_out = used.cost_usd > 0.0 && used.cost_usd >= eff.max_total_cost_usd - EPS_USD;
+        let why = if spent_out {
             Some(format!(
-                "Hard USD budget (${:.2}) already exhausted (spent ${:.6}).",
-                eff.max_total_cost_usd, prev_cost
+                "USD limit (${:.2}) already reached (${:.6} used or reserved).",
+                eff.max_total_cost_usd, used.cost_usd
             ))
-        } else if prev_tokens >= eff.max_total_tokens {
+        } else if used.trials >= eff.max_trials {
+            Some(format!("Step limit ({}) already reached.", eff.max_trials))
+        } else if left < input_bound.saturating_add(MIN_OUTPUT_TOKENS) {
             Some(format!(
-                "Hard token budget ({}) already exhausted (used {}).",
-                eff.max_total_tokens, prev_tokens
-            ))
-        } else if prev_trials >= eff.max_trials {
-            Some(format!(
-                "Hard trial budget ({}) already exhausted.",
-                eff.max_trials
-            ))
-        } else if input_bound > eff.max_total_tokens.saturating_sub(prev_tokens) {
-            Some(format!(
-                "Prompt input token bound ({}) exceeds remaining token budget ({}).",
-                input_bound,
-                eff.max_total_tokens.saturating_sub(prev_tokens)
+                "Too few tokens left: {left} of {}, and this step needs up to {input_bound} for the question and at least {MIN_OUTPUT_TOKENS} for the answer.",
+                eff.max_total_tokens
             ))
         } else {
             None
         };
-
-        if let Some(reason) = pre_halt_reason {
+        if let Some(why) = why {
             tx.commit()?;
-            return Ok(Ok(Err((prev_trials, prev_tokens, prev_cost, reason))));
+            return Ok(Err(halt_refusal(&used, why)));
         }
-
+        if used.running {
+            return Ok(Err(err_resp(
+                StatusCode::CONFLICT,
+                "A step of this session is still running. Wait for it, or stop it.",
+            )));
+        }
+        let max_output = MAX_OUTPUT_TOKENS.min(left - input_bound);
         tx.execute(
-            "INSERT INTO strategist_trials
-                (trial_id, session_id, strategist_model, provider, status, reserved_cost_usd,
-                 score, score_source, tokens_used, cost_usd, wall_ms, decision, reason, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'in_flight', 0.0, 0.0, 'in_flight', ?5, 0.0, 0, 'continue_local', 'in_flight', ?6)",
-            params![trial_id, req.session_id, model_id, provider, input_bound as i64, created_at],
+            "INSERT INTO strategist_step_trials
+                (trial_id, session_id, strategist_model, provider, status, score_source, tokens_reserved, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'in_flight', 'in_flight', ?5, 'running', ?6)",
+            params![
+                trial_id,
+                req.session_id,
+                model_id,
+                provider,
+                (input_bound + max_output) as i64,
+                created_at
+            ],
         )?;
+        prune_sessions(&tx, &req.session_id)?;
         tx.commit()?;
-        Ok(Ok(Ok((eff, locked_privacy, prev_trials, prev_tokens, prev_cost, prior_scores))))
+        Ok(Ok((eff, used, max_output)))
     });
-
-    let (eff, locked_privacy, prev_trials, prev_tokens, prev_cost, prior_scores) = match reserve_res {
-        Ok(Ok(Ok(x))) => x,
-        Ok(Ok(Err((prev_trials, prev_tokens, prev_cost, reason)))) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "entry": null,
-                    "decision": StrategistAction::HaltBudgetExceeded,
-                    "reason": reason,
-                    "model_called": false,
-                    "sent": false,
-                    "cumulative_trials": prev_trials,
-                    "cumulative_tokens": prev_tokens,
-                    "cumulative_cost_usd": prev_cost,
-                })),
-            )
-                .into_response();
-        }
-        Ok(Err((st, msg))) => return err_resp(st, msg),
-        Err(e) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    let (eff, before, max_output) = match started {
+        Ok(Ok(x)) => x,
+        Ok(Err(resp)) => return resp,
+        Err(e) => return unavailable(e),
     };
+    let mut guard = StepGuard::new(state.db.clone(), trial_id.clone());
+    gen_req.max_tokens = max_output as u32;
 
-    let mut guard = TrialReservationGuard::new(state.db.clone(), trial_id.clone(), input_bound);
-    gen_req.privacy_class = locked_privacy.to_string();
-    let restrict_egress = restrict_egress || locked_privacy != crate::privacy::API_OK;
-
-    // 7. Spend reservation capped by remaining session USD budget and 1 call.
-    let remaining_cost_budget = (eff.max_total_cost_usd - prev_cost).max(0.0);
-    let limits = match crate::spend::RunLimits::from_env() {
-        Ok(l) => l,
-        Err(e) => {
-            guard.delete_unsent();
-            return (e.status(), Json(e.to_json())).into_response();
-        }
-    };
-    let run = crate::spend::Run::start(
-        &owner.label(),
-        limits.lowered(Some(remaining_cost_budget), Some(1)),
-    );
-    let permit = match crate::spend::reserve(&state.db, &run, &gen_req) {
-        Ok(p) => p,
-        Err(e) => {
-            guard.delete_unsent();
-            return (e.status(), Json(e.to_json())).into_response();
-        }
-    };
-    let reserved_usd = permit.reserved_usd().max(0.0);
-    let cost_reserve_res = state.db.with_conn(|conn| {
-        let tx = crate::db::begin_step(conn)?;
-        let mut stmt = tx.prepare(
-            "SELECT status, cost_usd, reserved_cost_usd
-             FROM strategist_trials
-             WHERE session_id = ?1 AND trial_id != ?2",
+    let remaining_usd = (eff.max_total_cost_usd - before.cost_usd).max(0.0);
+    let run = crate::spend::Run::start(&owner.label(), limits.lowered(Some(remaining_usd), Some(1)));
+    let noted = state.db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE strategist_step_trials SET ledger_run_id = ?1 WHERE trial_id = ?2",
+            params![run.id(), trial_id],
         )?;
-        let rows = stmt.query_map(params![req.session_id, trial_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, f64>(1)?,
-                r.get::<_, f64>(2)?,
-            ))
-        })?;
-        let mut other_cost = 0.0_f64;
-        for row in rows {
-            let (status, c, res_c) = row?;
-            let c_ok = match validate_db_cost(c, "cost_usd") {
-                Ok(v) => v,
-                Err(pair) => return Ok(Err(pair)),
-            };
-            let res_ok = match validate_db_cost(res_c, "reserved_cost_usd") {
-                Ok(v) => v,
-                Err(pair) => return Ok(Err(pair)),
-            };
-            if status == "in_flight" {
-                other_cost += c_ok.max(res_ok);
-            } else {
-                other_cost += c_ok;
-            }
-        }
-        drop(stmt);
-        if other_cost + reserved_usd > eff.max_total_cost_usd + EPS_USD {
-            return Ok(Ok(Err(other_cost)));
-        }
-        tx.execute(
-            "UPDATE strategist_trials
-             SET reserved_cost_usd = ?1
-             WHERE trial_id = ?2 AND status = 'in_flight'",
-            params![reserved_usd, trial_id],
-        )?;
-        tx.commit()?;
-        Ok(Ok(Ok(other_cost)))
+        Ok(())
     });
-    match cost_reserve_res {
-        Ok(Ok(Ok(_other_cost))) => {
-            guard.set_reserved_cost_usd(reserved_usd);
-        }
-        Ok(Ok(Err(other_cost))) => {
-            guard.delete_unsent();
-            drop(permit);
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "entry": null,
-                    "decision": StrategistAction::HaltBudgetExceeded,
-                    "reason": format!(
-                        "Hard USD budget (${:.2}) would be exceeded by reservation (other ${:.6} + reserved ${:.6}).",
-                        eff.max_total_cost_usd, other_cost, reserved_usd
-                    ),
-                    "model_called": false,
-                    "sent": false,
-                    "cumulative_trials": prev_trials,
-                    "cumulative_tokens": prev_tokens,
-                    "cumulative_cost_usd": other_cost,
-                })),
-            )
-                .into_response();
-        }
-        Ok(Err((st, msg))) => {
-            guard.delete_unsent();
-            drop(permit);
-            return err_resp(st, msg);
-        }
+    if let Err(e) = noted {
+        guard.discard();
+        return unavailable(e);
+    }
+    match crate::spend::reserve(&state.db, &run, &gen_req) {
+        Ok(permit) => guard.permit = Some(permit),
         Err(e) => {
-            guard.delete_unsent();
-            drop(permit);
-            return err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+            guard.discard();
+            return (e.status(), Json(e.to_json())).into_response();
         }
     }
 
-    // 8. Execute real model call with server-side timing.
+    #[cfg(test)]
+    before_send(&req.session_id);
+
+    // The chat's class, the strategist session and the gateway lock once more,
+    // with nothing awaited between this and the call.
+    match classes_now(&state, &req.session_id, requested_class) {
+        Ok(now) if crate::privacy::stricter(classes.in_force, now.in_force) == classes.in_force => {}
+        Ok(now) => {
+            guard.discard();
+            return err_resp(
+                StatusCode::CONFLICT,
+                format!(
+                    "The privacy setting became stricter ('{}') while the step was being prepared. Nothing was sent.",
+                    now.in_force
+                ),
+            );
+        }
+        Err(e) => {
+            guard.discard();
+            return unavailable(e);
+        }
+    }
+
     let (was_warm, cold) = state.warm_pool.ensure_warm(&provider, &model_id);
     let t0 = std::time::Instant::now();
-    guard.mark_sent_conservative();
-    let mut resp = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold).await {
+    let Some(permit) = guard.permit.as_ref() else {
+        guard.discard();
+        return unavailable("The spending reservation is missing.");
+    };
+    let answer = generate_completion(&gen_req, permit, &state.vault, was_warm, cold).await;
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    let mut resp = match answer {
         Ok(r) => r,
         Err(e) => {
-            guard.set_sent(permit.was_sent());
-            let wall_ms = t0.elapsed().as_millis() as u64;
             if let Some(d) = e.downcast_ref::<Declined>() {
                 let _ = state.db.record_usage(&d.usage_record("strategist-step"));
-                let declined_tokens = (d.metrics.input_tokens.max(0) as usize)
-                    .saturating_add(d.metrics.output_tokens.max(0) as usize);
-                let declined_cost = d.metrics.est_cost_usd.max(0.0);
-                let _ = guard.update_terminal(
-                    "declined",
-                    0.0,
-                    "provider_declined",
-                    declined_tokens,
-                    declined_cost,
-                    wall_ms,
-                    "halted_declined",
-                    "Provider declined the strategist request.",
-                );
+                let reason = "The provider declined this request. Nothing was sent to another model.";
+                if let Err(e) = guard.finish(
+                    &req.session_id,
+                    Ending {
+                        status: "declined",
+                        score: None,
+                        score_source: "provider_declined",
+                        tokens: measured_tokens(&d.metrics),
+                        wall_ms,
+                        decision: StrategistAction::HaltDeclined,
+                        reason,
+                    },
+                ) {
+                    return unavailable(e);
+                }
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": d.message(), "declined": d.to_json() })),
+                    Json(json!({ "error": d.message(), "declined": d.to_json(), "sent": true })),
                 )
                     .into_response();
             }
-            let is_unreachable = e
-                .downcast_ref::<crate::providers::model_origin::Unreachable>()
-                .is_some();
-            if !permit.was_sent() {
-                guard.delete_unsent();
-                if is_unreachable {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": "The strategist model endpoint was unreachable.", "sent": false })),
-                    )
-                        .into_response();
+            if !guard.was_sent() {
+                guard.discard();
+                if e.downcast_ref::<crate::providers::model_origin::Unreachable>().is_some() {
+                    return err_resp(StatusCode::BAD_GATEWAY, "The strategist model endpoint was unreachable.");
                 }
-                return err_resp(
-                    StatusCode::CONFLICT,
-                    "A safety check blocked the request before it was sent.",
-                );
+                // A gate's own plain sentence, with any key taken out.
+                let key = state.vault.get_key(&provider).unwrap_or_default();
+                let why: String = scrub_upstream_error(&e.to_string(), &key)
+                    .chars()
+                    .take(MAX_REFUSAL_CHARS)
+                    .collect();
+                return err_resp(StatusCode::CONFLICT, why);
             }
-            let _ = guard.update_terminal(
-                "failed",
-                0.0,
-                "provider_error",
-                0,
-                reserved_usd,
-                wall_ms,
-                "halt_budget_exceeded",
-                "provider_error_after_send",
-            );
+            if let Err(e) = guard.finish(
+                &req.session_id,
+                Ending {
+                    status: "failed",
+                    score: None,
+                    score_source: "provider_error",
+                    tokens: None,
+                    wall_ms,
+                    decision: StrategistAction::ProviderError,
+                    reason: "The model call failed after it was sent. What was reserved for it stays counted.",
+                },
+            ) {
+                return unavailable(e);
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": "The strategist model call failed.", "sent": true })),
@@ -1393,86 +1408,86 @@ async fn step_handler(
                 .into_response();
         }
     };
-    let wall_ms = t0.elapsed().as_millis() as u64;
-    let cost_usd = permit.settle(&mut resp.metrics).max(0.0);
+    guard.sent = true;
+    if let Some(permit) = guard.permit.take() {
+        permit.settle(&mut resp.metrics);
+    }
     let _ = state.db.record_usage(&usage_row(&resp));
+    let tokens = measured_tokens(&resp.metrics);
+    guard.tokens = tokens;
 
-    // Server-measured token count only (saturating_add).
-    let tokens_used = (resp.metrics.input_tokens.max(0) as usize)
-        .saturating_add(resp.metrics.output_tokens.max(0) as usize);
-    guard.set_settled(tokens_used, cost_usd);
-
-    // Honest scoring: sandbox verdict if test_code is provided, else strict JSON parse.
-    let (score, score_source, action_hint, plan) = if let Some(test_code) =
-        req.test_code.as_deref().filter(|t| !t.trim().is_empty())
-    {
-        let code = extract_code_block(&resp.text);
-        let verification = code_verify::verify_python_code(&code, test_code).await;
-        match verification.verdict {
-            Verdict::Passed => (1.0, "sandbox_passed", None, None),
-            Verdict::Failed => (0.0, "sandbox_failed", None, None),
-            Verdict::NotVerified => (0.0, "sandbox_not_verified", None, None),
+    let (score, score_source, action_hint, plan) = match test_code {
+        Some(test_code) => {
+            let code = extract_code_block(&resp.text);
+            match code_verify::verify_python_code(&code, test_code).await.verdict {
+                Verdict::Passed => (Some(1.0), "sandbox_passed", None, None),
+                Verdict::Failed => (Some(0.0), "sandbox_failed", None, None),
+                Verdict::NotVerified => (None, "sandbox_not_verified", None, None),
+            }
         }
-    } else {
-        parse_model_reply(&resp.text)
+        None => parse_model_reply(&resp.text),
     };
 
-    let cumulative_trials = prev_trials.saturating_add(1);
-    let cumulative_tokens = prev_tokens.saturating_add(tokens_used);
-    let cumulative_cost_usd = prev_cost + cost_usd;
-
+    // This step's money is already in the ledger; its tokens are not in the
+    // row yet.
+    let spent = match state.db.with_conn(|conn| session_spent(conn, &req.session_id)) {
+        Ok(s) => s,
+        Err(e) => return unavailable(e),
+    };
+    let used_trials = before.trials + 1;
+    let used_tokens = before
+        .tokens
+        .saturating_add(tokens.unwrap_or(input_bound + max_output));
     let (decision, reason) = decide_next(
         &eff,
-        &prior_scores,
-        cumulative_trials,
-        cumulative_tokens,
-        cumulative_cost_usd,
+        &before.scores,
+        used_trials,
+        used_tokens,
+        spent,
         score,
         score_source,
         req.target_score,
-        has_tests,
-        restrict_egress,
+        test_code.is_some(),
+        classes.in_force != crate::privacy::API_OK,
     );
-
-    if let Err(e) = guard.update_terminal(
-        "done",
-        score,
-        score_source,
-        tokens_used,
-        cost_usd,
-        wall_ms,
-        decision.as_str(),
-        &reason,
+    if let Err(e) = guard.finish(
+        &req.session_id,
+        Ending {
+            status: "done",
+            score,
+            score_source,
+            tokens,
+            wall_ms,
+            decision: decision.clone(),
+            reason: &reason,
+        },
     ) {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, e);
+        return unavailable(e);
     }
-
-    let entry = TrialEntry {
-        trial_id,
-        session_id: req.session_id,
-        strategist_model: model_id,
-        provider,
-        status: "done".to_string(),
-        score,
-        score_source: score_source.to_string(),
-        tokens_used,
-        cost_usd,
-        wall_ms,
-        decision: decision.clone(),
-        reason: reason.clone(),
-        created_at,
+    let entry = state.db.with_conn(|conn| {
+        Ok(load_ledger(conn, None, Some(&trial_id))?.into_iter().next())
+    });
+    let entry = match entry {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return unavailable("The step could not be read back."),
+        Err(e) => return unavailable(e),
     };
-
     (
         StatusCode::OK,
         Json(StrategistStepOutput {
-            entry: Some(entry),
+            entry,
+            halted: decision.halts(),
             decision,
             reason,
             model_called: true,
-            cumulative_trials,
-            cumulative_tokens,
-            cumulative_cost_usd,
+            cumulative_trials: used_trials,
+            cumulative_tokens: used_tokens,
+            cumulative_tokens_source: if tokens.is_some() {
+                before.tokens_source()
+            } else {
+                "includes_reserved"
+            },
+            cumulative_cost_usd: spent,
             action_hint,
             plan,
         }),
@@ -1483,8 +1498,11 @@ async fn step_handler(
 async fn ledger_handler(
     OwnerOnly(_owner): OwnerOnly,
     State(state): State<AppState>,
-    Query(q): Query<LedgerQuery>,
-) -> impl IntoResponse {
+    query: Result<Query<LedgerQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(q)) = query else {
+        return err_resp(StatusCode::BAD_REQUEST, "Only session_id can be given here.");
+    };
     if let Some(sid) = q.session_id.as_deref() {
         if let Err(msg) = validate_session_id(sid) {
             return err_resp(StatusCode::BAD_REQUEST, msg);
@@ -1492,9 +1510,9 @@ async fn ledger_handler(
     }
     match state
         .db
-        .with_conn(|conn| Ok(load_ledger(conn, q.session_id.as_deref())?))
+        .with_conn(|conn| Ok(load_ledger(conn, q.session_id.as_deref(), None)?))
     {
         Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries }))).into_response(),
-        Err(e) => err_resp(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e) => unavailable(e),
     }
 }
