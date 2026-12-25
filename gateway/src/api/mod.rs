@@ -12,7 +12,7 @@ use crate::db::{Database, UsageRecord};
 use crate::detect::{discover_system, SystemDiscoveryReport};
 use crate::egress::{check_egress, run_egress_red_team_suite, EgressCheckRequest};
 use crate::ensemble::{run_team_project, TeamProjectRequest};
-use crate::fleet::{mac_sizing_advice, transport_options, BorrowRequest, FleetState};
+use crate::fleet::FleetState;
 use crate::messaging::{
     channel_wizard_options, handle_inbound_message, InboundTextRequest, MessagingState,
 };
@@ -216,12 +216,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/egress/log", get(list_egress_log))
         .route("/egress/red-team", post(egress_red_team))
         .route("/policy/high-stakes/check", post(high_stakes_check))
-        // Phase 4: Remote access Mode 1, Fleet compute, Idle borrowing, Services
-        .route("/fleet/overview", get(fleet_overview))
-        .route("/fleet/pair", post(fleet_pair_device))
-        .route("/fleet/kill-switch", post(fleet_kill_switch))
-        .route("/fleet/borrow", post(fleet_borrow))
-        .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
+        // Other computers: none can be linked yet, owner only.
+        .nest("/fleet", crate::fleet::routes())
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
         .route("/agents/playbooks/run", post(agents_run_playbook))
@@ -311,7 +307,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
         .route("/channels/{id}/messages", post(post_channel_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_channel_messages_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
-        .route("/tickets/{id}/update", post(update_ticket_handler));
+        .route("/tickets/{id}/update", post(update_ticket_handler))
+        // Any other address under /api, after sign-in like the rest.
+        .route("/{*rest}", axum::routing::any(|| async { StatusCode::NOT_FOUND }));
 
     let mut router = Router::new()
         .nest("/api", api)
@@ -2832,66 +2830,6 @@ async fn high_stakes_check(Json(req): Json<HighStakesCheckRequest>) -> impl Into
         StatusCode::UNPROCESSABLE_ENTITY
     };
     (status, Json(res)).into_response()
-}
-
-// ---------- Phase 4 Handlers: Remote Access, Fleet Compute, Services ----------
-
-async fn fleet_overview(State(state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "active_transport": *state.fleet.active_transport.read().unwrap(),
-        "transports": transport_options(),
-        "devices": state.fleet.devices.read().unwrap().clone(),
-        "nodes": state.fleet.nodes.read().unwrap().clone(),
-        "services": state.fleet.services.read().unwrap().clone(),
-        "mac_sizing": mac_sizing_advice()
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-struct PairDeviceReq {
-    name: String,
-    os: String,
-    scopes: Option<Vec<String>>,
-}
-
-async fn fleet_pair_device(
-    State(state): State<AppState>,
-    Json(req): Json<PairDeviceReq>,
-) -> impl IntoResponse {
-    let scopes = req
-        .scopes
-        .unwrap_or_else(|| vec!["chat".into(), "approve".into()]);
-    let dev = state.fleet.pair_device(&req.name, &req.os, scopes);
-    Json(dev)
-}
-
-async fn fleet_kill_switch(State(state): State<AppState>) -> impl IntoResponse {
-    let revoked = state.fleet.kill_switch_revoke_all();
-    Json(serde_json::json!({
-        "ok": true,
-        "revoked_devices": revoked,
-        "message": "Kill switch activated: all paired devices revoked and borrowed fleet jobs halted."
-    }))
-}
-
-async fn fleet_borrow(
-    State(state): State<AppState>,
-    Json(req): Json<BorrowRequest>,
-) -> impl IntoResponse {
-    let out = state.fleet.request_idle_borrow(&req);
-    let status = if out.allowed {
-        StatusCode::OK
-    } else {
-        StatusCode::FORBIDDEN
-    };
-    (status, Json(out))
-}
-
-async fn fleet_reclaim(
-    State(state): State<AppState>,
-    Path(node_id): Path<String>,
-) -> impl IntoResponse {
-    Json(state.fleet.owner_reclaim_node(&node_id))
 }
 
 // ---------- Phase 5 Handlers: Agents, Playbooks, Screen Takeover ----------

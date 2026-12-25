@@ -69,7 +69,7 @@ pub fn channel_wizard_options() -> Vec<ChannelOption> {
         ChannelOption {
             id: "imessage_provider_line".into(),
             name: "iMessage via Third-Party Provisioned Line (Optional Non-Local)".into(),
-            residency: "Non-local third-party line (agent still runs on your host/fleet)".into(),
+            residency: "Non-local third-party line (agent still runs on this computer)".into(),
             recurring_cost_flagged: true,
             host_requirement: "Any OS (no Mac required; recurring provider line fee applies)".into(),
             risk_note: "Labeled non-local; recurring cost flagged before enabling. Never runs on provider cloud computer by default.".into(),

@@ -25,7 +25,7 @@ pub struct TeamParticipant {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceAdmission {
     pub admitted: bool,
-    pub action: String, // admit_parallel | queue_sequential | downsize_suggested | fleet_borrow_suggested | blocked_privacy
+    pub action: String, // admit_parallel | queue_sequential | downsize_suggested | blocked_privacy
     pub est_team_memory_gb: f64,
     pub est_token_multiplier_vs_solo: f64,
     pub note: String,
@@ -122,7 +122,7 @@ pub fn check_team_admission(
         (
             "queue_sequential".to_string(),
             format!(
-                "Estimated {:.1} GB for {} local participants exceeds {:.1} GB usable compute — serializing turns / suggesting fleet borrowing instead of failing.",
+                "Estimated {:.1} GB for {} local participants exceeds {:.1} GB usable compute — serializing turns instead of failing.",
                 est_mem, local_count, usable_local_gb
             ),
         )
