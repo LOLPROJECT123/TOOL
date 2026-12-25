@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { arrived, clearAcceptedInput, postMessage, silentBots } from './botSend';
+import { arrived, clearAcceptedInput, notTaken, postMessage, silentBots } from './botSend';
 
 interface Member {
   id: string;
@@ -181,7 +181,8 @@ export const TeamWorkspacePanel: React.FC = () => {
         ));
       if (result.sent || there) setMsgInput((prev) => clearAcceptedInput(prev, sentText));
       if (there) setNotice(cid, 'Your post is in the channel, but the answer was lost. Bots you named may have replied or may still be working. A paid model may still bill it.');
-      else if (!result.sent) setNotice(cid, result.notice);
+      // An answer with a reason comes before the post is stored.
+      else if (!result.sent) setNotice(cid, result.reason ? result.notice : notTaken(result, there));
       else setNotice(cid, silentBots(result.data?.agent_errors));
       await Promise.all([loadMessages(cid), loadAll()]);
     } finally {

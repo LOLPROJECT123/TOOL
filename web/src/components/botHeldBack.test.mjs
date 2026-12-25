@@ -265,8 +265,9 @@ const asMessage = (body) => ({ sender: 'user', content: body.content });
 const asHandOff = (body) => ({ sender: 'handoff', content: `Handed off to **Beta**: ${body.task}` });
 const asPost = (body) => ({ sender_kind: 'human', content: body.content });
 const noModel = () => json(422, { error: 'No model.' });
-const cannotTell = (reason) =>
-  `Could not confirm that your message was sent. It may be in the chat without being shown here. The gateway said: ${reason}`;
+const UNSEEN =
+  'Could not confirm that your message was sent. It may be in the chat without being shown here. A paid model may still bill it.';
+const cannotTell = (reason) => `${UNSEEN} The gateway said: ${reason}`;
 
 for (const [how, reply, said] of [
   ['refused', noModel, 'Your message is in the chat, but Alpha did not reply: No model.'],
@@ -326,6 +327,29 @@ test("a bot's chat: 200 lines without the message cannot be told from a stored o
     assert.equal(box(view).props.value, left);
     assert.deepEqual(alerts(view), [cannotTell('No model.')]);
   }
+});
+
+test("a bot's chat: a lost answer with 200 lines does not say to look at the messages", async () => {
+  const { view } = await chat({ post: lost, unreadable: full });
+  await type(view, 'my words');
+  await submit(view, 'Send');
+  assert.equal(box(view).props.value, 'my words');
+  assert.deepEqual(alerts(view), [UNSEEN]);
+});
+
+test('a hand-off: a lost answer with 200 lines says it may be there unseen', async () => {
+  const { view } = await chat({ post: lost, unreadable: full });
+  botButton(view, 'Beta', true).props.onClick();
+  await view.settle();
+  assert.deepEqual(alerts(view), [UNSEEN]);
+});
+
+test('a channel: a lost answer with 200 lines says it may be there unseen', async () => {
+  const { view } = await channel({ post: lost, unreadable: full });
+  await type(view, 'my post');
+  await submit(view, 'Post to Channel');
+  assert.equal(box(view).props.value, 'my post');
+  assert.deepEqual(alerts(view), [UNSEEN]);
 });
 
 test('an answer given before anything is stored is still "Could not send"', async () => {

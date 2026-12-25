@@ -74,10 +74,12 @@ const STORES_NOTHING = [400, 401, 403, 404, 413, 415];
 
 /** The notice for words that are given back. `there`: what `arrived` said. */
 export function notTaken(result: SendResult, there: boolean | null): string {
-  if (there === false || !result.reason || result.data?.held_back === true || STORES_NOTHING.includes(result.status)) {
+  if (there === false || result.data?.held_back === true || STORES_NOTHING.includes(result.status)) {
     return result.notice;
   }
-  return `Could not confirm that your message was sent. It may be in the chat without being shown here. The gateway said: ${result.reason}`;
+  const said =
+    'Could not confirm that your message was sent. It may be in the chat without being shown here. A paid model may still bill it.';
+  return result.reason ? `${said} The gateway said: ${result.reason}` : said;
 }
 
 /** Said of a paid reply that the page did not get. */
