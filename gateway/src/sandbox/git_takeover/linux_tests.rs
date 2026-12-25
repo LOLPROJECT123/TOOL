@@ -165,6 +165,8 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
         let (added, committed) = owner.join().unwrap();
         (made, added, committed)
     });
+    let counts = format!("beside them the owner made {} commits\n", committed.len());
+    std::io::Write::write_all(&mut std::io::stderr(), counts.as_bytes()).unwrap();
     assert!(!committed.is_empty(), "the owner's git never got through");
     assert!(!run.git_dir.join("index.lock").exists());
     run.owner(&["fsck", "--connectivity-only"]);
