@@ -1539,6 +1539,7 @@ impl crate::db::UsageCacheFields {
             prefix_stable_messages: m.prefix.as_ref().map(|p| p.stable_messages as i64),
             prefix_divergence_index: m.prefix.as_ref().and_then(|p| p.divergence_index.map(|i| i as i64)),
             prefix_divergence_reason: m.prefix.as_ref().and_then(|p| p.reason.clone()),
+            tok_per_sec_source: Some(m.tok_per_sec_source.clone()).filter(|s| !s.is_empty()),
         }
     }
 }

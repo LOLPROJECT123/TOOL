@@ -242,6 +242,7 @@ export interface UsageRecord {
   prefix_stable_messages?: number | null;
   prefix_divergence_index?: number | null;
   prefix_divergence_reason?: PrefixReport['reason'];
+  tok_per_sec_source?: string | null;
 }
 
 export interface RuntimeAdapterInfo {

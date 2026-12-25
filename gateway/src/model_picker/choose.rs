@@ -446,9 +446,19 @@ fn describe(input: &Input, e: &Entry) -> Vec<String> {
         }
     }
     if let Some(s) = e.tok_per_sec.value {
-        r.push(format!("About {} tokens per second here (estimate).", s));
+        r.push(format!("About {} tokens per second here ({}).", s, source_word(e.tok_per_sec.source)));
     }
     r
+}
+
+/// How a reason names where its number came from.
+fn source_word(source: Source) -> &'static str {
+    match source {
+        Source::Measured => "measured",
+        Source::Reported => "reported",
+        Source::Estimated => "estimated",
+        Source::Unknown => "source unknown",
+    }
 }
 
 /// The usual automatic choice.
@@ -486,12 +496,7 @@ fn order_reason(input: &Input, order: Order, choice: &Choice) -> Option<String> 
                 .iter()
                 .filter(|e| privacy_allows(input.privacy_class, e) && excluded(input, e).is_none())
                 .any(|e| difference(input, order, best, e).is_some_and(|(_, why)| why == SMALLER));
-            let source = match best.disk_gb.source {
-                Source::Measured => "measured",
-                Source::Reported => "reported",
-                Source::Estimated => "estimated",
-                Source::Unknown => "source unknown",
-            };
+            let source = source_word(best.disk_gb.source);
             by_size.then(|| format!("Larger model (estimate): its file is {gb} GB ({source})."))
         }
     }

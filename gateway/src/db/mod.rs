@@ -180,7 +180,8 @@ pub struct UsageRecord {
 }
 
 /// Prompt-cache fields of a usage row (#68). `cached_tokens` stays the
-/// cache-read count; `input_tokens` includes reads and writes.
+/// cache-read count; `input_tokens` includes reads and writes. Also carries
+/// where the row's speed figure came from (#117).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsageCacheFields {
     #[serde(default)]
@@ -197,6 +198,10 @@ pub struct UsageCacheFields {
     pub prefix_divergence_index: Option<i64>,
     #[serde(default)]
     pub prefix_divergence_reason: Option<String>,
+    /// What `tok_per_sec` rests on: whole_reply (a reported token count) |
+    /// estimated. None: not saved, as in rows from older versions.
+    #[serde(default)]
+    pub tok_per_sec_source: Option<String>,
 }
 
 /// Length of a single-use approval code, in hex characters (32 bits).
@@ -661,6 +666,7 @@ impl Database {
         crate::model_downloads::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
+        // #117: the speed's source; NULL in old rows means it is not known.
         for (col, ddl) in [
             ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("cache_reported", "INTEGER NOT NULL DEFAULT 0"),
@@ -668,6 +674,7 @@ impl Database {
             ("prefix_stable_messages", "INTEGER"),
             ("prefix_divergence_index", "INTEGER"),
             ("prefix_divergence_reason", "TEXT"),
+            ("tok_per_sec_source", "TEXT"),
         ] {
             let exists: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('usage_ledger') WHERE name = ?1")?
@@ -1060,8 +1067,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
-                cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 rec.id,
                 rec.session_id,
@@ -1085,7 +1092,8 @@ impl Database {
                 rec.cache.prefix_status,
                 rec.cache.prefix_stable_messages,
                 rec.cache.prefix_divergence_index,
-                rec.cache.prefix_divergence_reason
+                rec.cache.prefix_divergence_reason,
+                rec.cache.tok_per_sec_source
             ],
         )?;
         Ok(())
@@ -1096,13 +1104,13 @@ impl Database {
         let (sql, param_val): (&str, Option<&str>) = match session_id {
             Some(sid) => (
                 "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
-                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source
                  FROM usage_ledger WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200",
                 Some(sid),
             ),
             None => (
                 "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
-                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source
                  FROM usage_ledger ORDER BY created_at DESC LIMIT 200",
                 None,
             ),
@@ -1134,6 +1142,7 @@ impl Database {
                     prefix_stable_messages: row.get(20)?,
                     prefix_divergence_index: row.get(21)?,
                     prefix_divergence_reason: row.get(22)?,
+                    tok_per_sec_source: row.get(23)?,
                 },
             })
         };
@@ -2343,6 +2352,7 @@ mod tests {
         ("spend_ledger", "billed_by_provider"),
         ("usage_ledger", "cache_write_tokens"),
         ("usage_ledger", "prefix_divergence_reason"),
+        ("usage_ledger", "tok_per_sec_source"),
         ("usage_meter_balances", "ledger_rowid"),
     ];
 
