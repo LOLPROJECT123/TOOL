@@ -46,6 +46,9 @@ fn shell_probe(dir: &Path) -> String {
 
 fn git(dir: &Path, args: &[&str]) {
     let o = plain_git(dir)
+        // Else a commit leaves git tidying up behind it, and that removes the
+        // made-up worktree folders of these tests while they run.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(["-c", "user.name=T", "-c", "user.email=t@local", "-c", "protocol.file.allow=always"])
         .args(args)
         .output()
