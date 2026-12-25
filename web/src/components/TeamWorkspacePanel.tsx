@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { arrived, clearAcceptedInput, notTaken, postMessage, silentBots } from './botSend';
 
 interface Member {
   id: string;
@@ -51,6 +52,12 @@ export const TeamWorkspacePanel: React.FC = () => {
   const [activeChannelId, setActiveChannelId] = useState<string>('');
   const [messages, setMessages] = useState<ChannelMsg[]>([]);
   const [msgInput, setMsgInput] = useState('Hey @developer and @researcher, summarize our release readiness.');
+  // Why a post to a channel did not go, by channel.
+  const [notices, setNotices] = useState<Record<string, string>>({});
+  // The channel on screen, for answers that arrive after it was left.
+  const shownChannel = useRef('');
+  // The lines of the channel on screen, as last read. Null when that is not known.
+  const known = useRef<{ cid: string; ids: Set<string> } | null>(null);
   const [sending, setSending] = useState(false);
 
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -96,12 +103,26 @@ export const TeamWorkspacePanel: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!activeChannelId) return;
-    fetch(`/api/channels/${encodeURIComponent(activeChannelId)}/messages`)
-      .then((r) => r.json())
-      .then((d) => setMessages(d.messages || []))
-      .catch(() => {});
+    shownChannel.current = activeChannelId;
+    setMessages([]);
+    if (activeChannelId) void loadMessages(activeChannelId);
   }, [activeChannelId]);
+
+  const loadMessages = async (cid: string) => {
+    try {
+      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
+      if (!r.ok) return;
+      const data = await r.json();
+      // Another channel was opened meanwhile: these are not its messages.
+      if (shownChannel.current !== cid) return;
+      setMessages(data.messages || []);
+      known.current = { cid, ids: new Set((data.messages || []).map((m: ChannelMsg) => m.id)) };
+    } catch {
+      // ignore offline
+    }
+  };
+
+  const setNotice = (cid: string, notice: string) => setNotices((all) => ({ ...all, [cid]: notice }));
 
   const ensureDefaultChannel = async (): Promise<string> => {
     if (activeChannelId) return activeChannelId;
@@ -116,30 +137,54 @@ export const TeamWorkspacePanel: React.FC = () => {
       }),
     });
     const created: Channel = await res.json();
+    if (!res.ok || !created.id) throw new Error('no channel');
     await loadAll();
+    shownChannel.current = created.id;
+    // A channel just made has no lines yet.
+    known.current = { cid: created.id, ids: new Set() };
     setActiveChannelId(created.id);
     return created.id;
   };
 
   const postChannelMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!msgInput.trim() || sending) return;
+    const sentText = msgInput;
+    if (!sentText.trim() || sending) return;
+    setNotice(activeChannelId, '');
     setSending(true);
     try {
-      const cid = await ensureDefaultChannel();
-      await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender_handle: 'you',
-          sender_kind: 'human',
-          content: msgInput,
-        }),
+      let cid: string;
+      try {
+        cid = await ensureDefaultChannel();
+      } catch {
+        setNotice(activeChannelId, 'Could not send: no channel could be opened.');
+        return;
+      }
+      // The ids read before this post. A later post needs a later read.
+      const before = known.current?.cid === cid ? known.current.ids : null;
+      known.current = null;
+      const result = await postMessage(`/api/channels/${encodeURIComponent(cid)}/messages`, {
+        sender_handle: 'you',
+        sender_kind: 'human',
+        content: sentText,
       });
-      setMsgInput('');
-      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
-      if (r.ok) setMessages((await r.json()).messages || []);
-      await loadAll();
+      // The box is emptied only of what was accepted.
+      // A lost answer can leave the post in the channel.
+      const there =
+        !result.sent &&
+        !result.reason &&
+        result.data?.held_back !== true &&
+        (await arrived(
+          `/api/channels/${encodeURIComponent(cid)}/messages`,
+          before,
+          (m) => m.sender_kind === 'human' && m.content.trim() === sentText.trim(),
+        ));
+      if (result.sent || there) setMsgInput((prev) => clearAcceptedInput(prev, sentText));
+      if (there) setNotice(cid, 'Your post is in the channel, but the answer was lost. Bots you named may have replied or may still be working. A paid model may still bill it.');
+      // An answer with a reason comes before the post is stored.
+      else if (!result.sent) setNotice(cid, result.reason ? result.notice : notTaken(result, there));
+      else setNotice(cid, silentBots(result.data?.agent_errors));
+      await Promise.all([loadMessages(cid), loadAll()]);
     } finally {
       setSending(false);
     }
@@ -244,6 +289,23 @@ export const TeamWorkspacePanel: React.FC = () => {
               ))
             )}
           </div>
+
+          {notices[activeChannelId] && (
+            <div
+              role="alert"
+              style={{
+                fontSize: 12.5,
+                color: 'var(--danger-text)',
+                background: 'rgba(217, 48, 37, 0.08)',
+                border: '1px solid rgba(217, 48, 37, 0.25)',
+                borderRadius: 10,
+                padding: '7px 12px',
+                marginBottom: 8,
+              }}
+            >
+              {notices[activeChannelId]}
+            </div>
+          )}
 
           <form onSubmit={postChannelMessage} style={{ display: 'flex', gap: 8 }}>
             <input
