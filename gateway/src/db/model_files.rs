@@ -5,7 +5,7 @@
 
 use super::Database;
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
@@ -68,44 +68,64 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelFileRecord> {
 
 const COLS: &str = "path, file_name, size, mtime_unix, sha256, gguf_version, status, expected_sha256, first_seen, last_checked, detail";
 
+fn select(conn: &Connection, path: &str) -> rusqlite::Result<Option<ModelFileRecord>> {
+    conn.query_row(
+        &format!("SELECT {} FROM model_files WHERE path = ?1", COLS),
+        params![path],
+        row_to_record,
+    )
+    .optional()
+}
+
+fn upsert(conn: &Connection, rec: &ModelFileRecord) -> rusqlite::Result<usize> {
+    conn.execute(
+        &format!(
+            "INSERT INTO model_files ({}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(path) DO UPDATE SET file_name = excluded.file_name, size = excluded.size,
+               mtime_unix = excluded.mtime_unix, sha256 = excluded.sha256, gguf_version = excluded.gguf_version,
+               status = excluded.status, expected_sha256 = excluded.expected_sha256,
+               last_checked = excluded.last_checked, detail = excluded.detail",
+            COLS
+        ),
+        params![
+            rec.path,
+            rec.file_name,
+            rec.size,
+            rec.mtime_unix,
+            rec.sha256,
+            rec.gguf_version,
+            rec.status,
+            rec.expected_sha256,
+            rec.first_seen,
+            rec.last_checked,
+            rec.detail
+        ],
+    )
+}
+
 impl Database {
     pub fn get_model_file(&self, path: &str) -> Result<Option<ModelFileRecord>> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                &format!("SELECT {} FROM model_files WHERE path = ?1", COLS),
-                params![path],
-                row_to_record,
-            )
-            .optional()?)
+        Ok(select(&self.conn.lock().unwrap(), path)?)
     }
 
     pub fn upsert_model_file(&self, rec: &ModelFileRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            &format!(
-                "INSERT INTO model_files ({}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(path) DO UPDATE SET file_name = excluded.file_name, size = excluded.size,
-                   mtime_unix = excluded.mtime_unix, sha256 = excluded.sha256, gguf_version = excluded.gguf_version,
-                   status = excluded.status, expected_sha256 = excluded.expected_sha256,
-                   last_checked = excluded.last_checked, detail = excluded.detail",
-                COLS
-            ),
-            params![
-                rec.path,
-                rec.file_name,
-                rec.size,
-                rec.mtime_unix,
-                rec.sha256,
-                rec.gguf_version,
-                rec.status,
-                rec.expected_sha256,
-                rec.first_seen,
-                rec.last_checked,
-                rec.detail
-            ],
-        )?;
+        upsert(&self.conn.lock().unwrap(), rec)?;
         Ok(())
+    }
+
+    /// Read the record of `path` and write what `change` makes of it, in one
+    /// transaction. `change` must not use the database.
+    pub fn change_model_file(
+        &self,
+        path: &str,
+        change: impl FnOnce(Option<ModelFileRecord>) -> ModelFileRecord,
+    ) -> Result<ModelFileRecord> {
+        let conn = self.conn.lock().unwrap();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let rec = change(select(&tx, path)?);
+        upsert(&tx, &rec)?;
+        tx.commit()?;
+        Ok(rec)
     }
 
     pub fn list_model_files(&self) -> Result<Vec<ModelFileRecord>> {

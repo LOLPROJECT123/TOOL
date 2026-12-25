@@ -4840,8 +4840,10 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
 // ---------- Basalt / Magnitude / Mika / Coder / OpenUU Handlers ----------
 
 async fn list_inference_engines_handler() -> impl IntoResponse {
-    let profile = crate::local_engines::inspect_local_inference_engines();
-    (StatusCode::OK, Json(profile)).into_response()
+    match tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await {
+        Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -4852,7 +4854,9 @@ struct RouteLocalModelReq {
 }
 
 async fn route_local_model_handler(Json(req): Json<RouteLocalModelReq>) -> impl IntoResponse {
-    let profile = crate::local_engines::inspect_local_inference_engines();
+    let Ok(profile) = tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let decision = crate::local_engines::route_local_model_to_engine(
         &req.model_name,
         req.is_blackwell_gpu.unwrap_or(profile.is_nvidia_blackwell),
@@ -5777,13 +5781,15 @@ mod security_tests {
         let blocked = audits.iter().filter(|a| a["outcome"] == "blocked_model_integrity").count();
         assert!(blocked >= 6, "expected an audit row per refusal, got {}", blocked);
 
-        // Owner accepts the new contents: no longer refused.
-        let (_, rec) = send(
-            &app,
-            authed_json("POST", "/api/models/integrity", serde_json::json!({ "path": bad, "action": "accept" })),
-        )
-        .await;
-        assert_eq!(rec["status"], "unverified");
+        // The tampered bytes do not pass the scan, so accepting them is refused.
+        let accept = || authed_json("POST", "/api/models/integrity", serde_json::json!({ "path": bad, "action": "accept" }));
+        let (_, rec) = send(&app, accept()).await;
+        assert_eq!(rec["status"], "quarantined", "{}", rec);
+
+        // Owner accepts new, well-formed contents: no longer refused.
+        std::fs::write(&bad, crate::model_integrity::scanner::build_test_gguf(Some("new weights"), &[])).unwrap();
+        let (_, rec) = send(&app, accept()).await;
+        assert_eq!(rec["status"], "unverified", "{}", rec);
         let (_, body) = send(
             &app,
             authed_json(

@@ -1,10 +1,10 @@
 pub mod adapter;
 pub mod spec_decoding;
 
+use crate::detect::{find_program, host_env, nvidia_smi, probe_blocking};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
@@ -48,44 +48,43 @@ pub struct HardwareInferenceProfile {
     pub basalt_sample_config: serde_json::Value,
 }
 
-fn which_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
+/// How long `nvidia-smi` may take for this list; a sleeping card is slow to
+/// answer.
+const NVIDIA_TIMEOUT_MS: u64 = 5_000;
 
 fn detect_gpu_summary() -> (String, bool) {
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args(["--query-gpu=name,compute_cap", "--format=csv,noheader"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !text.is_empty() {
-                let is_blackwell = text.contains("12.0")
-                    || text.contains("12.1")
-                    || text.contains("RTX 50")
-                    || text.contains("B200")
-                    || text.contains("GB10");
-                return (text, is_blackwell);
-            }
-        }
+    let answer = probe_blocking(|| {
+        let args = &["--query-gpu=name,compute_cap", "--format=csv,noheader"];
+        nvidia_smi(args, host_env(), cfg!(target_os = "linux"), NVIDIA_TIMEOUT_MS)
+    });
+    if let Some(text) = answer.filter(|t| !t.is_empty()) {
+        let is_blackwell = text.contains("12.0")
+            || text.contains("12.1")
+            || text.contains("RTX 50")
+            || text.contains("B200")
+            || text.contains("GB10");
+        return (text, is_blackwell);
     }
     if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
         return ("Apple Silicon Unified GPU".into(), false);
     }
-    ("CPU-only / No NVIDIA Blackwell GPU detected in this environment".into(), false)
+    ("No NVIDIA GPU seen: no answer from nvidia-smi (not found, or it failed)".into(), false)
 }
 
+/// Blocking. An engine is "found" when its program file is where TOOL looks
+/// for it; none is started.
 pub fn inspect_local_inference_engines() -> HardwareInferenceProfile {
+    inspect_engines(&host_env())
+}
+
+fn inspect_engines(env: &[(String, String)]) -> HardwareInferenceProfile {
+    let found = |program: &str| find_program(program, std::env::consts::OS, env).is_some();
     let (gpu_detected, is_blackwell) = detect_gpu_summary();
     let engines = vec![
         LocalEngineStatus {
             id: "basalt".into(),
             name: "Basalt (NVIDIA Blackwell NVFP4 / STQ-Trellis)".into(),
-            binary_found: which_exists("basalt"),
+            binary_found: found("basalt"),
             default_endpoint: std::env::var("BASALT_ENDPOINT")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
             hardware_scope: "NVIDIA Blackwell (sm_120 RTX 50xx / sm_121 DGX Spark & RTX Spark) + CUDA 13".into(),
@@ -95,7 +94,7 @@ pub fn inspect_local_inference_engines() -> HardwareInferenceProfile {
         LocalEngineStatus {
             id: "magnitude".into(),
             name: "Magnitude (Universal GPU + RAM + NVMe SSD Streaming)".into(),
-            binary_found: which_exists("magnitude"),
+            binary_found: found("magnitude"),
             default_endpoint: std::env::var("MAGNITUDE_ENDPOINT")
                 .unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
             hardware_scope: "Apple Silicon, NVIDIA (all gens), AMD, Intel, or CPU-only (macOS/Linux/Windows)".into(),
@@ -105,7 +104,7 @@ pub fn inspect_local_inference_engines() -> HardwareInferenceProfile {
         LocalEngineStatus {
             id: "ollama".into(),
             name: "Ollama / llama.cpp".into(),
-            binary_found: which_exists("ollama") || which_exists("llama-server"),
+            binary_found: found("ollama") || found("llama-server"),
             default_endpoint: "http://127.0.0.1:11434/v1".into(),
             hardware_scope: "All consumer GPUs & CPUs".into(),
             model_scope: "Any GGUF model that fits in VRAM/RAM".into(),
@@ -373,6 +372,117 @@ mod tests {
 
         let r3 = route_local_model_to_engine("llama-3.3-70b.gguf", true, true);
         assert_eq!(r3.selected_engine, "magnitude");
+    }
+
+    #[test]
+    fn engines_are_found_by_their_files_and_only_the_nvidia_check_is_started() {
+        let asked = crate::detect::probe_tests::answer_with(|_, _, _| Some("NVIDIA GeForce RTX 5090, 12.0".into()));
+        let dir = tempfile::tempdir().unwrap();
+        for engine in ["magnitude", "llama-server"] {
+            let file = if cfg!(windows) { format!("{engine}.exe") } else { engine.to_string() };
+            crate::detect::probe_tests::put(dir.path(), &file);
+        }
+        let env = vec![("PATH".to_string(), dir.path().to_str().unwrap().to_string())];
+        let profile = inspect_engines(&env);
+        assert!(profile.is_nvidia_blackwell);
+        let found: Vec<bool> = profile.engines.iter().map(|e| e.binary_found).collect();
+        assert_eq!(found, [false, true, true]);
+        assert_eq!(asked.programs(), ["nvidia-smi"]);
+        assert_eq!(asked.timeouts(), [5_000]);
+
+        let _asked = crate::detect::probe_tests::answer_with(|_, _, _| None);
+        let profile = inspect_local_inference_engines();
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert!(profile.gpu_detected.contains("no answer from nvidia-smi"), "{}", profile.gpu_detected);
+        }
+    }
+
+    fn app_state(dir: &std::path::Path, token: &str) -> crate::api::AppState {
+        let mut cfg = crate::config::GatewayConfig::default();
+        cfg.data_dir = dir.to_path_buf();
+        cfg.db_path = dir.join("test.db");
+        cfg.auth_token = token.into();
+        crate::api::AppState {
+            db: crate::db::Database::open(&cfg.db_path).unwrap(),
+            durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+            superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+            collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+            vault: Default::default(),
+            warm_pool: crate::runtime::WarmPool::new(1),
+            discovery: Default::default(),
+            pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+            fleet: Default::default(),
+            agents: Default::default(),
+            messaging: Default::default(),
+            blackboard: Default::default(),
+            offline: Default::default(),
+            engine: Default::default(),
+            ecosystem: Default::default(),
+            inbox: crate::inbox::InboxState::open(&cfg.db_path, token).unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+            config: cfg,
+        }
+    }
+
+    /// Both engine routes, while their program check does not answer: another
+    /// request is answered all the same.
+    #[test]
+    fn another_request_is_answered_while_the_engine_check_is_slow() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use tower::ServiceExt;
+
+        const TOKEN: &str = "test-token-0123456789abcdef0123456789";
+        let request = |method: &str, uri: &str, body: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        for (method, uri, body) in [
+            ("GET", "/api/inference/engines", ""),
+            ("POST", "/api/inference/route-model", r#"{"model_name":"m"}"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = crate::api::build_router(app_state(dir.path(), TOKEN));
+            let (release, held) = mpsc::channel::<()>();
+            let held = Arc::new(Mutex::new(held));
+            let gave_up = Arc::new(AtomicBool::new(false));
+            // A stand-in program that answers only when told to.
+            let slow = {
+                let gave_up = gave_up.clone();
+                move || {
+                    let (held, gave_up) = (held.clone(), gave_up.clone());
+                    crate::detect::probe_tests::answer_with(move |_, _, _| {
+                        if let Err(mpsc::RecvTimeoutError::Timeout) =
+                            held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10))
+                        {
+                            gave_up.store(true, Ordering::SeqCst);
+                        }
+                        None
+                    });
+                }
+            };
+            // For this thread and every one the runtime starts.
+            slow();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_start(slow).build().unwrap();
+            runtime.block_on(async {
+                let list = app.clone().oneshot(request(method, uri, body));
+                let other = async {
+                    let answer = app.clone().oneshot(request("GET", "/api/health", "")).await.unwrap();
+                    assert!(!gave_up.load(Ordering::SeqCst), "{uri} held up another request");
+                    drop(release);
+                    answer
+                };
+                let (list, other) = tokio::join!(list, other);
+                assert!(list.unwrap().status().is_success(), "{uri}");
+                assert!(other.status().is_success());
+            });
+            crate::detect::probe_tests::answer_with(|_, _, _| None);
+        }
     }
 
     #[test]

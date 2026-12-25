@@ -908,6 +908,25 @@ fn a_doubtful_graphics_reading_never_says_too_large() {
     assert!(fit(&two, Some(4.0), Some(1.0), 0.0, 8192, false).reason.contains("2 graphics cards"));
 }
 
+#[test]
+fn free_graphics_memory_that_could_not_be_read_is_said_as_unknown() {
+    let mut unread = report("nvidia-smi", &[(8.0, 0.0)]);
+    unread.gpus.value[0].vram_free_known = false;
+    for ram in [4.0, 32.0] {
+        let h = gather::hardware(&unread, ram);
+        assert_eq!((h.free_gpu_gb, h.gpu_reading_reliable, h.cards), (None, false, 1), "{ram} GB");
+        let f = fit(&h, Some(6.0), Some(1.0), 0.0, 8192, false);
+        assert_eq!(f.sum.unwrap().free_gpu_gb, None);
+        assert!(!f.reason.contains("on the graphics card"), "{}", f.reason);
+        if ram < 6.0 {
+            assert_eq!(f.badge, Badge::Unknown, "{}", f.reason);
+            assert!(f.reason.contains("could not be read"), "{}", f.reason);
+        } else {
+            assert_eq!(f.badge, Badge::Fits, "{}", f.reason);
+        }
+    }
+}
+
 // ---------- context, reasons, pins ----------
 
 #[tokio::test]
