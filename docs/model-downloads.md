@@ -1,8 +1,20 @@
 # Downloading models
 
 TOOL can search Hugging Face and download one public `.gguf` file into
-`<data folder>/models/<owner>/<repo>/`. There is no page for it yet; these are
-the gateway's routes. All of them are for the owner only.
+`<data folder>/models/<owner>/<repo>/`.
+
+On the page it is "Download a model", under the llama.cpp server. It searches
+when you press Search, shows each file's size and the quantization its name says
+("unknown" otherwise), and starts only after you tick the stated license. Pause
+keeps what arrived; "Cancel download" removes the partial file, after a second
+press. While a resume waits for its answer, "Stop checking" stops it. Closing
+the page does not stop a download. If an answer is lost, the page
+says it could not confirm, and shows what the gateway lists. It makes no claim
+about free space, speed of the model or whether it fits in memory. The
+gateway's Local Only lock stops downloads. The Local Only tick in the sidebar
+is only for what is sent from the chat, and does not.
+
+These are the gateway's routes. All of them are for the owner only.
 
 It happens only when you ask. It needs no login and sends none. With Local Only
 or Airplane Mode on, nothing is sent.
