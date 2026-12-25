@@ -42,12 +42,22 @@ impl Run {
         for (name, value) in [("user.name", "owner"), ("user.email", "o@example.invalid"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
             done_with(&["config", name, value], &ws, &[]);
         }
+        // No housekeeping in the background while the repository is set up: it
+        // would go on beside the test. The settings are taken out again below,
+        // so the owner's git has it on, as owners do.
+        let housekeeping = [("maintenance.auto", "false"), ("gc.auto", "0")];
+        for (name, value) in housekeeping {
+            done_with(&["config", name, value], &ws, &[]);
+        }
         std::fs::write(ws.join("a.txt"), "a\n").unwrap();
         done_with(&["add", "."], &ws, &[]);
         done_with(&["commit", "-qm", "one"], &ws, &[]);
         done_with(&["branch", "side"], &ws, &[]);
         done_with(&["tag", "v1"], &ws, &[]);
         prepare(&ws);
+        for (name, _) in housekeeping {
+            done_with(&["config", "--unset", name], &ws, &[]);
+        }
         let git_dir = ws.join(".git");
         let root = temp.path().join("runs");
         let seen = Seen { settings: Settings::Include, objects: git_dir.join("objects"), hooks: git_dir.join("hooks") };
@@ -129,7 +139,7 @@ fn a_run_that_changed_nothing_writes_nothing() {
     let out = run.take();
     assert_eq!(out, Outcome::default());
     let calls = CALLS.with_borrow(Clone::clone);
-    assert!(calls.iter().all(|c| c == "ls-files" || c == "config"), "{calls:?}");
+    assert!(calls.is_empty(), "no git is started: {calls:?}");
     assert_eq!(everything(&run.git_dir), before);
     assert!(!run.private.run_dir.exists(), "the private folder is deleted");
 }
@@ -152,6 +162,10 @@ fn a_commit_is_taken_over() {
 
 #[test]
 fn new_branches_tags_and_a_switch_are_taken_over() {
+    if !switches() {
+        // The older git's way is in `an_older_git_keeps_a_switch_aside`.
+        return;
+    }
     let run = Run::new();
     let main = run.id("main");
     run.command(&["switch", "-qc", "topic"]);
@@ -482,7 +496,7 @@ fn a_stop_at_any_step_leaves_the_repository_usable() {
     for step in [Step::Objects, Step::Kept, Step::Lock, Step::Refs, Step::Head, Step::Index, Step::Others] {
         // With and without a switch to another branch.
         for switched in [true, false] {
-            if step == Step::Head && !switched {
+            if switched && !switches() || step == Step::Head && !switched {
                 continue;
             }
             let run = Run::new();
@@ -852,6 +866,745 @@ fn a_repository_that_borrows_objects_from_outside_gets_no_take_over() {
     assert_eq!(everything(&run.git_dir), before);
 }
 
+/// Something of the owner's happens while the change is being prepared, the
+/// first time only. Returns how often it was prepared.
+fn while_preparing(run: &Run, mut first: impl FnMut(&Path) + 'static) -> (Outcome, usize) {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (seen, ws) = (count.clone(), run.ws.clone());
+    BEFORE_LOCK.set(Some(Box::new(move || {
+        if seen.get() == 0 {
+            first(&ws);
+        }
+        seen.set(seen.get() + 1);
+    })));
+    let out = run.take();
+    BEFORE_LOCK.set(None);
+    (out, count.get())
+}
+
+#[test]
+fn an_add_of_the_owners_during_the_preparation_wins() {
+    let run = Run::new();
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    let (out, _) = while_preparing(&run, |ws| {
+        std::fs::write(ws.join("owner.txt"), "o\n").unwrap();
+        done_with(&["add", "owner.txt"], ws, &[]);
+    });
+    assert_eq!(out.index_left, Some(Why::OwnerMoved), "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+    assert_eq!(run.id("refs/tool-kept/run-1/HEAD"), new);
+    assert_eq!(run.owner(&["diff", "--cached", "--name-only"]), "owner.txt");
+    assert!(!run.git_dir.join("index.lock").exists());
+}
+
+#[test]
+fn a_change_of_the_index_bytes_alone_is_prepared_again() {
+    let run = Run::new();
+    let new = run.commit("b.txt");
+    let (out, prepared) = while_preparing(&run, |ws| {
+        done_with(&["update-index", "--index-version", "4"], ws, &[]);
+    });
+    assert!(out.index_updated && prepared == 2, "{prepared}: {out:?}");
+    assert_eq!(run.id("main"), new);
+}
+
+#[test]
+fn a_lock_that_appears_during_the_preparation_stays() {
+    let run = Run::new();
+    let new = run.commit("b.txt");
+    let lock = run.git_dir.join("index.lock");
+    let theirs = lock.clone();
+    BEFORE_LOCK.set(Some(Box::new(move || std::fs::write(&theirs, "theirs").unwrap())));
+    let out = run.take();
+    BEFORE_LOCK.set(None);
+    assert_eq!(out.index_left, Some(Why::IndexLocked), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "theirs");
+    assert_eq!(run.id("refs/tool-kept/run-1/HEAD"), new);
+}
+
+/// A stop anywhere after the refs moved, and nothing later that fails, may
+/// read as "nothing was taken".
+#[test]
+fn what_was_applied_is_never_reported_as_nothing_taken() {
+    for step in [Step::Head, Step::Index, Step::Others] {
+        if step == Step::Head && !switches() {
+            continue;
+        }
+        let run = Run::new();
+        if switches() {
+            run.command(&["switch", "-qc", "topic"]);
+        }
+        let new = run.commit("b.txt");
+        STOP_AT.set(Some(step));
+        run.take();
+        STOP_AT.set(None);
+        // What comes after the unfinished change cannot be read.
+        std::fs::write(run.private.git_dir.join("HEAD"), "not a head\n").unwrap();
+        let out = recover(&run.private.run_dir, &run.git_dir);
+        assert!(out.nothing_taken.is_none(), "{step:?}: {out:?}");
+        assert!(out.created.iter().chain(&out.moved).any(|c| c.new == new) && out.index_updated, "{step:?}: {out:?}");
+        assert!(out.left_behind.iter().any(|l| l.contains("the rest of the take-over")), "{step:?}: {out:?}");
+    }
+}
+
+#[test]
+fn receiving_is_bounded_in_time_bytes_index_and_output() {
+    let plenty = Limits { receive: RECEIVE_LIMIT, fed: MAX_FED, index: MAX_INDEX, output: MAX_OUTPUT };
+    let cases = [
+        ("time", Limits { receive: Duration::ZERO, ..plenty }),
+        ("index", Limits { index: 10, ..plenty }),
+        ("output", Limits { output: 10, ..plenty }),
+        ("fed", Limits { fed: 1, ..plenty }),
+    ];
+    for (what, limits) in cases {
+        let run = Run::new();
+        run.commit("b.txt");
+        // All in one pack, so that the limit on packs is met too.
+        run.command(&["repack", "-adlq"]);
+        let before = run.id("main");
+        LIMITS.set(Some(limits));
+        let out = run.take();
+        LIMITS.set(None);
+        assert!(out.nothing_taken.is_some(), "{what}: {out:?}");
+        assert!(out.moved.is_empty() && !out.index_updated, "{what}: {out:?}");
+        assert_eq!(run.id("main"), before, "{what}");
+        assert!(!run.git_dir.join("index.lock").exists(), "{what}");
+    }
+}
+
+/// Only the folders that differ are read, and a submodule entry deep down is
+/// still found.
+#[test]
+fn a_submodule_entry_in_a_subfolder_is_found() {
+    let run = Run::new();
+    let head = run.id("HEAD");
+    run.command(&["update-index", "--add", "--cacheinfo", &format!("160000,{head},a/b/sub")]);
+    run.command(&["commit", "-qm", "deep"]);
+    run.command(&["update-index", "--force-remove", "a/b/sub"]);
+    let out = run.take();
+    assert_eq!(run.id("main"), head, "{out:?}");
+    assert!(out.kept.iter().any(|k| k.why == Why::Submodules), "{out:?}");
+}
+
+/// Whether the git these tests run with can switch a branch in a take-over.
+fn switches() -> bool {
+    let version = done_with(&["version"], Path::new("."), &[]);
+    eprintln!("ran with {version}");
+    let able = knows_symref_update(&version);
+    // A job that sets this is one whose switch tests must run.
+    let needed = std::env::var_os("TOOL_TEST_NEEDS_SWITCHES").is_some();
+    assert!(able || !needed, "TOOL_TEST_NEEDS_SWITCHES is set, and this git cannot switch: {version}");
+    able
+}
+
+#[test]
+fn an_older_git_keeps_a_switch_aside() {
+    assert!(knows_symref_update("git version 2.46.0") && knows_symref_update("git version 3.0.1.windows.1"));
+    assert!(!knows_symref_update("git version 2.39.5 (Apple Git-154)") && !knows_symref_update("something else"));
+    // A git said to be older, and the one that is there when it is older.
+    let mut said = vec![Some("git version 2.39.5 (Apple Git-154)")];
+    if !switches() {
+        said.push(None);
+    }
+    for version in said {
+        let run = Run::new();
+        let old = run.id("main");
+        run.command(&["switch", "-qc", "topic"]);
+        let new = run.commit("b.txt");
+        GIT_VERSION.set(version);
+        let out = run.take();
+        GIT_VERSION.set(None);
+        assert_eq!(out.index_left, Some(Why::OldGit), "{version:?}: {out:?}");
+        assert!(out.head.is_none() && out.created.is_empty(), "{version:?}: {out:?}");
+        assert!(out.left_behind.iter().any(|l| l.contains("2.46")), "{version:?}: {out:?}");
+        assert_eq!((run.id("HEAD"), run.id("refs/tool-kept/run-1/HEAD")), (old, new), "{version:?}");
+    }
+}
+
+#[test]
+fn a_head_switch_that_fails_is_changed_back() {
+    if !switches() {
+        return;
+    }
+    // A commit on the switched-to branch goes to git in one transaction with
+    // the switch. One on the branch HEAD stands on goes first, and the switch
+    // after it: there the owner switches in between.
+    for (committed, apart) in [("side", false), ("main", true)] {
+        let run = Run::new();
+        let old = run.id(committed);
+        if !apart {
+            run.command(&["switch", "-q", "side"]);
+        }
+        let new = run.commit("b.txt");
+        if apart {
+            run.command(&["switch", "-q", "side"]);
+        }
+        let git_dir = run.git_dir.clone();
+        let hook: Box<dyn FnMut()> = Box::new(move || {
+            let (file, text) = if apart { ("HEAD", "ref: refs/heads/side\n") } else { ("HEAD.lock", "") };
+            std::fs::write(git_dir.join(file), text).unwrap()
+        });
+        if apart {
+            BEFORE_SWITCH.set(Some(hook));
+        } else {
+            BEFORE_LOCK.set(Some(hook));
+        }
+        let out = run.take();
+        BEFORE_SWITCH.set(None);
+        BEFORE_LOCK.set(None);
+        let _ = std::fs::remove_file(run.git_dir.join("HEAD.lock"));
+        assert!(out.moved.is_empty() && out.head.is_none() && !out.index_updated, "{committed}: {out:?}");
+        // The owner's own switch, which TOOL cannot tell from its own without
+        // a line in the log: it stays and is named.
+        let named = out.left_behind.iter().any(|l| l.contains("HEAD was left on refs/heads/side"));
+        assert_eq!(named, apart, "{committed}: {out:?}");
+        assert!(apart || out.left_behind.is_empty(), "{committed}: {out:?}");
+        if !apart {
+            assert_eq!(out.index_left, Some(Why::Refused), "{out:?}");
+            assert_eq!(run.id("refs/tool-kept/run-1/HEAD"), new);
+        }
+        assert_eq!(run.id(committed), old, "{out:?}");
+        assert_eq!(run.owner(&["for-each-ref", "--contains", &new, "--count=1", "refs/heads"]), "", "{out:?}");
+        assert!(!run.owner(&["for-each-ref", "--contains", &new]).is_empty(), "{committed}: {out:?}");
+        let stands_on = if apart { "refs/heads/side" } else { "refs/heads/main" };
+        assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), stands_on, "{out:?}");
+        run.usable();
+    }
+}
+
+/// A rebase of `side` stopped at a conflict, and a run that moves `side`.
+#[test]
+fn a_branch_being_rebased_stays() {
+    for end in ["--continue", "--abort"] {
+        let run = Run::after(|ws| {
+            for (branch, text) in [("side", "side\n"), ("main", "main\n")] {
+                done_with(&["switch", "-q", branch], ws, &[]);
+                std::fs::write(ws.join("a.txt"), text).unwrap();
+                done_with(&["commit", "-qam", branch], ws, &[]);
+            }
+            done_with(&["switch", "-q", "side"], ws, &[]);
+            assert!(!host_git(&["rebase", "main"], ws, &[]).status.success(), "it stops at the conflict");
+        });
+        let side = run.id("side");
+        let tree = run.command(&["rev-parse", "main^{tree}"]);
+        let new = run.command(&["commit-tree", &tree, "-m", "run", "-p", "main"]);
+        // git in the private folder knows of no rebase there.
+        run.command(&["update-ref", "refs/heads/side", &new]);
+        let out = run.take();
+        assert_eq!(run.id("side"), side, "{out:?}");
+        assert!(out.kept.iter().any(|k| k.id == new && k.why == Why::InProgress), "{out:?}");
+        if end == "--continue" {
+            std::fs::write(run.ws.join("a.txt"), "both\n").unwrap();
+            run.owner(&["add", "a.txt"]);
+        }
+        run.owner(&["-c", "core.editor=true", "rebase", end]);
+        assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/side");
+        assert_eq!(run.id("refs/tool-kept/run-1/heads/side"), new);
+    }
+}
+
+#[test]
+fn a_branch_a_rebase_or_bisect_names_stays() {
+    let cases = [
+        ("rebase-apply/head-name", "refs/heads/side\n"),
+        ("worktrees/w/rebase-merge/head-name", "refs/heads/side\n"),
+        ("rebase-merge/update-refs", "refs/heads/side\n0\n0\n"),
+        ("BISECT_START", "side\n"),
+        // A folder where the file would be: it cannot be told.
+        ("worktrees/w/BISECT_START/x", ""),
+    ];
+    for (file, content) in cases {
+        let run = Run::new();
+        let old = run.id("side");
+        let tree = run.command(&["rev-parse", "HEAD^{tree}"]);
+        let new = run.command(&["commit-tree", &tree, "-m", "two", "-p", &old]);
+        run.command(&["update-ref", "refs/heads/side", &new]);
+        let at = run.git_dir.join(file);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, content).unwrap();
+        let out = run.take();
+        assert_eq!(run.id("side"), old, "{file}: {out:?}");
+        assert!(out.kept.iter().any(|k| k.id == new), "{file}: {out:?}");
+    }
+}
+
+/// The branch moved, the new index not in: recovery moves the branch back.
+fn moved_back(run: &Run, old: &str, new: &str, out: &Outcome) {
+    assert!(out.moved.is_empty() && !out.index_updated, "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+    assert_eq!(run.id("refs/tool-kept/run-1/HEAD"), new, "{out:?}");
+    run.usable();
+}
+
+#[test]
+fn recovery_moves_back_when_the_owner_removed_the_lock() {
+    let run = Run::new();
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    std::fs::remove_file(run.git_dir.join("index.lock")).unwrap();
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    moved_back(&run, &old, &new, &out);
+}
+
+#[cfg(windows)]
+#[test]
+fn recovery_moves_back_when_the_index_cannot_be_replaced() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let run = Run::new();
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    let held_open = std::fs::OpenOptions::new().read(true).share_mode(3).open(run.git_dir.join("index")).unwrap();
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    drop(held_open);
+    moved_back(&run, &old, &new, &out);
+}
+
+#[test]
+fn the_staging_area_from_before_is_held_after_a_recovery_too() {
+    let run = Run::after(|ws| {
+        std::fs::write(ws.join("c.txt"), "c\n").unwrap();
+        done_with(&["add", "c.txt"], ws, &[]);
+    });
+    run.command(&["reset", "-q"]);
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert_eq!(out.index_before.as_deref(), Some("refs/tool-kept/run-1/index-before"), "{out:?}");
+    assert!(run.owner(&["ls-tree", "--name-only", "refs/tool-kept/run-1/index-before"]).contains("c.txt"));
+}
+
+/// An error late in the take-over, from the lock or the journal.
+#[test]
+fn an_error_after_the_objects_came_in_still_holds_the_commits() {
+    for blocked in ["tool-index", "journal"] {
+        let run = Run::new();
+        let old = run.id("main");
+        let new = run.commit("b.txt");
+        let at = match blocked {
+            "tool-index" => run.git_dir.join("tool-index-run-1"),
+            _ => run.private.run_dir.join("takeover.next"),
+        };
+        // A folder where the file is to be written.
+        BEFORE_LOCK.set(Some(Box::new(move || std::fs::create_dir(&at).unwrap())));
+        let out = run.take();
+        BEFORE_LOCK.set(None);
+        assert!(out.nothing_taken.is_some() && out.moved.is_empty(), "{blocked}: {out:?}");
+        assert_eq!((run.id("main"), run.id("refs/tool-kept/run-1/HEAD")), (old, new), "{blocked}: {out:?}");
+        assert!(!run.git_dir.join("index.lock").exists(), "{blocked}");
+        if blocked == "journal" {
+            assert!(!run.git_dir.join("tool-index-run-1").exists(), "{out:?}");
+        }
+    }
+}
+
+/// A commit on the branch HEAD stands on and then a switch go to git one after
+/// the other; a stop between the two is finished.
+#[test]
+fn a_stop_between_the_branch_and_the_switch_is_finished() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    let new = run.commit("b.txt");
+    run.command(&["switch", "-qc", "topic"]);
+    let top = run.commit("c.txt");
+    STOP_AT.set(Some(Step::Head));
+    run.take();
+    STOP_AT.set(None);
+    assert_eq!((run.id("main"), run.owner(&["symbolic-ref", "HEAD"])), (new.clone(), "refs/heads/main".into()));
+    assert!(run.git_dir.join("index.lock").exists());
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.index_updated && out.left_behind.is_empty(), "{out:?}");
+    assert_eq!(out.head.as_deref(), Some("ref: refs/heads/topic"), "{out:?}");
+    assert_eq!((run.id("main"), run.id("topic"), run.owner(&["symbolic-ref", "HEAD"])), (new, top, "refs/heads/topic".into()));
+    assert_eq!(run.owner(&["status", "--porcelain"]), "");
+    run.usable();
+}
+
+/// What the owner can start while the gateway is down.
+const IN_THE_WAY: [&str; 3] = ["merge", "bisect", "worktree"];
+
+fn put_in_the_way(run: &Run, what: &str) {
+    match what {
+        "merge" => std::fs::write(run.git_dir.join("MERGE_HEAD"), format!("{}\n", run.id("v1"))).unwrap(),
+        "bisect" => std::fs::write(run.git_dir.join("BISECT_START"), "main\n").unwrap(),
+        _ => {
+            let other = run.ws.parent().unwrap().join("other");
+            run.owner(&["worktree", "add", "-q", "-f", other.to_str().unwrap(), "main"]);
+        }
+    }
+}
+
+#[test]
+fn recovery_asks_again_and_puts_the_branch_back() {
+    for what in IN_THE_WAY {
+        // Stopped before the refs moved, and after.
+        for step in [Step::Refs, Step::Index] {
+            let run = Run::new();
+            let old = run.id("main");
+            let new = run.commit("b.txt");
+            STOP_AT.set(Some(step));
+            run.take();
+            STOP_AT.set(None);
+            put_in_the_way(&run, what);
+            let out = recover(&run.private.run_dir, &run.git_dir);
+            assert!(out.left_behind.iter().any(|l| l.contains("it was not finished")), "{what} {step:?}: {out:?}");
+            assert!(!out.index_updated, "{what} {step:?}: {out:?}");
+            // A bisect has main: once there, it stays where the run put it. A
+            // second worktree of the branch this one stands on does not hold it.
+            if what == "bisect" && step == Step::Index {
+                assert_eq!(run.id("main"), new, "{out:?}");
+                let named = |l: &String| l.contains("refs/heads/main") && l.contains("rebase or bisect");
+                assert!(out.left_behind.iter().any(named), "{out:?}");
+            } else {
+                assert!(out.moved.is_empty(), "{what} {step:?}: {out:?}");
+                assert_eq!(run.id("main"), old, "{what} {step:?}: {out:?}");
+            }
+            assert!(!run.git_dir.join("index.lock").exists(), "{what} {step:?}");
+        }
+    }
+}
+
+/// Without a new index there is one too: the branch goes back.
+#[test]
+fn recovery_asks_again_where_the_index_stays() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    let old = run.id("main");
+    let tree = run.command(&["rev-parse", "HEAD^{tree}"]);
+    let new = run.command(&["commit-tree", &tree, "-m", "same files", "-p", "main"]);
+    run.command(&["update-ref", "refs/heads/main", &new]);
+    run.command(&["symbolic-ref", "HEAD", "refs/heads/side"]);
+    STOP_AT.set(Some(Step::Head));
+    run.take();
+    STOP_AT.set(None);
+    assert_eq!(run.id("main"), new);
+    put_in_the_way(&run, "merge");
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.left_behind.iter().any(|l| l.contains("it was not finished")), "{out:?}");
+    assert_eq!((run.id("main"), run.owner(&["symbolic-ref", "HEAD"])), (old, "refs/heads/main".into()), "{out:?}");
+}
+
+/// The new index is in, so nothing is moved back: it is said.
+#[test]
+fn recovery_says_so_when_the_index_is_already_in() {
+    let run = Run::new();
+    let old = run.id("main");
+    run.commit("b.txt");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    std::fs::rename(run.git_dir.join("index.lock"), run.git_dir.join("index")).unwrap();
+    run.owner(&["update-ref", "refs/heads/main", &old]);
+    put_in_the_way(&run, "merge");
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.left_behind.iter().any(|l| l.contains("so check `git status`")), "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+}
+
+#[test]
+fn a_staging_area_that_cannot_be_held_is_named() {
+    let run = Run::after(|ws| {
+        std::fs::write(ws.join("c.txt"), "c\n").unwrap();
+        done_with(&["add", "c.txt"], ws, &[]);
+        // A ref below the name leaves no room for it.
+        done_with(&["update-ref", "refs/tool-kept/run-1/index-before/x", "HEAD"], ws, &[]);
+    });
+    let tree = run.owner(&["write-tree"]);
+    run.command(&["reset", "-q"]);
+    let out = run.take();
+    assert!(!out.index_updated && out.index_before.is_none(), "{out:?}");
+    assert_eq!((out.index_left, run.owner(&["write-tree"])), (Some(Why::IndexNotKept), tree.clone()), "{out:?}");
+    assert!(out.left_behind.iter().any(|l| l.contains(&tree)), "{tree}: {out:?}");
+    assert!(out.folder_kept.is_some(), "{out:?}");
+}
+
+#[test]
+fn a_git_too_old_for_a_private_folder_is_told_apart() {
+    let run = Run::new();
+    for (version, old) in [
+        ("git version 2.35.7", true),
+        ("git version 2.36.0", false),
+        ("git version 2.39.5 (Apple Git-154)", false),
+        ("git version 2.56.1.windows.2", false),
+        ("something else", true),
+    ] {
+        GIT_VERSION.set(Some(version));
+        let said = too_old(&run.ws);
+        GIT_VERSION.set(None);
+        assert_eq!(said.is_some(), old, "{version}");
+    }
+    assert_eq!(too_old(&run.ws), None, "the git these tests run with");
+}
+
+/// A new branch or tag never takes a short name that is another ref's, nor one
+/// git reads as something else.
+#[test]
+fn a_new_ref_does_not_take_a_short_name() {
+    let run = Run::after(|ws| {
+        done_with(&["update-ref", "refs/remotes/origin/main", "HEAD"], ws, &[]);
+    });
+    let head = run.id("HEAD");
+    let held = [
+        "refs/tags/main",
+        "refs/tags/Side",
+        "refs/heads/v1",
+        "refs/heads/origin/main",
+        "refs/tags/ORIGIN/Main",
+        "refs/tags/HEAD",
+        "refs/heads/fetch_head",
+        "refs/heads/RELEASE_ONE",
+    ];
+    for name in held.iter().copied().chain(["refs/heads/fine", "refs/tags/twin", "refs/heads/twin"]) {
+        run.command(&["update-ref", name, &head]);
+    }
+    let out = run.take();
+    let created: Vec<&str> = out.created.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(created, ["refs/heads/fine", "refs/heads/twin"], "{out:?}");
+    for name in held.iter().copied().chain(["refs/tags/twin"]) {
+        let kept = format!("refs/tool-kept/run-1/{}", name.strip_prefix("refs/").unwrap());
+        assert!(out.kept.iter().any(|k| k.ref_name == kept && k.why == Why::NameTaken), "{name}: {out:?}");
+    }
+}
+
+#[test]
+fn a_switch_to_a_new_branch_with_a_taken_name_is_not_made() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    run.command(&["switch", "-qc", "v1"]);
+    let new = run.commit("b.txt");
+    let out = run.take();
+    assert_eq!(out.index_left, Some(Why::NameTaken), "{out:?}");
+    assert!(out.created.is_empty() && out.head.is_none(), "{out:?}");
+    assert_eq!(run.id("refs/tool-kept/run-1/HEAD"), new);
+}
+
+/// The included file changes while the change is prepared.
+#[test]
+fn a_change_of_an_included_settings_file_is_prepared_again() {
+    for there in [true, false] {
+        let run = Run::after(|ws| {
+            // Outside the git folder: one inside it gets no private folder.
+            done_with(&["config", "include.path", "../outer.cfg"], ws, &[]);
+            std::fs::write(ws.join("outer.cfg"), "[include]\n\tpath = inner.cfg\n").unwrap();
+        });
+        let inner = run.ws.join("inner.cfg");
+        if there {
+            std::fs::write(&inner, "[x]\n\ty = 1\n").unwrap();
+        }
+        let new = run.commit("b.txt");
+        let (out, prepared) = while_preparing(&run, |ws| {
+            std::fs::write(ws.join("inner.cfg"), "[x]\n\ty = 2\n").unwrap();
+        });
+        assert!(out.index_updated && prepared == 2, "{there} {prepared}: {out:?}");
+        assert_eq!(run.id("main"), new);
+    }
+}
+
+#[test]
+fn an_index_lock_held_for_a_moment_is_waited_for() {
+    let run = Run::new();
+    let new = run.commit("b.txt");
+    let lock = run.git_dir.join("index.lock");
+    BEFORE_LOCK.set(Some(Box::new(move || {
+        std::fs::write(&lock, "theirs").unwrap();
+        let lock = lock.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            std::fs::remove_file(lock).unwrap();
+        });
+    })));
+    let out = run.take();
+    BEFORE_LOCK.set(None);
+    assert!(out.index_updated, "{out:?}");
+    assert_eq!(run.id("main"), new);
+}
+
+/// A try that changed nothing is not recovered as one that had begun.
+#[test]
+fn a_failed_try_is_not_left_in_the_journal() {
+    let run = Run::new();
+    let new = run.commit("b.txt");
+    let theirs = run.git_dir.join("refs/heads/main.lock");
+    let lock = theirs.clone();
+    BEFORE_LOCK.set(Some(Box::new(move || std::fs::write(&lock, "").unwrap())));
+    let out = run.take();
+    BEFORE_LOCK.set(None);
+    assert_eq!(out.index_left, Some(Why::Refused), "{out:?}");
+    std::fs::remove_file(theirs).unwrap();
+    let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+    let journal: Journal = serde_json::from_slice(&journal).unwrap();
+    assert!(journal.plan.is_none() && journal.lock.is_none(), "{journal:?}");
+    // The owner brings the branch there themselves.
+    run.owner(&["update-ref", "refs/heads/main", &new]);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.moved.is_empty(), "{out:?}");
+}
+
+#[test]
+fn a_disk_without_hard_links_is_found_before_the_work() {
+    let run = Run::new();
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    LINKS_FAIL.set(true);
+    let out = run.take();
+    LINKS_FAIL.set(false);
+    assert!(out.nothing_taken.as_deref().is_some_and(|l| l.contains("hard link")), "{out:?}");
+    let calls = CALLS.with_borrow(Clone::clone);
+    assert!(!calls.iter().any(|c| c == "update-index" || c == "write-tree"), "{calls:?}");
+    assert_eq!((run.id("main"), run.id("refs/tool-kept/run-1/HEAD")), (old, new), "{out:?}");
+    let left: Vec<_> = std::fs::read_dir(&run.git_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(!left.iter().any(|n| n.to_string_lossy().starts_with("tool-") || n == "index.lock"), "{left:?}");
+}
+
+/// A switch with no new index is done with the switch: nothing is asked again
+/// and nothing goes back.
+#[test]
+fn a_finished_switch_without_an_index_is_left() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    let old = run.id("main");
+    run.command(&["symbolic-ref", "HEAD", "refs/heads/side"]);
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    assert!(run.git_dir.join("index.lock").exists());
+    let other = run.ws.parent().unwrap().join("other");
+    run.owner(&["worktree", "add", "-q", other.to_str().unwrap(), "main"]);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.left_behind.is_empty(), "{out:?}");
+    assert_eq!((run.owner(&["symbolic-ref", "HEAD"]), run.id("main")), ("refs/heads/side".into(), old), "{out:?}");
+    assert!(!run.git_dir.join("index.lock").exists());
+}
+
+/// The branch switched to, rebased in another worktree while the gateway was
+/// down. Also where the owner removed TOOL's lock.
+#[test]
+fn a_branch_rebased_in_another_worktree_is_not_moved_back() {
+    if !switches() {
+        return;
+    }
+    for lock_gone in [false, true] {
+        let run = Run::new();
+        run.command(&["switch", "-q", "side"]);
+        let new = run.commit("b.txt");
+        STOP_AT.set(Some(Step::Index));
+        run.take();
+        STOP_AT.set(None);
+        let other = run.ws.parent().unwrap().join("other");
+        run.owner(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+        let rebase = run.git_dir.join("worktrees/other/rebase-merge");
+        std::fs::create_dir_all(&rebase).unwrap();
+        std::fs::write(rebase.join("head-name"), "refs/heads/side\n").unwrap();
+        if lock_gone {
+            std::fs::remove_file(run.git_dir.join("index.lock")).unwrap();
+        }
+        let out = recover(&run.private.run_dir, &run.git_dir);
+        let named = |l: &String| l.contains("refs/heads/side") && l.contains("rebase or bisect");
+        assert!(out.left_behind.iter().any(named), "{lock_gone}: {out:?}");
+        // The branch stays; HEAD goes back to where the staging area is from.
+        assert_eq!((run.id("side"), run.owner(&["symbolic-ref", "HEAD"])), (new, "refs/heads/main".into()), "{lock_gone}: {out:?}");
+        assert!(!run.git_dir.join("index.lock").exists(), "{lock_gone}");
+    }
+}
+
+#[test]
+fn a_new_branch_checked_out_in_another_worktree_is_not_taken_away() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    run.command(&["switch", "-qc", "topic"]);
+    let new = run.commit("b.txt");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    let other = run.ws.parent().unwrap().join("other");
+    run.owner(&["worktree", "add", "-q", "-f", other.to_str().unwrap(), "topic"]);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    let named = |l: &String| l.contains("refs/heads/topic") && l.contains("another worktree");
+    assert!(out.left_behind.iter().any(named), "{out:?}");
+    assert_eq!((run.id("topic"), run.owner(&["symbolic-ref", "HEAD"])), (new, "refs/heads/main".into()), "{out:?}");
+    assert!(!run.git_dir.join("index.lock").exists());
+}
+
+#[test]
+fn a_lock_that_could_not_be_removed_stays_in_the_journal() {
+    let run = Run::new();
+    run.commit("b.txt");
+    let theirs = run.git_dir.join("refs/heads/main.lock");
+    let lock = theirs.clone();
+    BEFORE_LOCK.set(Some(Box::new(move || std::fs::write(&lock, "").unwrap())));
+    UNLOCK_FAILS.set(true);
+    run.take();
+    UNLOCK_FAILS.set(false);
+    BEFORE_LOCK.set(None);
+    std::fs::remove_file(theirs).unwrap();
+    assert!(run.git_dir.join("index.lock").exists());
+    let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+    let journal: Journal = serde_json::from_slice(&journal).unwrap();
+    assert!(journal.lock.is_some(), "{journal:?}");
+    recover(&run.private.run_dir, &run.git_dir);
+    assert!(!run.git_dir.join("index.lock").exists());
+}
+
+#[test]
+fn an_include_that_appears_while_the_files_are_read_is_listed() {
+    let run = Run::after(|ws| {
+        done_with(&["config", "include.path", "../outer.cfg"], ws, &[]);
+        std::fs::write(ws.join("outer.cfg"), "[x]\n\ty = 1\n").unwrap();
+    });
+    let new = run.commit("b.txt");
+    let outer = run.ws.join("outer.cfg");
+    let read = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = read.clone();
+    BETWEEN_LISTS.set(Some(Box::new(move || {
+        std::fs::write(&outer, "[include]\n\tpath = inner.cfg\n").unwrap();
+        count.set(count.get() + 1);
+    })));
+    let out = run.take();
+    BETWEEN_LISTS.set(None);
+    assert!(out.index_updated && read.get() == 2, "{}: {out:?}", read.get());
+    assert_eq!(run.id("main"), new);
+}
+#[test]
+fn a_run_gets_read_only_git_where_nothing_could_be_taken_over() {
+    let run = Run::new();
+    assert_eq!(why_read_only_git(&run.ws), None);
+    GIT_VERSION.set(Some("git version 2.34.1"));
+    let old = why_read_only_git(&run.ws);
+    GIT_VERSION.set(None);
+    assert!(old.is_some_and(|l| l.contains("2.36")), "{old:?}");
+    run.owner(&["config", "include.path", "%(prefix)/no-such-settings-of-a-test"]);
+    let said = why_read_only_git(&run.ws);
+    assert!(said.is_some_and(|l| l.contains("cannot follow")), "{said:?}");
+}
+
+/// What `can_lock` leaves when the gateway is killed in it.
+#[test]
+fn recovery_removes_an_empty_probe_file() {
+    let run = Run::new();
+    let (first, second) = (run.git_dir.join("tool-link-run-1"), run.git_dir.join("tool-link-run-1-2"));
+    std::fs::write(&first, "").unwrap();
+    std::fs::write(&second, "not TOOL's").unwrap();
+    recover(&run.private.run_dir, &run.git_dir);
+    assert!(!first.exists() && second.exists());
+}
+
 /// The run's commit, on `main`.
 fn committed() -> (Run, String) {
     let run = Run::new();
@@ -979,6 +1732,7 @@ fn a_lock_that_is_no_longer_tools_is_not_made_the_index() {
 #[test]
 fn a_finished_change_does_not_make_another_lock_the_index() {
     let (run, new) = committed();
+    let before = run.id("main");
     STOP_AT.set(Some(Step::Index));
     run.take();
     STOP_AT.set(None);
@@ -988,5 +1742,436 @@ fn a_finished_change_does_not_make_another_lock_the_index() {
     assert_eq!(std::fs::read(run.git_dir.join("index")).unwrap(), index, "{out:?}");
     assert_eq!(std::fs::read(run.git_dir.join("index.lock")).unwrap(), b"another's");
     assert!(!out.index_updated && out.left_behind.iter().any(|l| l.contains("index lock was gone")), "{out:?}");
-    assert_eq!(run.id("main"), new);
+    // Not left moved with the staging area from before: put back and held.
+    assert_eq!(run.id("main"), before, "{out:?}");
+    assert!(out.kept.iter().any(|k| k.id == new), "{out:?}");
 }
+
+/// Stopped after the old staging area was held and before the new one went in.
+#[test]
+fn recovery_that_puts_the_index_in_says_where_the_old_one_is_held() {
+    for step in [Step::Refs, Step::Index] {
+        let run = Run::after(|ws| {
+            std::fs::write(ws.join("c.txt"), "c\n").unwrap();
+            done_with(&["add", "c.txt"], ws, &[]);
+        });
+        run.commit("b.txt");
+        STOP_AT.set(Some(step));
+        run.take();
+        STOP_AT.set(None);
+        let out = recover(&run.private.run_dir, &run.git_dir);
+        assert!(out.index_updated, "{step:?}: {out:?}");
+        assert_eq!(out.index_before.as_deref(), Some("refs/tool-kept/run-1/index-before"), "{step:?}: {out:?}");
+    }
+}
+
+#[test]
+fn recovery_that_cannot_hold_the_old_staging_area_puts_no_index_in() {
+    let run = Run::after(|ws| {
+        std::fs::write(ws.join("c.txt"), "c\n").unwrap();
+        done_with(&["add", "c.txt"], ws, &[]);
+    });
+    let old = run.id("main");
+    run.commit("b.txt");
+    let tree = run.owner(&["write-tree"]);
+    STOP_AT.set(Some(Step::Refs));
+    run.take();
+    STOP_AT.set(None);
+    let index = std::fs::read(run.git_dir.join("index")).unwrap();
+    fail(&[("index-before", false)]);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{out:?}");
+    assert!(!out.index_updated && out.index_before.is_none(), "{out:?}");
+    assert_eq!(std::fs::read(run.git_dir.join("index")).unwrap(), index, "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+    assert!(out.left_behind.iter().any(|l| l.contains(&tree) && l.contains("not replaced")), "{out:?}");
+    assert!(!run.git_dir.join("index.lock").exists());
+}
+
+/// The first commit looked at has a folder too large to read, which leaves
+/// git's answer half read. The next one is asked about all the same.
+#[test]
+fn after_a_folder_that_cannot_be_read_the_next_commit_is_still_checked() {
+    let run = Run::new();
+    let head = run.id("HEAD");
+    let blob = run.command_with(&["hash-object", "-w", "--stdin"], b"x\n");
+    let name = "n".repeat(200);
+    let entries: String = (0..MAX_SMALL / 200 + 1).map(|n| format!("100644 blob {blob}\t{name}{n:07}\n")).collect();
+    let large = run.command_with(&["mktree"], entries.as_bytes());
+    let small = run.command(&["rev-parse", "HEAD^{tree}"]);
+    let commit = |tree: &str, message: String| run.command(&["commit-tree", tree, "-p", &head, "-m", &message]);
+    // Commits are looked at in the order of their ids.
+    let first = (0..).map(|n| commit(&large, format!("large {n}"))).find(|id| id.as_str() < "8").unwrap();
+    let second = (0..).map(|n| commit(&small, format!("small {n}"))).find(|id| *id > first).unwrap();
+    run.command(&["update-ref", "refs/heads/large", &first]);
+    run.command(&["update-ref", "refs/heads/small", &second]);
+    let out = run.take();
+    assert_eq!(run.id("small"), second, "{out:?}");
+    assert!(out.kept.iter().any(|k| k.id == first && k.why == Why::NotChecked), "{out:?}");
+}
+
+#[test]
+fn recovery_offers_no_merge_for_a_submodule_change_or_an_unchecked_commit() {
+    for unchecked in [false, true] {
+        let run = Run::new();
+        let new = if unchecked {
+            run.commit("b.txt")
+        } else {
+            let id = run.id("HEAD");
+            run.command(&["update-index", "--add", "--cacheinfo", &format!("160000,{id},sub")]);
+            run.command(&["commit", "-qm", "sub"]);
+            run.command(&["rev-parse", "HEAD"])
+        };
+        if unchecked {
+            fail(&[(new.as_str(), false)]);
+        }
+        let out = recover(&run.private.run_dir, &run.git_dir);
+        assert!(FAILING.with_borrow(Vec::is_empty), "{out:?}");
+        let head = out.kept.iter().find(|k| k.ref_name == "refs/tool-kept/run-1/HEAD");
+        assert!(head.is_some_and(|k| k.id == new && k.command.is_none()), "{unchecked}: {out:?}");
+    }
+}
+
+/// `apart`: the branch HEAD stands on moves too, so the switch is a call of
+/// its own.
+#[test]
+fn a_switch_that_reported_a_failure_is_switched_back_first() {
+    if !switches() {
+        return;
+    }
+    for apart in [false, true] {
+        let run = Run::new();
+        let old = run.id("main");
+        if apart {
+            run.commit("a2.txt");
+        }
+        run.command(&["switch", "-qc", "topic"]);
+        let new = run.commit("b.txt");
+        fail(&[("symref-update", true)]);
+        let out = run.take();
+        assert!(FAILING.with_borrow(Vec::is_empty), "{apart}: {out:?}");
+        assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/main", "{apart}: {out:?}");
+        assert_eq!(run.owner(&["for-each-ref", "refs/heads/topic"]), "", "{apart}: {out:?}");
+        assert_eq!(run.id("main"), old, "{apart}: {out:?}");
+        assert!(out.created.is_empty() && out.moved.is_empty() && out.head.is_none(), "{apart}: {out:?}");
+        assert!(out.kept.iter().any(|k| k.id == new), "{apart}: {out:?}");
+        run.usable();
+    }
+}
+
+/// HEAD was switched and nothing shows that TOOL did it.
+#[test]
+fn a_switch_the_log_does_not_show_is_left_where_it_is() {
+    if !switches() {
+        return;
+    }
+    for apart in [false, true] {
+        let run = Run::new();
+        let old = run.id("main");
+        if apart {
+            run.commit("a2.txt");
+        }
+        run.command(&["switch", "-qc", "topic"]);
+        let new = run.commit("b.txt");
+        fail(&[("symref-update", true)]);
+        NO_HEAD_LOG.set(true);
+        let out = run.take();
+        NO_HEAD_LOG.set(false);
+        assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/topic", "{apart}: {out:?}");
+        assert_eq!((run.id("topic"), run.id("main")), (new, old), "{apart}: {out:?}");
+        let named = |l: &String| l.contains("refs/heads/topic") && l.contains("HEAD stands on it");
+        assert!(out.left_behind.iter().any(named), "{apart}: {out:?}");
+        let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+        let journal: Journal = serde_json::from_slice(&journal).unwrap();
+        assert!(journal.unsettled, "{apart}: {journal:?}");
+    }
+}
+
+/// `side` has a commit of its own, so that a switch to it changes the files.
+fn with_side_apart() -> Run {
+    Run::after(|ws| {
+        done_with(&["switch", "-q", "side"], ws, &[]);
+        std::fs::write(ws.join("s.txt"), "s\n").unwrap();
+        done_with(&["add", "s.txt"], ws, &[]);
+        done_with(&["commit", "-qm", "on side"], ws, &[]);
+        done_with(&["switch", "-q", "main"], ws, &[]);
+    })
+}
+
+#[test]
+fn a_switch_to_an_unchanged_branch_the_log_does_not_show_is_named() {
+    if !switches() {
+        return;
+    }
+    for apart in [false, true] {
+        let run = with_side_apart();
+        let old = run.id("main");
+        if apart {
+            run.commit("b.txt");
+        }
+        run.command(&["switch", "-q", "side"]);
+        fail(&[("symref-update", true)]);
+        NO_HEAD_LOG.set(true);
+        let out = run.take();
+        NO_HEAD_LOG.set(false);
+        assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/side", "{apart}: {out:?}");
+        assert_eq!(run.id("main"), old, "{apart}: {out:?}");
+        assert!(out.head.is_none() && out.moved.is_empty(), "{apart}: {out:?}");
+        assert!(out.left_behind.iter().any(|l| l.contains("HEAD was left on refs/heads/side")), "{apart}: {out:?}");
+        assert!(out.left_behind.iter().any(|l| l.contains("check `git status`")), "{apart}: {out:?}");
+        let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+        let journal: Journal = serde_json::from_slice(&journal).unwrap();
+        assert!(journal.unsettled, "{apart}: {journal:?}");
+    }
+}
+
+/// The index cannot go in and HEAD cannot be switched back.
+#[test]
+fn a_branch_head_stays_on_is_not_taken_away_when_the_index_cannot_go_in() {
+    if !switches() {
+        return;
+    }
+    for apart in [false, true] {
+        let run = Run::new();
+        let old = run.id("main");
+        if apart {
+            run.commit("a2.txt");
+        }
+        run.command(&["switch", "-qc", "topic"]);
+        let new = run.commit("b.txt");
+        let git_dir = run.git_dir.clone();
+        let happen = move || {
+            std::fs::write(git_dir.join("HEAD.lock"), "").unwrap();
+            std::fs::remove_file(git_dir.join("index.lock")).unwrap();
+            std::fs::write(git_dir.join("index.lock"), "another's").unwrap();
+        };
+        MEANWHILE.set(Some((Step::Index, Box::new(happen))));
+        let out = run.take();
+        std::fs::remove_file(run.git_dir.join("HEAD.lock")).unwrap();
+        assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/topic", "{apart}: {out:?}");
+        assert_eq!((run.id("topic"), run.id("main")), (new, old), "{apart}: {out:?}");
+        let named = |l: &String| l.contains("refs/heads/topic") && l.contains("HEAD stands on it");
+        assert!(out.left_behind.iter().any(named), "{apart}: {out:?}");
+        let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+        let journal: Journal = serde_json::from_slice(&journal).unwrap();
+        assert!(journal.unsettled, "{apart}: {journal:?}");
+    }
+}
+
+/// The index cannot go in, and HEAD cannot be switched back from a branch the
+/// run did not change.
+#[test]
+fn a_head_that_cannot_be_switched_back_is_named() {
+    if !switches() {
+        return;
+    }
+    let run = with_side_apart();
+    run.command(&["switch", "-q", "side"]);
+    let git_dir = run.git_dir.clone();
+    let happen = move || {
+        std::fs::write(git_dir.join("HEAD.lock"), "").unwrap();
+        std::fs::remove_file(git_dir.join("index.lock")).unwrap();
+        std::fs::write(git_dir.join("index.lock"), "another's").unwrap();
+    };
+    MEANWHILE.set(Some((Step::Index, Box::new(happen))));
+    let out = run.take();
+    std::fs::remove_file(run.git_dir.join("HEAD.lock")).unwrap();
+    assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/side", "{out:?}");
+    let named = |l: &String| l.contains("HEAD was left on refs/heads/side") && l.contains("could not be switched back");
+    assert!(out.left_behind.iter().any(named), "{out:?}");
+    let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+    let journal: Journal = serde_json::from_slice(&journal).unwrap();
+    assert!(journal.unsettled, "{journal:?}");
+}
+
+#[test]
+fn what_cannot_be_read_after_an_undo_is_not_listed_as_taken_over() {
+    let (run, new) = committed();
+    replace_the_lock(&run);
+    UNREAD_AFTER_UNDO.set(true);
+    let out = run.take();
+    UNREAD_AFTER_UNDO.set(false);
+    assert!(out.moved.is_empty() && out.created.is_empty() && out.head.is_none(), "{out:?}");
+    assert!(out.left_behind.iter().any(|l| l.contains("check `git status`")), "{out:?}");
+    assert!(out.kept.iter().any(|k| k.id == new), "{out:?}");
+    let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+    let journal: Journal = serde_json::from_slice(&journal).unwrap();
+    assert!(journal.unsettled, "{journal:?}");
+}
+
+#[test]
+fn a_switch_that_cannot_be_read_after_an_undo_is_not_listed() {
+    if !switches() {
+        return;
+    }
+    let run = with_side_apart();
+    run.command(&["switch", "-q", "side"]);
+    replace_the_lock(&run);
+    UNREAD_AFTER_UNDO.set(true);
+    let out = run.take();
+    UNREAD_AFTER_UNDO.set(false);
+    assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/main", "{out:?}");
+    assert!(out.head.is_none(), "{out:?}");
+}
+
+/// The run moved `main` and switched to a branch at the same commit. TOOL's
+/// line for `main` ends at that commit but does not start at it.
+#[test]
+fn recovery_between_the_calls_needs_the_line_to_start_at_the_old_branch() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    run.command(&["branch", "-f", "side", "HEAD"]);
+    run.command(&["switch", "-q", "side"]);
+    STOP_AT.set(Some(Step::Head));
+    run.take();
+    STOP_AT.set(None);
+    std::fs::remove_file(run.git_dir.join("index.lock")).unwrap();
+    // Written as a file: `git symbolic-ref` adds its own line to the log.
+    std::fs::write(run.git_dir.join("HEAD"), "ref: refs/heads/side\n").unwrap();
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/side", "{out:?}");
+    assert_eq!((run.id("side"), run.id("main")), (new, old), "{out:?}");
+    assert!(out.left_behind.iter().any(|l| l.contains("HEAD was left on refs/heads/side")), "{out:?}");
+}
+
+/// TOOL's line for `main` starts where `main` is again, and ends elsewhere than
+/// HEAD: the owner put `main` back and switched, neither with a line.
+#[test]
+fn recovery_between_the_calls_needs_the_line_to_end_where_head_is() {
+    if !switches() {
+        return;
+    }
+    let run = with_side_apart();
+    let old = run.id("main");
+    run.commit("b.txt");
+    run.command(&["switch", "-q", "side"]);
+    STOP_AT.set(Some(Step::Head));
+    run.take();
+    STOP_AT.set(None);
+    std::fs::remove_file(run.git_dir.join("index.lock")).unwrap();
+    std::fs::write(run.git_dir.join("refs/heads/main"), format!("{old}\n")).unwrap();
+    // Written as a file: `git symbolic-ref` adds its own line to the log.
+    std::fs::write(run.git_dir.join("HEAD"), "ref: refs/heads/side\n").unwrap();
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/side", "{out:?}");
+    assert!(out.left_behind.iter().any(|l| l.contains("HEAD was left on refs/heads/side")), "{out:?}");
+}
+
+/// Whatever git writes to HEAD's log with the owner's logs off, the switch ends
+/// in one of two ways: undone, or left and named with its branch.
+#[test]
+fn a_failed_switch_with_the_owners_logs_off_ends_undone_or_named() {
+    if !switches() {
+        return;
+    }
+    for apart in [false, true] {
+        let run = Run::new();
+        run.owner(&["config", "core.logAllRefUpdates", "false"]);
+        if apart {
+            run.commit("a2.txt");
+        }
+        run.command(&["switch", "-qc", "topic"]);
+        let new = run.commit("b.txt");
+        fail(&[("symref-update", true)]);
+        let out = run.take();
+        assert!(FAILING.with_borrow(Vec::is_empty), "{apart}: {out:?}");
+        if run.owner(&["symbolic-ref", "HEAD"]) == "refs/heads/main" {
+            assert_eq!(run.owner(&["for-each-ref", "refs/heads/topic"]), "", "{apart}: {out:?}");
+        } else {
+            assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/topic", "{apart}: {out:?}");
+            assert_eq!(run.id("topic"), new, "{apart}: {out:?}");
+            let named = |l: &String| l.contains("refs/heads/topic") && l.contains("HEAD stands on it");
+            assert!(out.left_behind.iter().any(named), "{apart}: {out:?}");
+        }
+    }
+}
+
+/// The owner goes to the branch of the run themselves after a crash.
+#[test]
+fn recovery_leaves_head_where_the_owner_went() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    run.command(&["switch", "-qc", "topic"]);
+    let new = run.commit("b.txt");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    std::fs::remove_file(run.git_dir.join("index.lock")).unwrap();
+    run.owner(&["symbolic-ref", "-m", "away", "HEAD", "refs/heads/main"]);
+    run.owner(&["symbolic-ref", "-m", "back", "HEAD", "refs/heads/topic"]);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert_eq!((run.owner(&["symbolic-ref", "HEAD"]), run.id("topic")), ("refs/heads/topic".into(), new), "{out:?}");
+    let head = |l: &String| l.contains("HEAD was left on refs/heads/topic");
+    let branch = |l: &String| l.contains("refs/heads/topic was left") && l.contains("HEAD stands on it");
+    assert!(out.left_behind.iter().any(head) && out.left_behind.iter().any(branch), "{out:?}");
+}
+
+/// Stopped between the two calls, where the last line of HEAD's log is TOOL's
+/// although the switch to `side` is the owner's.
+#[test]
+fn recovery_between_the_calls_leaves_the_owners_switch() {
+    if !switches() {
+        return;
+    }
+    let run = Run::after(|ws| {
+        done_with(&["switch", "-q", "side"], ws, &[]);
+        std::fs::write(ws.join("s.txt"), "s\n").unwrap();
+        done_with(&["add", "s.txt"], ws, &[]);
+        done_with(&["commit", "-qm", "on side"], ws, &[]);
+        done_with(&["switch", "-q", "main"], ws, &[]);
+    });
+    let (old, side) = (run.id("main"), run.id("side"));
+    run.commit("b.txt");
+    run.command(&["switch", "-q", "side"]);
+    STOP_AT.set(Some(Step::Head));
+    run.take();
+    STOP_AT.set(None);
+    std::fs::remove_file(run.git_dir.join("index.lock")).unwrap();
+    run.owner(&["symbolic-ref", "HEAD", "refs/heads/side"]);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert_eq!(run.owner(&["symbolic-ref", "HEAD"]), "refs/heads/side", "{out:?}");
+    assert_eq!((run.id("main"), run.id("side")), (old, side), "{out:?}");
+    assert!(out.left_behind.iter().any(|l| l.contains("HEAD was left on refs/heads/side")), "{out:?}");
+}
+
+#[test]
+fn a_change_that_could_not_be_changed_back_stays_in_the_journal() {
+    let (run, _) = committed();
+    let forward = "update refs/heads/main ";
+    fail(&[(forward, true), (forward, false)]);
+    run.take();
+    let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
+    let journal: Journal = serde_json::from_slice(&journal).unwrap();
+    assert!(journal.plan.is_some() && journal.unsettled, "{journal:?}");
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    let unsure = "an unfinished change: check `git status` before the next commit";
+    assert!(out.left_behind.iter().any(|l| l == unsure), "{out:?}");
+    // A journal from before the flag is still read.
+    let old: Journal = serde_json::from_str(r#"{"step":"Objects","lock":null,"plan":null}"#).unwrap();
+    assert!(!old.unsettled);
+}
+
+#[test]
+fn no_command_is_given_for_a_switch_to_an_unchecked_commit() {
+    if !switches() {
+        return;
+    }
+    let run = Run::new();
+    run.command(&["switch", "-qc", "topic"]);
+    let new = run.commit("b.txt");
+    fail(&[(new.as_str(), false)]);
+    let out = run.take();
+    assert_eq!(out.index_left, Some(Why::NotChecked), "{out:?}");
+    assert!(out.kept.iter().all(|k| k.command.is_none()), "{out:?}");
+    assert!(out.not_applied.iter().any(|n| n.what.contains("switch") && n.command.is_none()), "{out:?}");
+}
+
+#[cfg(unix)]
+#[path = "linux_tests.rs"]
+mod linux;

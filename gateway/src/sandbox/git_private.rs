@@ -24,6 +24,9 @@ const MAX_TOTAL: u64 = 512 << 20;
 const GIT_LIMIT: Duration = Duration::from_secs(120);
 /// How often the repository is read again when it changes while it is read.
 const READ_ATTEMPTS: usize = 5;
+/// A file that was there when looked at and gone when opened, as a ref's lock
+/// file can be: the repository changed while it was read.
+const GONE: &str = "a file went away while it was read";
 /// An operation is in progress while one of these is in the git folder.
 const IN_PROGRESS: [&str; 7] =
     ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"];
@@ -203,6 +206,10 @@ pub(crate) fn read_record(run_dir: &Path) -> Result<Record, String> {
 thread_local! {
     /// Every git command of this module on this thread.
     static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How long each round of `at_one_moment` took, on this thread.
+    static ROUNDS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Run between the look at a file and its opening.
+    static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The folders and the one file of the git folder that are read through have to
@@ -241,10 +248,21 @@ fn at_one_moment<T: PartialEq>(
 ) -> Result<(T, u64), String> {
     for _ in 0..READ_ATTEMPTS {
         let mut total = 0;
-        let before = read(&mut total)?;
-        copy(&before, &mut total)?;
-        if read(&mut 0)? == before {
-            return Ok((before, total));
+        let mut round = || {
+            let before = read(&mut total)?;
+            copy(&before, &mut total)?;
+            Ok::<_, String>((read(&mut 0)? == before).then_some(before))
+        };
+        #[cfg(test)]
+        let started = Instant::now();
+        let answer = round();
+        #[cfg(test)]
+        ROUNDS.with_borrow_mut(|rounds| rounds.push(started.elapsed()));
+        match answer {
+            Ok(Some(before)) => return Ok((before, total)),
+            Ok(None) => {}
+            Err(e) if e == GONE => {}
+            Err(e) => return Err(e),
         }
     }
     Err("the repository kept changing while it was read".into())
@@ -770,8 +788,19 @@ fn read_plain(path: &Path, total: &mut u64) -> Result<Option<Vec<u8>>, String> {
     if !meta.is_file() {
         return Err(format!("{} is a link or not a plain file", path.display()));
     }
+    #[cfg(test)]
+    BEFORE_OPEN.with_borrow_mut(|f| {
+        if let Some(f) = f {
+            f(path)
+        }
+    });
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(GONE.into()),
+        Err(e) => return Err(failed(e)),
+    };
     let mut bytes = Vec::new();
-    std::fs::File::open(path).map_err(failed)?.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(failed)?;
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(failed)?;
     *total += bytes.len() as u64;
     if bytes.len() as u64 > MAX_FILE || *total > MAX_TOTAL {
         return Err(format!("{} is too large to copy", path.display()));
@@ -940,6 +969,7 @@ fn allocated(path: &Path, meta: &std::fs::Metadata) -> u64 {
 mod tests {
     use super::*;
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn host_git(args: &[&str], dir: &Path) -> std::process::Output {
         Command::new("git")
@@ -990,7 +1020,8 @@ mod tests {
         done(&["config", "user.name", "owner"], &ws);
         std::fs::write(ws.join("a.txt"), "a\n").unwrap();
         done(&["add", "."], &ws);
-        done(&["commit", "-qm", "one"], &ws);
+        // No housekeeping in the background from setting up.
+        done(&["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-qm", "one"], &ws);
         done(&["branch", "side"], &ws);
         done(&["tag", "-a", "v1", "-m", "v1"], &ws);
         done(&["update-ref", "refs/remotes/origin/main", "HEAD"], &ws);
@@ -1550,5 +1581,147 @@ mod tests {
         let private = snapshot(&t.path().join("runs"), "run-1", &ws, &ws.join(".git"), &places).unwrap();
         assert_eq!(setting(&private, &ws, "user.name"), "owner");
         assert_eq!(setting(&private, &ws, "core.hookspath"), config_path(&places.hooks).unwrap());
+    }
+
+    #[test]
+    fn a_lock_file_that_goes_away_while_it_is_read_is_read_again() {
+        let (_t, ws, root) = repository();
+        let lock = ws.join(".git/refs/heads/main.lock");
+        std::fs::write(&lock, "").unwrap();
+        let gone = lock.clone();
+        BEFORE_OPEN.set(Some(Box::new(move |path: &Path| {
+            if path.ends_with("main.lock") {
+                std::fs::remove_file(&gone).unwrap();
+            }
+        })));
+        let taken = snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Include));
+        BEFORE_OPEN.set(None);
+        assert!(!lock.exists(), "the file was looked at and removed");
+        taken.unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_or_read_for_another_reason_stays_an_error() {
+        let (_t, ws, root) = repository();
+        let lock = ws.join(".git/refs/heads/main.lock");
+        std::fs::write(&lock, "").unwrap();
+        // A folder in its place: it is there, and it cannot be read as a file.
+        BEFORE_OPEN.set(Some(Box::new(|path: &Path| {
+            if path.ends_with("main.lock") && path.is_file() {
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+            }
+        })));
+        let taken = snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Include));
+        BEFORE_OPEN.set(None);
+        let why = taken.unwrap_err();
+        assert!(why.contains("main.lock could not be read"), "{why}");
+    }
+
+    /// Ends the owner's loop, also when the test fails.
+    struct Halt<'a>(&'a AtomicBool);
+    impl Drop for Halt<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// What the private folder holds is of one moment: the owner tags every
+    /// commit after making it, so no tag may be ahead of the branch.
+    fn of_one_moment(private: &Private, ws: &Path) {
+        let taken = record(private);
+        assert_eq!(taken.head, "ref: refs/heads/main");
+        let main = private_says(private, ws, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(taken.refs["refs/heads/main"], main.trim());
+        private_says(private, ws, &["cat-file", "-e", "HEAD^{tree}"]);
+        assert_eq!(private_says(private, ws, &["for-each-ref", "--no-merged=refs/heads/main", "refs/tags"]), "");
+    }
+
+    /// The owner commits and tags, with `pause` after each, while `look` runs.
+    fn beside_commits(ws: &Path, pause: Duration, look: impl FnOnce(&AtomicUsize)) {
+        let (stop, made) = (AtomicBool::new(false), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 0.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // The owner's git as owners have it: a commit starts
+                    // housekeeping in the background, which may hold a lock on
+                    // a ref for a moment. Such a command is not counted.
+                    let did = |args: &[&str]| {
+                        let out = host_git(args, ws);
+                        let said = String::from_utf8_lossy(&out.stderr);
+                        assert!(out.status.success() || said.contains("lock"), "git {args:?}: {said}");
+                        out.status.success()
+                    };
+                    if did(&["commit", "-q", "--allow-empty", "-m", "more"]) && did(&["tag", &format!("c-{n}")]) {
+                        made.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(pause);
+                }
+            });
+            let _halt = Halt(&stop);
+            while made.load(Ordering::Relaxed) == 0 {
+                assert!(!stop.load(Ordering::Relaxed));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            look(&made);
+        });
+    }
+
+    #[test]
+    fn beside_commits_without_a_pause_a_folder_is_of_one_moment_or_there_is_none() {
+        let (_t, ws, root) = repository();
+        beside_commits(&ws, Duration::ZERO, |made| {
+            let before = made.load(Ordering::Relaxed);
+            for n in 0..20 {
+                match snapshot(&root, &format!("run-{n}"), &ws, &ws.join(".git"), &seen(&ws, Settings::Include)) {
+                    Ok(private) => of_one_moment(&private, &ws),
+                    Err(why) => assert_eq!(why, "the repository kept changing while it was read"),
+                }
+            }
+            assert!(made.load(Ordering::Relaxed) > before, "no overlap");
+        });
+    }
+
+    /// Only on Linux: TOOL makes private folders only there (runs under
+    /// bubblewrap). Every round of the snapshot has to fit into the owner's
+    /// pause; on a Windows computer a round took 6 to 9 s, and every one of 5
+    /// tries was refused. The figures of the run are written past the test
+    /// harness's capture, so that they are in the log when it passes too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn beside_an_owner_who_commits_every_second_a_folder_is_made_within_a_few_tries() {
+        const PAUSE: Duration = Duration::from_secs(1);
+        let (_t, ws, root) = repository();
+        beside_commits(&ws, PAUSE, |made| {
+            let (mut refused, mut commits_in_refused, mut without) = (Vec::new(), 0, 0);
+            ROUNDS.take();
+            for n in 0..3 {
+                let private = (0..5).find_map(|again| {
+                    let name = format!("run-{n}-{again}");
+                    let before = made.load(Ordering::Relaxed);
+                    let taken = snapshot(&root, &name, &ws, &ws.join(".git"), &seen(&ws, Settings::Include));
+                    if taken.is_err() {
+                        commits_in_refused += made.load(Ordering::Relaxed) - before;
+                    }
+                    taken.map_err(|why| refused.push(why)).ok()
+                });
+                match private {
+                    Some(private) => of_one_moment(&private, &ws),
+                    None => without += 1,
+                }
+            }
+            let rounds = ROUNDS.take();
+            let lengths: Vec<u128> = rounds.iter().map(Duration::as_millis).collect();
+            let line = format!(
+                "snapshot beside a commit every {PAUSE:?}: rounds of {lengths:?} ms, {} tries refused, {commits_in_refused} commits in them",
+                refused.len()
+            );
+            std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes()).unwrap();
+            assert!(rounds.iter().all(|round| *round < PAUSE), "a round is not shorter than the pause: {line}");
+            assert_eq!(without, 0, "no private folder: {refused:?}");
+        });
     }
 }
