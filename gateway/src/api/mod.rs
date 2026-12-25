@@ -54,6 +54,8 @@ mod context;
 mod context_tests;
 mod phone;
 #[cfg(test)]
+mod reply_wait_tests;
+#[cfg(test)]
 mod spend_tests;
 mod v1_provider;
 
@@ -130,7 +132,8 @@ pub fn build_router(state: AppState) -> Router {
         // Slash commands and /btw side questions (#110): owner only.
         .merge(crate::commands::routes())
         .merge(crate::btw::routes())
-        .merge(crate::temp_chat::routes())
+        // Has a Stop button on the phone, so a local answer may take longer.
+        .merge(crate::temp_chat::routes().layer(axum::middleware::from_fn(crate::providers::net::stoppable)))
         // Messages queued while a reply is written (#110): owner only.
         .merge(crate::chat_queue::routes())
         // Start and stop an installed llama.cpp server (#118): owner only.
@@ -1080,6 +1083,19 @@ fn panic_at(session_id: &str, step: &'static str) {
     }
 }
 
+/// A test's Stop that arrives while a timed-out reply is being saved: the chat
+/// and what the Stop was told.
+#[cfg(test)]
+pub(crate) static STOP_WHILE_SAVING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<CancelOutcome>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn stop_while_saving(hub: &crate::agents::sessions::RunHub, session_id: &str) {
+    if let Some(told) = STOP_WHILE_SAVING.lock().unwrap_or_else(|e| e.into_inner()).get_mut(session_id) {
+        *told = Some(hub.cancel_keeping(session_id, |_, _, _| true).0);
+    }
+}
+
 /// The answer of a send that runs in its own task, so that a client that
 /// leaves does not lose the message.
 async fn own_task(task: tokio::task::JoinHandle<axum::response::Response>) -> axum::response::Response {
@@ -1422,15 +1438,21 @@ fn append_assistant_event(
 }
 
 /// Hard wall-clock cap for one streamed chat run. Runs no longer depend on a
-/// connected browser (#55), so this bounds a run nobody is watching even if
-/// a provider's own timeouts misbehave.
-const RUN_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// connected browser (#55), so a run that is not streamed has a total limit
+/// (`net::Waits`). A streamed reply has none here: `net::ReplyWait` ends it,
+/// with a total only from outside, and keeps what had arrived.
+fn run_limit(req: &GenerationRequest) -> Option<std::time::Duration> {
+    let streamed = crate::providers::is_local_engine(&req.provider);
+    (!streamed).then(|| crate::providers::net::waits().stream_total_outside)
+}
 
 enum RunOutcome {
     Completed(crate::providers::CompletionOutcome),
     /// Refused by policy before any upstream call (Local Only, egress, endpoint).
     Blocked(String),
     Failed(String),
+    /// A streamed reply that reached a time limit: what had arrived, and why.
+    TooSlow(String, crate::providers::net::TooSlow),
     /// The provider declined the request (#48). Already settled.
     Declined(Box<Declined>),
     /// Run was cancelled while producing; nothing more to do.
@@ -1955,7 +1977,7 @@ pub(crate) async fn stream_message(
             match crate::providers::start_local_stream(&gen_req, &permit).await {
                     crate::providers::LocalStreamStart::Blocked(msg) => return RunOutcome::Blocked(msg),
                     crate::providers::LocalStreamStart::Failed(e) => Some(Err(e)),
-                    crate::providers::LocalStreamStart::Sent { resp: r, plan, start } => {
+                    crate::providers::LocalStreamStart::Sent { resp: r, plan, start, mut wait } => {
                         let mut byte_stream = r.bytes_stream();
                         let mut raw_buf: Vec<u8> = Vec::new();
                         let mut full_text = String::new();
@@ -1969,7 +1991,17 @@ pub(crate) async fn stream_message(
                         let mut stop = crate::providers::replay::Stop::Complete;
                         let mut engine_timings = None;
 
-                        'read: while let Some(chunk_res) = byte_stream.next().await {
+                        let mut too_slow = None;
+                        'read: loop {
+                            let chunk_res = match wait.within(byte_stream.next()).await {
+                                Ok(Some(chunk_res)) => chunk_res,
+                                Ok(None) => break,
+                                Err(slow) => {
+                                    too_slow = Some(slow);
+                                    break;
+                                }
+                            };
+                            wait.received();
                             let bytes = match chunk_res {
                                 Ok(b) => b,
                                 Err(e) => {
@@ -1984,9 +2016,12 @@ pub(crate) async fn stream_message(
                                 if let Some(payload) = line.strip_prefix("data:") {
                                     let data = payload.trim();
                                     if data == "[DONE]" {
-                                        break;
+                                        break 'read;
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                                        if crate::providers::net::is_piece(&v) {
+                                            wait.heard();
+                                        }
                                         answered = answered.or_else(|| crate::providers::reported_model(&v["model"]));
                                         crate::providers::engine_timings::note(&mut engine_timings, &gen_req.provider, gen_req.endpoint.as_deref(), &v);
                                         {
@@ -2038,7 +2073,7 @@ pub(crate) async fn stream_message(
 
                         // Text held back while checking for a split tag.
                         let tail = think.finish();
-                        if !tail.is_empty() && stream_err.is_none() {
+                        if !tail.is_empty() && stream_err.is_none() && too_slow.is_none() {
                             if ttft_ms.is_none() {
                                 ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                             }
@@ -2059,6 +2094,9 @@ pub(crate) async fn stream_message(
                         // Never fall back to generate_completion after any delta was emitted
                         // (prevents double-generation and duplicated UI text).
                         let declined = matches!(stop, crate::providers::replay::Stop::Declined { .. });
+                        if let Some(slow) = too_slow.filter(|_| !declined) {
+                            return RunOutcome::TooSlow(full_text, slow);
+                        }
                         if let Some(err_msg) = stream_err.filter(|_| !declined) {
                             Some(Err(anyhow::anyhow!(err_msg)))
                         } else {
@@ -2126,9 +2164,10 @@ pub(crate) async fn stream_message(
 
         let final_res = match streamed_result {
             Some(r) => r,
-            None => match crate::providers::generate_session_completion(
+            // The chat has a Stop button.
+            None => match crate::providers::net::with_stop(crate::providers::generate_session_completion(
                 &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
-            )
+            ))
             .await
             {
                 Ok(outcome) => {
@@ -2173,12 +2212,14 @@ pub(crate) async fn stream_message(
         }
       };
 
-      let outcome = match tokio::time::timeout(RUN_WALL_CLOCK, produce).await {
-          Ok(o) => o,
-          Err(_) => RunOutcome::Failed(format!(
-              "Stopped: no finished reply after {} minutes.",
-              RUN_WALL_CLOCK.as_secs() / 60
-          )),
+      let outcome = match run_limit(&gen_req) {
+          None => produce.await,
+          Some(limit) => tokio::time::timeout(limit, produce).await.unwrap_or_else(|_| {
+              RunOutcome::Failed(format!(
+                  "Stopped: no finished reply within {}.",
+                  crate::providers::net::spoken(limit)
+              ))
+          }),
       };
 
       trace.replied(permit.was_sent(), match &outcome { RunOutcome::Completed(o) => Some(&o.response), _ => None }, matches!(outcome, RunOutcome::Cancelled));
@@ -2253,6 +2294,29 @@ pub(crate) async fn stream_message(
             }
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
             RunOutcome::Failed(msg) => fail_run("error", crate::autocompact::explain_too_long(msg)),
+            // Kept like a stopped reply, saved once: a Stop that won saves it.
+            RunOutcome::TooSlow(partial, slow) => {
+                if hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+                    #[cfg(test)]
+                    stop_while_saving(&hub_bg, &sid_bg);
+                    let mut msg = slow.to_string();
+                    // Says that the chat now holds what was shown.
+                    let mut saved = false;
+                    if !partial.trim().is_empty() {
+                        let payload = serde_json::json!({
+                            "text": format!("{partial}\n\n{}", crate::chat_queue::CUT_OFF),
+                            "provider": gen_req.provider,
+                            "model": gen_req.model_id,
+                            "stopped_early": true,
+                        });
+                        saved = db_bg.append_event(&sid_bg, "assistant", &gen_req.model_id, "message", payload, false).is_ok();
+                        msg.push_str(if saved { " What had arrived is kept." } else { " What had arrived could not be saved." });
+                    }
+                    let _ = db_bg.update_session_status(&sid_bg, "error");
+                    let data = serde_json::json!({ "error": msg, "saved": saved });
+                    hub_bg.finish(&sid_bg, &epoch_bg, RunState::Failed, "error", data);
+                }
+            }
             // No reply is stored; the text already shown is not kept (#48).
             RunOutcome::Declined(d) => {
                 let _ = db_bg.record_usage(&d.usage_record(&sid_bg));

@@ -165,8 +165,8 @@ record that was never marked finished (for example after the gateway ended)
 shows as "may still be answering", and you decide. Benchmarks and requests from
 other programs are not seen.
 
-One load or unload runs at a time per engine. A load has a time limit of 5
-minutes (llama.cpp: the server's own limit). Cancel closes TOOL's request to
+One load or unload runs at a time per engine. A load has a time limit of 10
+minutes (llama.cpp: the server has 5 minutes to start). Cancel closes TOOL's request to
 Ollama, which may still finish loading; for llama.cpp it stops the server.
 
 **Load while I type** is off by default. When on, typing in a chat with an

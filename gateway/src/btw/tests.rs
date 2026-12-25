@@ -610,6 +610,7 @@ fn text_is_redacted_before_it_is_cut() {
     assert!(!message.contains("btwCutSe"), "start of a secret kept by the cut");
     // The reply in progress keeps its end: that cut falls inside it too.
     let run = crate::agents::sessions::RunSnapshot {
+        kept_partial: false,
         epoch: "e".into(),
         seq: 1,
         cursor: "e:1".into(),

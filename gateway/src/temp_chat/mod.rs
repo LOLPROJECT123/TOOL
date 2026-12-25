@@ -44,9 +44,6 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_NAME_BYTES: usize = 500;
 const MAX_REPLY_CHARS: usize = 100_000;
 
-/// The time limit the provider layer puts on a local engine's answer.
-const LOCAL_LIMIT: &str = "2 minutes";
-
 const SYSTEM_PROMPT: &str = "This is a temporary chat: it is not saved. You have no tools, no memory of other chats \
 and no access to files, and you cannot run, fetch or change anything.";
 
@@ -216,14 +213,18 @@ fn declined(state: &AppState, model_id: &str, d: &Declined) -> Refusal {
 }
 
 /// What to say when the request went out and no answer came of it.
-fn no_answer(e: &anyhow::Error, local: bool) -> String {
-    let timed_out = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_timeout()));
-    match upstream_status(&e.to_string()) {
-        Some(code) => format!("The model did not answer (error {code} from the provider or engine)."),
-        None if timed_out && local => {
-            format!("The model took longer than {LOCAL_LIMIT}, so TOOL stopped waiting. Nothing is sent again.")
+fn no_answer(e: &anyhow::Error) -> String {
+    use crate::providers::net::{spoken, TooSlow};
+    // Also an answer that started and did not finish in time.
+    let late = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_timeout() && !r.is_connect()));
+    match (upstream_status(&e.to_string()), e.downcast_ref::<TooSlow>()) {
+        (Some(code), _) => format!("The model did not answer (error {code} from the provider or engine)."),
+        // The error says which limit it was, local or not.
+        (None, Some(TooSlow::NoAnswer(limit))) => {
+            format!("The model took longer than {}, so TOOL stopped waiting. Nothing is sent again.", spoken(*limit))
         }
-        None => "The model did not answer: the connection failed or the answer could not be read.".into(),
+        _ if late => "The model took too long, so TOOL stopped waiting. Nothing is sent again.".into(),
+        _ => "The model did not answer: the connection failed or the answer could not be read.".into(),
     }
 }
 
@@ -279,7 +280,7 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
         }
         let sent = permit.was_sent();
         // Not sent: a refusal by this gateway, in its own words.
-        let error = if sent { no_answer(&e, crate::providers::is_local_engine(&gen.provider)) } else { e.to_string() };
+        let error = if sent { no_answer(&e) } else { e.to_string() };
         let kind = if sent { "model_error" } else { "model_refused" };
         Refusal { status: StatusCode::BAD_GATEWAY, kind, error, sent }
     })?;

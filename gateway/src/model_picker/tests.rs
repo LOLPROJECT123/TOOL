@@ -1495,7 +1495,6 @@ fn quick() -> LoadConfig {
         cooldown: std::time::Duration::ZERO,
         confirm_tries: 2,
         confirm_pause: std::time::Duration::from_millis(10),
-        stale_after: PATIENT * 60,
     }
 }
 
@@ -1725,10 +1724,18 @@ async fn a_model_that_is_answering_is_not_unloaded() {
     let later = Loads::new(engines.clone(), quick());
     let (status, v) = ollama(&s, &later, "unload", json!({})).await;
     assert_eq!((status, v["needs"].as_str()), (StatusCode::CONFLICT, Some("confirm_in_use")), "{v}");
-    // So does one that has been open longer than a reply takes.
-    let patient = Loads::new(engines.clone(), LoadConfig { stale_after: std::time::Duration::ZERO, ..quick() });
-    let (_, v) = ollama(&s, &patient, "unload", json!({})).await;
-    assert_eq!(v["needs"], "confirm_in_use", "{v}");
+    // One made since the gateway started is a reply that is being written,
+    // however long ago that was: no confirmation unloads under it.
+    let day = chrono::Duration::days(1);
+    let asked = chrono::Utc::now() - day;
+    s.db.with_conn(|c| Ok(c.execute("UPDATE spend_ledger SET created_at = ?1", [asked.to_rfc3339()])?)).unwrap();
+    let running = Loads::new(engines.clone(), quick()).running_since(asked - day);
+    let (status, v) = ollama(&s, &running, "unload", json!({"confirm_in_use": true})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("answering"), "{v}");
+    let (_, v) = via(&s, &running, "GET", "/model-picker/loads", json!({})).await;
+    assert_eq!(v["ollama"]["loaded"][0]["in_use"], "yes", "{v}");
+    assert_eq!(fake.lock().unwrap().generates().len(), 0);
 
     // A reply that failed or was stopped releases the record.
     drop(permit);
