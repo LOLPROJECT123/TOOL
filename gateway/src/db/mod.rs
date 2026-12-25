@@ -656,6 +656,8 @@ impl Database {
         crate::commands::own::migrate(&conn)?;
         // Saved regression cases (#67).
         crate::failure_mining::migrate(&conn)?;
+        // Small-strategist loop sessions and trial ledger (#44).
+        crate::router::strategist::migrate(&conn)?;
         // Usage meter (#145): owner-entered balances and a date index.
         crate::usage_meter::store::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
