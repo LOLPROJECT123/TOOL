@@ -2,8 +2,8 @@
 //!
 //! - `GET|PUT /api/autocompact` — the setting for every chat.
 //! - `GET|PUT /api/sessions/{id}/autocompact` — one chat's setting, and what
-//!   the next message would do. `GET` takes `provider` and `model_id` when
-//!   the next message goes to another model than the chat's.
+//!   the next message would do. `GET` takes what a message can name and the
+//!   window depends on: `provider`, `model_id`, `endpoint`, `context_limit`.
 
 use super::{store, Target};
 use crate::api::AppState;
@@ -65,6 +65,8 @@ async fn put_global(_owner: OwnerOnly, State(state): State<AppState>, Json(s): J
 struct Next {
     provider: Option<String>,
     model_id: Option<String>,
+    endpoint: Option<String>,
+    context_limit: Option<i64>,
 }
 
 async fn get_chat(
@@ -80,7 +82,9 @@ async fn get_chat(
     };
     let provider = next.provider.unwrap_or(session.provider);
     let model = next.model_id.unwrap_or(session.model_id);
-    let target = Target { provider: &provider, model: &model, stated: None, endpoint: None };
+    // As a send reads them: only an engine on this computer is asked.
+    let target =
+        Target { provider: &provider, model: &model, stated: next.context_limit, endpoint: next.endpoint.as_deref() };
     let outlook = match super::outlook(&state, &sid, &target).await {
         Ok(o) => o,
         Err(e) => return unreadable(e),

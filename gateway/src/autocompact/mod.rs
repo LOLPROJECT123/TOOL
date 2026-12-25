@@ -45,6 +45,12 @@ pub const PINNED_TOO_MUCH: &str = "Pinned messages take up too much of the model
 /// back under the threshold.
 static TOLD: LazyLock<Mutex<HashSet<(PathBuf, String, &'static str)>>> = LazyLock::new(Mutex::default);
 
+/// What a test does while a chat's first frame is being written.
+#[cfg(test)]
+type Hooks = HashMap<(PathBuf, String), Box<dyn FnOnce() + Send>>;
+#[cfg(test)]
+pub(crate) static BEFORE_FIRST_FRAME: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
+
 /// The owner's limit, when it and not the window decides where compaction
 /// starts.
 fn own_limit(window: i64, limit: Option<i64>) -> Option<i64> {
@@ -135,23 +141,42 @@ pub async fn window(state: &AppState, target: &Target<'_>) -> Value {
 /// Tokens the next request is likely to carry: the history's estimate, or
 /// what the last reply's request was reported to take plus everything added
 /// since, whichever is more. A report from before a compaction is not used.
+///
+/// That request's message was sent whole and from now on is cut, so the report
+/// loses the same share of itself as the request loses by estimate. The
+/// provider's count and the estimate are different measures; a share holds in
+/// both. The request's estimate rounds up and the tokens taken off round down,
+/// so the size never comes out low for the rounding.
 fn next_tokens(state: &AppState, sid: &str, history: &History) -> anyhow::Result<i64> {
     let reported = state.db.with_conn(|c| {
         let mut next = context::row_before(c, sid, i64::MAX)?;
         for _ in 0..20 {
             let Some(row) = next else { break };
             if let Some(n) = row.input_tokens.filter(|n| *n > 0 && row.replied) {
-                return Ok(Some((row.user_seq, n)));
+                // By its recorded size, parts outside the history included.
+                let held = tokens_of_bytes(row.total_bytes);
+                return Ok(Some((row.user_seq, n, held)));
             }
             next = context::row_before(c, sid, row.user_seq)?;
         }
         Ok(None)
     })?;
     let since = reported
-        .filter(|(seq, _)| history.last_summary_seq.is_none_or(|s| s < *seq))
-        // That request's message was sent whole; from now on it is cut.
-        .map(|(seq, n)| (n - history.cut_away(seq)).saturating_add(history.tokens_after(seq)));
+        .filter(|(seq, ..)| history.last_summary_seq.is_none_or(|s| s < *seq))
+        .map(|(seq, n, held)| {
+            let after = history.tokens_after(seq);
+            let cut = history.cut_away(seq);
+            // At least the messages up to and including it, as they were sent.
+            let held = held.max(history.total.saturating_sub(after).saturating_add(cut));
+            let off = if cut > 0 { i128::from(n) * i128::from(cut) / i128::from(held) } else { 0 };
+            (n - off as i64).saturating_add(after)
+        });
     Ok(history.total.max(since.unwrap_or(0)))
+}
+
+/// The estimate for text of this many bytes, rounded up.
+fn tokens_of_bytes(bytes: i64) -> i64 {
+    (bytes.max(0) as f64 / 3.8).ceil() as i64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -182,7 +207,7 @@ pub struct Outlook {
     pub back_under: bool,
 }
 
-/// What would happen to this chat if a message were sent to `target` now.
+/// What would happen to this chat if a short message were sent to `target` now.
 pub async fn outlook(state: &AppState, sid: &str, target: &Target<'_>) -> anyhow::Result<Outlook> {
     let window = window(state, target).await;
     // The same cut as a send makes, with the send's fallback for no window.
@@ -200,7 +225,14 @@ fn assess(
 ) -> anyhow::Result<Outlook> {
     let setting = state.db.with_conn(|c| Ok(store::effective(c, sid)?))?;
     let size = window.value.map(|w| w as i64);
-    let history = crate::runtime::history(&state.db, sid, SummaryLimit::of(size, cut), cut, current_stored)?;
+    let summary = SummaryLimit::of(size, cut);
+    // Without a message being sent, the answer is for one that is expected:
+    // it decides what stays, and is left out of the size that is named.
+    let (history, expected) = if current_stored {
+        (crate::runtime::history(&state.db, sid, summary, cut, true)?, 0)
+    } else {
+        (crate::runtime::history_with_expected_message(&state.db, sid, summary, cut)?, approx_tokens(""))
+    };
     let used = next_tokens(state, sid, &history)?;
     let at = size.map(|w| threshold(w, setting.limit_tokens));
     let limit = size.and_then(|w| own_limit(w, setting.limit_tokens));
@@ -238,7 +270,7 @@ fn assess(
         ),
         Some(_) => (State::Ok, "Nothing needs tucking away yet.".to_string()),
     };
-    Ok(Outlook { state: kind, message, window, threshold: at, next_message_tokens: used, pinned_too_much, back_under })
+    Ok(Outlook { state: kind, message, window, threshold: at, next_message_tokens: used - expected, pinned_too_much, back_under })
 }
 
 /// What `runtime::compile_capped` returns.
@@ -246,6 +278,8 @@ pub type Compiled = (Vec<ChatMessage>, Option<CompactionResult>, i64, ReplayHist
 
 /// What a send does about compaction.
 pub struct Plan {
+    /// The database and chat the notices are told to.
+    chat: (PathBuf, String),
     compact: bool,
     /// The first send of this chat that finds each of these so.
     tell_cannot_help: bool,
@@ -269,6 +303,33 @@ impl Plan {
         let mut said: Vec<String> = first.map(|t| worded(t, self.limit)).into_iter().collect();
         said.extend(self.tell_pinned.then(|| PINNED_TOO_MUCH.to_string()));
         (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    /// `notice` as the first frame of a streamed reply carries it.
+    pub fn in_first_frame(&self, notice: &Option<String>) -> Option<String> {
+        #[cfg(test)]
+        {
+            let hook = BEFORE_FIRST_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.chat);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        notice.clone()
+    }
+
+    /// `notice`, now on its way to the owner: only from here on is what it
+    /// says not said again. A send that is refused or fails before this says
+    /// it next time.
+    pub fn told(&self, notice: Option<String>) -> Option<String> {
+        if notice.is_some() {
+            let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+            for (kind, says) in [("cannot_help", self.tell_cannot_help), ("pinned", self.tell_pinned)] {
+                if says {
+                    told.insert((self.chat.0.clone(), self.chat.1.clone(), kind));
+                }
+            }
+        }
+        notice
     }
 }
 
@@ -316,6 +377,7 @@ pub fn decide(
 ) -> Plan {
     let size = asked.as_ref().and_then(|w| w.value).map(|w| w as i64).or(stated.filter(|n| *n > 0));
     let mut plan = Plan {
+        chat: (state.config.db_path.clone(), sid.to_string()),
         compact: false,
         tell_cannot_help: false,
         tell_pinned: false,
@@ -340,9 +402,9 @@ pub fn decide(
             }
             // Pinned messages that fill the window say more than the other.
             if o.pinned_too_much {
-                plan.tell_pinned = told.insert(chat("pinned"));
+                plan.tell_pinned = !told.contains(&chat("pinned"));
             } else if o.state == State::CannotHelp {
-                plan.tell_cannot_help = told.insert(chat("cannot_help"));
+                plan.tell_cannot_help = !told.contains(&chat("cannot_help"));
             }
         }
         Err(e) => tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged"),
