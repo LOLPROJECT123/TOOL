@@ -126,9 +126,13 @@ fn local(sid: &str, s: &StandIn) -> Value {
 
 /// A side question sent as the page sends it, with its run id.
 async fn ask(app: Router, token: String, id: String, body: Value) -> (StatusCode, Value) {
+    send(app, "/api/btw/ask".into(), token, id, body).await
+}
+
+async fn send(app: Router, uri: String, token: String, id: String, body: Value) -> (StatusCode, Value) {
     let mut b = axum::http::Request::builder()
         .method("POST")
-        .uri("/api/btw/ask")
+        .uri(uri)
         .header("host", "127.0.0.1:7700")
         .header("content-type", "application/json")
         .header(RUN_ID_HEADER, id);
@@ -493,13 +497,20 @@ async fn a_stop_while_the_body_is_on_its_way_ends_the_run() {
 
 #[tokio::test]
 async fn a_handler_that_panics_is_no_longer_listed() {
-    async fn boom() -> StatusCode {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        panic!("on purpose")
-    }
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = release.clone();
+    let boom = owner_route(post(move || {
+        let held = held.clone();
+        async move {
+            held.notified().await;
+            let none: Option<StatusCode> = None;
+            none.expect("on purpose")
+        }
+    }));
     let id = new_id();
-    let run = run_x(owner_route(post(boom)), &id);
+    let run = run_x(boom, &id);
     until("running", || running(&id)).await;
+    release.notify_one();
     assert!(run.await.is_err());
     assert!(!running(&id));
     assert_eq!(stop_run(owner_key(&id), STOP_WAIT).await, "stopped");
@@ -528,6 +539,116 @@ async fn a_stop_and_an_answer_at_the_same_moment_agree() {
         );
         assert!(!running(&id));
     }
+}
+
+/// A bot whose paid model is a stand-in on loopback.
+async fn bot(e: &Env, model: &str) -> (String, StandIn) {
+    let s = stand_in(true).await;
+    crate::providers::set_test_base_url(model, Some(s.endpoint.clone()));
+    crate::spend::prices::upsert(
+        &e.db,
+        crate::spend::prices::PriceRow {
+            provider: "openai".into(),
+            model_pattern: model.into(),
+            match_kind: "exact".into(),
+            input_per_m: 1.0,
+            output_per_m: 2.0,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+            source: "test".into(),
+            effective_from: "2026-01-01".into(),
+            expires_on: "2099-01-01".into(),
+        },
+    )
+    .unwrap();
+    let made = e.state.superbot.create_bot("Helper", "Helps", None, None, None, Some("openai"), Some(model), None).unwrap();
+    (made.id, s)
+}
+
+fn sending(e: &Env, uri: &str, id: &str, body: Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    tokio::spawn(send(e.app.clone(), uri.into(), ROOT.into(), id.into(), body))
+}
+
+/// Who wrote each line of a bot's chat.
+fn senders(e: &Env, bot: &str) -> Vec<String> {
+    e.state.superbot.list_messages(bot).unwrap().into_iter().map(|m| m.sender).collect()
+}
+
+/// Sends, stops while the model is answering, and checks what every stopped
+/// bot turn leaves. Then sends again, which works.
+async fn stop_a_turn(e: &Env, uri: &str, body: Value, bot_id: &str, s: &StandIn) {
+    let id = new_id();
+    let run = sending(e, uri, &id, body);
+    until("the model has the message", || s.got() == 1).await;
+    assert_eq!(stop_state(e, &id).await, "stopped");
+    assert_stopped(run.await.unwrap());
+    until("the connection to the model is closed", || s.closed() == 1).await;
+    assert_eq!(e.state.superbot.get_bot(bot_id).unwrap().unwrap().status, "idle");
+    assert_eq!(ledger(e).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["unconfirmed"]);
+}
+
+#[tokio::test]
+async fn a_stopped_bot_message_keeps_the_message_and_no_reply() {
+    let e = env();
+    let (b, s) = bot(&e, "stoptest-bot").await;
+    let uri = format!("/api/bots/{b}/messages");
+    stop_a_turn(&e, &uri, json!({ "content": "hello" }), &b, &s).await;
+    // The first line is the bot's greeting.
+    assert_eq!(senders(&e, &b), ["bot", "user"]);
+
+    s.hold.store(false, Ordering::SeqCst);
+    let (status, out) = sending(&e, &uri, &new_id(), json!({ "content": "again" })).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{out}");
+}
+
+#[tokio::test]
+async fn a_stopped_hand_off_keeps_the_hand_off_and_no_reply() {
+    let e = env();
+    let (from, _) = bot(&e, "stoptest-from").await;
+    let (to, s) = bot(&e, "stoptest-to").await;
+    let uri = format!("/api/bots/{from}/delegate");
+    let body = json!({ "target_bot_id": to, "task": "sum up" });
+    stop_a_turn(&e, &uri, body.clone(), &to, &s).await;
+    let handed = vec!["bot".to_string(), "handoff".to_string()];
+    assert_eq!((senders(&e, &from), senders(&e, &to)), (handed.clone(), handed));
+
+    s.hold.store(false, Ordering::SeqCst);
+    let (status, out) = sending(&e, &uri, &new_id(), body).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{out}");
+}
+
+/// The first named bot has answered when the second is stopped, and the third
+/// never starts.
+#[tokio::test]
+async fn a_stopped_channel_post_keeps_the_replies_already_there() {
+    let e = env();
+    let (first, a) = bot(&e, "stoptest-ch-a").await;
+    let (second, b) = bot(&e, "stoptest-ch-b").await;
+    let (third, c) = bot(&e, "stoptest-ch-c").await;
+    a.hold.store(false, Ordering::SeqCst);
+    let members = json!({ "name": "room", "topic": "t", "owner_bot_id": first, "member_bot_ids": [first, second, third] });
+    let (status, channel) = call(&e.app, "POST", "/api/channels", ROOT, Some(members)).await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let channel = channel["id"].as_str().unwrap().to_string();
+    let uri = format!("/api/channels/{channel}/messages");
+
+    let id = new_id();
+    let run = sending(&e, &uri, &id, json!({ "content": format!("@{first} @{second} @{third} hello") }));
+    until("the second model has the message", || b.got() == 1).await;
+    assert_eq!(stop_state(&e, &id).await, "stopped");
+    assert_stopped(run.await.unwrap());
+    let kept: Vec<String> =
+        e.state.collab.list_channel_messages(&channel).unwrap().into_iter().map(|m| m.sender_kind).collect();
+    assert_eq!(kept, ["human", "agent"]);
+    assert_eq!((a.got(), b.got(), c.got()), (1, 1, 0));
+    // The bot that never started reserved nothing.
+    assert_eq!(ledger(&e).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["settled", "unconfirmed"]);
+    assert_eq!(e.state.superbot.get_bot(&second).unwrap().unwrap().status, "idle");
+
+    b.hold.store(false, Ordering::SeqCst);
+    c.hold.store(false, Ordering::SeqCst);
+    let (status, out) = sending(&e, &uri, &new_id(), json!({ "content": format!("@{second} again") })).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{out}");
 }
 
 struct SlowToDrop(Arc<AtomicBool>);

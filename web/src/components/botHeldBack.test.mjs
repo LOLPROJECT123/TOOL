@@ -16,6 +16,9 @@ registerHooks({
 const { AgentHubView } = await import('./AgentHubView.tsx');
 const { TeamWorkspacePanel } = await import('./TeamWorkspacePanel.tsx');
 const { HELD_BACK_NOTICE, UNCONFIRMED_NOTICE, postMessage } = await import('./botSend.ts');
+const { MAY_STILL_RUN } = await import('../stops.ts');
+// What the page adds to a lost answer.
+const lostSaid = (said) => `${said} ${MAY_STILL_RUN}`;
 
 const json = (status, body) => new Response(JSON.stringify(body), { status });
 const event = (value) => ({ preventDefault() {}, target: { value } });
@@ -104,7 +107,7 @@ test('what an answer means for a send', async () => {
 for (const [how, reply, said] of [
   ['held back', heldBack, 'Looks like a key. Not sent.'],
   ['refused', () => json(500, { error: 'No model.' }), 'Could not send: No model.'],
-  ['lost', lost, UNCONFIRMED_NOTICE],
+  ['lost', lost, lostSaid(UNCONFIRMED_NOTICE)],
 ]) {
   test(`a bot's chat: a message ${how} puts the words back, says so and reads the chat again`, async () => {
     const { view, seen } = await chat({ post: reply });
@@ -214,7 +217,7 @@ const pick = async (view, id) => {
 for (const [how, reply, said] of [
   ['held back', heldBack, 'Looks like a key. Not sent.'],
   ['refused', () => json(403, { error: 'Not allowed.' }), 'Could not send: Not allowed.'],
-  ['lost', lost, UNCONFIRMED_NOTICE],
+  ['lost', lost, lostSaid(UNCONFIRMED_NOTICE)],
 ]) {
   test(`a channel: a post ${how} leaves the box, says so and reads the channel again`, async () => {
     const { view, seen } = await channel({ post: reply });
@@ -334,14 +337,14 @@ test("a bot's chat: a lost answer with 200 lines does not say to look at the mes
   await type(view, 'my words');
   await submit(view, 'Send');
   assert.equal(box(view).props.value, 'my words');
-  assert.deepEqual(alerts(view), [UNSEEN]);
+  assert.deepEqual(alerts(view), [`${UNSEEN} It may still be running.`]);
 });
 
 test('a hand-off: a lost answer with 200 lines says it may be there unseen', async () => {
   const { view } = await chat({ post: lost, unreadable: full });
   botButton(view, 'Beta', true).props.onClick();
   await view.settle();
-  assert.deepEqual(alerts(view), [UNSEEN]);
+  assert.deepEqual(alerts(view), [`${UNSEEN} It may still be running.`]);
 });
 
 test('a channel: a lost answer with 200 lines says it may be there unseen', async () => {
@@ -349,7 +352,7 @@ test('a channel: a lost answer with 200 lines says it may be there unseen', asyn
   await type(view, 'my post');
   await submit(view, 'Post to Channel');
   assert.equal(box(view).props.value, 'my post');
-  assert.deepEqual(alerts(view), [UNSEEN]);
+  assert.deepEqual(alerts(view), [`${UNSEEN} It may still be running.`]);
 });
 
 test('an answer given before anything is stored is still "Could not send"', async () => {
