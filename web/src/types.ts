@@ -163,6 +163,8 @@ export interface GenerationMetrics {
   ttft_ms: number;
   cold_load_ms: number;
   tok_per_sec: number;
+  /** whole_reply | estimated; absent on older replies. */
+  tok_per_sec_source?: string;
   cache_hit_rate: number;
   context_used: number;
   context_limit: number;

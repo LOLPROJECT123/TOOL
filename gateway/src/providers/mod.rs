@@ -1,4 +1,5 @@
 pub mod cache_usage;
+pub mod engine_timings;
 pub mod keychain;
 pub mod model_origin;
 pub mod net;
@@ -62,7 +63,15 @@ pub struct GenerationMetrics {
     #[serde(default)]
     pub ttft_source: String,
     pub cold_load_ms: f64,
+    /// Output tokens over the whole wait for the reply.
     pub tok_per_sec: f64,
+    /// whole_reply | estimated (the token count itself is an estimate).
+    #[serde(default)]
+    pub tok_per_sec_source: String,
+    /// The engine's own figures, beside `tok_per_sec` (#145). Only from an
+    /// engine of the owner's that reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_timings: Option<engine_timings::EngineTimings>,
     pub cache_hit_rate: f64,
     pub context_used: i64,
     pub context_limit: i64,
@@ -1496,6 +1505,15 @@ pub fn settle_declined(req: &GenerationRequest, permit: &crate::spend::Permit, d
     tracing::info!(provider = %d.provider, category = log_category(d.category.as_deref()), "provider declined the request");
 }
 
+/// What a speed worked out from `output_tokens` is: measured over the whole
+/// reply, or resting on TOOL's own guess at the token count.
+fn speed_source(reported_output_tokens: &serde_json::Value) -> String {
+    match cache_usage::token_count(reported_output_tokens) {
+        Some(_) => engine_timings::WHOLE_REPLY.into(),
+        None => engine_timings::ESTIMATED.into(),
+    }
+}
+
 /// Record a streamed session turn's prefix in its metrics.
 pub fn observe_session_prefix(session_id: &str, metrics: &mut GenerationMetrics, fp: prefix::Fingerprint) {
     metrics.prefix = Some(prefix::observe(session_id, fp));
@@ -1576,6 +1594,7 @@ async fn call_anthropic_claude(
     let out_tok = cache_usage::token_count(&json["usage"]["output_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
     let (est_cost, cost_source) = cache_usage::claude_cost(&req.model_id, &usage, out_tok);
+    let speed_source = speed_source(&json["usage"]["output_tokens"]);
     let tok_per_sec = if elapsed_ms > 0.0 {
         (out_tok as f64) / (elapsed_ms / 1000.0)
     } else {
@@ -1600,6 +1619,8 @@ async fn call_anthropic_claude(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings: None,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(usage.input_total, out_tok),
             context_limit: req.context_limit,
@@ -1694,6 +1715,7 @@ async fn call_google_gemini(
         .unwrap_or_else(|| approx_tokens(&text));
     let thoughts_tok = cache_usage::token_count(&json["usageMetadata"]["thoughtsTokenCount"]).unwrap_or(0);
     let out_tok = cache_usage::sum(cand_tok, thoughts_tok);
+    let speed_source = speed_source(&json["usageMetadata"]["candidatesTokenCount"]);
     let cached_tok = usage.cache_read;
 
     // Official Gemini API rates (USD per 1M tokens)
@@ -1738,6 +1760,8 @@ async fn call_google_gemini(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings: None,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
@@ -1844,6 +1868,8 @@ async fn call_remote_openai_compat(
     let in_tok = usage.input_total;
     let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
+    let speed_source = speed_source(&json["usage"]["completion_tokens"]);
+    let engine_timings = engine_timings::from_reply(&req.provider, req.endpoint.as_deref(), &json);
     let cached_tok = usage.cache_read;
     let deepseek = if provider_id == "deepseek" {
         cache_usage::deepseek_rates(&req.model_id, chrono::Utc::now())
@@ -1910,6 +1936,8 @@ async fn call_remote_openai_compat(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
@@ -1990,6 +2018,8 @@ async fn call_local_openai_compat(
     let in_tok = usage.input_total;
     let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
         .unwrap_or_else(|| approx_tokens(&text));
+    let speed_source = speed_source(&json["usage"]["completion_tokens"]);
+    let engine_timings = engine_timings::from_reply(&req.provider, req.endpoint.as_deref(), &json);
     let tok_per_sec = if elapsed_ms > 0.0 {
         (out_tok as f64) / (elapsed_ms / 1000.0)
     } else {
@@ -2014,6 +2044,8 @@ async fn call_local_openai_compat(
             ttft_source: "upper_bound_full_response".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: speed_source,
+            engine_timings,
             cache_hit_rate: usage.hit_rate(),
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,
@@ -2087,6 +2119,8 @@ async fn call_local_builtin(
             ttft_source: "estimated".into(),
             cold_load_ms,
             tok_per_sec: (tok_per_sec * 10.0).round() / 10.0,
+            tok_per_sec_source: engine_timings::ESTIMATED.into(),
+            engine_timings: None,
             cache_hit_rate: 0.0,
             context_used: cache_usage::sum(in_tok, out_tok),
             context_limit: req.context_limit,

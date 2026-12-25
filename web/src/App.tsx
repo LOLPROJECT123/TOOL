@@ -10,7 +10,7 @@ import type {
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ImprovePromptButton } from './components/ImprovePromptButton';
-import { cacheLabel, prefixLabel } from './components/cacheMetrics';
+import { cacheLabel, prefixLabel, speedLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
@@ -1671,7 +1671,7 @@ export default function App() {
                       {((ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off || (ev.payload as { cut_off?: boolean } | undefined)?.cut_off) && <span className="metrics-chip">Cut off · reached the length limit</span>}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
-                          {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
+                          {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source)} · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
                           {' · '}{cacheLabel(ev.payload.metrics)}
                           {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
                           {' · '}{replyCost(ev.payload.metrics)}
