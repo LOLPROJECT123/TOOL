@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
+import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords } from './botSend';
 
 interface BotProfile {
   id: string;
@@ -138,7 +139,11 @@ export const AgentHubView: React.FC = () => {
   const [messages, setMessages] = useState<BotMessage[]>([]);
   const [memories, setMemories] = useState<BotMemoryEntry[]>([]);
   const [routines, setRoutines] = useState<BotRoutine[]>([]);
-  const [composer, setComposer] = useState('');
+  // What is typed, and what did not go, belong to their bot. Memory only.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [notices, setNotices] = useState<Record<string, string>>({});
+  // The bot on screen, for answers that arrive after it was left.
+  const shownBot = useRef('superbot');
   const [sending, setSending] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(true);
   const [detailsTab, setDetailsTab] = useState<'overview' | 'memory' | 'routines' | 'screen'>('overview');
@@ -158,6 +163,8 @@ export const AgentHubView: React.FC = () => {
   const [newRoutineCron, setNewRoutineCron] = useState('0 9 * * 1-5');
   const [newRoutinePrompt, setNewRoutinePrompt] = useState('');
 
+  // The lines of the chat on screen, as last read. Null when that is not known.
+  const known = useRef<{ botId: string; ids: Set<string> } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const loadBots = async () => {
@@ -183,9 +190,17 @@ export const AgentHubView: React.FC = () => {
         fetch(`/api/bots/${encodeURIComponent(botId)}/memory`),
         fetch(`/api/bots/${encodeURIComponent(botId)}/routines`),
       ]);
-      if (mRes.ok) setMessages((await mRes.json()).messages || []);
-      if (memRes.ok) setMemories((await memRes.json()).memories || []);
-      if (rtRes.ok) setRoutines((await rtRes.json()).routines || []);
+      const [said, kept, planned] = await Promise.all(
+        [mRes, memRes, rtRes].map((r) => (r.ok ? r.json() : null)),
+      );
+      // Another bot was opened meanwhile: this is not its conversation.
+      if (shownBot.current !== botId) return;
+      if (said) {
+        setMessages(said.messages || []);
+        known.current = { botId, ids: new Set((said.messages || []).map((m: BotMessage) => m.id)) };
+      }
+      if (kept) setMemories(kept.memories || []);
+      if (planned) setRoutines(planned.routines || []);
     } catch {
       // ignore offline
     }
@@ -196,6 +211,10 @@ export const AgentHubView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    shownBot.current = activeBotId;
+    setMessages([]);
+    setMemories([]);
+    setRoutines([]);
     if (activeBotId) loadActiveBotData(activeBotId);
   }, [activeBotId]);
 
@@ -205,19 +224,50 @@ export const AgentHubView: React.FC = () => {
 
   const activeBot = bots.find((b) => b.id === activeBotId) || bots[0];
 
+  const composer = drafts[activeBotId] ?? '';
+  const setDraft = (botId: string, change: (current: string) => string) =>
+    setDrafts((all) => ({ ...all, [botId]: change(all[botId] ?? '') }));
+  const setNotice = (botId: string, notice: string) => setNotices((all) => ({ ...all, [botId]: notice }));
+  // The open bot is read again, and the list, whatever became of the send.
+  const reread = (botId: string) =>
+    Promise.all([shownBot.current === botId ? loadActiveBotData(botId) : null, loadBots()]);
+
+  // The ids read before a send. A later send needs a later read.
+  const takeKnown = (botId: string) => {
+    const ids = known.current?.botId === botId ? known.current.ids : null;
+    known.current = null;
+    return ids;
+  };
+  const messagesUrl = (botId: string) => `/api/bots/${encodeURIComponent(botId)}/messages`;
+
   const sendMessage = async (e?: React.FormEvent, overrideText?: string) => {
     if (e) e.preventDefault();
     const text = (overrideText ?? composer).trim();
     if (!text || !activeBot || sending) return;
-    setComposer('');
+    const botId = activeBot.id;
+    const name = activeBot.name;
+    const before = takeKnown(botId);
+    const fromBox = overrideText === undefined;
+    if (fromBox) setDraft(botId, () => '');
+    setNotice(botId, '');
     setSending(true);
     try {
-      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text }),
-      });
-      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
+      const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/messages`, { content: text });
+      if (!result.sent) {
+        const there =
+          result.data?.held_back !== true &&
+          (await arrived(messagesUrl(botId), before, (m) => m.sender === 'user' && m.content.trim() === text));
+        if (!there && fromBox) setDraft(botId, (current) => restoreWords(current, text));
+        setNotice(
+          botId,
+          !there
+            ? notTaken(result, there)
+            : result.reason
+              ? `Your message is in the chat, but ${name} did not reply: ${result.reason}`
+              : `Your message is in the chat, but the answer was lost. ${name} ${MAY_STILL_WORK}`,
+        );
+      }
+      await reread(botId);
     } finally {
       setSending(false);
     }
@@ -225,14 +275,33 @@ export const AgentHubView: React.FC = () => {
 
   const delegateToBot = async (targetBotId: string, task: string) => {
     if (!activeBot || sending) return;
+    const botId = activeBot.id;
+    const before = takeKnown(botId);
+    setNotice(botId, '');
     setSending(true);
     try {
-      await fetch(`/api/bots/${encodeURIComponent(activeBot.id)}/delegate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target_bot_id: targetBotId, task }),
+      const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/delegate`, {
+        target_bot_id: targetBotId,
+        task,
       });
-      await Promise.all([loadActiveBotData(activeBot.id), loadBots()]);
+      if (!result.sent) {
+        const there =
+          result.data?.held_back !== true &&
+          (await arrived(
+            messagesUrl(botId),
+            before,
+            (m) => m.sender === 'handoff' && m.content.startsWith('Handed off to') && m.content.endsWith(`: ${task}`),
+          ));
+        setNotice(
+          botId,
+          !there
+            ? notTaken(result, there)
+            : result.reason
+              ? `The task was handed off, but no result came back: ${result.reason}`
+              : `The task was handed off, but the answer was lost. The other bot ${MAY_STILL_WORK}`,
+        );
+      }
+      await reread(botId);
     } finally {
       setSending(false);
     }
@@ -605,6 +674,22 @@ export const AgentHubView: React.FC = () => {
                     ))}
                 </div>
 
+                {notices[activeBot.id] && (
+                  <div
+                    role="alert"
+                    style={{
+                      fontSize: 12.5,
+                      color: 'var(--danger-text)',
+                      background: 'rgba(217, 48, 37, 0.08)',
+                      border: '1px solid rgba(217, 48, 37, 0.25)',
+                      borderRadius: 12,
+                      padding: '7px 12px',
+                    }}
+                  >
+                    {notices[activeBot.id]}
+                  </div>
+                )}
+
                 <form
                   onSubmit={(e) => sendMessage(e)}
                   style={{
@@ -621,7 +706,7 @@ export const AgentHubView: React.FC = () => {
                   <input
                     type="text"
                     value={composer}
-                    onChange={(e) => setComposer(e.target.value)}
+                    onChange={(e) => setDraft(activeBotId, () => e.target.value)}
                     placeholder={`Message ${activeBot.name} like a teammate...`}
                     style={{
                       flex: 1,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import {
   bringIntoView,
+  checkingStatus,
   checks,
   isModelList,
   isPickedModel,
@@ -225,6 +226,17 @@ function Split({ sum: s }: { sum: Sum }) {
     </details>
   );
 }
+
+/** For a screen reader only: out of sight, taking no room. */
+const HEARD_ONLY = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  margin: -1,
+  overflow: 'hidden',
+  clipPath: 'inset(50%)',
+  whiteSpace: 'nowrap',
+} as const;
 
 /** An error, brought into view: the button that caused it may be far away. */
 function Problem({ text }: { text: string }) {
@@ -868,6 +880,10 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
           {busy ? 'Looking…' : 'Refresh'}
         </button>
       </div>
+      {/* Always here: words put into a line that is already there are read out. */}
+      <p role="status" style={HEARD_ONLY}>
+        {checkingStatus(checking, sessionId)}
+      </p>
       {error && <Problem text={error} />}
       {data && (
         <>
