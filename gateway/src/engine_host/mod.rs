@@ -9,11 +9,16 @@
 //!
 //! * `program.rs`: finding the program, its help, the argument list.
 //! * `process.rs`: the process tree and its end.
+//! * `server_log.rs`: the server's JSON log, and the port it names.
+//!
+//! A program that can log as JSON picks its own port. Nothing is sent to it
+//! before it has named the port.
 //!
 //! Every route is owner only.
 
 mod process;
 mod program;
+mod server_log;
 #[cfg(test)]
 mod tests;
 
@@ -28,11 +33,12 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
-use process::{Process, Tail};
+use process::{Port, Process, Tail};
 pub(crate) use program::split_name;
 pub use program::StartRequest;
 use serde::Serialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -95,7 +101,10 @@ pub struct RunInfo {
 
 struct Live {
     process: Process,
-    port: u16,
+    /// Empty until a server that picks its own port has named it.
+    port: Port,
+    /// The program as it was started, if it was left to pick its port.
+    picks_port: Option<(PathBuf, Stamp)>,
     key: String,
     metrics: bool,
     tail: Tail,
@@ -121,6 +130,10 @@ struct Inner {
 struct Shared {
     inner: Mutex<Inner>,
     config: HostConfig,
+    /// Program files that were to pick a port and named none by the deadline,
+    /// each as it was then. Their next start gets a port chosen here. Held in
+    /// memory only.
+    named_none: Mutex<HashMap<PathBuf, Stamp>>,
     /// Holds a start just before its model check until the test says go.
     #[cfg(test)]
     pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -177,7 +190,7 @@ pub(crate) fn key_for(url: &reqwest::Url) -> Option<String> {
             continue;
         }
         if let Some(live) = inner.live.as_mut() {
-            if live.port == port && live.process.is_running() {
+            if live.port.get() == Some(&port) && live.process.is_running() {
                 return Some(live.key.clone());
             }
         }
@@ -427,6 +440,7 @@ impl Host {
         let shared = Arc::new(Shared {
             inner: Mutex::default(),
             config,
+            named_none: Mutex::default(),
             #[cfg(test)]
             pause: Mutex::default(),
             #[cfg(test)]
@@ -571,6 +585,8 @@ impl Host {
         let config_home = Self::config_home(data_dir)
             .map_err(|_| refuse(failed, "Could not prepare an empty settings folder for the server."))?;
         let timeout = self.shared.config.probe_timeout;
+        // Taken before the program is asked anything, so an update shows.
+        let program_stamp = stamp_of(&program);
         let help = program::Help::read(&program, &config_home, timeout)
             .ok_or_else(|| refuse(bad, "The program did not answer --help, so TOOL will not start it."))?;
         let version = program::version(&program, &config_home, timeout);
@@ -594,12 +610,24 @@ impl Host {
             Err(_) => return Err(refuse(bad, "The model file's header could not be read.")),
         }
 
-        let port = self.next_port().map_err(|_| refuse(failed, "No free local port."))?;
+        // 0: the server picks one. Any other program gets one chosen here, and
+        // so does one that named none the last time.
+        let picks_port = program_stamp
+            .filter(|now| help.logs_as_json() && self.shared.named_none.lock().unwrap().get(&program) != Some(now))
+            .map(|now| (program.clone(), now));
+        let own_port = picks_port.is_some();
+        let port = if own_port { 0 } else { self.next_port().map_err(|_| refuse(failed, "No free local port."))? };
         let arguments = program::arguments(&help, req, &record.path, &record.file_name, port).map_err(|e| refuse(bad, e))?;
         let key = new_key();
         let mut env = program::host_environment(&config_home);
         env.push(("LLAMA_API_KEY".into(), key.clone()));
-        let tail = Tail::default();
+        let named = Port::default();
+        let tail = if own_port {
+            Tail::for_log(named.clone())
+        } else {
+            let _ = named.set(port);
+            Tail::default()
+        };
         {
             let mut inner = self.shared.inner.lock().unwrap();
             if !current(&inner, generation) {
@@ -622,7 +650,7 @@ impl Host {
             self.end_blocking(process);
             return Err(refuse(StatusCode::CONFLICT, STOPPED_EARLY));
         }
-        inner.live = Some(Live { process, port, key, metrics: arguments.metrics, tail });
+        inner.live = Some(Live { process, port: named, picks_port, key, metrics: arguments.metrics, tail });
         inner.info = Some(RunInfo {
             program: req.program.clone(),
             version,
@@ -789,18 +817,19 @@ impl Host {
                 inner.reason = None;
             }
             let ready = inner.live.as_ref().filter(|_| inner.phase == Phase::Ready);
+            let ready = ready.and_then(|l| Some((*l.port.get()?, l.metrics)));
             let status = Status {
                 state: inner.phase,
                 reason: inner.reason.clone(),
                 output: inner.output.clone(),
                 run: inner.info.clone(),
-                endpoint: ready.map(|l| format!("http://{HOST}:{}/v1", l.port)),
+                endpoint: ready.map(|(port, _)| format!("http://{HOST}:{port}/v1")),
                 metrics: Metrics::default(),
                 sandboxed: false,
                 can_stop: matches!(inner.phase, Phase::Starting | Phase::Ready) || inner.stuck.is_some(),
                 can_restart: inner.last.is_some(),
             };
-            (status, ready.map(|l| (l.port, l.metrics)))
+            (status, ready)
         };
         if let Some((port, metrics)) = ask {
             status.metrics = read_metrics(port, metrics).await;
@@ -810,7 +839,7 @@ impl Host {
 
     #[cfg(test)]
     fn secret_for_test(&self) -> Option<(u16, String)> {
-        self.shared.inner.lock().unwrap().live.as_ref().map(|l| (l.port, l.key.clone()))
+        self.shared.inner.lock().unwrap().live.as_ref().and_then(|l| Some((*l.port.get()?, l.key.clone())))
     }
 }
 
@@ -836,7 +865,7 @@ pub(crate) fn running(host: Option<&Host>) -> Option<Running> {
     if !live.process.is_running() {
         return None;
     }
-    let base_url = format!("http://{HOST}:{}/v1", live.port);
+    let base_url = format!("http://{HOST}:{}/v1", live.port.get()?);
     let info = inner.info.as_ref()?;
     Some(Running {
         model_id: info.model_name.clone(),
@@ -896,7 +925,7 @@ async fn watch(shared: Weak<Shared>, generation: u64, db: Database, actor: Strin
             let starting = inner.phase == Phase::Starting;
             let Some(live) = inner.live.as_mut() else { return };
             let exited = (!live.process.is_running()).then(|| live.process.exit_code());
-            (live.port, live.key.clone(), starting, exited)
+            (live.port.get().copied(), live.key.clone(), starting, exited)
         };
         if let Some(code) = exited {
             let code = code.map(|c| format!(" with code {c}")).unwrap_or_default();
@@ -937,9 +966,15 @@ async fn watch(shared: Weak<Shared>, generation: u64, db: Database, actor: Strin
         if starting {
             let deadline = host.shared.config.start_deadline;
             let result = if started.elapsed() >= deadline {
-                Err(not_ready_in(deadline))
-            } else {
+                Err(match port {
+                    Some(_) => not_ready_in(deadline),
+                    None => host.gave_no_port(generation, deadline),
+                })
+            } else if let Some(port) = port {
                 check_ready(&client, port, &key).await
+            } else {
+                // Not named yet: there is nowhere to ask.
+                Ok(false)
             };
             match result {
                 Ok(true) => {
@@ -971,6 +1006,23 @@ struct Down {
 }
 
 impl Host {
+    /// The deadline passed and the server had not named its port: remember
+    /// that of its program file, and say what the next start does.
+    fn gave_no_port(&self, generation: u64, deadline: Duration) -> String {
+        let program = {
+            let inner = self.shared.inner.lock().unwrap();
+            // A start that was stopped tells nothing about the program.
+            inner.live.as_ref().filter(|_| current(&inner, generation)).and_then(|l| l.picks_port.clone())
+        };
+        if let Some((path, stamp)) = program {
+            self.shared.named_none.lock().unwrap().insert(path, stamp);
+        }
+        format!(
+            "The server was not ready within {} seconds and did not say which port it uses. Start it again and TOOL will choose the port.",
+            deadline.as_secs()
+        )
+    }
+
     /// End the process of a start that failed or exited, then say so, with
     /// what it last printed.
     async fn finish(&self, generation: u64, phase: Phase, why: String, db: &Database, actor: &str, action: &str) {
@@ -995,7 +1047,9 @@ impl Host {
         let (output, port_lost) = tokio::task::spawn_blocking(move || {
             tail.settle();
             let raw = tail.text();
-            let port_lost = says_port_in_use(&raw) || (ended && port_taken(port));
+            // A server that picks its own port cannot have lost it.
+            let port_lost = !tail.reads_log()
+                && (says_port_in_use(&raw) || (ended && port.get().is_some_and(|p| port_taken(*p))));
             (clean_output(&raw, &key), port_lost)
         })
         .await
