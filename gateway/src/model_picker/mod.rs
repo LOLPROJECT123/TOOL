@@ -149,7 +149,7 @@ fn unchecked(got: &Gathered, pin: &Key) -> Option<String> {
         .then(|| format!("{} is not answering, so the pinned model {} cannot be checked.", engine, pin.model_id))
 }
 
-fn allow_paid(state: &AppState) -> bool {
+pub(crate) fn allow_paid(state: &AppState) -> bool {
     matches!(state.db.get_setting(ALLOW_PAID_KEY), Ok(Some((v, _))) if v == json!(true))
 }
 
