@@ -661,6 +661,8 @@ impl Database {
         crate::commands::own::migrate(&conn)?;
         // Saved regression cases (#67).
         crate::failure_mining::migrate(&conn)?;
+        // Strategist step sessions and step rows (#44).
+        crate::router::strategist::migrate(&conn)?;
         // Usage meter (#145): owner-entered balances and a date index.
         crate::usage_meter::store::migrate(&conn)?;
         crate::model_downloads::migrate(&conn)?;
