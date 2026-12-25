@@ -90,6 +90,9 @@ it marked, the second gateway answers `finished`.
 
 ## Applying a change
 
+The apply route takes no body, or a JSON object sent with `Content-Type: application/json`.
+Any other body is refused.
+
 A change needs no review. Once one was asked for, the newest review of the current text
 counts: unless it approved, applying is refused. You can apply anyway by sending
 `apply_despite_review` with that review's id to the apply route. Only the owner can, and

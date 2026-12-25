@@ -36,7 +36,8 @@
 use crate::db::{Database, GrantOutcome};
 use crate::principal::{json_error, OwnerOnly};
 use axum::{
-    extract::{Path as AxPath, State},
+    body::HttpBody,
+    extract::{FromRequest, Path as AxPath, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -1072,25 +1073,43 @@ async fn decide_handler(
     respond(r, StatusCode::OK)
 }
 
+const BAD_APPLY_BODY: &str = "Invalid apply request body (malformed JSON, or an unknown or repeated field).";
+
+/// Takes a JSON object only; a derived struct alone would also take a list and
+/// read it by position.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OnlyMap<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OnlyMap<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(OnlyMap(std::marker::PhantomData)).map(ObjectOnly)
+    }
+}
+
 async fn apply_handler(
     OwnerOnly(p): OwnerOnly,
     State(state): State<crate::api::AppState>,
     AxPath(id): AxPath<String>,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Response {
-    // The bytes are read here so that a request with no body, or with no
-    // Content-Type, is taken too.
-    let req = match body.iter().find(|b| !b.is_ascii_whitespace()) {
-        None => Some(ApplyReq::default()),
-        // An object only: a list would be read by position.
-        Some(b'{') => serde_json::from_slice::<ApplyReq>(&body).ok(),
-        Some(_) => None,
+    // No body at all is a plain apply. Any body is read by axum's `Json`, which
+    // needs `Content-Type: application/json`.
+    let req = if request.body().size_hint().exact() == Some(0) {
+        Ok(ApplyReq::default())
+    } else {
+        Json::<ObjectOnly<ApplyReq>>::from_request(request, &state).await.map(|Json(ObjectOnly(req))| req)
     };
-    let Some(ApplyReq { council_review_id, apply_despite_review }) = req else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Invalid apply request body (malformed JSON, or an unknown or repeated field).",
-        );
+    let Ok(ApplyReq { council_review_id, apply_despite_review }) = req else {
+        return json_error(StatusCode::BAD_REQUEST, BAD_APPLY_BODY);
     };
     let r = apply_change(
         &state.db,

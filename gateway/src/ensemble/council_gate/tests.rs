@@ -517,7 +517,7 @@ async fn openspec_apply_with_council_review_is_one_time_and_hash_bound() {
         .body(Body::from(json!({ "council_review_id": rid1 }).to_string()))
         .unwrap();
     let res = e.app.clone().oneshot(no_content_type).await.unwrap();
-    assert_eq!(res.status(), StatusCode::CONFLICT, "missing Content-Type must still parse the body");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "a body without Content-Type is refused, not read as empty");
 
     approve(&e, "change-one", &sha1).await;
     let (st, applied) = apply(&e, "change-one", json!({ "council_review_id": rid1 })).await;

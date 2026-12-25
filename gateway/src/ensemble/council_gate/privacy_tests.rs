@@ -2,7 +2,10 @@
 
 use super::tests::*;
 use super::*;
+use axum::body::Body;
+use axum::http::Request;
 use serde_json::Value;
+use tower::ServiceExt;
 
 fn allow_paid_models(e: &Env) {
     e.state.db.set_setting(crate::model_picker::ALLOW_PAID_KEY, &json!(true), false).unwrap();
@@ -560,9 +563,59 @@ async fn unknown_and_repeated_fields_are_refused() {
     ] {
         let (st, out) = send(&e.app, "POST", apply_uri, ROOT, Some(body.to_string())).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body} {out}");
+        assert_eq!(out["error"], BAD_APPLY, "{body}");
     }
     let (st, out) = send(&e.app, "POST", apply_uri, ROOT, Some("{}".into())).await;
     assert_eq!(st, StatusCode::OK, "{out}");
+}
+
+const BAD_APPLY: &str = "Invalid apply request body (malformed JSON, or an unknown or repeated field).";
+
+/// The apply request of an approved change `id`, with the body and type as given.
+async fn apply_as(e: &Env, id: &str, content_type: Option<&str>, body: Body) -> (StatusCode, Value) {
+    let session = chat(e, "local_only");
+    let sha = change(e, &session, id, "Title", "Plain text.").await;
+    approve(e, id, &sha).await;
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/openspec/changes/{id}/apply"))
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {ROOT}"));
+    if let Some(kind) = content_type {
+        request = request.header("content-type", kind);
+    }
+    let res = e.app.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn an_apply_with_no_body_needs_no_content_type() {
+    let e = env();
+    for (id, kind) in [("bare", None), ("empty-json", Some("application/json"))] {
+        let (st, out) = apply_as(&e, id, kind, Body::empty()).await;
+        assert_eq!((st, out["change"]["state"].clone()), (StatusCode::OK, json!("applied")), "{id} {out}");
+    }
+}
+
+#[tokio::test]
+async fn an_apply_body_without_the_json_content_type_is_refused() {
+    let e = env();
+    // Of a length the request does not say in advance.
+    let unsized_body = Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>("{}")]));
+    for (id, kind, body) in [
+        ("untyped", None, Body::from("{}")),
+        ("untyped-field", None, Body::from(r#"{"apply_despite_review":"x"}"#)),
+        ("untyped-space", None, Body::from(" ")),
+        ("untyped-stream", None, unsized_body),
+        ("plain-text", Some("text/plain"), Body::from("{}")),
+    ] {
+        let (st, out) = apply_as(&e, id, kind, body).await;
+        assert_eq!((st, out["error"].clone()), (StatusCode::BAD_REQUEST, json!(BAD_APPLY)), "{id} {out}");
+        let (_, kept) = call(&e.app, "GET", &format!("/api/openspec/changes/{id}"), ROOT, None).await;
+        assert_eq!(kept["change"]["state"], "proposed", "{id}");
+    }
 }
 
 #[tokio::test]
