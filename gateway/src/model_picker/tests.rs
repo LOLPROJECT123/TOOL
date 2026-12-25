@@ -395,10 +395,10 @@ fn session(s: &AppState, privacy: &str) -> String {
 async fn engine_facts_are_reported_and_sample_fleet_data_never_appears() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path(), discovery(&[], &[]));
-    assert!(!s.fleet.nodes.read().unwrap().is_empty(), "the sample nodes exist");
+    s.fleet.nodes.write().unwrap().push(json!({"id": "node_made_up", "name": "Made-up computer", "loaded_models": ["made-up-model-q4"]}));
     let got = gather::gather(&s, &fake_ollama().await, 8192).await;
     let text = serde_json::to_string(&got.entries).unwrap();
-    for sample in ["node_mac_bridge", "node_main_host", "Mac Helper", "qwen3-8b-q4", "fleet"] {
+    for sample in ["node_made_up", "Made-up computer", "made-up-model-q4", "fleet"] {
         assert!(!text.contains(sample), "{}", sample);
     }
     let m = got.entries.iter().find(|e| e.model_id == "tiny:1b").unwrap();
