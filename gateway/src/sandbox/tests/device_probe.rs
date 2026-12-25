@@ -641,6 +641,14 @@ mod windows {
             println!("SH_IN_SANDBOX not tried: git is installed for one user, which the sandbox cannot run");
             return;
         }
+        // A repository, so git does not look for one in the folders above,
+        // which the sandbox cannot read. Automatic housekeeping is off.
+        let init = crate::sandbox::scrubbed_host_command(&git)
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0", "init", "-q"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
 
         let ran = sandboxed(&ws, &["git", "-c", "alias.x=!echo ok", "x"]).await;
         let out = ran.as_ref().unwrap_or_else(|_| panic!("git was not started: {}", shown(&ran)));

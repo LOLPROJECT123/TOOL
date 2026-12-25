@@ -246,8 +246,9 @@ jobs:
         run: |
           log="$RUNNER_TEMP/stock-device-check.log"
           cargo test --locked -- --ignored --exact sandbox::device_probe::tests::windows::stock_windows_device_check --nocapture 2>&1 | tee "$log"
-          # A test name that matches nothing would pass.
-          grep -q 'STOCK_DEVICE_CHECK {"nul"' "$log"
+          # A test name that matches nothing would pass, so the exact answer
+          # is looked for.
+          grep -qF 'STOCK_DEVICE_CHECK {"nul":{"state":"denied","code":5},"mount_point_manager":{"state":"denied","code":5}}' "$log"
 
       # CI-ONLY FIXTURE, Windows. Windows Server 2022/2025 (these runners)
       # ship two device DACLs with no entry for AppContainers (S-1-15-2-1,
@@ -276,7 +277,7 @@ jobs:
         run: |
           log="$RUNNER_TEMP/granted-device-check.log"
           cargo test --locked -- --ignored --exact sandbox::device_probe::tests::windows::stock_windows_device_check --nocapture 2>&1 | tee "$log"
-          grep -q 'STOCK_DEVICE_CHECK {"nul"' "$log"
+          grep -qF 'STOCK_DEVICE_CHECK {"nul":{"state":"works"},"mount_point_manager":{"state":"works"}}' "$log"
 
       - name: Sandbox evidence (must run, never skip)
         id: evidence
