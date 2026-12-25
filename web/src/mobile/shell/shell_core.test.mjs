@@ -34,6 +34,11 @@ import {
   problemText,
   READ_MS,
   SIGNED_OUT,
+  signedOut,
+  openKept,
+  listCheck,
+  chatCheck,
+  afterDismiss,
   UNREACHABLE,
   changeBoard,
   followDraft,
@@ -41,6 +46,10 @@ import {
   NO_CHANGES,
   shortName,
   stillRunning,
+  failuresFor,
+  statusText,
+  paired,
+  FIRST_READ_MS,
 } from './reach.ts';
 
 const savedDescriptors = new Map();
@@ -672,13 +681,13 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     return { send: () => promise, ...settle };
   };
   const board = () => {
-    let now = NO_CHANGES;
-    const it = changeBoard((next) => {
-      now = next;
-    });
-    return { it, now: () => now };
+    const it = changeBoard();
+    return { it, now: it.get };
   };
-  const words = { running: 'Still saving "Digest".', failed: 'Could not save "Digest"' };
+  const fail = async () => {
+    throw new Error('no');
+  };
+  const words = { running: 'Still saving "Digest".', failed: 'Could not save "Digest"', action: 'save' };
 
   it('shows a failure in the sheet while that sheet is open, not on the page', async () => {
     const { it: b, now } = board();
@@ -703,7 +712,7 @@ describe('changes that outlive their sheet (reach.ts)', () => {
     assert.deepEqual(now().running.t1, { text: words.running, left: true });
     change.reject(new GatewayProblem(0, UNREACHABLE));
     await done;
-    assert.deepEqual(now(), { running: {}, failed: { t1: `Could not save "Digest". ${UNREACHABLE}` } });
+    assert.deepEqual(now(), { running: {}, failed: { 't1#save': `Could not save "Digest". ${UNREACHABLE}` } });
   });
 
   it('does not send a second change of a thing while one is running', async () => {
@@ -725,12 +734,9 @@ describe('changes that outlive their sheet (reach.ts)', () => {
 
   it('keeps earlier failures when another change starts, and drops one only when resolved', async () => {
     const { it: b, now } = board();
-    const fail = async () => {
-      throw new Error('no');
-    };
-    const create = { ...words, failed: 'Could not create "A"', fresh: true };
+    const create = { ...words, failed: 'Could not create "A"', same: 'A' };
     await b.run('new', create, fail);
-    await b.run('new', { ...create, failed: 'Could not create "B"' }, fail);
+    await b.run('new', { ...words, failed: 'Could not create "B"', same: 'B' }, fail);
     await b.run('t1', words, fail);
     const pending = b.run('t2', words, held().send);
     void pending;
@@ -740,9 +746,414 @@ describe('changes that outlive their sheet (reach.ts)', () => {
       'Could not save "Digest".',
     ]);
     await b.run('t1', words, async () => {});
-    assert.equal(now().failed.t1, undefined);
+    assert.equal(now().failed['t1#save'], undefined);
     b.dismiss(Object.keys(now().failed)[0]);
     assert.deepEqual(Object.values(now().failed), ['Could not create "B".']);
+  });
+
+  it('clears the failure of a new thing when the same one later succeeds', async () => {
+    const { it: b, now } = board();
+    const create = { running: 'r', failed: 'Could not create "A"', action: 'create', same: 'A' };
+    await b.run('new', create, fail);
+    await b.run('new', { ...create, failed: 'Could not create "B"', same: 'B' }, fail);
+    assert.equal(failuresFor(now(), 'new').length, 2);
+    await b.run('new', create, async () => {});
+    assert.deepEqual(failuresFor(now(), 'new'), [['new#create#B', 'Could not create "B".']]);
+    assert.deepEqual(failuresFor(now(), 't1'), []);
+  });
+
+  it('keeps the typed words of a failure nobody saw, until that save succeeds', async () => {
+    const { it: b } = board();
+    await b.run('t1', words, fail, () => () => {}, { title: 'seen' });
+    assert.equal(b.draft('t1'), undefined);
+    await b.run('t1', words, fail, () => null, { title: 'typed' });
+    assert.deepEqual(b.draft('t1'), { title: 'typed' });
+    // A pause of the same task does not take the words away.
+    await b.run('t1', { ...words, action: 'pause' }, async () => {});
+    assert.deepEqual(b.draft('t1'), { title: 'typed' });
+    await b.run('t1', words, async () => {}, undefined, { title: 'typed' });
+    assert.equal(b.draft('t1'), undefined);
+
+    await b.run('new', { ...words, same: 'A' }, fail, undefined, 'first');
+    await b.run('new', { ...words, same: 'B' }, fail, undefined, 'second');
+    assert.equal(b.draft('new'), 'second');
+    b.forget('new');
+    assert.equal(b.draft('new'), 'first');
+  });
+
+  it('survives leaving the screen: no second send, and no sheet takes the failure', async () => {
+    const { it: b, now } = board();
+    const change = held();
+    let taken = 0;
+    const done = b.run('new', words, change.send, () => () => {
+      taken += 1;
+    });
+    b.leaveScreen();
+    assert.equal(statusText(now()), words.running);
+    assert.equal(await within(b.run('new', words, change.send)), false);
+    change.reject(new Error('no'));
+    await done;
+    assert.equal(taken, 0);
+    assert.deepEqual(now().failed, { 'new#save': 'Could not save "Digest".' });
+  });
+
+  it('tells the watching screen about a success after its screen was left', async () => {
+    const { it: b } = board();
+    let reads = 0;
+    const unwatch = b.watch(() => {
+      reads += 1;
+    });
+    const closed = held();
+    const first = b.run('t1', words, closed.send);
+    b.leave('t1');
+    closed.resolve();
+    await first;
+    assert.equal(reads, 0);
+    const change = held();
+    const second = b.run('t1', words, change.send);
+    b.leaveScreen();
+    change.resolve();
+    await second;
+    assert.equal(reads, 1);
+    unwatch();
+  });
+
+  it('empties on a 401, and an older answer does not come back', async () => {
+    const { it: b, now } = board();
+    await b.run('t1', words, fail, undefined, 'typed');
+    const change = held();
+    const done = b.run('t2', words, change.send, undefined, 'more');
+    b.leave('t2');
+    // As authFetch does on the first 401.
+    stubGlobal('fetch', async () => {
+      signedOut();
+      return new Response('{}', { status: 401 });
+    });
+    await assert.rejects(getJson('/api/scheduled', 'Failed'));
+    // What is on its way stays busy, and is not sent a second time.
+    assert.deepEqual(Object.keys(now().running), ['t2']);
+    assert.deepEqual(now().failed, {});
+    assert.equal(await b.run('t2', words, () => assert.fail('sent twice')), false);
+    assert.equal(b.draft('t1'), undefined);
+    change.reject(new Error('no'));
+    await done;
+    assert.deepEqual(now(), NO_CHANGES);
+    assert.equal(b.draft('t2'), undefined);
+
+    // The sheet that asked still hears that it failed.
+    let said = '';
+    await b.run('t1', words, () => getJson('/api/scheduled', 'Could not save "Digest"'), () => (text) => {
+      said = text;
+    });
+    assert.equal(said, `Could not save "Digest". ${SIGNED_OUT}`);
+
+    // With no sheet (a pause), the page says it.
+    await b.run('t3', words, () => getJson('/api/scheduled', 'Could not pause "Digest"'));
+    assert.deepEqual(now().failed, { 't3#save': `Could not save "Digest". ${SIGNED_OUT}` });
+  });
+
+  it('says a 401 also when the form or screen was left, and keeps its words', async () => {
+    for (const leave of ['leave', 'leaveScreen']) {
+      const { it: b, now } = board();
+      const change = held();
+      let taken = 0;
+      // The sheet's ref still says it is open: the screen does not reset it.
+      const done = b.run('t1', words, change.send, () => () => (taken += 1), 'typed');
+      if (leave === 'leave') b.leave('t1');
+      else b.leaveScreen();
+      signedOut();
+      change.reject(new GatewayProblem(401, SIGNED_OUT));
+      await done;
+      assert.equal(taken, 0, leave);
+      assert.deepEqual(now().failed, { 't1#save': `Could not save "Digest". ${SIGNED_OUT}` }, leave);
+      assert.equal(b.draft('t1'), 'typed', leave);
+    }
+  });
+
+  it('keeps one action\'s failure and words when another action of the thing succeeds', async () => {
+    const { it: b, now } = board();
+    await b.run('t1', words, fail, () => null, 'unsaved');
+    await b.run('t1', { ...words, action: 'pause', failed: 'Could not pause "Digest"' }, async () => {});
+    assert.deepEqual(Object.keys(now().failed), ['t1#save']);
+    assert.equal(b.draft('t1'), 'unsaved');
+  });
+
+  it('forgets kept words once the form made something, or the failure is dismissed', async () => {
+    const { it: b } = board();
+    const create = (same) => ({ ...words, action: 'create', same });
+    await b.run('new', create('A'), fail, () => null, 'A');
+    assert.equal(b.draft('new'), 'A');
+    // The form showed them, the owner changed them and it worked.
+    await b.run('new', create('A2'), async () => {}, undefined, 'A2');
+    assert.equal(b.draft('new'), undefined);
+
+    await b.run('new', create('B'), fail, () => null, 'B');
+    b.dismiss('new#create#B');
+    assert.equal(b.draft('new'), undefined);
+
+    // Changed, sent and failed unseen: the newer words replace the shown ones.
+    await b.run('new', create('C'), fail, () => null, 'C');
+    b.draft('new');
+    await b.run('new', create('C2'), fail, () => null, 'C2');
+    assert.equal(b.draft('new'), 'C2');
+    b.forget('new');
+    assert.equal(b.draft('new'), undefined);
+  });
+
+  it('forgets a failed title once another is made from the form that still held it', async () => {
+    const { it: b } = board();
+    const create = (same) => ({ ...words, action: 'create', same });
+    await b.run('new', create('Alpha'), fail, () => null, 'Alpha');
+    assert.deepEqual(openKept(b, 'new', 'Alpha'), { words: 'Alpha', fromKept: true });
+    await b.run('new', create('Beta'), async () => {}, undefined, 'Beta');
+    assert.deepEqual(openKept(b, 'new', ''), { words: '', fromKept: false });
+  });
+
+  it('keeps what is typed over the kept title, and empties it on Dismiss', async () => {
+    const { it: b } = board();
+    await b.run('new', { ...words, action: 'create', same: 'Alpha' }, fail, () => null, 'Alpha');
+    assert.deepEqual(openKept(b, 'new', 'Other'), { words: 'Other', fromKept: false });
+    assert.deepEqual(openKept(b, 'new', ''), { words: 'Alpha', fromKept: true });
+    b.dismiss('new#create#Alpha');
+    assert.equal(afterDismiss('Alpha ', 'new#create#Alpha'), '');
+    assert.equal(afterDismiss('Other', 'new#create#Alpha'), 'Other');
+    assert.deepEqual(openKept(b, 'new', ''), { words: '', fromKept: false });
+  });
+
+  it('announces a failure until it has been on a left screen or a closed sheet', async () => {
+    for (const leave of [(b) => b.leaveScreen(), (b) => b.leave('t1')]) {
+      const { it: b } = board();
+      await b.run('t1', words, fail);
+      assert.equal(b.role('t1#save'), 'alert');
+      leave(b);
+      assert.equal(b.role('t1#save'), undefined);
+      // The same words from a new attempt are announced again.
+      await b.run('t1', words, fail);
+      assert.equal(b.role('t1#save'), 'alert');
+    }
+  });
+
+  it('says an answer lost after a sign-out could not be confirmed, in the open form', async () => {
+    const lostWords = { ...words, action: 'create', unsure: 'Could not confirm' };
+    for (const [open, after] of [[true, null], [false, null], [true, paired]]) {
+      const { it: b, now } = board();
+      const change = held();
+      let said = '';
+      const done = b.run('new', lostWords, change.send, () => (open ? (text) => (said = text) : null), 'typed');
+      signedOut();
+      after?.();
+      change.reject(new GatewayProblem(500, 'x'));
+      await done;
+      // In the open form, on the page without one, nowhere after a new pairing.
+      const where = after ? ['', []] : open ? ['Could not confirm.', []] : ['', ['Could not confirm.']];
+      assert.deepEqual([said, Object.values(now().failed)], where);
+      assert.equal(b.draft('new'), !open && !after ? 'typed' : undefined);
+    }
+  });
+
+  it('announces a failure once when its sheet opens', async () => {
+    for (const opens of [(b) => b.draft('t1'), (b) => b.seen('t1')]) {
+      const { it: b } = board();
+      await b.run('t1', words, fail);
+      opens(b);
+      assert.equal(b.role('t1#save'), undefined);
+    }
+  });
+
+  it('counts a 500 to a create as a lost answer', async () => {
+    const { it: b, now } = board();
+    await b.run('new', { ...words, action: 'create', unsure: 'Could not confirm' }, async () => {
+      throw new GatewayProblem(500, 'x');
+    });
+    assert.deepEqual(Object.values(now().failed), ['Could not confirm.']);
+  });
+
+  describe('after a lost answer to a create', () => {
+    const lostSend = async () => {
+      throw new GatewayProblem(0, UNREACHABLE);
+    };
+    // `lists`: what each reading of the list gives; `null` cannot be read.
+    const made = (...lists) => {
+      const read = async () => {
+        const next = lists.length > 1 ? lists.shift() : lists[0];
+        if (next === null) throw new Error('unreadable');
+        return next;
+      };
+      return { ...words, action: 'create', same: 'A', check: listCheck('A', 'the list', 'A|x', read) };
+    };
+    const old = { id: '1', content: 'A|x' };
+    const fresh = { id: '2', content: 'A|x' };
+
+    it('says it was saved when a new item is in the list, and keeps nothing', async () => {
+      const { it: b, now } = board();
+      let closed = 0;
+      let reads = 0;
+      b.watch(() => (reads += 1));
+      const create = { ...made([old], [old, fresh]), lost: () => (closed += 1) };
+      assert.equal(await b.run('new', create, lostSend, () => () => assert.fail('no message'), 'A'), true);
+      assert.deepEqual(now(), { running: {}, failed: {}, done: '“A” is in the list now, so it was saved.' });
+      assert.equal(statusText(now()), now().done);
+      assert.deepEqual([b.draft('new'), closed, reads], [undefined, 1, 1]);
+    });
+
+    it('says it is not there, and keeps the words, when only the older one is', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], [old]), lostSend, () => null, 'A');
+      assert.deepEqual(Object.values(now().failed), ['“A” is not in the list. You can try again.']);
+      assert.equal(b.draft('new'), 'A');
+    });
+
+    it('reads the list again before the next Save, and does not send what is there', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], null), lostSend, () => null, 'A');
+      assert.deepEqual(Object.values(now().failed), [
+        'Could not confirm that “A” was created. Check the list before you try again.',
+      ]);
+      let sent = 0;
+      assert.equal(await b.run('new', made([old, fresh]), async () => (sent += 1), undefined, 'A'), true);
+      assert.deepEqual([sent, now().failed, b.draft('new')], [0, {}, undefined]);
+      // Made again on purpose: nothing holds it back now.
+      await b.run('new', made([old, fresh]), async () => (sent += 1));
+      assert.equal(sent, 1);
+    });
+
+    it('sends when the reread shows it is not there', async () => {
+      const { it: b } = board();
+      await b.run('new', made([old], null), lostSend, () => null, 'A');
+      let sent = 0;
+      await b.run('new', made([old]), async () => (sent += 1), undefined, 'A');
+      assert.equal(sent, 1);
+    });
+
+    it('asks once when the list cannot be read, then sends', async () => {
+      const { it: b } = board();
+      await b.run('new', made(null), lostSend, () => null, 'A');
+      let sent = 0;
+      let said = '';
+      const send = async () => (sent += 1);
+      assert.equal(await b.run('new', made(null), send, () => (text) => (said = text), 'A'), false);
+      assert.equal(sent, 0);
+      assert.match(said, /^Save anyway\? The list could not be read/);
+      await b.run('new', made(null), send, undefined, 'A');
+      assert.equal(sent, 1);
+    });
+
+    it('does not take another content for what was sent', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], [old, { id: '2', content: 'A|y' }]), lostSend);
+      assert.deepEqual(Object.values(now().failed), ['“A” is not in the list. You can try again.']);
+    });
+
+    it('says how many new items there are', async () => {
+      const { it: b, now } = board();
+      await b.run('new', made([old], [old, fresh, { id: '3', content: 'A|x' }]), lostSend);
+      assert.equal(now().done, '2 new items named “A” are in the list now.');
+    });
+
+    it('says the name is there, or that it could not check, when the earlier list was not read', async () => {
+      for (const [after, text] of [
+        [[old], '“A” is already in the list.'],
+        [[], '“A” is not in the list. You can try again.'],
+        [null, 'Could not confirm that “A” was created. Check the list before you try again.'],
+      ]) {
+        const { it: b, now } = board();
+        await b.run('new', made(null, after), lostSend);
+        assert.deepEqual(Object.values(now().failed), [text]);
+      }
+    });
+
+    it('asks, or sends, on the next Save when the earlier list was not read', async () => {
+      for (const [next, sends] of [[null, 0], [[old], 0], [[], 1]]) {
+        const { it: b } = board();
+        await b.run('new', made(null), lostSend);
+        let sent = 0;
+        await b.run('new', made(next), async () => (sent += 1));
+        assert.equal(sent, sends, JSON.stringify(next));
+      }
+    });
+
+    it('forgets the doubt on a sign-out', async () => {
+      const { it: b } = board();
+      await b.run('new', made([old], null), lostSend);
+      signedOut();
+      let sent = 0;
+      await b.run('new', made([old, fresh]), async () => (sent += 1));
+      assert.equal(sent, 1);
+    });
+
+    it('sends nothing when a new pairing came during the first read, and waits 2 s for it', async () => {
+      for (const [happens, sends] of [[paired, 0], [signedOut, 1]]) {
+        const { it: b, now } = board();
+        let limit;
+        let sent = 0;
+        const read = async (readMs) => {
+          limit = readMs;
+          happens();
+          return [];
+        };
+        const create = { ...words, action: 'create', check: listCheck('A', 'the list', 'A|x', read) };
+        await b.run('new', create, async () => (sent += 1));
+        assert.deepEqual([sent, limit, now().running], [sends, FIRST_READ_MS, {}]);
+      }
+    });
+
+    it('looks for a chat among the recent chats by title and content', async () => {
+      const chat = (id, title) => ({ id, title, privacy_class: 'local_only', model_id: 'qwen3-4b-local' });
+      let list = [chat('1', 'Alpha')];
+      stubGlobal('fetch', async () => new Response(JSON.stringify(list), { status: 200 }));
+      const { it: b, now } = board();
+      const send = async () => {
+        list = [chat('2', 'Alpha'), ...list];
+        throw new GatewayProblem(503, 'x');
+      };
+      await b.run('new', { ...words, action: 'create', same: 'Alpha', check: chatCheck('Alpha', 'Alpha') }, send);
+      assert.equal(now().done, '“Alpha” is in your recent chats now, so it was saved.');
+    });
+  });
+
+  it('closes the form of a lost answer and keeps its words for the next one', async () => {
+    const lostAnswers = [
+      [new GatewayProblem(0, UNREACHABLE), `Could not confirm that "A" was created. ${UNREACHABLE}`],
+      [new GatewayProblem(200, 'x'), 'Could not confirm that "A" was created.'],
+      [new GatewayProblem(504, 'x'), 'Could not confirm that "A" was created.'],
+      [new Error('unreadable'), 'Could not confirm that "A" was created.'],
+    ];
+    const unsure = { ...words, action: 'create', unsure: 'Could not confirm that "A" was created' };
+    for (const [error, said] of lostAnswers) {
+      const { it: b, now } = board();
+      let closed = 0;
+      let reads = 0;
+      let inSheet = 0;
+      b.watch(() => (reads += 1));
+      await b.run(
+        'new',
+        { ...unsure, lost: () => (closed += 1) },
+        async () => {
+          throw error;
+        },
+        () => () => (inSheet += 1),
+        'A',
+      );
+      assert.deepEqual(Object.values(now().failed), [said]);
+      assert.deepEqual([closed, reads, inSheet, b.draft('new')], [1, 1, 0, 'A'], said);
+    }
+    // A plain refusal stays with the form.
+    const { it: b, now } = board();
+    let inSheet = '';
+    await b.run('new', { ...unsure, lost: () => assert.fail('not lost') }, async () => {
+      throw new GatewayProblem(409, 'Busy');
+    }, () => (text) => (inSheet = text), 'A');
+    assert.equal(inSheet, 'Could not save "Digest". Busy');
+    assert.deepEqual(now().failed, {});
+  });
+
+  it('says only closed sheets in the status text', async () => {
+    const { it: b, now } = board();
+    void b.run('t1', { running: 'one', failed: 'f' }, held().send);
+    void b.run('t2', { running: 'two', failed: 'f' }, held().send);
+    assert.equal(statusText(now()), '');
+    b.leave('t2');
+    assert.equal(statusText(now()), 'two');
   });
 
   it('names the failed action once, and shortens long words', () => {

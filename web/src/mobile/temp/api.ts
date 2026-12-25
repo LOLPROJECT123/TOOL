@@ -1,6 +1,6 @@
 // One request, one reply. Nothing here writes anything on the device.
 
-import { problemText, READ_MS, UNREACHABLE } from '../shell/reach';
+import { GatewayProblem, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 
 export interface Turn {
   role: 'user' | 'assistant';
@@ -83,7 +83,8 @@ export function problemAfterSending(problem: string, sent: boolean, wasCloud: bo
 
 /** The Local Only lock. Anything but a plain "off" is locked; no record at all is an error. */
 export function localOnlyLock(data: unknown): boolean {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Could not read the privacy level.');
+  // A `GatewayProblem`, so that the screen shows these words.
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new GatewayProblem(200, 'Could not read the privacy level.');
   return (data as { enabled?: unknown }).enabled !== false;
 }
 

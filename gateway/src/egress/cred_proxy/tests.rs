@@ -909,3 +909,25 @@ async fn handoff_lists_files_without_credentials_memory_or_links() {
 }
 
 mod model_rules;
+
+/// A saved key is a known value: the proxy sends its own in the header and
+/// refuses a body that holds any.
+#[tokio::test]
+async fn a_body_that_holds_another_saved_key_is_refused() {
+    let e = env();
+    let sid = session(&e.db, "api_ok");
+    let tok = agent(&e.app, "alpha", &sid, &["egress.proxy"]).await;
+    let (addr, seen) = server(|_| http_ok("ok", "")).await;
+    register_via_router(&e.app, &entry(&addr.to_string())).await;
+    let other = ["zzmade-up-", "key-saved-for-another"].concat();
+    e.vault.set_key("egress:demo", ["zzmade-up-", "key-of-the-proxy"].concat());
+    e.vault.set_key("egress:other", other.clone());
+    let url = format!("http://{}/v1/x", addr);
+    let (st, b) = proxy_call(&e.app, &tok, &sid, "POST", &url, Some("an ordinary body")).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let body = format!("here is {other}");
+    let (st, _) = proxy_call(&e.app, &tok, &sid, "POST", &url, Some(&body)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "a saved key was let out");
+    assert_eq!(seen.lock().unwrap().len(), 1, "something was sent");
+}

@@ -189,7 +189,9 @@ describe('temporary chat decisions', () => {
       ],
       allow_paid: true,
     });
-    assert.equal(buildAsk(model, 'local_only', [], 'x', false).allow_paid, false);
+    const locked = buildAsk(model, 'local_only', [], 'x', false);
+    assert.equal(locked.allow_paid, false);
+    assert.equal(locked.privacy_class, 'local_only');
   });
 
   it('mentions a paid provider only for words that were sent out', () => {
@@ -203,7 +205,10 @@ describe('temporary chat decisions', () => {
     for (const odd of [{ enabled: true }, {}, { enabled: 'false' }, { enabled: 0 }]) {
       assert.equal(localOnlyLock(odd), true, JSON.stringify(odd));
     }
-    for (const none of [null, [], 'off']) assert.throws(() => localOnlyLock(none));
+    // The words reach the screen, which shows only a GatewayProblem's own.
+    for (const none of [null, [], 'off']) {
+      assert.throws(() => localOnlyLock(none), { name: 'Error', status: 200, message: 'Could not read the privacy level.' });
+    }
   });
 
   it('reads a negative figure as unavailable', async () => {

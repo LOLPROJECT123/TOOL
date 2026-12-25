@@ -53,6 +53,32 @@ the context view records no more after that.
 - `speed.last_reply` is exact only when the reply's token counts were
   reported. Speed while a reply is being written is not part of this.
 
+### The engine's own timings
+
+A chat reply's `metrics` (in the answer to a sent message, and in the `done`
+event of a streamed one) may carry `engine_timings`, the local engine's own
+figures for that reply:
+
+```json
+{"source": "engine_reported", "prompt_tokens_read": 6, "prompt_tokens_cached": 30,
+ "prompt_ms": 30.0, "read_tok_per_sec": 200.0,
+ "written_tokens": 35, "write_ms": 700.0, "write_tok_per_sec": 50.0}
+```
+
+`prompt_tokens_read` leaves out the cached ones, and `prompt_tokens_cached` is
+absent when the engine does not say. Times are in milliseconds. They are read
+from a `timings` object as llama.cpp's server sends it, from an engine on this
+computer or the local network. Ollama, LM Studio and vLLM give none through the
+way TOOL calls them today. A stopped reply, or one whose connection broke, has
+none. When the field is absent the figures are unknown, not 0; figures that do
+not agree with each other or with the reply's token counts are left out whole.
+
+`metrics.tok_per_sec` is separate and stays TOOL's own: output tokens over the
+whole wait (`tok_per_sec_source` `whole_reply`), or `estimated` when the token
+count is TOOL's own. The engine's figures are saved with the reply like its
+other figures; they are not in the usage records, not used for money and not
+mixed into the meter's `speed.last_reply`.
+
 ## Money
 
 Amounts are in US dollars.

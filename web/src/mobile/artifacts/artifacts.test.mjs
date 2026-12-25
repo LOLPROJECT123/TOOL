@@ -5,7 +5,6 @@ import {
   addArtifactToSession,
   applyTemplateToComposer,
   buildExportMarkdown,
-  chatCreationFailureMessage,
   clearArtifactDraft,
   clearComposerDraft,
   computeLineDiff,
@@ -18,6 +17,7 @@ import {
   hasUnexportedWork,
   isArtifactDraftDirty,
   isComposerDraftDirty,
+  isSignedOut,
   markArtifactExported,
   restoreVersion,
   safeFileSlug,
@@ -28,6 +28,7 @@ import {
   slideCount,
   updateArtifactInSession,
 } from './artifacts.ts';
+import { paired, signedOut } from '../shell/reach.ts';
 
 test('TEMPLATES are strictly local starter templates covering Doc, Deck, Checklist, ADR, Spec', () => {
   const names = TEMPLATES.map((t) => t.name);
@@ -172,11 +173,21 @@ test('addArtifactToSession and updateArtifactInSession never overwrite concurren
   assert.match(currentContent(storedFirst), /Updated One/);
 });
 
-test('chatCreationFailureMessage states honestly that the artifact exists', () => {
-  assert.equal(
-    chatCreationFailureMessage('This device may not do this.'),
-    'Artifact created, but the chat was not created: This device may not do this.',
-  );
+test('a sign-out keeps the documents and drafts, a new pairing empties them', () => {
+  const art = createArtifact({ templateId: null, kind: 'doc', title: 'Private', outline: 'x' });
+  addArtifactToSession(art);
+  setArtifactDraft(art.id, { text: 'typed', note: '' });
+  setComposerDraft({ templateId: 'blank', kind: 'doc', title: 't', titleEdited: true, outline: '', alsoStartChat: false });
+  signedOut();
+  assert.equal(isSignedOut(), true);
+  assert.deepEqual(getSessionArtifacts().map((a) => a.id).includes(art.id), true);
+  assert.equal(getArtifactDraft(art.id).text, 'typed');
+  assert.equal(getComposerDraft().title, 't');
+  paired();
+  assert.equal(isSignedOut(), false);
+  assert.deepEqual(getSessionArtifacts(), []);
+  assert.equal(getArtifactDraft(art.id), undefined);
+  assert.equal(getComposerDraft(), null);
 });
 
 test('computeLineDiff detects same, removed, and added lines', () => {

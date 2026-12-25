@@ -1,3 +1,5 @@
+import { onPaired, onSignOut } from '../shell/reach.ts';
+
 export type ArtifactKind = 'doc' | 'deck' | 'note';
 
 export interface ArtifactAttribution {
@@ -55,7 +57,7 @@ export interface DiffLine {
   text: string;
 }
 
-export const UNSAVED_WARNING_COPY = 'Not saved by TOOL. Gone when the page reloads or the phone closes it. Export to keep it.';
+export const UNSAVED_WARNING_COPY = 'Not saved by TOOL. Gone when the page reloads, the phone closes it or this device is paired again. Export to keep it.';
 
 export const USER_LOCAL_ATTRIBUTION: ArtifactAttribution = {
   actorKind: 'user',
@@ -388,10 +390,6 @@ export function slideCount(content: string): number {
   return content.split(/^\s*---\s*$/m).length;
 }
 
-export function chatCreationFailureMessage(reason: string): string {
-  return `Artifact created, but the chat was not created: ${reason}`;
-}
-
 export function isArtifactDraftDirty(artifact: Artifact, draft: ArtifactDraft | undefined): boolean {
   if (!draft) return false;
   return draft.text !== currentContent(artifact) || draft.note.trim().length > 0;
@@ -427,6 +425,23 @@ let sessionArtifacts: Artifact[] = [];
 const artifactDrafts = new Map<string, ArtifactDraft>();
 const exportedVersions = new Map<string, number>();
 let composerDraft: ComposerDraft | null = null;
+
+// A sign-out leaves documents and drafts, so that they can still be exported.
+// A new pairing may be another owner's: then they go.
+let signedOutSince = false;
+onSignOut(() => {
+  signedOutSince = true;});
+onPaired(() => {
+  signedOutSince = false;
+  sessionArtifacts = [];
+  artifactDrafts.clear();
+  exportedVersions.clear();
+  composerDraft = null;
+});
+
+/** Signed out, and not paired again since. */
+export const isSignedOut = () => signedOutSince;
+export const SIGNED_OUT_COPY = 'Not signed in. Unsaved documents are still here: export them before you pair this device again, which erases them.';
 
 export function getSessionArtifacts(): Artifact[] {
   return sessionArtifacts;

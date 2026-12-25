@@ -10,6 +10,11 @@ itself keeps the real value.
   the text beside it, use `file_edit`.
 - A search finds a line only by the text that is shown.
 
+A key you save in Settings is hidden in messages too, when it has 8 characters
+or more and is not a common word. After a restart a saved key is known from its
+first use on. A key that TOOL knows stays hidden after you change or remove it,
+until TOOL restarts. TOOL cannot write a saved key into a file for you.
+
 To change a hidden value, edit the file yourself.
 
 **Shell commands work on the real file.** A script or an editor started from the

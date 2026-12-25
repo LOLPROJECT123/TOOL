@@ -10,7 +10,7 @@ import type {
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ImprovePromptButton } from './components/ImprovePromptButton';
-import { cacheLabel, prefixLabel } from './components/cacheMetrics';
+import { cacheLabel, prefixLabel, speedLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
@@ -470,7 +470,15 @@ export default function App() {
       body: JSON.stringify({ provider: keyProvider, api_key: apiKeyInput }),
     });
     if (res.ok) {
-      setKeyStatus(`Saved ${keyProvider} key in in-memory vault (never stored plaintext; re-enter after restart).`);
+      const answer: { kept?: boolean; notice?: string } | null = await res.json().catch(() => null);
+      const where =
+        answer?.kept === true
+          ? " in your system's key store. It stays after a restart."
+          : answer?.kept === false
+            ? ' in memory only. Enter it again after a restart.'
+            : '.';
+      const done = apiKeyInput.trim() ? `Saved the ${keyProvider} key${where}` : `Removed the ${keyProvider} key.`;
+      setKeyStatus(answer?.notice ? `${done} ${answer.notice}` : done);
       setApiKeyInput('');
       handleRescan();
     }
@@ -1517,7 +1525,7 @@ export default function App() {
                         <span className="badge api">Third-party API</span>
                       </div>
                       <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys stay in memory only (OS keychain planned) and are hard-blocked on Local Only sessions.
+                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys are kept in your system&apos;s key store, or in memory only when it can&apos;t keep them, and are hard-blocked on Local Only sessions.
                       </p>
                       <div className="kv-list" style={{ marginBottom: 10 }}>
                         {discovery.api_providers.map((ap) => (
@@ -1663,7 +1671,7 @@ export default function App() {
                       {((ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off || (ev.payload as { cut_off?: boolean } | undefined)?.cut_off) && <span className="metrics-chip">Cut off · reached the length limit</span>}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
-                          {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
+                          {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source)} · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
                           {' · '}{cacheLabel(ev.payload.metrics)}
                           {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
                           {' · '}{replyCost(ev.payload.metrics)}
