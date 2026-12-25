@@ -8,6 +8,7 @@ import {
   reorderWaitingItems,
   splitMarkdownFences,
   bringIntoView,
+  checkingStatus,
   checks,
   isLoadsView,
   isPickedModel,
@@ -316,6 +317,14 @@ test('only the newest press shows as being checked, until it ends or is dropped'
   uses.drop();
   assert.equal(third.newest(), false);
   assert.equal(shown.at(-1), null);
+});
+
+test('a check is said aloud only in the chat it belongs to', () => {
+  assert.equal(checkingStatus('a|choice', 'a'), 'Checking…');
+  assert.equal(checkingStatus('null|choice', null), 'Checking…');
+  assert.equal(checkingStatus('a|choice', 'b'), '');
+  assert.equal(checkingStatus('ab|choice', 'a'), '');
+  assert.equal(checkingStatus(null, 'a'), '');
 });
 
 test('only an answer that names the model lets the chat use it', () => {
