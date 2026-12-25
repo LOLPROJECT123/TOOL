@@ -1426,7 +1426,7 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
             .filter_map(|e| e.file_name().to_str()?.parse().ok())
             .map(line)
             // State, parent and group follow the name.
-            .filter(|l| l.rsplit_once(')').is_some_and(|(_, after)| after.split_whitespace().nth(2) == Some(&pid.to_string())))
+            .filter(|l| l.rsplit_once(')').is_some_and(|(_, after)| after.split_whitespace().nth(2) == Some(pid.to_string().as_str())))
             .collect();
         format!("its line: {:?}; its group: {group:?}", line(pid))
     }
