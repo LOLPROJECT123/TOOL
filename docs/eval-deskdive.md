@@ -21,10 +21,10 @@
 
 | Capability | Harness (`gateway/` + `web/`) | DeskDive (`lymvista/DeskDive`) | Gap / Opportunity |
 |---|---|---|---|
-| **Desktop capture & input** | Stubbed/policy-gated `handle_screen_takeover` in `gateway/src/agents/mod.rs` | Native OS screen capture (`<6 ms`, vendor-reported) + mouse/keyboard control in Rust | **Major gap in Harness** — DeskDive demonstrates pure-Rust native capture cross-platform in ~17 MB (vendor-reported; not independently benchmarked here) |
+| **Desktop capture & input** | None | Native OS screen capture (`<6 ms`, vendor-reported) + mouse/keyboard control in Rust | **Major gap in Harness** — DeskDive demonstrates pure-Rust native capture cross-platform in ~17 MB (vendor-reported; not independently benchmarked here) |
 | **Model routing & BYOK** | Multi-provider router, Local Only lock, OS keychain BYOK, warm pool, budget caps | Direct BYOM (DeepSeek, Gemini Live, Ollama, OpenAI-compatible) | Harness is significantly stronger on privacy, Local Only enforcement, cost budgets, and multi-provider routing |
 | **Safety & Approvals** | Two-axis sandbox (`SandboxMode` x `ApprovalPolicy`), command-bound single-use approval codes, immutable audit log, egress canary | Local execution without Harness's multi-tenant approval inbox or egress red-team controls | Keep Harness's approval + audit layer in front of any desktop action |
-| **Agent Interop** | Internal playbook + Superbot + Codex workspace | Built-in **stdio MCP server** exposing desktop view/control to external agents | **High-value pattern** — attaching DeskDive (or an adapted Rust module) behind Harness's approval gate gives immediate real computer-use |
+| **Agent Interop** | Superbot + Codex workspace | Built-in **stdio MCP server** exposing desktop view/control to external agents | **High-value pattern** — attaching DeskDive (or an adapted Rust module) behind Harness's approval gate gives immediate real computer-use |
 
 ## 3. License, Maturity & Security Risks
 
@@ -44,4 +44,4 @@
 - **Option B — Adapt Rust capture primitives into `gateway/src/agents/` (Medium–High cost: ~2–3 weeks):**
   - Port DeskDive's native screen capture crate/pattern (`<6 ms` vendor-reported; benchmark locally before claiming latency) directly into `harnessd` for built-in zero-dependency screen takeover on Windows/macOS/Linux (X11 + Wayland follow-up).
 - **Option C — Replace Agents tab with DeskDive (Rejected):**
-  - Loses Harness's Local Only lock, remote-capable approval separation, multi-agent playbooks, cost/metrics transparency, and PWA/mobile web UI.
+  - Loses Harness's Local Only lock, remote-capable approval separation, cost/metrics transparency, and PWA/mobile web UI.

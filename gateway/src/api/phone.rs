@@ -19,9 +19,9 @@
 //!   this, `echo <padding>; <harmful>` would show only the harmless start.
 //!   Also approvals whose stored summary does not show what is approved:
 //!   redacted when the approval was created (`[REDACTED...`), `file_write`
-//!   / `file_edit` (path, sizes and a content hash only), and the agents
-//!   playbook approvals (the draft is not in the summary). Denying works for
-//!   all of them.
+//!   / `file_edit` (path, sizes and a content hash only), and approvals stored
+//!   by the removed agents playbooks (the draft is not in the summary).
+//!   Denying works for all of them.
 //! - `GET /api/inbox/lanes` (owner only): the inbox snapshot grouped as
 //!   Waiting for you / Working / Idle, each item counted once.
 //!
@@ -96,9 +96,9 @@ const OPENSPEC_NOTE: &str = "Approve on this computer, in Change proposals, wher
 const NOT_EXACT_NOTE: &str = "The phone cannot show this request exactly (it is too long, has parts hidden for safety, or has characters that hide text). Approve on this computer, where the full request is shown. You can deny it here.";
 const OMITTED_NOTE: &str = "This card does not show what would be approved: part of it was hidden for safety when it was requested, or only a fingerprint of the file content or draft is kept. Approve it on this computer, after checking the request there. You can deny it here.";
 
-/// Session id of the agents playbook approvals (`crate::agents`). Their
+/// Session id of approvals stored by the removed agents playbooks. Their
 /// summary names the action ("Send drafted message reply to ...") but not
-/// the draft that would be sent.
+/// the draft.
 pub const AGENTS_INBOX_SESSION: &str = "agents_inbox";
 
 /// True when the stored summary names an action without showing what
