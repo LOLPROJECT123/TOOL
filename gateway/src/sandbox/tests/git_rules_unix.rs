@@ -135,7 +135,9 @@ fn repository() -> (tempfile::TempDir, PathBuf) {
     host_git(&ws, &["init", "-q", "-b", "main"]);
     write(&ws.join("a.txt"), "a\n");
     host_git(&ws, &["add", "."]);
-    host_git(&ws, &["commit", "-qm", "one"]);
+    // No upkeep in the background from setting up: it would still be at work
+    // while a test writes under `.git` by hand.
+    host_git(&ws, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-qm", "one"]);
     (t, ws)
 }
 

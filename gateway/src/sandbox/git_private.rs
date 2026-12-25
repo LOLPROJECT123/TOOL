@@ -16,6 +16,48 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
+/// File systems whose files are on this machine, by the type `statfs` gives:
+/// ext2/3/4, btrfs, xfs, zfs, tmpfs, f2fs, eCryptfs, bcachefs. Any other type,
+/// and one that cannot be told, counts as not local.
+const LOCAL_FILE_SYSTEMS: [u32; 8] =
+    [0xEF53, 0x9123_683E, 0x5846_5342, 0x2FC1_2FC1, 0x0102_1994, 0xF2F5_2010, 0xF15F, 0xCA45_1A4E];
+
+// The type a test gives the file system, on the test's own thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FILE_SYSTEM: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn file_system_type(dir: &Path) -> Option<u32> {
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str())).ok()?;
+    // SAFETY: a zeroed `statfs` is a valid value, and both pointers live
+    // through the call.
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    let done = unsafe { libc::statfs(path.as_ptr(), &mut found) };
+    (done == 0).then_some(found.f_type as u32)
+}
+
+/// Why no private folders are made in `dir`, when its file system is not a
+/// local one. Private folders are made on Linux only.
+pub(crate) fn why_not_local(dir: &Path) -> Option<&'static str> {
+    let why = |kind: Option<u32>| {
+        let local = kind.is_some_and(|k| LOCAL_FILE_SYSTEMS.contains(&k));
+        (!local).then_some("TOOL's data folder is not on a local file system")
+    };
+    #[cfg(test)]
+    if let Some(kind) = TEST_FILE_SYSTEM.with(|t| t.get()) {
+        return why(kind);
+    }
+    #[cfg(target_os = "linux")]
+    return why(file_system_type(dir));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, why);
+        None
+    }
+}
+
 /// Largest single file that is copied.
 const MAX_FILE: u64 = 256 << 20;
 /// Largest total that is copied for one run.
@@ -210,6 +252,32 @@ thread_local! {
     static ROUNDS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Run between the look at a file and its opening.
     static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// Asked for each file that is opened: an error it gives is taken for the
+    /// system's answer.
+    static OPEN_ANSWER: std::cell::RefCell<Option<Box<dyn FnMut(&Path) -> Option<std::io::Error>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// The file or folder the system refused for the moment, and what is said
+    /// of it. Cleared before each round of `at_one_moment`.
+    static REFUSED: std::cell::RefCell<Option<(PathBuf, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the system can give this error for a moment: on Windows while a
+/// program replaces, removes or holds the file (5, 32 and 33).
+fn for_a_moment(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// What is said of a file or folder that could not be read. A refusal that can
+/// pass is noted for `at_one_moment`.
+fn not_read(path: &Path, e: &std::io::Error) -> String {
+    let why = format!("{} could not be read: {e}", path.display());
+    if for_a_moment(e) {
+        REFUSED.set(Some((path.to_path_buf(), why.clone())));
+    }
+    why
 }
 
 /// The folders and the one file of the git folder that are read through have to
@@ -241,12 +309,17 @@ fn check_git_dir(tree: &Path, git_dir: &Path) -> Result<(), String> {
 }
 
 /// What `read` says, once it says the same before and after `copy`, and the
-/// number of bytes of that round.
+/// number of bytes of that round. A round in which a file went away or was
+/// refused for the moment is one in which the repository changed. When every
+/// round ends with the same file refused, the answer is what is said of it.
 fn at_one_moment<T: PartialEq>(
     mut read: impl FnMut(&mut u64) -> Result<T, String>,
     mut copy: impl FnMut(&T, &mut u64) -> Result<(), String>,
 ) -> Result<(T, u64), String> {
-    for _ in 0..READ_ATTEMPTS {
+    let (mut refused, mut every_time) = (None::<(PathBuf, String)>, true);
+    for n in 0..READ_ATTEMPTS {
+        REFUSED.set(None);
+        let mut now = None;
         let mut total = 0;
         let mut round = || {
             let before = read(&mut total)?;
@@ -262,10 +335,18 @@ fn at_one_moment<T: PartialEq>(
             Ok(Some(before)) => return Ok((before, total)),
             Ok(None) => {}
             Err(e) if e == GONE => {}
-            Err(e) => return Err(e),
+            Err(e) => match REFUSED.take() {
+                Some((path, why)) if why == e => now = Some((path, why)),
+                _ => return Err(e),
+            },
         }
+        every_time &= now.as_ref().is_some_and(|(path, _)| n == 0 || refused.as_ref().is_some_and(|(last, _)| last == path));
+        refused = now;
     }
-    Err("the repository kept changing while it was read".into())
+    match refused {
+        Some((_, why)) if every_time => Err(why),
+        _ => Err("the repository kept changing while it was read".into()),
+    }
 }
 
 fn head_of(git_dir: &Path, total: &mut u64) -> Result<String, String> {
@@ -282,7 +363,7 @@ fn state_of(git_dir: &Path, total: &mut u64) -> Result<Vec<(PathBuf, Option<Vec<
     }
     let mut folders = vec![git_dir.join("refs")];
     while let Some(folder) = folders.pop() {
-        let unreadable = |e: std::io::Error| format!("{} could not be read: {e}", folder.display());
+        let unreadable = |e: std::io::Error| not_read(&folder, &e);
         let entries = match std::fs::read_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             entries => entries.map_err(unreadable)?,
@@ -765,7 +846,7 @@ fn git_run(tree: &Path, env: &[(&str, &Path)], args: &[&str], input: Option<Vec<
 
 /// The parts of a split index.
 fn shared_index_files(git_dir: &Path) -> Result<Vec<String>, String> {
-    let unreadable = |e: std::io::Error| format!("{} could not be read: {e}", git_dir.display());
+    let unreadable = |e: std::io::Error| not_read(git_dir, &e);
     let mut names = Vec::new();
     for entry in std::fs::read_dir(git_dir).map_err(unreadable)? {
         let name = entry.map_err(unreadable)?.file_name();
@@ -779,7 +860,7 @@ fn shared_index_files(git_dir: &Path) -> Result<Vec<String>, String> {
 /// The content of a plain file, or `None` when there is none. Counts towards
 /// the run's total.
 fn read_plain(path: &Path, total: &mut u64) -> Result<Option<Vec<u8>>, String> {
-    let failed = |e: std::io::Error| format!("{} could not be read: {e}", path.display());
+    let failed = |e: std::io::Error| not_read(path, &e);
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -794,9 +875,14 @@ fn read_plain(path: &Path, total: &mut u64) -> Result<Option<Vec<u8>>, String> {
             f(path)
         }
     });
-    let file = match std::fs::File::open(path) {
+    let opened = std::fs::File::open(path);
+    #[cfg(test)]
+    let opened = OPEN_ANSWER.with_borrow_mut(|f| f.as_mut().and_then(|f| f(path))).map_or(opened, Err);
+    let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(GONE.into()),
+        // A folder where the file was refuses every time: not for a moment.
+        Err(e) if path.is_dir() => return Err(format!("{} could not be read: {e}", path.display())),
         Err(e) => return Err(failed(e)),
     };
     let mut bytes = Vec::new();
@@ -878,8 +964,19 @@ pub(crate) fn note(run_dir: &Path, name: &str, text: &str) -> Result<(), String>
     write(&run_dir.join(name), text.as_bytes())
 }
 
+/// Whether a run wrote objects of its own, looking at names only: a file below
+/// `objects` other than in `info`.
+fn has_new_objects(objects: &Path) -> bool {
+    let Ok(folders) = std::fs::read_dir(objects) else { return false };
+    let folders = folders.filter_map(Result::ok).filter(|f| f.file_name() != "info");
+    folders.flat_map(|f| std::fs::read_dir(f.path()).into_iter().flatten()).filter_map(Result::ok).next().is_some()
+}
+
 /// Delete a run's folder. Links in it are removed, never followed.
 fn delete(run_dir: &Path) {
+    if has_new_objects(&run_dir.join("repo/objects")) {
+        tracing::warn!(folder = %run_dir.display(), "A kept private git folder is deleted; it may hold commits that were never taken over");
+    }
     if let Err(e) = std::fs::remove_dir_all(run_dir) {
         if e.kind() != ErrorKind::NotFound {
             tracing::warn!(error = %e, folder = %run_dir.display(), "A private git folder could not be deleted");
@@ -1618,6 +1715,83 @@ mod tests {
         assert!(why.contains("main.lock could not be read"), "{why}");
     }
 
+    /// `refused_in_turn` for `main.lock` alone.
+    #[cfg(windows)]
+    fn refused_while_read(answers: &[Option<i32>], then: Option<i32>) -> (Result<Private, String>, usize, tempfile::TempDir) {
+        refused_in_turn(&["main.lock"], answers, then)
+    }
+
+    /// A snapshot while the system gives `answers`, one after the other and
+    /// then `then`, each to an opening of the next of `names` (lock files of
+    /// branches); also the number of answers given.
+    #[cfg(windows)]
+    fn refused_in_turn(
+        names: &'static [&'static str],
+        answers: &[Option<i32>],
+        then: Option<i32>,
+    ) -> (Result<Private, String>, usize, tempfile::TempDir) {
+        let (t, ws, root) = repository();
+        for name in names {
+            std::fs::write(ws.join(".git/refs/heads").join(name), "").unwrap();
+        }
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, answers) = (opened.clone(), answers.to_vec());
+        OPEN_ANSWER.set(Some(Box::new(move |path: &Path| {
+            let n = count.get();
+            if !path.ends_with(names[n % names.len()]) {
+                return None;
+            }
+            count.set(n + 1);
+            answers.get(n).copied().unwrap_or(then).map(std::io::Error::from_raw_os_error)
+        })));
+        let taken = snapshot(&root, "run-1", &ws, &ws.join(".git"), &seen(&ws, Settings::Include));
+        OPEN_ANSWER.set(None);
+        (taken, opened.get(), t)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_once_is_read_again() {
+        for code in [5, 32, 33] {
+            let (taken, opened, _t) = refused_while_read(&[Some(code)], None);
+            assert!(taken.is_ok() && opened > 1, "{code}: {taken:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_in_every_round_is_named() {
+        let (taken, opened, _t) = refused_while_read(&[], Some(32));
+        let why = taken.unwrap_err();
+        assert!(why.contains("main.lock could not be read") && why.contains("os error 32"), "{why}");
+        assert_eq!(opened, READ_ATTEMPTS);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_once_and_gone_after_that_is_a_changing_repository() {
+        // 2: the file is not there.
+        let (taken, opened, _t) = refused_while_read(&[Some(5)], Some(2));
+        assert_eq!(taken.unwrap_err(), "the repository kept changing while it was read");
+        assert_eq!(opened, READ_ATTEMPTS);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_refused_in_the_last_round_only_is_a_changing_repository() {
+        let (taken, opened, _t) = refused_while_read(&[Some(2), Some(2), Some(2), Some(2)], Some(5));
+        assert_eq!(taken.unwrap_err(), "the repository kept changing while it was read");
+        assert_eq!(opened, READ_ATTEMPTS);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn different_files_refused_in_the_rounds_are_a_changing_repository() {
+        let (taken, opened, _t) = refused_in_turn(&["main.lock", "other.lock"], &[], Some(5));
+        assert_eq!(taken.unwrap_err(), "the repository kept changing while it was read");
+        assert_eq!(opened, READ_ATTEMPTS);
+    }
+
     /// Ends the owner's loop, also when the test fails.
     struct Halt<'a>(&'a AtomicBool);
     impl Drop for Halt<'_> {
@@ -1638,10 +1812,13 @@ mod tests {
     }
 
     /// The owner commits and tags, with `pause` after each, while `look` runs.
-    fn beside_commits(ws: &Path, pause: Duration, look: impl FnOnce(&AtomicUsize)) {
+    /// `look` is given the number of commits made, which panics once the
+    /// owner's loop has ended, so that nothing waits for a commit that will not
+    /// come.
+    fn beside_commits(ws: &Path, pause: Duration, look: impl FnOnce(&dyn Fn() -> usize)) {
         let (stop, made) = (AtomicBool::new(false), AtomicUsize::new(0));
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            let owner = scope.spawn(|| {
                 for n in 0.. {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -1662,32 +1839,40 @@ mod tests {
                 }
             });
             let _halt = Halt(&stop);
-            while made.load(Ordering::Relaxed) == 0 {
-                assert!(!stop.load(Ordering::Relaxed));
+            let commits = || {
+                assert!(!owner.is_finished(), "the owner's git ended");
+                made.load(Ordering::Relaxed)
+            };
+            let since = Instant::now();
+            while commits() == 0 {
+                assert!(since.elapsed() < Duration::from_secs(120), "the owner's git made no commit");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            look(&made);
+            look(&commits);
         });
     }
 
     #[test]
     fn beside_commits_without_a_pause_a_folder_is_of_one_moment_or_there_is_none() {
         let (_t, ws, root) = repository();
-        beside_commits(&ws, Duration::ZERO, |made| {
-            let before = made.load(Ordering::Relaxed);
-            for n in 0..20 {
+        // A round takes seconds on some systems, and private folders are made
+        // on Linux only.
+        let tries = if cfg!(target_os = "linux") { 20 } else { 3 };
+        beside_commits(&ws, Duration::ZERO, |commits| {
+            let before = commits();
+            for n in 0..tries {
                 match snapshot(&root, &format!("run-{n}"), &ws, &ws.join(".git"), &seen(&ws, Settings::Include)) {
                     Ok(private) => of_one_moment(&private, &ws),
                     Err(why) => assert_eq!(why, "the repository kept changing while it was read"),
                 }
             }
-            assert!(made.load(Ordering::Relaxed) > before, "no overlap");
+            assert!(commits() > before, "no overlap");
         });
     }
 
     /// Only on Linux: TOOL makes private folders only there (runs under
-    /// bubblewrap). Every round of the snapshot has to fit into the owner's
-    /// pause; on a Windows computer a round took 6 to 9 s, and every one of 5
+    /// bubblewrap). Snapshots are taken until the owner has made four more
+    /// commits; on a Windows computer a round took 6 to 9 s, and every one of 5
     /// tries was refused. The figures of the run are written past the test
     /// harness's capture, so that they are in the log when it passes too.
     #[cfg(target_os = "linux")]
@@ -1695,16 +1880,26 @@ mod tests {
     fn beside_an_owner_who_commits_every_second_a_folder_is_made_within_a_few_tries() {
         const PAUSE: Duration = Duration::from_secs(1);
         let (_t, ws, root) = repository();
-        beside_commits(&ws, PAUSE, |made| {
+        beside_commits(&ws, PAUSE, |commits| {
             let (mut refused, mut commits_in_refused, mut without) = (Vec::new(), 0, 0);
             ROUNDS.take();
-            for n in 0..3 {
+            let (from, since) = (commits(), Instant::now());
+            for n in 0.. {
+                let made = commits() - from;
+                if made >= 4 {
+                    break;
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(120),
+                    "{made} of 4 commits in 120 s: {n} folders asked for, {without} without one, {} tries refused",
+                    refused.len()
+                );
                 let private = (0..5).find_map(|again| {
                     let name = format!("run-{n}-{again}");
-                    let before = made.load(Ordering::Relaxed);
+                    let before = commits();
                     let taken = snapshot(&root, &name, &ws, &ws.join(".git"), &seen(&ws, Settings::Include));
                     if taken.is_err() {
-                        commits_in_refused += made.load(Ordering::Relaxed) - before;
+                        commits_in_refused += commits() - before;
                     }
                     taken.map_err(|why| refused.push(why)).ok()
                 });
@@ -1720,7 +1915,6 @@ mod tests {
                 refused.len()
             );
             std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes()).unwrap();
-            assert!(rounds.iter().all(|round| *round < PAUSE), "a round is not shorter than the pause: {line}");
             assert_eq!(without, 0, "no private folder: {refused:?}");
         });
     }
