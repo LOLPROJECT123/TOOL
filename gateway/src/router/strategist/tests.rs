@@ -1173,6 +1173,8 @@ async fn stopping_before_anything_was_sent_costs_nothing() {
     stop(&e.app, ID).await;
     let (st, v) = running.await.unwrap();
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    // The Stop ended it, not the engine's question running out of time.
+    assert_eq!(v["stopped"], true, "{v}");
     assert_eq!(mock.hits(), 0);
     assert_eq!(step_rows(&e.state), 0);
     let rows = spend_rows(&e.state);
