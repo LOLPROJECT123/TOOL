@@ -8,24 +8,37 @@
 //!   kills the group. TOOL also closes it once it has waited for the watcher,
 //!   so what a server left behind does not stay.
 
+use super::server_log::Lines;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Output kept while the server runs.
 const TAIL_CAP: usize = 16 * 1024;
+
+/// The server's port, set once.
+pub(super) type Port = Arc<OnceLock<u16>>;
 
 #[derive(Clone, Default)]
 pub(super) struct Tail {
     buf: Arc<Mutex<Vec<u8>>>,
     /// Pipes still being read.
     open: Arc<AtomicUsize>,
+    /// Set if stdout is the server's JSON log: the port it names goes here.
+    log: Option<Port>,
 }
 
 impl Tail {
+    pub(super) fn for_log(port: Port) -> Tail {
+        Tail { log: Some(port), ..Tail::default() }
+    }
+    /// The server picks its port and says it in its log.
+    pub(super) fn reads_log(&self) -> bool {
+        self.log.is_some()
+    }
     fn push(&self, bytes: &[u8]) {
         let mut buf = self.buf.lock().unwrap();
         buf.extend_from_slice(bytes);
@@ -54,6 +67,31 @@ impl Tail {
                 }
                 tail.push(&chunk[..n]);
             }
+            tail.open.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    /// Like `follow`, a line at a time, so it is read before the output is
+    /// trimmed.
+    fn follow_log(&self, mut pipe: impl Read + Send + 'static, port: Port) {
+        let tail = self.clone();
+        tail.open.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let mut lines = Lines::default();
+            let mut each = |text: &[u8], named: Option<u16>| {
+                tail.push(text);
+                if let Some(named) = named {
+                    // The first one stays.
+                    let _ = port.set(named);
+                }
+            };
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                lines.push(&chunk[..n], &mut each);
+            }
+            lines.end(&mut each);
             tail.open.fetch_sub(1, Ordering::SeqCst);
         });
     }
@@ -140,7 +178,10 @@ impl Process {
             return Err(e);
         }
         if let Some(out) = child.stdout.take() {
-            tail.follow(out);
+            match tail.log.clone() {
+                Some(port) => tail.follow_log(out, port),
+                None => tail.follow(out),
+            }
         }
         if let Some(err) = child.stderr.take() {
             tail.follow(err);

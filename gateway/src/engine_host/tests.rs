@@ -177,6 +177,8 @@ async fn start_reaches_ready_on_loopback_and_stop_ends_it() {
     let after = |flag: &str| argv[argv.iter().position(|a| a == flag).expect(flag) + 1].clone();
     assert_eq!(after("--host"), "127.0.0.1");
     assert_eq!(after("--port"), port.to_string());
+    // This program cannot log as JSON, so the port is chosen for it.
+    assert!(!argv.iter().any(|a| a == "--log-jsonl"), "{argv:?}");
     assert_eq!(after("--model"), t.model.to_string_lossy());
     assert_eq!(after("--alias"), "tiny-q4.gguf");
     for flag in ["--no-ui", "--no-agent", "--no-ui-mcp-proxy"] {
@@ -648,6 +650,180 @@ async fn stop_between_two_starts_starts_nothing_more() {
     assert_eq!(t.host.status().await.state, Phase::Stopped);
     assert_eq!((t.audited("start"), t.audited("exit")), (1, 0), "{}", t.audit());
     t.nothing_is_left();
+}
+
+impl T {
+    /// Ready on the port the server itself has, and on nothing else.
+    async fn ready_on_its_own_port(&self) -> u16 {
+        let (port, _) = self.ready().await;
+        assert_eq!(port, read_port(&self.bin.join("port")));
+        let status = self.host.status().await;
+        assert_eq!(status.endpoint, Some(format!("http://127.0.0.1:{port}/v1")));
+        port
+    }
+}
+
+#[tokio::test]
+async fn the_engine_picks_its_own_port_when_it_can_say_which() {
+    let t = setup("jsonl-ok");
+    let port = t.ready_on_its_own_port().await;
+    let argv: Vec<String> = t.read("argv").lines().map(String::from).collect();
+    assert_eq!(argv[argv.iter().position(|a| a == "--port").unwrap() + 1], "0");
+    assert!(argv.iter().any(|a| a == "--log-jsonl"), "{argv:?}");
+    assert_eq!(t.spawned().len(), 1);
+    t.host.stop(&t.db, "owner").await;
+    assert!(closes(port));
+}
+
+#[tokio::test]
+async fn nothing_is_asked_before_the_port_line_is_complete() {
+    let t = setup("jsonl-split");
+    t.start().await;
+    read_port(&t.bin.join("port"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let s = t.host.status().await;
+    assert!(s.state == Phase::Starting && s.endpoint.is_none(), "{s:?}");
+    assert!(!t.bin.join("hit").exists(), "asked before the line ended");
+    std::fs::write(t.bin.join("say-end"), "").unwrap();
+    t.until(Phase::Ready).await;
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn the_port_line_is_found_after_a_long_output() {
+    let t = setup("jsonl-late");
+    t.ready_on_its_own_port().await;
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_port_line_may_name_localhost() {
+    let t = setup("jsonl-localhost");
+    t.ready_on_its_own_port().await;
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn only_the_first_whole_port_message_counts() {
+    let t = setup("jsonl-quoted");
+    let port = t.ready_on_its_own_port().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(t.host.status().await.endpoint, Some(format!("http://127.0.0.1:{port}/v1")));
+    assert!(!t.bin.join("other-hit").exists());
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn the_words_elsewhere_than_a_port_line_are_only_shown() {
+    let t = setup_with("jsonl-wrong", Duration::from_secs(5));
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("not ready within 5 seconds"));
+    let out = s.output.expect("output");
+    assert!(out.contains("listening on http://127.0.0.1:"), "{out}");
+    assert!(!t.bin.join("other-hit").exists() && !t.bin.join("hit").exists());
+    t.nothing_is_left();
+}
+
+#[tokio::test]
+async fn the_json_log_is_shown_as_text_without_the_key() {
+    let t = setup("jsonl-die");
+    t.start().await;
+    let s = t.until(Phase::Failed).await;
+    assert!(s.reason.unwrap().contains("ended on its own with code 3"));
+    let out = s.output.expect("output");
+    assert!(out.contains("out of memory"), "{out}");
+    assert!(out.contains("key was [REDACTED_SECRET]"), "{out}");
+    assert!(!out.contains("\"msg\""), "{out}");
+    assert!(out.contains("a warning beside the log"), "{out}");
+    let spawned = t.spawned();
+    assert_eq!(spawned.len(), 1);
+    assert!(!out.contains(&spawned[0].1));
+    // Ending early says nothing about whether it names its port.
+    t.start().await;
+    t.until(Phase::Failed).await;
+    assert_eq!(t.spawned()[1].0, 0);
+}
+
+#[tokio::test]
+async fn stop_while_the_model_loads_ends_the_server() {
+    let t = setup("jsonl-loading");
+    t.start().await;
+    let port = read_port(&t.bin.join("port"));
+    assert_eq!(t.host.status().await.state, Phase::Starting);
+    t.host.stop(&t.db, "owner").await;
+    assert_eq!(t.host.status().await.state, Phase::Stopped);
+    assert!(closes(port));
+    t.nothing_is_left();
+    // A stopped start says nothing about whether it names its port.
+    t.start().await;
+    assert_eq!(t.spawned()[1].0, 0);
+    t.host.stop(&t.db, "owner").await;
+}
+
+/// Gives this test a program file of its own, a new one each time, as an update
+/// leaves one. The stand-in the tests share would change with every other test.
+fn replace_program(bin: &Path) {
+    let program = bin.join(program::PROGRAM_NAME);
+    std::fs::rename(&program, bin.join(format!("old-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+    if cfg!(windows) {
+        std::fs::copy(fake(), &program).unwrap();
+    } else {
+        // Copied by another process: a file this one wrote can be "busy".
+        assert!(std::process::Command::new("cp").arg(fake()).arg(&program).status().unwrap().success());
+    }
+}
+
+const NO_PORT_NAMED: &str = "The server was not ready within 5 seconds and did not say which port it uses. Start it again and TOOL will choose the port.";
+
+impl T {
+    /// A start that reaches the deadline before the server names its port.
+    async fn start_without_a_named_port(&self) {
+        self.start().await;
+        let s = self.until(Phase::Failed).await;
+        assert_eq!(s.reason.as_deref(), Some(NO_PORT_NAMED));
+        assert!(s.endpoint.is_none());
+        assert!(!self.bin.join("hit").exists(), "asked on a port that was not named");
+        self.nothing_is_left();
+    }
+
+    /// The next start is ready on a port chosen here, without the option.
+    async fn ready_on_a_chosen_port(&self) {
+        let (port, _) = self.ready().await;
+        let spawned = self.spawned();
+        assert_eq!(spawned.last().map(|s| s.0), Some(port));
+        assert_ne!(port, 0);
+        let argv = self.read("argv");
+        assert!(!argv.lines().any(|a| a == "--log-jsonl"), "{argv}");
+        self.host.stop(&self.db, "owner").await;
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_names_no_port_gets_one_chosen_at_the_next_start() {
+    let t = setup_with("jsonl-mute", Duration::from_secs(5));
+    replace_program(&t.bin);
+    t.start_without_a_named_port().await;
+    assert_eq!(t.spawned().len(), 1, "started again by itself");
+    t.ready_on_a_chosen_port().await;
+}
+
+#[tokio::test]
+async fn a_slow_model_is_ready_at_the_second_start() {
+    let t = setup_with("jsonl-slow", Duration::from_secs(5));
+    replace_program(&t.bin);
+    t.start_without_a_named_port().await;
+    t.ready_on_a_chosen_port().await;
+}
+
+#[tokio::test]
+async fn an_updated_program_is_asked_to_pick_its_port_again() {
+    let t = setup_with("jsonl-mute", Duration::from_secs(5));
+    replace_program(&t.bin);
+    t.start_without_a_named_port().await;
+    replace_program(&t.bin);
+    t.start_without_a_named_port().await;
+    assert_eq!(t.spawned().iter().map(|s| s.0).collect::<Vec<_>>(), [0, 0]);
 }
 
 #[tokio::test]
