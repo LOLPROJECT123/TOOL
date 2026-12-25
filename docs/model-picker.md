@@ -65,6 +65,13 @@ this computer, in the hardware scan's order, that is not one of them. If there
 are only such models, or they cannot be checked in time, it starts with the
 built-in diagnostic in Local Only and never with a paid model.
 
+Where there is no model on this computer, the desktop page starts with a paid
+model only if Local Only is off, you have allowed paid models and saved a
+Gemini or OpenRouter key. Otherwise it keeps the built-in diagnostic. It says
+how to continue only where a key is saved, Local Only is off and paid models
+are not allowed, or that cannot be read. With no key, with Local Only on or
+when the lock cannot be read, it says nothing.
+
 ## Automatic choice
 
 The privacy level is applied first. Blocked files, models changed to refuse

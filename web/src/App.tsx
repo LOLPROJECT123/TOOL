@@ -21,6 +21,7 @@ import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, use
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
 import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
+import { ALLOW_PAID_FIRST, decidePaid } from './components/startModel';
 import { DesktopMeter } from './components/DesktopMeter';
 import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
 import { TracePanel } from './components/TracePanel';
@@ -140,17 +141,21 @@ export default function App() {
   const [prompt, setPrompt] = useState('');
   // The model the owner chose, held as the object itself. A chat's pin goes
   // over it; nothing else replaces it.
-  const [chosen, setChosen] = useState<Selected>({ provider: 'gemini', model_id: 'gemini-3.5-flash-lite' });
+  const [chosen, setChosen] = useState<Selected>({ provider: 'local_builtin', model_id: 'qwen3-4b-local' });
   const [pinned, setPinned] = useState<{ sessionId: string; model: Key } | null>(null);
   const [pinVersion, setPinVersion] = useState(0);
   const [refused, setRefused] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
-  const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('api_ok');
+  const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('local_only');
   const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
   // Set once the owner uses the privacy level or the lock: loading leaves them alone then.
   const privacyTouched = useRef(false);
   // The last change of the lock sent from this page.
   const lockChange = useRef<Promise<void> | null>(null);
+  // Set once the owner sends, queues or opens a chat: nothing is selected after that.
+  const started = useRef(false);
+  const pinNow = useRef(false);
+  const [paidNote, setPaidNote] = useState(false);
   const chosenNow = useRef(chosen);
   chosenNow.current = chosen;
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
@@ -273,10 +278,10 @@ export default function App() {
         fetch('/api/usage'),
         fetch('/api/settings/local-only'),
       ]);
-      let gatewayLocked = false;
+      let gatewayOff = false;
       if (lockRes.ok) {
         const lockData = await lockRes.json();
-        gatewayLocked = Boolean(lockData?.enabled);
+        gatewayOff = lockData?.enabled === false;
         if (lockChange.current === changeBefore) showLock(lockData ?? {});
       }
       if (lockChange.current !== changeBefore) {
@@ -306,25 +311,26 @@ export default function App() {
             const start = await res.json();
             const first = (provider: string, model_id: string) =>
               setChosen((now) => (now === waiting ? { provider, model_id } : now));
-            const has = (name: string) => d.api_providers?.some((p) => p.provider === name && p.configured);
             if (start.model) {
               first(chatProvider(start.model.source_runtime), start.model.model_id);
             } else if (start.changed_only) {
               setChatError('The models on this computer were changed so they refuse less. Choose one yourself to use it.');
-            } else if (start.local_models === false && !d.local_models?.length && !gatewayLocked) {
-              // A paid model may start only where there is none on this computer.
-              const paid: Selected | null = has('gemini')
-                ? { provider: 'gemini', model_id: 'gemini-3.5-flash-lite' }
-                : has('openrouter')
-                  ? { provider: 'openrouter', model_id: 'openai/gpt-4.1-mini' }
-                  : null;
-              if (!paid) return;
-              // The lock may have been turned on since it was read.
-              const lock = await fetch('/api/settings/local-only', { signal: AbortSignal.timeout(10000) });
-              if (!lock.ok || (await lock.json())?.enabled !== false) return;
-              if (chosenNow.current !== waiting || privacyTouched.current) return;
-              first(paid.provider, paid.model_id);
-              setPrivacyClass('api_ok');
+            } else {
+              // A paid model may start only where there is none on this computer,
+              // and only if the owner allows paid models.
+              const read = (url: string, init?: RequestInit) =>
+                fetch(url, { ...init, signal: AbortSignal.timeout(10000) })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .catch(() => null);
+              const chose = () =>
+                chosenNow.current !== waiting || privacyTouched.current || started.current;
+              const found = { start, scanFoundLocal: Boolean(d.local_models?.length), locked: !gatewayOff, providers: d.api_providers };
+              const answer = await decidePaid(found, read, chose);
+              if (answer.step === 'say' && !pinNow.current) setPaidNote(true);
+              if (answer.step === 'select') {
+                first(answer.paid.provider, answer.paid.model_id);
+                setPrivacyClass('api_ok');
+              }
             }
           } catch {
             // The built-in stays.
@@ -355,11 +361,16 @@ export default function App() {
     loadInitial();
   }, []);
 
+  // The note about paid models goes once a model or privacy level is chosen.
+  useEffect(() => {
+    setPaidNote(false);
+  }, [chosen, pinned, privacyClass]);
 
   // The llama.cpp server TOOL started (#118).
   const hosted = useHostedModel();
 
   const pinModel = pinned && pinned.sessionId === activeSessionId ? pinned.model : null;
+  pinNow.current = Boolean(pinModel);
   const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
   const wantedKey = modelKey(wanted);
 
@@ -485,6 +496,7 @@ export default function App() {
   };
 
   const ensureSession = async (): Promise<string> => {
+    started.current = true;
     if (activeSessionId) return activeSessionId;
     const res = await fetch('/api/sessions', {
       method: 'POST',
@@ -506,6 +518,7 @@ export default function App() {
   };
 
   const handleNewChat = async () => {
+    started.current = true;
     const res = await fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -534,6 +547,8 @@ export default function App() {
   const lockNote =
     localOnlyLockSource === 'env' ? ENV_LOCKED_NOTE : localOnlyLockSource !== null ? LOCKED_NOTE : undefined;
   const handlePromptChange = (val: string) => {
+    // Someone who types at once stays on the built-in model.
+    started.current = true;
     setPrompt(val);
     setChatError((e) => (e === keptError.current ? null : e));
     if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
@@ -774,6 +789,8 @@ export default function App() {
   ) => {
     const text = (overrideText ?? prompt).trim();
     if (!text) return;
+    started.current = true;
+    setPaidNote(false);
     // Words that were not taken go back before anything typed since, once.
     const putBack = (words: string) =>
       setPrompt((draft) => (draft && draft !== words ? `${words}\n\n${draft}` : words));
@@ -963,6 +980,7 @@ export default function App() {
    * queued; the words then stay in the box.
    */
   const queueDraft = async (mode: SendMode, parsed?: string): Promise<string | null> => {
+    started.current = true;
     const typed = prompt;
     const text = parsed ?? typed.trim();
     // The chat that was open at Enter, even if another one is open by now.
@@ -1099,6 +1117,7 @@ export default function App() {
       // Another chat opened meanwhile stays open.
       const open = activeSessionRef.current === from;
       if (open) {
+        started.current = true;
         setActiveSessionId(data.branch_id);
         setEvents([]);
         setTab('chat');
@@ -1223,6 +1242,7 @@ export default function App() {
                 key={s.id}
                 className={`session-item ${activeSessionId === s.id && tab === 'chat' ? 'active' : ''}`}
                 onClick={() => {
+                  started.current = true;
                   setActiveSessionId(s.id);
                   setTab('chat');
                 }}
@@ -1700,6 +1720,16 @@ export default function App() {
             </div>
 
             <div className="composer-dock">
+              <div role="status">
+                {paidNote && (
+                  <div className="context-meter" style={{ marginBottom: 8 }}>
+                    <span>{ALLOW_PAID_FIRST}</span>
+                    <button type="button" className="btn sm" aria-label="Close this note" onClick={() => setPaidNote(false)}>
+                      Close
+                    </button>
+                  </div>
+                )}
+              </div>
               {chatError && (
                 <div className="context-meter chat-error" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
                   <span tabIndex={0}>{chatError}</span>
