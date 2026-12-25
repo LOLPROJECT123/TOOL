@@ -15,8 +15,14 @@ interface DeviceReport {
   applies: boolean;
   devices: { nul: DeviceState; mount_point_manager: DeviceState } | null;
   message: string;
+  what_to_do?: unknown;
   programs: ProgramCheck[];
 }
+
+// The gateway's sentences about what the owner can do. Anything missing or
+// not text is left out.
+const whatToDo = (list: unknown): string[] =>
+  Array.isArray(list) ? list.filter((s): s is string => typeof s === 'string' && s !== '') : [];
 
 const stateText = (d: DeviceState) => {
   if (d.state === 'works') return 'Works';
@@ -77,6 +83,11 @@ export function SandboxHealthCard() {
       {report && (
         <>
           <p style={{ margin: '0 0 8px', fontSize: 13 }}>{report.message}</p>
+          {whatToDo(report.what_to_do).map((step) => (
+            <p key={step} style={{ margin: '0 0 8px', fontSize: 13 }}>
+              {step}
+            </p>
+          ))}
           {report.devices && (
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
               <li>NUL device (where programs discard output): {stateText(report.devices.nul)}</li>
