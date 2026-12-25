@@ -381,6 +381,7 @@ async fn regression_a_program_that_ran_past_its_time_limit() {
             stderr: Vec::new(),
             timed_out: true,
             cancelled: false,
+            tool_lines: Vec::new(),
         })
     })
     .await;

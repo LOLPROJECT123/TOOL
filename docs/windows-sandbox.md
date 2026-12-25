@@ -169,3 +169,10 @@ arrive by themselves: copy them again.
 copy .git\hooks\pre-commit .git\hooks\pre-commit.new
 move /Y .git\hooks\pre-commit.new .git\hooks\pre-commit
 ```
+
+## New repositories
+
+After a command that may write, TOOL looks
+through the project and names new repositories whose settings or hooks could
+start programs, or says that it could not look. It names what commands make or
+point at, not a repository-like folder that a project ships and nobody points at. Look at one before you run git in it.

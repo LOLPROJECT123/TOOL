@@ -268,7 +268,7 @@ async fn stopped(cancel: &AtomicBool) {
 /// The last look before a start: a Stop wins over a refusal.
 fn stopped_or_refused(cancel: &AtomicBool, why: Option<String>) -> Option<Result<LaunchOutput, String>> {
     if cancel.load(Ordering::SeqCst) {
-        let nothing = LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: false, cancelled: true };
+        let nothing = LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: false, cancelled: true, tool_lines: Vec::new() };
         return Some(Ok(nothing));
     }
     why.map(Err)

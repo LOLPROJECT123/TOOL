@@ -53,6 +53,7 @@ pub enum SandboxTier {
 }
 
 mod git_index;
+mod git_look;
 mod git_trees;
 #[cfg_attr(windows, allow(dead_code))]
 mod git_map;
@@ -1154,6 +1155,16 @@ pub(crate) struct LaunchOutput {
     /// Stopped through `RunOptions::cancel`, or because the caller dropped
     /// the run before it finished.
     pub cancelled: bool,
+    /// Lines TOOL itself added after looking through the project. They are
+    /// also at the start of `stderr`; a command cannot put anything here.
+    pub tool_lines: Vec<String>,
+}
+
+/// What a tool result says of a command that was stopped at its time limit.
+fn timed_out_text(out: &LaunchOutput) -> String {
+    let mut lines = out.tool_lines.clone();
+    lines.push("Command timed out after 10s".into());
+    lines.join("\n")
 }
 
 /// Output kept per stream when the caller does not choose a limit.
@@ -1614,7 +1625,7 @@ pub(crate) async fn run_isolated_opts(
         None => None,
     };
     let mut guard = CancelOnDrop { flag: opts.cancel.clone(), armed: true };
-    let res = run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home).await;
+    let res = git_look::watch(tier, sandbox_mode, workspace_dir, opts.tail.as_ref(), run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home)).await;
     guard.armed = false;
     res
 }
@@ -1817,6 +1828,7 @@ async fn run_isolated_inner(
         stderr,
         timed_out,
         cancelled,
+        tool_lines: Vec::new(),
     })
 }
 
@@ -2131,6 +2143,7 @@ pub fn init_sandbox_cleanup(data_dir: &Path) {
     // The data dir holds the root auth token and the database (principal
     // token hashes, approval codes): sandboxed commands must not read it.
     register_protected_dir(data_dir);
+    git_look::remember_in(data_dir);
     // Per-session homes for background commands live under the data dir,
     // never in the user's profile.
     if let Err(e) = register_agent_homes_root(data_dir) {
@@ -2368,6 +2381,7 @@ pub(crate) fn launch_in_appcontainer_opts(
         stderr: out.stderr,
         timed_out: out.timed_out,
         cancelled: out.cancelled,
+        tool_lines: Vec::new(),
     })
 }
 
@@ -3658,7 +3672,7 @@ async fn perform_effect(
             "error".to_string(),
             None,
             String::new(),
-            "Command timed out after 10s".into(),
+            redact_persisted(&timed_out_text(&out)),
             "Sandbox timeout (10s limit)".into(),
         ),
         Ok(out) => {

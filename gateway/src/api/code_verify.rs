@@ -234,7 +234,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn out(stdout: &str, code: Option<i32>, timed_out: bool) -> LaunchOutput {
-        LaunchOutput { exit_code: code, stdout: stdout.as_bytes().to_vec(), stderr: b"err".to_vec(), timed_out, cancelled: false }
+        LaunchOutput { exit_code: code, stdout: stdout.as_bytes().to_vec(), stderr: b"err".to_vec(), timed_out, cancelled: false, tool_lines: Vec::new() }
     }
 
     const T: Duration = Duration::from_secs(5);
