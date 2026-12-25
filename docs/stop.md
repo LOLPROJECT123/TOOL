@@ -2,8 +2,8 @@
 
 A normal chat reply is streamed and has its own Stop
 (`POST /api/sessions/{id}/cancel`). This page is about the replies that arrive
-in one piece. The side question (`/btw`), a bot's chat, a hand-off and a team
-channel post have this Stop.
+in one piece. The side question (`/btw`), a bot's chat, a hand-off, a team
+channel post and a team project run have this Stop.
 
 ## How it works
 
@@ -61,3 +61,10 @@ the question about the model). Everything in between is written without a pause.
 In the second row the bot is left idle, "the last reply did not finish", and
 the call stays `unconfirmed` if it was sent; stopped before that, it is $0, "not sent". A channel's later bots do not start. A stopped
 call is not added to a member's spend in the channel; it is in the spend ledger.
+
+## Team runs
+
+A team run waits for the request body and then for one model after another. Its
+result is saved only when the last one has answered, so a stop keeps none of it:
+no turn, no decision log. The calls already made stay counted, and the one that
+was stopped stays `unconfirmed`. No later member is asked.

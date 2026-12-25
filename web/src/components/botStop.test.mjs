@@ -14,7 +14,8 @@ registerHooks({
 
 const { AgentHubView } = await import('./AgentHubView.tsx');
 const { TeamWorkspacePanel } = await import('./TeamWorkspacePanel.tsx');
-const { BOT_STOP_FAILED, BOT_STOPPED, CHANNEL_STOPPED } = await import('../stops.ts');
+const { TeamsAndRouterView } = await import('./Phase2Views.tsx');
+const { BOT_STOP_FAILED, BOT_STOPPED, CHANNEL_STOPPED, TEAM_LOST, TEAM_STOPPED } = await import('../stops.ts');
 
 const json = (status, body) => new Response(JSON.stringify(body), { status });
 const event = (value) => ({ preventDefault() {}, target: { value } });
@@ -52,6 +53,16 @@ const places = [
     },
   },
   {
+    where: 'a team run',
+    Component: TeamsAndRouterView,
+    stopped: TEAM_STOPPED,
+    result: { admission: { action: 'ok', note: '' }, turns: [], decision_log: [], total_tokens: 0, total_cost_usd: 0 },
+    async send(view) {
+      button(view.tree, 'Run Team Project').props.onClick();
+      await view.settle();
+    },
+  },
+  {
     where: 'a team channel',
     Component: TeamWorkspacePanel,
     stopped: CHANNEL_STOPPED,
@@ -62,7 +73,7 @@ const places = [
   },
 ];
 
-for (const { where, Component, stopped, send } of places) {
+for (const { where, Component, stopped, send, result = {} } of places) {
   test(`${where}: Stop says stopped only after the gateway does`, async () => {
     const turn = held();
     const stop = held();
@@ -85,7 +96,7 @@ for (const { where, Component, stopped, send } of places) {
 
   for (const [how, reply] of [
     ['the reply says it was stopped', () => json(409, { stopped: true })],
-    ['the reply arrives', () => json(200, {})],
+    ['the reply arrives', () => json(200, result)],
   ]) {
     test(`${where}: a lost Stop answer is said, and goes away when ${how}`, async () => {
       const turn = held();
@@ -240,3 +251,50 @@ for (const { where, Component, submit, said, stopped, go } of elsewhere) {
     view.unmount();
   });
 }
+
+// A team run: a lost answer is said, and no earlier result stands for it.
+const teamRun = places.find((p) => p.where === 'a team run');
+
+for (const [how, reply] of [
+  ['the connection is lost', { get promise() { return Promise.reject(new TypeError('lost')); } }],
+  ["the answer isn't JSON", { get promise() { return Promise.resolve(new Response('<html>Bad gateway</html>', { status: 502 })); } }],
+]) {
+  test(`a team run: when ${how}, it says the run may still be going`, async () => {
+    gateway(reply, lost);
+    const view = mount(TeamsAndRouterView);
+    await view.settle();
+    await teamRun.send(view);
+    assert.deepEqual(alerts(view), [TEAM_LOST]);
+    view.unmount();
+  });
+}
+
+test('a team run: an earlier result is not left below a stopped run', async () => {
+  const note = 'first run';
+  const first = { ...teamRun.result, admission: { action: 'ok', note } };
+  const turns = [held(), held()];
+  let n = 0;
+  gateway({ get promise() { return turns[n++].promise; } }, () => json(200, { state: 'stopped' }));
+  const view = mount(TeamsAndRouterView);
+  await view.settle();
+  await teamRun.send(view);
+  turns[0].give(json(200, first));
+  await view.settle();
+  assert.ok(words(view.tree).includes(note));
+  await teamRun.send(view);
+  button(view.tree, 'Stop').props.onClick({ detail: 1 });
+  await view.settle();
+  assert.ok(words(view.tree).includes(TEAM_STOPPED));
+  assert.ok(!words(view.tree).includes(note));
+  view.unmount();
+});
+test('a team run: an answer that is valid JSON but empty counts as unreadable', async () => {
+  for (const [status, body] of [[200, null], [502, null], [200, {}]]) {
+    gateway({ get promise() { return Promise.resolve(json(status, body)); } }, lost);
+    const view = mount(TeamsAndRouterView);
+    await view.settle();
+    await teamRun.send(view);
+    assert.deepEqual(alerts(view), [TEAM_LOST], `${status} ${JSON.stringify(body)}`);
+    view.unmount();
+  }
+});

@@ -651,6 +651,33 @@ async fn a_stopped_channel_post_keeps_the_replies_already_there() {
     assert_eq!(status, StatusCode::CREATED, "{out}");
 }
 
+/// A team run is kept whole or not at all; the calls it made stay counted.
+#[tokio::test]
+async fn a_stopped_team_run_keeps_no_result() {
+    let e = env();
+    let (_, a) = bot(&e, "stoptest-team-a").await;
+    let (_, b) = bot(&e, "stoptest-team-b").await;
+    a.hold.store(false, Ordering::SeqCst);
+    let member = |id: &str, model: &str, role: &str| {
+        json!({ "id": id, "display_name": id, "provider": "openai", "model_id": model, "endpoint": null,
+                "role": role, "muted": false, "max_cost_usd": null })
+    };
+    let body = json!({
+        "task": "t", "strategy": "proposer_critic_revise", "privacy_class": "api_ok", "max_rounds": 1,
+        "participants": [member("p1", "stoptest-team-a", "implementer"), member("p2", "stoptest-team-b", "critic")],
+    });
+    let id = new_id();
+    let run = sending(&e, "/api/teams/run", &id, body);
+    until("the second model has its turn", || b.got() == 1).await;
+    assert_eq!(stop_state(&e, &id).await, "stopped");
+    assert_stopped(run.await.unwrap());
+    until("the connection to the model is closed", || b.closed() == 1).await;
+    assert!(e.db.list_team_runs().unwrap().is_empty());
+    let rows: Vec<String> = ledger(&e).into_iter().map(|r| r.0).collect();
+    assert_eq!(rows.last().map(String::as_str), Some("unconfirmed"), "{rows:?}");
+    assert!(rows.iter().any(|status| status == "settled"), "the finished call stays counted: {rows:?}");
+}
+
 struct SlowToDrop(Arc<AtomicBool>);
 
 impl Drop for SlowToDrop {
