@@ -316,6 +316,42 @@ jobs:
             sandbox-evidence.log
           if-no-files-found: ignore
 
+  # The take-over's tests with an older git, the one Ubuntu 24.04 ships, as a
+  # normal user. A switch of branch is held there, not applied.
+  take-over-older-git:
+    name: take-over (git 2.43)
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git and a compiler
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl build-essential
+          git --version
+          git --version | grep -qx 'git version 2\.43\.0'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take-over tests, as a normal user
+        run: |
+          useradd --create-home --shell /bin/bash tester
+          cp -a "$GITHUB_WORKSPACE" /home/tester/src
+          chown -R tester:tester /home/tester/src
+          runuser -l tester -c '
+            set -eo pipefail
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cd src/gateway
+            cargo test --locked -- sandbox::git_takeover:: --nocapture 2>&1 | tee ../test.log
+            grep -E "^test result: ok\. [1-9][0-9]+ passed" ../test.log
+          '
+
   # macOS in its own job: macos-latest (arm64) jobs have waited 15 minutes
   # and been dropped ("not acquired ... capacity constraints"), which must
   # not hold up the Linux/Windows results. macos-15-intel is a second chance

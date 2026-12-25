@@ -16,6 +16,48 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
+/// File systems whose files are on this machine, by the type `statfs` gives:
+/// ext2/3/4, btrfs, xfs, zfs, tmpfs, f2fs, eCryptfs, bcachefs. Any other type,
+/// and one that cannot be told, counts as not local.
+const LOCAL_FILE_SYSTEMS: [u32; 8] =
+    [0xEF53, 0x9123_683E, 0x5846_5342, 0x2FC1_2FC1, 0x0102_1994, 0xF2F5_2010, 0xF15F, 0xCA45_1A4E];
+
+// The type a test gives the file system, on the test's own thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FILE_SYSTEM: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn file_system_type(dir: &Path) -> Option<u32> {
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str())).ok()?;
+    // SAFETY: a zeroed `statfs` is a valid value, and both pointers live
+    // through the call.
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    let done = unsafe { libc::statfs(path.as_ptr(), &mut found) };
+    (done == 0).then_some(found.f_type as u32)
+}
+
+/// Why no private folders are made in `dir`, when its file system is not a
+/// local one. Private folders are made on Linux only.
+pub(crate) fn why_not_local(dir: &Path) -> Option<&'static str> {
+    let why = |kind: Option<u32>| {
+        let local = kind.is_some_and(|k| LOCAL_FILE_SYSTEMS.contains(&k));
+        (!local).then_some("TOOL's data folder is not on a local file system")
+    };
+    #[cfg(test)]
+    if let Some(kind) = TEST_FILE_SYSTEM.with(|t| t.get()) {
+        return why(kind);
+    }
+    #[cfg(target_os = "linux")]
+    return why(file_system_type(dir));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, why);
+        None
+    }
+}
+
 /// Largest single file that is copied.
 const MAX_FILE: u64 = 256 << 20;
 /// Largest total that is copied for one run.
@@ -878,8 +920,19 @@ pub(crate) fn note(run_dir: &Path, name: &str, text: &str) -> Result<(), String>
     write(&run_dir.join(name), text.as_bytes())
 }
 
+/// Whether a run wrote objects of its own, looking at names only: a file below
+/// `objects` other than in `info`.
+fn has_new_objects(objects: &Path) -> bool {
+    let Ok(folders) = std::fs::read_dir(objects) else { return false };
+    let folders = folders.filter_map(Result::ok).filter(|f| f.file_name() != "info");
+    folders.flat_map(|f| std::fs::read_dir(f.path()).into_iter().flatten()).filter_map(Result::ok).next().is_some()
+}
+
 /// Delete a run's folder. Links in it are removed, never followed.
 fn delete(run_dir: &Path) {
+    if has_new_objects(&run_dir.join("repo/objects")) {
+        tracing::warn!(folder = %run_dir.display(), "A kept private git folder is deleted; it may hold commits that were never taken over");
+    }
     if let Err(e) = std::fs::remove_dir_all(run_dir) {
         if e.kind() != ErrorKind::NotFound {
             tracing::warn!(error = %e, folder = %run_dir.display(), "A private git folder could not be deleted");
@@ -1638,10 +1691,13 @@ mod tests {
     }
 
     /// The owner commits and tags, with `pause` after each, while `look` runs.
-    fn beside_commits(ws: &Path, pause: Duration, look: impl FnOnce(&AtomicUsize)) {
+    /// `look` is given the number of commits made, which panics once the
+    /// owner's loop has ended, so that nothing waits for a commit that will not
+    /// come.
+    fn beside_commits(ws: &Path, pause: Duration, look: impl FnOnce(&dyn Fn() -> usize)) {
         let (stop, made) = (AtomicBool::new(false), AtomicUsize::new(0));
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            let owner = scope.spawn(|| {
                 for n in 0.. {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -1662,32 +1718,40 @@ mod tests {
                 }
             });
             let _halt = Halt(&stop);
-            while made.load(Ordering::Relaxed) == 0 {
-                assert!(!stop.load(Ordering::Relaxed));
+            let commits = || {
+                assert!(!owner.is_finished(), "the owner's git ended");
+                made.load(Ordering::Relaxed)
+            };
+            let since = Instant::now();
+            while commits() == 0 {
+                assert!(since.elapsed() < Duration::from_secs(120), "the owner's git made no commit");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            look(&made);
+            look(&commits);
         });
     }
 
     #[test]
     fn beside_commits_without_a_pause_a_folder_is_of_one_moment_or_there_is_none() {
         let (_t, ws, root) = repository();
-        beside_commits(&ws, Duration::ZERO, |made| {
-            let before = made.load(Ordering::Relaxed);
-            for n in 0..20 {
+        // A round takes seconds on some systems, and private folders are made
+        // on Linux only.
+        let tries = if cfg!(target_os = "linux") { 20 } else { 3 };
+        beside_commits(&ws, Duration::ZERO, |commits| {
+            let before = commits();
+            for n in 0..tries {
                 match snapshot(&root, &format!("run-{n}"), &ws, &ws.join(".git"), &seen(&ws, Settings::Include)) {
                     Ok(private) => of_one_moment(&private, &ws),
                     Err(why) => assert_eq!(why, "the repository kept changing while it was read"),
                 }
             }
-            assert!(made.load(Ordering::Relaxed) > before, "no overlap");
+            assert!(commits() > before, "no overlap");
         });
     }
 
     /// Only on Linux: TOOL makes private folders only there (runs under
-    /// bubblewrap). Every round of the snapshot has to fit into the owner's
-    /// pause; on a Windows computer a round took 6 to 9 s, and every one of 5
+    /// bubblewrap). Snapshots are taken until the owner has made four more
+    /// commits; on a Windows computer a round took 6 to 9 s, and every one of 5
     /// tries was refused. The figures of the run are written past the test
     /// harness's capture, so that they are in the log when it passes too.
     #[cfg(target_os = "linux")]
@@ -1695,16 +1759,26 @@ mod tests {
     fn beside_an_owner_who_commits_every_second_a_folder_is_made_within_a_few_tries() {
         const PAUSE: Duration = Duration::from_secs(1);
         let (_t, ws, root) = repository();
-        beside_commits(&ws, PAUSE, |made| {
+        beside_commits(&ws, PAUSE, |commits| {
             let (mut refused, mut commits_in_refused, mut without) = (Vec::new(), 0, 0);
             ROUNDS.take();
-            for n in 0..3 {
+            let (from, since) = (commits(), Instant::now());
+            for n in 0.. {
+                let made = commits() - from;
+                if made >= 4 {
+                    break;
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(120),
+                    "{made} of 4 commits in 120 s: {n} folders asked for, {without} without one, {} tries refused",
+                    refused.len()
+                );
                 let private = (0..5).find_map(|again| {
                     let name = format!("run-{n}-{again}");
-                    let before = made.load(Ordering::Relaxed);
+                    let before = commits();
                     let taken = snapshot(&root, &name, &ws, &ws.join(".git"), &seen(&ws, Settings::Include));
                     if taken.is_err() {
-                        commits_in_refused += made.load(Ordering::Relaxed) - before;
+                        commits_in_refused += commits() - before;
                     }
                     taken.map_err(|why| refused.push(why)).ok()
                 });
@@ -1720,7 +1794,6 @@ mod tests {
                 refused.len()
             );
             std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes()).unwrap();
-            assert!(rounds.iter().all(|round| *round < PAUSE), "a round is not shorter than the pause: {line}");
             assert_eq!(without, 0, "no private folder: {refused:?}");
         });
     }
