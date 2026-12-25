@@ -25,7 +25,8 @@ figure is that or more. It is not said where the figure may also be too high
 (an upper-bound price, say).
 
 `source` is one of: provider reported, spend ledger, price table, engine
-reported, owner entered, TOOL's estimate.
+reported, owner entered, TOOL's estimate, reported by a local program
+([plan-usage.md](plan-usage.md)).
 
 ## Context and speed
 

@@ -34,6 +34,7 @@ mod model_integrity;
 mod model_picker;
 mod offline;
 mod packages;
+mod plan_usage;
 mod policy;
 mod pr_feedback;
 mod pricing;
@@ -97,6 +98,7 @@ fn run_pair_command() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    plan_usage::forward_if_requested();
     sandbox::device_probe::run_child_if_requested();
     if std::env::args().nth(1).as_deref() == Some("pair") {
         return run_pair_command();
