@@ -358,6 +358,45 @@ async fn engine_status_no_longer_claims_interleaved_thinking() {
     let app = build_router(test_state(dir.path()));
     let (_, body) = call(&app, authed("GET", "/api/harness/engine", None)).await;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["optimizations"]["minimax_mimo_interleaved_thinking"], false);
     assert_eq!(v["reasoning_replay"]["replayed_to"], serde_json::json!(["claude"]));
+    // No fixed list of features that are said to be active.
+    assert!(v.get("optimizations").is_none(), "{v}");
+    assert!(v["core_tools"].is_array() && v["quota_reserve_status"].is_object(), "{v}");
+}
+
+#[tokio::test]
+async fn the_audit_route_reads_the_gateway_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state(dir.path());
+    state.config.host = "0.0.0.0".into();
+    state.config.telemetry_enabled = true;
+    let app = build_router(state);
+    let (status, body) = call(&app, authed("GET", "/api/hardening/audit", None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["checks"][0]["status"], "failed", "{v}");
+    assert_eq!(v["checks"][1]["status"], "failed", "{v}");
+    assert_eq!(v["passed"], false, "{v}");
+}
+
+#[tokio::test]
+async fn removed_routes_are_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(test_state(dir.path()));
+    for uri in ["/api/catalog/v2", "/api/autotune", "/api/packages", "/api/inference/spec-pairs"] {
+        let (status, body) = call(&app, authed("GET", uri, None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+    // A POST can be answered 405 by the file server behind the API, when
+    // the built page is there. No handler takes it either way.
+    for uri in ["/api/inference/spec-pairs/validate", "/api/inference/spec-pairs/metrics"] {
+        let (status, body) = call(&app, authed("POST", uri, Some(serde_json::json!({})))).await;
+        assert!(matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED), "{uri}: {status} {body}");
+    }
+    // The same requests do reach a route that stayed.
+    let (status, _) = call(&app, authed("GET", "/api/hardening/audit", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&app, authed("GET", "/api/host/state", None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("active_optimizations"), "{body}");
 }

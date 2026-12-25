@@ -143,75 +143,46 @@ export function BlackboardAndOfflineView() {
 }
 
 export function PackagesAndAuditView() {
-  const [pkgs, setPkgs] = useState<Array<Record<string, unknown>>>([]);
   const [audit, setAudit] = useState<Record<string, unknown> | null>(null);
+  const [auditError, setAuditError] = useState('');
 
   useEffect(() => {
-    fetch('/api/packages').then((r) => r.json()).then(setPkgs).catch(() => {});
-    fetch('/api/hardening/audit').then((r) => r.json()).then(setAudit).catch(() => {});
+    fetch('/api/hardening/audit')
+      .then((r) => {
+        if (!r.ok) throw new Error(String(r.status));
+        return r.json();
+      })
+      .then(setAudit)
+      .catch(() => setAuditError('The security audit could not be loaded.'));
   }, []);
 
   const checks = (audit?.checks as Array<Record<string, unknown>>) ?? [];
-  const matrix = (audit?.platform_matrix as Array<Record<string, unknown>>) ?? [];
+  const failed = checks.some((c) => c.status === 'failed');
+  // The total is never taken on its own: every row has to say it passed too.
+  const allPassed = audit?.passed === true && checks.length > 0 && checks.every((c) => c.status === 'passed');
 
   return (
     <div className="content-scroll">
       <div className="container-wide">
-        <div className="card" style={{ marginBottom: 20 }}>
+        <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Modular Tool Packages — Code &amp; Weights License Gate (Phase 9)</h3>
-            <span className="badge local">Apache-2.0 / MIT Allowlist</span>
+            <h3 className="card-title">Security Audit Command</h3>
+            <span className={`badge ${allPassed ? 'local' : 'warn'}`}>
+              {allPassed ? 'ALL CHECKS PASSED' : failed ? 'A CHECK FAILED' : 'NOT ALL CHECKED'}
+            </span>
           </div>
-          <table className="data-table">
-            <thead>
-              <tr><th>Package</th><th>Category</th><th>Code / Weights License</th><th>Status</th></tr>
-            </thead>
-            <tbody>
-              {pkgs.map((p, i) => (
-                <tr key={i}>
-                  <td><strong>{String(p.name)}</strong><div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{String(p.notes)}</div></td>
-                  <td><span className="badge">{String(p.category)}</span></td>
-                  <td className="mono">{String(p.code_license)} / {String(p.weights_license)}</td>
-                  <td><span className={`badge ${p.license_approved ? 'local' : 'warn'}`}>{String(p.status)}</span></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="grid-2">
-          <div className="card">
-            <div className="card-header">
-              <h3 className="card-title">Security Audit Command</h3>
-              <span className={`badge ${audit?.passed ? 'local' : 'warn'}`}>{audit?.passed ? 'ALL CHECKS PASSED' : 'REVIEW'}</span>
+          {auditError && <p role="alert">{auditError}</p>}
+          {checks.map((c, i) => (
+            <div className="kv-row" key={i} style={{ padding: '6px 0', gap: 8 }}>
+              <span>
+                {String(c.check)}
+                <span style={{ display: 'block', fontSize: 12, color: 'var(--text-muted)' }}>{String(c.detail)}</span>
+              </span>
+              <span className={`badge ${c.status === 'passed' ? 'local' : 'warn'}`}>
+                {c.status === 'passed' ? 'PASS' : c.status === 'failed' ? 'FAIL' : 'Not checked'}
+              </span>
             </div>
-            {checks.map((c, i) => (
-              <div className="kv-row" key={i} style={{ padding: '6px 0' }}>
-                <span>{String(c.check)}</span>
-                <span className={`badge ${c.passed ? 'local' : 'warn'}`}>{c.passed ? 'PASS' : 'FAIL'}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="card">
-            <div className="card-header">
-              <h3 className="card-title">6-Platform Parity Matrix (No Silent Mobile Drops)</h3>
-            </div>
-            <table className="data-table">
-              <thead>
-                <tr><th>Platform</th><th>Role</th><th>Fallback / Notes</th></tr>
-              </thead>
-              <tbody>
-                {matrix.map((m, i) => (
-                  <tr key={i}>
-                    <td><strong>{String(m.platform)}</strong></td>
-                    <td className="mono">{String(m.role)}</td>
-                    <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{String(m.mobile_or_platform_fallback)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          ))}
         </div>
       </div>
     </div>

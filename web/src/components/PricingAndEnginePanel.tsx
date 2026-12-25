@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { CatalogV2Panel } from './CatalogV2Panel';
 import { SpendSettingsPanel } from './SpendSettingsPanel';
 
 interface PricingModel {
@@ -34,13 +33,15 @@ interface RunLimits {
 }
 
 export const PricingAndEnginePanel: React.FC = () => {
-  const [totalModels, setTotalModels] = useState(0);
+  // null until the list has been read.
+  const [totalModels, setTotalModels] = useState<number | null>(null);
+  const [syncError, setSyncError] = useState(false);
   const [models, setModels] = useState<PricingModel[]>([]);
+  const [priceSource, setPriceSource] = useState<{ source?: string; last_synced_at?: string | null }>({});
   const [query, setQuery] = useState('');
   const [budgets, setBudgets] = useState<BudgetEntry[]>([]);
   const [runLimits, setRunLimits] = useState<RunLimits | null>(null);
   const [runLimitsError, setRunLimitsError] = useState<string | null>(null);
-  const [optimizations, setOptimizations] = useState<Record<string, boolean>>({});
   const [syncing, setSyncing] = useState(false);
 
   const loadCatalog = async (q = query) => {
@@ -50,27 +51,21 @@ export const PricingAndEnginePanel: React.FC = () => {
         const d = await res.json();
         setTotalModels(d.total_models || 0);
         setModels(d.models || []);
+        setPriceSource({ source: d.source, last_synced_at: d.last_synced_at });
       }
     } catch {
       // ignore offline
     }
   };
 
-  const loadBudgetsAndEngine = async () => {
+  const loadBudgets = async () => {
     try {
-      const [bRes, eRes] = await Promise.all([
-        fetch('/api/usage/budgets'),
-        fetch('/api/harness/engine'),
-      ]);
+      const bRes = await fetch('/api/usage/budgets');
       if (bRes.ok) {
         const bd = await bRes.json();
         setBudgets(bd.budgets || []);
         setRunLimits(bd.run_limits || null);
         setRunLimitsError(bd.run_limits_error || null);
-      }
-      if (eRes.ok) {
-        const ed = await eRes.json();
-        setOptimizations(ed.optimizations || {});
       }
     } catch {
       // ignore
@@ -79,73 +74,67 @@ export const PricingAndEnginePanel: React.FC = () => {
 
   useEffect(() => {
     loadCatalog('');
-    loadBudgetsAndEngine();
+    loadBudgets();
   }, []);
 
   const handleSync = async () => {
     setSyncing(true);
     try {
-      await fetch('/api/pricing/sync', { method: 'POST' });
+      setSyncError(false);
+      const res = await fetch('/api/pricing/sync', { method: 'POST' }).catch(() => null);
+      setSyncError(!res?.ok);
       await loadCatalog(query);
     } finally {
       setSyncing(false);
     }
   };
 
-  const optNames = Object.keys(optimizations).filter((k) => optimizations[k]);
+  const priceOrigin =
+    priceSource.source === 'builtin_official_offline'
+      ? 'Prices built into TOOL.'
+      : priceSource.source === 'openrouter_live_catalog' && priceSource.last_synced_at
+        ? `Updated from OpenRouter on ${priceSource.last_synced_at.slice(0, 10)}. Entries it does not list are built into TOOL.`
+        : 'Where these prices come from is not known.';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, marginBottom: 16 }}>
-      {/* Provider Budget Caps & Active Optimizations */}
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Paid provider spending caps</h3>
-          </div>
-          <div className="kv-list">
-            {budgets.map((b) => (
-              <div className="kv-row" key={b.provider} title={b.note || ''}>
-                <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{b.provider}</span>
-                <span className="mono">
-                  {b.spent_usd != null ? `$${b.spent_usd.toFixed(4)}` : 'spend unknown'}{' '}
-                  {b.cap_usd != null ? `/ $${b.cap_usd.toFixed(2)} cap` : '/ cap setting invalid'}
-                  {b.state && b.state !== 'ok' ? ` · ${b.state === 'off' ? 'paid calls off' : b.state === 'cap_reached' ? 'cap reached' : 'refusing paid calls'}` : ''}
-                </span>
-              </div>
-            ))}
-          </div>
-          <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
-            Spent includes calls still running and calls that failed after sending. Every paid provider is capped
-            ($5 unless HARNESS_BUDGET_CAP_&lt;PROVIDER&gt; is set; 0 turns paid calls off).
-            {runLimits
-              ? ` Each run (one reply, cascade, team or benchmark cell) is limited to $${runLimits.max_usd.toFixed(2)} and ${runLimits.max_steps} model calls.`
-              : ''}
-            {runLimitsError ? ` ${runLimitsError}` : ''}
-          </p>
+      {/* Provider Budget Caps */}
+      <div className="card">
+        <div className="card-header">
+          <h3 className="card-title">Paid provider spending caps</h3>
         </div>
-
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Active Harness Engine Optimizations</h3>
-            <span className="badge local">{optNames.length} Active</span>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, maxHeight: 135, overflowY: 'auto' }}>
-            {optNames.map((name) => (
-              <span key={name} className="badge" style={{ fontSize: 11 }}>
-                ✓ {name.replace(/_/g, ' ')}
+        <div className="kv-list">
+          {budgets.map((b) => (
+            <div className="kv-row" key={b.provider} title={b.note || ''}>
+              <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{b.provider}</span>
+              <span className="mono">
+                {b.spent_usd != null ? `$${b.spent_usd.toFixed(4)}` : 'spend unknown'}{' '}
+                {b.cap_usd != null ? `/ $${b.cap_usd.toFixed(2)} cap` : '/ cap setting invalid'}
+                {b.state && b.state !== 'ok' ? ` · ${b.state === 'off' ? 'paid calls off' : b.state === 'cap_reached' ? 'cap reached' : 'refusing paid calls'}` : ''}
               </span>
-            ))}
-          </div>
+            </div>
+          ))}
         </div>
+        <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
+          Spent includes calls still running and calls that failed after sending. Every paid provider is capped
+          ($5 unless HARNESS_BUDGET_CAP_&lt;PROVIDER&gt; is set; 0 turns paid calls off).
+          {runLimits
+            ? ` Each run (one reply, cascade, team or benchmark cell) is limited to $${runLimits.max_usd.toFixed(2)} and ${runLimits.max_steps} model calls.`
+            : ''}
+          {runLimitsError ? ` ${runLimitsError}` : ''}
+        </p>
       </div>
 
-      {/* Live 470+ Model Pricing Catalog */}
+      {/* Price list */}
       <div className="card">
         <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
           <div>
-            <h3 className="card-title">Live Global Model Pricing Catalog ({totalModels} Models Tracked)</h3>
+            <h3 className="card-title">Price list{totalModels === null ? '' : ` (${totalModels} models)`}</h3>
             <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              Tracks Input, Output, Cache Read, Cache Write &amp; Reasoning $/1M across Claude, Gemini, DeepSeek, MiMo, MiniMax, Qwen, AWS Bedrock, Azure Foundry, Databricks, OpenAI, OpenCode, OpenRouter, Basalt, Magnitude &amp; Ollama.
+              {totalModels === null ? 'The price list is not loaded.' : priceOrigin}
+            </p>
+            <p role="status" style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              {syncError ? 'Prices could not be updated.' : ''}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -196,7 +185,14 @@ export const PricingAndEnginePanel: React.FC = () => {
         </div>
       </div>
       <SpendSettingsPanel />
-      <CatalogV2Panel />
+      <div className="card">
+        <div className="card-header">
+          <h3 className="card-title">Models to download</h3>
+        </div>
+        <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+          TOOL does not have a list of models to download yet. Models TOOL found on this computer are in the model picker.
+        </p>
+      </div>
     </div>
   );
 };
