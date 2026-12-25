@@ -944,7 +944,13 @@ async fn settings_outside_their_ranges_and_free_arguments_are_refused() {
     ] {
         assert_eq!(t.start_with(bad).await.unwrap_err().0, StatusCode::BAD_REQUEST);
     }
-    for extra in [r#""extra_args":["--host","0.0.0.0"]"#, r#""host":"0.0.0.0""#, r#""kv_type":"f32 --tools all""#] {
+    for extra in [
+        r#""extra_args":["--host","0.0.0.0"]"#,
+        r#""host":"0.0.0.0""#,
+        r#""kv_type_v":"f32 --tools all""#,
+        r#""flash_attention":"on --rpc x""#,
+        r#""cache_ram_mib":"1024 --props""#,
+    ] {
         let body = format!(r#"{{"program":"p","model_id":"m",{extra}}}"#);
         assert!(serde_json::from_str::<StartRequest>(&body).is_err(), "{body}");
     }
@@ -952,7 +958,8 @@ async fn settings_outside_their_ranges_and_free_arguments_are_refused() {
         context: Some(8192),
         gpu_layers: Some(0),
         parallel: Some(4),
-        kv_type: Some(program::KvType::Q8_0),
+        kv_type_k: Some(program::KvType::Q8_0),
+        kv_type_v: Some(program::KvType::Q8_0),
         ..base
     };
     t.start_with(all).await.unwrap();
@@ -1189,7 +1196,10 @@ async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<V
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-const ROUTES: [(&str, &str); 5] = [
+const ROUTES: [(&str, &str); 8] = [
+    ("GET", "/engine-host/settings/m"),
+    ("PUT", "/engine-host/settings/m"),
+    ("DELETE", "/engine-host/settings/m"),
     ("GET", "/engine-host"),
     ("GET", "/engine-host/options"),
     ("POST", "/engine-host/start"),
@@ -1210,6 +1220,11 @@ async fn only_the_owner_can_use_the_routes() {
     let (code, phone) = call(&app, "POST", "/api/principals/devices", ROOT, Some(json!({ "name": "phone", "scopes": ["read_approvals"] }))).await;
     assert!(code.is_success(), "{phone}");
 
+    for (method, path) in ROUTES {
+        let (code, _) = call(&app, method, &format!("/api{path}"), "not-a-token", None).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+
     let start = json!({ "program": "p", "model_id": "m" });
     for token in [agent["token"].as_str().unwrap(), phone["token"].as_str().unwrap()] {
         let caller = crate::principal::resolve(&state.db, ROOT, token);
@@ -1227,6 +1242,402 @@ async fn only_the_owner_can_use_the_routes() {
             }
         }
     }
+}
+
+fn argv_of(t: &T) -> Vec<String> {
+    t.read("argv").lines().map(String::from).collect()
+}
+
+#[tokio::test]
+async fn every_setting_reaches_the_command_line_exactly_and_nothing_else_does() {
+    // This program also lists the flags TOOL must not use.
+    let t = setup("allflags");
+    let req = StartRequest {
+        context: Some(16384),
+        parallel: Some(4),
+        gpu_layers: Some(20),
+        flash_attention: Some(program::FlashAttention::On),
+        kv_type_k: Some(program::KvType::F16),
+        kv_type_v: Some(program::KvType::Q4_0),
+        cache_ram_mib: Some(2048),
+        sha256: Some(t.db.list_model_files().unwrap()[0].sha256.clone()),
+        ..t.request()
+    };
+    t.start_with(req).await.unwrap();
+    t.until(Phase::Ready).await;
+    let (port, _) = t.host.secret_for_test().unwrap();
+    let (port, model) = (port.to_string(), t.model.to_string_lossy().into_owned());
+    let expected: Vec<&str> = vec![
+        "--no-ui",
+        "--host", "127.0.0.1",
+        "--port", &port,
+        "--model", &model,
+        "--ctx-size", "16384",
+        "--n-gpu-layers", "20",
+        "--parallel", "4",
+        "--flash-attn", "on",
+        "--cache-type-k", "f16",
+        "--cache-type-v", "q4_0",
+        "--cache-ram", "2048",
+        "--alias", "tiny-q4.gguf",
+        "--no-agent",
+        "--no-ui-mcp-proxy",
+        "--no-slots",
+        "--offline",
+        "--metrics",
+    ];
+    let argv = argv_of(&t);
+    assert_eq!(argv, expected);
+    let sha = t.db.list_model_files().unwrap()[0].sha256.clone();
+    assert!(!argv.iter().any(|a| a.contains(&sha)), "the hash is for TOOL only: {argv:?}");
+    for forbidden in [
+        "--tools", "--agent", "--ui-mcp-proxy", "--webui-mcp-proxy", "--mcp-config", "--rpc", "--props", "--slots",
+        "--slot-save-path", "--cache-disk", "--media-path", "--chat-template", "--chat-template-file", "--mmproj",
+        "--jinja", "--api-key",
+    ] {
+        assert!(!argv.iter().any(|a| a == forbidden), "{forbidden} in {argv:?}");
+    }
+    assert_eq!(t.host.status().await.run.unwrap().cache_ram_mib, Some(2048));
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn the_prompt_cache_default_is_passed_only_to_a_program_that_has_the_flag() {
+    let t = setup("ok");
+    t.ready().await;
+    let argv = argv_of(&t);
+    let at = argv.iter().position(|a| a == "--cache-ram").expect("the default");
+    assert_eq!(argv[at + 1], settings::DEFAULT_CACHE_RAM_MIB.to_string());
+    assert!(!argv.iter().any(|a| a == "--flash-attn" || a.starts_with("--cache-type")), "{argv:?}");
+    t.host.stop(&t.db, "owner").await;
+
+    let t = setup("nocacheram");
+    assert_eq!(t.host.options(&t.db, &t.data).unwrap().programs[0].cache_ram, Some(false));
+    let chosen = StartRequest { cache_ram_mib: Some(0), ..t.request() };
+    let (code, why) = t.start_with(chosen).await.unwrap_err();
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(why.contains("--cache-ram"), "{why}");
+    assert!(t.read("argv").is_empty());
+    t.ready().await;
+    assert!(!argv_of(&t).iter().any(|a| a == "--cache-ram"));
+    assert_eq!(t.host.status().await.run.unwrap().cache_ram_mib, None);
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn an_older_flash_attention_switch_takes_no_on_or_off() {
+    let t = setup("oldflash");
+    for choice in [program::FlashAttention::On, program::FlashAttention::Off] {
+        let req = StartRequest { flash_attention: Some(choice), ..t.request() };
+        let (code, why) = t.start_with(req).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(why.contains("--flash-attn"), "{why}");
+    }
+    // Nothing passed means off there, so a quantized V cache cannot start.
+    for choice in [None, Some(program::FlashAttention::Auto)] {
+        let req = StartRequest { flash_attention: choice, kv_type_v: Some(program::KvType::Q8_0), ..t.request() };
+        let (code, why) = t.start_with(req).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(why.contains("--flash-attn [on|off|auto]"), "{why}");
+    }
+    assert!(t.read("argv").is_empty());
+    let auto = StartRequest { flash_attention: Some(program::FlashAttention::Auto), ..t.request() };
+    t.start_with(auto).await.unwrap();
+    t.until(Phase::Ready).await;
+    assert!(!argv_of(&t).iter().any(|a| a == "--flash-attn"));
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_quantized_v_cache_without_flash_attention_is_refused() {
+    let t = setup("ok");
+    for v in [program::KvType::Q8_0, program::KvType::Q4_0] {
+        let req = StartRequest {
+            flash_attention: Some(program::FlashAttention::Off),
+            kv_type_v: Some(v),
+            ..t.request()
+        };
+        let (code, why) = t.start_with(req).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(why.contains("flash attention"), "{why}");
+    }
+    assert!(t.read("argv").is_empty());
+    let k_only = StartRequest {
+        flash_attention: Some(program::FlashAttention::Off),
+        kv_type_k: Some(program::KvType::Q8_0),
+        ..t.request()
+    };
+    t.start_with(k_only).await.unwrap();
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn layers_and_load_figures_are_shown_only_when_the_server_reports_them() {
+    let t = setup("layers");
+    t.ready().await;
+    let m = t.host.status().await.metrics;
+    assert_eq!((m.layers_on_gpu, m.layers_total), (Some(28), Some(40)));
+    assert_eq!((m.waiting_requests, m.prompt_tokens_per_second), (Some(0), Some(250.5)));
+    t.host.stop(&t.db, "owner").await;
+
+    let t = setup("jsonl-layers");
+    t.ready().await;
+    let m = t.host.status().await.metrics;
+    assert_eq!((m.layers_on_gpu, m.layers_total), (Some(40), Some(40)));
+    t.host.stop(&t.db, "owner").await;
+
+    let t = setup("ok");
+    t.ready().await;
+    let m = t.host.status().await.metrics;
+    assert_eq!((m.layers_on_gpu, m.layers_total), (None, None));
+    assert_eq!((m.waiting_requests, m.prompt_tokens_per_second), (None, None));
+    t.host.stop(&t.db, "owner").await;
+}
+
+/// A header that names a context length and nothing else.
+fn gguf_with_context(context: u32) -> Vec<u8> {
+    let key = b"llama.context_length";
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&context.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn settings_are_saved_for_one_file_hash_and_say_where_they_come_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = app_state(dir.path());
+    let app = crate::api::build_router(state.clone());
+    let model = dir.path().join("tiny-q4.gguf");
+    std::fs::write(&model, gguf_with_context(32768)).unwrap();
+    model_integrity::observe(&state.db, &model).unwrap();
+    let id = model_id_of(&model.to_string_lossy());
+    let uri = format!("/api/engine-host/settings/{id}");
+
+    let (code, before) = call(&app, "GET", &uri, ROOT, None).await;
+    assert_eq!(code, StatusCode::OK, "{before}");
+    assert_eq!(before["saved"], Value::Null);
+    let sha = before["sha256"].as_str().unwrap().to_string();
+    assert_eq!(sha, state.db.list_model_files().unwrap()[0].sha256);
+    assert_eq!(before["effective"]["context"], json!({ "value": 32768, "source": "from the model file" }));
+    assert_eq!(before["effective"]["cache_ram_mib"], json!({ "value": 1024, "source": "TOOL's default" }));
+
+    let other_file = json!({ "sha256": "0".repeat(64), "settings": { "context": 4096 } });
+    let (code, refused) = call(&app, "PUT", &uri, ROOT, Some(other_file)).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("Open the model again"), "{refused}");
+    assert_eq!(settings::saved_settings_for(&state.db, &id).unwrap(), None);
+
+    let body = json!({ "sha256": sha, "settings": { "context": 65536, "parallel": 4, "kv_type_v": "q8_0" } });
+    let (code, after) = call(&app, "PUT", &uri, ROOT, Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{after}");
+    assert_eq!(after["effective"]["context"], json!({ "value": 65536, "source": "you set it" }));
+    assert_eq!(after["effective"]["context_per_slot"], json!({ "value": 16384, "source": "you set it" }));
+    assert_eq!(before["effective"]["context_per_slot"], json!({ "value": 32768, "source": "from the model file" }));
+    assert_eq!(after["effective"]["gpu_layers"], json!({ "value": null, "source": "TOOL's default" }));
+
+    let saved = settings::saved_settings_for(&state.db, &id).unwrap().expect("saved");
+    let mut request = StartRequest { context: Some(8192), ..Default::default() };
+    saved.apply_to(&mut request);
+    assert_eq!((request.context, request.parallel), (Some(8192), Some(4)), "what the request says stays");
+    assert_eq!(request.kv_type_v, Some(program::KvType::Q8_0));
+
+    // Another file under the same name, accepted as the new one.
+    std::fs::write(&model, gguf_with_context(4096)).unwrap();
+    model_integrity::accept_current(&state.db, &model).unwrap();
+    assert_eq!(settings::saved_settings_for(&state.db, &id).unwrap(), None);
+    let (_, other) = call(&app, "GET", &uri, ROOT, None).await;
+    assert_eq!(other["saved"], Value::Null, "{other}");
+
+    // The first file again: its settings are still its own, until removed.
+    std::fs::write(&model, gguf_with_context(32768)).unwrap();
+    model_integrity::accept_current(&state.db, &model).unwrap();
+    assert!(settings::saved_settings_for(&state.db, &id).unwrap().is_some());
+    for body in [None, Some(json!({ "sha256": "0".repeat(64) }))] {
+        let (code, refused) = call(&app, "DELETE", &uri, ROOT, body).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{refused}");
+        assert!(settings::saved_settings_for(&state.db, &id).unwrap().is_some(), "removed for another file");
+    }
+    let (code, gone) = call(&app, "DELETE", &uri, ROOT, Some(json!({ "sha256": sha }))).await;
+    assert_eq!(code, StatusCode::OK, "{gone}");
+    assert_eq!(gone["saved"], Value::Null);
+    assert_eq!(settings::saved_settings_for(&state.db, &id).unwrap(), None);
+}
+
+#[tokio::test]
+async fn unreadable_or_impossible_settings_are_refused_with_a_fixed_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = app_state(dir.path());
+    let app = crate::api::build_router(state.clone());
+    let model = record_model(&state.db, &dir.path().join("models"));
+    let id = model_id_of(&model.to_string_lossy());
+    let uri = format!("/api/engine-host/settings/{id}");
+    for body in [
+        json!({ "extra_args": ["--rpc"] }),
+        json!({ "context": "8192" }),
+        json!({ "cache_ram_mib": -1 }),
+        json!({ "flash_attention": "yes" }),
+    ] {
+        let save = json!({ "sha256": "any", "settings": body });
+        let (code, answer) = call(&app, "PUT", &uri, ROOT, Some(save)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        assert!(answer["error"].as_str().unwrap().starts_with("TOOL could not read these settings"), "{answer}");
+        let start = json!({ "program": "p", "model_id": id, "extra_args": body });
+        let (code, answer) = call(&app, "POST", "/api/engine-host/start", ROOT, Some(start)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(answer["error"].as_str().unwrap().starts_with("TOOL could not read this start"), "{answer}");
+    }
+    for body in [
+        json!({ "cache_ram_mib": 32769 }),
+        json!({ "parallel": 0 }),
+        json!({ "flash_attention": "off", "kv_type_v": "q4_0" }),
+    ] {
+        let save = json!({ "sha256": "any", "settings": body });
+        let (code, answer) = call(&app, "PUT", &uri, ROOT, Some(save)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}: {answer}");
+    }
+    assert_eq!(settings::saved_settings_for(&state.db, &id).unwrap(), None);
+    let unknown = "/api/engine-host/settings/nothing";
+    let save = json!({ "sha256": "any", "settings": {} });
+    assert_eq!(call(&app, "PUT", unknown, ROOT, Some(save)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_saved_row_that_breaks_the_rules_is_not_shown_or_handed_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = app_state(dir.path());
+    let app = crate::api::build_router(state.clone());
+    let model = record_model(&state.db, &dir.path().join("models"));
+    let id = model_id_of(&model.to_string_lossy());
+    let uri = format!("/api/engine-host/settings/{id}");
+    let sha = state.db.list_model_files().unwrap()[0].sha256.clone();
+    for row in [r#"{"cache_ram_mib":999999}"#, r#"{"flash_attention":"off","kv_type_v":"q4_0"}"#, r#"{"rpc":"x"}"#] {
+        let save = json!({ "sha256": sha, "settings": { "parallel": 2 } });
+        assert_eq!(call(&app, "PUT", &uri, ROOT, Some(save)).await.0, StatusCode::OK);
+        state
+            .db
+            .with_conn(|c| Ok(c.execute("UPDATE engine_model_settings SET settings = ?1", [row])?))
+            .unwrap();
+        let (code, answer) = call(&app, "GET", &uri, ROOT, None).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{row}: {answer}");
+        assert!(answer["error"].as_str().unwrap().contains("cannot be used"), "{answer}");
+        assert!(settings::saved_settings_for(&state.db, &id).is_err(), "{row}");
+    }
+    assert_eq!(call(&app, "DELETE", &uri, ROOT, None).await.0, StatusCode::OK);
+    assert_eq!(settings::saved_settings_for(&state.db, &id).unwrap(), None);
+}
+
+#[tokio::test]
+async fn settings_are_not_saved_for_a_blocked_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = app_state(dir.path());
+    let app = crate::api::build_router(state.clone());
+    let model = record_model(&state.db, &dir.path().join("models"));
+    let id = model_id_of(&model.to_string_lossy());
+    let uri = format!("/api/engine-host/settings/{id}");
+    // Seen as changed, and not accepted.
+    std::fs::write(&model, build_test_gguf(Some("{{ messages }} changed"), &[])).unwrap();
+    model_integrity::observe(&state.db, &model).unwrap();
+    let record = state.db.list_model_files().unwrap().remove(0);
+    assert!(model_integrity::is_blocking(&record.status), "{}", record.status);
+
+    // The record's own hash, so that nothing but the block can refuse.
+    let save = json!({ "sha256": record.sha256, "settings": { "parallel": 2 } });
+    let (code, answer) = call(&app, "PUT", &uri, ROOT, Some(save)).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("integrity"), "{answer}");
+    assert_eq!(settings::saved_settings_for(&state.db, &id).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_start_or_restart_for_another_file_than_the_one_seen_is_refused() {
+    let t = setup("ok");
+    let sha = t.db.list_model_files().unwrap()[0].sha256.clone();
+    let other = "0".repeat(64);
+    let req = StartRequest { sha256: Some(other.clone()), ..t.request() };
+    let (code, why) = t.start_with(req).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(why.contains("Open the model again"), "{why}");
+    assert!(t.read("argv").is_empty());
+
+    t.start_with(StartRequest { sha256: Some(sha.clone()), ..t.request() }).await.unwrap();
+    t.until(Phase::Ready).await;
+    let state = app_state(&t.data);
+    let owner = crate::principal::resolve(&state.db, ROOT, ROOT).expect("owner");
+    let app = routes_with(t.host.clone()).layer(Extension(owner)).with_state(state);
+    let restart = |body: Option<Value>| call(&app, "POST", "/engine-host/restart", ROOT, body);
+    let (code, answer) = restart(Some(json!({ "sha256": other }))).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("pick the file again"), "{answer}");
+    assert_eq!(t.host.status().await.state, Phase::Ready, "nothing was stopped");
+    let (code, answer) = restart(Some(json!({ "sha256": sha }))).await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    t.until(Phase::Ready).await;
+
+    // Another file under the same name, accepted as the new one.
+    std::fs::write(&t.model, build_test_gguf(Some("{{ messages }} changed"), &[])).unwrap();
+    model_integrity::accept_current(&t.db, &t.model).unwrap();
+    let (code, answer) = restart(None).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("pick the file again"), "{answer}");
+    assert_eq!(t.host.status().await.state, Phase::Ready, "nothing was stopped");
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_restart_of_a_blocked_file_leaves_the_server_running() {
+    let t = setup("ok");
+    t.ready().await;
+    // Seen as changed, and not accepted.
+    std::fs::write(&t.model, build_test_gguf(Some("{{ messages }} changed"), &[])).unwrap();
+    model_integrity::observe(&t.db, &t.model).unwrap();
+    let state = app_state(&t.data);
+    let owner = crate::principal::resolve(&state.db, ROOT, ROOT).expect("owner");
+    let app = routes_with(t.host.clone()).layer(Extension(owner)).with_state(state);
+    let (code, answer) = call(&app, "POST", "/engine-host/restart", ROOT, None).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("integrity"), "{answer}");
+    assert_eq!(t.host.status().await.state, Phase::Ready, "nothing was stopped");
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_restart_announced_as_json_with_an_empty_body_still_restarts() {
+    let t = setup("ok");
+    let (_, old) = t.ready().await;
+    let state = app_state(&t.data);
+    let owner = crate::principal::resolve(&state.db, ROOT, ROOT).expect("owner");
+    let app = routes_with(t.host.clone()).layer(Extension(owner)).with_state(state);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/engine-host/restart")
+        .header("content-type", "application/json")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+    t.until(Phase::Ready).await;
+    assert_ne!(t.host.secret_for_test().unwrap().1, old);
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[test]
+fn a_database_from_before_saved_settings_opens_with_its_records_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("harness.db");
+    let db = Database::open(&path).unwrap();
+    let model = record_model(&db, &dir.path().join("models"));
+    db.with_conn(|c| Ok(c.execute_batch("DROP TABLE engine_model_settings")?)).unwrap();
+    let before = serde_json::to_string(&db.list_model_files().unwrap()).unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(serde_json::to_string(&db.list_model_files().unwrap()).unwrap(), before);
+    let id = model_id_of(&model.to_string_lossy());
+    assert_eq!(settings::saved_settings_for(&db, &id).unwrap(), None);
 }
 
 #[tokio::test]

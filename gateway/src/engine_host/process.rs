@@ -8,7 +8,7 @@
 //!   kills the group. TOOL also closes it once it has waited for the watcher,
 //!   so what a server left behind does not stay.
 
-use super::server_log::Lines;
+use super::server_log::{offloaded_layers, Lines};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -29,6 +29,9 @@ pub(super) struct Tail {
     open: Arc<AtomicUsize>,
     /// Set if stdout is the server's JSON log: the port it names goes here.
     log: Option<Port>,
+    /// Layers on the graphics card and in all, from the last line saying so.
+    /// Kept apart, as later output pushes the line out of `buf`.
+    layers: Arc<Mutex<Option<(u32, u32)>>>,
 }
 
 impl Tail {
@@ -44,6 +47,14 @@ impl Tail {
         buf.extend_from_slice(bytes);
         let over = buf.len().saturating_sub(TAIL_CAP);
         buf.drain(..over);
+    }
+    fn note(&self, text: &[u8]) {
+        if let Some(found) = String::from_utf8_lossy(text).lines().rev().find_map(offloaded_layers) {
+            *self.layers.lock().unwrap() = Some(found);
+        }
+    }
+    pub(super) fn layers(&self) -> Option<(u32, u32)> {
+        *self.layers.lock().unwrap()
     }
     pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
@@ -61,12 +72,17 @@ impl Tail {
         tail.open.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
+            // Output is kept as it comes; lines are put together only to be read.
+            let mut lines = Lines::default();
+            let mut each = |text: &[u8], _: Option<u16>| tail.note(text);
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
                 tail.push(&chunk[..n]);
+                lines.push(&chunk[..n], &mut each);
             }
+            lines.end(&mut each);
             tail.open.fetch_sub(1, Ordering::SeqCst);
         });
     }
@@ -79,6 +95,7 @@ impl Tail {
             let mut lines = Lines::default();
             let mut each = |text: &[u8], named: Option<u16>| {
                 tail.push(text);
+                tail.note(text);
                 if let Some(named) = named {
                     // The first one stays.
                     let _ = port.set(named);

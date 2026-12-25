@@ -42,6 +42,17 @@ fn listening_port(msg: &str) -> Option<u16> {
     port.parse::<u16>().ok().filter(|p| *p != 0)
 }
 
+/// Layers on the graphics card and in the model, if the line is llama.cpp's
+/// `load_tensors: offloaded 28/41 layers to GPU`.
+pub(super) fn offloaded_layers(line: &str) -> Option<(u32, u32)> {
+    let rest = line.trim_end().strip_suffix(" layers to GPU")?;
+    let (_, counts) = rest.rsplit_once("load_tensors: offloaded ")?;
+    let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten();
+    let (on, total) = counts.split_once('/')?;
+    let (on, total) = (number(on)?, number(total)?);
+    (total > 0 && total <= 100_000 && on <= total).then_some((on, total))
+}
+
 /// One complete line, without its line break: what to show for it, and the
 /// port if it is the line that names one.
 fn read_line(line: &[u8]) -> (Vec<u8>, Option<u16>) {
@@ -196,6 +207,27 @@ mod tests {
         // A NUL written as JSON writes it is part of the message.
         let escaped = entry("info", "srv  llama_server: listening on http://127.0.0.1:80\0\n");
         assert!(read(&[escaped.as_bytes()]).1.is_empty());
+    }
+
+    #[test]
+    fn only_the_offload_line_names_layers() {
+        for (line, layers) in [
+            ("load_tensors: offloaded 28/41 layers to GPU\n", (28, 41)),
+            ("llm_load_tensors: offloaded 0/33 layers to GPU\r\n", (0, 33)),
+            ("0.01.234.567 I load_tensors: offloaded 41/41 layers to GPU", (41, 41)),
+        ] {
+            assert_eq!(offloaded_layers(line), Some(layers), "{line:?}");
+        }
+        for line in [
+            "load_tensors: offloading 28 repeating layers to GPU",
+            "load_tensors: offloaded 42/41 layers to GPU",
+            "load_tensors: offloaded 0/0 layers to GPU",
+            "load_tensors: offloaded +1/4 layers to GPU",
+            "load_tensors: offloaded 1/4 layers to GPU and more",
+            "offloaded 1/4 layers to GPU",
+        ] {
+            assert_eq!(offloaded_layers(line), None, "{line:?}");
+        }
     }
 
     #[test]
