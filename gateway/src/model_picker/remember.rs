@@ -2,11 +2,11 @@
 //! level. Stored in the settings table, the way the chat's pin is.
 
 use super::choose::{Effort, Key};
-use super::fail;
+use super::{fail, typed};
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use axum::{
-    extract::{Query, State},
+    extract::{rejection::JsonRejection, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -100,7 +100,7 @@ pub(super) async fn read_chat(_o: OwnerOnly, State(state): State<AppState>, Quer
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PutReq {
+pub(super) struct PutReq {
     session_id: String,
     mode: String,
     /// Absent: the effort stays as it is.
@@ -110,8 +110,11 @@ struct PutReq {
 const BAD_CHOICE: &str =
     "Send session_id, mode (auto or fixed) and, if it changes, effort (low, medium, high, max or auto). Nothing was saved.";
 
-pub(super) async fn set_chat(_o: OwnerOnly, State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {
-    let Ok(req) = serde_json::from_value::<PutReq>(body) else { return fail(StatusCode::BAD_REQUEST, BAD_CHOICE) };
+pub(super) async fn set_chat(_o: OwnerOnly, State(state): State<AppState>, body: Result<Json<PutReq>, JsonRejection>) -> Response {
+    let req = match typed(body, BAD_CHOICE) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     let mode = match req.mode.as_str() {
         "auto" => Mode::Auto,
         "fixed" => Mode::Fixed,
