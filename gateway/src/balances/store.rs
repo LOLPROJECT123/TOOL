@@ -127,6 +127,10 @@ pub fn forget_answer(db: &Database, p: Provider) -> Result<()> {
                  account_denied = 0, answer_json = NULL WHERE provider = ?1",
             params![p.id()],
         )?;
+        // The answer is forgotten whether or not this works.
+        if let Err(e) = crate::notices::answer_forgotten(c, p) {
+            tracing::warn!(provider = p.id(), error = %e, "balances: the old answer was forgotten, but put-away notices were not cleared");
+        }
         Ok(())
     })
 }
@@ -154,12 +158,18 @@ pub struct Outcome {
 pub fn record(db: &Database, p: Provider, generation: i64, o: &Outcome) -> Result<()> {
     let answer = o.answer.as_ref().map(serde_json::to_string).transpose()?;
     with_table(db, |c| {
-        c.execute(
+        let recorded = c.execute(
             "UPDATE provider_balances SET answer_json = COALESCE(?3, answer_json), problem = ?4, stopped = ?5,
                  retry_until = ?6, account_denied = account_denied OR ?7
              WHERE provider = ?1 AND generation = ?2",
             params![p.id(), generation, answer, o.problem, o.stopped, o.retry_until, o.account_denied],
         )?;
+        if let (true, Some(a)) = (recorded > 0, &o.answer) {
+            // The answer is saved whether or not this works.
+            if let Err(e) = crate::notices::answer_recorded(c, p, &a.amounts) {
+                tracing::warn!(provider = p.id(), error = %e, "balances: the answer was saved, but put-away notices were not cleared");
+            }
+        }
         Ok(())
     })
 }
