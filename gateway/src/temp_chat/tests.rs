@@ -762,18 +762,38 @@ async fn the_destination_is_judged_by_the_address() {
 }
 
 #[tokio::test]
-async fn a_local_time_limit_is_named_as_one() {
+async fn a_time_limit_is_named_as_one() {
     let m = model().await;
     m.set(Mode::Hold);
     let client = crate::providers::endpoint_http_client(std::time::Duration::from_millis(200)).unwrap();
-    let e: anyhow::Error = client.post(&m.endpoint).body("x").send().await.unwrap_err().without_url().into();
-    assert_eq!(
-        no_answer(&e, true),
-        "The model took longer than 2 minutes, so TOOL stopped waiting. Nothing is sent again."
-    );
-    assert!(no_answer(&e, false).contains("the connection failed"));
+    let waits = crate::providers::net::waits();
+    for (limit, said) in [(waits.answer_local_stoppable, "30 minutes"), (waits.answer_outside, "10 minutes")] {
+        let e = client.post(&m.endpoint).body("x").send().await.unwrap_err();
+        assert_eq!(
+            no_answer(&crate::providers::net::explain(e, limit)),
+            format!("The model took longer than {said}, so TOOL stopped waiting. Nothing is sent again.")
+        );
+    }
     let other = anyhow::anyhow!("Local engine x returned 500 Internal Server Error");
-    assert!(no_answer(&other, true).contains("error 500"));
+    assert!(no_answer(&other).contains("error 500"));
+}
+
+/// The headers came and the rest did not.
+#[tokio::test]
+async fn an_answer_that_stops_half_way_is_named_as_late() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut [0u8; 4096]).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{").await;
+        std::future::pending::<()>().await;
+    });
+    let client = crate::providers::endpoint_http_client(std::time::Duration::from_millis(500)).unwrap();
+    let response = client.post(&base).body("x").send().await.expect("the headers");
+    let e = crate::providers::net::read_json("openai", response).await.unwrap_err();
+    assert_eq!(no_answer(&e), "The model took too long, so TOOL stopped waiting. Nothing is sent again.");
 }
 
 #[tokio::test]

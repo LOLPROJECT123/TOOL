@@ -456,7 +456,8 @@ fn shared_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(90))
+            // The vendors' own addresses: always outside this computer.
+            .connect_timeout(net::waits().connect)
             // Requests to model providers don't follow redirects.
             .redirect(reqwest::redirect::Policy::none())
             .tcp_keepalive(Some(Duration::from_secs(60)))
@@ -479,10 +480,15 @@ pub fn endpoint_http_client(timeout: Duration) -> Result<reqwest::Client> {
 
 /// The rules every client for such an endpoint keeps, `net::Route` included.
 fn endpoint_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .timeout(timeout)
+    let builder = reqwest::Client::builder()
+        .connect_timeout(net::waits().connect)
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+        .no_proxy();
+    if timeout == net::NO_TOTAL {
+        builder
+    } else {
+        builder.timeout(timeout)
+    }
 }
 
 fn build_endpoint_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
@@ -1398,7 +1404,7 @@ pub fn plan_local_stream(req: &GenerationRequest) -> Result<LocalStreamPlan> {
 /// Result of `start_local_stream`.
 pub enum LocalStreamStart {
     /// The engine accepted the request (2xx); read `resp` as SSE.
-    Sent { resp: reqwest::Response, plan: LocalStreamPlan, start: Instant },
+    Sent { resp: reqwest::Response, plan: LocalStreamPlan, start: Instant, wait: net::ReplyWait },
     /// Refused by a local gate (egress, permit); nothing was sent.
     Blocked(String),
     /// Endpoint refused, engine unreachable or non-2xx.
@@ -1456,7 +1462,8 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
         Err(e) if e.is::<model_origin::Unreachable>() => return LocalStreamStart::Failed(e),
         Err(e) => return LocalStreamStart::Blocked(e.to_string()),
     };
-    let client = match route.client(Duration::from_secs(90)) {
+    // No total on the client: `ReplyWait` watches the reply.
+    let client = match route.client(net::NO_TOTAL) {
         Ok(c) => c,
         Err(e) => return LocalStreamStart::Blocked(e.to_string()),
     };
@@ -1468,7 +1475,8 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     };
     let start = Instant::now();
     permit.mark_sent();
-    let resp = hosted_auth(client.post(&url), &req.provider, &url)
+    let wait = net::ReplyWait::new(destination(&req.provider, Some(&ep)).is_paid());
+    let sending = hosted_auth(client.post(&url), &req.provider, &url)
         .json(&serde_json::json!({
             "model": req.model_id,
             "messages": plan.messages,
@@ -1476,12 +1484,15 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
             "max_tokens": req.max_tokens,
             "stream": true
         }))
-        .send()
-        .await;
+        .send();
+    let resp = match wait.within(sending).await {
+        Ok(resp) => resp,
+        Err(slow) => return LocalStreamStart::Failed(slow.into()),
+    };
     match resp {
         Ok(r) if r.status().is_success() => {
             let resp = net::limit_stream(r, net::MAX_STREAM_LINE_BYTES, net::MAX_STREAM_BYTES);
-            LocalStreamStart::Sent { resp, plan, start }
+            LocalStreamStart::Sent { resp, plan, start, wait }
         }
         // Failed BEFORE any delta was sent: an error (no silent double-generation).
         Ok(r) => LocalStreamStart::Failed(net::refuse_redirect(&req.provider, &r, "").err().unwrap_or_else(|| {
@@ -1554,6 +1565,7 @@ async fn call_anthropic_claude(
     // At most one retry: if Claude rejects replayed thinking (400), resend the
     // same turn once with no replayed blocks at all.
     let mut retried = false;
+    let limit = net::answer_wait(true);
     let json: serde_json::Value = loop {
         let resp = client
             .post(format!("{}/v1/messages", remote_base(req, "https://api.anthropic.com")))
@@ -1561,8 +1573,9 @@ async fn call_anthropic_claude(
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
             .json(&body)
+            .timeout(limit)
             .send()
-            .await.map_err(reqwest::Error::without_url)?;
+            .await.map_err(|e| net::explain(e, limit))?;
         net::refuse_redirect("claude", &resp, &api_key)?;
         let status = resp.status();
         let json = net::read_json("claude", resp).await?;
@@ -1676,13 +1689,15 @@ async fn call_google_gemini(
         }
     });
 
+    let limit = net::answer_wait(true);
     let resp = client
         .post(&url)
         .header("x-goog-api-key", &api_key)
         .header("content-type", "application/json")
         .json(&body)
+        .timeout(limit)
         .send()
-        .await.map_err(reqwest::Error::without_url)?;
+        .await.map_err(|e| net::explain(e, limit))?;
 
     net::refuse_redirect("gemini", &resp, &api_key)?;
     let status = resp.status();
@@ -1803,9 +1818,9 @@ async fn call_remote_openai_compat(
         shared_http_client()
     } else {
         owned = match route {
-            Some(route) => route.client(Duration::from_secs(90))?,
+            Some(route) => route.client(net::NO_TOTAL)?,
             // A test stand-in in place of a vendor's address.
-            None => net::route(&base_url).await?.client(Duration::from_secs(90))?,
+            None => net::route(&base_url).await?.client(net::NO_TOTAL)?,
         };
         &owned
     };
@@ -1834,10 +1849,13 @@ async fn call_remote_openai_compat(
         payload["usage"] = serde_json::json!({ "include": true });
     }
 
+    // By where it goes: the address may be on the owner's own machines.
+    let limit = net::answer_wait(destination(&req.provider, Some(&base_url)).is_paid());
     let resp = builder
         .json(&payload)
+        .timeout(limit)
         .send()
-        .await.map_err(reqwest::Error::without_url)?;
+        .await.map_err(|e| net::explain(e, limit))?;
 
     net::refuse_redirect(provider_id, &resp, &api_key)?;
     let status = resp.status();
@@ -1979,7 +1997,8 @@ async fn call_local_openai_compat(
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
-    let client = route.client(Duration::from_secs(120))?;
+    let client = route.client(net::NO_TOTAL)?;
+    let limit = net::answer_wait(destination(&req.provider, Some(&base)).is_paid());
 
     let resp = hosted_auth(client.post(&url), &req.provider, &url)
         .json(&serde_json::json!({
@@ -1989,8 +2008,9 @@ async fn call_local_openai_compat(
             "max_tokens": effective_max_tokens(req),
             "stream": false
         }))
+        .timeout(limit)
         .send()
-        .await.map_err(reqwest::Error::without_url)?;
+        .await.map_err(|e| net::explain(e, limit))?;
 
     net::refuse_redirect(&req.provider, &resp, "")?;
     let status = resp.status();

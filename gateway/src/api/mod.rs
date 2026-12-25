@@ -12,7 +12,7 @@ use crate::db::{Database, UsageRecord};
 use crate::detect::{discover_system, SystemDiscoveryReport};
 use crate::egress::{check_egress, run_egress_red_team_suite, EgressCheckRequest};
 use crate::ensemble::{run_team_project, TeamProjectRequest};
-use crate::fleet::{mac_sizing_advice, transport_options, BorrowRequest, FleetState};
+use crate::fleet::FleetState;
 use crate::messaging::{
     channel_wizard_options, handle_inbound_message, InboundTextRequest, MessagingState,
 };
@@ -53,6 +53,8 @@ mod context;
 #[cfg(test)]
 mod context_tests;
 mod phone;
+#[cfg(test)]
+mod reply_wait_tests;
 #[cfg(test)]
 mod spend_tests;
 mod v1_provider;
@@ -130,7 +132,8 @@ pub fn build_router(state: AppState) -> Router {
         // Slash commands and /btw side questions (#110): owner only.
         .merge(crate::commands::routes())
         .merge(crate::btw::routes())
-        .merge(crate::temp_chat::routes())
+        // Has a Stop button on the phone, so a local answer may take longer.
+        .merge(crate::temp_chat::routes().layer(axum::middleware::from_fn(crate::providers::net::stoppable)))
         // Messages queued while a reply is written (#110): owner only.
         .merge(crate::chat_queue::routes())
         // Start and stop an installed llama.cpp server (#118): owner only.
@@ -215,12 +218,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/egress/log", get(list_egress_log))
         .route("/egress/red-team", post(egress_red_team))
         .route("/policy/high-stakes/check", post(high_stakes_check))
-        // Phase 4: Remote access Mode 1, Fleet compute, Idle borrowing, Services
-        .route("/fleet/overview", get(fleet_overview))
-        .route("/fleet/pair", post(fleet_pair_device))
-        .route("/fleet/kill-switch", post(fleet_kill_switch))
-        .route("/fleet/borrow", post(fleet_borrow))
-        .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
+        // Other computers: none can be linked yet, owner only.
+        .nest("/fleet", crate::fleet::routes())
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
         .route("/agents/playbooks/run", post(agents_run_playbook))
@@ -310,7 +309,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
         .route("/channels/{id}/messages", post(post_channel_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_channel_messages_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
-        .route("/tickets/{id}/update", post(update_ticket_handler));
+        .route("/tickets/{id}/update", post(update_ticket_handler))
+        // Any other address under /api, after sign-in like the rest.
+        .route("/{*rest}", axum::routing::any(|| async { StatusCode::NOT_FOUND }));
 
     let mut router = Router::new()
         .nest("/api", api)
@@ -1082,6 +1083,19 @@ fn panic_at(session_id: &str, step: &'static str) {
     }
 }
 
+/// A test's Stop that arrives while a timed-out reply is being saved: the chat
+/// and what the Stop was told.
+#[cfg(test)]
+pub(crate) static STOP_WHILE_SAVING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<CancelOutcome>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn stop_while_saving(hub: &crate::agents::sessions::RunHub, session_id: &str) {
+    if let Some(told) = STOP_WHILE_SAVING.lock().unwrap_or_else(|e| e.into_inner()).get_mut(session_id) {
+        *told = Some(hub.cancel_keeping(session_id, |_, _, _| true).0);
+    }
+}
+
 /// The answer of a send that runs in its own task, so that a client that
 /// leaves does not lose the message.
 async fn own_task(task: tokio::task::JoinHandle<axum::response::Response>) -> axum::response::Response {
@@ -1343,7 +1357,7 @@ async fn answer_message(
             "assistant_event": assistant_event,
             "metrics": metrics,
             "compaction": compaction,
-            "auto_compaction_notice": auto_notice
+            "auto_compaction_notice": auto.told(auto_notice)
         }))
         .into_response(),
         Ok(Err(e)) => match e.downcast_ref::<Declined>() {
@@ -1424,15 +1438,21 @@ fn append_assistant_event(
 }
 
 /// Hard wall-clock cap for one streamed chat run. Runs no longer depend on a
-/// connected browser (#55), so this bounds a run nobody is watching even if
-/// a provider's own timeouts misbehave.
-const RUN_WALL_CLOCK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// connected browser (#55), so a run that is not streamed has a total limit
+/// (`net::Waits`). A streamed reply has none here: `net::ReplyWait` ends it,
+/// with a total only from outside, and keeps what had arrived.
+fn run_limit(req: &GenerationRequest) -> Option<std::time::Duration> {
+    let streamed = crate::providers::is_local_engine(&req.provider);
+    (!streamed).then(|| crate::providers::net::waits().stream_total_outside)
+}
 
 enum RunOutcome {
     Completed(crate::providers::CompletionOutcome),
     /// Refused by policy before any upstream call (Local Only, egress, endpoint).
     Blocked(String),
     Failed(String),
+    /// A streamed reply that reached a time limit: what had arrived, and why.
+    TooSlow(String, crate::providers::net::TooSlow),
     /// The provider declined the request (#48). Already settled.
     Declined(Box<Declined>),
     /// Run was cancelled while producing; nothing more to do.
@@ -1893,18 +1913,21 @@ pub(crate) async fn stream_message(
       let emit = |event: &str, data: serde_json::Value| hub_bg.publish(&sid_bg, &epoch_bg, event, data);
       // Producer body keeps its previous indentation so the diff stays reviewable.
       let produce = async {
-        emit(
+        let sent = emit(
             "meta",
             serde_json::json!({
                 "session_id": sid_bg,
                 "user_event": user_event,
                 "compaction": compaction,
-                "auto_compaction_notice": auto_notice,
+                "auto_compaction_notice": auto.in_first_frame(&auto_notice),
                 "provider": gen_req.provider,
                 "model": gen_req.model_id,
                 "privacy_class": gen_req.privacy_class,
             }),
         );
+        if sent {
+            auto.told(auto_notice.clone());
+        }
 
         #[cfg(test)]
         panic_at(&sid_bg, "writing");
@@ -1957,7 +1980,7 @@ pub(crate) async fn stream_message(
             match crate::providers::start_local_stream(&gen_req, &permit).await {
                     crate::providers::LocalStreamStart::Blocked(msg) => return RunOutcome::Blocked(msg),
                     crate::providers::LocalStreamStart::Failed(e) => Some(Err(e)),
-                    crate::providers::LocalStreamStart::Sent { resp: r, plan, start } => {
+                    crate::providers::LocalStreamStart::Sent { resp: r, plan, start, mut wait } => {
                         let mut byte_stream = r.bytes_stream();
                         let mut raw_buf: Vec<u8> = Vec::new();
                         let mut full_text = String::new();
@@ -1971,7 +1994,17 @@ pub(crate) async fn stream_message(
                         let mut stop = crate::providers::replay::Stop::Complete;
                         let mut engine_timings = None;
 
-                        'read: while let Some(chunk_res) = byte_stream.next().await {
+                        let mut too_slow = None;
+                        'read: loop {
+                            let chunk_res = match wait.within(byte_stream.next()).await {
+                                Ok(Some(chunk_res)) => chunk_res,
+                                Ok(None) => break,
+                                Err(slow) => {
+                                    too_slow = Some(slow);
+                                    break;
+                                }
+                            };
+                            wait.received();
                             let bytes = match chunk_res {
                                 Ok(b) => b,
                                 Err(e) => {
@@ -1986,9 +2019,12 @@ pub(crate) async fn stream_message(
                                 if let Some(payload) = line.strip_prefix("data:") {
                                     let data = payload.trim();
                                     if data == "[DONE]" {
-                                        break;
+                                        break 'read;
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                                        if crate::providers::net::is_piece(&v) {
+                                            wait.heard();
+                                        }
                                         answered = answered.or_else(|| crate::providers::reported_model(&v["model"]));
                                         crate::providers::engine_timings::note(&mut engine_timings, &gen_req.provider, gen_req.endpoint.as_deref(), &v);
                                         {
@@ -2040,7 +2076,7 @@ pub(crate) async fn stream_message(
 
                         // Text held back while checking for a split tag.
                         let tail = think.finish();
-                        if !tail.is_empty() && stream_err.is_none() {
+                        if !tail.is_empty() && stream_err.is_none() && too_slow.is_none() {
                             if ttft_ms.is_none() {
                                 ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                             }
@@ -2061,6 +2097,9 @@ pub(crate) async fn stream_message(
                         // Never fall back to generate_completion after any delta was emitted
                         // (prevents double-generation and duplicated UI text).
                         let declined = matches!(stop, crate::providers::replay::Stop::Declined { .. });
+                        if let Some(slow) = too_slow.filter(|_| !declined) {
+                            return RunOutcome::TooSlow(full_text, slow);
+                        }
                         if let Some(err_msg) = stream_err.filter(|_| !declined) {
                             Some(Err(anyhow::anyhow!(err_msg)))
                         } else {
@@ -2128,9 +2167,10 @@ pub(crate) async fn stream_message(
 
         let final_res = match streamed_result {
             Some(r) => r,
-            None => match crate::providers::generate_session_completion(
+            // The chat has a Stop button.
+            None => match crate::providers::net::with_stop(crate::providers::generate_session_completion(
                 &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
-            )
+            ))
             .await
             {
                 Ok(outcome) => {
@@ -2175,12 +2215,14 @@ pub(crate) async fn stream_message(
         }
       };
 
-      let outcome = match tokio::time::timeout(RUN_WALL_CLOCK, produce).await {
-          Ok(o) => o,
-          Err(_) => RunOutcome::Failed(format!(
-              "Stopped: no finished reply after {} minutes.",
-              RUN_WALL_CLOCK.as_secs() / 60
-          )),
+      let outcome = match run_limit(&gen_req) {
+          None => produce.await,
+          Some(limit) => tokio::time::timeout(limit, produce).await.unwrap_or_else(|_| {
+              RunOutcome::Failed(format!(
+                  "Stopped: no finished reply within {}.",
+                  crate::providers::net::spoken(limit)
+              ))
+          }),
       };
 
       trace.replied(permit.was_sent(), match &outcome { RunOutcome::Completed(o) => Some(&o.response), _ => None }, matches!(outcome, RunOutcome::Cancelled));
@@ -2255,6 +2297,29 @@ pub(crate) async fn stream_message(
             }
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
             RunOutcome::Failed(msg) => fail_run("error", crate::autocompact::explain_too_long(msg)),
+            // Kept like a stopped reply, saved once: a Stop that won saves it.
+            RunOutcome::TooSlow(partial, slow) => {
+                if hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+                    #[cfg(test)]
+                    stop_while_saving(&hub_bg, &sid_bg);
+                    let mut msg = slow.to_string();
+                    // Says that the chat now holds what was shown.
+                    let mut saved = false;
+                    if !partial.trim().is_empty() {
+                        let payload = serde_json::json!({
+                            "text": format!("{partial}\n\n{}", crate::chat_queue::CUT_OFF),
+                            "provider": gen_req.provider,
+                            "model": gen_req.model_id,
+                            "stopped_early": true,
+                        });
+                        saved = db_bg.append_event(&sid_bg, "assistant", &gen_req.model_id, "message", payload, false).is_ok();
+                        msg.push_str(if saved { " What had arrived is kept." } else { " What had arrived could not be saved." });
+                    }
+                    let _ = db_bg.update_session_status(&sid_bg, "error");
+                    let data = serde_json::json!({ "error": msg, "saved": saved });
+                    hub_bg.finish(&sid_bg, &epoch_bg, RunState::Failed, "error", data);
+                }
+            }
             // No reply is stored; the text already shown is not kept (#48).
             RunOutcome::Declined(d) => {
                 let _ = db_bg.record_usage(&d.usage_record(&sid_bg));
@@ -2767,66 +2832,6 @@ async fn high_stakes_check(Json(req): Json<HighStakesCheckRequest>) -> impl Into
         StatusCode::UNPROCESSABLE_ENTITY
     };
     (status, Json(res)).into_response()
-}
-
-// ---------- Phase 4 Handlers: Remote Access, Fleet Compute, Services ----------
-
-async fn fleet_overview(State(state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "active_transport": *state.fleet.active_transport.read().unwrap(),
-        "transports": transport_options(),
-        "devices": state.fleet.devices.read().unwrap().clone(),
-        "nodes": state.fleet.nodes.read().unwrap().clone(),
-        "services": state.fleet.services.read().unwrap().clone(),
-        "mac_sizing": mac_sizing_advice()
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-struct PairDeviceReq {
-    name: String,
-    os: String,
-    scopes: Option<Vec<String>>,
-}
-
-async fn fleet_pair_device(
-    State(state): State<AppState>,
-    Json(req): Json<PairDeviceReq>,
-) -> impl IntoResponse {
-    let scopes = req
-        .scopes
-        .unwrap_or_else(|| vec!["chat".into(), "approve".into()]);
-    let dev = state.fleet.pair_device(&req.name, &req.os, scopes);
-    Json(dev)
-}
-
-async fn fleet_kill_switch(State(state): State<AppState>) -> impl IntoResponse {
-    let revoked = state.fleet.kill_switch_revoke_all();
-    Json(serde_json::json!({
-        "ok": true,
-        "revoked_devices": revoked,
-        "message": "Kill switch activated: all paired devices revoked and borrowed fleet jobs halted."
-    }))
-}
-
-async fn fleet_borrow(
-    State(state): State<AppState>,
-    Json(req): Json<BorrowRequest>,
-) -> impl IntoResponse {
-    let out = state.fleet.request_idle_borrow(&req);
-    let status = if out.allowed {
-        StatusCode::OK
-    } else {
-        StatusCode::FORBIDDEN
-    };
-    (status, Json(out))
-}
-
-async fn fleet_reclaim(
-    State(state): State<AppState>,
-    Path(node_id): Path<String>,
-) -> impl IntoResponse {
-    Json(state.fleet.owner_reclaim_node(&node_id))
 }
 
 // ---------- Phase 5 Handlers: Agents, Playbooks, Screen Takeover ----------

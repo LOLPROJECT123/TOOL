@@ -63,9 +63,13 @@ pub struct RunSnapshot {
     pub error: Option<String>,
     /// Full reply text streamed so far in this run.
     pub partial_text: String,
+    /// The run failed, and what it had written is saved in the chat.
+    #[serde(skip)]
+    pub kept_partial: bool,
 }
 
 struct Run {
+    kept_partial: bool,
     epoch: String,
     state: RunState,
     /// Result is being persisted; cancel is too late from here on.
@@ -87,6 +91,7 @@ struct Run {
 impl Run {
     fn snapshot(&self) -> RunSnapshot {
         RunSnapshot {
+            kept_partial: self.kept_partial,
             epoch: self.epoch.clone(),
             seq: self.last_seq,
             cursor: format!("{}:{}", self.epoch, self.last_seq),
@@ -221,6 +226,7 @@ impl RunHub {
                 finished_at: None,
                 started_at: chrono::Utc::now().to_rfc3339(),
                 error: None,
+                kept_partial: false,
             },
         );
         Ok(epoch)
@@ -289,6 +295,7 @@ impl RunHub {
         }
         if state == RunState::Failed {
             r.error = data.get("error").and_then(|v| v.as_str()).map(str::to_string);
+            r.kept_partial = data.get("saved") == Some(&serde_json::Value::Bool(true));
         }
         r.push(event, data.to_string());
         r.state = state;

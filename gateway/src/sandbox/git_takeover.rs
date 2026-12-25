@@ -247,7 +247,7 @@ thread_local! {
     static STOP_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
     /// Every git subcommand that was run.
     static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-    static GIT_VERSION: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    pub(crate) static GIT_VERSION: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static LINKS_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static UNLOCK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// HEAD's log shows nothing of a call that was just made.
@@ -340,7 +340,6 @@ fn run(run_dir: &Path, git_dir: &Path, mode: Mode) -> Outcome {
 
 /// Asked before a command is started: the sentence to show when this git can
 /// take nothing over and hold nothing, so that no private folder is made.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn too_old(tree: &Path) -> Option<&'static str> {
     let said = hardened_git(&GitAt::repo(tree)).ok().and_then(|mut command| {
         command.arg("version").stdin(Stdio::null()).stdout(Stdio::piped());
@@ -355,7 +354,6 @@ pub(crate) fn too_old(tree: &Path) -> Option<&'static str> {
 
 /// Asked when a run starts: the sentence to show when the command gets
 /// read-only git instead of a private git folder.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn why_read_only_git(tree: &Path) -> Option<&'static str> {
     if let Some(why) = too_old(tree) {
         return Some(why);
