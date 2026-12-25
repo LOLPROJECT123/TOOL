@@ -550,7 +550,8 @@ pub fn execute_code_mode(
                         let copied = copied_lines(&src, &updated, edits);
                         let carried = carried_over(&hidden_ranges(&src), &copied);
                         let typed_mark = edits.iter().any(|e| crate::sandbox::git_guard::holds_placeholder(&e.replacement));
-                        crate::sandbox::git_guard::write_edit(&target, updated.as_bytes(), &src, typed_mark, &carried)
+                        let turn = crate::sandbox::git_guard::turn();
+                        crate::sandbox::git_guard::write_edit(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried)
                             .map_err(|e| anyhow!("{e}"))?;
                         Ok((src, applied))
                     }) {

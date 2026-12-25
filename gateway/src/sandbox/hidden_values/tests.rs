@@ -308,12 +308,12 @@ fn an_edit_is_not_written_over_a_later_change() {
     let e = env();
     let path = e.ws.join("app.conf");
     e.put("app.conf", "size = 2\n");
-    let refused = git_guard::write_edit(&path, b"size = 3\n", "size = 1\n", false, &[]).unwrap_err();
+    let refused = git_guard::write_edit(&git_guard::turn(), &path, b"size = 3\n", "size = 1\n", false, &[]).unwrap_err();
     assert!(refused.to_string() == "app.conf changed while it was being edited. Read it again.", "another answer");
     assert!(e.get("app.conf") == "size = 2\n", "the file changed");
     // A file that has gone is not made again.
     std::fs::remove_file(&path).unwrap();
-    assert!(git_guard::write_edit(&path, b"size = 3\n", "size = 2\n", false, &[]).is_err(), "written");
+    assert!(git_guard::write_edit(&git_guard::turn(), &path, b"size = 3\n", "size = 2\n", false, &[]).is_err(), "written");
     assert!(!path.exists(), "the file was made again");
 }
 

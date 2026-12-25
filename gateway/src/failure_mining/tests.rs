@@ -510,6 +510,8 @@ fn audit_rules_match_exact_tool_and_outcome() {
         ("x", "blocked_approval_mismatch", Some("gate_approval")),
         ("x", "blocked_invalid_approval", Some("gate_approval")),
         ("x", "blocked_workspace_state", Some("gate_workspace_state")),
+        ("file_write", "blocked_not_read", Some("gate_file")),
+        ("file_write", "blocked_file_changed", Some("gate_file")),
         ("model_integrity", "blocked_model_integrity", Some("gate_model_integrity")),
         ("model_integrity", "model_accepted", None),
         ("lora_adapter", "blocked_lora_adapter", Some("gate_adapter")),
