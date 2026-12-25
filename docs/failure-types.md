@@ -6,7 +6,8 @@ failure types, and lets the owner keep a finding as a regression case.
 - Rules use recorded status and structure only. No model judges anything, and
   the wording of an error is never read to guess a cause. The one text matched
   is the whole fixed message of the gateway's own model location check.
-- Anything unclear is **Unknown**, and Unknown is counted.
+- Anything unclear is **Unknown**, and Unknown is counted (except chat turns,
+  see [Chat turns](#chat-turns) below).
 - A gate that refused on purpose is listed apart. It is not a failure.
 - Where one recorded word covers a refusal and other ways of not finishing, it
   is listed as **Refused or not completed** and counted as neither.
@@ -22,10 +23,11 @@ It is on the Eval Arena screen.
 | Eval trials | newest 5000 |
 | Tool audit log | newest 5000 |
 | Saved assistant chat messages | the newest 10000 event rows are searched |
+| Chat timing records (`trace_spans`, see [trace-log.md](trace-log.md)) | newest 5000 turns that did not end with a reply |
 
 The scan only reads. Each finding names its table, row id, time and, for eval
 runs and trials, the app version. A trial has no time of its own, so it shows
-when its run started. Audit and chat rows do not record a version. A finding
+when its run started. Audit, chat and timing entries show no version. A finding
 from the audit log or a saved message names its chat when the row belongs to
 one. Each type lists at most its newest 200 rows, and the
 counts cover every row read.
@@ -75,24 +77,56 @@ The record uses one word for both, so it cannot say which:
 - pull request feedback `denied`: Local Only, or the pull request changed
   after approval
 
+## Chat turns
+
+Failed chat replies come from the timing records, one record for each turn.
+
+| Status of the turn | Listed as |
+| --- | --- |
+| `failed` (also an engine that did not answer) | **Chat reply failed** (a failure) |
+| `declined` | **Provider declined a chat reply** (a refusal) |
+| `refused`, reason `spend_refused` | **Spend limit stopped a chat reply** (a refusal) |
+| `refused`, any other reason | **Chat request not sent** (refused or not completed) |
+| `cancelled`, `interrupted` | not listed |
+| `ok`, `running` | not listed |
+| any other | **Chat turn not classified** (in neither count) |
+
+An entry shows only the fixed reason word, the model that was asked for and the
+time the turn started. No error text, prompt, reply or chat title is read into
+it. Only a turn that ended `ok` saves a blank reply, except when the database
+fails partway through saving it. So a blank reply is listed once, as an empty
+reply. A request turned down before your message was stored has no timing
+record. A turn cut off by a restart shows as having no recorded end until the
+timing page is opened.
+
 ## Incomplete
 
 The report says **incomplete**, with the reason, when: an eval run lacks some
 of its trials, a stored trial cannot be read, older rows were past a limit, a
 long chat reply was skipped, or GateLog could not record an outcome.
 
+For chat turns it also says so when:
+
+- recording of timing records is off now, or was switched off at some time
+- the table holds its newest 20,000 records
+- records could not be saved since the gateway started
+- a turn still `running` after 15 minutes has no recorded end
+- the table is missing or cannot be read; the rest of the report still works
+
 ## What the counts miss
 
 No failure listed does not mean nothing failed:
 
-- Chat replies and side questions that fail, and tool calls refused for bad arguments, are never
+- Side questions that fail, and tool calls refused for bad arguments, are never
   kept as rows.
+- Failed chat replies are known only from timing records.
 - A command that ends with an error code is stored as `executed`, so it is not
   counted.
 - A command stopped at its time limit can be stored as a sandbox error rather
   than a timeout.
-- A model refused because it runs elsewhere leaves a record only for eval
-  trials, not for chats or other calls.
+- A model refused because it runs elsewhere is named as that only for eval
+  trials. In a chat it is listed as a request that was not sent; other calls
+  keep no record.
 
 ## Regression cases
 

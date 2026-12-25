@@ -2,10 +2,11 @@
 //! Agents, helpers and phones are refused.
 
 use super::cases::{self, SaveError, MAX_CASES};
+use super::chat_turns;
 use super::finder::{self, Limits};
-use super::taxonomy::TYPES;
 use crate::api::AppState;
 use crate::principal::{json_error, OwnerOnly};
+use crate::trace_log::store::Recorder;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -33,10 +34,10 @@ fn internal(e: anyhow::Error) -> Response {
 }
 
 async fn report_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
-    blocking(move || match finder::scan(&state.db, Limits::default()) {
+    blocking(move || match finder::scan_with_drops(&state.db, Limits::default(), Recorder::global().dropped()) {
         Ok(report) => {
             let mut v = serde_json::to_value(report).unwrap_or_default();
-            v["types"] = json!(TYPES);
+            v["types"] = json!(chat_turns::all_types().collect::<Vec<_>>());
             Json(v).into_response()
         }
         Err(e) => internal(e),
