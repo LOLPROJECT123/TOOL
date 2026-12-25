@@ -100,27 +100,14 @@ fn objects_listing(objects: &Path) -> String {
     format!("objects/: {}\npack/:\n{}\nmaintenance.lock: {lock}\ngc.pid: {gc:?}", loose.join(" "), packs.join("\n"))
 }
 
-/// Whether the owner's housekeeping is still at work. An older git's `gc` goes on
-/// in the background after `maintenance.lock` is gone, with `gc.log.lock` and
-/// `gc.pid` of its own. A `gc.pid` whose process is gone says nothing.
-fn housekeeping_runs(git_dir: &Path) -> bool {
-    let gc = std::fs::read_to_string(git_dir.join("gc.pid")).ok().is_some_and(|text| {
-        let pid = text.split_whitespace().next().and_then(|word| word.parse::<i32>().ok());
-        // SAFETY: signal 0 sends nothing, it only asks whether the process is there.
-        pid.is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
-    });
-    gc || git_dir.join("objects/maintenance.lock").exists() || git_dir.join("gc.log.lock").exists()
-}
-
 /// Whether this line of a trace file is its process ending.
 fn is_atexit(line: &str) -> bool {
     line.contains("\"event\":\"atexit\"")
 }
 
 /// The trace lines of the owner's git processes that wrote since `since` or
-/// have not ended, its background ones among them: how each began, and its last
-/// lines. One has ended when its last line is `atexit`: the housekeeping that
-/// goes on in the background writes into its parent's file after that one.
+/// have not ended, those of the upkeep among them: how each began, and its last
+/// lines. One has ended when its last line is `atexit`.
 fn processes_since(trace: &Path, since: std::time::SystemTime) -> String {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(trace).into_iter().flatten().flatten() {
@@ -148,7 +135,7 @@ fn processes_since(trace: &Path, since: std::time::SystemTime) -> String {
 }
 
 /// The errors in the traces of the processes the owner's commands started (the
-/// session id of such a one has a `/`), the housekeeping among them.
+/// session id of such a one has a `/`), the upkeep among them.
 fn housekeeping_errors(trace: &Path) -> String {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(trace).into_iter().flatten().flatten() {
@@ -161,7 +148,7 @@ fn housekeeping_errors(trace: &Path) -> String {
         }
     }
     found.sort();
-    let mut said = format!("{} error events in the traces of the owner's background housekeeping", found.len());
+    let mut said = format!("{} error events in the traces of the owner's housekeeping", found.len());
     for line in found.iter().take(40) {
         said.push_str(&format!("\n{line}"));
     }
@@ -188,16 +175,20 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
     // Goes up when a command of the owner's starts and when it ends.
     let steps = AtomicUsize::new(0);
     let closed = || gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The owner's git as owners have it: a commit starts housekeeping in the
-    // background (`git maintenance run --auto`), which may pack the refs or
-    // lock a file later, also while a private folder is made. The snapshot reads
-    // again, and the owner's commands may find a lock. Every process of the
-    // owner's, those in the background too, writes a trace into `trace`.
+    // A commit of the owner's starts upkeep (`git maintenance run --auto`), which
+    // runs in the foreground here: the command returns when it is done. It may
+    // pack the refs or lock a file beside a take-over, also while a private
+    // folder is made. The snapshot reads again, and the owner's commands may
+    // find a lock. Every process of the owner's writes a trace into `trace`.
+    // Not covered: an owner's command beside the owner's own upkeep left in the
+    // background, where git's two processes can get in each other's way without
+    // TOOL. An older git reads `gc.autoDetach` only and ignores the other name.
     let trace = run.ws.with_file_name("owner-trace");
     std::fs::create_dir(&trace).unwrap();
     let owner_git = |args: &[&str]| {
         Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false"])
+            .args(["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"])
             .args(args)
             .current_dir(ws)
             .env("GIT_TRACE2_EVENT", &trace)
@@ -315,12 +306,7 @@ fn the_owners_git_is_not_damaged_beside_a_hundred_take_overs() {
     });
     let counts = format!("beside them the owner made {} commits\n", committed.len());
     std::io::Write::write_all(&mut std::io::stderr(), counts.as_bytes()).unwrap();
-    // What follows is checked also after a command of the owner's failed, once
-    // the housekeeping in the background has ended.
-    let since = Instant::now();
-    while housekeeping_runs(&run.git_dir) && since.elapsed() < Duration::from_secs(120) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // What follows is checked also after a command of the owner's failed.
     tell(&housekeeping_errors(&trace));
     // After a failed command the test fails below, commits or none.
     assert!(failed.is_some() || !committed.is_empty(), "the owner's git never got through");
