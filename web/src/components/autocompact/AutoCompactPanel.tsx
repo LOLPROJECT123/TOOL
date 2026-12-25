@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { FormEvent } from 'react';
 import { failuresFor, messageOf } from '../../mobile/shell/reach';
 import { ALL_CHATS, changeAll, changeChat, goOn, readStatus, store } from './api';
@@ -8,10 +8,14 @@ import {
   everyChatText,
   cutNames,
   failureWords,
+  focusAfter,
   headline,
   limitEndsPause,
+  numbered,
   parseLimit,
+  showNewest,
   sourceText,
+  tappedElsewhere,
   thresholdText,
   turn,
   windowText,
@@ -247,23 +251,24 @@ export function AutoCompactPanel({ sid, chatName, provider, modelId }: Props) {
 }
 
 /**
- * The button goes away with its notice, and the focus would fall to the page.
- * It goes to the next notice; else to Close in a sheet, and on the page to the
- * button at its top (not the message box, which would open the keyboard).
+ * Failed saves, the newest first, each with its Dismiss, under one limit of
+ * height together.
  */
-function focusAfter(button: HTMLElement) {
-  const sheet = button.closest('dialog');
-  const next = [...document.querySelectorAll<HTMLElement>('.ac-dismiss')].find((b) => b !== button && b.closest('dialog') === sheet);
-  (next ?? (sheet ?? document).querySelector<HTMLElement>(sheet ? '.m-sheet-head button' : '.m-head button'))?.focus();
-}
-
-/** Failed saves, each with its Dismiss. */
 function Failures({ of }: { of: [string, string][] }) {
+  const area = useRef<HTMLDivElement>(null);
+  const known = useRef(new Set<string>());
+  /** The notice whose × a finger or the mouse went down on. */
+  const pressed = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    known.current = showNewest(area.current, known.current, of);
+  });
+  if (of.length === 0) return null;
   return (
-    <>
-      {of.map(([key, text]) => (
-        <p key={key} className="ac-problem ac-notice" role="alert">
+    <div className="ac-notices" ref={area}>
+      {numbered(of).map(({ key, text, place }) => (
+        <p key={key} className="ac-problem ac-notice" role={store.role(key)}>
           <span className="ac-words">
+            {place && <span aria-hidden="true">{place}</span>}
             {cutNames(text) === text ? (
               text
             ) : (
@@ -277,7 +282,13 @@ function Failures({ of }: { of: [string, string][] }) {
             type="button"
             className="ac-dismiss"
             aria-label="Dismiss"
+            onPointerDown={() => (pressed.current = key)}
+            onPointerCancel={() => (pressed.current = null)}
             onClick={(e) => {
+              const down = pressed.current;
+              pressed.current = null;
+              // A new notice came in above between the press and the release.
+              if (e.detail > 0 && tappedElsewhere(down, key)) return;
               focusAfter(e.currentTarget);
               store.dismiss(key);
             }}
@@ -286,12 +297,17 @@ function Failures({ of }: { of: [string, string][] }) {
           </button>
         </p>
       ))}
-    </>
+    </div>
   );
 }
 
-/** Saves that failed after their panel was closed. Put it on the page. */
-export function AutoCompactNotices() {
+/**
+ * Saves that failed after their panel was closed. Put it on the page;
+ * `active`: the notices can be seen there.
+ */
+export function AutoCompactNotices({ active }: { active: boolean }) {
   const { failed } = useSyncExternalStore(store.subscribe, store.snapshot);
+  // What was said in sight is not said again when it comes back.
+  useEffect(() => (active ? () => store.pageLeft() : undefined), [active]);
   return <Failures of={Object.entries(failed)} />;
 }

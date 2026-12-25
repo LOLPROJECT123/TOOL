@@ -138,7 +138,7 @@ export function HomeScreen(props: Props) {
               {offLine}
             </p>
           )}
-          <AutoCompactNotices />
+          <AutoCompactNotices active={props.active && !props.modelsOpen && compactFor === null && !settingsOpen && !privacyOpen} />
           {!chat.ready && !chat.setupProblem && !props.signedOut && props.reachable && (
             <p className="m-note" role="status">
               Looking for models…

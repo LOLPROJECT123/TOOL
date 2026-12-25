@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { afterEach, describe, it } from 'node:test';
+import { transformWithOxc } from 'vite';
 import { GatewayProblem, SIGNED_OUT, signedOut } from '../../mobile/shell/reach.ts';
 import { ALL_CHATS, changeAll, changeChat, createStore, goOn, readStatus, writeSetting } from './api.ts';
 import {
@@ -8,8 +9,12 @@ import {
   everyChatText,
   cutNames,
   failureWords as words,
+  focusAfter,
   headline,
   limitEndsPause,
+  numbered,
+  showNewest,
+  tappedElsewhere,
   parseLimit,
   parseStatus,
   sourceText,
@@ -378,7 +383,7 @@ describe('words', () => {
     const home = fs.readFileSync(new URL('../../mobile/home/HomeScreen.tsx', import.meta.url), 'utf8');
     assert.match(home, /compactFor !== null && compactFor === chatId/);
     assert.match(home, /key=\{compactFor\}/);
-    assert.match(home, /<AutoCompactNotices \/>/);
+    assert.match(home, /<AutoCompactNotices active=\{props\.active && !props\.modelsOpen && compactFor === null && !settingsOpen && !privacyOpen\} \/>/);
     // Dismiss takes the key the failure is listed under (chat#action).
     assert.match(panel, /store\.dismiss\(key\);/);
     assert.match(panel, /<Failures of=\{Object\.entries\(failed\)\} \/>/);
@@ -392,8 +397,10 @@ describe('words', () => {
       assert.match(block, /min-height: 44px/);
     }
     // The notice on the page gives way, so the message box stays whole.
-    assert.match(css, /\.m-main:has\(> \.ac-notice\) > \.m-lockline \{ flex-shrink: 100; \}/);
-    assert.match(css, /p\.ac-problem\.ac-notice \{[^}]*flex: 0 100 auto;[^}]*max-height: 20dvh;[^}]*overflow-y: auto;/);
+    assert.match(css, /\.m-main:has\(> \.ac-notices\) > \.m-lockline \{ flex-shrink: 100; \}/);
+    // One limit for all notices together; none has its own.
+    assert.match(css, /\.ac-notices \{\s+flex: 0 100 auto;\s+min-height: 44px;\s+max-height: max\(44px, 20dvh\);\s+overflow-y: auto;[^}]*overflow-anchor: none;\s+\}/);
+    assert.doesNotMatch(/p\.ac-problem\.ac-notice \{[^}]*\}/.exec(css)[0], /max-height: \d|overflow/);
     // Dismiss beside the words, in sight while they scroll; one whole line shown.
     assert.match(css, /\.ac-dismiss \{[^}]*position: sticky;\s+top: 0;\s+flex: none;\s+width: 44px;\s+height: 44px;/);
     assert.match(css, /\.ac-notice > \.ac-words \{ flex: 1; min-width: 0; \}/);
@@ -401,6 +408,198 @@ describe('words', () => {
     assert.match(panel, /className="ac-dismiss"\s+aria-label="Dismiss"/);
     assert.match(panel, /focusAfter\(e\.currentTarget\);\s+store\.dismiss\(key\);/);
     assert.match(css, /p\.ac-problem\.ac-notice \{[^}]*line-height: 1\.5;\s+min-height: max\(44px, 1\.5em\);/);
+  });
+
+  it('keeps the button of a note by the box beside a notice', () => {
+    const css = fs.readFileSync(new URL('./autocompact.css', import.meta.url), 'utf8');
+    // The chat gives way, and the note is never lower than its button.
+    assert.match(css, /\.m-main:has\(> \.ac-notices\):has\(> \.m-home-dock > \.m-error\) > \.m-scroll \{ min-height: 0; \}/);
+    assert.match(css, /\.m-main:has\(> \.ac-notices\) > \.m-home-dock > \.m-error \{ min-height: 44px; \}/);
+    // On a short page the chips and the usage strip give way as well.
+    const short = /@media \(max-height: 480px\) \{([^]*?)\n\}/.exec(css)?.[1] ?? '';
+    assert.match(short, /\.m-main:has\(> \.ac-notices\):has\(> \.m-home-dock > \.m-error\) > \.m-chips \{ display: none; \}/);
+    assert.match(short, /\.m-main:has\(> \.ac-notices\):has\(> \.m-home-dock > \.m-error\) > \.m-home-dock > \.um-anchor > \.um-strip \{ display: none; \}/);
+  });
+
+  it('announces a failure once, and one that was not in sight in the panel', async () => {
+    const store = createStore();
+    const no = () => Promise.reject(new Error('No.'));
+    await store.save('a', words('turnOff', '"A"'), no);
+    await store.save(ALL_CHATS, words('turnOff', 'all chats'), no);
+    await store.save('b', words('turnOff', '"B"'), no);
+    const roles = () => ['a#choice', '#choice', 'b#choice'].map((key) => store.role(key));
+    assert.deepEqual(roles(), ['alert', 'alert', 'alert']);
+    // Another tab: what was on the page is not news afterwards.
+    store.pageLeft();
+    assert.deepEqual(roles(), [undefined, undefined, undefined]);
+    // A new attempt that fails is new, also with the same words.
+    await store.save('a', words('turnOff', '"A"'), no);
+    assert.equal(store.role('a#choice'), 'alert');
+    // It failed behind the model list, where the page's notices are not seen:
+    // the chat's panel, opened next, still announces it.
+    const leave = store.view('a', { failed: () => {}, again: () => {} });
+    assert.equal(store.role('a#choice'), 'alert');
+    leave();
+    assert.equal(store.role('a#choice'), undefined);
+    signedOut();
+    const panel = fs.readFileSync(new URL('./AutoCompactPanel.tsx', import.meta.url), 'utf8');
+    assert.match(panel, /className="ac-problem ac-notice" role=\{store\.role\(key\)\}/);
+    assert.match(panel, /useEffect\(\(\) => \(active \? \(\) => store\.pageLeft\(\) : undefined\), \[active\]\);/);
+    assert.doesNotMatch(panel, /opening\(/);
+    assert.match(panel, /<div className="ac-notices" ref=\{area\}>\s+\{numbered\(of\)\.map\(/);
+  });
+
+  it('puts the newest failure on top and counts two or more', async () => {
+    const one = [['a#choice', 'A']];
+    const two = [...one, ['b#choice', 'B']];
+    const three = [...two, ['c#choice', 'C']];
+    const shown = (of) => numbered(of).map((n) => `${n.place ?? ''}${n.text}`);
+    assert.deepEqual(shown(one), ['A']);
+    assert.deepEqual(shown(two), ['1 of 2: B', '2 of 2: A']);
+    assert.deepEqual(shown(three), ['1 of 3: C', '2 of 3: B', '3 of 3: A']);
+    assert.equal(numbered(two)[0].key, 'b#choice');
+    assert.equal(two[0][0], 'a#choice');
+
+    // Also a new attempt that fails again is the newest.
+    const store = createStore();
+    const no = () => Promise.reject(new Error('No.'));
+    await store.save('a', words('turnOff', '"A"'), no);
+    await store.save('a', words('limit', '"A"'), no);
+    await store.save('a', words('turnOff', '"A"'), no);
+    assert.deepEqual(numbered(Object.entries(store.snapshot().failed)).map((n) => n.key), ['a#choice', 'a#limit']);
+    signedOut();
+
+    const panel = fs.readFileSync(new URL('./AutoCompactPanel.tsx', import.meta.url), 'utf8');
+    assert.match(panel, /\{place && <span aria-hidden="true">\{place\}<\/span>\}/);
+  });
+
+  it('scrolls to a new failure, and not otherwise', () => {
+    const area = { scrollTop: 50 };
+    const one = [['a#choice', 'A']];
+    const two = [...one, ['b#choice', 'B']];
+    let known = showNewest(area, new Set(), one);
+    assert.equal(area.scrollTop, 0);
+    area.scrollTop = 50;
+    known = showNewest(area, known, one);
+    assert.equal(area.scrollTop, 50);
+    known = showNewest(area, known, two);
+    assert.equal(area.scrollTop, 0);
+    // One dismissed: the owner stays where they were.
+    area.scrollTop = 50;
+    known = showNewest(area, known, one);
+    assert.equal(area.scrollTop, 50);
+    // Other words under the same key are a new failure.
+    showNewest(area, known, [['a#choice', 'A again']]);
+    assert.equal(area.scrollTop, 0);
+    assert.equal(showNewest(null, known, []).size, 0);
+    const panel = fs.readFileSync(new URL('./AutoCompactPanel.tsx', import.meta.url), 'utf8');
+    assert.match(panel, /useLayoutEffect\(\(\) => \{\s+known\.current = showNewest\(area\.current, known\.current, of\);/);
+  });
+
+  it('does not dismiss a notice the tap did not go down on', () => {
+    assert.equal(tappedElsewhere('a', 'b'), true);
+    assert.equal(tappedElsewhere('a', 'a'), false);
+    // A keyboard or screen reader presses without going down first.
+    assert.equal(tappedElsewhere(null, 'a'), false);
+    const panel = fs.readFileSync(new URL('./AutoCompactPanel.tsx', import.meta.url), 'utf8');
+    assert.match(panel, /onPointerDown=\{\(\) => \(pressed\.current = key\)\}/);
+    assert.match(panel, /if \(e\.detail > 0 && tappedElsewhere\(down, key\)\) return;\s+focusAfter/);
+  });
+
+  /** The buttons of the panel's own list of failures, with stand-ins for React. */
+  const dismissButtons = async (of) => {
+    const source = fs.readFileSync(new URL('./AutoCompactPanel.tsx', import.meta.url), 'utf8');
+    const from = source.indexOf('function Failures(');
+    const list = source.slice(from, source.indexOf('\n/**', from));
+    const { code } = await transformWithOxc(list, 'Failures.tsx', { jsx: { runtime: 'classic', pragma: 'h', pragmaFrag: 'Part' } });
+    const dismissed = [];
+    const stands = {
+      h: (type, props, ...children) => ({ type, props, children }),
+      Part: 'part',
+      useRef: (current) => ({ current }),
+      useLayoutEffect: () => {},
+      numbered,
+      showNewest,
+      tappedElsewhere,
+      cutNames,
+      focusAfter: () => {},
+      store: { role: () => undefined, dismiss: (key) => dismissed.push(key) },
+    };
+    const Failures = new Function(...Object.keys(stands), `${code}\nreturn Failures;`)(...Object.values(stands));
+    const found = [];
+    const walk = (node) => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (node?.type === 'button') found.push(node.props);
+      node?.children?.forEach(walk);
+    };
+    walk(Failures({ of }));
+    return { buttons: found, dismissed };
+  };
+
+  it('forgets the press once it is used or given up', async () => {
+    const { buttons, dismissed } = await dismissButtons([['a#choice', 'A'], ['b#choice', 'B']]);
+    // The newest is drawn first.
+    const [b, a] = buttons;
+    const tap = (button, detail = 1) => button.onClick({ detail, currentTarget: null });
+    const taken = () => dismissed.splice(0);
+    a.onPointerDown();
+    tap(a);
+    assert.deepEqual(taken(), ['a#choice']);
+    a.onPointerDown();
+    tap(b);
+    assert.deepEqual(taken(), []);
+    // The click that was refused used that press up.
+    tap(b);
+    assert.deepEqual(taken(), ['b#choice']);
+    // Pressed on one and let go elsewhere: Enter on another still works.
+    a.onPointerDown();
+    tap(b, 0);
+    assert.deepEqual(taken(), ['b#choice']);
+    // A press that became a scroll is given up.
+    a.onPointerDown();
+    a.onPointerCancel();
+    tap(b);
+    assert.deepEqual(taken(), ['b#choice']);
+  });
+
+  it('keeps the old notice while another save of the chat is running', async () => {
+    const store = createStore();
+    await store.save('a', words('turnOff', '"A"'), () => Promise.reject(new Error('No.')));
+    let release;
+    const limit = store.save('a', words('limit', '"A"'), () => new Promise((resolve) => (release = resolve)));
+    // Not sent, so what the last attempt said stays.
+    assert.equal(await store.save('a', words('turnOn', '"A"'), async () => {}), false);
+    assert.deepEqual(Object.keys(store.snapshot().failed), ['a#choice']);
+    release();
+    await limit;
+    signedOut();
+  });
+
+  it('moves the focus on after a notice is dismissed', () => {
+    // A stand-in document: it finds only what is asked for by the right name.
+    let focused = null;
+    const make = (name, dialog = null) => ({ name, closest: (s) => (s === 'dialog' ? dialog : null), focus: () => (focused = name) });
+    const finder = (found) => ({
+      querySelector: (s) => found[s]?.[0] ?? null,
+      querySelectorAll: (s) => found[s] ?? [],
+    });
+    const sheet = finder({ '.m-sheet-head button': [make('close')] });
+    const run = (button, notices) => {
+      focused = null;
+      focusAfter(button, finder({ '.ac-dismiss': notices, '.m-head button': [make('menu')], '.m-sheet-head button': [make('wrong sheet')] }));
+      return focused;
+    };
+    const onPage = [make('page 1'), make('page 2')];
+    const inSheet = [make('sheet 1', sheet), make('sheet 2', sheet)];
+    const all = [...onPage, ...inSheet];
+    // The next notice of the same place, never itself.
+    assert.equal(run(onPage[0], all), 'page 2');
+    assert.equal(run(onPage[1], all), 'page 1');
+    assert.equal(run(inSheet[0], all), 'sheet 2');
+    assert.equal(run(inSheet[1], all), 'sheet 1');
+    // The last one: the top of the page, or Close of its own sheet.
+    assert.equal(run(onPage[0], [onPage[0], ...inSheet]), 'menu');
+    assert.equal(run(inSheet[0], [...onPage, inSheet[0]]), 'close');
   });
 
   it('cuts a long chat name for the eye and reads it out whole', () => {

@@ -144,3 +144,31 @@ export const limitEndsPause = (s: Pick<Status, 'paused' | 'own'>): boolean => s.
 
 /** `GET /api/autocompact`, the setting for all chats. */
 export const parseSetting = (data: unknown): Setting => setting(data);
+
+/** Newest first, and from two on where each stands: "1 of 2: ". */
+export const numbered = (of: [string, string][]) =>
+  [...of].reverse().map(([key, text], i) => ({ key, text, place: of.length > 1 ? `${i + 1} of ${of.length}: ` : null }));
+
+/**
+ * A failure that was not in the list before scrolls its area to the top.
+ * Returns what is in the list now.
+ */
+export function showNewest(area: { scrollTop: number } | null, known: Set<string>, of: [string, string][]) {
+  const now = of.map(([key, text]) => `${key} ${text}`);
+  if (area && now.some((entry) => !known.has(entry))) area.scrollTop = 0;
+  return new Set(now);
+}
+
+/** A tap that went down on one notice's × and came up on another's. */
+export const tappedElsewhere = (down: string | null, key: string) => down !== null && down !== key;
+
+/**
+ * A notice's button goes away with it, and the focus would fall to the page.
+ * It goes to the next notice; else to Close in a sheet, and on the page to the
+ * button at its top (not the message box, which would open the keyboard).
+ */
+export function focusAfter(button: HTMLElement, page: ParentNode = document) {
+  const sheet = button.closest('dialog');
+  const next = [...page.querySelectorAll<HTMLElement>('.ac-dismiss')].find((b) => b !== button && b.closest('dialog') === sheet);
+  (next ?? (sheet ?? page).querySelector<HTMLElement>(sheet ? '.m-sheet-head button' : '.m-head button'))?.focus();
+}

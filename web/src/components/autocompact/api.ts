@@ -141,6 +141,10 @@ export function createStore() {
         board.leave(sid);
       };
     },
+    /** `alert` until this failure has been said once. */
+    role: board.role,
+    /** The page's notices go out of sight. */
+    pageLeft: () => board.seen(),
     /** `key` as the failure is listed: `chat#action`. */
     dismiss: (key: string) => board.dismiss(key),
     /**
@@ -148,6 +152,8 @@ export function createStore() {
      * that nothing is chosen from what it showed before.
      */
     async save(sid: string, words: FailureWords, change: () => Promise<void>): Promise<boolean> {
+      // What a new attempt says arrives as new, on top: the old notice goes.
+      if (!board.get().running[sid]) board.dismiss(`${sid}#${words.action}`);
       return board.run(
         sid,
         { running: 'Saving…', failed: '', action: words.action },
