@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
-import { postMessage, restoreWords } from './botSend';
+import { arrived, postMessage, restoreWords } from './botSend';
 
 interface BotProfile {
   id: string;
@@ -163,6 +163,8 @@ export const AgentHubView: React.FC = () => {
   const [newRoutineCron, setNewRoutineCron] = useState('0 9 * * 1-5');
   const [newRoutinePrompt, setNewRoutinePrompt] = useState('');
 
+  // The lines of the chat on screen, as last read. Null when that is not known.
+  const known = useRef<{ botId: string; ids: Set<string> } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const loadBots = async () => {
@@ -193,7 +195,10 @@ export const AgentHubView: React.FC = () => {
       );
       // Another bot was opened meanwhile: this is not its conversation.
       if (shownBot.current !== botId) return;
-      if (said) setMessages(said.messages || []);
+      if (said) {
+        setMessages(said.messages || []);
+        known.current = { botId, ids: new Set((said.messages || []).map((m: BotMessage) => m.id)) };
+      }
       if (kept) setMemories(kept.memories || []);
       if (planned) setRoutines(planned.routines || []);
     } catch {
@@ -227,19 +232,40 @@ export const AgentHubView: React.FC = () => {
   const reread = (botId: string) =>
     Promise.all([shownBot.current === botId ? loadActiveBotData(botId) : null, loadBots()]);
 
+  // The ids read before a send. A later send needs a later read.
+  const takeKnown = (botId: string) => {
+    const ids = known.current?.botId === botId ? known.current.ids : null;
+    known.current = null;
+    return ids;
+  };
+  const messagesUrl = (botId: string) => `/api/bots/${encodeURIComponent(botId)}/messages`;
+
   const sendMessage = async (e?: React.FormEvent, overrideText?: string) => {
     if (e) e.preventDefault();
     const text = (overrideText ?? composer).trim();
     if (!text || !activeBot || sending) return;
     const botId = activeBot.id;
-    if (overrideText === undefined) setDraft(botId, () => '');
+    const name = activeBot.name;
+    const before = takeKnown(botId);
+    const fromBox = overrideText === undefined;
+    if (fromBox) setDraft(botId, () => '');
     setNotice(botId, '');
     setSending(true);
     try {
       const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/messages`, { content: text });
       if (!result.sent) {
-        setDraft(botId, (current) => restoreWords(current, text));
-        setNotice(botId, result.notice);
+        const there =
+          result.data?.held_back !== true &&
+          (await arrived(messagesUrl(botId), before, (m) => m.sender === 'user' && m.content.trim() === text));
+        if (!there && fromBox) setDraft(botId, (current) => restoreWords(current, text));
+        setNotice(
+          botId,
+          !there
+            ? result.notice
+            : result.reason
+              ? `Your message is in the chat, but ${name} did not reply: ${result.reason}`
+              : `Your message is in the chat, but it could not be confirmed that ${name} replied.`,
+        );
       }
       await reread(botId);
     } finally {
@@ -250,6 +276,7 @@ export const AgentHubView: React.FC = () => {
   const delegateToBot = async (targetBotId: string, task: string) => {
     if (!activeBot || sending) return;
     const botId = activeBot.id;
+    const before = takeKnown(botId);
     setNotice(botId, '');
     setSending(true);
     try {
@@ -257,7 +284,21 @@ export const AgentHubView: React.FC = () => {
         target_bot_id: targetBotId,
         task,
       });
-      if (!result.sent) setNotice(botId, result.notice);
+      if (!result.sent) {
+        const there =
+          result.data?.held_back !== true &&
+          (await arrived(
+            messagesUrl(botId),
+            before,
+            (m) => m.sender === 'handoff' && m.content.startsWith('Handed off to') && m.content.endsWith(`: ${task}`),
+          ));
+        setNotice(
+          botId,
+          there
+            ? `The task was handed off, but no result came back${result.reason ? `: ${result.reason}` : '.'}`
+            : result.notice,
+        );
+      }
       await reread(botId);
     } finally {
       setSending(false);

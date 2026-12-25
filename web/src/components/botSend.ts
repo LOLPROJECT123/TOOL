@@ -7,6 +7,8 @@ export interface SendResult {
   data: any;
   /** The gateway took the message. */
   sent: boolean;
+  /** The gateway's reason, when it gave one. */
+  reason?: string;
   /** What to tell the owner when it did not, or when that is not known. */
   notice: string;
 }
@@ -35,10 +37,36 @@ export async function postMessage(url: string, body: unknown, headers: Record<st
     return failed(said || HELD_BACK_NOTICE);
   }
   if (status >= 400) {
-    return failed(`Could not send: ${typeof data?.error === 'string' && data.error ? data.error : `HTTP ${status}`}`);
+    const reason = typeof data?.error === 'string' && data.error ? data.error : `HTTP ${status}`;
+    return { ...failed(`Could not send: ${reason}`), reason };
   }
   if (!data || typeof data !== 'object') return failed(UNCONFIRMED_NOTICE);
   return { status, data, sent: true, notice: '' };
+}
+
+/**
+ * The gateway stores a message before the bot runs, so an error or a lost
+ * answer can leave it in the chat. True when the list at `url` has a matching
+ * line that is not in `known`, the ids read before the send. False when that
+ * cannot be told.
+ */
+export async function arrived(url: string, known: Set<string> | null, matches: (line: any) => boolean): Promise<boolean> {
+  if (!known) return false;
+  try {
+    const res = await fetch(url);
+    const list = res.ok ? (await res.json()).messages : null;
+    return Array.isArray(list) && list.some((line) => !known.has(line.id) && matches(line));
+  } catch {
+    return false;
+  }
+}
+
+/** What to say of a channel post that not every bot replied to; '' if all did. */
+export function silentBots(errors: unknown): string {
+  if (!Array.isArray(errors) || errors.length === 0) return '';
+  // A bot's id is its handle, with six characters added to one the owner made.
+  const said = errors.map((e) => `@${String(e?.bot ?? '').replace(/-[0-9a-f]{6}$/, '')}: ${String(e?.error ?? '')}`);
+  return `Your post is in the channel, but not every bot replied. ${said.join(' ')}`;
 }
 
 /** Words that did not go, back in front of what was typed since. */

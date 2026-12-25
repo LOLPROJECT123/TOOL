@@ -29,13 +29,18 @@ const bot = (id, name) => ({
 const line = (id, content) => ({ id, role: 'assistant', sender_handle: 'x', sender_kind: 'bot', content, created_at: '2026-12-24T00:00:00Z' });
 
 /** Two bots and two channels; what is posted waits for `post`, by default. */
-function gateway({ post, slow = {} } = {}) {
+function gateway({ post, slow = {}, stores, unreadable } = {}) {
   const seen = { posts: [], reads: [] };
+  const stored = {};
   const turn = held();
   globalThis.fetch = async (url, init) => {
     if (init?.method === 'POST') {
-      seen.posts.push({ url, body: JSON.parse(init.body) });
-      return post ? post() : turn.promise;
+      const body = JSON.parse(init.body);
+      seen.posts.push({ url, body });
+      const of = /\/api\/(?:bots|channels)\/([^/]+)\//.exec(url)?.[1];
+      // What the gateway writes down before it runs a bot.
+      if (stores && of) (stored[of] ??= []).push({ ...line(`new-${seen.posts.length}`, ''), ...stores(body) });
+      return post ? post(url) : turn.promise;
     }
     seen.reads.push(url);
     if (url === '/api/bots') return json(200, { bots: [bot('superbot', 'Alpha'), bot('b2', 'Beta')] });
@@ -45,7 +50,8 @@ function gateway({ post, slow = {} } = {}) {
     const of = /\/api\/(?:bots|channels)\/([^/]+)\/messages/.exec(url)?.[1];
     if (of) {
       await slow[of]?.promise;
-      return json(200, { messages: [line(`m-${of}`, `stored in ${of}`)] });
+      if (unreadable && seen.posts.length) return json(500, {});
+      return json(200, { messages: [line(`m-${of}`, `stored in ${of}`), ...(stored[of] ?? [])] });
     }
     return json(200, {});
   };
@@ -253,6 +259,124 @@ test('a slow read of the channel that was left does not show under the next one'
   await view.settle();
   assert.deepEqual(shown(view), ['stored in c2']);
 });
+
+// How the gateway writes down a message, a hand-off and a channel post.
+const asMessage = (body) => ({ sender: 'user', content: body.content });
+const asHandOff = (body) => ({ sender: 'handoff', content: `Handed off to **Beta**: ${body.task}` });
+const asPost = (body) => ({ sender_kind: 'human', content: body.content });
+const noModel = () => json(422, { error: 'No model.' });
+
+for (const [how, reply, said] of [
+  ['refused', noModel, 'Your message is in the chat, but Alpha did not reply: No model.'],
+  ['lost', lost, 'Your message is in the chat, but it could not be confirmed that Alpha replied.'],
+]) {
+  test(`a bot's chat: a stored message whose answer is ${how} is not put back to be sent twice`, async () => {
+    const { view } = await chat({ post: reply, stores: asMessage });
+    await type(view, 'my words');
+    await submit(view, 'Send');
+    assert.equal(box(view).props.value, '');
+    assert.deepEqual(alerts(view), [said]);
+    assert.ok(shown(view).includes('my words'));
+  });
+}
+
+test("a bot's chat: the same words sent before do not count", async () => {
+  let n = 0;
+  let write = true;
+  const { view } = await chat({
+    post: () => (n++ ? noModel() : json(200, { id: 'm' })),
+    stores: (body) => (write ? asMessage(body) : { sender: 'bot', content: 'other' }),
+  });
+  await type(view, 'again');
+  await submit(view, 'Send');
+  write = false;
+  await type(view, 'again');
+  await submit(view, 'Send');
+  assert.equal(box(view).props.value, 'again');
+  assert.deepEqual(alerts(view), ['Could not send: No model.']);
+});
+
+test("a bot's chat: words go back when the chat cannot be read", async () => {
+  const { view } = await chat({ post: noModel, stores: asMessage, unreadable: true });
+  await type(view, 'my words');
+  await submit(view, 'Send');
+  assert.equal(box(view).props.value, 'my words');
+  assert.deepEqual(alerts(view), ['Could not send: No model.']);
+});
+
+for (const [how, reply, said] of [
+  ['refused', noModel, 'The task was handed off, but no result came back: No model.'],
+  ['lost', lost, 'The task was handed off, but no result came back.'],
+]) {
+  test(`a hand-off that was stored and is ${how} is said as handed off`, async () => {
+    const { view } = await chat({ post: reply, stores: asHandOff });
+    botButton(view, 'Beta', true).props.onClick();
+    await view.settle();
+    assert.deepEqual(alerts(view), [said]);
+  });
+}
+
+const suggest = async (view) => {
+  find(view.tree, (e) => e.type === 'button' && words(e).trim() === 'What do you remember?').props.onClick();
+  await view.settle();
+};
+
+test("the suggestion button leaves what is typed alone, sent or not", async () => {
+  for (const reply of [() => json(200, { id: 'm' }), heldBack, noModel]) {
+    const { view } = await chat({ post: reply });
+    await type(view, 'half typed');
+    await suggest(view);
+    assert.equal(box(view).props.value, 'half typed');
+  }
+});
+
+test('a channel: a stored post whose answer is lost empties the box', async () => {
+  const { view } = await channel({ post: lost, stores: asPost });
+  await type(view, 'my post');
+  await submit(view, 'Post to Channel');
+  assert.equal(box(view).props.value, '');
+  assert.deepEqual(alerts(view), ['Your post is in the channel, but it could not be confirmed that any bot replied.']);
+});
+
+test('a channel: the bots that did not reply are named', async () => {
+  const errors = [{ bot: 'developer', error: 'No model.' }, { bot: 'qa-scout-1a2b3c', error: '<b>Local Only</b>' }];
+  const { view } = await channel({ post: () => json(201, { message: {}, agent_errors: errors }) });
+  await type(view, 'my post');
+  await submit(view, 'Post to Channel');
+  assert.equal(box(view).props.value, '');
+  assert.deepEqual(alerts(view), [
+    'Your post is in the channel, but not every bot replied. @developer: No model. @qa-scout: <b>Local Only</b>',
+  ]);
+});
+
+test('a channel: the old notice goes at the next post', async () => {
+  let n = 0;
+  const { view } = await channel({ post: () => (n++ ? new Promise(() => {}) : heldBack()) });
+  await submit(view, 'Post to Channel');
+  await submit(view, 'Post to Channel');
+  assert.deepEqual(alerts(view), []);
+});
+
+for (const [how, made] of [
+  ['is refused', () => json(500, { id: 'c9' })],
+  ['answers without a channel', () => json(200, {})],
+]) {
+  test(`a channel: when making the first one ${how}, that is said and nothing is posted`, async () => {
+    const posts = [];
+    globalThis.fetch = async (url, init) => {
+      if (init?.method !== 'POST') return json(200, {});
+      posts.push(url);
+      return url === '/api/channels' ? made() : json(200, {});
+    };
+    const view = mount(TeamWorkspacePanel);
+    await view.settle();
+    await type(view, 'my post');
+    await submit(view, 'Post to Channel');
+    assert.deepEqual(posts, ['/api/channels']);
+    assert.deepEqual(alerts(view), ['Could not send: no channel could be opened.']);
+    assert.equal(box(view).props.value, 'my post');
+  });
+}
 
 test('the words are never put in storage, the address or the log', () => {
   for (const name of ['AgentHubView.tsx', 'TeamWorkspacePanel.tsx', 'botSend.ts']) {
