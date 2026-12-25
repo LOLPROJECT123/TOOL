@@ -596,6 +596,7 @@ async fn meter_handler(
     let path: PathBuf = state.config.db_path.clone();
     let pricing = state.pricing.clone();
     let runtime = tokio::runtime::Handle::current();
+    let data = state.config.data_dir.clone();
     blocking(turns, move || {
         check_later(&shared, path.clone());
         let conn = store::open_read(&path)?;
@@ -609,7 +610,7 @@ async fn meter_handler(
             let catalogue = catalogue_window(&pricing, &row.provider, &row.model_asked, &row.created_at);
             Windows { engine, catalogue }
         })?;
-        Ok(Some(answer))
+        Ok(Some(crate::plan_usage::filled(answer, &data, Utc::now())))
     })
     .await
 }
