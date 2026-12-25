@@ -1,9 +1,12 @@
+pub mod agent_lifecycle;
+
 use crate::harness_engine::line_hash;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use crate::sandbox::{LaunchOutput, SandboxMode, SandboxTier};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeInfo {
@@ -11,8 +14,12 @@ pub struct WorktreeInfo {
     pub path: String,
     pub branch: String,
     pub head: String,
-    pub dirty_files: usize,
+    /// `None` (null) when the files were not counted; `notice` says why.
+    pub dirty_files: Option<usize>,
     pub is_main: bool,
+    /// Plain-language note, e.g. that git filters (LFS, git-crypt) were not applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +29,9 @@ pub struct WorktreeDiff {
     pub stat: String,
     pub diff: String,
     pub changed_files: Vec<String>,
+    /// Plain-language note, e.g. that git filters (LFS, git-crypt) were not applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Sanitize task_id so it is safe as a git branch suffix and directory name.
@@ -47,6 +57,1139 @@ fn worktrees_root(repo_path: &Path) -> PathBuf {
     repo_path.join(".harness-worktrees")
 }
 
+/// Where a host-side git command runs. For a linked worktree under
+/// `.harness-worktrees` the git dir and work tree are passed explicitly
+/// (`--git-dir=<repo>/.git/worktrees/<id> --work-tree=<wt>`), so the
+/// worktree's own `.git` (which whoever works in the worktree can replace)
+/// is never read.
+#[derive(Debug, Clone)]
+pub(crate) struct GitAt {
+    dir: PathBuf,
+    git_dir: Option<PathBuf>,
+}
+
+impl GitAt {
+    /// The repository itself (its `.git` is discovered as usual).
+    pub(crate) fn repo(dir: &Path) -> Self {
+        GitAt { dir: dir.to_path_buf(), git_dir: None }
+    }
+    fn push_location(&self, cmd: &mut Command) {
+        if let Some(g) = &self.git_dir {
+            let mut a = std::ffi::OsString::from("--git-dir=");
+            a.push(g);
+            let mut w = std::ffi::OsString::from("--work-tree=");
+            w.push(&self.dir);
+            cmd.arg(a).arg(w);
+        }
+        cmd.arg("-C").arg(&self.dir);
+    }
+}
+
+/// True for symlinks and (on Windows) junctions, which Rust reports as symlinks.
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+}
+
+/// Trusted git dir of `<repo>/.harness-worktrees/<id>`: `<repo>/.git/worktrees/<id>`
+/// (this worktree's own, by name). Requires: the root and the worktree are
+/// not links, the worktree resolves directly under the root, and its `.git`
+/// is a file whose `gitdir:` resolves to exactly that directory.
+pub(crate) fn worktree_git_at(repo_path: &Path, wt_path: &Path) -> Result<GitAt> {
+    refuse_network(repo_path)?;
+    refuse_network(wt_path)?;
+    let root = worktrees_root(repo_path);
+    let name = wt_path
+        .file_name()
+        .filter(|_| wt_path.parent() == Some(root.as_path()))
+        .ok_or_else(|| anyhow!("{} is not a folder directly in {}", wt_path.display(), root.display()))?;
+    if is_link(&root) || is_link(wt_path) {
+        return Err(anyhow!("the worktree folder goes through a link"));
+    }
+    let canon_root = std::fs::canonicalize(&root).map_err(|_| anyhow!("the worktree folder is missing"))?;
+    let canon_repo = std::fs::canonicalize(repo_path).map_err(|_| anyhow!("the workspace is missing"))?;
+    if canon_root != canon_repo.join(".harness-worktrees") {
+        return Err(anyhow!("the worktree folder does not resolve inside the workspace"));
+    }
+    let canon_wt = std::fs::canonicalize(wt_path).map_err(|_| anyhow!("the worktree is missing"))?;
+    if canon_wt.parent() != Some(canon_root.as_path()) || !canon_wt.is_dir() {
+        return Err(anyhow!("the worktree does not resolve inside the worktree folder"));
+    }
+    let admin = repo_path.join(".git").join("worktrees").join(name);
+    let canon_admin = std::fs::canonicalize(&admin).map_err(|_| anyhow!("the worktree's git data is missing"))?;
+    if canon_admin.parent() != Some(canon_repo.join(".git").join("worktrees").as_path()) {
+        return Err(anyhow!("the worktree's git data is outside this workspace"));
+    }
+    let dotgit = wt_path.join(".git");
+    let meta = std::fs::symlink_metadata(&dotgit).map_err(|_| anyhow!("the worktree has no .git file"))?;
+    if !meta.is_file() {
+        return Err(anyhow!("the worktree's .git is not a file"));
+    }
+    let text = std::fs::read_to_string(&dotgit).map_err(|_| anyhow!("the worktree's .git file is unreadable"))?;
+    let target = text
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .ok_or_else(|| anyhow!("the worktree's .git file has an unknown format"))?;
+    if is_network_path(target) {
+        return Err(anyhow!("{}", NETWORK_PATH));
+    }
+    let target = Path::new(target);
+    let target = if target.is_absolute() { target.to_path_buf() } else { wt_path.join(target) };
+    if std::fs::canonicalize(&target).ok().as_deref() != Some(canon_admin.as_path()) {
+        return Err(anyhow!("the worktree's .git file does not point at its own git data"));
+    }
+    Ok(GitAt { dir: wt_path.to_path_buf(), git_dir: Some(admin) })
+}
+
+/// Refuse a repository or worktree path that is, or links to, a network or
+/// device path, before anything accesses it.
+fn refuse_network(p: &Path) -> Result<()> {
+    local_path(p).map(drop).map_err(|e| anyhow!("Not run: {}.", e))
+}
+
+/// Remove a link itself, never its target (symlink to a file or folder, or a junction).
+fn remove_link(p: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
+}
+
+/// Put back the `.git` file of a worktree from trusted metadata
+/// (`<repo>/.git/worktrees/<id>`), removing whatever replaced it without
+/// following links. Only for folders directly in `.harness-worktrees` that
+/// are not links themselves and whose git data exists.
+fn restore_dotgit(repo_path: &Path, wt_path: &Path) -> Result<()> {
+    let root = worktrees_root(repo_path);
+    let name = wt_path.file_name().filter(|_| wt_path.parent() == Some(root.as_path())).ok_or_else(|| anyhow!("not a harness worktree"))?;
+    if is_link(&root) || is_link(wt_path) {
+        return Err(anyhow!("the worktree folder goes through a link"));
+    }
+    let admin = repo_path.join(".git").join("worktrees").join(name);
+    if !admin.is_dir() || is_link(&admin) {
+        return Err(anyhow!("the worktree's git data is missing"));
+    }
+    let dotgit = wt_path.join(".git");
+    if let Ok(m) = std::fs::symlink_metadata(&dotgit) {
+        if m.file_type().is_symlink() {
+            remove_link(&dotgit)?;
+        } else if m.is_dir() {
+            // Does not follow links inside (std removes links, not targets).
+            std::fs::remove_dir_all(&dotgit)?;
+        } else {
+            std::fs::remove_file(&dotgit)?;
+        }
+    }
+    let admin_abs = std::path::absolute(&admin)?;
+    let text = admin_abs.to_string_lossy().replace('\\', "/");
+    std::fs::write(&dotgit, format!("gitdir: {}\n", text))?;
+    Ok(())
+}
+
+/// A worktree folder that git no longer has data for. Only its owner knows
+/// what is still worth keeping, so nothing in it is touched.
+fn no_git_data(id: &str) -> anyhow::Error {
+    anyhow!("git has no data for the worktree folder .harness-worktrees/{id}. Save anything you need from it, then delete it by hand. Nothing was removed.")
+}
+
+/// One create or remove at a time per repository: each moves through states
+/// the other must not see. Held only inside these synchronous functions, so it
+/// ends with them, whatever happens to the request that called.
+fn repo_lock(repo_path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let key = local_canonical(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    locks.entry(key).or_default().clone()
+}
+
+/// The text in git's `locked` file of a worktree while TOOL checks it. git's
+/// `prune` leaves a locked worktree's record alone.
+const OWN_LOCK: &str = "TOOL: checking that this worktree is free to remove";
+
+/// The reason in git's `locked` file, when there is one.
+fn lock_reason(admin: &Path) -> Option<String> {
+    match std::fs::read_to_string(admin.join("locked")) {
+        Ok(text) => Some(text.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Present but unreadable: treated as somebody else's.
+        Err(_) => Some(String::new()),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next write of the lock's text fail, as on a full disk.
+    static TEST_LOCK_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Write TOOL's `locked` file, never over one that is already there.
+fn write_own_lock(admin: &Path) -> std::io::Result<()> {
+    let path = admin.join("locked");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let written = std::io::Write::write_all(&mut file, OWN_LOCK.as_bytes());
+    #[cfg(test)]
+    let written = match TEST_LOCK_WRITE_FAILS.with(|f| f.replace(false)) {
+        true => Err(std::io::Error::other("no space left")),
+        false => written,
+    };
+    if written.is_err() {
+        // An empty file would read as the owner's lock from then on.
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+    written
+}
+
+/// A worktree folder left under another name by a check.
+fn renamed_away(id: &str, now: Option<&str>) -> anyhow::Error {
+    let at = now.map(|n| format!("; it is now at .harness-worktrees/{n}")).unwrap_or_default();
+    // With no folder under either name, only the owner can say it is gone.
+    let gone = match now {
+        Some(_) => String::new(),
+        None => format!(" If you deleted the folder, run `git worktree unlock {id}` in the repository, then remove it again."),
+    };
+    anyhow!("the worktree folder could not be given its name back{at}. Nothing was removed. Rename it back to .harness-worktrees/{id}, then try again.{gone}")
+}
+
+/// Before a worktree is created or removed: a folder that a check left under
+/// its other name is renamed back, and TOOL's own left-over lock goes once the
+/// folder is under its own name again.
+fn settle_check(wt_path: &Path, admin: &Path, id: &str) -> Result<()> {
+    if !admin.is_dir() {
+        return Ok(());
+    }
+    let ours = lock_reason(admin).as_deref() == Some(OWN_LOCK);
+    if std::fs::symlink_metadata(wt_path).is_err() {
+        let prefix = format!("{id}.in-use-check-");
+        let asides: Vec<PathBuf> = std::fs::read_dir(wt_path.parent().unwrap_or(wt_path))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix) && e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        // The one whose `.git` names this record; a lock of ours vouches for
+        // a single one without it.
+        let record = format!("/worktrees/{id}");
+        let mut named = None;
+        let mut own_git_folder = None;
+        for p in &asides {
+            if std::fs::symlink_metadata(p.join(".git")).is_ok_and(|m| m.is_dir()) {
+                own_git_folder = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                continue;
+            }
+            // Read as every git control file is: never through a network path.
+            let text = read_git_file(&p.join(".git")).map_err(|e| anyhow!("{e}. Nothing was removed."))?;
+            if text.is_some_and(|t| t.trim_end().ends_with(&record)) {
+                named = Some(p);
+                break;
+            }
+        }
+        if let (None, Some(name)) = (named, own_git_folder) {
+            return Err(anyhow!(
+                "The folder .harness-worktrees/{name} has a `.git` folder where a worktree has a `.git` file. Nothing was removed. If it is your worktree, move that `.git` folder somewhere else (it may hold commits) and rename the folder to .harness-worktrees/{id}; if it is not, move it out of .harness-worktrees. Then try again."
+            ));
+        }
+        let aside = named.or_else(|| asides.first().filter(|_| ours && asides.len() == 1));
+        match aside {
+            Some(aside) => {
+                if std::fs::rename(aside, wt_path).is_err() {
+                    let name = aside.file_name().map(|n| n.to_string_lossy().into_owned());
+                    return Err(renamed_away(id, name.as_deref()));
+                }
+            }
+            None if ours => return Err(renamed_away(id, None)),
+            None => return Ok(()),
+        }
+    }
+    if ours && wt_path.is_dir() && !is_link(wt_path) {
+        std::fs::remove_file(admin.join("locked")).context("could not unlock the worktree; nothing was removed")?;
+    }
+    Ok(())
+}
+
+/// Windows: `git worktree remove` drops its own record before it has removed
+/// the folder, so a program using the folder would leave it half removed. A
+/// folder that can be renamed away and straight back is not in use. While it
+/// has the other name, git's own lock keeps its record.
+fn check_not_in_use(wt_path: &Path, id: &str, admin: &Path) -> Result<()> {
+    // A name no task can have (ids hold no `.`) and that nothing has yet.
+    let (name, aside) = (0..1000)
+        .map(|n| format!("{id}.in-use-check-{n}"))
+        .map(|name| (name.clone(), wt_path.with_file_name(name)))
+        .find(|(_, p)| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        .ok_or_else(|| anyhow!("could not check that the worktree is free to remove; nothing was removed"))?;
+    write_own_lock(admin).context("could not check that the worktree is free to remove; nothing was removed")?;
+    let unlock = || {
+        let _ = std::fs::remove_file(admin.join("locked"));
+    };
+    if let Err(e) = std::fs::rename(wt_path, &aside) {
+        unlock();
+        // Windows: 5 is "access denied", 32 "used by another process".
+        let context = match e.raw_os_error() {
+            Some(5 | 32) => IN_USE,
+            _ => "could not check that the worktree is free to remove; nothing was removed",
+        };
+        return Err(anyhow::Error::new(e).context(context));
+    }
+    #[cfg(test)]
+    test_window(&aside);
+    let mut back = std::fs::rename(&aside, wt_path);
+    for _ in 0..20 {
+        if back.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        back = std::fs::rename(&aside, wt_path);
+    }
+    // A folder that keeps the other name keeps the lock too.
+    back.map_err(|_| renamed_away(id, Some(&name)))?;
+    unlock();
+    Ok(())
+}
+
+#[cfg(test)]
+type TestWindow = std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run by the in-use check of this thread while the folder has its other name.
+    static TEST_WINDOW: TestWindow = TestWindow::default();
+}
+
+#[cfg(test)]
+fn test_window(aside: &Path) {
+    TEST_WINDOW.with(|w| {
+        if let Some(run) = w.borrow_mut().as_mut() {
+            run(aside)
+        }
+    });
+}
+
+/// The null device, as git on this platform accepts it.
+const GIT_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// An absolute path that never exists and is never inside a repository.
+/// HOME, XDG_CONFIG_HOME, core.hooksPath and the gpg programs point here.
+/// Same choice as `no_such_dir` in PR #92's `sandbox/git_readonly.rs`
+/// (follow-up: share it once both are merged).
+fn git_no_such_dir() -> String {
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        format!(r"{}\System32\harnessd-no-home", root)
+    } else {
+        // Not /dev/null: that exists (as a device), so "never exists" did
+        // not hold. Creating /nonexistent needs root.
+        "/nonexistent/harnessd-no-home".into()
+    }
+}
+
+/// Git variables that inject config from the environment. The scrubbed
+/// host env never passes them (they are not on `HOST_ENV_ALLOW`); listed so
+/// the hardened env test can prove it.
+#[cfg_attr(not(test), allow(dead_code))]
+const GIT_ENV_CONFIG_INJECTION: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"];
+
+/// Environment for host-side git: no global, XDG or system config, and
+/// HOME (USERPROFILE/HOMEDRIVE/HOMEPATH on Windows) moved to a folder that
+/// never exists, because git older than 2.32 ignores GIT_CONFIG_GLOBAL and
+/// would read `$HOME/.gitconfig`.
+fn hardened_git_env() -> Vec<(String, String)> {
+    let home = git_no_such_dir();
+    let mut env: Vec<(String, String)> = vec![
+        ("GIT_CONFIG_GLOBAL".into(), GIT_NULL_DEVICE.into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_SYSTEM".into(), GIT_NULL_DEVICE.into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("XDG_CONFIG_HOME".into(), home.clone()),
+        ("HOME".into(), home.clone()),
+    ];
+    if cfg!(windows) {
+        env.push(("USERPROFILE".into(), home.clone()));
+        if let Some((drive, path)) = home.split_once(':') {
+            env.push(("HOMEDRIVE".into(), format!("{}:", drive)));
+            env.push(("HOMEPATH".into(), path.to_string()));
+        }
+    }
+    env
+}
+
+/// Every hook event git knows (`githooks`). Each gets
+/// `hook.<event>.enabled=false`: hooks defined in config ignore
+/// `core.hooksPath`. A git without that setting ignores it.
+const HOOK_EVENTS: &[&str] = &[
+    "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
+    "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge",
+    "pre-push", "pre-receive", "update", "proc-receive", "post-receive", "post-update",
+    "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate",
+    "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist",
+    "p4-pre-submit", "post-index-change",
+];
+
+/// `-c` overrides for every config key the worktree git commands here could
+/// use to start a program: fsmonitor, hooks (post-checkout and
+/// reference-transaction run on `worktree add` / `branch -d`), gpg, and
+/// submodule recursion. `diff` callers also pass `--no-ext-diff
+/// --no-textconv`.
+fn hardened_git_overrides() -> Vec<String> {
+    let none = git_no_such_dir();
+    let mut overrides = vec![
+        "core.fsmonitor=false".into(),
+        format!("core.hooksPath={}", none),
+        "safe.bareRepository=explicit".into(),
+        "submodule.recurse=false".into(),
+        "status.submoduleSummary=false".into(),
+        "log.showSignature=false".into(),
+        format!("gpg.program={}", none),
+        format!("gpg.ssh.program={}", none),
+        format!("gpg.x509.program={}", none),
+    ];
+    overrides.extend(HOOK_EVENTS.iter().map(|event| format!("hook.{}.enabled=false", event)));
+    overrides
+}
+
+/// True for paths that may be resolved on another computer or name a
+/// device: two leading separators in any mix (`\\host\share`, `//host`,
+/// `\\.\name`, `\\?\UNC\...`) or the NT prefix `\??\`. The verbatim form of a
+/// local drive or volume (`\\?\C:\...`, which `canonicalize` returns on
+/// Windows) is local. Pure string check: nothing is accessed.
+fn is_network_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    let two = b.len() >= 2 && sep(b[0]) && sep(b[1]);
+    let nt = b.len() >= 4 && sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3]);
+    if !two && !nt {
+        return false;
+    }
+    let verbatim = nt || (b.len() >= 4 && b[2] == b'?' && sep(b[3]));
+    let rest = &b[b.len().min(4)..];
+    let drive = rest.len() >= 2 && rest[0].is_ascii_alphabetic() && rest[1] == b':';
+    !(verbatim && (drive || rest.starts_with(b"Volume{")))
+}
+
+const NETWORK_PATH: &str = "a repository path is a network or device path";
+const UNREADABLE: &str = "a file in the repository's git folder could not be read";
+const NO_GITDIR: &str = "a .git file points at a folder that is missing";
+const NOT_UNICODE: &str = "a repository path is not valid Unicode";
+const LINKED_OUT: &str = "the repository's git data is linked to a folder outside it";
+const IN_USE: &str = "could not remove the worktree: a program is still using it, or TOOL may not change the folder. If a command is running there, try again when it has ended.";
+const OUTSIDE: &str = "the repository's git data points outside the repository";
+const BORROWED: &str = "the repository borrows git objects from outside itself (objects/info/alternates). In a terminal, make a separate copy with `git clone --no-local <this folder> <new folder>` and open that in TOOL. It has what is committed on your branches and tags (branches not checked out appear as origin/<name>). Not copied: stashes, uncommitted and ignored files, and local git settings, so keep this folder. In the copy, `origin` is this folder";
+
+/// `p` made absolute, with every link on the way checked *before* it is
+/// followed, so that a network or device path is refused without being
+/// accessed. Parts that do not exist are kept as written. A path that is not
+/// valid Unicode is refused: it could not be handled as written.
+fn local_path(p: &Path) -> std::result::Result<PathBuf, String> {
+    let checked = |p: &Path| match p.to_str() {
+        None => Err(NOT_UNICODE.to_string()),
+        Some(text) if is_network_path(text) => Err(NETWORK_PATH.to_string()),
+        Some(_) => Ok(()),
+    };
+    checked(p)?;
+    let mut todo = std::path::absolute(p).map_err(|_| UNREADABLE.to_string())?;
+    checked(&todo)?;
+    // One round per link followed.
+    for _ in 0..32 {
+        let parts: Vec<std::path::Component> = todo.components().collect();
+        let mut done = PathBuf::new();
+        let mut link = None;
+        for (i, part) in parts.iter().enumerate() {
+            match part {
+                std::path::Component::ParentDir => {
+                    done.pop();
+                }
+                std::path::Component::Normal(name) => {
+                    done.push(name);
+                    if is_link(&done) {
+                        let target = std::fs::read_link(&done).map_err(|_| UNREADABLE.to_string())?;
+                        checked(&target)?;
+                        done.pop();
+                        let mut next = done.join(target);
+                        next.extend(&parts[i + 1..]);
+                        link = Some(next);
+                        break;
+                    }
+                }
+                other => done.push(other.as_os_str()),
+            }
+        }
+        match link {
+            Some(next) => todo = next,
+            None => return Ok(done),
+        }
+    }
+    Err("a repository path has too many links".into())
+}
+
+/// A canonical path without the Windows `\\?\` prefix; `None` for the form
+/// canonicalize gives a mapped network drive (`\\?\UNC\...`), where the drive
+/// letter is kept instead.
+fn plain_form(canonical: &str) -> Option<PathBuf> {
+    if is_network_path(canonical) {
+        return None;
+    }
+    Some(PathBuf::from(match canonical.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => canonical,
+    }))
+}
+
+/// `local_path`, then the canonical form (see `plain_form`).
+fn local_canonical(p: &Path) -> std::result::Result<PathBuf, String> {
+    let local = local_path(p)?;
+    let c = std::fs::canonicalize(&local).map_err(|_| "a repository path is missing".to_string())?;
+    Ok(plain_form(c.to_str().ok_or(NOT_UNICODE)?).unwrap_or(local))
+}
+
+/// A small git control file, or `None` when it does not exist.
+fn read_git_file(p: &Path) -> std::result::Result<Option<String>, String> {
+    let p = local_path(p)?;
+    match std::fs::metadata(&p) {
+        // `NotADirectory`: a plain file where a folder was looked for.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Ok(m) if m.is_file() && m.len() <= 64 * 1024 => {
+            std::fs::read_to_string(&p).map(Some).map_err(|_| UNREADABLE.to_string())
+        }
+        _ => Err(UNREADABLE.into()),
+    }
+}
+
+/// The path in a `.git` file, read as git reads it: after `gitdir: `, with only
+/// line ends removed from the end.
+fn gitfile_target(text: &str) -> Option<&str> {
+    text.strip_prefix("gitdir: ").map(|t| t.trim_end_matches(['\r', '\n'])).filter(|t| !t.is_empty() && !t.contains('\0'))
+}
+
+/// Whether this `.git` folder is where the search for the repository ends: any
+/// folder with a `HEAD` entry, whatever it holds. git is kept from searching
+/// further up (see `ceiling`).
+fn has_head(dir: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(dir.join("HEAD")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What separates the folders in `GIT_CEILING_DIRECTORIES`, which has no way
+/// to quote it.
+const LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
+/// The folder git may not search: the one holding `top`, so that the
+/// repository git uses is the one checked here. `None` at a drive or file
+/// system root, and when the path cannot be written in the list.
+fn ceiling(top: &Path) -> Option<&Path> {
+    top.parent().filter(|p| !p.to_string_lossy().contains(LIST_SEPARATOR))
+}
+
+/// The work tree and git dir git will use for `at`; `None` when there is no
+/// repository here (git then reports that itself).
+fn discover(at: &GitAt) -> std::result::Result<Option<(PathBuf, PathBuf)>, String> {
+    let dir = local_path(&at.dir)?;
+    if let Some(git_dir) = &at.git_dir {
+        return Ok(Some((dir, local_path(git_dir)?)));
+    }
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let dir = local_canonical(&dir)?;
+    for top in dir.ancestors() {
+        let dotgit = top.join(".git");
+        let found = local_path(&dotgit)?;
+        match std::fs::metadata(&found) {
+            Ok(m) if m.is_file() => {
+                let text = read_git_file(&found)?.unwrap_or_default();
+                let target = gitfile_target(&text).ok_or_else(|| "a .git file has an unknown format".to_string())?;
+                if is_network_path(target) {
+                    return Err(NETWORK_PATH.into());
+                }
+                let git_dir = local_path(&top.join(target))?;
+                if !git_dir.is_dir() {
+                    return Err(NO_GITDIR.into());
+                }
+                return Ok(Some((top.to_path_buf(), git_dir)));
+            }
+            Ok(m) if m.is_dir() && has_head(&found) => return Ok(Some((top.to_path_buf(), found))),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// The folder git stores objects and refs in: `git_dir` itself, or for a
+/// linked worktree the repository that `git_dir` is under (`worktrees/<id>`).
+fn common_dir(git_dir: &Path) -> std::result::Result<PathBuf, String> {
+    let own = local_canonical(git_dir)?;
+    let Some(text) = read_git_file(&own.join("commondir"))? else {
+        return Ok(own);
+    };
+    let target = text.trim_end_matches(['\n', '\r']);
+    if is_network_path(target) {
+        return Err(NETWORK_PATH.into());
+    }
+    let common = local_canonical(&own.join(target))?;
+    let registered = own.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees")).and_then(Path::parent);
+    if common == own || registered == Some(common.as_path()) {
+        Ok(common)
+    } else {
+        Err(OUTSIDE.into())
+    }
+}
+
+/// Every `objects/info/alternates` entry, followed as git follows them, must
+/// stay inside the repository's own folders.
+fn check_alternates(objects: &Path, own: &[&Path], depth: usize) -> std::result::Result<(), String> {
+    let Some(text) = read_git_file(&objects.join("info").join("alternates"))? else {
+        return Ok(());
+    };
+    // One entry per line feed, as git splits them.
+    for line in text.split('\n').filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        // git also accepts C-style quoting, which is not decoded here. A `..`
+        // after a named part could mean another folder to git than here.
+        let steps_back = Path::new(line)
+            .components()
+            .skip_while(|c| !matches!(c, std::path::Component::Normal(_)))
+            .any(|c| c == std::path::Component::ParentDir);
+        if depth >= 5 || line.starts_with('"') || steps_back {
+            return Err(BORROWED.into());
+        }
+        if is_network_path(line) {
+            return Err(NETWORK_PATH.into());
+        }
+        let target = local_canonical(&objects.join(line)).map_err(|e| if e == NETWORK_PATH { e } else { BORROWED.into() })?;
+        if !own.iter().any(|o| target.starts_with(o)) {
+            return Err(BORROWED.into());
+        }
+        check_alternates(&target, own, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// A file system that has no id for a folder answers with zero (on Unix, and on
+/// Windows where it also means "not supported") or with all ones, in 64 or 128
+/// bits. None of these says which folder it is.
+fn usable_id(volume: u64, id: u128) -> Option<(u64, u128)> {
+    (id != 0 && id != u128::from(u64::MAX) && id != u128::MAX).then_some((volume, id))
+}
+
+/// Which folder a path leads to: its volume and file id, not its text.
+/// `None` when the file system does not tell.
+#[cfg(windows)]
+fn folder_id(path: &Path) -> Option<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+    extern "system" {
+        fn GetFileInformationByHandleEx(h: *mut std::ffi::c_void, class: i32, info: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
+    let mut info = FileIdInfo::default();
+    let size = std::mem::size_of::<FileIdInfo>() as u32;
+    // SAFETY: the handle is open and `info` has the size that is passed.
+    if unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FILE_ID_INFO_CLASS, (&mut info as *mut FileIdInfo).cast(), size) } == 0 {
+        return None;
+    }
+    usable_id(info.volume, u128::from_le_bytes(info.id))
+}
+
+#[cfg(unix)]
+fn folder_id(path: &Path) -> Option<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    usable_id(m.dev(), m.ino() as u128)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EntryKind {
+    /// Junctions count as links.
+    Link,
+    Folder,
+    Other,
+}
+
+type Listing = std::rc::Rc<Vec<(std::ffi::OsString, EntryKind)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Every folder the checks on this thread have read.
+    static FOLDERS_READ: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The folders one command's checks have read. Each is read once; nothing is
+/// kept for the next command.
+#[derive(Default)]
+struct Folders {
+    by_path: std::collections::HashMap<PathBuf, Listing>,
+    /// The listing of each folder id, and the folder it was read from.
+    by_id: std::collections::HashMap<(u64, u128), (PathBuf, Listing)>,
+    /// Folders that links lead to, already looked through for the repository
+    /// being checked.
+    looked_through: std::collections::HashSet<PathBuf>,
+}
+
+impl Folders {
+    /// The entries of `dir`; a folder that is not there has none.
+    fn list(&mut self, dir: &Path) -> std::result::Result<Listing, String> {
+        if let Some(listing) = self.by_path.get(dir) {
+            return Ok(listing.clone());
+        }
+        let id = folder_id(dir);
+        if let Some((read, listing)) = id.and_then(|id| self.by_id.get(&id)) {
+            // Some mapped drives and FUSE file systems may repeat an id, so
+            // the two paths must also lead to the same place.
+            if local_canonical(read).is_ok_and(|read| local_canonical(dir) == Ok(read)) {
+                let listing = listing.clone();
+                self.by_path.insert(dir.to_path_buf(), listing.clone());
+                return Ok(listing);
+            }
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Listing::default()),
+            Err(_) => return Err(UNREADABLE.into()),
+        };
+        #[cfg(test)]
+        FOLDERS_READ.with(|read| read.borrow_mut().push(dir.to_path_buf()));
+        let mut listing = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|_| UNREADABLE.to_string())?;
+            let kind = entry.file_type().map_err(|_| UNREADABLE.to_string())?;
+            let kind = if kind.is_symlink() {
+                EntryKind::Link
+            } else if kind.is_dir() {
+                EntryKind::Folder
+            } else {
+                EntryKind::Other
+            };
+            listing.push((entry.file_name(), kind));
+        }
+        let listing = Listing::new(listing);
+        self.by_path.insert(dir.to_path_buf(), listing.clone());
+        if let Some(id) = id {
+            self.by_id.entry(id).or_insert_with(|| (dir.to_path_buf(), listing.clone()));
+        }
+        Ok(listing)
+    }
+}
+
+const TOO_DEEP: &str = "the repository's git folder is nested too deep";
+
+/// A link directly in `dir` must lead into one of the repository's own git
+/// folders `own`, and a folder it leads to is looked through for the same.
+/// With `git_folder`, `hooks` is left alone: no hook is run. `depth` counts
+/// the folders and links gone through.
+fn check_links(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: bool, depth: usize) -> std::result::Result<(), String> {
+    for (name, kind) in folders.list(dir)?.iter() {
+        if (git_folder && name == "hooks") || *kind != EntryKind::Link {
+            continue;
+        }
+        let target = local_path(&dir.join(name))?;
+        // A target that does not exist is judged by its path.
+        let target = local_canonical(&target).unwrap_or(target);
+        if !own.iter().any(|o| target.starts_with(o)) {
+            return Err(LINKED_OUT.into());
+        }
+        // Each once, so links that lead in a circle end.
+        if target.is_dir() && folders.looked_through.insert(target.clone()) {
+            let git_folder = own.contains(&target.as_path());
+            check_links_below(folders, &target, own, git_folder, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// `check_links` for `dir` and every folder under it.
+fn check_links_below(folders: &mut Folders, dir: &Path, own: &[&Path], git_folder: bool, depth: usize) -> std::result::Result<(), String> {
+    if depth > 32 {
+        return Err(TOO_DEEP.into());
+    }
+    check_links(folders, dir, own, git_folder, depth)?;
+    for (name, kind) in folders.list(dir)?.iter() {
+        // Real folders only; links were judged above.
+        if *kind == EntryKind::Folder && !(git_folder && name == "hooks") {
+            check_links_below(folders, &dir.join(name), own, false, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+/// What `check_repository` settled, then fixed for every git command.
+struct Checked {
+    top: PathBuf,
+    /// The folder of objects, refs and settings that was checked; `None` when
+    /// the git folder is missing or broken.
+    common: Option<PathBuf>,
+}
+
+/// Checks made before git is started in a repository.
+fn check_repository(at: &GitAt, folders: &mut Folders) -> std::result::Result<Option<Checked>, String> {
+    let Some((top, git_dir)) = discover(at)? else {
+        return Ok(None);
+    };
+    // git cannot be kept out of the folders above: refuse if there is a
+    // repository it could find there.
+    if at.git_dir.is_none() && ceiling(&top).is_none() && top.ancestors().skip(1).any(|a| std::fs::symlink_metadata(a.join(".git")).is_ok()) {
+        return Err(format!("a folder name on the repository's path contains `{}`, so git cannot be kept out of the repository above it", LIST_SEPARATOR));
+    }
+    // A git dir that is missing or broken is for git to report.
+    if !local_path(&git_dir)?.is_dir() {
+        return Ok(Some(Checked { top, common: None }));
+    }
+    let common = common_dir(&git_dir)?;
+    // Links inside the git folders that git would follow.
+    let own_git = local_canonical(&git_dir)?;
+    let own: [&Path; 2] = [&own_git, &common];
+    // What may be linked to differs between repositories.
+    folders.looked_through.clear();
+    for dir in [own_git.clone(), common.clone()] {
+        check_links(folders, &dir, &own, true, 0)?;
+    }
+    // And one level further down, where git also reads.
+    for name in ["objects", "objects/pack", "objects/info", "info"] {
+        check_links(folders, &common.join(name), &own, false, 0)?;
+    }
+    for dir in [&own_git, &common] {
+        check_links_below(folders, &dir.join("refs"), &own, false, 0)?;
+        check_links(folders, &dir.join("logs"), &own, false, 0)?;
+        check_links_below(folders, &dir.join("logs/refs"), &own, false, 0)?;
+    }
+    // git looks at every registered worktree (`worktree list`, `prune`).
+    let registered = local_path(&common.join("worktrees"))?;
+    for (name, _) in folders.list(&registered)?.iter() {
+        let record = registered.join(name);
+        if let Some(text) = read_git_file(&record.join("gitdir"))? {
+            let target = text.trim_end_matches(['\n', '\r']);
+            if is_network_path(target) {
+                return Err(NETWORK_PATH.into());
+            }
+            local_path(&record.join(target))?;
+        }
+    }
+    let objects = local_path(&common.join("objects"))?;
+    let canon_top = local_canonical(&top)?;
+    check_alternates(&objects, &[&common, &canon_top], 0)?;
+    Ok(Some(Checked { top, common: Some(common) }))
+}
+
+/// One scope's `git config --null --get-all safe.directory` output added to
+/// `list`, as git reads it: an empty entry clears what came before.
+fn add_safe_entries(list: &mut Vec<String>, output: &str) {
+    for entry in output.split_terminator('\0') {
+        if entry.is_empty() {
+            list.clear();
+        } else {
+            list.push(entry.to_string());
+        }
+    }
+}
+
+/// A path the way git writes it: no `\\?\` prefix, and `/` on Windows.
+fn git_form(p: &str) -> String {
+    let p = match (p.strip_prefix(r"\\?\UNC\"), p.strip_prefix(r"\\?\")) {
+        (Some(share), _) => format!(r"\\{}", share),
+        (None, Some(rest)) => rest.to_string(),
+        _ => p.to_string(),
+    };
+    if cfg!(windows) { p.replace('\\', "/") } else { p }
+}
+
+/// The one `safe.directory` value to pass for a command in `top`: `top`
+/// itself, when an entry of the user's own config covers it (the folder, a
+/// `parent/*` entry, or `*`). Entries are never passed on as written.
+fn safe_directory_for(entries: &[String], top: &Path) -> Option<String> {
+    // Windows compares these without regard to letter case, as git does there.
+    let norm = |p: &str| {
+        let p = git_form(p);
+        let p = if cfg!(windows) { p.to_lowercase() } else { p };
+        p.trim_end_matches('/').to_string()
+    };
+    let canonical = |p: &Path| local_path(p).ok().and_then(|p| std::fs::canonicalize(p).ok()).map(|c| c.to_string_lossy().into_owned());
+    // An entry as written and, when it is a local folder, as it resolves.
+    let forms = |e: &str| {
+        let mut forms = vec![norm(e)];
+        if !is_network_path(e) && Path::new(e).is_absolute() {
+            forms.extend(canonical(Path::new(e)).map(|c| norm(&c)));
+        }
+        forms
+    };
+    let value = git_form(&canonical(top)?);
+    let folders = [norm(&value), norm(&top.to_string_lossy())];
+    let covered = entries.iter().any(|e| {
+        if e == "*" {
+            return true;
+        }
+        match e.strip_suffix("/*") {
+            Some(parent) => forms(parent).iter().any(|p| folders.iter().any(|f| f.starts_with(&format!("{}/", p)))),
+            None => forms(e).iter().any(|p| folders.contains(p)),
+        }
+    });
+    covered.then_some(value)
+}
+
+/// What is fixed for every git process started in a repository, the config
+/// reads as well as the command: location, work tree, common folder and
+/// `safe.directory`.
+fn place_git(cmd: &mut Command, at: &GitAt, checked: Option<&Checked>, safe: &[String]) {
+    at.push_location(cmd);
+    let Some(Checked { top, common }) = checked else { return };
+    if let Some(common) = common {
+        // git then does not work it out again from what is on disk.
+        cmd.env("GIT_COMMON_DIR", common);
+    }
+    if at.git_dir.is_none() {
+        // Wins over `core.worktree` in the repository's config.
+        cmd.env("GIT_WORK_TREE", top);
+        if let Some(parent) = ceiling(top) {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+    }
+    if let Some(value) = safe_directory_for(safe, top) {
+        cmd.arg("-c").arg(format!("safe.directory={}", value));
+    }
+}
+
+/// Read-only `git config` (reading config never starts a program).
+/// `Ok(None)` when no key matched; `Err` on any other failure.
+fn git_config_read(dir: Option<(&GitAt, Option<&Checked>, &[String])>, scope: &[&str], args: &[&str], env: &[(String, String)]) -> std::result::Result<Option<Vec<u8>>, String> {
+    let mut cmd = crate::sandbox::scrubbed_host_command("git");
+    cmd.envs(env.iter().cloned()).arg("--no-pager");
+    match dir {
+        Some((at, checked, safe)) => place_git(&mut cmd, at, checked, safe),
+        None => {
+            cmd.current_dir(std::env::temp_dir());
+        }
+    }
+    let out = cmd.arg("config").args(scope).args(args).output().map_err(|e| format!("git could not be started: {}", e))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(out.stdout)),
+        Some(1) => Ok(None),
+        _ => Err(format!("git config could not be read: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
+}
+
+/// Settings carried over from the user's own global/system git config,
+/// which the hardened commands otherwise ignore: line-ending handling and
+/// `safe.directory` (see `safe_directory_for`). Plus the names of global filter drivers (Git LFS,
+/// git-crypt, ...), which are NOT applied and are reported to the user.
+struct GlobalCarryover {
+    overrides: Vec<String>,
+    safe_directories: Vec<String>,
+    filter_names: Vec<String>,
+}
+
+/// A read of the user's own global or system config; `None` carries nothing.
+fn global_read(scope: &str, args: &[&str]) -> Option<String> {
+    String::from_utf8(git_config_read(None, &[scope], args, &[]).ok()??).ok()
+}
+
+fn global_carryover() -> &'static GlobalCarryover {
+    static CARRY: std::sync::OnceLock<GlobalCarryover> = std::sync::OnceLock::new();
+    CARRY.get_or_init(|| {
+        let mut overrides = Vec::new();
+        let mut filter_names = Vec::new();
+        for (key, allowed) in [("core.autocrlf", &["true", "false", "input"][..]), ("core.eol", &["lf", "crlf", "native"][..])] {
+            // Global overrides system, as in git.
+            for scope in ["--global", "--system"] {
+                if let Some(v) = global_read(scope, &["--get", key]) {
+                    let v = v.trim().to_ascii_lowercase();
+                    if allowed.contains(&v.as_str()) {
+                        overrides.push(format!("{}={}", key, v));
+                    }
+                    break;
+                }
+            }
+        }
+        let mut safe_directories: Vec<String> = Vec::new();
+        // System first, as git reads them.
+        for scope in ["--system", "--global"] {
+            if let Some(v) = global_read(scope, &["--null", "--path", "--get-all", "safe.directory"]) {
+                add_safe_entries(&mut safe_directories, &v);
+            }
+            if let Some(v) = global_read(scope, &["--null", "--name-only", "--get-regexp", r"^filter\."]) {
+                filter_names.extend(v.split('\0').filter_map(filter_name_of));
+            }
+        }
+        filter_names.sort();
+        filter_names.dedup();
+        GlobalCarryover { overrides, safe_directories, filter_names }
+    })
+}
+
+/// `filter.<name>.<key>` -> `<name>`. The empty name (`[filter ""]`,
+/// key `filter..clean`) is a real driver, selected by `filter=` in
+/// .gitattributes, so it is returned too. Only `filter.<key>` (no name at
+/// all) is not a driver.
+fn filter_name_of(key: &str) -> Option<String> {
+    let key = key.trim_matches(['\n', '\r']);
+    let (name, _) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+    Some(name.to_string())
+}
+
+/// Program-starting config git would read in `dir` (with that worktree's
+/// conditional includes and `config.worktree`): the filter driver names to
+/// empty, or `Err` (refuse) for anything that cannot be neutralised:
+/// config-based hooks (`hook.<name>.command`, which ignore core.hooksPath),
+/// unreadable config, or non-UTF-8 names.
+#[cfg(test)]
+fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
+    repo_filter_drivers_at(&GitAt::repo(dir))
+}
+
+#[cfg(test)]
+fn repo_filter_drivers_at(at: &GitAt) -> std::result::Result<Vec<String>, String> {
+    let checked = check_repository(at, &mut Folders::default())?;
+    read_filter_drivers(at, checked.as_ref(), &global_carryover().safe_directories, &hardened_git_env())
+}
+
+fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], env: &[(String, String)]) -> std::result::Result<Vec<String>, String> {
+    // Every key, each with its scope: a key from the repository itself shows
+    // that git really read its config. Without that, "no filters" would not
+    // mean anything.
+    let args = ["--null", "--show-scope", "--name-only", "--get-regexp", "."];
+    let out = git_config_read(Some((at, checked, safe)), &[], &args, env)?.unwrap_or_default();
+    let text = String::from_utf8_lossy(&out);
+    let fields: Vec<&str> = text.split_terminator('\0').collect();
+    let (mut names, mut keys, mut read) = (Vec::new(), Vec::new(), false);
+    for pair in fields.chunks_exact(2) {
+        let key = pair[1].trim_matches(['\n', '\r']);
+        read |= matches!(pair[0], "local" | "worktree");
+        if key.starts_with("filter.") || key.starts_with("hook.") {
+            // Such a name could not be overridden reliably.
+            if key.contains(char::REPLACEMENT_CHARACTER) {
+                return Err("the repository's git config has names that are not valid UTF-8".into());
+            }
+            keys.push(key);
+        }
+    }
+    if !read && !has_no_settings(at)? {
+        return Err("git did not read this repository's config. If another user owns the folder, add it to safe.directory in your git settings, then restart TOOL".into());
+    }
+    for key in keys {
+        if key.starts_with("hook.") {
+            return Err(format!(
+                "the repository's git config defines a hook ({}) that git would run, which this gateway cannot switch off; remove it from the repository's .git/config so that TOOL can run git there",
+                key
+            ));
+        }
+        if let Some(n) = filter_name_of(key) {
+            names.push(n);
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Whether there is nothing git could have read: no repository here, or a
+/// config file that is missing or holds only comments and section headers.
+fn has_no_settings(at: &GitAt) -> std::result::Result<bool, String> {
+    let Some((_, git_dir)) = discover(at)? else {
+        return Ok(true);
+    };
+    if !local_path(&git_dir)?.is_dir() {
+        return Ok(true);
+    }
+    let text = read_git_file(&common_dir(&git_dir)?.join("config"))?.unwrap_or_default();
+    Ok(text.trim_start_matches('\u{feff}').lines().map(str::trim).all(|l| {
+        let header = l.starts_with('[') && l.find(']') == Some(l.len() - 1);
+        l.is_empty() || l.starts_with('#') || l.starts_with(';') || header
+    }))
+}
+
+/// Plain-language note for results produced with filters switched off.
+fn filter_notice(repo_filters: &[String]) -> Option<String> {
+    let mut all: Vec<String> = repo_filters.to_vec();
+    all.extend(global_carryover().filter_names.iter().cloned());
+    all.sort();
+    all.dedup();
+    (!all.is_empty()).then(|| {
+        format!(
+            "Git filters ({}) were not applied, for safety: files they handle (for example Git LFS or git-crypt files) appear in their stored form, not their working form.",
+            all.iter().map(|n| if n.is_empty() { "\"\"" } else { n.as_str() }).collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+/// Host-side git (`git -C <run_dir> ...`) with the repository's ability to
+/// start programs switched off: hardened env (no global/system config, no
+/// lazy fetch, no transport protocols), the `-c` overrides above, and every
+/// clean/smudge/process filter driver visible from any of `ctx_dirs`
+/// emptied (git treats an empty filter command as no filter). `ctx_dirs`
+/// must include every worktree whose config git will read (conditional
+/// includes and `config.worktree` differ per worktree).
+fn hardened_git_ctx(run: &GitAt, ctx: &[&GitAt]) -> Result<(Command, Vec<String>)> {
+    hardened_git_with(run, ctx, &global_carryover().safe_directories, &[])
+}
+
+/// `hardened_git_ctx` with the user's `safe.directory` entries and extra
+/// environment given by the caller (tests).
+fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[(String, String)]) -> Result<(Command, Vec<String>)> {
+    let not_run = |e: String| anyhow!("Not run: {}.", e);
+    let mut read_env = hardened_git_env();
+    read_env.extend_from_slice(extra_env);
+    let mut filters = Vec::new();
+    let mut of_run = None;
+    let mut folders = Folders::default();
+    for d in ctx {
+        let checked = check_repository(d, &mut folders).map_err(not_run)?;
+        filters.extend(read_filter_drivers(d, checked.as_ref(), safe, &read_env).map_err(not_run)?);
+        if std::ptr::eq(*d, run) {
+            of_run = Some(checked);
+        }
+    }
+    let checked = match of_run {
+        Some(checked) => checked,
+        None => check_repository(run, &mut folders).map_err(not_run)?,
+    };
+    filters.sort();
+    filters.dedup();
+    let mut cmd = crate::sandbox::scrubbed_host_command("git");
+    cmd.envs(hardened_git_env())
+        // No on-demand fetch of missing objects (partial clones) and no
+        // transport at all, so a promisor remote such as `ext::` cannot run.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .envs(extra_env.iter().cloned())
+        .arg("--no-pager");
+    place_git(&mut cmd, run, checked.as_ref(), safe);
+    for kv in hardened_git_overrides().into_iter().chain(global_carryover().overrides.iter().cloned()) {
+        cmd.arg("-c").arg(kv);
+    }
+    // `-c` splits at the first '=', so names containing one go through
+    // GIT_CONFIG_COUNT (git 2.31+) instead.
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
+    for name in &filters {
+        for (key, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
+            if name.contains('=') {
+                env_overrides.push((format!("filter.{}.{}", name, key), value.to_string()));
+            } else {
+                cmd.arg("-c").arg(format!("filter.{}.{}={}", name, key, value));
+            }
+        }
+    }
+    if !env_overrides.is_empty() {
+        cmd.env("GIT_CONFIG_COUNT", env_overrides.len().to_string());
+        for (i, (k, v)) in env_overrides.into_iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{}", i), k).env(format!("GIT_CONFIG_VALUE_{}", i), v);
+        }
+    }
+    Ok((cmd, filters))
+}
+
+/// `hardened_git_ctx` for a command whose config context is `dir` itself.
+/// Also used by the egress handoff file list (#37).
+pub(crate) fn hardened_git(at: &GitAt) -> Result<Command> {
+    hardened_git_ctx(at, &[at]).map(|(c, _)| c)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once before `create_worktree` waits for the repository lock.
+    static BEFORE_REPO_LOCK: BeforeBranchDelete = BeforeBranchDelete::default();
+}
+
 /// Create an isolated git worktree on branch `harness/<task_id>` (T3 Code & Orca pattern).
 pub fn create_worktree(
     repo_path: &Path,
@@ -55,9 +1198,27 @@ pub fn create_worktree(
 ) -> Result<WorktreeInfo> {
     let safe_id = sanitize_task_id(task_id)?;
     let root = worktrees_root(repo_path);
+    refuse_network(&root)?;
+    let lock = repo_lock(repo_path);
+    #[cfg(test)]
+    if let Some(run) = BEFORE_REPO_LOCK.with(|w| w.borrow_mut().take()) {
+        run()
+    }
+    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // Checked once the lock is held, and before anything is created, so a
+    // refusal leaves no folder.
+    let repo_at = GitAt::repo(repo_path);
+    let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
+    if discover(&repo_at).map_err(|e| anyhow!("Not run: {e}."))?.is_none() {
+        return Err(anyhow!("This folder is not a git repository, so no worktree was made. Run `git init` in it first."));
+    }
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
     let wt_path = root.join(&safe_id);
+    settle_check(&wt_path, &repo_path.join(".git").join("worktrees").join(&safe_id), &safe_id)?;
     if wt_path.exists() {
+        if !repo_path.join(".git").join("worktrees").join(&safe_id).is_dir() && repo_path.join(".git").is_dir() {
+            return Err(no_git_data(&safe_id));
+        }
         return Err(anyhow!(
             "Worktree '{}' already exists at {}",
             safe_id,
@@ -67,39 +1228,154 @@ pub fn create_worktree(
 
     let branch = format!("harness/{}", safe_id);
     let base = base_ref.unwrap_or("HEAD");
+    let left = branch_commit(&repo_at, &branch).map_err(|e| anyhow!("{}. Nothing was created.", e.to_string().trim_end_matches('.')))?;
+    if left.is_some() {
+        return Err(anyhow!(
+            "The branch {branch} of an earlier worktree is still there. Keep any work on it that you need, then run `git branch -D {branch}` in the repository, or use another name. Nothing was created."
+        ));
+    }
 
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
-        .args(["worktree", "add", "-b", &branch])
+    // Two steps, so the checkout's filters are found with the new
+    // worktree's own config (includeIf onbranch/gitdir, config.worktree):
+    // 1) add without checkout, 2) check out inside the new worktree.
+    let out = add
+        .args(["worktree", "add", "--no-checkout", "-b", &branch])
         .arg(&wt_path)
         .arg(base)
         .output()
         .context("failed to execute git worktree add")?;
-
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("git worktree add failed: {}", stderr.trim()));
     }
+    let checkout = worktree_git_at(repo_path, &wt_path).and_then(|wt_at| hardened_git_ctx(&wt_at, &[&repo_at, &wt_at])).and_then(|(mut c, filters)| {
+        let o = c.args(["reset", "--hard", "--quiet", "HEAD"]).output().context("failed to execute git reset")?;
+        if o.status.success() {
+            Ok(filters)
+        } else {
+            Err(anyhow!("checking out the new worktree failed: {}", String::from_utf8_lossy(&o.stderr).trim()))
+        }
+    });
+    let filters = match checkout {
+        Ok(f) => f,
+        Err(e) => {
+            // Undo the half-made worktree; nothing was checked out.
+            if let Ok((mut rm, _)) = hardened_git_ctx(&repo_at, &[&repo_at]) {
+                let _ = rm.args(["worktree", "remove", "--force"]).arg(&wt_path).output();
+            }
+            return Err(match delete_branch(&repo_at, &branch, true) {
+                Some(kept) => anyhow::Error::msg(FailedCreate { why: format!("{:#}", e), kept }),
+                None => e,
+            });
+        }
+    };
 
-    let head = git_rev_parse_head(&wt_path).unwrap_or_default();
+    let head = worktree_git_at(repo_path, &wt_path).ok().and_then(|a| git_rev_parse_head(&a)).unwrap_or_default();
     Ok(WorktreeInfo {
         task_id: safe_id,
         path: wt_path.to_string_lossy().to_string(),
         branch,
         head,
-        dirty_files: 0,
+        dirty_files: Some(0),
         is_main: false,
+        notice: filter_notice(&filters),
     })
 }
 
-fn git_rev_parse_head(dir: &Path) -> Option<String> {
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()?;
+/// The git state an approval is bound to (#27, approval hash v3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadState {
+    /// The workspace has no `.git` of its own. Parent folders are not
+    /// searched: a repository above the workspace is not the workspace's.
+    NotARepo,
+    /// A repository whose current branch has no commit yet (the ref name).
+    Unborn(String),
+    /// Full object id of the commit HEAD points at.
+    Commit(String),
+}
+
+impl HeadState {
+    /// What goes into the approval hash. Distinct prefixes, so the three
+    /// cases can never collide.
+    pub fn hash_marker(&self) -> String {
+        match self {
+            HeadState::NotARepo => "no-git".into(),
+            HeadState::Unborn(r) => format!("git-unborn:{}", r),
+            HeadState::Commit(sha) => format!("git:{}", sha),
+        }
+    }
+    /// What approval summaries show: the short commit, or a plain marker.
+    pub fn display(&self) -> Option<String> {
+        match self {
+            HeadState::NotARepo => None,
+            HeadState::Unborn(_) => Some("HEAD (no commits yet)".into()),
+            HeadState::Commit(sha) => Some(format!("HEAD {}", &sha[..12.min(sha.len())])),
+        }
+    }
+}
+
+/// Read the workspace's HEAD with the same hardened host git the worktree
+/// code uses (no hooks, filters, fsmonitor, global config or transports).
+/// `Err` (the caller refuses to run) when the workspace is a repository but
+/// HEAD cannot be read, or its `.git` is a link or a `.git` file this
+/// gateway did not make.
+pub fn workspace_head(ws: &Path) -> std::result::Result<HeadState, String> {
+    local_path(ws)?;
+    let dotgit = ws.join(".git");
+    let meta = match std::fs::symlink_metadata(&dotgit) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HeadState::NotARepo),
+        Err(e) => return Err(format!("the workspace's .git could not be checked ({})", e)),
+        Ok(m) => m,
+    };
+    let at = if meta.file_type().is_symlink() {
+        return Err("the workspace's .git is a link".into());
+    } else if meta.is_dir() {
+        // Explicit git dir: a broken `.git` must fail here, not make git
+        // search the parent folders and read some other repository's HEAD.
+        GitAt { dir: ws.to_path_buf(), git_dir: Some(dotgit.clone()) }
+    } else if meta.is_file() {
+        // Only agent worktrees made here (`<repo>/.harness-worktrees/<id>`),
+        // read through their trusted git dir.
+        let repo = ws
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == ".harness-worktrees"))
+            .and_then(|p| p.parent())
+            .ok_or_else(|| "the workspace's .git is a file this gateway did not make".to_string())?;
+        worktree_git_at(repo, ws).map_err(|e| e.to_string())?
+    } else {
+        return Err("the workspace's .git is neither a folder nor a file".into());
+    };
+    let run = |args: &[&str]| -> std::result::Result<std::process::Output, String> {
+        hardened_git(&at)
+            .map_err(|e| e.to_string())?
+            .args(args)
+            .output()
+            .map_err(|e| format!("git could not be started ({})", e))
+    };
+    let o = run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    if o.status.success() {
+        let sha = String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase();
+        if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(HeadState::Commit(sha));
+        }
+        return Err("git returned something that is not a commit id for HEAD".into());
+    }
+    // Unborn: HEAD names a branch that does not exist yet.
+    let s = run(&["symbolic-ref", "--quiet", "HEAD"])?;
+    if s.status.success() {
+        let refname = String::from_utf8_lossy(&s.stdout).trim().to_string();
+        if refname.starts_with("refs/heads/") && !refname.chars().any(|c| c.is_control()) {
+            let exists = run(&["show-ref", "--verify", "--quiet", &refname])?;
+            if exists.status.code() == Some(1) {
+                return Ok(HeadState::Unborn(refname));
+            }
+        }
+    }
+    Err("it is a git repository but its HEAD could not be read".into())
+}
+
+fn git_rev_parse_head(at: &GitAt) -> Option<String> {
+    let out = hardened_git(at).ok()?.args(["rev-parse", "--short", "HEAD"]).output().ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -107,26 +1383,21 @@ fn git_rev_parse_head(dir: &Path) -> Option<String> {
     }
 }
 
-fn git_dirty_count(dir: &Path) -> usize {
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["status", "--porcelain"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count(),
-        _ => 0,
+/// Changed-file count and the filter notice, or `Err` with the reason the
+/// worktree was not inspected.
+fn git_dirty_count(at: &GitAt) -> std::result::Result<(usize, Option<String>), String> {
+    let (mut cmd, filters) = hardened_git_ctx(at, &[at]).map_err(|e| e.to_string())?;
+    let o = cmd.args(["status", "--porcelain", "--ignore-submodules=all"]).output().map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
     }
+    let n = String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count();
+    Ok((n, filter_notice(&filters)))
 }
 
 /// List all active git worktrees for `repo_path`.
 pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
-    let out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
+    let out = hardened_git(&GitAt::repo(repo_path))?
         .args(["worktree", "list", "--porcelain"])
         .output()
         .context("failed to execute git worktree list")?;
@@ -155,7 +1426,24 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "main".to_string());
-            let dirty_files = git_dirty_count(&pb);
+            // The main worktree is the repository; any other is inspected only
+            // if it is a harness worktree whose .git file checks out, and then
+            // with its trusted git dir (never its own .git).
+            let at = if is_main {
+                Ok(GitAt::repo(repo_path))
+            } else {
+                let candidate = worktrees_root(repo_path).join(&task_id);
+                let same = matches!((std::fs::canonicalize(&pb), std::fs::canonicalize(&candidate)), (Ok(a), Ok(b)) if a == b);
+                if same {
+                    worktree_git_at(repo_path, &candidate).map_err(|e| e.to_string())
+                } else {
+                    Err("it is not in this workspace's .harness-worktrees folder".to_string())
+                }
+            };
+            let (dirty_files, notice) = match at.and_then(|a| git_dirty_count(&a)) {
+                Ok((n, notice)) => (Some(n), notice),
+                Err(e) => (None, Some(format!("Changed files were not counted: {}", e))),
+            };
             results.push(WorktreeInfo {
                 task_id,
                 path: p,
@@ -163,6 +1451,7 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
                 head: head.chars().take(8).collect(),
                 dirty_files,
                 is_main,
+                notice,
             });
             head.clear();
             branch.clear();
@@ -189,30 +1478,25 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
 pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
     let safe_id = sanitize_task_id(task_id)?;
     let wt_path = worktrees_root(repo_path).join(&safe_id);
+    refuse_network(&wt_path)?;
     if !wt_path.exists() {
         return Err(anyhow!("Worktree '{}' not found", safe_id));
     }
+    let wt_at = worktree_git_at(repo_path, &wt_path).map_err(|e| anyhow!("Worktree '{}' was not inspected: {}.", safe_id, e))?;
+    let git = || hardened_git_ctx(&wt_at, &[&wt_at]);
 
-    let stat_out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(&wt_path)
-        .args(["diff", "--stat", "HEAD"])
-        .output()
-        .context("git diff --stat failed")?;
-
-    let diff_out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(&wt_path)
-        .args(["diff", "HEAD"])
-        .output()
-        .context("git diff failed")?;
-
-    let status_out = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(&wt_path)
-        .args(["status", "--porcelain"])
-        .output()
-        .context("git status failed")?;
+    // Any failure is an error: empty output must mean "no changes".
+    let run = |args: &[&str]| -> Result<(std::process::Output, Vec<String>)> {
+        let (mut cmd, filters) = git()?;
+        let out = cmd.args(args).output().context("git could not be started")?;
+        if !out.status.success() {
+            return Err(anyhow!("Worktree '{}' could not be compared: git {} failed: {}", safe_id, args[0], String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok((out, filters))
+    };
+    let (stat_out, _) = run(&["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--stat", "HEAD"])?;
+    let (diff_out, _) = run(&["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"])?;
+    let (status_out, filters) = run(&["status", "--porcelain", "--ignore-submodules=all"])?;
 
     let changed_files: Vec<String> = String::from_utf8_lossy(&status_out.stdout)
         .lines()
@@ -226,42 +1510,275 @@ pub fn diff_worktree(repo_path: &Path, task_id: &str) -> Result<WorktreeDiff> {
         stat: String::from_utf8_lossy(&stat_out.stdout).to_string(),
         diff: String::from_utf8_lossy(&diff_out.stdout).to_string(),
         changed_files,
+        notice: filter_notice(&filters),
     })
 }
 
-/// Cleanly remove an isolated worktree and its temporary branch.
-pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<()> {
-    let safe_id = sanitize_task_id(task_id)?;
-    let wt_path = worktrees_root(repo_path).join(&safe_id);
-    let mut cmd = crate::sandbox::scrubbed_host_command("git");
-    cmd.arg("-C").arg(repo_path).args(["worktree", "remove"]);
-    if force {
-        cmd.arg("--force");
-    }
-    cmd.arg(&wt_path);
+/// git would not remove a worktree, without force, because it holds changes
+/// that are not committed.
+#[derive(Debug)]
+pub struct UncommittedChanges(String);
 
-    let out = cmd.output().context("failed to execute git worktree remove")?;
+impl std::fmt::Display for UncommittedChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UncommittedChanges {}
+
+/// A branch TOOL meant to delete that is still there.
+#[derive(Debug, Clone)]
+pub struct KeptBranch {
+    pub branch: String,
+    why: Kept,
+}
+
+#[derive(Debug, Clone)]
+enum Kept {
+    NotDeleted,
+    NotChecked,
+    Changed,
+    InUse,
+    /// Deleted, then written back: `in_use` is false when whether a worktree
+    /// uses it could not be told.
+    WrittenBack { in_use: bool },
+    /// Deleted, and writing it back could not be confirmed: the commit it had.
+    NotRestored(String),
+}
+
+impl KeptBranch {
+    pub fn note(&self) -> String {
+        let b = &self.branch;
+        match &self.why {
+            Kept::NotDeleted => format!("The branch {b} could not be deleted and is still there. To delete it, run `git branch -D {b}` in the repository."),
+            Kept::NotChecked => format!("The branch {b} could not be checked, so it was not deleted. Look at it in the repository before you delete it."),
+            Kept::Changed => format!("The branch {b} changed while it was being removed, so it was kept. Look at its commits before you delete it."),
+            Kept::InUse => format!("The branch {b} is in use by a worktree, so it was kept."),
+            Kept::WrittenBack { in_use: true } => format!("The branch {b} is in use by a worktree, so it was kept. Its earlier history (reflog) is gone."),
+            Kept::WrittenBack { in_use: false } => format!("The branch {b} could not be checked, so it was kept. Its earlier history (reflog) is gone."),
+            Kept::NotRestored(commit) => format!("The branch {b} may be in use by a worktree. It was deleted, and writing it back could not be confirmed. If it is missing, run `git branch {b} {commit}` in the repository."),
+        }
+    }
+}
+
+/// A failed creation that also left its branch behind.
+#[derive(Debug)]
+pub struct FailedCreate {
+    pub why: String,
+    pub kept: KeptBranch,
+}
+
+impl std::fmt::Display for FailedCreate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. {}", self.why.trim_end_matches('.'), self.kept.note())
+    }
+}
+
+/// The commit a local branch points at; `Ok(None)` only when git says there
+/// is no such branch.
+fn branch_commit(repo_at: &GitAt, branch: &str) -> Result<Option<String>> {
+    let out = hardened_git(repo_at)?
+        .args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .output()
+        .context("failed to execute git rev-parse")?;
+    if out.status.success() {
+        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    } else if out.status.code() == Some(1) && out.stderr.is_empty() {
+        Ok(None)
+    } else {
+        // git's own message can hold full paths.
+        Err(anyhow!("git could not look up the branch {branch}"))
+    }
+}
+
+/// Whether a worktree has `branch` checked out, or is rebasing or bisecting it.
+/// Letter case is ignored, so that more is kept rather than less.
+fn branch_in_use(repo_at: &GitAt, branch: &str) -> Result<bool> {
+    let full = format!("refs/heads/{branch}").to_lowercase();
+    let short = branch.to_lowercase();
+    let out = hardened_git(repo_at)?.args(["worktree", "list", "--porcelain"]).output().context("failed to execute git worktree list")?;
     if !out.status.success() {
-        return Err(anyhow!(
-            "git worktree remove failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(anyhow!("git could not list the worktrees"));
+    }
+    if String::from_utf8_lossy(&out.stdout).lines().any(|l| l.strip_prefix("branch ").is_some_and(|b| b.to_lowercase() == full)) {
+        return Ok(true);
+    }
+    // While it rebases or bisects, git lists a worktree as detached.
+    let common = check_repository(repo_at, &mut Folders::default())
+        .map_err(|e| anyhow!(e))?
+        .and_then(|c| c.common)
+        .ok_or_else(|| anyhow!("the repository's git folder was not found"))?;
+    let mut git_dirs = vec![common.clone()];
+    git_dirs.extend(Folders::default().list(&common.join("worktrees")).map_err(|e| anyhow!(e))?.iter().map(|(name, _)| common.join("worktrees").join(name)));
+    for dir in git_dirs {
+        for state in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs", "BISECT_START"] {
+            let text = read_git_file(&dir.join(state)).map_err(|e| anyhow!(e))?.unwrap_or_default();
+            // BISECT_START holds the short name.
+            if text.lines().map(str::to_lowercase).any(|l| l == full || (state == "BISECT_START" && l == short)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+type BeforeBranchDelete = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run once between looking up a branch and deleting it.
+    static BEFORE_BRANCH_DELETE: BeforeBranchDelete = BeforeBranchDelete::default();
+    /// Run once before a deleted branch is written back.
+    static BEFORE_BRANCH_RESTORE: BeforeBranchDelete = BeforeBranchDelete::default();
+}
+
+/// Delete `branch`; without `force` only if its commits are in HEAD, and it
+/// is otherwise kept on purpose. Returned when it is still there, or may be,
+/// and was meant to go.
+fn delete_branch(repo_at: &GitAt, branch: &str, force: bool) -> Option<KeptBranch> {
+    let kept = |why| Some(KeptBranch { branch: branch.to_string(), why });
+    let commit = match branch_commit(repo_at, branch) {
+        Ok(Some(commit)) => commit,
+        Ok(None) => return None,
+        Err(_) => return kept(Kept::NotChecked),
+    };
+    if !force {
+        let merged = hardened_git(repo_at).ok().and_then(|mut c| c.args(["merge-base", "--is-ancestor", &commit, "HEAD"]).output().ok());
+        match merged.and_then(|o| o.status.code()) {
+            Some(0) => {}
+            Some(1) => return None,
+            _ => return kept(Kept::NotChecked),
+        }
+    }
+    // `update-ref` does not look at this, unlike `git branch -D`.
+    match branch_in_use(repo_at, branch) {
+        Ok(false) => {}
+        Ok(true) => return kept(Kept::InUse),
+        Err(_) => return kept(Kept::NotChecked),
+    }
+    #[cfg(test)]
+    if let Some(run) = BEFORE_BRANCH_DELETE.with(|w| w.borrow_mut().take()) {
+        run()
+    }
+    // Only while it still points at the commit that was checked, and never
+    // through a symbolic ref to another branch.
+    if let Ok(mut c) = hardened_git(repo_at) {
+        let _ = c.args(["update-ref", "--no-deref", "-d", &format!("refs/heads/{branch}"), &commit]).output();
+    }
+    match branch_commit(repo_at, branch) {
+        Ok(None) => {}
+        Ok(Some(now)) if now != commit => return kept(Kept::Changed),
+        Ok(Some(_)) => return kept(Kept::NotDeleted),
+        Err(_) => return kept(Kept::NotChecked),
+    }
+    // A worktree may have taken the branch up since it was checked.
+    let used = branch_in_use(repo_at, branch);
+    if !matches!(used, Ok(false)) {
+        #[cfg(test)]
+        if let Some(run) = BEFORE_BRANCH_RESTORE.with(|w| w.borrow_mut().take()) {
+            run()
+        }
+        // Only if there is still no branch of this name.
+        let wrote = hardened_git(repo_at)
+            .ok()
+            .and_then(|mut c| c.args(["update-ref", &format!("refs/heads/{branch}"), &commit, ""]).output().ok())
+            .is_some_and(|o| o.status.success());
+        return match (branch_commit(repo_at, branch), wrote) {
+            (Ok(Some(_)), true) => kept(Kept::WrittenBack { in_use: used.is_ok() }),
+            // Someone else made it again.
+            (Ok(Some(_)), false) => kept(Kept::Changed),
+            _ => kept(Kept::NotRestored(commit)),
+        };
+    }
+    // Its settings go too, as with `git branch -D`. git says so when there are
+    // none; settings it cannot write stay.
+    if let Ok(mut c) = hardened_git(repo_at) {
+        let _ = c.args(["config", "--remove-section", &format!("branch.{branch}")]).output();
+    }
+    None
+}
+
+/// Whether git's record `admin` is that of the worktree `id` in
+/// `.harness-worktrees`.
+fn records_worktree(admin: &Path, id: &str) -> bool {
+    std::fs::read_to_string(admin.join("gitdir"))
+        .is_ok_and(|t| t.trim_end_matches(['\n', '\r']).replace('\\', "/").ends_with(&format!("/.harness-worktrees/{}/.git", id)))
+}
+
+/// Cleanly remove an isolated worktree and its temporary branch. `task_id` is
+/// the worktree's exact name. The branch is returned when it could not be
+/// deleted.
+pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<Option<KeptBranch>> {
+    let unknown = || anyhow!("No TOOL worktree has the name '{}'. Nothing was removed.", task_id);
+    let safe_id = sanitize_task_id(task_id)?;
+    if safe_id != task_id {
+        return Err(unknown());
+    }
+    let wt_path = worktrees_root(repo_path).join(&safe_id);
+    refuse_network(&wt_path)?;
+    let repo_at = GitAt::repo(repo_path);
+    let admin = repo_path.join(".git").join("worktrees").join(&safe_id);
+    let lock = repo_lock(repo_path);
+    let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // The owner's `git worktree lock` is respected, also with `force`.
+    if admin.is_dir() && lock_reason(&admin).is_some_and(|reason| reason != OWN_LOCK) {
+        return Err(anyhow!("Worktree '{}' is locked with `git worktree lock`. Unlock it first, then try again. Nothing was removed.", safe_id));
+    }
+    settle_check(&wt_path, &admin, &safe_id)?;
+    let present = std::fs::symlink_metadata(&wt_path).is_ok();
+    if (!present && !admin.exists()) || (admin.exists() && !records_worktree(&admin, &safe_id)) {
+        return Err(unknown());
+    }
+    if present && (is_link(&worktrees_root(repo_path)) || is_link(&wt_path)) {
+        // A link put in place of the worktree: remove the link itself
+        // (never its target); `prune` below forgets the worktree.
+        if is_link(&worktrees_root(repo_path)) {
+            return Err(anyhow!("{} is a link; remove it by hand. Nothing was removed.", worktrees_root(repo_path).display()));
+        }
+        remove_link(&wt_path).context("could not remove the link")?;
+    } else if present {
+        if !admin.is_dir() {
+            return Err(no_git_data(&safe_id));
+        }
+        if cfg!(windows) {
+            check_not_in_use(&wt_path, &safe_id, &admin)?;
+        }
+        // If its .git was replaced, put the trusted one back first: git
+        // refuses to remove a worktree whose .git does not match, and the
+        // worktree's own .git must never be read.
+        // Always rewritten, even when it passes the check: git's own parser
+        // is stricter (e.g. it rejects `gitdir:<path>` without a space).
+        restore_dotgit(repo_path, &wt_path).context("could not restore the worktree's .git file")?;
+        let wt_at = worktree_git_at(repo_path, &wt_path)?;
+        // `worktree remove` checks the target worktree for changes (running
+        // its clean filters), so its config is read in its context too.
+        let (mut cmd, _) = hardened_git_ctx(&repo_at, &[&repo_at, &wt_at])?;
+        cmd.args(["worktree", "remove"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.arg(&wt_path);
+
+        let out = cmd.output().context("failed to execute git worktree remove")?;
+        if !out.status.success() {
+            let why = format!("git worktree remove failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            // Asked of git itself, not read from its message.
+            if !force && git_dirty_count(&wt_at).is_ok_and(|(n, _)| n > 0) {
+                return Err(anyhow::Error::new(UncommittedChanges(why)));
+            }
+            return Err(anyhow!(why));
+        }
+    }
+    // Folder already gone (or a link removed above): prune forgets it.
+
+    let _ = hardened_git(&repo_at)?.args(["worktree", "prune"]).output();
+    if admin.exists() {
+        return Err(anyhow!("git still lists worktree '{}' after pruning", safe_id));
     }
 
-    let _ = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
-        .args(["worktree", "prune"])
-        .output();
-
-    let branch = format!("harness/{}", safe_id);
-    let _ = crate::sandbox::scrubbed_host_command("git")
-        .arg("-C")
-        .arg(repo_path)
-        .args(["branch", if force { "-D" } else { "-d" }, &branch])
-        .output();
-
-    Ok(())
+    Ok(delete_branch(&repo_at, &format!("harness/{}", safe_id), force))
 }
 
 /// OMP-inspired zero-fork in-process Rust code search that returns Hashline-anchored matches
@@ -303,18 +1820,19 @@ pub fn fast_search(
     case_sensitive: bool,
     max_matches: usize,
 ) -> Result<FastSearchResult> {
-    fast_search_impl(root, query, case_sensitive, max_matches, true)
+    fast_search_impl(root, query, case_sensitive, max_matches, true, false)
 }
 
 /// `fast_search` that never follows symbolic links or junctions, so a link
-/// inside a confined root cannot expose files outside it.
+/// inside a confined root cannot expose files outside it. This is the search of
+/// the model's tools: it matches and returns lines as their file is shown.
 pub fn fast_search_no_links(
     root: &Path,
     query: &str,
     case_sensitive: bool,
     max_matches: usize,
 ) -> Result<FastSearchResult> {
-    fast_search_impl(root, query, case_sensitive, max_matches, false)
+    fast_search_impl(root, query, case_sensitive, max_matches, false, true)
 }
 
 fn fast_search_impl(
@@ -323,6 +1841,7 @@ fn fast_search_impl(
     case_sensitive: bool,
     max_matches: usize,
     follow_links: bool,
+    as_shown: bool,
 ) -> Result<FastSearchResult> {
     if query.trim().is_empty() {
         return Err(anyhow!("Search query cannot be empty"));
@@ -384,13 +1903,21 @@ fn fast_search_impl(
                 .to_string_lossy()
                 .to_string();
 
-            for (idx, line) in text.lines().enumerate() {
-                let hay = if case_sensitive {
-                    line.to_string()
+            let holds = |line: &str| {
+                if case_sensitive {
+                    line.contains(&needle)
                 } else {
-                    line.to_lowercase()
-                };
-                if hay.contains(&needle) {
+                    line.to_lowercase().contains(&needle)
+                }
+            };
+            let mut shown = None;
+            for (idx, line) in text.lines().enumerate() {
+                if !holds(line) {
+                    continue;
+                }
+                // Before the limit, so that a hit on hidden text takes no place.
+                let line = if as_shown { crate::egress::shown_line(&mut shown, text, idx) } else { line };
+                if holds(line) {
                     let h = line_hash(line);
                     let ln = idx + 1;
                     matches.push(SearchMatch {
@@ -426,88 +1953,374 @@ fn fast_search_impl(
 }
 
 /// OMP-inspired post-edit compiler / type diagnostics hook.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The checks (cargo check, tsc, go vet, python compileall) execute project
+/// code: build.rs, proc macros, a workspace `compileall.py`, a vendored
+/// TypeScript compiler. They therefore run only inside the host's OS sandbox
+/// (`sandbox::run_isolated`: AppContainer, bubblewrap or Seatbelt), with no
+/// network, a cleared environment and write access limited to the
+/// workspace. On the no-sandbox fallback tier, or when the tool cannot start
+/// inside the sandbox, nothing runs and the result is "not checked", never
+/// clean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticItem {
     pub severity: String,
     pub message: String,
 }
 
+/// `DiagnosticsReport::status` values.
+pub const DIAG_CLEAN: &str = "clean";
+pub const DIAG_PROBLEMS: &str = "problems";
+pub const DIAG_NOT_CHECKED: &str = "not_checked";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsReport {
     pub workspace: String,
     pub detector: String,
+    /// True only when the check ran in the OS sandbox and passed.
     pub ok: bool,
+    /// "clean", "problems" or "not_checked".
+    pub status: String,
+    /// One plain-language sentence about what happened.
+    pub message: String,
+    /// The OS sandbox tier the check ran (or would have run) under.
+    pub sandbox_tier: SandboxTier,
     pub diagnostics: Vec<DiagnosticItem>,
     pub elapsed_ms: u64,
 }
 
+/// How long one check may run inside the sandbox before it is stopped.
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_DIAGNOSTICS: usize = 40;
+
+/// Run the project's checker for `workspace` in this host's OS sandbox.
+///
+/// Blocking (like the host-side version it replaces); runs the async
+/// launcher on a private current-thread runtime in its own thread, so it
+/// is safe to call from inside the gateway's tokio runtime.
 pub fn run_diagnostics(workspace: &Path) -> DiagnosticsReport {
-    let started = Instant::now();
-    let (detector, cmd_args): (&str, Vec<&str>) = if workspace.join("Cargo.toml").exists() {
-        ("rust-cargo-check", vec!["cargo", "check", "--message-format=short"])
-    } else if workspace.join("tsconfig.json").exists() {
-        ("typescript-tsc", vec!["npx", "--no-install", "tsc", "--noEmit"])
-    } else if workspace.join("go.mod").exists() {
-        ("go-vet", vec!["go", "vet", "./..."])
-    } else if workspace.join("pyproject.toml").exists() || workspace.join("requirements.txt").exists() {
-        ("python-compileall", vec!["python3", "-m", "compileall", "-q", "."])
-    } else {
-        return DiagnosticsReport {
-            workspace: workspace.to_string_lossy().to_string(),
-            detector: "none".to_string(),
-            ok: true,
-            diagnostics: vec![],
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        };
-    };
-
-    let output = crate::sandbox::scrubbed_host_command(cmd_args[0])
-        .args(&cmd_args[1..])
-        .current_dir(workspace)
-        .output();
-
-    match output {
-        Ok(out) => {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let diagnostics: Vec<DiagnosticItem> = combined
-                .lines()
-                .filter(|l| {
-                    let lower = l.to_lowercase();
-                    lower.contains("error") || lower.contains("warning:")
-                })
-                .take(40)
-                .map(|l| DiagnosticItem {
-                    severity: if l.to_lowercase().contains("error") {
-                        "error".to_string()
-                    } else {
-                        "warning".to_string()
-                    },
-                    message: l.trim().to_string(),
-                })
-                .collect();
-
-            DiagnosticsReport {
-                workspace: workspace.to_string_lossy().to_string(),
-                detector: detector.to_string(),
-                ok: out.status.success(),
-                diagnostics,
-                elapsed_ms: started.elapsed().as_millis() as u64,
+    let tier = crate::sandbox::active_sandbox_tier().tier;
+    let ws = workspace.to_path_buf();
+    let fallback_tier = tier.clone();
+    let joined = std::thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            match rt {
+                Ok(rt) => rt.block_on(run_diagnostics_with(tier, &ws, DIAGNOSTICS_TIMEOUT, sandbox_launcher)),
+                Err(e) => not_checked_report(
+                    &ws,
+                    "none",
+                    tier,
+                    format!("Not checked: nothing was run because the checker could not be prepared ({}).", e),
+                    Instant::now(),
+                ),
             }
+        })
+        .join()
+    });
+    joined.unwrap_or_else(|_| {
+        not_checked_report(
+            workspace,
+            "none",
+            fallback_tier,
+            "Not checked: the checker stopped unexpectedly.".to_string(),
+            Instant::now(),
+        )
+    })
+}
+
+/// The only production launcher: the OS sandbox, write access limited to
+/// the workspace (cargo writes `target/`, compileall writes `.pyc`).
+async fn sandbox_launcher(
+    tier: SandboxTier,
+    ws: PathBuf,
+    parts: Vec<String>,
+    timeout: Duration,
+) -> std::result::Result<LaunchOutput, String> {
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    crate::sandbox::run_isolated(&tier, &SandboxMode::WorkspaceWrite, &ws, &refs, timeout).await
+}
+
+fn not_checked_report(ws: &Path, detector: &str, tier: SandboxTier, message: String, started: Instant) -> DiagnosticsReport {
+    DiagnosticsReport {
+        workspace: ws.to_string_lossy().to_string(),
+        detector: detector.to_string(),
+        ok: false,
+        status: DIAG_NOT_CHECKED.to_string(),
+        message,
+        sandbox_tier: tier,
+        diagnostics: vec![],
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn python_candidates() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
+        &["python", "python3", "py"]
+    } else {
+        &["python3", "python"]
+    }
+}
+
+/// The checker for `ws` and the command lines to try, in order. `Err` is a
+/// "not checked" reason (no project file, or no project-local compiler).
+fn diagnostics_plan(ws: &Path) -> std::result::Result<(&'static str, Vec<Vec<String>>), String> {
+    let ws_s = ws.to_string_lossy().to_string();
+    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    if ws.join("Cargo.toml").exists() {
+        // --offline: the sandbox has no network; fail fast instead of retrying.
+        Ok(("rust-cargo-check", vec![own(&["cargo", "check", "--offline", "--message-format=short"])]))
+    } else if ws.join("tsconfig.json").exists() {
+        // A "solution" config (`files: []` plus `references`) makes
+        // `tsc --noEmit` check nothing and exit 0.
+        let cfg: String = std::fs::read_to_string(ws.join("tsconfig.json"))
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if cfg.contains("\"files\":[]") && cfg.contains("\"references\":") {
+            return Err(
+                "Not checked: tsconfig.json lists no files and only references other projects, so a check here would cover nothing. Nothing was run; run diagnostics on each referenced project folder instead."
+                    .to_string(),
+            );
         }
-        Err(e) => DiagnosticsReport {
-            workspace: workspace.to_string_lossy().to_string(),
-            detector: detector.to_string(),
-            ok: false,
-            diagnostics: vec![DiagnosticItem {
-                severity: "error".to_string(),
-                message: format!("Failed to launch {}: {}", detector, e),
-            }],
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        },
+        // The project's own TypeScript compiler run by node, never npx, so
+        // nothing can be downloaded.
+        let tsc = ws.join("node_modules").join("typescript").join("bin").join("tsc");
+        if !tsc.is_file() {
+            return Err(
+                "Not checked: this TypeScript project has no local compiler (node_modules/typescript). Nothing was downloaded or run; install the project's dependencies first."
+                    .to_string(),
+            );
+        }
+        // --preserve-symlinks*: node otherwise resolves the real path of
+        // every module, which lstat()s the drive root, and the AppContainer
+        // may not read it.
+        Ok((
+            "typescript-tsc",
+            vec![vec![
+                "node".into(),
+                "--preserve-symlinks".into(),
+                "--preserve-symlinks-main".into(),
+                tsc.to_string_lossy().to_string(),
+                "--noEmit".into(),
+            ]],
+        ))
+    } else if ws.join("go.mod").exists() {
+        Ok(("go-vet", vec![own(&["go", "vet", "./..."])]))
+    } else if ws.join("pyproject.toml").exists() || ws.join("requirements.txt").exists() {
+        // -I: the workspace is not on sys.path (a workspace `compileall.py`
+        // is never imported) and PYTHON* variables are ignored.
+        let lines = python_candidates()
+            .iter()
+            // -f: recompile everything; an up-to-date .pyc would otherwise
+            // be skipped and a syntax error could pass as clean.
+            .map(|p| vec![p.to_string(), "-I".into(), "-m".into(), "compileall".into(), "-q".into(), "-f".into(), ws_s.clone()])
+            .collect();
+        Ok(("python-compileall", lines))
+    } else {
+        Err("Not checked: no Cargo.toml, tsconfig.json, go.mod, pyproject.toml or requirements.txt was found, so there was nothing to run.".to_string())
+    }
+}
+
+fn with_lines(lines: &[String], message: String) -> String {
+    lines.iter().map(|l| format!("{l}\n")).chain([message]).collect()
+}
+
+/// What one launch tells us.
+#[derive(Debug, PartialEq, Eq)]
+enum DiagLaunch {
+    /// The tool did not run (missing, could not load inside the sandbox, or
+    /// could not work offline); try the next candidate, then "not checked".
+    NotStarted(String),
+    Ran { status: &'static str, items: Vec<DiagnosticItem>, exit_code: Option<i32> },
+}
+
+fn tail(s: &str, n: usize) -> String {
+    let t = s.trim();
+    let count = t.chars().count();
+    if count <= n {
+        t.to_string()
+    } else {
+        format!("... {}", t.chars().skip(count - n).collect::<String>())
+    }
+}
+
+fn classify_diagnostics(out: &LaunchOutput, timeout: Duration) -> DiagLaunch {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{}\n{}", stdout, stderr);
+    if out.timed_out {
+        return DiagLaunch::NotStarted(format!("did not finish within {} seconds and was stopped", timeout.as_secs()));
+    }
+    // 9009: cmd "not recognized"; 126/127: shell cannot execute / not found;
+    // 0xC0000135 / 0xC0000142: a DLL could not be found / initialized (a
+    // per-user install the AppContainer cannot read).
+    let start_failure_code = matches!(out.exit_code, None | Some(9009) | Some(126) | Some(127) | Some(-1073741515) | Some(-1073741502));
+    // "EPERM ... lstat": node could not resolve its own files because the
+    // sandbox denies reading outside the workspace (a sandbox limit, not a
+    // problem in the code).
+    let start_failure_text = [
+        "execvp",
+        "installed under your user folder",
+        "--offline",
+        "is not recognized as",
+        "EPERM: operation not permitted, lstat",
+    ]
+        .iter()
+        .any(|m| combined.contains(m));
+    // compileall prints "Can't list" for folders it could not read and may
+    // still exit 0: parts of the project were not checked.
+    if combined.contains("Can't list") {
+        return DiagLaunch::NotStarted(tail(&combined, 600));
+    }
+    if out.exit_code != Some(0) && (start_failure_code || start_failure_text) {
+        return DiagLaunch::NotStarted(tail(&combined, 600));
+    }
+    let mut items: Vec<DiagnosticItem> = combined
+        .lines()
+        .filter(|l| {
+            let lower = l.to_lowercase();
+            lower.contains("error") || lower.contains("warning:")
+        })
+        .take(MAX_DIAGNOSTICS)
+        .map(|l| DiagnosticItem {
+            severity: if l.to_lowercase().contains("error") { "error".to_string() } else { "warning".to_string() },
+            message: l.trim().to_string(),
+        })
+        .collect();
+    if out.exit_code == Some(0) {
+        return DiagLaunch::Ran { status: DIAG_CLEAN, items, exit_code: out.exit_code };
+    }
+    if items.is_empty() {
+        items.push(DiagnosticItem { severity: "error".to_string(), message: tail(&combined, 600) });
+    }
+    DiagLaunch::Ran { status: DIAG_PROBLEMS, items, exit_code: out.exit_code }
+}
+
+/// `run_diagnostics` with the tier, timeout and launcher injected (tests use
+/// a fake launcher to prove nothing is launched on the fallback tier).
+pub(crate) async fn run_diagnostics_with<F, Fut>(
+    tier: SandboxTier,
+    workspace: &Path,
+    timeout: Duration,
+    mut launch: F,
+) -> DiagnosticsReport
+where
+    F: FnMut(SandboxTier, PathBuf, Vec<String>, Duration) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<LaunchOutput, String>>,
+{
+    let started = Instant::now();
+    let ws = match std::fs::canonicalize(workspace) {
+        Ok(p) if p.is_dir() => strip_verbatim(p),
+        _ => {
+            return not_checked_report(
+                workspace,
+                "none",
+                tier,
+                "Not checked: the workspace folder does not exist or cannot be opened. Nothing was run.".to_string(),
+                started,
+            )
+        }
+    };
+    // The sandbox gives the checker write access to the whole folder, so
+    // never a drive root or the home folder (or a folder containing it).
+    if ws.parent().is_none() || home_dirs().iter().any(|h| h.starts_with(&ws)) {
+        return not_checked_report(
+            &ws,
+            "none",
+            tier,
+            format!(
+                "Not checked: {} is a drive root or your home folder (or a folder that contains it). Nothing was run; choose the project folder itself, because the checker gets write access to the whole folder.",
+                ws.display()
+            ),
+            started,
+        );
+    }
+    let (detector, lines) = match diagnostics_plan(&ws) {
+        Ok(plan) => plan,
+        Err(reason) => return not_checked_report(&ws, "none", tier, reason, started),
+    };
+    // The fallback tier runs commands as the user with no OS confinement.
+    // Project build code is never run there.
+    if tier == SandboxTier::PolicyOnlyFallback {
+        return not_checked_report(
+            &ws,
+            detector,
+            tier,
+            "Not checked: nothing was run. This computer has no OS sandbox available (on Linux install bubblewrap, `bwrap`; macOS needs /usr/bin/sandbox-exec), and project build code such as build.rs is never run outside one."
+                .to_string(),
+            started,
+        );
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    // TOOL's own lines about what a checker made, kept whatever it says.
+    let mut named: Vec<String> = Vec::new();
+    for parts in lines {
+        let name = parts[0].clone();
+        match launch(tier.clone(), ws.clone(), parts, timeout).await {
+            Err(e) => reasons.push(format!("{}: {}", name, tail(&e, 600))),
+            Ok(out) => match { named.extend(out.tool_lines.iter().cloned()); classify_diagnostics(&out, timeout) } {
+                DiagLaunch::NotStarted(detail) => reasons.push(format!("{}: {}", name, detail)),
+                DiagLaunch::Ran { status, items, exit_code } => {
+                    let message = if status == DIAG_CLEAN {
+                        format!("Checked in the sandbox with {}: no errors.", name)
+                    } else {
+                        format!(
+                            "Checked in the sandbox with {}: it reported problems (exit code {}). The sandbox has no network, so some may come from dependencies that are not available offline.",
+                            name,
+                            exit_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+                        )
+                    };
+                    return DiagnosticsReport {
+                        workspace: ws.to_string_lossy().to_string(),
+                        detector: detector.to_string(),
+                        ok: status == DIAG_CLEAN,
+                        status: status.to_string(),
+                        message: with_lines(&named, message),
+                        sandbox_tier: tier,
+                        diagnostics: items,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    };
+                }
+            },
+        }
+    }
+    not_checked_report(
+        &ws,
+        detector,
+        tier,
+        with_lines(
+            &named,
+            tail(
+                &format!(
+                    "Not checked: the checker could not run inside the sandbox, so nothing was checked. Details: {}",
+                    reasons.join(" | ")
+                ),
+                1500,
+            ),
+        ),
+        started,
+    )
+}
+
+/// The user's home folder(s), canonicalized (USERPROFILE on Windows, HOME).
+fn home_dirs() -> Vec<PathBuf> {
+    ["USERPROFILE", "HOME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|h| std::fs::canonicalize(h).ok())
+        .map(strip_verbatim)
+        .collect()
+}
+
+/// `\\?\C:\x` -> `C:\x` (canonicalize on Windows adds the prefix; tools and
+/// the sandbox launcher expect the plain form).
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => p,
     }
 }
 
@@ -625,3 +2438,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "diagnostics_tests.rs"]
+mod diagnostics_tests;
+
+#[cfg(test)]
+mod git_guard_tests;
+
+#[cfg(test)]
+#[path = "followup_tests.rs"]
+mod followup_tests;

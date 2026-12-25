@@ -1,0 +1,211 @@
+# The Windows sandbox and the device check
+
+On Windows, commands run in an AppContainer with no capabilities and no network.
+git also needs two Windows devices:
+
+- the **NUL device**, which git opens when it starts;
+- the **mount point manager**, which tells git the drive letter of its folder.
+
+Some Windows systems let sandboxed programs use both, and some do not.
+
+## What was tested
+
+The check decides on your computer. This is only what has been seen.
+
+| Windows | NUL device and mount point manager | git in the sandbox |
+| --- | --- | --- |
+| Windows Server 2022 and 2025, as GitHub's test machines have them | Both denied (Windows error 5) | Not started |
+| The one Windows 11 computer tested | Both allowed | Not refused by the check |
+| Other Windows versions | Not tested | Not tested |
+
+On those Windows Server machines, the two other programs tried that discard
+output through NUL failed there too: `cmd.exe` writing to `NUL` got "Access is
+denied.", and Python writing to `os.devnull` got a `PermissionError`.
+
+The tests use Git for Windows 2.56.1. Older versions were not tested, and TOOL
+does not require a version.
+
+On the Windows Server test machines, with both devices allowed, git could not
+start a shell in the sandbox, so git hooks, `!` aliases and helper scripts did
+not run there. This was not tested on Windows 11.
+
+## What the app does
+
+Before the first git command in the sandbox (not when TOOL starts), it runs a
+short check inside the same kind of sandbox: a copy of the gateway, in a
+temporary folder of its own, tries the two devices and exits. The copy and the
+folder are removed afterwards.
+
+| Result | What happens |
+| --- | --- |
+| Works | git runs in the sandbox. |
+| Denied | git is not started, and you are told which device is missing. Other commands still run; those that open NUL may fail. |
+| Could not check | git is tried in the sandbox. This is not shown as working. |
+
+If you stop a command while the check is running, the command ends as stopped
+and never starts. The check finishes and its result is kept.
+
+If the gateway is killed during a check, the check's temporary folder can stay
+behind. At its next start the gateway removes such folders from your temp
+folder. It only removes a folder that has the check's exact name, is more than
+an hour old, is a real folder (not a link) and holds nothing but the checker.
+Anything else is left alone.
+
+The check changes nothing on your computer: no device, file or profile
+permissions, and no administrator prompt. Nothing is ever run outside the
+sandbox because a check failed.
+
+"Works" and "denied" are kept until the gateway stops or you check again. A
+check that could not be done is tried again by a later git command: 5 minutes
+after the first check at the earliest, then 30 minutes after the next, three
+checks in all. After that only you can have it checked again.
+
+**Terminal & Sandbox > Sandbox health > Check again** (owner only) repeats the
+check and also reports whether git and Python can start in the sandbox. If it
+cannot check while the kept answer is "denied", that answer stays, and you are
+told.
+
+Programs installed only for your user, or in a folder that sandboxed programs
+cannot read, do not start in the sandbox. Install them for all users (under
+`C:\Program Files`).
+
+## If the check says denied
+
+TOOL offers no setup for this and changes nothing in Windows. It never runs the
+command without the sandbox instead. Use git in a normal terminal. **Check
+again** repeats the check, for example after a Windows update.
+
+## Git in sandboxed commands
+
+Sandboxed commands can read a repository: `git status`, `git log`, `git diff`
+and `git show` work. They cannot change it. A repository's git folder is
+read-only for them, with its settings and hooks, so **commits are not possible
+in sandboxed commands yet**, nor `git add`, branches, stashes, `git config` or
+downloads into the repository. Commit from a normal terminal. TOOL says so
+under the output of a command that tried.
+
+Your own git keeps working while a sandboxed command runs: TOOL holds no file
+open and changes none of your rights. For the length of the run these stop
+inheriting permissions from the folder above, and get them back afterwards:
+
+- every git folder in the workspace, hooks folders named by `core.hooksPath`,
+  and `.git` files: readable, not changeable;
+- folders between those and the workspace: their content stays writable, the
+  folders themselves cannot be renamed or removed by the command.
+
+Submodule folders that aren't set up yet are read-only for sandboxed commands.
+TOOL finds them in each repository's `index` file, without starting git. With a
+sparse index git is asked for the folder trees.
+
+A command is not started in the cases below. Where one says to run git: if this
+repository is yours, run it in a normal terminal; if a command made it, look at
+its settings and hooks first, or remove it.
+
+- a git folder, a hooks folder or a folder above one is a link;
+- a submodule folder is missing or is a link: make it again as an empty folder,
+  or run `git submodule update --init`;
+- a sparse checkout leaves a submodule's folder out and it is not there: check
+  that folder out (`git sparse-checkout add`);
+- a repository's `index` cannot be read: run `git status`;
+- a sparse index folds away more than TOOL lists: run
+  `git sparse-checkout reapply --no-sparse-index`;
+- a hook, a settings file or the `index` has a second name (a hard link)
+  elsewhere, or something directly in a git folder is a link;
+- a settings file of yours, or one that git includes, lies in the work tree
+  (keep it outside the project; a file that `.git/config` includes can go into
+  `.git`);
+- a git settings file of yours or of an installed git cannot be read or
+  understood;
+- something in a git folder has a permission of its own that lets sandboxed
+  programs change it;
+- a git folder holds more than 20,000 files besides its objects (Git LFS
+  objects do not count either);
+- your account may not change the permissions of a git folder, for example
+  because another user owns it;
+- a git folder cannot be opened by its number (some file systems), so it could
+  not be given back afterwards;
+- another version of TOOL has a record of a git folder: start the newer TOOL
+  once, then run the command again;
+- a file TOOL has to read for this is not a plain file, or is over 1 MiB;
+- the workspace is itself a git folder, or holds TOOL's data folder;
+- the drive keeps no permissions (FAT, exFAT, some network shares);
+- the workspace holds more than 1,000,000 files and folders. Open a smaller
+  folder, or move generated files out of it.
+
+The message says which and why.
+
+Git settings are read from your own settings files, from the usual places Git
+for Windows is installed, and from each git on `PATH` as TOOL was started, so a
+`core.hooksPath` set in any of them counts. A git somewhere else is not looked
+at (a portable copy that is not on `PATH`, a git on a network drive, git inside
+WSL, Cygwin or MSYS2), so a `core.hooksPath` set only there does not count. If
+your home folder is on a network drive, each command waits until that drive has
+answered.
+
+If `core.hooksPath` names a folder in the workspace that does not exist, TOOL
+makes it, empty, so that a command cannot.
+
+`HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
+`CARGO_HUSKY_DONT_INSTALL_HOOKS=true` are set for sandboxed commands, unless
+the run sets them itself.
+
+## How long it takes
+
+Before each command TOOL lists the workspace and sets these permissions, and
+afterwards gives them back. For a small project this is a fraction of a second.
+It grows with the number of files: listing takes about a second for each
+100,000 files and folders, so a project near the limit of 1,000,000 adds
+several seconds to each command. A git folder with thousands of unpacked
+object files adds seconds too; `git gc` packs them (if the repository is
+yours, in a normal terminal; if a command made it, look at its settings and
+hooks first, or remove it).
+
+If cleaning up after a command cannot finish below a git folder that TOOL still
+has a record of, it finishes there before a later command or at TOOL's next
+start.
+
+If TOOL reports that its record of a folder was damaged, run the command again
+when no other sandboxed command is running. If it reports that another copy of
+TOOL keeps a folder read-only and none is running, open the folder's
+Properties > Security > Advanced and choose **Enable inheritance**.
+
+## If TOOL says the hooks folder is a link
+
+There is no setting to allow a link or a second name. Put real copies in the
+project instead, from a normal Command Prompt, in the project's top folder.
+
+**The hooks folder is a link.** Either keep a copy in the project and point git
+to it:
+
+```bat
+xcopy /E /I /H .git\hooks githooks
+rmdir .git\hooks
+git config core.hooksPath githooks
+```
+
+Use `rmdir` without `/S`, so that only the link is removed. Or replace the link
+by a real folder with the same files:
+
+```bat
+xcopy /E /I /H .git\hooks .git\hooks.copy
+rmdir .git\hooks
+ren .git\hooks.copy hooks
+```
+
+The folder the link led to is not changed. Changes made there later no longer
+arrive by themselves: copy them again.
+
+**A hook file is a link or has a second name.** Replace it by a copy (here for
+`pre-commit`):
+
+```bat
+copy .git\hooks\pre-commit .git\hooks\pre-commit.new
+move /Y .git\hooks\pre-commit.new .git\hooks\pre-commit
+```
+
+## New repositories
+
+After a command that may write, TOOL looks
+through the project and names new repositories whose settings or hooks could
+start programs, or says that it could not look. It names what commands make or
+point at, not a repository-like folder that a project ships and nobody points at. Look at one before you run git in it.

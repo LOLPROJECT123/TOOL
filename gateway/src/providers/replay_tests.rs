@@ -305,7 +305,7 @@ async fn local_only_still_blocks_claude_with_replay_history() {
     let vault = crate::providers::SecretVault::with_backend(std::sync::Arc::new(
         crate::providers::keychain::MemoryFallbackKeychain::default(),
     ));
-    let err = crate::providers::generate_completion_with_replay(&req, &history, &vault, true, 0.0)
+    let err = crate::providers::generate_completion_with_replay(&req, &crate::spend::Permit::unmetered_for_test(&req), &history, &vault, true, 0.0)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Local Only"));
@@ -318,7 +318,7 @@ async fn local_once(content: &str) -> crate::providers::CompletionOutcome {
     let addr = listener.local_addr().unwrap();
     let body = json!({ "choices": [ { "message": { "content": content } } ] }).to_string();
     tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
+        let (mut sock, _) = crate::providers::model_origin::tests::accept_chat(&listener).await.unwrap();
         let mut buf = vec![0u8; 16384];
         let _ = sock.read(&mut buf).await;
         let resp = format!(
@@ -342,7 +342,7 @@ async fn local_once(content: &str) -> crate::providers::CompletionOutcome {
     let vault = crate::providers::SecretVault::with_backend(std::sync::Arc::new(
         crate::providers::keychain::MemoryFallbackKeychain::default(),
     ));
-    crate::providers::generate_completion_with_replay(&req, &ReplayHistory::default(), &vault, true, 0.0)
+    crate::providers::generate_completion_with_replay(&req, &crate::spend::Permit::unmetered_for_test(&req), &ReplayHistory::default(), &vault, true, 0.0)
         .await
         .unwrap()
 }

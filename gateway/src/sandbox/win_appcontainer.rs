@@ -21,13 +21,17 @@
 
 #![cfg(target_os = "windows")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use super::OutputTail;
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -289,7 +293,7 @@ impl Drop for AclLock {
     }
 }
 
-fn acl_lock() -> Result<AclLock, String> {
+pub(super) fn acl_lock() -> Result<AclLock, String> {
     let name = wide_str(ACL_MUTEX_NAME);
     let h = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
     if h.is_null() {
@@ -327,9 +331,118 @@ pub fn is_run_name(name: &str) -> bool {
 pub struct AppContainer {
     name: String,
     sid: Psid,
+    /// Jobs of this container that were told to end and still report a
+    /// process. Its permissions stay while this is not empty.
+    unfinished: Mutex<Vec<Arc<RunJob>>>,
+    #[cfg(test)]
+    pub(crate) end_test: EndTest,
 }
 
 unsafe impl Send for AppContainer {}
+
+/// How long `run` waits for a job to have no process left before it returns
+/// an error and leaves the run's permissions in place.
+const END_LIMIT: Duration = Duration::from_secs(30);
+
+/// Added to a command's error output when `ConfinedOutput::not_ended`.
+pub(super) const NOT_ENDED_NOTE: &str = "TOOL could not confirm that every process of this command has ended. Its permissions stay as they are until they have.\n";
+
+/// Runs started in this workspace report a process left while the flag is
+/// set, for tests that go through the launcher.
+#[cfg(test)]
+pub(crate) static BUSY_WORKSPACE: Mutex<Option<(PathBuf, Arc<AtomicBool>)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_controls(mut container: AppContainer, ws: &Path) -> AppContainer {
+    if let Some((busy_ws, busy)) = &*BUSY_WORKSPACE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if busy_ws == ws {
+            container.end_test.busy = busy.clone();
+            container.end_test.limit_ms.store(300, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    container
+}
+
+/// Test controls for the wait at the end of a run.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct EndTest {
+    /// While set, every job reports one process.
+    pub busy: Arc<AtomicBool>,
+    /// Replaces `END_LIMIT` when not zero.
+    pub limit_ms: std::sync::atomic::AtomicU64,
+    /// The job of the last run, kept open so a test can read its count.
+    pub last: Mutex<Option<Arc<RunJob>>>,
+}
+
+/// The job object of one run.
+pub(crate) struct RunJob {
+    job: super::win_job::JobGuard,
+    #[cfg(test)]
+    busy: Arc<AtomicBool>,
+}
+
+impl RunJob {
+    /// The job's own count of its processes.
+    pub(crate) fn processes(&self) -> Option<u32> {
+        #[cfg(test)]
+        if self.busy.load(Ordering::SeqCst) {
+            return Some(1);
+        }
+        self.job.active_processes()
+    }
+
+    /// End everything in the job and wait up to `limit`. True only when the
+    /// job reports no process.
+    fn end(&self, limit: Duration) -> bool {
+        self.job.terminate();
+        let started = std::time::Instant::now();
+        loop {
+            if self.processes() == Some(0) {
+                return true;
+            }
+            if started.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Ends the job on every way out of `run_inner`, early returns included.
+struct EndOnExit<'a> {
+    container: &'a AppContainer,
+    job: Option<Arc<RunJob>>,
+}
+
+impl EndOnExit<'_> {
+    /// True when no process of the job is left. Otherwise the job is kept in
+    /// the container's unfinished list.
+    fn end(&mut self) -> bool {
+        let Some(job) = self.job.take() else { return true };
+        #[allow(unused_mut)]
+        let mut limit = END_LIMIT;
+        #[cfg(test)]
+        {
+            let ms = self.container.end_test.limit_ms.load(Ordering::SeqCst);
+            if ms != 0 {
+                limit = Duration::from_millis(ms);
+            }
+            *self.container.end_test.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
+        }
+        if job.end(limit) {
+            return true;
+        }
+        self.container.unfinished.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+        false
+    }
+}
+
+impl Drop for EndOnExit<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
 
 /// The security descriptor and DACL of a file or folder.
 struct Dacl {
@@ -433,6 +546,24 @@ unsafe fn from_wide_ptr(p: *const u16) -> String {
 }
 
 impl AppContainer {
+    fn new(name: String, sid: Psid) -> Self {
+        Self {
+            name,
+            sid,
+            unfinished: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            end_test: EndTest::default(),
+        }
+    }
+
+    /// True when no job of this container has a process left. Ends again any
+    /// that still do.
+    pub fn all_ended(&self) -> bool {
+        let mut jobs = self.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.retain(|j| !j.end(Duration::ZERO));
+        jobs.is_empty()
+    }
+
     /// Create a new profile. An existing profile with the same name is
     /// refused rather than reused: run names are random, so an existing one
     /// was not created by this run and must not be borrowed.
@@ -454,7 +585,7 @@ impl AppContainer {
         if hr != 0 || sid.is_null() {
             return Err(format!("Could not create AppContainer profile '{}' (HRESULT 0x{:08X}).", name, hr as u32));
         }
-        Ok(Self { name: name.to_string(), sid })
+        Ok(Self::new(name.to_string(), sid))
     }
 
     /// The SID Windows derives from a profile name. Works whether or not
@@ -466,7 +597,7 @@ impl AppContainer {
         if hr != 0 || sid.is_null() {
             return Err(format!("Could not derive the SID of AppContainer '{}' (HRESULT 0x{:08X}).", name, hr as u32));
         }
-        Ok(Self { name: name.to_string(), sid })
+        Ok(Self::new(name.to_string(), sid))
     }
 
     pub fn name(&self) -> &str {
@@ -581,12 +712,21 @@ impl AppContainer {
     /// Ok(n): n items were changed and nothing for this SID remains.
     /// Err: something could not be read or changed, or an entry remains.
     pub fn remove_from_tree(&self, root: &Path) -> Result<usize, String> {
+        self.remove_from_tree_except(root, &|_| false)
+    }
+
+    /// `remove_from_tree`, leaving the folders `skip` names as they are, with
+    /// what is in them: they are restored from their own record.
+    pub(super) fn remove_from_tree_except(&self, root: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<usize, String> {
         let _lock = acl_lock()?;
         let mut changed = 0usize;
         let mut errors: Vec<String> = Vec::new();
         let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
         while let Some(p) = queue.pop_front() {
             let Some(is_dir) = plain_item(&p) else { continue };
+            if skip(&p) {
+                continue;
+            }
             match read_dacl(&p) {
                 Ok(d) => {
                     if unsafe { dacl_has_sid(d.dacl, self.sid) } {
@@ -606,7 +746,7 @@ impl AppContainer {
                 }
             }
         }
-        let left = self.items_with_sid(root);
+        let left = self.items_with_sid_except(root, skip);
         if !left.is_empty() {
             errors.push(format!(
                 "{} item(s) still carry an entry for this sandbox run, first: {}",
@@ -624,10 +764,24 @@ impl AppContainer {
     /// Every item under `root` (root included, reparse points skipped) whose
     /// DACL has an ACE for this SID, or that could not be checked.
     pub fn items_with_sid(&self, root: &Path) -> Vec<PathBuf> {
+        self.items_with_sid_except(root, &|_| false)
+    }
+
+    /// Those of `folders` with something of this SID in or below them. Only
+    /// reads.
+    fn folders_with_sid(&self, mut folders: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+        folders.retain(|f| !self.items_with_sid(f).is_empty());
+        folders
+    }
+
+    fn items_with_sid_except(&self, root: &Path, skip: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(p) = stack.pop() {
             let Some(is_dir) = plain_item(&p) else { continue };
+            if skip(&p) {
+                continue;
+            }
             match read_dacl(&p) {
                 Ok(d) if unsafe { dacl_has_sid(d.dacl, self.sid) } => out.push(p.clone()),
                 Ok(_) | Err(ERROR_FILE_NOT_FOUND) | Err(ERROR_PATH_NOT_FOUND) => {}
@@ -702,6 +856,7 @@ impl AppContainer {
     ///
     /// The process is created suspended, put in a kill-on-close job object
     /// before it runs any code, and killed if it outlives `timeout`.
+    #[allow(dead_code)]
     pub fn run(
         &self,
         program: &Path,
@@ -710,9 +865,29 @@ impl AppContainer {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<ConfinedOutput, String> {
-        unsafe { self.run_inner(program, command_line, cwd, env, timeout) }
+        let never = AtomicBool::new(false);
+        let tail = OutputTail::new(super::DEFAULT_MAX_OUTPUT);
+        self.run_opts(program, command_line, cwd, env, timeout, &never, &tail)
     }
 
+    /// `run`, plus: `cancel` is checked every 50 ms and, once set, ends the
+    /// whole job (the command and anything it started); output goes into
+    /// `tail` (capped, readable while the command runs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_opts(
+        &self,
+        program: &Path,
+        command_line: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+        timeout: Duration,
+        cancel: &AtomicBool,
+        tail: &OutputTail,
+    ) -> Result<ConfinedOutput, String> {
+        unsafe { self.run_inner(program, command_line, cwd, env, timeout, cancel, tail) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn run_inner(
         &self,
         program: &Path,
@@ -720,6 +895,8 @@ impl AppContainer {
         cwd: &Path,
         env: &[(String, String)],
         timeout: Duration,
+        cancel: &AtomicBool,
+        tail: &OutputTail,
     ) -> Result<ConfinedOutput, String> {
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
@@ -849,48 +1026,88 @@ impl AppContainer {
             Some(j) if j.assign_pid(pi.dw_process_id) => j,
             _ => {
                 TerminateProcess(process.0, 1);
+                WaitForSingleObject(process.0, END_LIMIT.as_millis() as u32);
                 return Err("Could not place the sandboxed process in its job object; it was killed before running.".into());
             }
+        };
+        let mut running = EndOnExit {
+            container: self,
+            job: Some(Arc::new(RunJob {
+                job,
+                #[cfg(test)]
+                busy: self.end_test.busy.clone(),
+            })),
         };
 
         let out_file = std::fs::File::from_raw_handle(out_r.take());
         let err_file = std::fs::File::from_raw_handle(err_r.take());
-        let read_all = |mut f: std::fs::File| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = f.read_to_end(&mut buf);
-                buf
-            })
+        // Readers drain continuously into capped buffers, so a chatty
+        // command never blocks on a full pipe and never fills memory.
+        let read_all = |f: std::fs::File, buf: std::sync::Arc<std::sync::Mutex<super::CappedBuf>>| {
+            std::thread::spawn(move || super::drain_into(f, &buf))
         };
-        let out_t = read_all(out_file);
-        let err_t = read_all(err_file);
+        let out_t = read_all(out_file, tail.stdout.clone());
+        let err_t = read_all(err_file, tail.stderr.clone());
 
         if ResumeThread(thread.0) == u32::MAX {
             TerminateProcess(process.0, 1);
         }
         drop(thread);
 
-        let millis = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
-        let wait = WaitForSingleObject(process.0, millis);
-        let timed_out = wait == WAIT_TIMEOUT;
-        if wait != WAIT_OBJECT_0 {
+        // Wait in slices so a stop request is seen within ~50 ms.
+        let started = std::time::Instant::now();
+        let (mut timed_out, mut cancelled) = (false, false);
+        loop {
+            let wait = WaitForSingleObject(process.0, 50);
+            if wait == WAIT_OBJECT_0 {
+                break;
+            }
+            if wait != WAIT_TIMEOUT {
+                // WAIT_FAILED: treat as a timeout and end the job.
+                timed_out = true;
+            } else if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+            } else if started.elapsed() >= timeout {
+                timed_out = true;
+            } else {
+                continue;
+            }
+            // End the whole job: the command and everything it started.
+            if let Some(j) = &running.job {
+                j.job.terminate();
+            }
             TerminateProcess(process.0, 1);
             WaitForSingleObject(process.0, 5_000);
+            break;
         }
         let mut code: u32 = 0;
-        let exit_code = if !timed_out && GetExitCodeProcess(process.0, &mut code) != 0 {
+        let exit_code = if !timed_out && !cancelled && GetExitCodeProcess(process.0, &mut code) != 0 {
             Some(code as i32)
         } else {
             None
         };
         drop(process);
-        // Grandchildren could still hold the pipes open. Closing the job
-        // (kill-on-close) ends every process left in it, so the readers see
-        // EOF. Nothing started by a sandboxed command outlives it.
-        drop(job);
-        let stdout = out_t.join().unwrap_or_default();
-        let stderr = err_t.join().unwrap_or_default();
-        Ok(ConfinedOutput { exit_code, stdout, stderr, timed_out })
+        // Grandchildren could still be running and holding the pipes open.
+        // End the job and wait until it has no process: nothing started by a
+        // sandboxed command outlives this call, and no permission of the run
+        // is removed while one does.
+        let not_ended = !running.end();
+        if not_ended {
+            // The readers are not joined: a remaining process could hold a
+            // pipe open.
+        } else {
+            let _ = out_t.join();
+            let _ = err_t.join();
+        }
+        // The command did run, so this is not an error: an error from here
+        // means nothing was started.
+        // The note goes in front of the capped output, so neither the size
+        // limit nor a later cut to the first part of the text drops it.
+        let mut stderr = tail.stderr_bytes();
+        if not_ended {
+            stderr.splice(0..0, NOT_ENDED_NOTE.bytes());
+        }
+        Ok(ConfinedOutput { exit_code, stdout: tail.stdout_bytes(), stderr, timed_out, cancelled, not_ended })
     }
 }
 
@@ -912,6 +1129,10 @@ pub fn delete_profile(name: &str) -> bool {
 }
 
 const JOURNAL_HEADER: &str = "harnessd-sandbox-run v1";
+/// An entry of a run that holds hooks folders (see `git_hooks_hold`). The
+/// same length as `JOURNAL_HEADER`, which it replaces in place. An earlier
+/// TOOL does not know it and leaves the entry alone.
+const JOURNAL_HEADER_HELD: &str = "harnessd-sandbox-run v2";
 
 /// Share mode for journal entries: other processes may delete the file but
 /// not open it for reading or writing. So an open handle on an entry is a
@@ -925,17 +1146,22 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 /// One sandboxed run's AppContainer identity, from creation to cleanup.
 ///
 /// Before the profile is created, a journal entry `<name>.run` recording
-/// the workspace is written to `journal_dir`, and the handle to it stays
-/// open (and locked) until cleanup is over. When the scope ends (normal
-/// exit, error, timeout or panic) the workspace ACE is removed, the profile
-/// is deleted, and only then the journal entry is removed. If the gateway
-/// dies before that, the lock is released by Windows, and
+/// the workspace (and any extra granted folder, such as a gateway-owned
+/// agent home, one per line) is written to `journal_dir`, and the handle to
+/// it stays open (and locked) until cleanup is over. When the scope ends
+/// (normal exit, error, timeout, cancel or panic) the ACEs are removed, the
+/// profile is deleted, and only then the journal entry is removed. If the
+/// gateway dies before that, the lock is released by Windows, and
 /// `recover_stale_runs` finishes the cleanup at the next start.
 pub struct RunScope {
     container: AppContainer,
     ws: PathBuf,
+    /// Extra folders granted with the workspace's access (agent home).
+    extra: Vec<PathBuf>,
     journal_entry: PathBuf,
     journal_lock: Option<std::fs::File>,
+    /// Kept until the run's processes are gone (see `keep_until_ended`).
+    holds: Vec<Box<dyn std::any::Any + Send>>,
     granted: bool,
     done: bool,
 }
@@ -943,11 +1169,24 @@ pub struct RunScope {
 impl RunScope {
     /// Journal the run (and lock the entry), then create its profile.
     /// Fails closed.
+    #[allow(dead_code)]
     pub fn begin(journal_dir: &Path, name: &str, ws: &Path) -> Result<Self, String> {
+        Self::begin_with(journal_dir, name, ws, &[])
+    }
+
+    /// `begin`, also journaling `extra` folders that `grant` will open to
+    /// this run (and cleanup will close again).
+    pub fn begin_with(journal_dir: &Path, name: &str, ws: &Path, extra: &[PathBuf]) -> Result<Self, String> {
         use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
         if !is_run_name(name) {
             return Err(format!("'{}' is not a sandbox run name", name));
+        }
+        for p in std::iter::once(ws).chain(extra.iter().map(|p| p.as_path())) {
+            let s = p.to_string_lossy();
+            if s.is_empty() || s.contains(['\n', '\r']) {
+                return Err(format!("'{}' cannot be recorded in the sandbox run journal", s.escape_default()));
+            }
         }
         std::fs::create_dir_all(journal_dir)
             .map_err(|e| format!("Could not create the sandbox run journal {}: {}", journal_dir.display(), e))?;
@@ -958,17 +1197,25 @@ impl RunScope {
             .share_mode(FILE_SHARE_DELETE)
             .open(&entry)
             .map_err(|e| format!("Could not record the sandbox run in {}: {}", entry.display(), e))?;
-        let body = format!("{}\n{}\n", JOURNAL_HEADER, ws.display());
+        let mut body = format!("{}\n{}\n", JOURNAL_HEADER, ws.display());
+        for p in extra {
+            body.push_str(&format!("{}\n", p.display()));
+        }
         if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
             let _ = std::fs::remove_file(&entry);
             return Err(format!("Could not record the sandbox run in {}: {}", entry.display(), e));
         }
-        match AppContainer::create_new(name) {
+        let made = AppContainer::create_new(name);
+        #[cfg(test)]
+        let made = made.map(|c| test_controls(c, ws));
+        match made {
             Ok(container) => Ok(Self {
                 container,
                 ws: ws.to_path_buf(),
+                extra: extra.to_vec(),
                 journal_entry: entry,
                 journal_lock: Some(f),
+                holds: Vec::new(),
                 granted: false,
                 done: false,
             }),
@@ -984,22 +1231,64 @@ impl RunScope {
         &self.container
     }
 
-    /// Grant the workspace to this run's SID.
+    /// The folder this run is journaled in.
+    pub(super) fn journal_dir(&self) -> Result<PathBuf, String> {
+        self.journal_entry.parent().map(Path::to_path_buf).ok_or_else(|| "the sandbox run journal has no folder".to_string())
+    }
+
+    /// Mark the entry, on disk, as a run that holds hooks folders.
+    pub(super) fn mark_holding(&mut self) -> Result<(), String> {
+        use std::io::{Seek, Write};
+        let f = self.journal_lock.as_mut().ok_or("the sandbox run is already over")?;
+        f.seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| f.write_all(JOURNAL_HEADER_HELD.as_bytes()))
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("the sandbox run journal could not be updated: {}", e))
+    }
+
+    /// Test hook: let go of the holds now, as the end of the run would.
+    #[cfg(test)]
+    pub(super) fn drop_holds(&mut self) {
+        self.holds.clear();
+    }
+
+    /// Grant the workspace (and the extra folders) to this run's SID, with
+    /// write access only when `write` is true.
     pub fn grant(&mut self, write: bool) -> Result<(), String> {
         // Marked first: if the call fails part-way, cleanup still checks
         // for (and removes) an entry.
         self.granted = true;
-        self.container.grant_dir(&self.ws, write)
+        self.container.grant_dir(&self.ws, write)?;
+        for p in &self.extra {
+            self.container.grant_dir(p, write)?;
+        }
+        Ok(())
     }
 
-    /// Remove the ACE, delete the profile, then drop the journal entry.
+    /// Keep `hold` until no process of this run is left. It is then dropped
+    /// before the run's permissions are removed.
+    pub fn keep_until_ended<T: Send + 'static>(&mut self, hold: T) {
+        self.holds.push(Box::new(hold));
+    }
+
+    /// Remove the ACEs, delete the profile, then drop the journal entry.
     /// Idempotent. On error the journal entry is kept (and unlocked when
-    /// the scope is dropped) for the next start's recovery.
+    /// the scope is dropped) for the next start's recovery. The entry is
+    /// also kept when something of this run is left below a folder with a
+    /// record, so that a later recovery cleans it.
     pub fn finish(&mut self) -> Result<(), String> {
         if self.done {
             return Ok(());
         }
+        // Not a failure: the cleanup is done later (see `Drop`).
+        if !self.container.all_ended() {
+            return Ok(());
+        }
+        while let Some(hold) = self.holds.pop() {
+            drop(hold);
+        }
         let mut errors = Vec::new();
+        let passed_over = std::cell::RefCell::new(BTreeSet::new());
         if self.granted {
             // Remove the root entry; inheritance propagation removes the
             // copies below. Propagation was observed to skip children it
@@ -1007,13 +1296,26 @@ impl RunScope {
             // `incomplete_removal_keeps_journal_entry`), so the result is
             // always verified by reading the tree, and anything left is
             // removed item by item.
-            let fast = self.container.revoke_dir(&self.ws);
-            if fast.is_err() || !self.container.items_with_sid(&self.ws).is_empty() {
-                if let Err(e) = self.container.remove_from_tree(&self.ws) {
-                    errors.push(match fast {
-                        Err(f) => format!("{} Tree cleanup: {}", f, e),
-                        Ok(_) => e,
-                    });
+            let dirs: Vec<PathBuf> = std::iter::once(self.ws.clone()).chain(self.extra.iter().cloned()).collect();
+            // A folder that could not be given back keeps its entries, or it
+            // could not be given back at the next start either.
+            let recorded = self.journal_dir().ok().map(|j| super::git_hooks_hold::recorded(&j));
+            let skip = |p: &Path| {
+                let has_record = recorded.as_ref().is_some_and(|r| r(p));
+                if has_record {
+                    passed_over.borrow_mut().insert(p.to_path_buf());
+                }
+                has_record
+            };
+            for dir in &dirs {
+                let fast = self.container.revoke_dir(dir);
+                if fast.is_err() || !self.container.items_with_sid_except(dir, &skip).is_empty() {
+                    if let Err(e) = self.container.remove_from_tree_except(dir, &skip) {
+                        errors.push(match fast {
+                            Err(f) => format!("{} Tree cleanup: {}", f, e),
+                            Ok(_) => e,
+                        });
+                    }
                 }
             }
         }
@@ -1023,9 +1325,15 @@ impl RunScope {
         if !errors.is_empty() {
             return Err(errors.join(" "));
         }
-        // Removed while still locked, so no other process can see the entry
-        // in an unlocked state before it is gone.
-        let _ = std::fs::remove_file(&self.journal_entry);
+        let left = self.container.folders_with_sid(passed_over.into_inner());
+        if left.is_empty() {
+            // Removed while still locked, so no other process can see the
+            // entry in an unlocked state before it is gone.
+            let _ = std::fs::remove_file(&self.journal_entry);
+        } else {
+            tracing::info!(run = %self.container.name, folders = %folder_list(&left), "Sandbox: these folders still have a record; cleanup below them is done later");
+            passed_over_entries().insert(self.journal_entry.clone(), left);
+        }
         self.journal_lock = None;
         self.done = true;
         Ok(())
@@ -1041,30 +1349,94 @@ impl RunScope {
     }
 }
 
+impl RunScope {
+    /// Move everything to a thread that cleans up once the run's processes
+    /// are gone. Until then the holds, the permissions and the journal lock
+    /// all stay.
+    fn finish_when_ended(&mut self) {
+        let later = RunScope {
+            container: std::mem::replace(&mut self.container, AppContainer::new(String::new(), ptr::null_mut())),
+            ws: std::mem::take(&mut self.ws),
+            extra: std::mem::take(&mut self.extra),
+            journal_entry: std::mem::take(&mut self.journal_entry),
+            journal_lock: self.journal_lock.take(),
+            holds: std::mem::take(&mut self.holds),
+            granted: self.granted,
+            done: false,
+        };
+        self.done = true;
+        // If the thread cannot start, the run is left as it is (never
+        // cleaned up early); the next gateway start finishes it.
+        let later = std::mem::ManuallyDrop::new(later);
+        let spawned = std::thread::Builder::new().name("sandbox-run-end".into()).spawn(move || {
+            let later = std::mem::ManuallyDrop::into_inner(later);
+            while !later.container.all_ended() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            drop(later);
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "Sandbox cleanup postponed to the next gateway start");
+        }
+    }
+}
+
 impl Drop for RunScope {
     fn drop(&mut self) {
+        if !self.done && !self.container.all_ended() {
+            tracing::warn!("A sandboxed process has not ended yet; its cleanup waits for it");
+            self.finish_when_ended();
+            return;
+        }
         if let Err(e) = self.finish() {
             tracing::warn!(error = %e, "Sandbox cleanup incomplete; it will be retried at the next gateway start");
         }
     }
 }
 
+/// True while the gateway that owns run `name` holds its journal entry.
+pub(super) fn run_is_live(journal_dir: &Path, name: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let entry = journal_dir.join(format!("{}.run", name));
+    match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(entry) {
+        Ok(_) => false,
+        // Held, or not known: only a missing entry means it is over.
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Journal entries this process has kept because something of the run is left
+/// below folders with a record. An entry is tried again here only once one of
+/// its folders no longer has one, and otherwise at the next start.
+static PASSED_OVER: std::sync::Mutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn passed_over_entries() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+    PASSED_OVER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn folder_list(folders: &BTreeSet<PathBuf>) -> String {
+    folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
 /// Finish cleanup for runs whose gateway process is gone (crash, kill,
-/// power loss). Only journal entries named `harnessd.run.<32 hex>.run` with
+/// power loss), and for runs whose entry was kept. Only journal entries named `harnessd.run.<32 hex>.run` with
 /// the expected header are considered, and only when no live process holds
 /// the entry's lock: a run of another gateway that is still running is left
 /// alone. For each stale run, every ACE for that exact SID is removed from
 /// the recorded folder and everything below it (not relying on the root
 /// still having one), the result is verified, the profile is deleted, and
 /// only then the entry is removed. If anything is left, the entry stays for
-/// the next attempt. Anything else in the journal folder, other ACEs, and
-/// other profiles are left alone.
+/// the next attempt. A folder with a record is passed over, and the entry
+/// stays until everything it names is cleaned or gone. Anything else in the
+/// journal folder, other ACEs, and other profiles are left alone.
 ///
 /// Returns one line per entry looked at, for the log.
 pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
-    let mut log = Vec::new();
+    // Hooks folders first, while the runs that held them are still listed.
+    let mut log = super::git_hooks_hold::recover(journal_dir);
+    let recorded = super::git_hooks_hold::recorded(journal_dir);
     let Ok(rd) = std::fs::read_dir(journal_dir) else { return log };
     for entry in rd.flatten() {
         let path = entry.path();
@@ -1092,11 +1464,20 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
             continue;
         }
         let mut lines = body.lines();
-        let (Some(JOURNAL_HEADER), Some(ws)) = (lines.next(), lines.next()) else {
+        let (Some(JOURNAL_HEADER | JOURNAL_HEADER_HELD), Some(ws)) = (lines.next(), lines.next()) else {
             log.push(format!("{}: journal entry not in the expected format, left in place", name));
             continue;
         };
-        let ws = PathBuf::from(ws);
+        // The workspace, then any extra folder the run was granted (an agent
+        // home), one per line.
+        let dirs: Vec<PathBuf> = std::iter::once(ws)
+            .chain(lines.filter(|l| !l.is_empty()))
+            .map(PathBuf::from)
+            .collect();
+        // (Not held over the walk, which takes the permissions lock.)
+        if passed_over_entries().get(&path).is_some_and(|folders| folders.iter().all(|p| recorded(p))) {
+            continue;
+        }
         let container = match AppContainer::derive(name) {
             Ok(c) => c,
             Err(e) => {
@@ -1104,9 +1485,36 @@ pub fn recover_stale_runs(journal_dir: &Path) -> Vec<String> {
                 continue;
             }
         };
-        let removed = container.remove_from_tree(&ws);
+        let passed_over = std::cell::RefCell::new(BTreeSet::new());
+        let skip = |p: &Path| {
+            let has_record = recorded(p);
+            if has_record {
+                passed_over.borrow_mut().insert(p.to_path_buf());
+            }
+            has_record
+        };
+        let mut removed: Result<usize, String> = Ok(0);
+        for d in &dirs {
+            match (container.remove_from_tree_except(d, &skip), &mut removed) {
+                (Ok(n), Ok(total)) => *total += n,
+                (Err(e), Ok(_)) => removed = Err(e),
+                (Err(e), Err(prev)) => prev.push_str(&format!(" {}", e)),
+                (Ok(_), Err(_)) => {}
+            }
+        }
         let deleted = delete_profile(name);
+        let left = container.folders_with_sid(passed_over.into_inner());
+        passed_over_entries().remove(&path);
         match (&removed, deleted) {
+            (Ok(n), true) if !left.is_empty() => {
+                log.push(format!(
+                    "{}: entry kept, {} still has a record and is cleaned below later ({} item(s) changed)",
+                    name,
+                    folder_list(&left),
+                    n
+                ));
+                passed_over_entries().insert(path.clone(), left);
+            }
             (Ok(n), true) => {
                 let _ = std::fs::remove_file(&path);
                 log.push(format!("{}: cleaned up ({} item(s) changed)", name, n));
@@ -1173,6 +1581,10 @@ pub struct ConfinedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    pub cancelled: bool,
+    /// A process of the run had not ended when the call returned. The run's
+    /// permissions stay until none is left.
+    pub not_ended: bool,
 }
 
 /// Quote one argument per the MSVC C runtime rules used by most Windows
@@ -1266,7 +1678,17 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    const T: Duration = Duration::from_secs(20);
+    /// Per-launch timeout: 20 s, tripled on CI runners (`CI=true`), which
+    /// are slower and shared.
+    static T: std::sync::LazyLock<Duration> =
+        std::sync::LazyLock::new(|| Duration::from_secs(if std::env::var("CI").as_deref() == Ok("true") { 60 } else { 20 }));
+
+    /// These tests change ACLs, create and delete AppContainer profiles and
+    /// run recovery; they run one at a time so none sees another's state.
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn new_profile() -> String {
         new_run_name()
@@ -1311,7 +1733,7 @@ mod tests {
     }
 
     fn run(profile: &str, mode: SandboxMode, ws: &Path, parts: &[&str]) -> LaunchOutput {
-        let out = launch_in_appcontainer(&journal_of(ws), profile, &mode, ws, parts, T).expect("launch");
+        let out = launch_in_appcontainer(&journal_of(ws), profile, &mode, ws, parts, *T).expect("launch");
         assert_cleaned(profile, ws);
         out
     }
@@ -1323,6 +1745,7 @@ mod tests {
 
     #[test]
     fn appcontainer_blocks_reads_outside_workspace() {
+        let _serial = serial_guard();
         let f = fixture();
         let secret = f.secret.to_string_lossy().to_string();
 
@@ -1355,6 +1778,7 @@ mod tests {
 
     #[test]
     fn appcontainer_confines_writes_to_workspace() {
+        let _serial = serial_guard();
         let f = fixture();
         let escaped = f.outside.join("escaped_dir");
         let escaped_s = escaped.to_string_lossy().to_string();
@@ -1382,6 +1806,7 @@ mod tests {
 
     #[test]
     fn appcontainer_has_no_loopback_network() {
+        let _serial = serial_guard();
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let curl = PathBuf::from(&root).join(r"System32\curl.exe");
         assert!(curl.is_file(), "curl.exe ships with Windows 10 1803+ and 11; needed for this test");
@@ -1406,11 +1831,12 @@ mod tests {
 
     #[test]
     fn appcontainer_setup_failure_fails_closed() {
+        let _serial = serial_guard();
         let f = fixture();
         let before = acl_sddl(&f.ws);
         // A name that is not a run name: refused, nothing runs.
         let bad = format!("{}{}", "x".repeat(70), "\\bad");
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &bad, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &bad, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], *T);
         assert!(res.is_err(), "launch with an unusable profile must fail");
         assert!(res.unwrap_err().starts_with("Not run:"));
         assert!(!f.ws.join("must_not_exist").exists());
@@ -1419,7 +1845,7 @@ mod tests {
         // this run): refused rather than reused, and left alone.
         let p = new_profile();
         let squatter = AppContainer::create_new(&p).expect("pre-create profile");
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "must_not_exist"], *T);
         let err = res.expect_err("an existing profile must not be reused");
         assert!(err.contains("already exists"), "{}", err);
         assert!(!f.ws.join("must_not_exist").exists());
@@ -1430,20 +1856,21 @@ mod tests {
 
         // cmd.exe metacharacters in builtin arguments are refused, not run.
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["echo", "hi", "&", "mkdir", "chained"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["echo", "hi", "&", "mkdir", "chained"], *T);
         assert!(res.is_err());
         assert!(!f.ws.join("chained").exists());
         assert!(!profile_exists(&p));
 
         // Unknown program: refused.
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["no-such-program-xyz"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["no-such-program-xyz"], *T);
         assert!(res.is_err());
         assert!(!profile_exists(&p));
     }
 
     #[test]
     fn appcontainer_timeout_kills_process() {
+        let _serial = serial_guard();
         let f = fixture();
         let p = new_profile();
         let start = Instant::now();
@@ -1504,6 +1931,7 @@ mod tests {
     /// run created still carries the run's SID.
     #[test]
     fn workspace_acl_restored_after_success_failure_and_timeout() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let original = tree_sddl(&f.ws);
         let fake_exe = f.outside.join("not_a_program.exe");
@@ -1511,9 +1939,9 @@ mod tests {
         let fake_exe = fake_exe.to_string_lossy().to_string();
 
         let cases: Vec<(&str, SandboxMode, Vec<&str>, Duration)> = vec![
-            ("success", SandboxMode::WorkspaceWrite, vec!["mkdir", "created_by_run"], T),
-            ("failure", SandboxMode::WorkspaceWrite, vec!["cmd.exe", "/D", "/C", "exit", "7"], T),
-            ("launch error", SandboxMode::ReadOnly, vec![fake_exe.as_str()], T),
+            ("success", SandboxMode::WorkspaceWrite, vec!["mkdir", "created_by_run"], *T),
+            ("failure", SandboxMode::WorkspaceWrite, vec!["cmd.exe", "/D", "/C", "exit", "7"], *T),
+            ("launch error", SandboxMode::ReadOnly, vec![fake_exe.as_str()], *T),
             (
                 "timeout",
                 SandboxMode::WorkspaceWrite,
@@ -1549,6 +1977,7 @@ mod tests {
     /// is exactly the original (no revoked entry restored).
     #[test]
     fn concurrent_acl_changes_do_not_clobber_each_other() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         for i in 0..40 {
             std::fs::write(f.ws.join(format!("f{}.txt", i)), "x").unwrap();
@@ -1591,6 +2020,7 @@ mod tests {
     /// leaves everything that is not provably from a harnessd run alone.
     #[test]
     fn crashed_run_is_recovered_without_touching_others() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let journal = tempfile::tempdir().unwrap();
         let original = tree_sddl(&f.ws);
@@ -1643,6 +2073,7 @@ mod tests {
     /// the test cannot affect a gateway installed on this machine.)
     #[test]
     fn legacy_fixed_profile_entries_are_removed() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let original = tree_sddl(&f.ws);
         let legacy = [
@@ -1682,6 +2113,55 @@ mod tests {
             len: *mut u32,
         ) -> Bool;
         fn SetFileSecurityW(path: *const u16, info: u32, sd: *mut c_void) -> Bool;
+        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> Bool;
+        fn AdjustTokenPrivileges(token: Handle, disable_all: Bool, new: *const TokenPrivilege1, len: u32, prev: *mut c_void, ret: *mut u32) -> Bool;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    #[repr(C, packed(4))]
+    struct TokenPrivilege1 {
+        count: u32,
+        luid: u64,
+        attributes: u32,
+    }
+
+    /// Disable the privileges that let an administrator rewrite any DACL
+    /// (restore, backup, take ownership, security) in this test process.
+    /// The Windows CI runner is an elevated admin and its Git Bash (MSYS2)
+    /// enables backup/restore for the processes it starts, so the "entry
+    /// that cannot be removed" this test builds was removable there. The
+    /// gateway itself never enables them; the test now runs as it would.
+    /// Returns the names that were enabled before, for the failure message.
+    fn disable_override_privileges() -> Vec<&'static str> {
+        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+        const TOKEN_QUERY: u32 = 0x0008;
+        let mut was = Vec::new();
+        unsafe {
+            let mut tok: Handle = ptr::null_mut();
+            assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) != 0);
+            let tok = OwnedHandle(tok);
+            for name in ["SeRestorePrivilege", "SeBackupPrivilege", "SeTakeOwnershipPrivilege", "SeSecurityPrivilege"] {
+                let w = wide_str(name);
+                let mut luid = 0u64;
+                if LookupPrivilegeValueW(ptr::null(), w.as_ptr(), &mut luid) == 0 {
+                    continue;
+                }
+                let tp = TokenPrivilege1 { count: 1, luid, attributes: 0 };
+                let mut prev = TokenPrivilege1 { count: 0, luid: 0, attributes: 0 };
+                let mut len = 0u32;
+                if AdjustTokenPrivileges(tok.0, 0, &tp, std::mem::size_of::<TokenPrivilege1>() as u32, &mut prev as *mut _ as *mut c_void, &mut len) != 0
+                    && prev.count == 1
+                    && prev.attributes & 0x2 != 0
+                {
+                    was.push(name);
+                }
+            }
+        }
+        was
     }
 
     /// Set `path`'s DACL to exactly `sddl` with the low-level call that does
@@ -1725,6 +2205,7 @@ mod tests {
     #[test]
     #[ignore = "helper; only run as a child process by other tests"]
     fn child_process_helper() {
+        let _serial = serial_guard();
         use std::io::Write;
         let Ok(role) = std::env::var(CHILD_ENV) else { return };
         let journal = PathBuf::from(std::env::var("HARNESSD_TEST_JOURNAL").unwrap_or_default());
@@ -1796,6 +2277,7 @@ mod tests {
     /// before the grant and while the run is active.
     #[test]
     fn second_gateway_recovery_leaves_live_runs_alone() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let journal = journal_of(&f.ws);
         let original = tree_sddl(&f.ws);
@@ -1838,6 +2320,7 @@ mod tests {
     /// cleans the run up. Uses a real second process and TerminateProcess.
     #[test]
     fn killed_gateway_process_run_is_recovered() {
+        let _serial = serial_guard();
         use std::io::BufRead;
         let f = lifecycle_fixture();
         let journal = journal_of(&f.ws);
@@ -1874,6 +2357,7 @@ mod tests {
     /// come back, and the ACL ends where it started.
     #[test]
     fn concurrent_processes_do_not_lose_acl_updates() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         for i in 0..40 {
             std::fs::write(f.ws.join(format!("f{}.txt", i)), "x").unwrap();
@@ -1904,6 +2388,7 @@ mod tests {
     /// have inherited copies. Recovery must still clean the whole tree.
     #[test]
     fn recovery_repairs_children_when_root_has_no_entry() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let journal = journal_of(&f.ws);
         let original = tree_sddl(&f.ws);
@@ -1937,6 +2422,9 @@ mod tests {
     /// later attempt finishes once the obstacle is gone.
     #[test]
     fn incomplete_removal_keeps_journal_entry() {
+        let _serial = serial_guard();
+        let had = disable_override_privileges();
+        eprintln!("override privileges enabled before this test (now disabled): {:?}", had);
         // Part A: observe propagation order and error reporting.
         let f = lifecycle_fixture();
         let locked = f.ws.join("locked.txt");
@@ -1973,8 +2461,18 @@ mod tests {
         scope.simulate_crash();
 
         let entry = journal.join(format!("{}.run", p));
+        let before = dacl_sddl(&stuck);
+        let owner = std::process::Command::new("icacls").arg(&stuck).output().map(|o| text(&o.stdout)).unwrap_or_default();
         let log = recover_stale_runs(&journal);
-        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))), "{:?}", log);
+        assert!(
+            log.iter().any(|l| l.starts_with(&format!("{}: cleanup incomplete, entry kept", p))),
+            "{:?}\noverride privileges that were enabled: {:?}\nstuck DACL before recovery: {:?}\nafter: {:?}\nicacls before: {}",
+            log,
+            had,
+            before,
+            dacl_sddl(&stuck),
+            owner
+        );
         assert!(entry.exists(), "journal entry removed although an entry for the SID remains");
         let c = AppContainer::derive(&p).unwrap();
         assert_eq!(c.items_with_sid(&f.ws), vec![stuck.clone()]);
@@ -2005,6 +2503,184 @@ mod tests {
         assert!(!entry.exists() && !profile_exists(&p));
     }
 
+    /// The number a record of `dir` has in its name.
+    fn record_number(dir: &Path) -> String {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FILE_ID_INFO: i32 = 18;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(h: Handle, class: i32, info: *mut c_void, len: u32) -> Bool;
+        }
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).unwrap();
+        let mut id = [0u64; 3];
+        let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FILE_ID_INFO, id.as_mut_ptr().cast(), 24) };
+        assert!(ok != 0, "no file number for {}", dir.display());
+        format!("{:016x}-{:016x}{:016x}", id[0], id[2], id[1])
+    }
+
+    /// A record of `dir` that stays until it is deleted: it says it is of
+    /// another version, so it is left as it is.
+    fn add_record(journal: &Path, dir: &Path) -> PathBuf {
+        let record = journal.join(format!("git-{}.held", record_number(dir)));
+        std::fs::write(&record, r#"{"version":2}"#).unwrap();
+        record
+    }
+
+    /// A granted run over `f.ws` whose `sub` folder has its own permissions,
+    /// with the run's entry in them, and a record.
+    fn run_with_recorded_folder(f: &Fixture) -> (RunScope, String, PathBuf) {
+        let journal = journal_of(&f.ws);
+        let name = new_run_name();
+        let mut scope = RunScope::begin(&journal, &name, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let sid = scope.container().sid_string();
+        let sub = f.ws.join("sub");
+        set_dacl_raw(&sub, &format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;OW)(A;OICI;FA;;;WD)", sid));
+        let record = add_record(&journal, &sub);
+        (scope, name, record)
+    }
+
+    fn entry_of(ws: &Path, name: &str) -> PathBuf {
+        journal_of(ws).join(format!("{}.run", name))
+    }
+
+    fn lines_of<'a>(log: &'a [String], name: &str) -> Vec<&'a String> {
+        log.iter().filter(|l| l.starts_with(&format!("{}:", name))).collect()
+    }
+
+    #[test]
+    fn a_folder_with_a_record_keeps_the_run_listed_until_it_can_be_cleaned() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (mut scope, name, record) = run_with_recorded_folder(&f);
+        let sub = f.ws.join("sub");
+        // Only what is below the recorded folder carries the run's entry.
+        strip_sid_from_item_only(&sub, &scope.container().sid_string());
+        scope.finish().unwrap();
+        drop(scope);
+        let c = AppContainer::derive(&name).unwrap();
+        assert!(entry_of(&f.ws, &name).exists(), "the run is no longer listed");
+        assert!(!run_is_live(&journal, &name));
+        assert!(!c.is_granted_on(&f.ws) && !c.is_granted_on(&sub), "setup: the folders themselves have no entry");
+        assert!(c.is_granted_on(&sub.join("deeper").join("note.txt")), "setup: nothing is left below");
+        let log = recover_stale_runs(&journal);
+        assert!(lines_of(&log, &name).is_empty(), "tried while the record is there: {:?}", log);
+
+        std::fs::remove_file(record).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+        assert!(c.items_with_sid(&f.ws).is_empty(), "left: {:?}", c.items_with_sid(&f.ws));
+        assert!(!entry_of(&f.ws, &name).exists());
+        // Cleaning leaves the folder's own permissions as they were.
+        let sddl = dacl_sddl(&sub).unwrap();
+        let flags = &sddl[..sddl.find('(').unwrap()];
+        assert!(flags.starts_with("D:P"), "inherits again: {}", sddl);
+        assert_eq!(sddl.matches('(').count(), 2, "{}", sddl);
+        assert!(sddl.contains(";;;OW)") && sddl.contains(";;;WD)"), "{}", sddl);
+    }
+
+    #[test]
+    fn recovery_passes_over_a_recorded_folder_once_and_returns_to_it() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (scope, name, record) = run_with_recorded_folder(&f);
+        scope.simulate_crash();
+        let c = AppContainer::derive(&name).unwrap();
+        let sub = f.ws.join("sub");
+
+        let log = recover_stale_runs(&journal);
+        let lines = lines_of(&log, &name);
+        assert!(lines.len() == 1 && lines[0].contains("entry kept") && lines[0].contains(&sub.display().to_string()), "{:?}", log);
+        assert!(entry_of(&f.ws, &name).exists(), "the run is no longer listed");
+        assert!(!c.is_granted_on(&f.ws) && c.is_granted_on(&sub));
+
+        // Another run left behind is still cleaned up, and new runs work.
+        let other = lifecycle_fixture();
+        let other_name = new_run_name();
+        let mut left = RunScope::begin(&journal, &other_name, &other.ws).unwrap();
+        left.grant(true).unwrap();
+        left.simulate_crash();
+        let log = recover_stale_runs(&journal);
+        assert!(lines_of(&log, &name).is_empty(), "tried again: {:?}", log);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", other_name))), "{:?}", log);
+        let new_name = new_run_name();
+        let mut new = RunScope::begin(&journal, &new_name, &other.ws).unwrap();
+        new.grant(true).unwrap();
+        new.finish().unwrap();
+        assert!(!journal.join(format!("{}.run", new_name)).exists());
+        assert!(entry_of(&f.ws, &name).exists() && c.is_granted_on(&sub));
+
+        std::fs::remove_file(record).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+        assert!(c.items_with_sid(&f.ws).is_empty() && !entry_of(&f.ws, &name).exists());
+    }
+
+    #[test]
+    fn a_recorded_folder_that_is_gone_no_longer_keeps_the_run_listed() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (scope, name, record) = run_with_recorded_folder(&f);
+        scope.simulate_crash();
+        recover_stale_runs(&journal);
+        assert!(entry_of(&f.ws, &name).exists(), "setup: the run is not listed");
+
+        std::fs::remove_dir_all(f.ws.join("sub")).unwrap();
+        let log = recover_stale_runs(&journal);
+        assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+        assert!(!entry_of(&f.ws, &name).exists());
+        std::fs::remove_file(record).unwrap();
+    }
+
+    #[test]
+    fn only_the_run_with_a_recorded_folder_stays_listed() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let other = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        let (mut with, name, record) = run_with_recorded_folder(&f);
+        let other_name = new_run_name();
+        let mut without = RunScope::begin(&journal, &other_name, &other.ws).unwrap();
+        without.grant(true).unwrap();
+        with.finish().unwrap();
+        without.finish().unwrap();
+        assert!(entry_of(&f.ws, &name).exists(), "the run with the record is no longer listed");
+        assert!(!journal.join(format!("{}.run", other_name)).exists(), "the other run is still listed");
+
+        std::fs::remove_file(record).unwrap();
+        recover_stale_runs(&journal);
+        assert!(!entry_of(&f.ws, &name).exists());
+    }
+
+    #[test]
+    fn a_recorded_folder_with_nothing_of_the_run_left_does_not_keep_it() {
+        let _serial = serial_guard();
+        let f = lifecycle_fixture();
+        let journal = journal_of(&f.ws);
+        // `sub` inherits, so cleaning the workspace cleans it too.
+        std::fs::create_dir_all(&journal).unwrap();
+        let record = add_record(&journal, &f.ws.join("sub"));
+        for crashed in [false, true] {
+            let name = new_run_name();
+            let mut scope = RunScope::begin(&journal, &name, &f.ws).unwrap();
+            scope.grant(true).unwrap();
+            if crashed {
+                scope.simulate_crash();
+                let log = recover_stale_runs(&journal);
+                assert!(log.iter().any(|l| l.starts_with(&format!("{}: cleaned up", name))), "{:?}", log);
+            } else {
+                scope.finish().unwrap();
+            }
+            assert!(!entry_of(&f.ws, &name).exists(), "still listed (crashed: {})", crashed);
+        }
+        std::fs::remove_file(record).unwrap();
+    }
+
     fn stuck_file(ws: &Path) -> PathBuf {
         let p = ws.join("stuck2.txt");
         if !p.exists() {
@@ -2018,6 +2694,7 @@ mod tests {
     /// to the folder it points at.
     #[test]
     fn junction_in_workspace_is_not_followed() {
+        let _serial = serial_guard();
         let f = lifecycle_fixture();
         let target = f.outside.join("target_dir");
         std::fs::create_dir_all(&target).unwrap();
@@ -2054,7 +2731,9 @@ mod tests {
     }
 
     #[test]
-    fn run_names_are_random_and_recognised() {        let a = new_run_name();
+    fn run_names_are_random_and_recognised() {
+        let _serial = serial_guard();
+        let a = new_run_name();
         let b = new_run_name();
         assert_ne!(a, b);
         assert!(is_run_name(&a) && is_run_name(&b));
@@ -2067,6 +2746,7 @@ mod tests {
     /// Windows: resolved from PATH and actually run inside the container.
     #[test]
     fn git_runs_inside_appcontainer() {
+        let _serial = serial_guard();
         let f = fixture();
         let ws = std::fs::canonicalize(&f.ws).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap();
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -2074,6 +2754,11 @@ mod tests {
         let git = match resolve_program("git", &dirs) {
             Ok(g) => g,
             Err(e) => {
+                assert!(
+                    !super::super::sandbox_required_for_test(),
+                    "HARNESS_REQUIRE_SANDBOX=1 but git was not found for the AppContainer git test ({})",
+                    e
+                );
                 eprintln!("SKIPPED: git is not installed on this machine ({})", e);
                 return;
             }
@@ -2096,7 +2781,30 @@ mod tests {
         assert_system_wide_advice(&text(&ver.stderr));
             return;
         }
-        assert_eq!(ver.exit_code, Some(0), "git --version in container: {} {}", text(&ver.stdout), text(&ver.stderr));
+        if ver.exit_code != Some(0) {
+            // Diagnostics for the failure report: can the container open
+            // the NUL device at all (git opens /dev/null, i.e. NUL, at start)?
+            let mut probes = Vec::new();
+            for parts in [
+                ["cmd.exe", "/D", "/C", "type nul"],
+                ["cmd.exe", "/D", "/C", "echo x> nul"],
+                ["cmd.exe", "/D", "/C", r"echo x> \\.\nul"],
+                ["cmd.exe", "/D", "/C", r"echo x> \\?\GLOBALROOT\Device\Null"],
+                ["cmd.exe", "/D", "/C", "echo x> con"],
+            ] {
+                let p = new_profile();
+                let o = run(&p, SandboxMode::ReadOnly, &f.ws, &parts);
+                probes.push(format!("{:?} -> {:?} {}", parts, o.exit_code, text(&o.stderr).trim()));
+            }
+            panic!(
+                "git --version in container (git at {}): exit {:?}: {} {}\nNUL probes: {:?}",
+                git.display(),
+                ver.exit_code,
+                text(&ver.stdout),
+                text(&ver.stderr),
+                probes
+            );
+        }
         assert!(text(&ver.stdout).contains("git version"));
 
         let p = new_profile();
@@ -2109,6 +2817,7 @@ mod tests {
     /// working directory, and relative program paths are refused.
     #[test]
     fn program_lookup_never_uses_workspace_or_cwd() {
+        let _serial = serial_guard();
         let f = fixture();
         let ws = std::fs::canonicalize(&f.ws).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap();
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -2139,7 +2848,7 @@ mod tests {
         assert!(resolve_program("whoami", &dirs).is_ok());
 
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &["planted"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &["planted"], *T);
         assert!(res.is_err(), "bare name resolved from the workspace");
         assert!(!profile_exists(&p));
     }
@@ -2148,6 +2857,7 @@ mod tests {
     /// plain-language user-folder explanation appended to its error output.
     #[test]
     fn user_folder_program_failure_says_why() {
+        let _serial = serial_guard();
         let f = fixture(); // lives under %TEMP%, inside the user profile
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let exe = f.outside.join("tool.exe");
@@ -2155,7 +2865,7 @@ mod tests {
         let exe_s = std::fs::canonicalize(&exe).map(|p| super::super::strip_verbatim_prefix(&p)).unwrap().to_string_lossy().to_string();
 
         let p = new_profile();
-        let out = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], T).expect("launch");
+        let out = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::ReadOnly, &f.ws, &[&exe_s, "/no-such-flag"], *T).expect("launch");
         assert_ne!(out.exit_code, Some(0));
         assert!(text(&out.stderr).contains("user folder"), "{}", text(&out.stderr));
         assert_system_wide_advice(&text(&out.stderr));
@@ -2163,6 +2873,7 @@ mod tests {
     }
     #[test]
     fn null_dacl_workspace_is_refused() {
+        let _serial = serial_guard();
         let f = fixture();
         let ws_w = wide(f.ws.as_os_str());
         let rc = unsafe {
@@ -2170,7 +2881,7 @@ mod tests {
         };
         assert_eq!(rc, 0, "could not set a null DACL on the temp workspace");
         let p = new_profile();
-        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "x"], T);
+        let res = launch_in_appcontainer(&journal_of(&f.ws), &p, &SandboxMode::WorkspaceWrite, &f.ws, &["mkdir", "x"], *T);
         let err = res.expect_err("null-DACL workspace must be refused");
         assert!(err.contains("null DACL"), "{}", err);
         assert!(!f.ws.join("x").exists());
@@ -2179,6 +2890,7 @@ mod tests {
 
     #[test]
     fn quoting_round_trips_simple_args() {
+        let _serial = serial_guard();
         assert_eq!(quote_arg("abc"), "abc");
         assert_eq!(quote_arg("a b"), "\"a b\"");
         assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
@@ -2187,5 +2899,173 @@ mod tests {
         assert!(cmd_builtin_safe("hello"));
         assert!(!cmd_builtin_safe("a&b"));
         assert!(!cmd_builtin_safe("%PATH%"));
+    }
+
+    // ---- A run ends only when its job is empty ------------------------
+
+    /// What the launcher passes; Windows needs LOCALAPPDATA.
+    fn job_env() -> Vec<(String, String)> {
+        ["SystemRoot", "LOCALAPPDATA"].iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect()
+    }
+
+    fn run_in_scope(scope: &RunScope, ws: &Path, line: &str, cancel: &AtomicBool) -> Result<ConfinedOutput, String> {
+        let tail = OutputTail::new(64 * 1024);
+        scope.container().run_opts(Path::new(&cmd_exe()), &format!("cmd.exe /D /C {}", line), ws, &job_env(), *T, cancel, &tail)
+    }
+
+    fn count_after_run(scope: &RunScope) -> Option<u32> {
+        scope.container().end_test.last.lock().unwrap().as_ref().expect("no job was recorded").processes()
+    }
+
+    /// `child.cmd` marks that it started and then never ends by itself.
+    fn endless_child(ws: &Path) {
+        std::fs::write(ws.join("child.cmd"), "@echo off\r\necho x> started\r\nfor /l %%i in (1,0,2) do rem\r\n").unwrap();
+    }
+
+    #[test]
+    fn a_child_left_running_is_gone_when_the_run_returns() {
+        let _serial = serial_guard();
+        let f = fixture();
+        endless_child(&f.ws);
+        std::fs::write(
+            f.ws.join("parent.cmd"),
+            "@echo off\r\nstart \"\" /b cmd.exe /D /C child.cmd >nul 2>&1 <nul\r\n:wait\r\nif not exist started goto wait\r\n",
+        )
+        .unwrap();
+        let mut scope = RunScope::begin(&journal_of(&f.ws), &new_run_name(), &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let out = run_in_scope(&scope, &f.ws, "parent.cmd", &AtomicBool::new(false)).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{} {}", text(&out.stdout), text(&out.stderr));
+        assert!(f.ws.join("started").exists(), "the child did not start");
+        assert_eq!(count_after_run(&scope), Some(0));
+        scope.finish().unwrap();
+    }
+
+    #[test]
+    fn a_stopped_run_has_no_process_when_it_returns() {
+        let _serial = serial_guard();
+        let f = fixture();
+        endless_child(&f.ws);
+        let mut scope = RunScope::begin(&journal_of(&f.ws), &new_run_name(), &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let (cancel, started) = (cancel.clone(), f.ws.join("started"));
+            std::thread::spawn(move || {
+                let from = Instant::now();
+                while !started.exists() && from.elapsed() < *T {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            })
+        };
+        let out = run_in_scope(&scope, &f.ws, "child.cmd", &cancel).unwrap();
+        stopper.join().unwrap();
+        assert!(out.cancelled);
+        assert!(f.ws.join("started").exists(), "the command did not start");
+        assert_eq!(count_after_run(&scope), Some(0));
+        scope.finish().unwrap();
+    }
+
+    /// Records whether the run's permission was still there when it was
+    /// dropped.
+    struct SeesGrant(String, PathBuf, std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
+
+    impl Drop for SeesGrant {
+        fn drop(&mut self) {
+            let granted = AppContainer::derive(&self.0).unwrap().is_granted_on(&self.1);
+            self.2.lock().unwrap().push(granted);
+        }
+    }
+
+    /// The job's count is injected, so this does not depend on how fast
+    /// Windows ends a process.
+    #[test]
+    fn a_run_that_cannot_be_confirmed_ended_keeps_its_permissions() {
+        let _serial = serial_guard();
+        let f = fixture();
+        let journal = journal_of(&f.ws);
+        let name = new_run_name();
+        let entry = journal.join(format!("{}.run", name));
+        let dropped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut scope = RunScope::begin(&journal, &name, &f.ws).unwrap();
+        scope.grant(true).unwrap();
+        scope.keep_until_ended(SeesGrant(name.clone(), f.ws.clone(), dropped.clone()));
+        let busy = scope.container().end_test.busy.clone();
+        busy.store(true, Ordering::SeqCst);
+        scope.container().end_test.limit_ms.store(100, Ordering::SeqCst);
+
+        let out = run_in_scope(&scope, &f.ws, "exit 7", &AtomicBool::new(false)).expect("the command ran");
+        assert!(out.not_ended, "must not report an end");
+        assert_eq!(out.exit_code, Some(7));
+        assert!(text(&out.stderr).contains("could not confirm"), "{}", text(&out.stderr));
+        scope.finish().unwrap();
+        drop(scope);
+        // Handed to the waiter: everything is still in place.
+        let container = AppContainer::derive(&name).unwrap();
+        assert!(container.is_granted_on(&f.ws), "permission removed while a process was reported");
+        assert!(dropped.lock().unwrap().is_empty(), "hold dropped while a process was reported");
+        assert!(entry.exists() && profile_exists(&name));
+        assert!(recover_stale_runs(&journal).iter().any(|l| l.contains("in use")));
+
+        // The waiting run holds up no other: same folder and another one.
+        let other = fixture();
+        for ws in [&f.ws, &other.ws] {
+            let p = new_run_name();
+            let out = run(&p, SandboxMode::WorkspaceWrite, ws, &["cmd.exe", "/D", "/C", "exit", "0"]);
+            assert_eq!(out.exit_code, Some(0));
+        }
+        assert!(container.is_granted_on(&f.ws) && entry.exists(), "another run cleaned up the waiting one");
+
+        busy.store(false, Ordering::SeqCst);
+        let from = Instant::now();
+        while entry.exists() && from.elapsed() < *T {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_cleaned(&name, &f.ws);
+        assert_eq!(*dropped.lock().unwrap(), vec![true], "the hold is dropped once, before the permission goes");
+    }
+
+    #[test]
+    fn an_unconfirmed_end_keeps_the_note_and_how_the_command_ended() {
+        let _serial = serial_guard();
+        const CAP: usize = 64;
+        let noisy = "for /l %i in (1,1,200) do @echo abcdefghij 1>&2";
+        let endless = "for /l %i in (1,0,2) do rem";
+        for (case, line, stop, timeout) in
+            [("cut output", noisy, false, *T), ("stopped", endless, true, *T), ("timed out", endless, false, Duration::from_secs(1))]
+        {
+            let f = fixture();
+            let name = new_run_name();
+            let entry = journal_of(&f.ws).join(format!("{}.run", name));
+            let mut scope = RunScope::begin(&journal_of(&f.ws), &name, &f.ws).unwrap();
+            scope.grant(true).unwrap();
+            let busy = scope.container().end_test.busy.clone();
+            busy.store(true, Ordering::SeqCst);
+            scope.container().end_test.limit_ms.store(100, Ordering::SeqCst);
+            let tail = OutputTail::new(CAP);
+            let out = scope
+                .container()
+                .run_opts(Path::new(&cmd_exe()), &format!("cmd.exe /D /C {}", line), &f.ws, &job_env(), timeout, &AtomicBool::new(stop), &tail)
+                .expect("the command ran");
+            drop(scope);
+            assert!(out.not_ended, "{}", case);
+            assert_eq!(out.cancelled, case == "stopped", "{}", case);
+            assert_eq!(out.timed_out, case == "timed out", "{}", case);
+            assert_eq!(out.exit_code, (case == "cut output").then_some(0), "{}", case);
+            assert!(out.stderr.starts_with(NOT_ENDED_NOTE.as_bytes()), "{}: {}", case, text(&out.stderr));
+            // The output limit (plus its own "not kept" line) does not count the note.
+            assert!(out.stderr.len() < NOT_ENDED_NOTE.len() + CAP + 64, "{}: {}", case, out.stderr.len());
+            if case == "cut output" {
+                assert!(text(&out.stderr).contains("earlier bytes not kept"), "{}", text(&out.stderr));
+            }
+
+            busy.store(false, Ordering::SeqCst);
+            let from = Instant::now();
+            while entry.exists() && from.elapsed() < *T {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_cleaned(&name, &f.ws);
+        }
     }
 }

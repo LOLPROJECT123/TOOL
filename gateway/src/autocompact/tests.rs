@@ -1,0 +1,976 @@
+//! Loopback only: the "model" is the built-in stand-in or a counting server on
+//! this computer. No real provider is called.
+
+use super::{explain_too_long, outlook, threshold, Outlook, State, Target, CANNOT_HELP, COMPACTED, PINNED_TOO_MUCH};
+use crate::api::AppState;
+use crate::context_view::compose::{finish, Part};
+use crate::context_view::store as context;
+use crate::db::{Database, EventRecord};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use serde_json::{json, Value as Json};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, RwLock};
+use tower::ServiceExt;
+
+const ROOT: &str = "test-token-0123456789abcdef0123456789";
+
+struct Env {
+    _dir: tempfile::TempDir,
+    db: Database,
+    state: AppState,
+    app: Router,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.db_path = dir.path().join("harness.db");
+    cfg.auth_token = ROOT.into();
+    let state = AppState {
+        db: Database::open(&cfg.db_path).unwrap(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, ROOT).unwrap(),
+        config: cfg,
+        vault: crate::providers::SecretVault::default(),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+    };
+    Env { _dir: dir, db: state.db.clone(), app: crate::api::build_router(state.clone()), state }
+}
+
+async fn call_as(e: &Env, token: &str, method: &str, uri: &str, body: Option<Json>) -> (StatusCode, String) {
+    let b = Request::builder()
+        .method(method)
+        .uri(format!("/api{uri}"))
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {token}"));
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let res = e.app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn call(e: &Env, method: &str, uri: &str, body: Option<Json>) -> (StatusCode, Json) {
+    let (status, text) = call_as(e, ROOT, method, uri, body).await;
+    (status, serde_json::from_str(&text).unwrap_or(Json::String(text)))
+}
+
+/// A text the estimate counts as exactly `tokens`.
+fn text(tokens: usize) -> String {
+    "x".repeat((tokens as f64 * 3.8) as usize)
+}
+
+fn chat_with(e: &Env, provider: &str, model: &str, privacy: &str) -> String {
+    e.db.create_session("t", privacy, model, provider, "Auto", "Simple", "native").unwrap().id
+}
+
+fn chat(e: &Env) -> String {
+    chat_with(e, "local_builtin", "m", "local_only")
+}
+
+fn add(e: &Env, sid: &str, kind: &str, tokens: usize, pinned: bool) -> EventRecord {
+    let (actor, event) = match kind {
+        "tool" => ("tool", "tool_output"),
+        other => (other, "message"),
+    };
+    e.db.append_event(sid, actor, "x", event, json!({ "text": text(tokens), "tool": "t" }), pinned).unwrap()
+}
+
+/// `tokens` in messages short enough that no small window cuts them.
+fn bulk(e: &Env, sid: &str, kind: &str, tokens: usize, pinned: bool) {
+    for _ in 0..tokens / 1_000 {
+        add(e, sid, kind, 1_000, pinned);
+    }
+    if tokens % 1_000 > 0 {
+        add(e, sid, kind, tokens % 1_000, pinned);
+    }
+}
+
+/// `n` messages of `tokens` each, user and assistant in turn.
+fn seed(e: &Env, sid: &str, n: usize, tokens: usize) {
+    for i in 0..n {
+        add(e, sid, if i % 2 == 0 { "user" } else { "assistant" }, tokens, false);
+    }
+}
+
+fn events(e: &Env, sid: &str) -> Vec<EventRecord> {
+    e.db.list_events_since(sid, 0).unwrap()
+}
+
+fn summaries(e: &Env, sid: &str) -> Vec<EventRecord> {
+    events(e, sid).into_iter().filter(|ev| ev.event_type == "compaction_summary").collect()
+}
+
+async fn send(e: &Env, sid: &str, window: Option<i64>) -> Json {
+    let (status, v) = call(e, "POST", &format!("/sessions/{sid}/messages"), Some(json!({ "text": "hi", "context_limit": window }))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    v
+}
+
+async fn look(e: &Env, sid: &str, window: Option<i64>) -> Outlook {
+    let target = Target { provider: "local_builtin", model: "m", stated: window, endpoint: None };
+    outlook(&e.state, sid, &target).await.unwrap()
+}
+
+#[test]
+fn the_threshold_is_the_lowest_of_share_room_and_limit() {
+    // A large window: 85%. A small one: a quarter is kept for the reply.
+    assert_eq!(threshold(200_000, None), 170_000);
+    assert_eq!(threshold(20_000, None), 15_904);
+    assert_eq!(threshold(8_000, None), 6_000);
+    assert_eq!(threshold(200_000, Some(50_000)), 50_000);
+    assert_eq!(threshold(8_000, Some(50_000)), 6_000);
+}
+
+#[tokio::test]
+async fn the_states_change_at_the_threshold_itself() {
+    let e = env();
+    // Window, the last token count that is still only "soon".
+    for (window, at) in [(8_000_i64, 6_000_usize), (200_000, 170_000)] {
+        let sid = chat(&e);
+        seed(&e, &sid, 6, 100);
+        let soon = at * 9 / 10;
+        bulk(&e, &sid, "user", soon - 600 - 1, false);
+        assert_eq!(look(&e, &sid, Some(window)).await.state, State::Ok);
+        add(&e, &sid, "assistant", 1, false);
+        assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
+        bulk(&e, &sid, "user", at - soon - 1, false);
+        assert_eq!(look(&e, &sid, Some(window)).await.state, State::Soon);
+        add(&e, &sid, "assistant", 1, false);
+        let now = look(&e, &sid, Some(window)).await;
+        assert_eq!((now.threshold, now.next_message_tokens), (Some(at as i64), at as i64));
+        assert_eq!(now.state, State::NextMessage, "{}", now.message);
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_window_never_compacts_and_says_so() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 30, 1_000);
+    let v = send(&e, &sid, None).await;
+    assert!(v["compaction"].is_null() && v["auto_compaction_notice"].is_null(), "{v}");
+    assert!(summaries(&e, &sid).is_empty());
+    let (st, v) = call(&e, "GET", &format!("/sessions/{sid}/autocompact"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["outlook"]["state"], "unknown_window", "{v}");
+    assert!(v["outlook"]["message"].as_str().unwrap().contains("unknown"), "{v}");
+    assert!(v["outlook"]["window"]["value"].is_null() && v["outlook"]["threshold"].is_null(), "{v}");
+    assert!(v["outlook"]["next_message_tokens"].as_i64().unwrap() > 30_000, "{v}");
+    // A large window that is known is not cut at the old guess either.
+    let v = send(&e, &sid, Some(200_000)).await;
+    assert!(v["compaction"].is_null(), "{v}");
+    // Compacting by hand still works.
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    assert_eq!((st, v["ok"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+}
+
+#[tokio::test]
+async fn a_send_over_the_threshold_compacts_and_says_so_streamed_too() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"]["snapshot_id"].is_string(), "{v}");
+    assert_eq!(v["auto_compaction_notice"], COMPACTED);
+
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let body = json!({ "text": "hi", "context_limit": 8_000 });
+    let (st, frames) = call_as(&e, ROOT, "POST", &format!("/sessions/{sid}/messages/stream"), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{frames}");
+    assert_eq!(summaries(&e, &sid).len(), 1, "{frames}");
+    assert!(frames.contains(COMPACTED), "{frames}");
+}
+
+#[tokio::test]
+async fn off_and_limits_are_the_owners() {
+    let e = env();
+    let sid = chat(&e);
+    let own = format!("/sessions/{sid}/autocompact");
+    seed(&e, &sid, 12, 600);
+    let (st, _) = call(&e, "PUT", "/autocompact", Some(json!({ "enabled": false }))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    assert_eq!(look(&e, &sid, Some(8_000)).await.state, State::Off);
+    // The chat's own choice wins.
+    call(&e, "PUT", &own, Some(json!({ "enabled": true }))).await;
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_object());
+
+    // The lower of the two limits, and never above what the window allows.
+    for (global, chat_limit, at) in [(3_000, 5_000, 3_000), (3_000, 2_000, 2_000), (50_000, 40_000, 6_000)] {
+        call(&e, "PUT", "/autocompact", Some(json!({ "limit_tokens": global }))).await;
+        call(&e, "PUT", &own, Some(json!({ "limit_tokens": chat_limit }))).await;
+        assert_eq!(look(&e, &sid, Some(8_000)).await.threshold, Some(at));
+    }
+    let (st, _) = call(&e, "PUT", &own, Some(json!({ "limit_tokens": 0 }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let agent = crate::principal::issue_agent(
+        &e.db,
+        &crate::principal::IssueAgent {
+            agent_id: "helper".into(),
+            session_id: sid.clone(),
+            caps: vec![crate::principal::Cap::ToolsCall],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: None,
+        },
+    )
+    .unwrap()
+    .1;
+    for (method, uri) in [("GET", "/autocompact"), ("PUT", "/autocompact"), ("GET", own.as_str()), ("PUT", own.as_str())] {
+        let (st, _) = call_as(&e, &agent, method, uri, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn put_back_messages_stay_until_it_is_turned_on_again() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    let snapshot = v["compaction"]["snapshot_id"].as_str().unwrap().to_string();
+    let (st, v) = call(&e, "POST", &format!("/compaction/{snapshot}/undo"), Some(json!({ "session_id": sid }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    assert!(events(&e, &sid).iter().all(|ev| ev.event_type != "message" || !ev.compacted));
+    let now = look(&e, &sid, Some(8_000)).await;
+    assert_eq!(now.state, State::Off);
+    assert!(now.message.contains("paused"), "{}", now.message);
+    // A new limit alone does not end the pause.
+    let own = format!("/sessions/{sid}/autocompact");
+    call(&e, "PUT", &own, Some(json!({ "limit_tokens": 4_000 }))).await;
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    call(&e, "PUT", &own, Some(json!({ "enabled": true }))).await;
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_object());
+}
+
+#[tokio::test]
+async fn an_earlier_summary_keeps_its_lines_in_the_next() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    send(&e, &sid, Some(8_000)).await;
+    let first = summaries(&e, &sid).remove(0);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"].is_object(), "{v}");
+    let all = summaries(&e, &sid);
+    assert_eq!(all.len(), 2);
+    assert!(all[0].compacted && !all[1].compacted, "one summary is sent");
+    assert_eq!(all[0].payload, first.payload);
+    let old = first.payload["summary"]["lines"].as_array().unwrap();
+    let new = all[1].payload["summary"]["lines"].as_array().unwrap();
+    assert!(!old.is_empty() && new.starts_with(old), "{new:?}");
+    assert!(new.iter().all(|l| !l.as_str().unwrap().contains("summary:")), "{new:?}");
+    let text = all[1].payload["text"].as_str().unwrap();
+    let from = first.payload["range_seq"][0].as_i64().unwrap();
+    assert!(text.starts_with(&format!("[Earlier messages #{from}-")), "{text}");
+    assert!(text.contains(&format!("({} messages)", new.len())), "{text}");
+}
+#[tokio::test]
+async fn pinned_and_recent_messages_over_the_threshold_are_left_alone() {
+    let e = env();
+    let sid = chat(&e);
+    bulk(&e, &sid, "user", 6_500, true);
+    seed(&e, &sid, 8, 100);
+    let mut said = Vec::new();
+    for window in [8_000, 8_000, 200_000, 8_000] {
+        let v = send(&e, &sid, Some(window)).await;
+        assert!(v["compaction"].is_null(), "{v}");
+        said.push(v["auto_compaction_notice"].clone());
+    }
+    // Once, and again after the chat was back under the threshold.
+    assert_eq!(said, [json!(CANNOT_HELP), Json::Null, Json::Null, json!(CANNOT_HELP)]);
+    assert!(summaries(&e, &sid).is_empty());
+    // Where folding frees a good part of the window it is done, although
+    // the chat stays over.
+    let sid = chat(&e);
+    bulk(&e, &sid, "user", 6_500, true);
+    seed(&e, &sid, 12, 600);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"].is_object(), "{v}");
+}
+
+#[test]
+fn a_tool_result_stays_with_the_message_before_it() {
+    let e = env();
+    let folded = |sid: &str| events(&e, sid).iter().filter(|ev| ev.event_type != "compaction_summary").map(|ev| ev.compacted).collect::<Vec<_>>();
+    let compact = |sid: &str| {
+        let opts = crate::runtime::CompactOptions::new(8_000, 0.0, true);
+        crate::runtime::maybe_compact(&e.db, sid, &opts).unwrap().unwrap();
+    };
+    // The last four begin with a result: its call stays too.
+    let sid = chat(&e);
+    for kind in ["user", "assistant", "user", "assistant", "tool", "user", "assistant", "user"] {
+        add(&e, &sid, kind, 10, false);
+    }
+    compact(&sid);
+    assert_eq!(folded(&sid), [true, true, true, false, false, false, false, false]);
+    // A pinned result keeps its call.
+    let sid = chat(&e);
+    add(&e, &sid, "user", 10, false);
+    add(&e, &sid, "assistant", 10, false);
+    add(&e, &sid, "tool", 10, true);
+    seed(&e, &sid, 4, 10);
+    compact(&sid);
+    assert_eq!(folded(&sid), [true, false, false, false, false, false, false]);
+}
+
+#[tokio::test]
+async fn nothing_is_moved_under_a_reply_being_written() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    let epoch = e.state.agents.runs.begin(&sid).unwrap();
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("working")), "{v}");
+    e.state.agents.runs.abandon(&sid, &epoch);
+    e.db.update_session_status(&sid, "running").unwrap();
+    let (st, _) = call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(send(&e, &sid, Some(8_000)).await["compaction"].is_null());
+    assert!(summaries(&e, &sid).is_empty());
+}
+
+/// What the context view would have recorded for a reply.
+fn report(e: &Env, sid: &str, seq: i64, input: i64) {
+    context::insert(
+        &e.db,
+        &context::NewRequest {
+            session_id: sid.into(),
+            user_seq: seq,
+            provider: "local_builtin".into(),
+            model_asked: "m".into(),
+            context_limit: 8_000,
+            limit_stated: true,
+            composition: finish(&[(Part::CurrentMessage, 380)], 380, vec![]),
+            usage: Some(context::Usage { input_tokens: Some(input), ..context::Usage::default() }),
+            model_served: None,
+            prefix: None,
+            declined: false,
+            decline_category: None,
+            cut_off: false,
+        },
+        context::MAX_ROWS_PER_SESSION,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_last_report_counts_until_a_compaction() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 6, 100);
+    let asked = add(&e, &sid, "user", 100, false);
+    report(&e, &sid, asked.seq, 5_000);
+    add(&e, &sid, "assistant", 200, false);
+    add(&e, &sid, "user", 300, false);
+    // The report and everything stored since.
+    assert_eq!(look(&e, &sid, Some(200_000)).await.next_message_tokens, 5_500);
+    call(&e, "POST", &format!("/sessions/{sid}/compact"), None).await;
+    let after = look(&e, &sid, Some(200_000)).await.next_message_tokens;
+    assert!(after < 1_200, "the report is from before the compaction: {after}");
+}
+
+/// A server on this computer that says it has `window` tokens loaded and
+/// refuses every message with `refusal`; it counts the messages.
+async fn engine(window: i64, refusal: &'static str) -> (String, Arc<AtomicUsize>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let app = Router::new()
+        .route(
+            "/api/ps",
+            axum::routing::get(move || async move {
+                axum::Json(json!({ "models": [{ "name": "m", "context_length": window }] }))
+            }),
+        )
+        .fallback(move |uri: axum::http::Uri| {
+            // Only messages for a model, not questions about it.
+            let asked = uri.path().ends_with("/chat/completions") || uri.path() == "/api/chat";
+            if asked {
+                count.fetch_add(1, SeqCst);
+            }
+            async move {
+                let status = if asked { StatusCode::BAD_REQUEST } else { StatusCode::OK };
+                let body = if asked { json!({ "error": { "message": refusal } }) } else { json!({}) };
+                (status, axum::Json(body))
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, sent)
+}
+
+#[tokio::test]
+async fn a_queued_message_obeys_the_loaded_window_and_sends_one_request() {
+    let e = env();
+    let (address, sent) = engine(8_000, "no").await;
+    let sid = chat_with(&e, "ollama", "m", "local_only");
+    seed(&e, &sid, 12, 600);
+    let item = json!({ "text": "hi", "client_key": "k", "provider": "ollama", "model_id": "m", "endpoint": address });
+    let (st, v) = call(&e, "POST", &format!("/chat-queue/{sid}/items"), Some(item)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for _ in 0..3_000 {
+        if sent.load(SeqCst) > 0 && !e.state.agents.runs.is_working(&sid) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(summaries(&e, &sid).len(), 1);
+    // Compacting sent nothing: the one request is the message itself.
+    assert_eq!(sent.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn too_long_is_explained_and_nothing_is_sent_again() {
+    let e = env();
+    let (address, sent) = engine(0, "This model's maximum context length is 4096 tokens.").await;
+    // A server whose answer text reaches the owner; a stand-in key.
+    e.state.vault.set_key("openai_compat", "sk-test-not-real".into());
+    let sid = chat_with(&e, "openai_compat", "m", "api_ok");
+    seed(&e, &sid, 12, 600);
+    let body = json!({ "text": "hi", "endpoint": format!("{address}/v1") });
+    let (st, v) = call(&e, "POST", &format!("/sessions/{sid}/messages"), Some(body)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("/compact"), "{v}");
+    assert_eq!(sent.load(SeqCst), 1);
+    assert!(summaries(&e, &sid).is_empty());
+    assert_eq!(explain_too_long("Rate limit reached: too many tokens per minute.".into()), "Rate limit reached: too many tokens per minute.");
+}
+
+#[tokio::test]
+async fn an_address_elsewhere_is_not_asked_for_its_window() {
+    let e = env();
+    let target = Target { provider: "ollama", model: "m", stated: None, endpoint: Some("http://192.0.2.1:11434") };
+    assert!(super::window(&e.state, &target).await.value.is_none());
+    let (address, _) = engine(8_000, "no").await;
+    let address = format!("{address}/v1");
+    let target = Target { provider: "ollama", model: "m", stated: Some(32_000), endpoint: Some(&address) };
+    // What the engine has loaded wins over what the request names.
+    assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
+}
+
+/// Ollama's stand-in: `/api/ps` answers after `slow` ms, and lists the model
+/// only while `loaded`; it counts the messages sent to it.
+async fn ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
+    slow_ollama(window, slow, loaded, 0).await
+}
+
+/// `ollama`, whose replies take `reply` ms.
+async fn slow_ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>, reply: u64) -> (String, Arc<AtomicUsize>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let app = Router::new()
+        .route(
+            "/api/ps",
+            axum::routing::get(move || async move {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+                let models = if loaded.load(SeqCst) { json!([{ "name": "m", "context_length": window }]) } else { json!([]) };
+                axum::Json(json!({ "models": models }))
+            }),
+        )
+        .fallback(move |uri: axum::http::Uri, body: String| {
+            let count = count.clone();
+            async move {
+                if uri.path().ends_with("/chat/completions") {
+                    count.fetch_add(1, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(reply)).await;
+                    let reply = if body.contains("\"stream\":true") {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                    } else {
+                        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
+                    };
+                    return (StatusCode::OK, reply.to_string());
+                }
+                (StatusCode::OK, "{}".to_string())
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, sent)
+}
+
+/// A chat long enough for the engine to be asked, on an engine that takes
+/// `slow` ms to answer that and `reply` ms to answer a message.
+async fn waiting_chat(slow: u64, reply: u64) -> (Env, String, Arc<AtomicUsize>, Json) {
+    let e = env();
+    let (address, sent) = slow_ollama(8_000, slow, Arc::new(AtomicBool::new(true)), reply).await;
+    let sid = chat_with(&e, "ollama", "m", "local_only");
+    seed(&e, &sid, 12, 600);
+    (e, sid, sent, json!({ "text": "please answer", "endpoint": address }))
+}
+
+async fn pause(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+fn said(e: &Env, sid: &str, text: &str) -> usize {
+    events(e, sid).iter().filter(|v| v.payload["text"] == text).count()
+}
+
+fn free(e: &Env, sid: &str, path: &str) {
+    assert!(!e.state.agents.runs.is_working(sid), "{path}");
+    assert_ne!(e.db.get_session(sid).unwrap().unwrap().status, "running", "{path}");
+}
+
+#[tokio::test]
+async fn leaving_while_the_window_is_asked_loses_nothing() {
+    for path in ["messages/stream", "messages"] {
+        let (e, sid, sent, body) = waiting_chat(500, 0).await;
+        let uri = format!("/sessions/{sid}/{path}");
+        let gone = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            call_as(&e, ROOT, "POST", &uri, Some(body)),
+        )
+        .await;
+        assert!(gone.is_err(), "{path}: the client was to leave before the answer");
+        pause(1_500).await;
+        free(&e, &sid, path);
+        assert_eq!((said(&e, &sid, "please answer"), said(&e, &sid, "ok"), sent.load(SeqCst)), (1, 1, 1), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn stop_while_the_window_is_asked_sends_nothing() {
+    for path in ["messages/stream", "messages"] {
+        let (e, sid, sent, body) = waiting_chat(500, 0).await;
+        let uri = format!("/sessions/{sid}/{path}");
+        let stop = format!("/sessions/{sid}/cancel");
+        let (_, (st, v)) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body.clone())), async {
+            pause(150).await;
+            call(&e, "POST", &stop, None).await
+        });
+        assert_eq!((st, v["cancelled"].as_bool()), (StatusCode::OK, Some(true)), "{path}: {v}");
+        pause(300).await;
+        free(&e, &sid, path);
+        assert_eq!((said(&e, &sid, "please answer"), sent.load(SeqCst)), (1, 0), "{path}: kept, not sent");
+        // The Stop is spent: the next message goes out.
+        let (st, v) = call_as(&e, ROOT, "POST", &uri, Some(body)).await;
+        assert_eq!((st, sent.load(SeqCst)), (StatusCode::OK, 1), "{path}: {v}");
+        let (_, v) = call(&e, "POST", &stop, None).await;
+        assert_eq!(v["cancelled"].as_bool(), Some(false), "{path}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_for_a_long_reply() {
+    let (e, sid, _, body) = waiting_chat(0, 4_000).await;
+    let uri = format!("/sessions/{sid}/messages");
+    let stop = format!("/sessions/{sid}/cancel");
+    let (_, waited) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body)), async {
+        pause(1_000).await;
+        let began = std::time::Instant::now();
+        call(&e, "POST", &stop, None).await;
+        began.elapsed()
+    });
+    assert!(waited < std::time::Duration::from_millis(1_500), "{waited:?}");
+}
+
+#[tokio::test]
+async fn two_sends_at_once_keep_their_order() {
+    for path in ["messages", "messages/stream"] {
+        // The second send's own question takes 500 ms: the reply lasts longer.
+        let (e, sid, sent, body) = waiting_chat(500, 2_000).await;
+        let uri = format!("/sessions/{sid}/{path}");
+        let mut second = body.clone();
+        second["text"] = json!("and this");
+        let ((first, _), (next, v)) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body)), async {
+            pause(100).await;
+            call_as(&e, ROOT, "POST", &uri, Some(second)).await
+        });
+        assert_eq!(first, StatusCode::OK, "{path}");
+        let texts: Vec<Json> = events(&e, &sid)
+            .iter()
+            .filter(|ev| ev.payload["text"] == "please answer" || ev.payload["text"] == "and this")
+            .map(|ev| ev.payload["text"].clone())
+            .collect();
+        if path == "messages" {
+            assert_eq!((next, sent.load(SeqCst)), (StatusCode::OK, 2), "{v}");
+            assert_eq!(texts, [json!("please answer"), json!("and this")]);
+        } else {
+            // A streamed reply is one at a time: the second is told so.
+            assert_eq!(next, StatusCode::CONFLICT, "{v}");
+            assert!(v.contains("still working"), "{v}");
+            assert_eq!(texts, [json!("please answer")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_over_the_window_is_compacted_when_that_makes_it_fit() {
+    let e = env();
+    let sid = chat(&e);
+    bulk(&e, &sid, "user", 6_800, true);
+    seed(&e, &sid, 10, 200);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["compaction"].is_object(), "{v}");
+    assert_eq!(v["auto_compaction_notice"], COMPACTED);
+}
+
+#[tokio::test]
+async fn pinned_messages_that_fill_the_window_are_spoken_of_once() {
+    let e = env();
+    let sid = chat(&e);
+    bulk(&e, &sid, "user", 8_200, true);
+    seed(&e, &sid, 2, 10);
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert_eq!(v["auto_compaction_notice"], PINNED_TOO_MUCH, "{v}");
+    let v = send(&e, &sid, Some(8_000)).await;
+    assert!(v["auto_compaction_notice"].is_null(), "{v}");
+}
+
+/// A message that says its number, so that it can be found again.
+fn say(e: &Env, sid: &str, n: usize, tokens: usize) {
+    let who = if n % 2 == 0 { "user" } else { "assistant" };
+    let body = format!("MSG{n:04} {}", text(tokens));
+    e.db.append_event(sid, who, "x", "message", json!({ "text": body }), false).unwrap();
+}
+
+fn compact_by_hand(e: &Env, sid: &str) -> crate::runtime::CompactionResult {
+    let opts = crate::runtime::CompactOptions::new(8_000, 0.0, true);
+    crate::runtime::maybe_compact(&e.db, sid, &opts).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn the_range_covers_every_round_and_undo_is_newest_first() {
+    let e = env();
+    let sid = chat(&e);
+    let mut rounds = Vec::new();
+    for round in 0..3 {
+        for i in 0..10 {
+            say(&e, &sid, round * 10 + i, 20);
+        }
+        rounds.push(compact_by_hand(&e, &sid));
+    }
+    let first = rounds[0].range_seq[0];
+    for (n, summary) in summaries(&e, &sid).iter().enumerate() {
+        let p = &summary.payload;
+        assert_eq!(p["covers_from"].as_i64(), Some(first), "round {n}");
+        assert_eq!(p["range_seq"][0].as_i64(), Some(first), "round {n}");
+        assert_eq!(rounds[n].range_seq[0], first, "round {n}");
+        assert!(p["text"].as_str().unwrap().starts_with(&format!("[Earlier messages #{first}-")), "round {n}");
+    }
+    let originals = |sid: &str| events(&e, sid).iter().filter(|v| v.event_type == "message" && !v.compacted).count();
+    let undo = |snapshot: String| {
+        let e = &e;
+        let sid = sid.clone();
+        async move { call(e, "POST", &format!("/compaction/{snapshot}/undo"), Some(json!({ "session_id": sid }))).await }
+    };
+    for older in &rounds[..2] {
+        let (st, v) = undo(older.snapshot_id.clone()).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some("Put the newer ones back first.")), "{v}");
+    }
+    let before = originals(&sid);
+    let (st, v) = undo(rounds[2].snapshot_id.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // The third round's own messages and nothing older.
+    let messages = rounds[2].events_compacted - 1;
+    assert_eq!(originals(&sid), before + messages, "{v}");
+    for older in [&rounds[1], &rounds[0]] {
+        let (st, v) = undo(older.snapshot_id.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    assert_eq!(originals(&sid), 30);
+}
+
+#[test]
+fn a_summary_stored_without_covers_from_still_hands_on_its_range() {
+    let e = env();
+    let sid = chat(&e);
+    say(&e, &sid, 0, 20);
+    e.db.append_event(
+        &sid, "system", "auto_compactor", "compaction_summary",
+        json!({ "text": "[Earlier messages #1-#3]", "range_seq": [1, 3], "summary": { "lines": ["#1 user: old"] } }),
+        false,
+    )
+    .unwrap();
+    for i in 1..8 {
+        say(&e, &sid, i, 20);
+    }
+    let done = compact_by_hand(&e, &sid);
+    assert_eq!(done.range_seq[0], 1);
+    let new = summaries(&e, &sid).pop().unwrap();
+    assert_eq!(new.payload["covers_from"], 1);
+    assert_eq!(new.payload["summary"]["lines"][0], "#1 user: old");
+}
+
+#[test]
+fn a_secret_known_later_is_not_carried_into_the_next_summary() {
+    let e = env();
+    let sid = chat(&e);
+    let secret = "zq-later-known-value-31415926";
+    e.db.append_event(&sid, "user", "x", "message", json!({ "text": format!("code {secret}") }), false).unwrap();
+    for i in 0..8 {
+        say(&e, &sid, i, 10);
+    }
+    compact_by_hand(&e, &sid);
+    crate::sandbox::register_secret_value(secret);
+    for i in 8..16 {
+        say(&e, &sid, i, 10);
+    }
+    compact_by_hand(&e, &sid);
+    let new = summaries(&e, &sid).pop().unwrap().payload.to_string();
+    assert!(new.contains("code ") && !new.contains(secret), "{new}");
+}
+
+#[tokio::test]
+async fn a_small_window_compacts_seldom_and_keeps_the_newest_lines() {
+    for (window, tokens) in [(4_096_i64, 40_usize), (4_096, 150), (8_192, 40), (8_192, 150)] {
+        let e = env();
+        let sid = chat(&e);
+        let target = Target { provider: "local_builtin", model: "m", stated: Some(window), endpoint: None };
+        let profile = crate::runtime::small_window::profile_for_request(Some(window), "local_builtin", window).unwrap();
+        let cut = &profile.truncation;
+        let (turns, mut compactions) = (200, 0);
+        for turn in 0..turns {
+            say(&e, &sid, turn * 2, tokens);
+            let asked = super::ask(&e.state, &sid, &target, "").await;
+            let plan = super::decide(&e.state, &sid, asked, target.stated, Some(cut), false);
+            let (messages, done, used, _) = plan.compile(&e.db, &sid, window).unwrap();
+            compactions += usize::from(done.is_some());
+            assert!(used < threshold(window, None), "{window}/{tokens} turn {turn}: {used} tokens");
+            if let Some(newest) = summaries(&e, &sid).pop() {
+                let sent = &messages.iter().find(|m| m.role == "system").unwrap().content;
+                let last = newest.payload["summary"]["lines"].as_array().unwrap().last().unwrap().as_str().unwrap();
+                assert!(sent.contains(last), "{window}/{tokens} turn {turn}: the newest line is missing");
+                assert!(sent.len() <= cut.max_bytes && sent.lines().count() <= cut.max_lines, "{} bytes", sent.len());
+                assert!(sent.len() as i64 <= window * 38 / 80, "{} bytes of an eighth", sent.len());
+                let stored = newest.payload["summary"]["lines"].as_array().unwrap().len();
+                let listed = sent.lines().filter(|l| l.starts_with('#')).count();
+                let left_out = sent.lines().find_map(|l| l.strip_prefix("... ")?.split_once(" earlier messages not listed"));
+                if let Some((n, _)) = left_out {
+                    assert_eq!(n.parse::<usize>().unwrap() + listed, stored, "{sent}");
+                }
+                if stored > 70 {
+                    assert!(left_out.is_some(), "{sent}");
+                }
+            }
+            say(&e, &sid, turn * 2 + 1, tokens);
+        }
+        assert!(compactions > 0 && compactions * 4 <= turns, "{window}/{tokens}: {compactions} compactions");
+    }
+}
+
+/// One send as the handlers decide it, after the new message is stored: the
+/// tokens compiled, whether it compacted, and what the answer says.
+async fn decided(e: &Env, sid: &str, window: i64, cut: bool) -> (i64, bool, String) {
+    let target = Target { provider: "local_builtin", model: "m", stated: Some(window), endpoint: None };
+    let profile = crate::runtime::small_window::profile_for_request(Some(window), "ollama", window).unwrap();
+    let asked = super::ask(&e.state, sid, &target, "").await;
+    let plan = super::decide(&e.state, sid, asked, target.stated, cut.then_some(&profile.truncation), false);
+    let (_, done, used, _) = plan.compile(&e.db, sid, window).unwrap();
+    (used, done.is_some(), plan.notice(done.is_some()).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn large_pins_compact_only_to_fit_and_are_spoken_of_once() {
+    for (pins, cut) in [(6_300, true), (6_300, false), (6_400, true), (6_400, false)] {
+        let e = env();
+        let sid = chat(&e);
+        bulk(&e, &sid, "user", pins, true);
+        let (mut compactions, mut over, mut told, mut no_room) = (0, 0, 0, 0);
+        for turn in 0..200 {
+            say(&e, &sid, turn * 2, 120);
+            let (used, compacted, notice) = decided(&e, &sid, 8_000, cut).await;
+            if compacted {
+                compactions += 1;
+                assert!(used < 8_000, "{pins}/{cut} turn {turn}: compacted and still {used} tokens");
+            }
+            over += usize::from(used >= 8_000);
+            told += usize::from(notice.contains(PINNED_TOO_MUCH));
+            no_room += usize::from(notice.contains(CANNOT_HELP));
+            say(&e, &sid, turn * 2 + 1, 120);
+        }
+        println!("{pins}/{cut}: {compactions} compactions, {over} over, told {told} times, no room {no_room} times");
+        assert!(no_room <= 1, "{pins}/{cut}: no room said {no_room} times");
+        assert!(compactions > 0 && told <= 1, "{pins}/{cut}: {compactions} compactions, {over} over, told {told} times");
+        assert!(told == 1 || over == 0, "{pins}/{cut}: {over} over and not told");
+    }
+}
+
+#[tokio::test]
+async fn a_very_long_message_is_not_blamed_on_the_pins() {
+    let e = env();
+    let sid = chat(&e);
+    add(&e, &sid, "user", 10, true);
+    seed(&e, &sid, 6, 100);
+    add(&e, &sid, "user", 9_000, false);
+    for cut in [true, false] {
+        let (used, _, notice) = decided(&e, &sid, 8_000, cut).await;
+        assert!(used >= 8_000 && !notice.contains(PINNED_TOO_MUCH), "{used}: {notice}");
+    }
+}
+
+#[tokio::test]
+async fn a_pin_counts_as_no_more_than_a_small_window_sends_of_it() {
+    for (cut, blamed) in [(true, false), (false, true)] {
+        let e = env();
+        let sid = chat(&e);
+        add(&e, &sid, "user", 33_000, true);
+        seed(&e, &sid, 2, 10);
+        add(&e, &sid, "user", 10, false);
+        let (_, _, notice) = decided(&e, &sid, 32_000, cut).await;
+        assert_eq!(notice.contains(PINNED_TOO_MUCH), blamed, "cut {cut}: {notice}");
+    }
+}
+
+#[tokio::test]
+async fn settings_count_the_last_message_as_the_next_send_cuts_it() {
+    for reported in [false, true] {
+        let e = env();
+        let sid = chat(&e);
+        let long = add(&e, &sid, "user", 9_000, false);
+        if reported {
+            report(&e, &sid, long.seq, 9_100);
+        }
+        add(&e, &sid, "assistant", 420, false);
+        let now = look(&e, &sid, Some(8_000)).await;
+        assert!(now.next_message_tokens < 2_000, "{reported}: {}", now.next_message_tokens);
+        assert_eq!(now.state, State::Ok, "{reported}: {}", now.message);
+        add(&e, &sid, "user", 10, false);
+        let (_, compacted, notice) = decided(&e, &sid, 8_000, true).await;
+        assert!(!compacted && notice.is_empty(), "{reported}: {notice}");
+    }
+}
+
+#[tokio::test]
+async fn the_message_being_sent_counts_whole() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 2, 10);
+    add(&e, &sid, "user", 9_000, false);
+    let (_, _, notice) = decided(&e, &sid, 8_000, true).await;
+    assert_eq!(notice, CANNOT_HELP);
+}
+
+#[tokio::test]
+async fn a_panic_in_a_streamed_send_ends_its_run() {
+    for step in ["reserved", "writing"] {
+        let e = env();
+        let sid = chat(&e);
+        crate::api::PANIC_AT.lock().unwrap().insert((sid.clone(), step));
+        let uri = format!("/sessions/{sid}/messages/stream");
+        let call = call_as(&e, ROOT, "POST", &uri, Some(json!({ "text": "hi" })));
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .unwrap_or_else(|_| panic!("{step}: the answer never ended"));
+        if step == "reserved" {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        } else {
+            assert!(body.contains("Something went wrong while writing the reply."), "{body}");
+        }
+        free(&e, &sid, step);
+        assert_eq!(e.db.get_session(&sid).unwrap().unwrap().status, "error", "{step}");
+    }
+}
+
+/// A task that holds the guard of the run `epoch` and panics.
+async fn panics_holding(e: &Env, sid: &str, epoch: String) {
+    let guard = crate::api::EndOnPanic {
+        hub: e.state.agents.runs.clone(),
+        db: e.db.clone(),
+        session_id: sid.to_string(),
+        epoch,
+    };
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        tokio::task::yield_now().await;
+        panic!("a panic in a reply's task");
+    });
+    assert!(task.await.is_err());
+}
+
+#[tokio::test]
+async fn an_old_runs_panic_leaves_a_newer_run_alone() {
+    let e = env();
+    let sid = chat(&e);
+    let old = e.state.agents.runs.begin(&sid).unwrap();
+    e.state.agents.runs.abandon(&sid, &old);
+    e.state.agents.runs.begin(&sid).unwrap();
+    e.db.update_session_status(&sid, "running").unwrap();
+    panics_holding(&e, &sid, old).await;
+    assert!(e.state.agents.runs.is_working(&sid));
+    assert_eq!(e.db.get_session(&sid).unwrap().unwrap().status, "running");
+}
+
+#[tokio::test]
+async fn a_run_is_ended_although_the_database_panics() {
+    let e = env();
+    let sid = chat(&e);
+    let epoch = e.state.agents.runs.begin(&sid).unwrap();
+    let db = e.db.clone();
+    let poison = std::thread::spawn(move || db.with_conn(|_| -> anyhow::Result<()> { panic!("a panic holding the database") }));
+    assert!(poison.join().is_err());
+    panics_holding(&e, &sid, epoch).await;
+    assert!(!e.state.agents.runs.is_working(&sid));
+}
+
+#[tokio::test]
+async fn folding_that_would_free_next_to_nothing_is_not_done() {
+    let e = env();
+    let sid = chat(&e);
+    bulk(&e, &sid, "user", 5_900, true);
+    seed(&e, &sid, 40, 10);
+    // Over the threshold, and folding the short messages would only move
+    // their words into a summary.
+    let now = look(&e, &sid, Some(8_000)).await;
+    assert!(now.next_message_tokens >= 6_000, "{}", now.next_message_tokens);
+    assert_eq!(now.state, State::CannotHelp);
+    // Nor for a gain of a few dozen tokens that would bring it under.
+    let sid = chat(&e);
+    bulk(&e, &sid, "user", 5_420, true);
+    seed(&e, &sid, 10, 60);
+    let now = look(&e, &sid, Some(8_000)).await;
+    assert_eq!((now.next_message_tokens, now.state), (6_020, State::CannotHelp));
+}
+
+#[tokio::test]
+async fn the_notice_names_the_owners_limit_when_that_decided() {
+    let e = env();
+    let sid = chat(&e);
+    seed(&e, &sid, 12, 600);
+    call(&e, "PUT", &format!("/sessions/{sid}/autocompact"), Some(json!({ "limit_tokens": 3_000 }))).await;
+    let v = send(&e, &sid, Some(200_000)).await;
+    let notice = v["auto_compaction_notice"].as_str().unwrap();
+    assert!(notice.contains("your limit of 3000 tokens") && !notice.contains("model's window"), "{notice}");
+    assert!(notice.ends_with("Undo puts back the latest round."), "{notice}");
+}
+
+#[tokio::test]
+async fn an_unloaded_model_keeps_the_window_ollama_last_reported() {
+    let e = env();
+    let loaded = Arc::new(AtomicBool::new(false));
+    let (address, _) = ollama(8_000, 0, loaded.clone()).await;
+    let target = Target { provider: "ollama", model: "m", stated: None, endpoint: Some(&address) };
+    assert!(super::window(&e.state, &target).await.value.is_none(), "none known stays unknown");
+    loaded.store(true, SeqCst);
+    assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
+    loaded.store(false, SeqCst);
+    assert_eq!(super::window(&e.state, &target).await.value, Some(8_000.0));
+    let other = Target { model: "another", ..target };
+    assert!(super::window(&e.state, &other).await.value.is_none());
+}

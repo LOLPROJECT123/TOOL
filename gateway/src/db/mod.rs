@@ -1,13 +1,80 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub mod model_files;
+
+/// How long opening waits for another program that is preparing the same file.
+const OPEN_WAIT: Duration = Duration::from_secs(30);
+/// How long a statement waits for the write lock once the database is open.
+const RUNNING_WAIT: Duration = Duration::from_secs(5);
+/// What is said when the database cannot be prepared.
+const NOT_PREPARED: &str = "TOOL's database could not be prepared, and nothing in it was changed";
+
+/// Statements that happen together or not at all. On its own this is a
+/// transaction that holds the write lock from the start; inside a caller's
+/// transaction it is a savepoint of it. Dropped without `commit`, what it did
+/// is undone.
+pub(crate) struct Step<'c> {
+    conn: &'c Connection,
+    nested: bool,
+    open: bool,
+}
+
+pub(crate) fn begin_step(conn: &Connection) -> rusqlite::Result<Step<'_>> {
+    let nested = !conn.is_autocommit();
+    conn.execute_batch(if nested { "SAVEPOINT step" } else { "BEGIN IMMEDIATE" })?;
+    Ok(Step { conn, nested, open: true })
+}
+
+impl Step<'_> {
+    pub(crate) fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(if self.nested { "RELEASE step" } else { "COMMIT" })?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Step<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            // Fails only if SQLite has already undone everything itself.
+            let _ = self.conn.execute_batch(if self.nested { "ROLLBACK TO step; RELEASE step" } else { "ROLLBACK" });
+        }
+    }
+}
+
+/// Write-ahead logging. SQLite does not use the busy time limit for every
+/// part of this change, so a busy answer is asked again.
+fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && started.elapsed() < OPEN_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -28,6 +95,48 @@ pub struct SessionRecord {
     pub status: String, // idle | running | compacted | error
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A pending approval as the inbox and phone read it. Deliberately has no
+/// code field: those readers must never be able to pass a code on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub id: String,
+    pub session_id: String,
+    pub action_summary: String,
+    pub risk_level: String,
+    pub expires_at: String,
+    pub created_at: String,
+    /// Workspace folder name for sandbox approvals (#100); `None` otherwise.
+    pub workspace: Option<String>,
+    /// Server-derived requester the approval is bound to (`owner` /
+    /// `agent:<id>`); `None` for approvals that record none.
+    pub requested_by: Option<String>,
+}
+
+impl PendingApproval {
+    /// Past expiry or unparseable (fail closed).
+    pub fn is_expired(&self, now: chrono::DateTime<Utc>) -> bool {
+        match chrono::DateTime::parse_from_rfc3339(&self.expires_at) {
+            Ok(e) => now > e.with_timezone(&Utc),
+            Err(_) => true,
+        }
+    }
+}
+
+const PENDING_APPROVAL_COLS: &str = "id, session_id, action_summary, risk_level, expires_at, created_at, workspace, requested_by";
+
+fn map_pending_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingApproval> {
+    Ok(PendingApproval {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        action_summary: r.get(2)?,
+        risk_level: r.get(3)?,
+        expires_at: r.get(4)?,
+        created_at: r.get(5)?,
+        workspace: r.get(6)?,
+        requested_by: r.get(7)?,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +174,29 @@ pub struct UsageRecord {
     pub est_cost_usd: f64,
     pub cost_source: String, // estimated | reported
     pub created_at: String,
+    /// Cache writes and prefix stability (#68). Flattened in the API JSON.
+    #[serde(flatten, default)]
+    pub cache: UsageCacheFields,
+}
+
+/// Prompt-cache fields of a usage row (#68). `cached_tokens` stays the
+/// cache-read count; `input_tokens` includes reads and writes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageCacheFields {
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    /// False when the provider said nothing about its cache ("not reported").
+    #[serde(default)]
+    pub cache_reported: bool,
+    /// first_request | stable | diverged; None for one-shot calls.
+    #[serde(default)]
+    pub prefix_status: Option<String>,
+    #[serde(default)]
+    pub prefix_stable_messages: Option<i64>,
+    #[serde(default)]
+    pub prefix_divergence_index: Option<i64>,
+    #[serde(default)]
+    pub prefix_divergence_reason: Option<String>,
 }
 
 /// Length of a single-use approval code, in hex characters (32 bits).
@@ -93,6 +225,22 @@ pub enum ApprovalOutcome {
     /// Too many failed attempts recently; nothing is redeemed, not even a
     /// correct code, until the window passes.
     LockedOut { retry_after_secs: i64 },
+}
+
+/// Result of an agent trying to use an owner-approved approval by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantOutcome {
+    /// Used up now; `decided_by` is the owner who approved it.
+    Consumed { decided_by: String },
+    NotFound,
+    /// The owner has not decided yet.
+    Pending,
+    Denied,
+    Expired,
+    /// Already used once (approvals are single-use).
+    AlreadyUsed,
+    /// Issued for a different session or action.
+    Mismatch,
 }
 
 /// What an approval must have been issued for, for a redemption to count.
@@ -137,11 +285,24 @@ impl Database {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create db directory {:?}", parent))?;
         }
+        Self::prepare(path).with_context(|| format!("{NOT_PREPARED} ({})", path.display()))
+    }
+
+    /// A connection that waits for others from its first statement: they may
+    /// be opening the file too.
+    fn connect(path: &Path) -> Result<Connection> {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite DB at {:?}", path))?;
+        conn.busy_timeout(OPEN_WAIT)?;
+        Ok(conn)
+    }
 
-        // WAL mode for durability, concurrent reads, and crash resilience
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+    fn prepare(path: &Path) -> Result<Self> {
+        let conn = Self::connect(path)?;
+
+        // WAL mode for durability, concurrent reads, and crash resilience.
+        // These three cannot be changed inside a transaction.
+        use_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
@@ -149,11 +310,22 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.migrate()?;
+        db.conn.lock().unwrap().busy_timeout(RUNNING_WAIT)?;
         Ok(db)
     }
 
+    /// Every table and upgrade step, in one write transaction: what is needed
+    /// is looked for after the lock is held, and a failure leaves the file as
+    /// it was.
     pub fn migrate(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let step = begin_step(&conn)?;
+        Self::upgrade(&step)?;
+        step.commit()?;
+        Ok(())
+    }
+
+    fn upgrade(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS sessions (
@@ -408,7 +580,101 @@ impl Database {
         if !has_hash {
             conn.execute_batch("ALTER TABLE approvals ADD COLUMN action_hash TEXT;")?;
         }
+        // Server-identity: an owner-approved approval is consumed exactly
+        // once by the agent that requested it (see `consume_granted_approval`).
+        let has_consumed: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'consumed_at'")?
+            .exists([])?;
+        if !has_consumed {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")?;
+        }
+        // #100: the folder name of the workspace a sandbox approval would run
+        // in (server-derived at creation; NULL for other approvals).
+        let has_workspace: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'workspace'")?
+            .exists([])?;
+        if !has_workspace {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN workspace TEXT;")?;
+        }
+        bind_approvals_to_requester(conn)?;
+        // #27: sandbox approval hashes include the workspace HEAD
+        // ("approval-v3"). A sandbox approval still pending from before can
+        // never match a v3 hash, so on upgrade it is expired (ask again)
+        // instead of lingering as an approvable card. Other approvals
+        // (egress, OpenSpec, playbooks) keep their own hashes and stay.
+        let step = begin_step(conn)?;
+        let has_head: bool = step
+            .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'workspace_head'")?
+            .exists([])?;
+        if !has_head {
+            step.execute_batch(
+                "ALTER TABLE approvals ADD COLUMN workspace_head TEXT;
+                 UPDATE approvals SET status = 'expired'
+                  WHERE status = 'pending' AND action_hash IS NOT NULL AND (
+                        workspace IS NOT NULL
+                     OR action_summary LIKE 'shell\\_exec (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_read (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_write (%' ESCAPE '\\'
+                     OR action_summary LIKE 'network\\_fetch (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_edit (%' ESCAPE '\\'
+                     OR action_summary LIKE 'file\\_search (%' ESCAPE '\\');",
+            )?;
+        }
+        step.execute(
+            "INSERT OR IGNORE INTO schema_steps (name, done_at) VALUES ('approvals_workspace_head', ?1)",
+            params![Utc::now().to_rfc3339()],
+        )?;
+        step.commit()?;
+        crate::principal::migrate(&conn)?;
+        crate::worktrees::agent_lifecycle::migrate(&conn)?;
+        crate::workspace_collab::openspec::migrate(&conn)?;
+        crate::ensemble::council_gate::migrate(&conn)?;
         model_files::migrate(&conn)?;
+        // Spend gate, price rows, utility slots, verified runs (#71).
+        crate::spend::migrate(&conn)?;
+        // Decision lane answers: input hash, never the text (#28).
+        crate::decide::migrate(&conn)?;
+        // Context blobs and verified compaction snapshots (#34).
+        crate::runtime::offload::migrate(&conn)?;
+        // PR feedback items and PR bindings: hashes and cleaned text only (#38).
+        crate::pr_feedback::store::migrate(&conn)?;
+        // Imported skills, their approvals and per-chat switches (#41).
+        crate::skill_packs::store::migrate(&conn)?;
+        // Registered LoRA adapters (#41).
+        crate::lora_adapters::store::migrate(&conn)?;
+        // Measured eval runs and trials (#42).
+        crate::benchmark::store::migrate(&conn)?;
+        // Side questions (#110).
+        crate::btw::store::migrate(&conn)?;
+        // What each request was made of: sizes and counts only (#48).
+        crate::context_view::store::migrate(&conn)?;
+        // Messages waiting to be sent (#110).
+        crate::chat_queue::store::migrate(&conn)?;
+        // Local timing spans, metadata only (#48).
+        crate::trace_log::store::migrate(&conn)?;
+        // The owner's own slash commands (#110).
+        crate::commands::own::migrate(&conn)?;
+        // Saved regression cases (#67).
+        crate::failure_mining::migrate(&conn)?;
+        // Usage meter (#145): owner-entered balances and a date index.
+        crate::usage_meter::store::migrate(&conn)?;
+        // #68: cache writes, "reported" flag and prefix stability. Old rows
+        // read as not reported (the old built-in echo engine invented hits).
+        for (col, ddl) in [
+            ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cache_reported", "INTEGER NOT NULL DEFAULT 0"),
+            ("prefix_status", "TEXT"),
+            ("prefix_stable_messages", "INTEGER"),
+            ("prefix_divergence_index", "INTEGER"),
+            ("prefix_divergence_reason", "TEXT"),
+        ] {
+            let exists: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('usage_ledger') WHERE name = ?1")?
+                .exists(params![col])?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE usage_ledger ADD COLUMN {} {};", col, ddl))?;
+            }
+        }
         Ok(())
     }
 
@@ -632,6 +898,34 @@ impl Database {
         pinned: bool,
     ) -> Result<EventRecord> {
         let conn = self.conn.lock().unwrap();
+        append_event_on(&conn, session_id, actor_kind, actor_id, event_type, payload, pinned)
+    }
+}
+
+/// Hash of one event in the session chain. `payload_json` is the exact text
+/// stored in `events.payload_json` (the bytes that were hashed).
+pub fn event_chain_hash(prev_hash: &str, session_id: &str, seq: i64, event_type: &str, payload_json: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(session_id.as_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(event_type.as_bytes());
+    hasher.update(payload_json.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// `Database::append_event` on a connection the caller already holds, so it
+/// can run inside a caller's transaction (context compaction, #34).
+pub(crate) fn append_event_on(
+    conn: &Connection,
+    session_id: &str,
+    actor_kind: &str,
+    actor_id: &str,
+    event_type: &str,
+    payload: serde_json::Value,
+    pinned: bool,
+) -> Result<EventRecord> {
+    {
         let (last_seq, prev_hash): (i64, String) = conn
             .query_row(
                 "SELECT seq, hash FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
@@ -644,14 +938,7 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let ts = Utc::now().to_rfc3339();
         let payload_json = serde_json::to_string(&payload)?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(prev_hash.as_bytes());
-        hasher.update(session_id.as_bytes());
-        hasher.update(seq.to_le_bytes());
-        hasher.update(event_type.as_bytes());
-        hasher.update(payload_json.as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = event_chain_hash(&prev_hash, session_id, seq, event_type, &payload_json);
 
         conn.execute(
             "INSERT INTO events (id, session_id, seq, ts, actor_kind, actor_id, event_type, payload_json, pinned, compacted, hash, prev_hash)
@@ -691,7 +978,9 @@ impl Database {
             prev_hash,
         })
     }
+}
 
+impl Database {
     pub fn list_events_since(&self, session_id: &str, after_seq: i64) -> Result<Vec<EventRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -730,16 +1019,6 @@ impl Database {
         Ok(())
     }
 
-    pub fn mark_events_compacted(&self, session_id: &str, through_seq: i64, compacted: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        // Never compact pinned events (approvals, citations, high-stakes records, user-pinned facts)
-        conn.execute(
-            "UPDATE events SET compacted = ?1 WHERE session_id = ?2 AND seq <= ?3 AND pinned = 0",
-            params![if compacted { 1 } else { 0 }, session_id, through_seq],
-        )?;
-        Ok(())
-    }
-
     /// Copy one event's compacted flag (used when branching, #64).
     pub fn set_event_compacted(&self, event_id: &str, compacted: bool) -> Result<()> {
         let conn = self.conn.lock().unwrap();
@@ -773,51 +1052,15 @@ impl Database {
             .collect())
     }
 
-    pub fn save_compaction_snapshot(
-        &self,
-        session_id: &str,
-        through_seq: i64,
-        summary: &serde_json::Value,
-    ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO compaction_snapshots (id, session_id, through_seq, summary_json, undone, created_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![id, session_id, through_seq, serde_json::to_string(summary)?, now],
-        )?;
-        Ok(id)
-    }
-
-    pub fn undo_compaction_snapshot(&self, snapshot_id: &str) -> Result<Option<(String, i64)>> {
-        let conn = self.conn.lock().unwrap();
-        let found: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT session_id, through_seq FROM compaction_snapshots WHERE id = ?1",
-                params![snapshot_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok();
-        if let Some((session_id, through_seq)) = found {
-            conn.execute(
-                "UPDATE compaction_snapshots SET undone = 1 WHERE id = ?1",
-                params![snapshot_id],
-            )?;
-            conn.execute(
-                "UPDATE events SET compacted = 0 WHERE session_id = ?1 AND seq <= ?2",
-                params![session_id, through_seq],
-            )?;
-            return Ok(Some((session_id, through_seq)));
-        }
-        Ok(None)
-    }
+    // Compaction snapshots, their blobs and the verified restore live in
+    // `crate::runtime::offload` (#34).
 
     pub fn record_usage(&self, rec: &UsageRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 rec.id,
                 rec.session_id,
@@ -835,32 +1078,30 @@ impl Database {
                 rec.context_limit,
                 rec.est_cost_usd,
                 rec.cost_source,
-                rec.created_at
+                rec.created_at,
+                rec.cache.cache_write_tokens,
+                rec.cache.cache_reported,
+                rec.cache.prefix_status,
+                rec.cache.prefix_stable_messages,
+                rec.cache.prefix_divergence_index,
+                rec.cache.prefix_divergence_reason
             ],
         )?;
         Ok(())
-    }
-
-    pub fn sum_provider_spend(&self, provider: &str) -> Result<f64> {
-        let conn = self.conn.lock().unwrap();
-        let total: f64 = conn.query_row(
-            "SELECT COALESCE(SUM(est_cost_usd), 0.0) FROM usage_ledger WHERE provider = ?1",
-            params![provider],
-            |row| row.get(0),
-        )?;
-        Ok(total)
     }
 
     pub fn list_usage(&self, session_id: Option<&str>) -> Result<Vec<UsageRecord>> {
         let conn = self.conn.lock().unwrap();
         let (sql, param_val): (&str, Option<&str>) = match session_id {
             Some(sid) => (
-                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
                  FROM usage_ledger WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200",
                 Some(sid),
             ),
             None => (
-                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason
                  FROM usage_ledger ORDER BY created_at DESC LIMIT 200",
                 None,
             ),
@@ -885,6 +1126,14 @@ impl Database {
                 est_cost_usd: row.get(14)?,
                 cost_source: row.get(15)?,
                 created_at: row.get(16)?,
+                cache: UsageCacheFields {
+                    cache_write_tokens: row.get(17)?,
+                    cache_reported: row.get(18)?,
+                    prefix_status: row.get(19)?,
+                    prefix_stable_messages: row.get(20)?,
+                    prefix_divergence_index: row.get(21)?,
+                    prefix_divergence_reason: row.get(22)?,
+                },
             })
         };
         let rows = if let Some(sid) = param_val {
@@ -1017,35 +1266,6 @@ impl Database {
         Ok(rows)
     }
 
-    pub fn save_benchmark_run(
-        &self,
-        id: &str,
-        suite: &str,
-        payload: &serde_json::Value,
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO benchmark_runs (id, suite, payload_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![id, suite, serde_json::to_string(payload)?, now],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_benchmark_runs(&self) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT payload_json FROM benchmark_runs ORDER BY created_at DESC LIMIT 20")?;
-        let rows = stmt
-            .query_map([], |row| {
-                let s: String = row.get(0)?;
-                Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
     pub fn create_approval(
         &self,
         session_id: &str,
@@ -1069,15 +1289,29 @@ impl Database {
         code: &str,
         expires_at: &str,
     ) -> Result<serde_json::Value> {
+        self.create_approval_row(session_id, action_summary, action_hash, risk_level, code, expires_at, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_approval_row(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        code: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let action_summary = crate::sandbox::redact_persisted(action_summary);
         let action_summary = action_summary.as_str();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8)",
-            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash],
+            "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, action_hash, requested_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7, ?8, ?9)",
+            params![id, session_id, action_summary, risk_level, code, expires_at, now, action_hash, requested_by],
         )?;
         // The secret code is deliberately NOT in the returned value: callers
         // hand this record back to requesters. The owner reads codes only
@@ -1089,6 +1323,7 @@ impl Database {
             "risk_level": risk_level,
             "status": "pending",
             "decided_by": null,
+            "requested_by": requested_by,
             "expires_at": expires_at,
             "created_at": now
         }))
@@ -1118,6 +1353,33 @@ impl Database {
         risk_level: &str,
         expires_at: &str,
     ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, None)
+    }
+
+    /// `create_pending_bound_approval` that also records the server-derived
+    /// requester (`owner` / `agent:<id>`, shown in `list_approvals` and the
+    /// inbox). The binding itself is the action hash, which includes it.
+    pub fn create_pending_requested_approval(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: &str,
+    ) -> Result<(serde_json::Value, String)> {
+        self.create_pending_inner(session_id, action_summary, action_hash, risk_level, expires_at, Some(requested_by))
+    }
+
+    fn create_pending_inner(
+        &self,
+        session_id: &str,
+        action_summary: &str,
+        action_hash: Option<&str>,
+        risk_level: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(serde_json::Value, String)> {
         let code = {
             let conn = self.conn.lock().unwrap();
             let mut code = new_approval_code();
@@ -1134,8 +1396,15 @@ impl Database {
             }
             code
         };
-        let public =
-            self.create_bound_approval(session_id, action_summary, action_hash, risk_level, &code, expires_at)?;
+        let public = self.create_approval_row(
+            session_id,
+            action_summary,
+            action_hash,
+            risk_level,
+            &code,
+            expires_at,
+            requested_by,
+        )?;
         Ok((public, code))
     }
 
@@ -1150,9 +1419,11 @@ impl Database {
     /// unexpired code is recorded. Once `APPROVAL_MAX_FAILED_ATTEMPTS`
     /// failures fall inside the last `APPROVAL_LOCKOUT_WINDOW_SECS`, all
     /// redemption (approve AND deny, correct code or not) is refused until
-    /// the window slides past them. The counter is global, not per caller:
-    /// the gateway cannot tell owner from requester (they share one bearer
-    /// token), so a requester can deliberately lock the owner out. The lock
+    /// the window slides past them. The counter is global, not per caller.
+    /// Agent principals cannot submit codes at all (the auth middleware
+    /// refuses them, see `crate::principal`), so only owner principals and
+    /// in-process callers reach this; before server-derived identity a
+    /// requester sharing the owner's token could lock the owner out. The lock
     /// is NOT bounded to one window: attempts made while locked are refused
     /// without being counted, but as soon as the oldest failure ages out the
     /// count drops below the threshold and a single junk guess re-locks it.
@@ -1254,11 +1525,17 @@ impl Database {
             return record_failure(&conn);
         }
 
-        let bound_elsewhere = match (binding, hash_binding) {
-            (_, Some((s, h))) => s != session_id || stored_hash.as_deref() != Some(h),
-            (Some(b), None) => b.session_id != session_id || b.action_summary != action_summary,
-            (None, None) => false,
-        };
+        // OpenSpec approvals are approved only through the OpenSpec decide
+        // route, which checks the text the owner was shown (#87). Denying
+        // by code still works here.
+        let openspec_approve =
+            risk_level == crate::workspace_collab::openspec::OPENSPEC_RISK && decision != "denied";
+        let bound_elsewhere = openspec_approve
+            || match (binding, hash_binding) {
+                (_, Some((s, h))) => s != session_id || stored_hash.as_deref() != Some(h),
+                (Some(b), None) => b.session_id != session_id || b.action_summary != action_summary,
+                (None, None) => false,
+            };
         {
             if bound_elsewhere {
                 return Ok(ApprovalOutcome::BoundElsewhere(serde_json::json!({
@@ -1272,10 +1549,13 @@ impl Database {
         }
 
         // `status = 'pending'` in the WHERE keeps this single-use even if
-        // two redemptions race.
+        // two redemptions race. Redeeming a code inside the sandbox (hash
+        // binding) uses the approval up on the spot, so it is also marked
+        // consumed and can never be used again by approval id.
+        let consumed_at: Option<String> = hash_binding.map(|_| now.to_rfc3339());
         let changed = conn.execute(
-            "UPDATE approvals SET status = ?1, decided_by = ?2 WHERE id = ?3 AND status = 'pending'",
-            params![decision, decided_by, id],
+            "UPDATE approvals SET status = ?1, decided_by = ?2, consumed_at = ?4 WHERE id = ?3 AND status = 'pending'",
+            params![decision, decided_by, id, consumed_at],
         )?;
         if changed == 0 {
             return record_failure(&conn);
@@ -1293,7 +1573,7 @@ impl Database {
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at, requested_by
              FROM approvals ORDER BY created_at DESC LIMIT 50",
         )?;
         let rows = stmt
@@ -1307,11 +1587,142 @@ impl Database {
                     "status": r.get::<_, String>(5)?,
                     "decided_by": r.get::<_, Option<String>>(6)?,
                     "expires_at": r.get::<_, String>(7)?,
-                    "created_at": r.get::<_, String>(8)?
+                    "created_at": r.get::<_, String>(8)?,
+                    "consumed_at": r.get::<_, Option<String>>(9)?,
+                    // Server-derived requester the approval is bound to
+                    // (`owner` / `agent:<id>`); null for approvals not made
+                    // by the tool sandbox.
+                    "requested_by": r.get::<_, Option<String>>(10)?
                 }))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Pending, unexpired approvals for one session (flood limit for agents).
+    pub fn count_open_approvals(&self, session_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = conn.prepare("SELECT expires_at FROM approvals WHERE session_id = ?1 AND status = 'pending'")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut n = 0;
+        for exp in rows {
+            let open = chrono::DateTime::parse_from_rfc3339(&exp?)
+                .map(|e| now <= e.with_timezone(&Utc))
+                .unwrap_or(false);
+            if open {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Every pending, unexpired approval, newest first, WITHOUT its code.
+    /// No row cap (unlike `list_approvals`, the newest 50 of any status), so
+    /// an older pending approval cannot be pushed out of view. Expiry is
+    /// judged in Rust; an unparseable expiry counts as expired.
+    pub fn list_open_approvals(&self) -> Result<Vec<PendingApproval>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM approvals WHERE status = 'pending' ORDER BY created_at DESC",
+            PENDING_APPROVAL_COLS
+        ))?;
+        let rows = stmt.query_map([], map_pending_approval)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter(|a| !a.is_expired(now)).collect())
+    }
+
+    /// One pending approval by id (expired or not; callers judge expiry),
+    /// WITHOUT its code.
+    pub fn get_pending_approval(&self, id: &str) -> Result<Option<PendingApproval>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                &format!("SELECT {} FROM approvals WHERE id = ?1 AND status = 'pending'", PENDING_APPROVAL_COLS),
+                params![id],
+                map_pending_approval,
+            )
+            .optional()?)
+    }
+
+    /// Record the workspace folder name of a sandbox approval (#100).
+    pub fn set_approval_workspace(&self, id: &str, workspace: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE approvals SET workspace = ?1 WHERE id = ?2", params![workspace, id])?;
+        Ok(())
+    }
+
+    /// Record the workspace HEAD marker a sandbox approval's hash covers (#27).
+    pub fn set_approval_head(&self, id: &str, head: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE approvals SET workspace_head = ?1 WHERE id = ?2", params![head, id])?;
+        Ok(())
+    }
+
+    /// Use up an approval the OWNER has already approved, by its public id.
+    ///
+    /// This is how agents run an approved action: they never see or send the
+    /// secret code. The approval must be `approved` (not pending, denied or
+    /// expired), not yet consumed, unexpired, and issued for exactly this
+    /// session and SHA-256 action hash. Expiry is judged in Rust (stored
+    /// RFC 3339 text does not compare reliably in SQL); the final UPDATE then
+    /// repeats status, consumed_at, session and hash and pins `expires_at`
+    /// to the exact value just judged unexpired, so two racing requests (in
+    /// this process or another one on the same database) cannot both consume
+    /// it, and a row whose expiry was changed in between is not consumed.
+    pub fn consume_granted_approval(
+        &self,
+        approval_id: &str,
+        session_id: &str,
+        action_hash: &str,
+    ) -> Result<GrantOutcome> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let row: Option<(String, String, Option<String>, String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT status, session_id, action_hash, expires_at, consumed_at, decided_by FROM approvals WHERE id = ?1",
+                params![approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        let Some((status, sid, hash, expires_at, consumed_at, decided_by)) = row else {
+            return Ok(GrantOutcome::NotFound);
+        };
+        if consumed_at.is_some() {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        if sid != session_id || hash.as_deref() != Some(action_hash) {
+            return Ok(GrantOutcome::Mismatch);
+        }
+        let expired = match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+            Ok(exp) => now > exp.with_timezone(&Utc),
+            Err(_) => true,
+        };
+        if expired {
+            return Ok(GrantOutcome::Expired);
+        }
+        match status.as_str() {
+            "approved" => {}
+            "pending" => return Ok(GrantOutcome::Pending),
+            "denied" => return Ok(GrantOutcome::Denied),
+            _ => return Ok(GrantOutcome::Expired),
+        }
+        let changed = conn.execute(
+            "UPDATE approvals SET consumed_at = ?1
+             WHERE id = ?2 AND status = 'approved' AND consumed_at IS NULL AND session_id = ?3 AND action_hash = ?4 AND expires_at = ?5",
+            params![now.to_rfc3339(), approval_id, session_id, action_hash, expires_at],
+        )?;
+        if changed != 1 {
+            return Ok(GrantOutcome::AlreadyUsed);
+        }
+        Ok(GrantOutcome::Consumed { decided_by: decided_by.unwrap_or_else(|| "owner".into()) })
+    }
+
+    /// Run `f` with the database connection held (for modules that own
+    /// their own tables, such as `crate::principal`).
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
     }
 
     pub fn record_audit(
@@ -1452,6 +1863,43 @@ impl Database {
         let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
         Ok(())
     }
+}
+
+/// Approvals are bound to the server-derived requester (part of the action
+/// hash since "approval-v2"). A row with no recorded requester cannot be matched
+/// to one, so it fails closed: pending ones are expired (ask again), approved
+/// ones are marked used.
+///
+/// Done once, in one transaction that also records it, so a start that stops
+/// part way leaves nothing changed. A database that has the column but no
+/// record gets the step again; it only ever takes approvals away.
+fn bind_approvals_to_requester(conn: &Connection) -> rusqlite::Result<()> {
+    let has_column = |c: &Connection| -> rusqlite::Result<bool> {
+        c.prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'")?.exists([])
+    };
+    let done = |c: &Connection| -> rusqlite::Result<bool> {
+        Ok(has_column(c)? && c.prepare("SELECT 1 FROM schema_steps WHERE name = 'approvals_requester'")?.exists([])?)
+    };
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL);")?;
+    if done(conn)? {
+        return Ok(());
+    }
+    // The write lock first, then look again: another start may have done it.
+    let tx = begin_step(conn)?;
+    if done(&tx)? {
+        return Ok(());
+    }
+    if !has_column(&tx)? {
+        tx.execute_batch("ALTER TABLE approvals ADD COLUMN requested_by TEXT;")?;
+    }
+    let now = Utc::now().to_rfc3339();
+    tx.execute("UPDATE approvals SET status = 'expired' WHERE status = 'pending' AND requested_by IS NULL", [])?;
+    tx.execute(
+        "UPDATE approvals SET consumed_at = ?1 WHERE status = 'approved' AND consumed_at IS NULL AND requested_by IS NULL",
+        params![now],
+    )?;
+    tx.execute("INSERT OR REPLACE INTO schema_steps (name, done_at) VALUES ('approvals_requester', ?1)", params![now])?;
+    tx.commit()
 }
 
 #[cfg(test)]
@@ -1651,5 +2099,491 @@ mod tests {
         assert_eq!(events[0].seq, 1);
         assert_eq!(events[1].seq, 2);
         assert!(events[1].pinned);
+    }
+
+    type ApprovalState = (String, String, Option<String>, Option<String>);
+
+    /// Every approval as (id, status, consumed_at, requested_by).
+    fn approvals(path: &Path) -> Vec<ApprovalState> {
+        let c = Connection::open(path).unwrap();
+        let has = c.prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'requested_by'").unwrap().exists([]).unwrap();
+        let by = if has { "requested_by" } else { "NULL" };
+        let mut s = c.prepare(&format!("SELECT id, status, consumed_at, {by} FROM approvals ORDER BY id")).unwrap();
+        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    /// One approval of each kind in a database from before requesters were
+    /// recorded.
+    fn old_database(path: &Path) {
+        drop(Database::open(path).unwrap());
+        let c = Connection::open(path).unwrap();
+        for (id, status, used) in [
+            ("a_pending", "pending", None),
+            ("b_approved", "approved", None),
+            ("c_used", "approved", Some("2026-01-01T00:00:00+00:00")),
+            ("d_denied", "denied", None),
+            ("e_expired", "expired", None),
+        ] {
+            c.execute(
+                "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at, consumed_at)
+                 VALUES (?1, 's', 'x', 'low', ?1, ?2, '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?3)",
+                params![id, status, used],
+            )
+            .unwrap();
+        }
+        c.execute_batch("ALTER TABLE approvals DROP COLUMN requested_by; DROP TABLE schema_steps;").unwrap();
+    }
+
+    fn assert_upgraded(path: &Path) {
+        let now = approvals(path);
+        let status: Vec<&str> = now.iter().map(|a| a.1.as_str()).collect();
+        assert_eq!(status, ["expired", "approved", "approved", "denied", "expired"]);
+        assert!(now[0].2.is_none() && now[3].2.is_none() && now[4].2.is_none(), "{now:?}");
+        assert!(now[1].2.is_some(), "an approved one can no longer be used");
+        assert_eq!(now[2].2.as_deref(), Some("2026-01-01T00:00:00+00:00"), "used stays as it was");
+    }
+
+    #[test]
+    fn the_requester_upgrade_happens_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        old_database(&path);
+        drop(Database::open(&path).unwrap());
+        assert_upgraded(&path);
+        // Made since, with no recorded requester: a later start leaves them.
+        let db = Database::open(&path).unwrap();
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let (_, code) = db.create_pending_approval("s", "new", "low", &exp).unwrap();
+        db.create_pending_approval("s", "waiting", "low", &exp).unwrap();
+        db.decide_approval(&code, "approved", "owner", None).unwrap();
+        drop(db);
+        let before = approvals(&path);
+        drop(Database::open(&path).unwrap());
+        assert_eq!(approvals(&path), before);
+    }
+
+    /// The upgrade stopped at each of its statements: nothing has changed, and
+    /// the next start does all of it.
+    #[test]
+    fn a_requester_upgrade_that_stops_part_way_changes_nothing() {
+        for stop in [
+            "BEFORE UPDATE OF status ON approvals",
+            "BEFORE UPDATE OF consumed_at ON approvals",
+            "BEFORE INSERT ON schema_steps",
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            old_database(&path);
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL);
+                 CREATE TRIGGER stop {stop} BEGIN SELECT RAISE(ABORT, 'stopped here'); END;"
+            ))
+            .unwrap();
+            let before = approvals(&path);
+            let failed = Database::open(&path).err().expect(stop);
+            assert!(format!("{failed:#}").contains("stopped here"), "{stop}: {failed:#}");
+            assert_eq!(approvals(&path), before, "{stop}");
+            let column = c.prepare("SELECT requested_by FROM approvals").is_ok();
+            assert!(!column, "{stop}: the column was left behind");
+            c.execute_batch("DROP TRIGGER stop;").unwrap();
+            drop(Database::open(&path).unwrap());
+            assert_upgraded(&path);
+        }
+    }
+
+    #[test]
+    fn a_column_without_the_rest_of_the_upgrade_is_finished() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("half.db");
+        old_database(&path);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+             INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at, requested_by)
+             VALUES ('f_new', 's', 'x', 'low', 'f', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'owner'),
+                    ('g_new', 's', 'x', 'low', 'g', 'approved', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'owner');",
+        )
+        .unwrap();
+        drop(Database::open(&path).unwrap());
+        let now = approvals(&path);
+        assert_eq!(now[5].1, "pending", "one with a requester stays");
+        assert!(now[6].2.is_none(), "and one approved for a requester can still be used");
+        assert_eq!(now[0].1, "expired");
+        assert!(now[1].2.is_some());
+    }
+
+    /// A start that waited for the write lock looks again, and leaves alone
+    /// what was made after the first one finished.
+    #[test]
+    fn a_start_that_waited_leaves_new_approvals() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        old_database(&path);
+        let first = Connection::open(&path).unwrap();
+        first
+            .execute_batch("CREATE TABLE schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL); BEGIN IMMEDIATE;")
+            .unwrap();
+        let second = Connection::open(&path).unwrap();
+        std::thread::scope(|s| {
+            let waiting = s.spawn(move || bind_approvals_to_requester(&second));
+            // Long enough for it to have looked once and to be at the lock.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            first
+                .execute_batch(
+                    "ALTER TABLE approvals ADD COLUMN requested_by TEXT;
+                     INSERT INTO schema_steps VALUES ('approvals_requester', 'x');
+                     INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at)
+                     VALUES ('z_new', 's', 'x', 'low', 'z', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+                     COMMIT;",
+                )
+                .unwrap();
+            waiting.join().unwrap().unwrap();
+        });
+        assert_eq!(approvals(&path).last().unwrap().1, "pending");
+    }
+
+    #[test]
+    fn two_starts_at_once_upgrade_once() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            old_database(&path);
+            drop(Connection::open(&path).unwrap());
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        let c = Connection::open(&path).unwrap();
+                        start.wait();
+                        bind_approvals_to_requester(&c).unwrap_or_else(|e| panic!("round {round}: {e}"));
+                    });
+                }
+            });
+            assert_upgraded(&path);
+        }
+    }
+
+    /// Everything in the file: each table's and index's definition, and every
+    /// row of every table.
+    fn dump(path: &Path) -> Vec<String> {
+        let c = Connection::open(path).unwrap();
+        let mut out = Vec::new();
+        let mut schema = c
+            .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+            .unwrap();
+        let objects: Vec<(String, String, String)> = schema
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for (kind, name, sql) in &objects {
+            out.push(format!("{kind} {name} {sql}"));
+            if kind != "table" {
+                continue;
+            }
+            let mut s = c.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+            let n = s.column_count();
+            let mut rows = s.query([]).unwrap();
+            let from = out.len();
+            while let Some(row) = rows.next().unwrap() {
+                let values: Vec<String> =
+                    (0..n).map(|i| format!("{:?}", row.get::<_, rusqlite::types::Value>(i).unwrap())).collect();
+                out.push(format!("{name}: {}", values.join(", ")));
+            }
+            out[from..].sort();
+        }
+        out
+    }
+
+    /// `old_database`, and also without the columns, the slot choices and the
+    /// spend carry-over that later versions added, so opening it runs every
+    /// upgrade step.
+    fn older_database(path: &Path) {
+        old_database(path);
+        let c = Connection::open(path).unwrap();
+        c.execute_batch("DROP INDEX pairing_codes_id; DROP INDEX principals_parent;").unwrap();
+        for (table, column) in LATER_COLUMNS {
+            c.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};")).unwrap();
+        }
+        c.execute_batch(
+            "DROP TABLE utility_slots;
+             CREATE TABLE utility_slots (slot TEXT PRIMARY KEY CHECK (slot IN ('draft', 'improve')),
+                 provider TEXT NOT NULL, model_id TEXT NOT NULL, endpoint TEXT,
+                 updated_at TEXT NOT NULL, updated_by TEXT NOT NULL);
+             INSERT INTO utility_slots VALUES ('draft', 'ollama', 'm', NULL, 'then', 'owner');
+             DELETE FROM spend_meta WHERE key = 'carryover_done';
+             INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens,
+                 est_cost_usd, created_at)
+             VALUES ('u1', 's', 'openai', 'm', 'api', 1, 1, 1.5, '2026-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+
+    const LATER_COLUMNS: &[(&str, &str)] = &[
+        ("approvals", "workspace_head"),
+        ("approvals", "workspace"),
+        ("approvals", "action_hash"),
+        ("pairing_codes", "code_id"),
+        ("pairing_codes", "failed_attempts"),
+        ("principals", "parent_id"),
+        ("principals", "depth_left"),
+        ("principals", "max_calls"),
+        ("principals", "used_calls"),
+        ("compaction_snapshots", "format"),
+        ("compaction_snapshots", "restored_by"),
+        ("context_requests", "cut_off"),
+        ("context_requests", "served_tracked"),
+        ("trace_spans", "served_tracked"),
+        ("spend_ledger", "billed_by_provider"),
+        ("usage_ledger", "cache_write_tokens"),
+        ("usage_ledger", "prefix_divergence_reason"),
+        ("usage_meter_balances", "ledger_rowid"),
+    ];
+
+    fn assert_fully_upgraded(path: &Path) {
+        assert_upgraded(path);
+        let c = Connection::open(path).unwrap();
+        for (table, column) in LATER_COLUMNS {
+            let has = c
+                .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}'"))
+                .unwrap()
+                .exists([])
+                .unwrap();
+            assert!(has, "{table}.{column} is missing");
+        }
+        let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(one("SELECT model_id FROM utility_slots WHERE slot = 'draft'"), "m");
+        assert!(one("SELECT sql FROM sqlite_master WHERE name = 'utility_slots'").contains("'decide'"));
+        assert_eq!(one("SELECT printf('%.2f', actual_usd) FROM spend_ledger WHERE id = 'carryover_openai'"), "1.50");
+    }
+
+    /// `count` threads of this process open the file at the same moment.
+    fn open_together(path: &Path, count: usize, round: usize) {
+        let start = std::sync::Barrier::new(count);
+        let failed: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..count)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        Database::open(path).err().map(|e| format!("{e:#}"))
+                    })
+                })
+                .collect();
+            all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+        });
+        assert!(failed.is_empty(), "round {round}: {} of {count} did not open: {failed:?}", failed.len());
+    }
+
+    /// The other side of `open_from_processes`: does nothing in a normal run.
+    #[test]
+    fn opens_for_a_parent_process() {
+        let Ok(path) = std::env::var("HARNESS_TEST_OPEN_DB") else { return };
+        let go = std::path::PathBuf::from(std::env::var("HARNESS_TEST_OPEN_GO").unwrap());
+        std::fs::write(format!("{}.{}.ready", go.display(), std::process::id()), "").unwrap();
+        let started = std::time::Instant::now();
+        while !go.exists() {
+            assert!(started.elapsed().as_secs() < 60, "never told to start");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if let Err(e) = Database::open(Path::new(&path)) {
+            panic!("did not open: {e:#}");
+        }
+    }
+
+    /// `count` separate processes open the file at the same moment.
+    fn open_from_processes(path: &Path, count: usize, round: usize) {
+        let dir = tempdir().unwrap();
+        let go = dir.path().join("go");
+        let children: Vec<_> = (0..count)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["db::tests::opens_for_a_parent_process", "--exact", "--nocapture"])
+                    .env("HARNESS_TEST_OPEN_DB", path)
+                    .env("HARNESS_TEST_OPEN_GO", &go)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        while std::fs::read_dir(dir.path()).unwrap().count() < count {
+            assert!(started.elapsed().as_secs() < 60, "round {round}: not every process got ready");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::write(&go, "").unwrap();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.contains("1 passed"), "round {round}: {said}");
+        }
+    }
+
+    #[test]
+    fn threads_opening_a_new_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            open_together(&dir.path().join("new.db"), 8, round);
+        }
+    }
+
+    #[test]
+    fn threads_opening_an_older_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            older_database(&path);
+            open_together(&path, 8, round);
+            assert_fully_upgraded(&path);
+        }
+    }
+
+    #[test]
+    fn processes_opening_a_new_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            open_from_processes(&dir.path().join("new.db"), 4, round);
+        }
+    }
+
+    #[test]
+    fn processes_opening_an_older_database_all_succeed() {
+        for round in 0..20 {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("old.db");
+            older_database(&path);
+            open_from_processes(&path, 4, round);
+            assert_fully_upgraded(&path);
+        }
+    }
+
+    /// An upgrade that stops near its end leaves the file as it was, says so,
+    /// and finishes at the next start.
+    #[test]
+    fn a_failed_upgrade_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        older_database(&path);
+        // The table made late in the upgrade cannot be made: its name is taken.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE usage_meter_balances; CREATE INDEX usage_meter_balances ON sessions(title);")
+            .unwrap();
+        let before = dump(&path);
+        let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
+        assert!(said.starts_with(NOT_PREPARED), "{said}");
+        assert!(said.contains("usage_meter_balances"), "{said}");
+        assert_eq!(dump(&path), before);
+
+        Connection::open(&path).unwrap().execute_batch("DROP INDEX usage_meter_balances;").unwrap();
+        drop(Database::open(&path).unwrap());
+        assert_fully_upgraded(&path);
+    }
+
+    /// The same when the step that fails is one with its own transaction.
+    #[test]
+    fn a_failed_inner_step_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        older_database(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TRIGGER stop BEFORE INSERT ON spend_ledger BEGIN SELECT RAISE(ABORT, 'stopped here'); END;")
+            .unwrap();
+        let before = dump(&path);
+        let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
+        assert!(said.starts_with(NOT_PREPARED) && said.contains("stopped here"), "{said}");
+        assert_eq!(dump(&path), before);
+    }
+
+    /// Inside a caller's transaction a step that is not committed is undone by
+    /// itself; on its own it is undone as a whole.
+    #[test]
+    fn a_step_is_kept_only_when_committed() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
+        let kept = |c: &Connection| -> String {
+            c.query_row("SELECT COALESCE(group_concat(x), '') FROM t", [], |r| r.get(0)).unwrap()
+        };
+        let outer = begin_step(&c).unwrap();
+        outer.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        {
+            let inner = begin_step(&outer).unwrap();
+            inner.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        }
+        assert_eq!(kept(&c), "1");
+        let inner = begin_step(&outer).unwrap();
+        inner.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        inner.commit().unwrap();
+        assert!(!c.is_autocommit(), "the caller's transaction is still open");
+        outer.commit().unwrap();
+        assert_eq!(kept(&c), "1,3");
+
+        begin_step(&c).unwrap().execute("INSERT INTO t VALUES (4)", []).unwrap();
+        assert!(c.is_autocommit());
+        assert_eq!(kept(&c), "1,3");
+    }
+
+    /// The head column is recorded, and an upgrade that finds the column
+    /// already there leaves waiting approvals waiting.
+    #[test]
+    fn the_workspace_head_step_is_recorded() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.db");
+        drop(Database::open(&path).unwrap());
+        let c = Connection::open(&path).unwrap();
+        let recorded = |c: &Connection| -> bool {
+            c.prepare("SELECT 1 FROM schema_steps WHERE name = 'approvals_workspace_head'").unwrap().exists([]).unwrap()
+        };
+        assert!(recorded(&c));
+        c.execute_batch(
+            "DELETE FROM schema_steps WHERE name = 'approvals_workspace_head';
+             INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at,
+                 action_hash, workspace, requested_by)
+             VALUES ('w', 's', 'x', 'low', 'w', 'pending', '2099-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00',
+                 'h', 'w', 'agent');",
+        )
+        .unwrap();
+        drop(Database::open(&path).unwrap());
+        assert!(recorded(&c));
+        assert_eq!(approvals(&path)[0].1, "pending");
+    }
+
+    #[test]
+    fn opening_waits_longer_from_the_first_statement() {
+        let dir = tempdir().unwrap();
+        let conn = Database::connect(&dir.path().join("db.db")).unwrap();
+        let wait: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(wait, 30_000);
+    }
+
+    /// A mark that cannot be read is not taken as absent.
+    #[test]
+    fn a_read_that_fails_stops_the_upgrade() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.db");
+        drop(Database::open(&path).unwrap());
+        // Reading it fails; writing to it would do nothing.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE spend_meta;
+                 CREATE VIEW spend_meta (key, value) AS SELECT CAST(abs(-9223372036854775807 - 1) AS TEXT), '';
+                 CREATE TRIGGER kept_nowhere INSTEAD OF INSERT ON spend_meta BEGIN SELECT 1; END;",
+            )
+            .unwrap();
+        let said = format!("{:#}", Database::open(&path).map(|_| ()).unwrap_err());
+        assert!(said.starts_with(NOT_PREPARED) && said.contains("integer overflow"), "{said}");
+    }
+
+    /// The longer wait is for opening only.
+    #[test]
+    fn an_open_database_waits_as_before() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db.db")).unwrap();
+        let wait = db.with_conn(|c| Ok(c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!(wait, 5000);
     }
 }

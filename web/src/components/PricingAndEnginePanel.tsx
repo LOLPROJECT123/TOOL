@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { CatalogV2Panel } from './CatalogV2Panel';
+import { SpendSettingsPanel } from './SpendSettingsPanel';
 
 interface PricingModel {
   model_id: string;
@@ -7,8 +8,9 @@ interface PricingModel {
   provider_hint: string;
   input_per_m: number;
   output_per_m: number;
-  cache_read_per_m: number;
-  cache_write_per_m: number;
+  /** null when the provider does not list a cache price. */
+  cache_read_per_m: number | null;
+  cache_write_per_m: number | null;
   reasoning_per_m: number;
   context_length: number;
   source: string;
@@ -16,9 +18,19 @@ interface PricingModel {
 
 interface BudgetEntry {
   provider: string;
-  spent_usd: number;
+  /** null when the spending ledger could not be read. */
+  spent_usd: number | null;
+  /** null when the cap setting is invalid (paid calls refused). */
   cap_usd: number | null;
   remaining_usd: number | null;
+  /** ok | cap_reached | off | refusing */
+  state?: string;
+  note?: string;
+}
+
+interface RunLimits {
+  max_usd: number;
+  max_steps: number;
 }
 
 export const PricingAndEnginePanel: React.FC = () => {
@@ -26,6 +38,8 @@ export const PricingAndEnginePanel: React.FC = () => {
   const [models, setModels] = useState<PricingModel[]>([]);
   const [query, setQuery] = useState('');
   const [budgets, setBudgets] = useState<BudgetEntry[]>([]);
+  const [runLimits, setRunLimits] = useState<RunLimits | null>(null);
+  const [runLimitsError, setRunLimitsError] = useState<string | null>(null);
   const [optimizations, setOptimizations] = useState<Record<string, boolean>>({});
   const [syncing, setSyncing] = useState(false);
 
@@ -51,6 +65,8 @@ export const PricingAndEnginePanel: React.FC = () => {
       if (bRes.ok) {
         const bd = await bRes.json();
         setBudgets(bd.budgets || []);
+        setRunLimits(bd.run_limits || null);
+        setRunLimitsError(bd.run_limits_error || null);
       }
       if (eRes.ok) {
         const ed = await eRes.json();
@@ -84,21 +100,27 @@ export const PricingAndEnginePanel: React.FC = () => {
       <div className="grid-2">
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Provider Spend &amp; Hard Budget Caps</h3>
-            <span className="badge local">98.7%–100% Invoice Match</span>
+            <h3 className="card-title">Paid provider spending caps</h3>
           </div>
           <div className="kv-list">
             {budgets.map((b) => (
-              <div className="kv-row" key={b.provider}>
+              <div className="kv-row" key={b.provider} title={b.note || ''}>
                 <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{b.provider}</span>
                 <span className="mono">
-                  ${b.spent_usd.toFixed(4)} {b.cap_usd != null ? `/ $${b.cap_usd.toFixed(2)} cap` : '(Uncapped)'}
+                  {b.spent_usd != null ? `$${b.spent_usd.toFixed(4)}` : 'spend unknown'}{' '}
+                  {b.cap_usd != null ? `/ $${b.cap_usd.toFixed(2)} cap` : '/ cap setting invalid'}
+                  {b.state && b.state !== 'ok' ? ` · ${b.state === 'off' ? 'paid calls off' : b.state === 'cap_reached' ? 'cap reached' : 'refusing paid calls'}` : ''}
                 </span>
               </div>
             ))}
           </div>
           <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
-            Includes OMP 10% quota-reserve auto-fallback and exact cached + reasoning token accounting.
+            Spent includes calls still running and calls that failed after sending. Every paid provider is capped
+            ($5 unless HARNESS_BUDGET_CAP_&lt;PROVIDER&gt; is set; 0 turns paid calls off).
+            {runLimits
+              ? ` Each run (one reply, cascade, team or benchmark cell) is limited to $${runLimits.max_usd.toFixed(2)} and ${runLimits.max_steps} model calls.`
+              : ''}
+            {runLimitsError ? ` ${runLimitsError}` : ''}
           </p>
         </div>
 
@@ -163,7 +185,7 @@ export const PricingAndEnginePanel: React.FC = () => {
                   <td className="mono">{m.model_id}</td>
                   <td>{m.provider_hint}</td>
                   <td className="mono">${m.input_per_m.toFixed(3)}</td>
-                  <td className="mono">${m.cache_read_per_m.toFixed(3)}</td>
+                  <td className="mono">{m.cache_read_per_m != null ? `$${m.cache_read_per_m.toFixed(3)}` : 'not listed'}</td>
                   <td className="mono">${m.output_per_m.toFixed(3)}</td>
                   <td className="mono">${m.reasoning_per_m.toFixed(3)}</td>
                   <td className="mono">{Math.round(m.context_length / 1024)}K</td>
@@ -173,6 +195,7 @@ export const PricingAndEnginePanel: React.FC = () => {
           </table>
         </div>
       </div>
+      <SpendSettingsPanel />
       <CatalogV2Panel />
     </div>
   );

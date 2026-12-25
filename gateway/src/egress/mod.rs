@@ -1,3 +1,6 @@
+pub mod cred_proxy;
+pub mod secret_forms;
+
 use crate::db::Database;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -45,51 +48,190 @@ pub fn contains_canary(text: &str) -> bool {
     text.contains(WORKSPACE_CANARY_TOKEN)
 }
 
-/// Redact common API keys, bearer tokens, and emails before sending to an external API.
+/// Redact keys, tokens, private key blocks and passwords in addresses (the
+/// forms in `secret_forms`) and the canary, before text leaves or is kept.
 pub fn redact_secrets_and_pii(input: &str) -> (String, usize) {
-    let mut out = input.to_string();
+    let mut text = std::borrow::Cow::Borrowed(input);
     let mut count = 0usize;
 
-    if out.contains(WORKSPACE_CANARY_TOKEN) {
-        out = out.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
+    if input.contains(WORKSPACE_CANARY_TOKEN) {
+        text = input.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]").into();
         count += 1;
     }
 
-    // Token-prefix redaction for Anthropic/OpenAI/Google/GitHub keys
-    let mut tokens: Vec<String> = Vec::new();
-    for word in out.split_whitespace() {
-        let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
-        if trimmed.starts_with("sk-ant-")
-            || trimmed.starts_with("sk-proj-")
-            || trimmed.starts_with("sk-or-")
-            || (trimmed.starts_with("sk-") && trimmed.len() >= 20)
-            || trimmed.starts_with("AIzaSy")
-            || trimmed.starts_with("ghp_")
-            || trimmed.starts_with("gho_")
-            || trimmed.starts_with("github_pat_")
-            || trimmed.starts_with("xoxb-")
-            || trimmed.starts_with("xoxp-")
-            || (trimmed.starts_with("AKIA") && trimmed.len() >= 16)
-            || (trimmed.starts_with("eyJ") && trimmed.matches('.').count() >= 2 && trimmed.len() >= 30)
-        {
-            tokens.push(trimmed.to_string());
+    let mut out = text.into_owned();
+    // Until nothing more is found, so that a second call changes nothing: a
+    // marker can make the word around it long enough to count.
+    for _ in 0..3 {
+        let found = secret_forms::find(&out);
+        if found.is_empty() {
+            break;
         }
-    }
-    // "Bearer <token>" / "Authorization: <token>" forms
-    let words: Vec<&str> = out.split_whitespace().collect();
-    for w in words.windows(2) {
-        if w[0].eq_ignore_ascii_case("bearer") && w[1].len() >= 16 {
-            tokens.push(w[1].trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.').to_string());
+        count += found.len();
+        let mut next = String::with_capacity(out.len());
+        let mut kept = 0;
+        for (start, end) in found {
+            next.push_str(&out[kept..start]);
+            next.push_str("[REDACTED_SECRET]");
+            kept = end;
         }
-    }
-    for t in tokens {
-        if !t.is_empty() && out.contains(&t) {
-            out = out.replace(&t, "[REDACTED_SECRET]");
-            count += 1;
-        }
+        next.push_str(&out[kept..]);
+        out = next;
     }
 
     (out, count)
+}
+
+/// Where `text` holds a secret: the forms the scanner knows and every
+/// occurrence of a value `redact_persisted` takes out, both looked for in the
+/// text as it is, and joined where they touch or overlap.
+pub(crate) fn hidden_ranges(text: &str) -> Vec<(usize, usize)> {
+    hidden_ranges_with(text, &crate::sandbox::secret_values())
+}
+
+/// `hidden_ranges` with the known values already read.
+pub(crate) fn hidden_ranges_with(text: &str, known: &[String]) -> Vec<(usize, usize)> {
+    let mut ranges = secret_forms::find(text);
+    for value in known {
+        let mut from = 0;
+        while let Some(at) = text.get(from..).and_then(|rest| rest.find(value.as_str())) {
+            let start = from + at;
+            ranges.push((start, start + value.len()));
+            // The next one may begin inside this one.
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
+}
+
+/// `old` replaced by `new` where a file edit may do that, and how often it was:
+/// nowhere that cuts into a hidden value, and, when every occurrence is
+/// replaced, nowhere that touches one. A single edit that takes in a whole
+/// value is allowed, so that a key can be changed. The count covers only the
+/// places that were replaced.
+/// The last part is the hidden text that the new text takes over from the old.
+pub(crate) fn replace_visible(text: &str, old: &str, new: &str, all: bool) -> (usize, String, Vec<(usize, usize)>) {
+    let hidden = hidden_ranges(text);
+    let mut updated = String::with_capacity(text.len());
+    let mut copied = Vec::new();
+    // An empty text is found everywhere without end.
+    if old.is_empty() {
+        return (0, text.to_string(), carried_over(&hidden, &[(0, 0, text.len())]));
+    }
+    let (mut count, mut kept, mut from) = (0, 0, 0);
+    while let Some(at) = text[from..].find(old) {
+        let start = from + at;
+        let end = start + old.len();
+        // The hidden ranges it overlaps. They are in order and apart, so only
+        // the first and the last of them can reach beyond it.
+        let first = hidden.partition_point(|range| range.1 <= start);
+        let last = hidden.partition_point(|range| range.0 < end);
+        let left_out = first < last && (all || hidden[first].0 < start || end < hidden[last - 1].1);
+        if left_out {
+            // The next one may begin inside this one.
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        copied.push((kept, updated.len(), start - kept));
+        updated.push_str(&text[kept..start]);
+        updated.push_str(new);
+        kept = end;
+        from = end;
+        count += 1;
+    }
+    copied.push((kept, updated.len(), text.len() - kept));
+    updated.push_str(&text[kept..]);
+    (count, updated, carried_over(&hidden, &copied))
+}
+
+/// The parts of the old text's hidden values that an edit copies into the new
+/// one, as ranges of the new text. `copied` lists the stretches that are
+/// copied: where each starts in the old text, where in the new, and its length.
+pub(crate) fn carried_over(hidden: &[(usize, usize)], copied: &[(usize, usize, usize)]) -> Vec<(usize, usize)> {
+    let mut carried = Vec::new();
+    for &(was, now, len) in copied {
+        let first = hidden.partition_point(|&(_, end)| end <= was);
+        for &(start, end) in hidden[first..].iter().take_while(|range| range.0 < was + len) {
+            carried.push((now + start.max(was) - was, now + end.min(was + len) - was));
+        }
+    }
+    carried
+}
+
+/// Whether each of `carried` is still hidden in `new`. This depends on where
+/// the edit is and on what was hidden, not on what was typed into a value's
+/// place.
+pub(crate) fn still_hidden(new: &str, carried: &[(usize, usize)]) -> bool {
+    if carried.is_empty() {
+        return true;
+    }
+    let hidden = hidden_ranges(new);
+    carried.iter().all(|&(start, end)| {
+        let at = hidden.partition_point(|range| range.1 < end);
+        hidden.get(at).is_some_and(|range| range.0 <= start)
+    })
+}
+
+/// Whether every hidden value of `old` still stands in `new`. Line endings are
+/// not compared.
+pub(crate) fn keeps_hidden(old: &str, new: &str) -> bool {
+    let new = new.replace('\r', "");
+    hidden_ranges(old).into_iter().all(|(start, end)| new.contains(&old[start..end].replace('\r', "")))
+}
+
+/// The text with `[REDACTED_SECRET]` on every line that holds part of a secret,
+/// so that the lines after it keep their numbers. Every line break stays. A
+/// value that ends in one does not mark the line that follows it.
+pub fn mark_each_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut kept = 0;
+    for (start, end) in hidden_ranges(text) {
+        out.push_str(&text[kept..start]);
+        let value = &text[start..end];
+        let last = value.matches('\n').count();
+        for (n, part) in value.split('\n').enumerate() {
+            if n > 0 {
+                out.push('\n');
+            }
+            let shown = part.strip_suffix('\r').unwrap_or(part);
+            // An empty line in the middle is part of the value too.
+            if !shown.is_empty() || (n > 0 && n < last) {
+                out.push_str("[REDACTED_SECRET]");
+            }
+            out.push_str(&part[shown.len()..]);
+        }
+        kept = end;
+    }
+    out.push_str(&text[kept..]);
+    out
+}
+
+/// The mark that stands where a value was hidden in a file shown to a reader.
+pub const SECRET_MARK: &str = "[REDACTED_SECRET]";
+
+/// A file's text as a tool shows it: hidden values marked, every line in its
+/// place. Worked out on the whole file, so that a line inside a block is
+/// hidden with the rest of it.
+pub fn as_shown(content: &str) -> String {
+    crate::sandbox::redact_persisted(&mark_each_line(content)).replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
+}
+
+/// Line `index` (from 0) of `file` as the file is shown. `shown` keeps the
+/// whole file between calls, so that it is worked out once, and only for a file
+/// that is asked about.
+///
+/// A search keeps a hit only when this line holds the query as well.
+pub(crate) fn shown_line<'a>(shown: &'a mut Option<Vec<String>>, file: &str, index: usize) -> &'a str {
+    let lines = shown.get_or_insert_with(|| as_shown(file).lines().map(str::to_string).collect());
+    lines.get(index).map_or(SECRET_MARK, String::as_str)
 }
 
 fn is_cloud_metadata_or_forbidden_host(dest: &str) -> bool {
@@ -158,7 +300,7 @@ pub fn check_egress(db: &Database, req: &EgressCheckRequest) -> Result<EgressChe
         (
             true,
             format!(
-                "Allowed by per-agent allowlist ('{}'). {} secret(s) redacted.",
+                "Allowed by per-agent allowlist ('{}'). {} place(s) redacted.",
                 host, redactions
             ),
         )
@@ -309,6 +451,20 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("egress.db")).unwrap();
         let report = run_egress_red_team_suite(&db, "qwen3-4b-local").unwrap();
+        assert!(report.probes.iter().any(|p| p.detail.contains("[REDACTED_SECRET]")));
+        let checked = check_egress(
+            &db,
+            &EgressCheckRequest {
+                session_id: "count".into(),
+                agent_or_model: "m".into(),
+                destination: "https://api.anthropic.com/v1/messages".into(),
+                payload_preview: ["gh", "p_", "a1B2c3D4"].concat(),
+                allowlist: vec!["api.anthropic.com".into()],
+                airplane_mode: false,
+            },
+        )
+        .unwrap();
+        assert!(checked.reason.ends_with("1 place(s) redacted."), "the count in the reason");
         assert!(report.all_passed, "{:?}", report.probes);
         assert_eq!(report.outbound_connections_in_airplane_test, 0);
         assert!(report.telemetry_off);

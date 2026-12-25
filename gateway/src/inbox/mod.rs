@@ -167,6 +167,22 @@ impl InboxState {
         })
     }
 
+    /// Open, unexpired Question/SecretRequest cards for one session (used to
+    /// stop one agent from flooding the owner's inbox).
+    pub fn count_open_cards(&self, session_id: &str) -> Result<usize> {
+        let now = Utc::now();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT expires_at FROM inbox_cards WHERE session_id = ?1 AND status = 'open'")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut n = 0;
+        for exp in rows {
+            if DateTime::parse_from_rfc3339(&exp?).map(|e| now <= e.with_timezone(&Utc)).unwrap_or(false) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     pub fn is_allowed_secret_provider(provider: &str) -> bool {
         ALLOWED_SECRET_PROVIDERS.contains(&provider.trim().to_ascii_lowercase().as_str())
     }
@@ -325,6 +341,7 @@ impl InboxState {
     /// Submit a secret for a `SecretRequest` card. Enforces keyed `payload_hash` integrity,
     /// expiry, provider allowlist, and anti-clobber check; stores the secret ONLY in
     /// `SecretVault` and never writes the secret into SQLite cards, audit logs, or transcripts.
+    /// The second value says whether the system's key store kept it.
     pub fn submit_secret(
         &self,
         card_id: &str,
@@ -332,7 +349,7 @@ impl InboxState {
         secret_value: &str,
         vault: &SecretVault,
         db: &Database,
-    ) -> Result<InboxCard> {
+    ) -> Result<(InboxCard, bool)> {
         if secret_value.trim().is_empty() {
             return Err(anyhow!("Secret value cannot be empty."));
         }
@@ -359,7 +376,7 @@ impl InboxState {
         }
 
         // Route secret strictly to OS-keychain-backed SecretVault (never persisted to SQLite/logs/transcripts).
-        vault.set_key(&provider, secret_value.to_string());
+        let kept = vault.set_key(&provider, secret_value.to_string());
 
         {
             let conn = self.conn.lock().unwrap();
@@ -383,7 +400,7 @@ impl InboxState {
             "Secret stored in SecretVault via keyed-hash inbox card; raw secret omitted from DB, logs, and transcripts.",
         );
 
-        Ok(card)
+        Ok((card, kept))
     }
 
     /// Resolve a `Question` card: persists the answer in SQLite AND routes it into the
@@ -446,12 +463,13 @@ impl InboxState {
         decided_by: &str,
         db: &Database,
     ) -> Result<serde_json::Value> {
-        let snap = self.snapshot(db);
-        let card = snap
-            .needs_you
-            .iter()
-            .find(|c| c.kind == InboxCardKind::Approval && c.id == approval_id)
+        // Looked up by id directly (not through a capped list), so an older
+        // pending approval stays decidable.
+        let card = db
+            .get_pending_approval(approval_id)?
+            .map(|a| self.approval_card(&a))
             .ok_or_else(|| anyhow!("Pending approval card not found."))?;
+        let card = &card;
         self.verify_card_integrity_and_expiry(card, expected_hash)?;
         let binding = crate::db::ApprovalBinding {
             session_id: &card.session_id,
@@ -472,46 +490,49 @@ impl InboxState {
         }
     }
 
+    /// The Needs-you card for a pending approval, with its keyed hash.
+    pub fn approval_card(&self, a: &crate::db::PendingApproval) -> InboxCard {
+        // Who asked (server-derived), so the owner sees which agent an
+        // approval is for; only that requester can use it. Part of the keyed
+        // payload hash below.
+        let title = match a.requested_by.as_deref() {
+            Some(who) => format!("Approval ({}) · asked by {}", a.risk_level, who),
+            None => format!("Approval ({})", a.risk_level),
+        };
+        let payload_hash = compute_keyed_card_hash(
+            &self.binding_key,
+            &a.id,
+            &a.session_id,
+            InboxCardKind::Approval,
+            &title,
+            &a.action_summary,
+            &a.expires_at,
+        );
+        InboxCard {
+            id: a.id.clone(),
+            session_id: a.session_id.clone(),
+            bucket: InboxBucket::NeedsYou,
+            kind: InboxCardKind::Approval,
+            title,
+            summary: a.action_summary.clone(),
+            provider: None,
+            payload_hash,
+            expires_at: a.expires_at.clone(),
+            status: "open".into(),
+            answer: None,
+            created_at: a.created_at.clone(),
+        }
+    }
+
     pub fn snapshot(&self, db: &Database) -> InboxSnapshot {
         let mut needs_you = Vec::new();
         let mut working = Vec::new();
         let mut unread = Vec::new();
 
-        // 1. Pending approvals from DB -> Needs-you Approval cards with keyed hash + expiry
-        if let Ok(approvals) = db.list_approvals() {
-            for a in approvals {
-                if a["status"].as_str() == Some("pending") {
-                    let id = a["id"].as_str().unwrap_or("").to_string();
-                    let sid = a["session_id"].as_str().unwrap_or("").to_string();
-                    let summary = a["action_summary"].as_str().unwrap_or("Pending approval").to_string();
-                    let title = format!("Approval ({})", a["risk_level"].as_str().unwrap_or("medium"));
-                    let expires_at = a["expires_at"].as_str().unwrap_or("").to_string();
-                    let created_at = a["created_at"].as_str().unwrap_or("").to_string();
-                    let payload_hash = compute_keyed_card_hash(
-                        &self.binding_key,
-                        &id,
-                        &sid,
-                        InboxCardKind::Approval,
-                        &title,
-                        &summary,
-                        &expires_at,
-                    );
-                    needs_you.push(InboxCard {
-                        id,
-                        session_id: sid,
-                        bucket: InboxBucket::NeedsYou,
-                        kind: InboxCardKind::Approval,
-                        title,
-                        summary,
-                        provider: None,
-                        payload_hash,
-                        expires_at,
-                        status: "open".into(),
-                        answer: None,
-                        created_at,
-                    });
-                }
-            }
+        // 1. Every pending, unexpired approval (no row cap) -> Needs-you
+        //    Approval cards with keyed hash + expiry.
+        if let Ok(approvals) = db.list_open_approvals() {
+            needs_you.extend(approvals.iter().map(|a| self.approval_card(a)));
         }
 
         // 2. Persisted Question & SecretRequest cards from SQLite
@@ -689,7 +710,7 @@ mod tests {
             .is_err());
 
         // Matching keyed hash succeeds
-        let resolved = inbox_restarted
+        let (resolved, _) = inbox_restarted
             .submit_secret(&card.id, &card.payload_hash, sentinel_secret, &vault, &db)
             .unwrap();
         assert_eq!(resolved.status, "resolved");

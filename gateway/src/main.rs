@@ -1,38 +1,64 @@
 mod agents;
 mod auth;
 mod api;
+mod autocompact;
+mod balances;
 mod benchmark;
 mod blackboard;
+mod btw;
 mod catalog;
+mod chat_branch;
+mod chat_queue;
+mod commands;
+mod composer;
 mod config;
+mod context_view;
 mod db;
+mod decide;
 mod detect;
 mod durable;
 mod egress;
+mod engine_host;
 mod ensemble;
+mod failure_mining;
 mod fleet;
 mod harness_engine;
+mod images;
 mod inbox;
+mod library;
 mod local_engines;
 mod memory;
 mod messaging;
+mod lora_adapters;
 mod model_integrity;
+mod model_picker;
 mod offline;
 mod packages;
 mod policy;
+mod pr_feedback;
 mod pricing;
+mod principal;
 mod privacy;
 mod providers;
 mod router;
 mod runtime;
 mod sandbox;
+mod scheduled;
+mod search;
+mod skill_packs;
+mod spend;
+mod stops;
 mod superbot;
+mod temp_chat;
 mod tools;
+mod trace_log;
+mod usage_meter;
+mod voice;
 mod workspace_collab;
 mod worktrees;
 
 use crate::agents::AgentState;
-use crate::api::{build_router, AppState};
+use crate::api::{build_router, settle_turns_cut_off_by_restart, AppState};
 use crate::blackboard::BlackboardState;
 use crate::config::GatewayConfig;
 use crate::db::Database;
@@ -50,8 +76,31 @@ use crate::workspace_collab::CollabStore;
 use std::sync::{Arc, RwLock};
 use tracing_subscriber::{fmt, EnvFilter};
 
+/// Pairing link for the web UI. The code is in the URL fragment, so the
+/// browser never sends it in a request line, Referer or server log.
+fn pair_url(bind: &str, code: &str) -> String {
+    format!("http://{}/#pair={}", bind, code)
+}
+
+/// `harnessd pair`: print a new one-time pairing link (works while the
+/// gateway is running; both use the same database).
+fn run_pair_command() -> anyhow::Result<()> {
+    let cfg = GatewayConfig::default();
+    let db = Database::open(&cfg.db_path)?;
+    let (code, _) = principal::mint_pairing_code(&db)?;
+    println!("Open this link on this computer to sign in to Harness as the owner.");
+    println!("It works once, within {} minutes:", principal::PAIRING_TTL_SECS / 60);
+    println!("  {}", pair_url(&cfg.bind_addr(), &code));
+    println!("(Using the Vite dev server? Open http://127.0.0.1:5173/#pair={} instead.)", code);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    sandbox::device_probe::run_child_if_requested();
+    if std::env::args().nth(1).as_deref() == Some("pair") {
+        return run_pair_command();
+    }
     fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -66,7 +115,9 @@ async fn main() -> anyhow::Result<()> {
     // Before any tool can run: undo sandbox permissions left by a previous
     // gateway process that did not shut down cleanly.
     sandbox::init_sandbox_cleanup(&cfg.data_dir);
-    let db = Database::open(&cfg.db_path)?;
+    // Copies of the device checker left by a gateway that was killed.
+    sandbox::device_probe::remove_leftovers_in_background();
+    let db = Database::open(&cfg.db_path).map_err(|e| anyhow::anyhow!("TOOL didn't start: {e:#}"))?;
     // Chat runs live in memory (#55); a row still `running` is from a
     // gateway that stopped mid-reply.
     match db.fail_stale_running_sessions() {
@@ -106,22 +157,39 @@ async fn main() -> anyhow::Result<()> {
         offline: OfflineState::default(),
         engine: EngineRuntimeState::default(),
         inbox: crate::inbox::InboxState::open(&cfg.db_path, &cfg.auth_token)?,
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         durable,
         superbot,
         ecosystem: EcosystemState::default(),
         collab,
     };
 
-    let app = build_router(state);
     let addr = cfg.bind_addr();
+    // The root token is never printed. Scripts read it from the file; the
+    // web UI pairs with a one-time code instead, printed here only on first
+    // run (no browser signed in as the owner yet).
+    let pair_code = principal::startup_pairing_code(&state.db)?;
+    let bg_procs = state.bg_procs.clone();
+    // #73: background commands of agents whose token expired (or was
+    // revoked outside this process) are stopped within a few seconds.
+    bg_procs.spawn_reaper(state.db.clone(), crate::sandbox::lifecycle::REAP_EVERY);
+    settle_turns_cut_off_by_restart(&state);
+    let app = build_router(state);
     if cfg.auth_token_source == "generated" {
-        // Printed once on first run so the operator can script against the
-        // API; afterwards it lives in <data_dir>/auth-token (0600).
         eprintln!(
-            "harnessd: generated per-install auth token (stored in {}): {}",
-            cfg.data_dir.join("auth-token").display(),
-            cfg.auth_token
+            "harnessd: created the owner token for scripts in {} (readable only by you; it is not shown here).",
+            cfg.data_dir.join("auth-token").display()
         );
+    }
+    match pair_code {
+        Some((code, _)) => eprintln!(
+            "harnessd: to sign in from your browser, open {}  (works once, for {} minutes; run `harnessd pair` for a new link)",
+            pair_url(&addr, &code),
+            principal::PAIRING_TTL_SECS / 60
+        ),
+        None => eprintln!(
+            "harnessd: a browser is already signed in as the owner. To sign in another browser, or again after losing the sign-in, run `harnessd pair`."
+        ),
     }
     tracing::info!(
         bind = %addr,
@@ -131,6 +199,15 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    // Stop background commands and let them record their outcome in
+    // GateLog. (If the gateway is killed instead, Windows ends them with
+    // their job object and bwrap with --die-with-parent.)
+    bg_procs.shutdown(std::time::Duration::from_secs(5)).await;
+    engine_host::shutdown().await;
     Ok(())
 }

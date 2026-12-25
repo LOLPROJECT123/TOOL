@@ -6,7 +6,6 @@ use crate::agents::sessions::{
     is_terminal_event, session_status, Attachment, CancelOutcome, Cursor, Frame, RunHub,
     RunSnapshot, RunState,
 };
-use crate::benchmark::{run_matched_budget_benchmark, BenchmarkRequest};
 use crate::blackboard::{BlackboardState, CreateInviteReq, EditBoardReq};
 use crate::config::GatewayConfig;
 use crate::db::{Database, UsageRecord};
@@ -20,10 +19,10 @@ use crate::messaging::{
 use crate::offline::OfflineState;
 use crate::packages::{builtin_tool_packages, run_security_audit};
 use crate::policy::{evaluate_high_stakes_policy, HighStakesCheckRequest};
-use crate::providers::{generate_completion, GenerationRequest, SecretVault};
+use crate::providers::{generate_completion, Declined, GenerationRequest, SecretVault};
 use crate::router::{decide_route, RouteRequest};
 use crate::runtime::{
-    available_runtime_adapters, compile_context_and_maybe_compact, WarmPool,
+    available_runtime_adapters, WarmPool,
 };
 #[cfg(test)] // non-test callers go through crate::tools (#63)
 use crate::sandbox::{execute_sandboxed_tool, ToolExecRequest};
@@ -44,6 +43,20 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
+mod cascade;
+pub(crate) mod code_verify;
+#[cfg(test)]
+mod bot_turn_checks_tests;
+#[cfg(test)]
+mod bot_turn_tests;
+mod context;
+#[cfg(test)]
+mod context_tests;
+mod phone;
+#[cfg(test)]
+mod spend_tests;
+mod v1_provider;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: GatewayConfig,
@@ -63,6 +76,8 @@ pub struct AppState {
     pub ecosystem: crate::local_engines::EcosystemState,
     pub collab: crate::workspace_collab::CollabStore,
     pub inbox: crate::inbox::InboxState,
+    /// Background commands (`sandbox::lifecycle`).
+    pub bg_procs: crate::sandbox::lifecycle::BgProcessManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -81,17 +96,76 @@ pub fn build_router(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/auth/bootstrap", get(crate::auth::auth_bootstrap))
+        // Server-derived identity: pairing, agent tokens, revocation.
+        .merge(crate::principal::routes())
+        // Background commands (#73): spawn, list, stop.
+        .merge(crate::sandbox::lifecycle::routes())
+        // Windows sandbox device check (#111): owner only.
+        .merge(crate::sandbox::device_probe::routes())
+        // External agent backends (#77, availability only).
+        .merge(crate::agents::external::routes())
+        // OpenSpec change folders (#40): owner-only, approval before "applied".
+        .merge(crate::workspace_collab::openspec::routes())
+        .merge(crate::ensemble::council_gate::routes())
+        // Curated memory notes (#35): owner review before any prompt use.
+        .merge(crate::memory::curated::routes())
+        // One worktree per agent token, advisory device claims (#32).
+        .merge(crate::worktrees::agent_lifecycle::routes())
+        // Egress credential proxy, manifest and handoff file list (#37).
+        .merge(crate::egress::cred_proxy::routes())
+        // PR feedback router (#38): owner only, drafts only.
+        .merge(crate::pr_feedback::routes())
+        // Phone approvals and inbox lanes (#45, #54).
+        .merge(phone::routes())
+        // Spend caps, price rows, utility slots, Pareto suggestion (#71).
+        .merge(crate::spend::routes::routes())
+        // Improve prompt, Local Only (#71).
+        .merge(crate::composer::routes())
+        // Decision lane, Local Only, owner only (#28).
+        .merge(crate::decide::routes())
+        // Skill import gate (#41): owner only.
+        .merge(crate::skill_packs::routes())
+        // LoRA adapter manifest (#41): owner only.
+        .merge(crate::lora_adapters::routes())
+        // Slash commands and /btw side questions (#110): owner only.
+        .merge(crate::commands::routes())
+        .merge(crate::btw::routes())
+        .merge(crate::temp_chat::routes())
+        // Messages queued while a reply is written (#110): owner only.
+        .merge(crate::chat_queue::routes())
+        // Start and stop an installed llama.cpp server (#118): owner only.
+        .merge(crate::engine_host::routes())
+        // Model picker (#117): owner only.
+        .merge(crate::model_picker::routes())
+        // Scheduled tasks (#140): owner only.
+        .merge(crate::scheduled::routes())
+        // Mobile Images & Library (#138): owner only.
+        .merge(crate::images::routes())
+        .merge(crate::library::routes())
+        .route("/stops/{run_id}", post(crate::stops::stop_handler))
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
+        .route("/autotune", get(get_autotune_plan))
+        .route("/autotune/bench", post(run_autotune_bench))
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
+        .route("/voice/providers", get(list_voice_providers_handler))
+        .route("/voice/settings", get(get_voice_settings_handler).put(update_voice_settings_handler))
+        .route("/voice/stt", post(voice_stt_handler))
+        .route("/voice/tts", post(voice_tts_handler))
+        .route("/voice/demo", post(run_voice_demo_handler))
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
+        .route("/runtime/small-window", get(get_small_window_profile_handler))
+        .route("/runtime/small-window/truncate", post(truncate_small_window_handler))
+        .route("/engines/probe", get(get_engine_probes).post(probe_live_engine_handler))
         .route("/warm-pool", get(get_warm_pool))
         .route("/warm-pool/preload", post(preload_model))
+        .route("/runtime/residency", get(get_runtime_residency_handler))
+        .route("/runtime/residency/probe", post(probe_runtime_residency_handler))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}/events", get(list_events))
         .route("/sessions/{id}/messages", post(send_message))
@@ -99,19 +173,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/run", get(get_session_run))
         .route("/sessions/{id}/attach", get(attach_session_run))
         .route("/sessions/{id}/cancel", post(cancel_session_run))
-        .route("/sessions/{id}/compact", post(manual_compact))
-        .route("/compaction/{snapshot_id}/undo", post(undo_compact))
+        // Context offload + verified, reversible compaction (#34).
+        .merge(context::routes())
         .route("/events/{id}/pin", post(pin_event))
         .route("/usage", get(list_usage))
         .route("/usage/budgets", get(get_usage_budgets))
-        // Phase 2: Auto-router, Cross-provider teams, Matched-budget benchmark
+        // Eval arena (#42): measured runs and same-model A/B, owner only.
+        .merge(crate::benchmark::routes::routes())
+        // Context tab (#48): owner only, read only.
+        .merge(crate::context_view::routes())
+        // Local tracing (#48): owner only.
+        .merge(crate::trace_log::routes())
+        // Failure types and regression cases (#67), owner only.
+        .merge(crate::failure_mining::routes::routes())
+        // Usage meter (#145): owner only.
+        .merge(crate::usage_meter::routes())
+        // Automatic compaction (#145): owner only.
+        .merge(crate::autocompact::routes())
+        // Provider balances (#145): owner only, off until turned on.
+        .merge(crate::balances::routes())
+        // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
         .route("/router/decisions", get(list_router_decisions))
-        .route("/teams/run", post(teams_run))
+        .route("/teams/run", post(teams_run).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/teams/runs", get(list_teams_runs))
-        .route("/benchmark/run", post(benchmark_run))
-        .route("/benchmark/runs", get(list_benchmark_runs))
         // Phase 3: Tool sandbox, exec approvals, audit log, egress verification, high-stakes policy
         .route("/sandbox/exec", post(sandbox_exec))
         .route("/approvals", get(list_approvals))
@@ -135,15 +221,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fleet/reclaim/{node_id}", post(fleet_reclaim))
         // Phase 5: Agents roster, Screen takeover, Automations/Playbooks
         .route("/agents/overview", get(agents_overview))
-        .route("/agents/team", get(list_team_handler))
-        .route("/agents/team/spawn", post(spawn_team_subagent_handler))
-        .route("/agents/team/message", post(send_team_message_handler))
-        .route("/agents/team/heartbeat", post(team_heartbeat_handler))
-        .route("/agents/team/claim-file", post(claim_team_file_handler))
-        .route("/agents/team/record-read", post(record_team_read_handler))
-        .route("/agents/team/state", post(set_team_state_handler))
-        .route("/agents/team/verify-write", post(verify_team_write_handler))
-        .route("/agents/team/ask-user", post(team_ask_user_handler))
         .route("/agents/playbooks/run", post(agents_run_playbook))
         .route("/agents/screen", post(agents_screen))
         // Phase 6: Messaging Mode 2 & Group Chats
@@ -165,15 +242,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pricing/catalog", get(get_pricing_catalog))
         .route("/catalog/v2", get(get_catalog_v2))
         .route("/pricing/sync", post(sync_pricing_catalog))
-        .route("/cascade/solve", post(cascade_solve))
+        .route("/cascade/solve", post(cascade::cascade_solve))
         .route("/harness/engine", get(get_harness_engine_status))
         .route("/tools/hashline/annotate", post(hashline_annotate_handler))
         .route("/tools/hashline/apply", post(hashline_apply_handler))
         .route("/tools/search", post(fast_search_handler))
+        .route("/search/channels", get(list_search_channels_handler))
+        .route("/search/cited", post(cited_search_handler))
         .route("/tools/diagnostics", post(diagnostics_handler))
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
-        .route("/sessions/{id}/branch", post(branch_session_handler))
+        .merge(crate::chat_branch::routes())
         .route("/sessions/{id}/tree", get(session_tree_handler))
         .route("/worktrees", get(list_worktrees_handler).post(create_worktree_handler))
         .route("/worktrees/{id}/diff", get(diff_worktree_handler))
@@ -200,8 +279,8 @@ pub fn build_router(state: AppState) -> Router {
         // SuperBot (Open-source Grok Bot teammates, memory, routines, bot-to-bot delegation)
         .route("/bots", get(list_bots_handler).post(create_bot_handler))
         .route("/bots/{id}/config", post(update_bot_config_handler))
-        .route("/bots/{id}/messages", get(list_bot_messages_handler).post(send_bot_message_handler))
-        .route("/bots/{id}/delegate", post(delegate_bot_handler))
+        .route("/bots/{id}/messages", post(send_bot_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_bot_messages_handler))
+        .route("/bots/{id}/delegate", post(delegate_bot_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/bots/{id}/memory", get(list_bot_memory_handler).post(add_bot_memory_handler))
         .route("/bots/{id}/routines", get(list_bot_routines_handler).post(add_bot_routine_handler))
         .route("/bots/{id}/routines/{routine_id}", delete(delete_bot_routine_handler))
@@ -216,6 +295,9 @@ pub fn build_router(state: AppState) -> Router {
         // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
         .route("/inference/route-model", post(route_local_model_handler))
+        .route("/inference/spec-pairs", get(list_spec_pairs_handler))
+        .route("/inference/spec-pairs/validate", post(validate_spec_pair_handler))
+        .route("/inference/spec-pairs/metrics", post(spec_pair_metrics_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -224,7 +306,7 @@ pub fn build_router(state: AppState) -> Router {
         // Buzz / OpenAgents / Paperclip: Shared Usage Pool, @mention Channel Routing & Goal/Ticket Board
         .route("/workspace/members", get(list_workspace_members_handler).post(add_workspace_member_handler))
         .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
-        .route("/channels/{id}/messages", get(list_channel_messages_handler).post(post_channel_message_handler))
+        .route("/channels/{id}/messages", post(post_channel_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_channel_messages_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
         .route("/tickets/{id}/update", post(update_ticket_handler));
 
@@ -292,6 +374,62 @@ async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
     *state.discovery.write().unwrap() = Some(report.clone());
     observe_model_files_in_background(&state, &report);
     Json(report).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AutotuneBenchReq {
+    endpoint: String,
+    model_id: String,
+    engine: String,
+}
+
+async fn get_autotune_plan(State(state): State<AppState>) -> impl IntoResponse {
+    let cached = state.discovery.read().unwrap().clone();
+    let report = if let Some(cached) = cached {
+        cached
+    } else {
+        let model_dir = state.config.data_dir.join("models");
+        let rep = discover_system(&model_dir, &state.vault.configured_providers()).await;
+        *state.discovery.write().unwrap() = Some(rep.clone());
+        rep
+    };
+
+    let primary_gpu = report.gpus.value.first();
+    let unified = report.memory.value.unified_memory
+        || primary_gpu.map(|g| g.unified).unwrap_or(false);
+    let hw = crate::detect::autotuner::HardwareFixture {
+        gpu_vendor: primary_gpu
+            .map(|g| g.vendor.to_ascii_lowercase())
+            .unwrap_or_else(|| "cpu_only".into()),
+        vram_gb: primary_gpu.map(|g| g.vram_total_gb).unwrap_or(0.0),
+        ram_gb: report.memory.value.total_gb,
+        has_nvme_ssd: !report.storage.value.disk_kind.contains("HDD"),
+        mem_bw_gbps: primary_gpu.map(|g| g.est_bandwidth_gbps).unwrap_or(60.0),
+        unified_memory: unified,
+    };
+
+    let plan = crate::detect::autotuner::autotune_for_hardware(&hw);
+    Json(serde_json::json!({
+        "hardware": hw,
+        "plan": plan,
+    }))
+}
+
+async fn run_autotune_bench(Json(req): Json<AutotuneBenchReq>) -> impl IntoResponse {
+    match crate::detect::autotuner::run_live_three_prompt_bench(
+        &req.endpoint,
+        &req.model_id,
+        &req.engine,
+    )
+    .await
+    {
+        Ok(report) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 // ---------- Issue #18: local model file integrity ----------
@@ -459,7 +597,8 @@ async fn set_local_only_lock(
     }
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug`: it would print the key.
+#[derive(Deserialize)]
 struct ProviderKeyReq {
     provider: String, // claude | gemini | openai | openrouter
     api_key: String,
@@ -469,13 +608,29 @@ async fn set_provider_key(
     State(state): State<AppState>,
     Json(req): Json<ProviderKeyReq>,
 ) -> impl IntoResponse {
-    state.vault.set_key(&req.provider, req.api_key);
+    let removing = req.api_key.trim().is_empty();
+    let notice = if removing {
+        Some("If TOOL was already hiding this key, it goes on until it restarts.")
+    } else {
+        crate::sandbox::why_not_hidden(&req.api_key)
+    };
+    let kept = state.vault.set_key(&req.provider, req.api_key);
+    let note = if removing {
+        "Key removed."
+    } else if kept {
+        "Stored in the system's key store. Never written to plaintext config or logs."
+    } else {
+        "Kept in memory only. Never written to plaintext config or logs."
+    };
+    crate::balances::key_stored(&state.db, &req.provider);
     // Invalidate discovery cache so api_providers reflects configured status immediately
     *state.discovery.write().unwrap() = None;
     Json(serde_json::json!({
         "ok": true,
         "provider": req.provider,
-        "note": "Stored in in-memory vault only (OS keychain planned) (never written to plaintext config or logs)."
+        "notice": notice,
+        "kept": kept,
+        "note": note
     }))
 }
 
@@ -483,97 +638,56 @@ async fn get_runtime_adapters() -> impl IntoResponse {
     Json(available_runtime_adapters())
 }
 
-#[derive(Debug, Deserialize)]
-struct SpawnTeamSubagentReq {
-    agent_id: String,
-    parent_id: Option<String>,
-    role: String,
-    takt_slots: Option<u32>,
-    heartbeat_timeout_secs: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeamMessageReq {
-    from: String,
-    to: String,
-    body: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeamHeartbeatReq {
-    agent_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeamClaimFileReq {
-    agent_id: String,
-    path: String,
-    ttl_secs: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeamRecordReadReq {
-    agent_id: String,
-    path: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeamSetStateReq {
-    agent_id: String,
-    state: crate::agents::async_team::SubagentState,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeamVerifyWriteReq {
-    agent_id: String,
-    path: String,
-    new_content: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeamAskUserReq {
-    from_agent_id: String,
-    question: String,
-    #[serde(default)]
-    options: Vec<String>,
-}
-
-async fn list_team_handler() -> impl IntoResponse {
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    let now = Utc::now().timestamp();
-    let reaped = hub.reap_stale_heartbeats(now);
+async fn list_search_channels_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let rustxng_installed = crate::search::probe_rustxng_installed().await;
     Json(serde_json::json!({
-        "members": hub.list_team(),
-        "file_claims": hub.list_claims(now),
-        "reaped_stalled": reaped,
+        "local_only": local_only,
+        "search_channels": crate::search::search_channels(local_only, rustxng_installed),
     }))
 }
 
-async fn spawn_team_subagent_handler(Json(req): Json<SpawnTeamSubagentReq>) -> impl IntoResponse {
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    let now = Utc::now().timestamp();
-    match hub.spawn_subagent(
-        &req.agent_id,
-        req.parent_id.as_deref(),
-        &req.role,
-        req.takt_slots.unwrap_or(1),
-        req.heartbeat_timeout_secs.unwrap_or(60),
-        now,
-    ) {
-        Ok(m) => (StatusCode::OK, Json(serde_json::json!(m))).into_response(),
+async fn cited_search_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::search::CitedSearchRequest>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    let ws = state.config.data_dir.join("workspace");
+    let endpoints = crate::search::SearchEndpoints::from_env();
+    match crate::search::run_cited_search(&ws, &req, local_only, &endpoints).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
-            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
     }
 }
 
-async fn send_team_message_handler(Json(req): Json<TeamMessageReq>) -> impl IntoResponse {
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    let now = Utc::now().timestamp();
-    match hub.send_message(&req.from, &req.to, &req.body, now) {
-        Ok(msg) => (StatusCode::OK, Json(serde_json::json!(msg))).into_response(),
+#[derive(Debug, Deserialize)]
+struct LiveEngineProbeReq {
+    engine_id: String,
+    base_url: String,
+}
+
+async fn get_engine_probes() -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_all_engines_async().await {
+        Ok(v) => (StatusCode::OK, Json(serde_json::json!(v))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn probe_live_engine_handler(Json(req): Json<LiveEngineProbeReq>) -> impl IntoResponse {
+    match crate::local_engines::adapter::probe_live_http_engine(&req.engine_id, &req.base_url).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -582,136 +696,264 @@ async fn send_team_message_handler(Json(req): Json<TeamMessageReq>) -> impl Into
     }
 }
 
-async fn team_heartbeat_handler(Json(req): Json<TeamHeartbeatReq>) -> impl IntoResponse {
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    match hub.heartbeat(&req.agent_id, Utc::now().timestamp()) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Err(e) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+#[derive(Debug, Deserialize)]
+struct VoiceDemoReq {
+    text: String,
+    provider_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceSttReq {
+    wav_path: String,
+    model_path: String,
+    provider_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceTtsReq {
+    provider_id: Option<String>,
+    text: String,
+    output_path: String,
+}
+
+fn voice_error(status: StatusCode, e: impl std::fmt::Display) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+}
+
+/// Runs a blocking voice job (subprocesses with deadlines) on the blocking pool.
+async fn run_voice_job<T: serde::Serialize + Send + 'static>(
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> axum::response::Response {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(Ok(res)) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
+        Ok(Err(e)) => voice_error(StatusCode::SERVICE_UNAVAILABLE, e),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-async fn claim_team_file_handler(Json(req): Json<TeamClaimFileReq>) -> impl IntoResponse {
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    match hub.claim_file(
-        &req.agent_id,
-        &req.path,
-        req.ttl_secs.unwrap_or(300),
-        Utc::now().timestamp(),
-    ) {
-        Ok(c) => (StatusCode::OK, Json(serde_json::json!(c))).into_response(),
-        Err(e) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+async fn list_voice_providers_handler() -> impl IntoResponse {
+    match tokio::task::spawn_blocking(crate::voice::list_voice_providers).await {
+        Ok(providers) => Json(serde_json::json!({
+            "providers": providers,
+            "settings": crate::voice::get_voice_settings(),
+        }))
+        .into_response(),
+        Err(e) => voice_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-async fn record_team_read_handler(
+async fn get_voice_settings_handler() -> impl IntoResponse {
+    Json(crate::voice::get_voice_settings())
+}
+
+async fn update_voice_settings_handler(
     State(state): State<AppState>,
-    Json(req): Json<TeamRecordReadReq>,
+    Json(req): Json<crate::voice::VoiceSettings>,
+) -> impl IntoResponse {
+    let local_only = local_only_lock_status(&state)["enabled"]
+        .as_bool()
+        .unwrap_or(true);
+    match crate::voice::update_voice_settings(req, local_only) {
+        Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn voice_stt_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceSttReq>,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
-    let resolved = match crate::sandbox::resolve_confined_path(&ws, &req.path) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let disk_content = match std::fs::read_to_string(&resolved) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("Failed to read file: {}", e) })),
-            )
-                .into_response();
-        }
-    };
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    let hash = hub.record_read(&req.agent_id, &req.path, &disk_content);
-    (StatusCode::OK, Json(serde_json::json!({ "sha256": hash }))).into_response()
-}
-
-async fn set_team_state_handler(Json(req): Json<TeamSetStateReq>) -> impl IntoResponse {
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    match hub.set_state(&req.agent_id, req.state, Utc::now().timestamp()) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Err(e) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": e.to_string() })),
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_stt(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.wav_path,
+            &req.model_path,
         )
-            .into_response(),
-    }
+    })
+    .await
 }
 
-async fn verify_team_write_handler(
+async fn voice_tts_handler(
     State(state): State<AppState>,
-    Json(req): Json<TeamVerifyWriteReq>,
+    Json(req): Json<VoiceTtsReq>,
 ) -> impl IntoResponse {
     let ws = state.config.data_dir.join("workspace");
-    let resolved = match crate::sandbox::resolve_confined_path(&ws, &req.path) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let disk_content = match std::fs::read_to_string(&resolved) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("Failed to read file from disk: {}", e) })),
-            )
-                .into_response();
-        }
-    };
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    match hub.verify_write_against_read_set(
-        &req.agent_id,
-        &req.path,
-        &disk_content,
-        &req.new_content,
-        Utc::now().timestamp(),
-    ) {
-        Ok(new_hash) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "new_hash": new_hash })),
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &req.output_path,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
+    })
+    .await
 }
 
-async fn team_ask_user_handler(Json(req): Json<TeamAskUserReq>) -> impl IntoResponse {
-    let hub = crate::agents::async_team::global_async_subagent_hub();
-    let q = hub.ask_user(
-        &req.from_agent_id,
-        &req.question,
-        req.options,
-        Utc::now().timestamp(),
+async fn run_voice_demo_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VoiceDemoReq>,
+) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let settings = crate::voice::get_voice_settings();
+    run_voice_job(move || {
+        std::fs::create_dir_all(&ws)?;
+        crate::voice::dispatch_tts(
+            &settings,
+            &ws,
+            req.provider_id.as_deref(),
+            &req.text,
+            &crate::voice::unique_demo_name(),
+        )
+    })
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+struct SmallWindowQuery {
+    ctx: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TruncateSmallWindowReq {
+    ctx: Option<usize>,
+    content: String,
+}
+
+async fn get_small_window_profile_handler(Query(q): Query<SmallWindowQuery>) -> impl IntoResponse {
+    let ctx = q.ctx.unwrap_or(8192);
+    let profile = crate::runtime::small_window::SmallWindowProfile::for_context_limit(ctx);
+    Json(serde_json::json!({
+        "profile": profile,
+        // For clients with their own tool loop; the chat path does not send these to the model.
+        "tool_index": crate::runtime::small_window::list_tool_index(),
+    }))
+}
+
+async fn truncate_small_window_handler(
+    Json(req): Json<TruncateSmallWindowReq>,
+) -> impl IntoResponse {
+    let profile =
+        crate::runtime::small_window::SmallWindowProfile::for_context_limit(req.ctx.unwrap_or(8192));
+    let out = crate::runtime::small_window::truncate_for_small_window(
+        &req.content,
+        &profile.truncation,
     );
-    (StatusCode::OK, Json(serde_json::json!(q))).into_response()
+    Json(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateSpecPairReq {
+    pair: crate::local_engines::spec_decoding::SpeculativeDrafterPair,
+    baseline_tokens: Option<Vec<u32>>,
+    speculative_tokens: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecMetricsReq {
+    drafted_tokens: usize,
+    accepted_tokens: usize,
+    wall_ms_baseline: f64,
+    wall_ms_spec: f64,
+}
+
+async fn spec_pair_metrics_handler(Json(req): Json<SpecMetricsReq>) -> impl IntoResponse {
+    let m = crate::local_engines::spec_decoding::compute_acceptance_metrics(
+        req.drafted_tokens,
+        req.accepted_tokens,
+        req.wall_ms_baseline,
+        req.wall_ms_spec,
+        false, // client-supplied timings are labeled "reported", never "measured"
+    );
+    Json(m)
+}
+
+async fn list_spec_pairs_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "pairs": crate::local_engines::spec_decoding::curated_spec_pairs()
+    }))
+}
+
+async fn validate_spec_pair_handler(Json(req): Json<ValidateSpecPairReq>) -> impl IntoResponse {
+    if let Err(e) = crate::local_engines::spec_decoding::validate_drafter_pair(&req.pair) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let greedy = match (req.baseline_tokens.as_deref(), req.speculative_tokens.as_deref()) {
+        (Some(b), Some(s)) => Some(crate::local_engines::spec_decoding::verify_greedy_equality(b, s)),
+        _ => None,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "valid": true, "greedy_equality": greedy })),
+    )
+        .into_response()
+}
+
+/// The two routes that may load a model, without the gateway's allowlist in
+/// front of them, so a test can check their own owner checks.
+#[cfg(test)]
+pub(crate) fn warm_pool_routes() -> Router<AppState> {
+    Router::new()
+        .route("/warm-pool/preload", post(preload_model))
+        .route("/router/predict", post(router_predict_and_preload))
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.warm_pool.list())
+}
+
+#[derive(Debug, Deserialize)]
+struct ResidencyProbeReq {
+    engine_id: String,
+    endpoint: String,
+    declared_ctx_hint: Option<usize>,
+}
+
+async fn get_runtime_residency_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
+    let (ollama, llamacpp) = tokio::join!(
+        mgr.probe_engine_residency("ollama", "http://127.0.0.1:11434", None),
+        mgr.probe_engine_residency("llamacpp", "http://127.0.0.1:8080", None),
+    );
+    let mut engines = Vec::new();
+    if let Ok(s) = ollama {
+        engines.push(s);
+    }
+    if let Ok(s) = llamacpp {
+        engines.push(s);
+    }
+    Json(serde_json::json!({
+        "engines": engines,
+        "warm_pool": state.warm_pool.list(),
+    }))
+}
+
+async fn probe_runtime_residency_handler(Json(req): Json<ResidencyProbeReq>) -> impl IntoResponse {
+    let mgr = crate::runtime::residency::global_warm_residency_manager();
+    match mgr
+        .probe_engine_residency(&req.engine_id, &req.endpoint, req.declared_ctx_hint)
+        .await
+    {
+        Ok(snap) => (StatusCode::OK, Json(serde_json::json!(snap))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -721,11 +963,13 @@ struct PreloadReq {
 }
 
 async fn preload_model(
+    crate::principal::OwnerOnly(p): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Json(req): Json<PreloadReq>,
 ) -> impl IntoResponse {
-    let entry = state.warm_pool.preload_predicted(&req.provider, &req.model_id);
-    Json(serde_json::json!({ "ok": true, "entry": entry }))
+    // Loads only if the owner turned it on; the engine says what is loaded.
+    let outcome = crate::model_picker::load::global().predict_for(&state, Some(p), &req.provider, &req.model_id).await;
+    Json(serde_json::json!({ "ok": true, "started": outcome.is_ok(), "reason": outcome.err() }))
 }
 
 async fn list_sessions(State(state): State<AppState>) -> impl IntoResponse {
@@ -782,22 +1026,97 @@ async fn list_events(
 }
 
 #[derive(Debug, Deserialize)]
-struct SendMessageReq {
-    text: String,
-    provider: Option<String>,
-    model_id: Option<String>,
-    endpoint: Option<String>,
-    privacy_class: Option<String>,
-    explanation_level: Option<String>,
-    pinned: Option<bool>,
-    context_limit: Option<i64>,
+pub(crate) struct SendMessageReq {
+    pub(crate) text: String,
+    pub(crate) provider: Option<String>,
+    pub(crate) model_id: Option<String>,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) privacy_class: Option<String>,
+    pub(crate) explanation_level: Option<String>,
+    pub(crate) pinned: Option<bool>,
+    pub(crate) context_limit: Option<i64>,
+    /// Set only by the message queue, never from a request body.
+    #[serde(skip)]
+    pub(crate) queued: Option<crate::chat_queue::Queued>,
+}
+
+/// Ends a streamed run whose task panics, so that the chat does not stay
+/// "working".
+pub(crate) struct EndOnPanic {
+    pub(crate) hub: RunHub,
+    pub(crate) db: crate::db::Database,
+    pub(crate) session_id: String,
+    pub(crate) epoch: String,
+}
+
+impl Drop for EndOnPanic {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // Only this run: a newer one of the chat is left as it is.
+        let mine = self.hub.snapshot(&self.session_id);
+        if mine.is_some_and(|r| r.epoch == self.epoch && r.state == RunState::Working) {
+            // The database may be what panicked. A second panic here would
+            // end the gateway, so it is caught.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.db.update_session_status(&self.session_id, "error")
+            }));
+            let data = serde_json::json!({ "error": "Something went wrong while writing the reply." });
+            self.hub.finish(&self.session_id, &self.epoch, RunState::Failed, "error", data);
+        }
+    }
+}
+
+/// Chats whose next streamed send panics at the named step.
+#[cfg(test)]
+pub(crate) static PANIC_AT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn panic_at(session_id: &str, step: &'static str) {
+    if PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()).remove(&(session_id.to_string(), step)) {
+        panic!("a test's panic: {step}");
+    }
+}
+
+/// The answer of a send that runs in its own task, so that a client that
+/// leaves does not lose the message.
+async fn own_task(task: tokio::task::JoinHandle<axum::response::Response>) -> axum::response::Response {
+    task.await.unwrap_or_else(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "Something went wrong while handling the message. Look at the chat before sending it again."
+            })),
+        )
+            .into_response()
+    })
 }
 
 async fn send_message(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
+    own_task(tokio::spawn(async move {
+        let gate = crate::chat_queue::lock(&state, &session_id).await;
+        answer_message(state, principal, session_id, req, gate).await
+    }))
+    .await
+}
+
+/// One chat turn without streaming. `gate`, the chat's lock, is held until the
+/// reply is being written, so that Stop does not wait for the whole reply.
+async fn answer_message(
+    state: AppState,
+    principal: crate::principal::Principal,
+    session_id: String,
+    req: SendMessageReq,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+) -> axum::response::Response {
+    let stops = crate::chat_queue::stops(&state, &session_id);
     let session = match state.db.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Session not found" }))).into_response(),
@@ -820,6 +1139,17 @@ async fn send_message(
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
         return refusal;
     }
+    // Automatic compaction (#145): a local engine may be asked for its window.
+    // Waited for here, before anything is reserved or stored.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    // Read after the wait.
+    let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
     if state.agents.runs.is_working(&session_id) {
         return (
             StatusCode::CONFLICT,
@@ -845,44 +1175,70 @@ async fn send_message(
     };
 
     let _ = state.db.update_session_status(&session_id, "running");
+    if crate::chat_queue::hold_back(&state, &session_id, stops) {
+        let _ = state.db.update_session_status(&session_id, "cancelled");
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "Stopped before anything was sent to the model.",
+                "status": "cancelled",
+                "user_event": user_event
+            })),
+        )
+            .into_response();
+    }
 
-    // 2. Compile context & auto-compact if >= 75% full
-    let (messages, compaction, _compiled_tokens, replay_history) =
-        match crate::runtime::compile_context_for_replay(&state.db, &session_id, context_limit, 0.75, false)
-        {
+    // 2. Compile context & auto-compact using small-window profile when ctx <= 32k
+    // Only when the client stated its window or the provider is local: the 16384 fallback is a
+    // guess and must not truncate ordinary cloud chats.
+    let sw_profile =
+        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
+    let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
+    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
+    // Trace (#48): metadata only.
+    let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
+    let (mut messages, compaction, _compiled_tokens, mut replay_history) =
+        match auto.compile(&state.db, &session_id, context_limit) {
             Ok(v) => v,
             Err(e) => {
+                trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
                 let _ = state.db.update_session_status(&session_id, "error");
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
             }
         };
-
-    // 3. Enforce per-provider hard spend cap (default $5.00 for Gemini & OpenRouter)
-    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
-        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
-            if spent_usd >= cap_usd {
-                let _ = state.db.update_session_status(&session_id, "idle");
-                return (
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "Budget cap reached for {}: spent ${:.6} of ${:.2} limit. Switch to a local model or raise the cap.",
-                            provider, spent_usd, cap_usd
-                        ),
-                        "provider": provider,
-                        "spent_usd": spent_usd,
-                        "cap_usd": cap_usd
-                    })),
-                )
-                    .into_response();
-            }
-        }
+    trace.prepared(compaction.is_some());
+    let auto_notice = auto.notice(compaction.is_some());
+    // Curated memory (#35): remember the strictest privacy this chat was sent with.
+    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
+    // Owner-approved reference notes (#35), before the small-window budget.
+    let notes_used = crate::memory::curated::inject_reference_notes(
+        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
+    );
+    // Skills the owner turned on for this chat (#41), after the notes block.
+    let skills_used = crate::skill_packs::prompt::inject_active_skills(
+        &state.db, &principal, &session_id, sw_profile.as_ref(), usize::from(notes_used > 0),
+        &mut messages, &mut replay_history,
+    );
+    let sw_report = match &sw_profile {
+        Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
+            &mut messages,
+            &mut replay_history,
+            p,
+        ),
+        None => Default::default(),
+    };
+    if sw_report.applied {
+        tracing::info!(
+            profile = %sw_profile.as_ref().map_or("", |p| p.profile_id.as_str()),
+            system_bytes_total = sw_report.system_bytes_total,
+            system_tokens_est = sw_report.system_tokens_est,
+            messages_truncated = sw_report.messages_truncated,
+            current_user_message_over_budget = sw_report.current_user_message_over_budget,
+            "small_window_profile_applied"
+        );
     }
 
-    // 4. Check warm pool (separates cold load from warm TTFT)
-    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
-
-    // 4. Execute generation on detached Tokio task so killing the client never cancels completion
     let gen_req = GenerationRequest {
         provider: provider.clone(),
         model_id: model_id.clone(),
@@ -895,19 +1251,57 @@ async fn send_message(
         context_limit,
     };
 
+    // 3. Spend gate (#71): reserve against the provider and run caps
+    // before anything is sent; refusals fail closed.
+    let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
+        Ok(p) => p,
+        Err(resp) => {
+            trace.stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::SpendRefused);
+            let _ = state.db.update_session_status(&session_id, "idle");
+            return resp;
+        }
+    };
+
+    // What this request is made of, for the Context tab (#48).
+    let context_capture = crate::context_view::Capture::new(
+        &state.db, &session_id, &user_event, &gen_req, &replay_history,
+        crate::context_view::Injected {
+            notes: notes_used,
+            skills: skills_used,
+            preamble: sw_profile.as_ref().filter(|_| sw_report.applied).map(|p| p.preamble.as_str()),
+            limit_stated: req.context_limit.is_some(),
+        },
+    );
+
+    // 4. Check warm pool (separates cold load from warm TTFT)
+    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
+
+    // 5. Execute generation on detached Tokio task so killing the client never cancels completion
     let db_bg = state.db.clone();
     let vault_bg = state.vault.clone();
     let sid_bg = session_id.clone();
 
-    let handle = tokio::spawn(async move {
-        let res = crate::providers::generate_completion_with_replay(
-            &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+    let handle = tokio::spawn(trace.clone().scope(async move {
+        let res = crate::providers::generate_session_completion(
+            &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
         )
         .await;
+        trace.replied(permit.was_sent(), res.as_ref().ok().map(|o| &o.response), false);
+        let declined = res.as_ref().err().and_then(|e| e.downcast_ref::<Declined>()).cloned();
+        // A request that was refused before it left is not recorded (#48).
+        if permit.was_sent() {
+            context_capture.record(&db_bg, res.as_ref().ok().map(|o| &o.response), declined.as_ref());
+        }
+        // Already settled; no reply is stored (#48).
+        if let Some(d) = &declined {
+            db_bg.record_usage(&d.usage_record(&sid_bg))?;
+        }
         match res {
-            Ok(crate::providers::CompletionOutcome { response: gen_resp, reasoning }) => {
+            Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
+                permit.settle(&mut gen_resp.metrics);
                 let assistant_ev =
-                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())?;
+                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())
+                        .inspect_err(|_| trace.not_saved())?;
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
@@ -926,6 +1320,7 @@ async fn send_message(
                     est_cost_usd: gen_resp.metrics.est_cost_usd,
                     cost_source: gen_resp.metrics.cost_source.clone(),
                     created_at: Utc::now().to_rfc3339(),
+                    cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
                 };
                 db_bg.record_usage(&usage)?;
                 db_bg.update_session_status(&sid_bg, "idle")?;
@@ -936,27 +1331,69 @@ async fn send_message(
                 Err(err)
             }
         }
-    });
+    }));
+    // The reply is being written: Stop and the next message need not wait.
+    drop(gate);
 
     match handle.await {
         Ok(Ok((assistant_event, metrics))) => Json(serde_json::json!({
             "user_event": user_event,
             "assistant_event": assistant_event,
             "metrics": metrics,
-            "compaction": compaction
+            "compaction": compaction,
+            "auto_compaction_notice": auto_notice
         }))
         .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string(), "user_event": user_event })),
-        )
-            .into_response(),
+        Ok(Err(e)) => match e.downcast_ref::<Declined>() {
+            Some(d) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": d.chat_message(), "declined": d.to_json(), "user_event": user_event })),
+            )
+                .into_response(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": crate::autocompact::explain_too_long(e.to_string()),
+                    "user_event": user_event
+                })),
+            )
+                .into_response(),
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Task panicked: {}", e) })),
         )
             .into_response(),
     }
+}
+
+/// A spend refusal as an HTTP response (nothing was sent upstream).
+fn spend_refusal(e: &crate::spend::SpendError) -> axum::response::Response {
+    (e.status(), Json(e.to_json())).into_response()
+}
+
+/// Start a run for a server-derived principal label. Request limits may
+/// only lower the server's limits.
+fn start_run(
+    principal_label: &str,
+    req_usd: Option<f64>,
+    req_steps: Option<u32>,
+) -> Result<crate::spend::Run, axum::response::Response> {
+    let limits = crate::spend::RunLimits::from_env().map_err(|e| spend_refusal(&e))?;
+    Ok(crate::spend::Run::start(principal_label, limits.lowered(req_usd, req_steps)))
+}
+
+/// One-call run (a chat reply, a /v1 call, a bot reply): start a run and
+/// reserve for `req`.
+fn reserve_for(
+    state: &AppState,
+    principal_label: &str,
+    req: &GenerationRequest,
+    history: &crate::providers::replay::ReplayHistory,
+) -> Result<crate::spend::Permit, axum::response::Response> {
+    let run = start_run(principal_label, None, None)?;
+    // Priced on the body that will be sent, replayed reasoning included.
+    crate::spend::reserve_with_history(&state.db, &run, req, history).map_err(|e| spend_refusal(&e))
 }
 
 /// Save an assistant reply (#64). Reasoning goes to its own table, never into
@@ -994,6 +1431,8 @@ enum RunOutcome {
     /// Refused by policy before any upstream call (Local Only, egress, endpoint).
     Blocked(String),
     Failed(String),
+    /// The provider declined the request (#48). Already settled.
+    Declined(Box<Declined>),
     /// Run was cancelled while producing; nothing more to do.
     Cancelled,
 }
@@ -1197,10 +1636,12 @@ async fn attach_session_run(
 /// `POST /api/sessions/{id}/cancel`: the Stop button. Aborts the generation
 /// task (dropping the upstream request, so nothing keeps running or billing).
 async fn cancel_session_run(State(state): State<AppState>, Path(session_id): Path<String>) -> impl IntoResponse {
-    match state.agents.runs.cancel(&session_id) {
+    // Also keeps the part already written and pauses the message queue (#110).
+    let (outcome, saved) = crate::chat_queue::stop(&state, &session_id).await;
+    match outcome {
         CancelOutcome::Cancelled => {
             let _ = state.db.update_session_status(&session_id, "cancelled");
-            Json(serde_json::json!({ "cancelled": true, "status": "cancelled" })).into_response()
+            Json(serde_json::json!({ "cancelled": true, "status": "cancelled", "saved": saved })).into_response()
         }
         CancelOutcome::TooLate => Json(serde_json::json!({
             "cancelled": false,
@@ -1224,9 +1665,28 @@ async fn cancel_session_run(State(state): State<AppState>, Path(session_id): Pat
 /// and `GET /sessions/{id}/attach` resumes watching from a cursor.
 async fn send_message_stream(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> impl IntoResponse {
+    // The queue holds the chat's lock when it calls `stream_message`; a typed
+    // message takes it here.
+    own_task(tokio::spawn(async move {
+        let _gate = crate::chat_queue::lock(&state, &session_id).await;
+        stream_message(state, principal, session_id, req).await
+    }))
+    .await
+}
+
+/// One streamed chat turn. A typed message and a queued one (#110) both go
+/// through here, so they pass the same checks.
+pub(crate) async fn stream_message(
+    state: AppState,
+    principal: crate::principal::Principal,
+    session_id: String,
+    req: SendMessageReq,
+) -> axum::response::Response {
+    let stops = crate::chat_queue::stops(&state, &session_id);
     let session = match state.db.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -1261,6 +1721,18 @@ async fn send_message_stream(
         return refusal;
     }
 
+    // Automatic compaction (#145): a local engine may be asked for its window.
+    // Waited for here, before anything is reserved or stored.
+    let target = crate::autocompact::Target {
+        provider: &provider,
+        model: &model_id,
+        stated: req.context_limit,
+        endpoint: req.endpoint.as_deref(),
+    };
+    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    // Read after the wait.
+    let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
+
     // One run per session: reserve before the user message is stored.
     let hub = state.agents.runs.clone();
     let epoch = match hub.begin(&session_id) {
@@ -1277,14 +1749,22 @@ async fn send_message_stream(
                 .into_response()
         }
     };
+    // From here on a panic ends the run; moved into the task that writes.
+    let writing = EndOnPanic {
+        hub: hub.clone(),
+        db: state.db.clone(),
+        session_id: session_id.clone(),
+        epoch: epoch.clone(),
+    };
+    #[cfg(test)]
+    panic_at(&session_id, "reserved");
 
-    let user_event = match state.db.append_event(
+    let user_event = match crate::chat_queue::user_event(
+        &state.db,
         &session_id,
-        "user",
-        "owner",
-        "message",
-        serde_json::json!({ "text": req.text }),
+        &req.text,
         req.pinned.unwrap_or(false),
+        req.queued.as_ref(),
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -1299,12 +1779,20 @@ async fn send_message_stream(
 
     let _ = state.db.update_session_status(&session_id, "running");
 
-    let (messages, compaction, _compiled_tokens, replay_history) =
-        match crate::runtime::compile_context_for_replay(&state.db, &session_id, context_limit, 0.75, false)
-        {
+    // Only when the client stated its window or the provider is local: the 16384 fallback is a
+    // guess and must not truncate ordinary cloud chats.
+    let sw_profile =
+        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
+    let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
+    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
+    // Trace (#48): metadata only.
+    let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
+    let (mut messages, compaction, _compiled_tokens, mut replay_history) =
+        match auto.compile(&state.db, &session_id, context_limit) {
             Ok(v) => v,
             Err(e) => {
                 hub.abandon(&session_id, &epoch);
+                trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
                 let _ = state.db.update_session_status(&session_id, "error");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1313,30 +1801,39 @@ async fn send_message_stream(
                     .into_response();
             }
         };
-
-    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
-        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
-            if spent_usd >= cap_usd {
-                hub.abandon(&session_id, &epoch);
-                let _ = state.db.update_session_status(&session_id, "idle");
-                return (
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "Budget cap reached for {}: spent ${:.6} of ${:.2} limit. Switch to a local model or raise the cap.",
-                            provider, spent_usd, cap_usd
-                        ),
-                        "provider": provider,
-                        "spent_usd": spent_usd,
-                        "cap_usd": cap_usd
-                    })),
-                )
-                    .into_response();
-            }
-        }
+    trace.prepared(compaction.is_some());
+    let auto_notice = auto.notice(compaction.is_some());
+    // Curated memory (#35): remember the strictest privacy this chat was sent with.
+    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
+    // Owner-approved reference notes (#35), before the small-window budget.
+    let notes_used = crate::memory::curated::inject_reference_notes(
+        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        &mut messages, &mut replay_history,
+    );
+    // Skills the owner turned on for this chat (#41), after the notes block.
+    let skills_used = crate::skill_packs::prompt::inject_active_skills(
+        &state.db, &principal, &session_id, sw_profile.as_ref(), usize::from(notes_used > 0),
+        &mut messages, &mut replay_history,
+    );
+    let sw_report = match &sw_profile {
+        Some(p) => crate::runtime::small_window::apply_small_window_profile_to_messages(
+            &mut messages,
+            &mut replay_history,
+            p,
+        ),
+        None => Default::default(),
+    };
+    if sw_report.applied {
+        tracing::info!(
+            profile = %sw_profile.as_ref().map_or("", |p| p.profile_id.as_str()),
+            system_bytes_total = sw_report.system_bytes_total,
+            system_tokens_est = sw_report.system_tokens_est,
+            messages_truncated = sw_report.messages_truncated,
+            current_user_message_over_budget = sw_report.current_user_message_over_budget,
+            "small_window_profile_applied"
+        );
     }
 
-    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
     let gen_req = GenerationRequest {
         provider: provider.clone(),
         model_id: model_id.clone(),
@@ -1348,11 +1845,33 @@ async fn send_message_stream(
         max_tokens: 4096,
         context_limit,
     };
+    // Spend gate (#71), before anything is sent. The local streaming path
+    // below is free but still counts as the run's step.
+    let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
+        Ok(p) => p,
+        Err(resp) => {
+            trace.stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::SpendRefused);
+            hub.abandon(&session_id, &epoch);
+            let _ = state.db.update_session_status(&session_id, "idle");
+            return resp;
+        }
+    };
+    let context_capture = crate::context_view::Capture::new(
+        &state.db, &session_id, &user_event, &gen_req, &replay_history,
+        crate::context_view::Injected {
+            notes: notes_used,
+            skills: skills_used,
+            preamble: sw_profile.as_ref().filter(|_| sw_report.applied).map(|p| p.preamble.as_str()),
+            limit_stated: req.context_limit.is_some(),
+        },
+    );
+    let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &model_id);
 
     // Subscribe this response before the task starts so it sees every frame.
     let attachment = match hub.attach(&session_id, Some(&Cursor { epoch: epoch.clone(), seq: 0 })) {
         Some(a) => a,
         None => {
+            trace.stopped_early(crate::trace_log::Status::Failed, crate::trace_log::ErrorClass::Internal);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "run registry lost the new run" })),
@@ -1360,13 +1879,15 @@ async fn send_message_stream(
                 .into_response()
         }
     };
+    let state_bg = state.clone();
     let db_bg = state.db.clone();
     let vault_bg = state.vault.clone();
     let sid_bg = session_id.clone();
     let hub_bg = hub.clone();
     let epoch_bg = epoch.clone();
 
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(trace.clone().scope(async move {
+      let _writing = writing;
       let emit = |event: &str, data: serde_json::Value| hub_bg.publish(&sid_bg, &epoch_bg, event, data);
       // Producer body keeps its previous indentation so the diff stays reviewable.
       let produce = async {
@@ -1376,11 +1897,23 @@ async fn send_message_stream(
                 "session_id": sid_bg,
                 "user_event": user_event,
                 "compaction": compaction,
+                "auto_compaction_notice": auto_notice,
                 "provider": gen_req.provider,
                 "model": gen_req.model_id,
                 "privacy_class": gen_req.privacy_class,
             }),
         );
+
+        #[cfg(test)]
+        panic_at(&sid_bg, "writing");
+
+        // Stop pressed while the message was being prepared: nothing is sent.
+        if crate::chat_queue::hold_back(&state_bg, &sid_bg, stops) {
+            // Nothing was written yet, so there is nothing to keep.
+            hub_bg.cancel_keeping(&sid_bg, |_, _, _| true);
+            let _ = db_bg.update_session_status(&sid_bg, "cancelled");
+            return RunOutcome::Cancelled;
+        }
 
         if gen_req.privacy_class == "local_only"
             && crate::providers::is_third_party_api(&gen_req.provider)
@@ -1414,80 +1947,15 @@ async fn send_message_stream(
             }
         }
 
-        // Resolve default local endpoints for local OpenAI-compatible providers (matches providers/mod.rs)
-        let local_stream_endpoint: Option<String> = match gen_req.provider.as_str() {
-            "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
-                let resolved = gen_req
-                    .endpoint
-                    .clone()
-                    .filter(|e| !e.trim().is_empty())
-                    .unwrap_or_else(|| match gen_req.provider.as_str() {
-                        "ollama" => "http://127.0.0.1:11434/v1".into(),
-                        "lmstudio" => "http://127.0.0.1:1234/v1".into(),
-                        "vllm" => "http://127.0.0.1:8000/v1".into(),
-                        "basalt" => std::env::var("BASALT_ENDPOINT")
-                            .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into()),
-                        "magnitude" => std::env::var("MAGNITUDE_ENDPOINT")
-                            .unwrap_or_else(|_| "http://127.0.0.1:11435/v1".into()),
-                        _ => "http://127.0.0.1:8080/v1".into(),
-                    });
-                Some(resolved)
-            }
-            _ => None,
-        };
-
-        let streamed_result = if let Some(ep) = local_stream_endpoint {
+        // Local engines stream. `start_local_stream` resolves the endpoint,
+        // claims the permit (one call per permit, bound to this endpoint),
+        // validates, redacts and sends (#101 review).
+        let streamed_result = if crate::providers::is_local_engine(&gen_req.provider) {
             use futures_util::StreamExt;
-            if let Err(e) = crate::providers::validate_endpoint(
-                &gen_req.provider,
-                &ep,
-                gen_req.privacy_class == "local_only",
-            ) {
-                Some(Err(e))
-            } else {
-                // Route outbound messages through the same egress secret/PII redaction and
-                // explanation system prompt as generate_completion.
-                let mut redacted_messages: Vec<crate::providers::ChatMessage> = Vec::with_capacity(gen_req.messages.len() + 1);
-                let has_system = gen_req.messages.first().is_some_and(|m| m.role == "system");
-                if !has_system {
-                    redacted_messages.push(crate::providers::ChatMessage {
-                        role: "system".into(),
-                        content: crate::providers::explanation_system_prompt(&gen_req.explanation_level).into(),
-                    });
-                }
-                for m in &gen_req.messages {
-                    let (redacted, _) = crate::egress::redact_secrets_and_pii(&m.content);
-                    redacted_messages.push(crate::providers::ChatMessage {
-                        role: m.role.clone(),
-                        content: redacted,
-                    });
-                }
-
-                let base = ep.trim_end_matches('/');
-                let url = if base.ends_with("/v1") {
-                    format!("{}/chat/completions", base)
-                } else {
-                    format!("{}/v1/chat/completions", base)
-                };
-                let start = std::time::Instant::now();
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(90))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                let resp = client
-                    .post(&url)
-                    .json(&serde_json::json!({
-                        "model": gen_req.model_id,
-                        "messages": redacted_messages,
-                        "temperature": gen_req.temperature,
-                        "max_tokens": gen_req.max_tokens,
-                        "stream": true
-                    }))
-                    .send()
-                    .await;
-
-                match resp {
-                    Ok(r) if r.status().is_success() => {
+            match crate::providers::start_local_stream(&gen_req, &permit).await {
+                    crate::providers::LocalStreamStart::Blocked(msg) => return RunOutcome::Blocked(msg),
+                    crate::providers::LocalStreamStart::Failed(e) => Some(Err(e)),
+                    crate::providers::LocalStreamStart::Sent { resp: r, plan, start } => {
                         let mut byte_stream = r.bytes_stream();
                         let mut raw_buf: Vec<u8> = Vec::new();
                         let mut full_text = String::new();
@@ -1496,12 +1964,16 @@ async fn send_message_stream(
                         let mut ttft_ms: Option<f64> = None;
                         let mut chunk_count: i64 = 0;
                         let mut stream_err: Option<String> = None;
+                        // What the engine says about the model and why it stopped (#48).
+                        let mut answered: Option<String> = None;
+                        let mut stop = crate::providers::replay::Stop::Complete;
+                        let mut engine_timings = None;
 
-                        while let Some(chunk_res) = byte_stream.next().await {
+                        'read: while let Some(chunk_res) = byte_stream.next().await {
                             let bytes = match chunk_res {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    stream_err = Some(format!("Upstream stream interrupted: {}", e));
+                                    stream_err = Some(format!("Upstream stream interrupted: {}", e.without_url()));
                                     break;
                                 }
                             };
@@ -1515,6 +1987,25 @@ async fn send_message_stream(
                                         break;
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                                        answered = answered.or_else(|| crate::providers::reported_model(&v["model"]));
+                                        crate::providers::engine_timings::note(&mut engine_timings, &gen_req.provider, gen_req.endpoint.as_deref(), &v);
+                                        {
+                                            use crate::providers::replay::Stop;
+                                            match (crate::providers::replay::openai_stop(&v["choices"][0]), &mut stop) {
+                                                (Stop::Complete, _) => {}
+                                                // Refusal text arrives in pieces.
+                                                (
+                                                    Stop::Declined { explanation: Some(more), .. },
+                                                    Stop::Declined { explanation: Some(so_far), .. },
+                                                ) => so_far.push_str(&more),
+                                                (_, Stop::Declined { .. }) => {}
+                                                (next, _) => stop = next,
+                                            }
+                                            // Nothing of a filtered reply is shown after this.
+                                            if matches!(&stop, Stop::Declined { category: Some(c), .. } if c == "content_filter") {
+                                                break 'read;
+                                            }
+                                        }
                                         if let Some(raw_delta) =
                                             v["choices"][0]["delta"]["content"].as_str()
                                         {
@@ -1567,7 +2058,8 @@ async fn send_message_stream(
 
                         // Never fall back to generate_completion after any delta was emitted
                         // (prevents double-generation and duplicated UI text).
-                        if let Some(err_msg) = stream_err {
+                        let declined = matches!(stop, crate::providers::replay::Stop::Declined { .. });
+                        if let Some(err_msg) = stream_err.filter(|_| !declined) {
                             Some(Err(anyhow::anyhow!(err_msg)))
                         } else {
                             // Stored text is exactly what was streamed. Only a
@@ -1582,26 +2074,35 @@ async fn send_message_stream(
                             let tok_per_sec =
                                 ((est_out as f64) / elapsed_sec * 10.0).round() / 10.0;
                             let measured_ttft = ttft_ms.unwrap_or(elapsed_sec * 1000.0);
-                            let metrics = crate::providers::GenerationMetrics {
-                                input_tokens: redacted_messages
-                                    .iter()
-                                    .map(|m| (m.content.len() as i64 / 4).max(1))
-                                    .sum(),
+                            let mut metrics = crate::providers::GenerationMetrics {
+                                input_tokens: plan.approx_input_tokens,
                                 output_tokens: est_out,
                                 cached_tokens: 0,
+                                cache_write_tokens: 0,
+                                cache_reported: false,
+                                prefix: None,
                                 ttft_ms: (measured_ttft * 10.0).round() / 10.0,
                                 ttft_source: "measured".into(),
                                 cold_load_ms,
                                 tok_per_sec,
+                                // The stream path counts the tokens itself.
+                                tok_per_sec_source: crate::providers::engine_timings::ESTIMATED.into(),
+                                engine_timings,
                                 cache_hit_rate: 0.0,
-                                context_used: est_out,
+                                context_used: plan.approx_input_tokens + est_out,
                                 context_limit: gen_req.context_limit,
                                 est_cost_usd: 0.0,
                                 cost_source: "estimated".into(),
                                 residency: "Local".into(),
                                 warm_start: was_warm,
+                                usage_reported: false,
+                                model_answered: answered,
+                                cut_off: false,
                             };
-                            Some(Ok(crate::providers::CompletionOutcome {
+                            crate::providers::label_destination(&gen_req, &mut metrics);
+                            crate::providers::observe_session_prefix(&sid_bg, &mut metrics, plan.fingerprint.clone());
+                            let output_started = !stored_text.is_empty();
+                            let outcome = crate::providers::CompletionOutcome {
                                 response: crate::providers::GenerationResponse {
                                     text: stored_text,
                                     metrics,
@@ -1609,21 +2110,15 @@ async fn send_message_stream(
                                     provider_used: gen_req.provider.clone(),
                                 },
                                 reasoning: crate::providers::replay::think_record(&gen_req, reasoning_text),
-                            }))
+                            };
+                            let mut finished = crate::providers::finish_call(&gen_req, outcome, stop, output_started, "");
+                            if let Some(d) = finished.as_mut().err().and_then(|e| e.downcast_mut::<Declined>()) {
+                                crate::providers::settle_declined(&gen_req, &permit, d);
+                                crate::trace_log::call_finished(None, true, false, Some(d));
+                            }
+                            Some(finished)
                         }
                     }
-                    // Connection failed BEFORE any delta was sent: return error (no silent double-generation).
-                    Ok(r) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' returned HTTP {}",
-                        url,
-                        r.status()
-                    ))),
-                    Err(e) => Some(Err(anyhow::anyhow!(
-                        "Local streaming endpoint '{}' unreachable: {}",
-                        url,
-                        e
-                    ))),
-                }
             }
         } else {
             None
@@ -1631,8 +2126,8 @@ async fn send_message_stream(
 
         let final_res = match streamed_result {
             Some(r) => r,
-            None => match crate::providers::generate_completion_with_replay(
-                &gen_req, &replay_history, &vault_bg, was_warm, cold_load_ms,
+            None => match crate::providers::generate_session_completion(
+                &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
             )
             .await
             {
@@ -1657,7 +2152,7 @@ async fn send_message_stream(
                                 "delta": piece,
                                 "ttft_ms": gen_resp.metrics.ttft_ms,
                                 "ttft_source": ttft_src,
-                                "tok_per_sec_source": "estimated",
+                                "tok_per_sec_source": gen_resp.metrics.tok_per_sec_source,
                             }),
                         ) {
                             return RunOutcome::Cancelled;
@@ -1671,7 +2166,10 @@ async fn send_message_stream(
         };
         match final_res {
             Ok(r) => RunOutcome::Completed(r),
-            Err(e) => RunOutcome::Failed(e.to_string()),
+            Err(e) => match e.downcast::<Declined>() {
+                Ok(d) => RunOutcome::Declined(Box::new(d)),
+                Err(e) => RunOutcome::Failed(e.to_string()),
+            },
         }
       };
 
@@ -1683,6 +2181,20 @@ async fn send_message_stream(
           )),
       };
 
+      trace.replied(permit.was_sent(), match &outcome { RunOutcome::Completed(o) => Some(&o.response), _ => None }, matches!(outcome, RunOutcome::Cancelled));
+      // A request that was refused before it left is not recorded (#48).
+      if permit.was_sent() {
+          let reply = match &outcome {
+              RunOutcome::Completed(o) => Some(&o.response),
+              _ => None,
+          };
+          let declined = match &outcome {
+              RunOutcome::Declined(d) => Some(d.as_ref()),
+              _ => None,
+          };
+          context_capture.record(&db_bg, reply, declined);
+      }
+
       // Policy blocks keep the old `idle` row status; real failures `error`.
       let fail_run = |db_status: &str, msg: String| {
           if hub_bg.begin_finish(&sid_bg, &epoch_bg) {
@@ -1692,12 +2204,18 @@ async fn send_message_stream(
       };
       match outcome {
             RunOutcome::Cancelled => {}
-            RunOutcome::Completed(crate::providers::CompletionOutcome { response: gen_resp, reasoning }) => {
+            RunOutcome::Completed(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
+                // The call finished: record its cost even if Stop won the race.
+                permit.settle(&mut gen_resp.metrics);
                 // From here the reply is saved exactly once; Stop is too late.
                 if !hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+                    trace.stop_won();
                     return;
                 }
                 let assistant_ev = append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref());
+                if assistant_ev.is_err() {
+                    trace.not_saved();
+                }
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
@@ -1716,6 +2234,7 @@ async fn send_message_stream(
                     est_cost_usd: gen_resp.metrics.est_cost_usd,
                     cost_source: gen_resp.metrics.cost_source.clone(),
                     created_at: Utc::now().to_rfc3339(),
+                    cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
                 };
                 let _ = db_bg.record_usage(&usage);
                 let _ = db_bg.update_session_status(&sid_bg, "idle");
@@ -1728,39 +2247,32 @@ async fn send_message_stream(
                         "assistant_event": assistant_ev.ok(),
                         "metrics": gen_resp.metrics,
                         "compaction": compaction,
+                        "auto_compaction_notice": auto_notice,
                     }),
                 );
             }
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
-            RunOutcome::Failed(msg) => fail_run("error", msg),
+            RunOutcome::Failed(msg) => fail_run("error", crate::autocompact::explain_too_long(msg)),
+            // No reply is stored; the text already shown is not kept (#48).
+            RunOutcome::Declined(d) => {
+                let _ = db_bg.record_usage(&d.usage_record(&sid_bg));
+                if hub_bg.begin_finish(&sid_bg, &epoch_bg) {
+                    let _ = db_bg.update_session_status(&sid_bg, "error");
+                    hub_bg.finish(
+                        &sid_bg,
+                        &epoch_bg,
+                        RunState::Failed,
+                        "error",
+                        serde_json::json!({ "error": d.chat_message(), "declined": d.to_json() }),
+                    );
+                }
+            }
       }
-    });
+    }));
     hub.set_abort(&session_id, &epoch, handle.abort_handle());
 
     let status = if hub.is_working(&session_id) { "working" } else { "idle" };
     run_sse_response(hub, session_id, status, attachment)
-}
-
-async fn manual_compact(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-) -> impl IntoResponse {
-    match compile_context_and_maybe_compact(&state.db, &session_id, 16384, 0.0, true) {
-        Ok((_, Some(res), _)) => Json(serde_json::json!({ "ok": true, "compaction": res })).into_response(),
-        Ok((_, None, _)) => Json(serde_json::json!({ "ok": false, "reason": "Need >4 active messages to compact." })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
-async fn undo_compact(
-    State(state): State<AppState>,
-    Path(snapshot_id): Path<String>,
-) -> impl IntoResponse {
-    match state.db.undo_compaction_snapshot(&snapshot_id) {
-        Ok(Some((sid, seq))) => Json(serde_json::json!({ "ok": true, "session_id": sid, "restored_through_seq": seq })).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Snapshot not found" }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1795,35 +2307,11 @@ async fn list_usage(
 }
 
 async fn get_usage_budgets(State(state): State<AppState>) -> impl IntoResponse {
-    let providers = [
-        "gemini",
-        "openrouter",
-        "claude",
-        "openai",
-        "deepseek",
-        "minimax",
-        "qwen",
-        "bedrock",
-        "azure_foundry",
-        "databricks",
-        "opencode",
-    ];
-    let mut rows = Vec::new();
-    for p in providers {
-        let spent = state.db.sum_provider_spend(p).unwrap_or(0.0);
-        let cap = crate::providers::provider_budget_cap_usd(p);
-        let remaining = cap.map(|c| (c - spent).max(0.0));
-        rows.push(serde_json::json!({
-            "provider": p,
-            "spent_usd": (spent * 1_000_000.0).round() / 1_000_000.0,
-            "cap_usd": cap,
-            "remaining_usd": remaining.map(|r| (r * 1_000_000.0).round() / 1_000_000.0),
-        }));
-    }
-    (StatusCode::OK, Json(serde_json::json!({ "budgets": rows }))).into_response()
+    // Same numbers the spend gate checks (#71): settled + reserved.
+    (StatusCode::OK, Json(crate::spend::budget_rows(&state.db))).into_response()
 }
 
-// ---------- Phase 2 Handlers: Auto-Router, Teams, Benchmark ----------
+// ---------- Phase 2 Handlers: Auto-Router, Teams ----------
 
 #[derive(Debug, Deserialize)]
 struct RouterApiReq {
@@ -1837,10 +2325,15 @@ struct RouterApiReq {
 }
 
 async fn router_decide(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     Json(req): Json<RouterApiReq>,
 ) -> impl IntoResponse {
     let available = state.vault.configured_providers();
+    // #28: the local decision lane may pick the task type (owner only, when
+    // its slot is set); the keyword classifier is the fallback.
+    let owner_label = principal.is_owner().then(|| principal.label());
+    let class = crate::decide::classify_for_router(&state, owner_label.as_deref(), &req.prompt, req.step_role.as_deref()).await;
     let route_req = RouteRequest {
         prompt: req.prompt,
         mode: req.mode.unwrap_or_else(|| "Auto".into()),
@@ -1854,8 +2347,11 @@ async fn router_decide(
         measured_spec_acceptance: req.measured_spec_acceptance,
         available_api_providers: available,
     };
-    let decision = decide_route(&route_req);
-    let payload = serde_json::to_value(&decision).unwrap_or(serde_json::Value::Null);
+    let decision = crate::router::decide_route_as(&route_req, class.task_type, class.classified_by);
+    let mut payload = serde_json::to_value(&decision).unwrap_or(serde_json::Value::Null);
+    if let (Some(obj), Some(lane)) = (payload.as_object_mut(), class.lane) {
+        obj.insert("decision_lane".into(), lane);
+    }
     let _ = state.db.save_route_decision(
         &decision.id,
         &format!("{:?}", decision.task_type),
@@ -1869,10 +2365,11 @@ async fn router_decide(
         &decision.reason,
         &payload,
     );
-    Json(decision).into_response()
+    Json(payload).into_response()
 }
 
 async fn router_predict_and_preload(
+    principal: Option<axum::Extension<crate::principal::Principal>>,
     State(state): State<AppState>,
     Json(req): Json<RouterApiReq>,
 ) -> impl IntoResponse {
@@ -1890,13 +2387,17 @@ async fn router_predict_and_preload(
         measured_spec_acceptance: req.measured_spec_acceptance,
         available_api_providers: available,
     });
-    // Router prediction feeds fast startup warm pool!
-    let warm_entry = state
-        .warm_pool
-        .preload_predicted(&decision.chosen_provider, &decision.chosen_model);
+    // Only the owner's call may load the predicted model, and only if they
+    // turned loading while typing on.
+    let mut preloaded = None;
+    let (provider, model) = (&decision.chosen_provider, &decision.chosen_model);
+    let caller = principal.map(|p| p.0);
+    if crate::model_picker::load::global().predict_for(&state, caller, provider, model).await.is_ok() {
+        preloaded = Some(serde_json::json!({ "provider": provider, "model_id": model, "state": "loading" }));
+    }
     Json(serde_json::json!({
         "decision": decision,
-        "preloaded": warm_entry
+        "preloaded": preloaded
     }))
     .into_response()
 }
@@ -1910,6 +2411,7 @@ async fn list_router_decisions(State(state): State<AppState>) -> impl IntoRespon
 
 async fn teams_run(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Json(mut req): Json<TeamProjectRequest>,
 ) -> impl IntoResponse {
     req.privacy_class = crate::privacy::effective(&state.db, &[&req.privacy_class]);
@@ -1925,7 +2427,12 @@ async fn teams_run(
         .map(|d| d.recommendations.usable_compute_gb)
         .unwrap_or(12.0);
 
-    match run_team_project(&req, &state.vault, usable_gb).await {
+    // One spend run for the whole team (#71); max_budget_usd may only lower it.
+    let run = match start_run(&principal.label(), req.max_budget_usd, None) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match run_team_project(&req, &state.vault, &state.db, &run, usable_gb).await {
         Ok(res) => {
             let payload = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
             let _ = state.db.save_team_run(
@@ -1936,6 +2443,14 @@ async fn teams_run(
                 &payload,
             );
             Json(res).into_response()
+        }
+        // A member declined: the run stops, and no other model takes its
+        // place (#48).
+        Err(e) if e.is::<Declined>() => {
+            let body = e.downcast_ref::<Declined>().map(|d| {
+                serde_json::json!({ "error": d.message(), "declined": d.to_json() })
+            });
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -1952,59 +2467,38 @@ async fn list_teams_runs(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn benchmark_run(
-    State(state): State<AppState>,
-    Json(mut req): Json<BenchmarkRequest>,
-) -> impl IntoResponse {
-    req.privacy_class = Some(crate::privacy::effective(
-        &state.db,
-        &[req.privacy_class.as_deref().unwrap_or("local_only")],
-    ));
-    if let Some(refusal) = model_integrity_refusal(&state, "benchmark_run", &[req.model_id.as_deref().unwrap_or("")]) {
-        return refusal;
-    }
-    match run_matched_budget_benchmark(&req, &state.vault).await {
-        Ok(rep) => {
-            let payload = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
-            let _ = state.db.save_benchmark_run(&rep.id, &rep.suite, &payload);
-            Json(rep).into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn list_benchmark_runs(State(state): State<AppState>) -> impl IntoResponse {
-    match state.db.list_benchmark_runs() {
-        Ok(list) => Json(list).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
 // ---------- Phase 3 Handlers: Sandbox, Approvals, Audit, Egress, High-Stakes ----------
 
 // Canonical tool-call layer (#63): validation lives in crate::tools.
 async fn sandbox_exec(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
+    let main_ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&main_ws);
+    // An agent with its own worktree (#32) runs there; a broken one is refused.
+    let ws = match crate::worktrees::agent_lifecycle::exec_workspace(&state.db, &main_ws, &principal) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     let (code, v) = crate::tools::sandbox_exec(&state.db, &ws, &headers, &body).await;
     (code, Json(v)).into_response()
 }
 
 async fn tool_call_handler(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let ws = state.config.data_dir.join("workspace");
-    let _ = std::fs::create_dir_all(&ws);
+    let main_ws = state.config.data_dir.join("workspace");
+    let _ = std::fs::create_dir_all(&main_ws);
+    let ws = match crate::worktrees::agent_lifecycle::exec_workspace(&state.db, &main_ws, &principal) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     let (code, v) = crate::tools::tool_call(&state.db, &ws, &headers, &body).await;
     (code, Json(v)).into_response()
 }
@@ -2013,7 +2507,7 @@ async fn tool_metrics_handler(State(state): State<AppState>) -> impl IntoRespons
     Json(crate::tools::metrics_report(&state.db))
 }
 
-async fn list_approvals(State(state): State<AppState>) -> impl IntoResponse {
+async fn list_approvals(_owner: crate::principal::OwnerOnly, State(state): State<AppState>) -> impl IntoResponse {
     match state.db.list_approvals() {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -2049,9 +2543,20 @@ struct CreateInboxCardReq {
 }
 
 async fn create_inbox_card(
+    principal: crate::principal::Principal,
     State(state): State<AppState>,
     Json(req): Json<CreateInboxCardReq>,
 ) -> impl IntoResponse {
+    // One agent cannot flood the owner's inbox and bury other cards.
+    if !principal.is_owner()
+        && state.inbox.count_open_cards(&req.session_id).unwrap_or(usize::MAX) >= crate::principal::MAX_OPEN_AGENT_CARDS
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": format!("{} cards from this chat are already waiting for the owner. Wait for answers first.", crate::principal::MAX_OPEN_AGENT_CARDS) })),
+        )
+            .into_response();
+    }
     match state.inbox.create_card(
         &req.session_id,
         req.kind,
@@ -2070,13 +2575,15 @@ async fn create_inbox_card(
     }
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug`: it would print the secret.
+#[derive(Deserialize)]
 struct SubmitInboxSecretReq {
     payload_hash: String,
     secret: String,
 }
 
 async fn submit_inbox_secret(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<SubmitInboxSecretReq>,
@@ -2085,7 +2592,13 @@ async fn submit_inbox_secret(
         .inbox
         .submit_secret(&card_id, &req.payload_hash, &req.secret, &state.vault, &state.db)
     {
-        Ok(card) => Json(serde_json::json!({ "ok": true, "card": card })).into_response(),
+        Ok((card, kept)) => {
+            if let Some(provider) = &card.provider {
+                crate::balances::key_stored(&state.db, provider);
+            }
+            let notice = crate::sandbox::why_not_hidden(&req.secret);
+            Json(serde_json::json!({ "ok": true, "card": card, "notice": notice, "kept": kept })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -2101,6 +2614,7 @@ struct AnswerInboxQuestionReq {
 }
 
 async fn answer_inbox_question(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<AnswerInboxQuestionReq>,
@@ -2123,15 +2637,17 @@ struct DecideInboxApprovalReq {
     payload_hash: String,
     code: String,
     decision: String,
-    decided_by: Option<String>,
 }
 
 async fn decide_inbox_approval(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(card_id): Path<String>,
     Json(req): Json<DecideInboxApprovalReq>,
 ) -> impl IntoResponse {
-    let who = req.decided_by.as_deref().unwrap_or("owner-inbox");
+    // Server-derived: a `decided_by` in the body is ignored.
+    let who = owner.label();
+    let who = who.as_str();
     match state.inbox.decide_approval_card(
         &card_id,
         &req.payload_hash,
@@ -2152,10 +2668,10 @@ async fn decide_inbox_approval(
 #[derive(Debug, Deserialize)]
 struct ApprovalDecideReq {
     decision: String, // approved | denied
-    decided_by: Option<String>,
 }
 
 async fn decide_approval(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Path(code): Path<String>,
     Json(req): Json<ApprovalDecideReq>,
@@ -2174,11 +2690,17 @@ async fn decide_approval(
         )
             .into_response();
     }
-    let by = req.decided_by.unwrap_or_else(|| "owner".into());
+    // Server-derived: a `decided_by` in the body is ignored.
+    let by = owner.label();
     match state.db.decide_approval(&code, &req.decision, &by, None) {
         Ok(crate::db::ApprovalOutcome::Decided(updated)) => Json(updated).into_response(),
-        // Not reachable without a binding; kept so the match stays exhaustive.
-        Ok(crate::db::ApprovalOutcome::NotFound) | Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
+        // Without a binding, only OpenSpec approvals come back BoundElsewhere.
+        Ok(crate::db::ApprovalOutcome::BoundElsewhere(_)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Change proposals are approved from the Change proposals panel, which shows the exact text being approved. Nothing was approved; denying by code still works." })),
+        )
+            .into_response(),
+        Ok(crate::db::ApprovalOutcome::NotFound) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Pending approval not found or already used." }))).into_response(),
         Ok(crate::db::ApprovalOutcome::LockedOut { retry_after_secs }) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(axum::http::header::RETRY_AFTER, retry_after_secs.to_string())],
@@ -2512,15 +3034,22 @@ async fn sync_pricing_catalog(State(state): State<AppState>) -> impl IntoRespons
         "User-triggered pricing catalog sync (opt-in).",
     );
     match state.pricing.sync_from_openrouter().await {
-        Ok(n) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "synced",
-                "models_synced": n,
-                "source": "openrouter_live_catalog"
-            })),
-        )
-            .into_response(),
+        Ok(n) => {
+            // Spend gate price rows for OpenRouter models (#71), 7-day expiry.
+            let all = state.pricing.snapshot(None, usize::MAX).models;
+            let rows = crate::spend::prices::record_openrouter_sync(&state.db, &all);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "synced",
+                    "models_synced": n,
+                    "price_rows_written": rows.as_ref().ok(),
+                    "price_rows_error": rows.as_ref().err().map(|e| e.to_string()),
+                    "source": "openrouter_live_catalog"
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -2575,30 +3104,20 @@ struct OpenAiV1ChatReq {
     privacy_class: Option<String>,
 }
 
-fn infer_provider_from_model(model: &str) -> String {
-    if model.contains('/') {
-        "openrouter".to_string()
-    } else if model.starts_with("gemini") {
-        "gemini".to_string()
-    } else if model.starts_with("claude") {
-        "claude".to_string()
-    } else if model.starts_with("gpt-") || model.starts_with("o1") || model.starts_with("o3") {
-        "openai".to_string()
-    } else if model.contains("local") {
-        "local_builtin".to_string()
-    } else {
-        "openrouter".to_string()
-    }
-}
-
 async fn openai_v1_chat_completions(
     State(state): State<AppState>,
+    principal: crate::principal::Principal,
     Json(req): Json<OpenAiV1ChatReq>,
 ) -> impl IntoResponse {
-    let provider = req
-        .provider
-        .clone()
-        .unwrap_or_else(|| infer_provider_from_model(&req.model));
+    // The list is read only when the request names no provider.
+    let listed = match req.provider {
+        Some(_) => Vec::new(),
+        None => state.pricing.snapshot(None, 500).models,
+    };
+    let provider = match v1_provider::resolve(req.provider.as_deref(), &req.model, &listed) {
+        Ok(p) => p,
+        Err(refused) => return refused.into_response(),
+    };
 
     if let Err(reason) = crate::model_integrity::gate_chat_request(&state.db, "openai_v1", &[&req.model]) {
         return (
@@ -2606,24 +3125,6 @@ async fn openai_v1_chat_completions(
             Json(serde_json::json!({ "error": { "message": reason, "type": "model_integrity" } })),
         )
             .into_response();
-    }
-
-    // Enforce per-provider $5 spend cap on proxied external apps too
-    if let Some(cap_usd) = crate::providers::provider_budget_cap_usd(&provider) {
-        if let Ok(spent_usd) = state.db.sum_provider_spend(&provider) {
-            if spent_usd >= cap_usd {
-                return (
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": {
-                            "message": format!("Harness budget cap reached for {}: ${:.4} / ${:.2}", provider, spent_usd, cap_usd),
-                            "type": "budget_cap_exceeded"
-                        }
-                    })),
-                )
-                    .into_response();
-            }
-        }
     }
 
     let privacy_class = crate::privacy::effective(
@@ -2650,23 +3151,27 @@ async fn openai_v1_chat_completions(
         context_limit: 128_000,
     };
 
-    match generate_completion(&gen_req, &state.vault, was_warm, cold_load_ms).await {
+    // Spend gate (#71) for proxied external apps too.
+    let permit = match crate::spend::RunLimits::from_env()
+        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&principal.label(), l), &gen_req))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                e.status(),
+                Json(serde_json::json!({
+                    "error": { "message": e.to_string(), "type": "budget_cap_exceeded", "code": e.code() }
+                })),
+            )
+                .into_response()
+        }
+    };
+
+    match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_load_ms).await {
         Ok(mut gen_resp) => {
-            // Refine cost with live PricingRegistry if not directly billed by OpenRouter
-            if gen_resp.metrics.cost_source != "openrouter_billed" {
-                if let Some((cost, src)) = state.pricing.estimate_cost(
-                    &gen_resp.provider_used,
-                    &gen_resp.model_used,
-                    gen_resp.metrics.input_tokens,
-                    gen_resp.metrics.cached_tokens,
-                    0,
-                    gen_resp.metrics.output_tokens,
-                    0,
-                ) {
-                    gen_resp.metrics.est_cost_usd = cost;
-                    gen_resp.metrics.cost_source = src;
-                }
-            }
+            // Cost from the same price row the reservation used (or
+            // OpenRouter's billed figure).
+            permit.settle(&mut gen_resp.metrics);
 
             // Record into unified SQLite usage_ledger so external apps appear in Harness budgets & metrics
             let usage = UsageRecord {
@@ -2687,6 +3192,7 @@ async fn openai_v1_chat_completions(
                 est_cost_usd: gen_resp.metrics.est_cost_usd,
                 cost_source: gen_resp.metrics.cost_source.clone(),
                 created_at: Utc::now().to_rfc3339(),
+                cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
             };
             let _ = state.db.record_usage(&usage);
 
@@ -2703,7 +3209,7 @@ async fn openai_v1_chat_completions(
                             "role": "assistant",
                             "content": gen_resp.text
                         },
-                        "finish_reason": "stop"
+                        "finish_reason": if gen_resp.metrics.cut_off { "length" } else { "stop" }
                     }],
                     "usage": {
                         "prompt_tokens": gen_resp.metrics.input_tokens,
@@ -2715,7 +3221,8 @@ async fn openai_v1_chat_completions(
                     },
                     "harness_telemetry": {
                         "provider_used": gen_resp.provider_used,
-                        "resolved_model": gen_resp.model_used,
+                        // `null`: the provider did not say which model answered.
+                        "resolved_model": gen_resp.metrics.model_answered,
                         "tok_per_sec": gen_resp.metrics.tok_per_sec,
                         "ttft_ms": gen_resp.metrics.ttft_ms
                     }
@@ -2723,250 +3230,31 @@ async fn openai_v1_chat_completions(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": { "message": e.to_string(), "type": "upstream_error" } })),
-        )
-            .into_response(),
-    }
-}
-
-// ---------- Verifier-Gated Cascade (Fast Draft -> Local Sandbox Verify -> Surgical Escalation) ----------
-
-#[derive(Debug, Deserialize)]
-struct CascadeSolveReq {
-    prompt: String,
-    test_code: String,
-    fast_provider: Option<String>,
-    fast_model: Option<String>,
-    strong_provider: Option<String>,
-    strong_model: Option<String>,
-    /// Optional tightening; the gateway-wide Local Only lock always wins.
-    privacy_class: Option<String>,
-}
-
-fn extract_code_block(text: &str) -> String {
-    if let Some(start) = text.find("```") {
-        let after = &text[start + 3..];
-        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
-        let body = &after[body_start..];
-        if let Some(end) = body.find("```") {
-            return body[..end].to_string();
-        }
-    }
-    text.to_string()
-}
-
-fn verify_python_code(code: &str, test_code: &str) -> (bool, String) {
-    let tmp_path = std::env::temp_dir().join(format!("harness_verify_{}.py", Uuid::new_v4()));
-    let full = format!("{}\n\n{}\nprint('HARNESS_VERIFY_PASS')\n", code, test_code);
-    if let Err(e) = std::fs::write(&tmp_path, full) {
-        return (false, format!("write error: {}", e));
-    }
-    let output = std::process::Command::new("python3")
-        .arg(&tmp_path)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/opt/pyenv/shims:/usr/local/bin")
-        .output();
-    let _ = std::fs::remove_file(&tmp_path);
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let ok = out.status.success() && stdout.contains("HARNESS_VERIFY_PASS");
-            let msg = if ok {
-                "PASS".to_string()
-            } else {
-                format!("{}{}", stderr, stdout).chars().take(600).collect()
-            };
-            (ok, msg)
-        }
-        Err(e) => (false, format!("exec error: {}", e)),
-    }
-}
-
-async fn cascade_solve(
-    State(state): State<AppState>,
-    Json(req): Json<CascadeSolveReq>,
-) -> impl IntoResponse {
-    let t_start = std::time::Instant::now();
-    let fast_prov = req.fast_provider.unwrap_or_else(|| "gemini".to_string());
-    let fast_model = req
-        .fast_model
-        .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
-    let strong_prov = req
-        .strong_provider
-        .unwrap_or_else(|| "openrouter".to_string());
-    let strong_model = req
-        .strong_model
-        .unwrap_or_else(|| "openai/gpt-4.1".to_string());
-    let privacy_class = crate::privacy::effective(
-        &state.db,
-        &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
-    );
-
-    if let Some(refusal) = model_integrity_refusal(&state, "cascade_solve", &[&fast_model, &strong_model]) {
-        return refusal;
-    }
-
-    // Enforce $5 budget caps before dispatch
-    for p in [&fast_prov, &strong_prov] {
-        if let Some(cap) = crate::providers::provider_budget_cap_usd(p) {
-            if let Ok(spent) = state.db.sum_provider_spend(p) {
-                if spent >= cap {
-                    return (
-                        StatusCode::PAYMENT_REQUIRED,
-                        Json(serde_json::json!({
-                            "error": format!("Budget cap reached for {}: ${:.4}/${:.2}", p, spent, cap)
-                        })),
-                    )
-                        .into_response();
-                }
+        Err(e) => match e.downcast_ref::<Declined>() {
+            // Not a gateway error: clients retry those, and the same request
+            // would be declined again (#48).
+            Some(d) => {
+                let _ = state.db.record_usage(&d.usage_record("external-v1-proxy"));
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({ "error": {
+                        "message": d.message(),
+                        "type": "provider_declined",
+                        "code": d.category,
+                    }})),
+                )
+                    .into_response()
             }
-        }
-    }
-
-    // Step 1: Fast Draft (Tier 1)
-    let (was_warm1, cold1) = state.warm_pool.ensure_warm(&fast_prov, &fast_model);
-    let draft_req = GenerationRequest {
-        provider: fast_prov.clone(),
-        model_id: fast_model.clone(),
-        endpoint: None,
-        privacy_class: privacy_class.clone(),
-        explanation_level: "Technical".to_string(),
-        messages: vec![crate::providers::ChatMessage {
-            role: "user".to_string(),
-            content: req.prompt.clone(),
-        }],
-        temperature: 0.2,
-        max_tokens: 4096,
-        context_limit: 128_000,
-    };
-
-    let draft_resp = match generate_completion(&draft_req, &state.vault, was_warm1, cold1).await {
-        Ok(r) => r,
-        Err(e) => {
-            return (
+            None => (
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": e.to_string() })),
+                Json(serde_json::json!({ "error": { "message": e.to_string(), "type": "upstream_error" } })),
             )
-                .into_response();
-        }
-    };
-
-    let mut total_cost = draft_resp.metrics.est_cost_usd;
-    let mut total_in = draft_resp.metrics.input_tokens;
-    let mut total_out = draft_resp.metrics.output_tokens;
-    let mut total_cached = draft_resp.metrics.cached_tokens;
-
-    let _ = state.db.record_usage(&UsageRecord {
-        id: Uuid::new_v4().to_string(),
-        session_id: "cascade-solve".to_string(),
-        provider: draft_resp.provider_used.clone(),
-        model_id: draft_resp.model_used.clone(),
-        residency: draft_resp.metrics.residency.clone(),
-        input_tokens: draft_resp.metrics.input_tokens,
-        output_tokens: draft_resp.metrics.output_tokens,
-        cached_tokens: draft_resp.metrics.cached_tokens,
-        ttft_ms: draft_resp.metrics.ttft_ms,
-        cold_load_ms: draft_resp.metrics.cold_load_ms,
-        tok_per_sec: draft_resp.metrics.tok_per_sec,
-        cache_hit_rate: draft_resp.metrics.cache_hit_rate,
-        context_used: draft_resp.metrics.context_used,
-        context_limit: draft_resp.metrics.context_limit,
-        est_cost_usd: draft_resp.metrics.est_cost_usd,
-        cost_source: draft_resp.metrics.cost_source.clone(),
-        created_at: Utc::now().to_rfc3339(),
-    });
-
-    // Step 2: Zero-cost Local Subprocess Verifier
-    let mut final_code = extract_code_block(&draft_resp.text);
-    let (mut passed, mut verify_msg) = verify_python_code(&final_code, &req.test_code);
-    let mut escalated = false;
-    let mut final_model = draft_resp.model_used.clone();
-
-    // Step 3: Escalate ONLY on Verifier Failure with exact failing traceback
-    if !passed {
-        escalated = true;
-        let (was_warm2, cold2) = state.warm_pool.ensure_warm(&strong_prov, &strong_model);
-        let repair_prompt = format!(
-            "Fix the Python solution below so it passes the specification and eliminates the test failure.\n\nSPEC:\n{}\n\nBROKEN SOLUTION:\n```python\n{}\n```\n\nTEST FAILURE / TRACEBACK:\n{}\n\nReturn ONLY a single ```python code block.",
-            req.prompt, final_code, verify_msg
-        );
-        let repair_req = GenerationRequest {
-            provider: strong_prov.clone(),
-            model_id: strong_model.clone(),
-            endpoint: None,
-            privacy_class: privacy_class.clone(),
-            explanation_level: "Technical".to_string(),
-            messages: vec![crate::providers::ChatMessage {
-                role: "user".to_string(),
-                content: repair_prompt,
-            }],
-            temperature: 0.1,
-            max_tokens: 4096,
-            context_limit: 128_000,
-        };
-        if let Ok(rep_resp) = generate_completion(&repair_req, &state.vault, was_warm2, cold2).await {
-            total_cost += rep_resp.metrics.est_cost_usd;
-            total_in += rep_resp.metrics.input_tokens;
-            total_out += rep_resp.metrics.output_tokens;
-            total_cached += rep_resp.metrics.cached_tokens;
-            final_model = rep_resp.model_used.clone();
-
-            let _ = state.db.record_usage(&UsageRecord {
-                id: Uuid::new_v4().to_string(),
-                session_id: "cascade-solve".to_string(),
-                provider: rep_resp.provider_used.clone(),
-                model_id: rep_resp.model_used.clone(),
-                residency: rep_resp.metrics.residency.clone(),
-                input_tokens: rep_resp.metrics.input_tokens,
-                output_tokens: rep_resp.metrics.output_tokens,
-                cached_tokens: rep_resp.metrics.cached_tokens,
-                ttft_ms: rep_resp.metrics.ttft_ms,
-                cold_load_ms: rep_resp.metrics.cold_load_ms,
-                tok_per_sec: rep_resp.metrics.tok_per_sec,
-                cache_hit_rate: rep_resp.metrics.cache_hit_rate,
-                context_used: rep_resp.metrics.context_used,
-                context_limit: rep_resp.metrics.context_limit,
-                est_cost_usd: rep_resp.metrics.est_cost_usd,
-                cost_source: rep_resp.metrics.cost_source.clone(),
-                created_at: Utc::now().to_rfc3339(),
-            });
-
-            final_code = extract_code_block(&rep_resp.text);
-            let (p2, m2) = verify_python_code(&final_code, &req.test_code);
-            passed = p2;
-            verify_msg = m2;
-        }
+                .into_response(),
+        },
     }
-
-    let wall_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    let eff_tps = if wall_ms > 0.0 {
-        ((total_out as f64) / (wall_ms / 1000.0) * 10.0).round() / 10.0
-    } else {
-        0.0
-    };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "passed": passed,
-            "escalated": escalated,
-            "draft_model": draft_resp.model_used,
-            "final_model": final_model,
-            "total_input_tokens": total_in,
-            "total_output_tokens": total_out,
-            "total_cached_tokens": total_cached,
-            "total_cost_usd": (total_cost * 1_000_000.0).round() / 1_000_000.0,
-            "wall_ms": wall_ms.round(),
-            "effective_tok_per_sec": eff_tps,
-            "verifier_output": verify_msg,
-            "code": final_code
-        })),
-    )
-        .into_response()
 }
+
+// Verifier-gated cascade (#71): see cascade.rs.
 
 // ---------- Harness Engine (Pi / OMP / DeepSeek / MiniMax-MiMo) Endpoints ----------
 
@@ -2984,10 +3272,14 @@ async fn get_harness_engine_status(State(state): State<AppState>) -> impl IntoRe
     let prefix_hash = crate::harness_engine::compute_stable_prefix_hash(
         crate::providers::explanation_system_prompt("Standard"),
     );
-    let or_spent = state.db.sum_provider_spend("openrouter").unwrap_or(0.0);
-    let gem_spent = state.db.sum_provider_spend("gemini").unwrap_or(0.0);
-    let or_cap = crate::providers::provider_budget_cap_usd("openrouter");
-    let gem_cap = crate::providers::provider_budget_cap_usd("gemini");
+    // Fail closed for this status view too (#71): an unreadable ledger or an
+    // invalid / zero cap shows as "fell back", never as within budget.
+    let spent_of = |p: &str| crate::spend::provider_spent(&state.db, p).unwrap_or(f64::INFINITY);
+    let cap_of = |p: &str| Some(crate::spend::provider_cap(p).ok().filter(|c| *c > 0.0).unwrap_or(f64::MIN_POSITIVE));
+    let or_spent = spent_of("openrouter");
+    let gem_spent = spent_of("gemini");
+    let or_cap = cap_of("openrouter");
+    let gem_cap = cap_of("gemini");
     let or_route = crate::harness_engine::route_with_quota_reserve("openrouter", or_spent, or_cap, "gemini");
     let gem_route = crate::harness_engine::route_with_quota_reserve("gemini", gem_spent, gem_cap, "local_builtin");
 
@@ -3194,103 +3486,6 @@ async fn check_permission_handler(
     (StatusCode::OK, Json(decision)).into_response()
 }
 
-#[derive(Debug, Deserialize)]
-struct BranchSessionReq {
-    fork_at_event_index: Option<usize>,
-    label: Option<String>,
-}
-
-async fn branch_session_handler(
-    State(state): State<AppState>,
-    Path(parent_id): Path<String>,
-    Json(req): Json<BranchSessionReq>,
-) -> impl IntoResponse {
-    // A branch inherits the parent's privacy class, provider and model, so
-    // branching can never turn a Local Only conversation into an API one.
-    let parent = match state.db.get_session(&parent_id) {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Parent session not found" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let label = req.label.unwrap_or_else(|| {
-        format!("Branch of {}", parent_id.chars().take(8).collect::<String>())
-    });
-    let new_session = match state.db.create_session(
-        &label,
-        crate::privacy::normalize(&parent.privacy_class),
-        &parent.model_id,
-        &parent.provider,
-        &parent.efficiency_mode,
-        &parent.explanation_level,
-        &parent.runtime_adapter,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let parent_events = state.db.list_events_since(&parent_id, 0).unwrap_or_default();
-    let cutoff = req
-        .fork_at_event_index
-        .unwrap_or(parent_events.len())
-        .min(parent_events.len());
-    // Keep the parent's compaction (#64): a compacted parent's branch sends
-    // the summary, not the summary plus the originals. Reasoning is never
-    // copied, so a branch replays none.
-    // Only events covered by a summary that is itself inside the cutoff stay
-    // compacted; forking before the summary keeps those turns as originals.
-    let covered_through = parent_events
-        .iter()
-        .take(cutoff)
-        .filter(|e| e.event_type == "compaction_summary")
-        .filter_map(|e| e.payload["through_seq"].as_i64())
-        .max()
-        .unwrap_or(0);
-    for ev in parent_events.iter().take(cutoff) {
-        if let Ok(copy) = state.db.append_event(
-            &new_session.id,
-            &ev.actor_kind,
-            &ev.actor_id,
-            &ev.event_type,
-            ev.payload.clone(),
-            ev.pinned,
-        ) {
-            if ev.compacted && ev.seq <= covered_through {
-                let _ = state.db.set_event_compacted(&copy.id, true);
-            }
-        }
-    }
-
-    let branch = crate::harness_engine::SessionBranch {
-        branch_id: new_session.id.clone(),
-        parent_session_id: parent_id,
-        fork_at_event_index: cutoff,
-        label,
-        created_at: Utc::now().to_rfc3339(),
-    };
-    if let Ok(mut list) = state.engine.session_branches.write() {
-        list.push(branch.clone());
-    }
-    (StatusCode::CREATED, Json(branch)).into_response()
-}
-
 async fn session_tree_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -3336,26 +3531,31 @@ fn resolve_repo_path(opt: Option<String>) -> std::path::PathBuf {
 
 async fn list_worktrees_handler(Query(q): Query<WorktreeQuery>) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::list_worktrees(&repo) {
+    // git and the per-repository lock block: never on an async worker.
+    tokio::task::spawn_blocking(move || match crate::worktrees::list_worktrees(&repo) {
         Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "worktrees": list }))).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn create_worktree_handler(Json(req): Json<CreateWorktreeReq>) -> impl IntoResponse {
     let repo = resolve_repo_path(req.repo_path);
-    match crate::worktrees::create_worktree(&repo, &req.task_id, req.base_ref.as_deref()) {
+    tokio::task::spawn_blocking(move || match crate::worktrees::create_worktree(&repo, &req.task_id, req.base_ref.as_deref()) {
         Ok(wt) => (StatusCode::CREATED, Json(wt)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn diff_worktree_handler(
@@ -3363,14 +3563,16 @@ async fn diff_worktree_handler(
     Query(q): Query<WorktreeQuery>,
 ) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::diff_worktree(&repo, &id) {
+    tokio::task::spawn_blocking(move || match crate::worktrees::diff_worktree(&repo, &id) {
         Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn delete_worktree_handler(
@@ -3378,18 +3580,22 @@ async fn delete_worktree_handler(
     Query(q): Query<WorktreeQuery>,
 ) -> impl IntoResponse {
     let repo = resolve_repo_path(q.repo_path);
-    match crate::worktrees::remove_worktree(&repo, &id, q.force.unwrap_or(false)) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "removed": id })),
-        )
-            .into_response(),
+    tokio::task::spawn_blocking(move || match crate::worktrees::remove_worktree(&repo, &id, q.force.unwrap_or(false)) {
+        Ok(kept) => {
+            let mut body = serde_json::json!({ "removed": id });
+            if let Some(kept) = kept {
+                body["notice"] = kept.note().into();
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response())
 }
 
 async fn list_external_agents_handler() -> impl IntoResponse {
@@ -3717,6 +3923,10 @@ struct ClassifyActionReq {
     action: String,
 }
 
+/// Why an owner task was made from an action. Fixed words: the task is listed
+/// and shown on the phone, so none of the action is repeated.
+const OWNER_STEP_REASON: &str = "Optimus guardrail paused an action that seems to hold a password, PIN, one-time code, key or token, card detail, social security number or captcha. It never types these.";
+
 async fn classify_action_handler(
     State(state): State<AppState>,
     Json(req): Json<ClassifyActionReq>,
@@ -3727,7 +3937,7 @@ async fn classify_action_handler(
         let task = crate::harness_engine::OwnerTask {
             id: Uuid::new_v4().to_string(),
             title: "Human-only sensitive step required".into(),
-            reason: format!("Optimus guardrail paused '{}': never types passwords/2FA/cards", req.action),
+            reason: OWNER_STEP_REASON.into(),
             status: "waiting_for_owner".into(),
             created_at: Utc::now().to_rfc3339(),
         };
@@ -3927,12 +4137,57 @@ struct SendBotMessageReq {
     simulate_only: Option<bool>,
 }
 
+/// What is said instead of a message that the owner-only word list matches. Fixed words: none of the message is repeated.
+const HELD_BACK: &str = "A message was held back because it seems to contain a password, PIN, one-time code, key or token, card detail, social security number or captcha. It was not saved or sent to a model.";
+const HELD_BACK_NEXT: &str = "Take it out and send again.";
+const PAUSED: &str = "I stopped before doing anything.";
+
+fn looks_secret(text: &str) -> bool {
+    crate::harness_engine::classify_action_reversibility(text)
+        == crate::harness_engine::ActionReversibility::OwnerOnlySecret
+}
+
+/// The check every way to a bot's turn passes before anything is written.
+/// `bots` are those the text would start. When it is held back this is the
+/// answer to the sender; the caller stores only fixed words.
+fn hold_back(bots: &[&crate::superbot::BotProfile], text: &str) -> Option<serde_json::Value> {
+    if bots.is_empty() || !looks_secret(text) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "held_back": true,
+        "notice": format!("{HELD_BACK} {HELD_BACK_NEXT}"),
+    }))
+}
+
+/// One turn of a bot, however it was started, with its state kept true.
 async fn execute_bot_turn(
     state: &AppState,
     bot: &crate::superbot::BotProfile,
     user_text: &str,
     simulate_only: bool,
-) -> Result<(String, String, f64), String> {
+) -> Result<(String, String, f64, bool), (StatusCode, String)> {
+    use crate::durable::AgentLifecycleState::{Done, Idle};
+    // Each way here holds such text back first; this catches one that did not.
+    if looks_secret(user_text) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{HELD_BACK} {HELD_BACK_NEXT}")));
+    }
+    let mut turn = BotTurn::start(state, &bot.id, &bot.name);
+    let out = run_bot_turn(state, bot, user_text, simulate_only).await;
+    match &out {
+        Ok((.., true)) => turn.end("done", Done, REPLY_CUT_OFF),
+        Ok(_) => turn.end("done", Done, "Replied cleanly"),
+        Err(_) => turn.end("idle", Idle, TURN_FAILED),
+    }
+    out
+}
+
+async fn run_bot_turn(
+    state: &AppState,
+    bot: &crate::superbot::BotProfile,
+    user_text: &str,
+    simulate_only: bool,
+) -> Result<(String, String, f64, bool), (StatusCode, String)> {
     let memories = state.superbot.list_memories(&bot.id).unwrap_or_default();
     let routines = state.superbot.list_routines(&bot.id).unwrap_or_default();
 
@@ -3968,10 +4223,12 @@ async fn execute_bot_turn(
             ),
             bot.model.clone(),
             0.0,
+            false,
         ));
     }
 
-    crate::model_integrity::gate_chat_request(&state.db, &bot.id, &[&bot.model])?;
+    let failed = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    crate::model_integrity::gate_chat_request(&state.db, &bot.id, &[&bot.model]).map_err(failed)?;
 
     let prompt = format!(
         "You are {}, a teammate Bot inside Harness (SuperBot mode).\nYour job: {}\nYour saved plain-file memory:\n{}\nYour scheduled routines:\n{}\n\nRespond clearly in plain English (Gemini style). If the user asks what you remember, list your saved memories cleanly.\n\nUser message:\n{}",
@@ -3996,15 +4253,26 @@ async fn execute_bot_turn(
         context_limit: 128_000,
     };
 
-    let gen = match generate_completion(&gen_req, &state.vault, was_warm, cold_ms).await {
-        Ok(g) => {
+    // Spend gate (#71): one run per bot reply; the principal is the bot
+    // record's id (server-side), never a request field.
+    let permit = crate::spend::RunLimits::from_env()
+        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&format!("bot:{}", bot.id), l), &gen_req))
+        .map_err(|e| failed(e.to_string()))?;
+    let gen = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_ms).await {
+        Ok(mut g) => {
+            permit.settle(&mut g.metrics);
             state.ecosystem.record_provider_outcome(&bot.provider, true, None);
             g
         }
         Err(e) => {
+            // A refusal says nothing about the provider's health (#48).
+            if let Some(d) = e.downcast_ref::<Declined>() {
+                let _ = state.db.record_usage(&d.usage_record(&format!("bot:{}", bot.id)));
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, d.message()));
+            }
             let msg = e.to_string();
             state.ecosystem.record_provider_outcome(&bot.provider, false, Some(msg.clone()));
-            return Err(msg);
+            return Err(failed(msg));
         }
     };
 
@@ -4028,8 +4296,132 @@ async fn execute_bot_turn(
         est_cost_usd: cost,
         cost_source: gen.metrics.cost_source.clone(),
         created_at: Utc::now().to_rfc3339(),
+        cache: crate::db::UsageCacheFields::from_metrics(&gen.metrics),
     });
-    Ok((gen.text, model_used, cost))
+    Ok((gen.text, model_used, cost, gen.metrics.cut_off))
+}
+
+// What a bot's state says. Fixed words: none of the message is repeated.
+const WRITING_REPLY: &str = "Writing a reply.";
+const REPLY_CUT_OFF: &str = "The last reply was cut off: it reached the length limit.";
+const WAITING_FOR_OWNER: &str = "Waiting for you: type the password, code or payment detail yourself. The bot does not.";
+const TURN_FAILED: &str = "The last reply failed. Nothing is running.";
+const TURN_UNFINISHED: &str = "The last reply did not finish. Nothing is running.";
+const TURN_RESTARTED: &str = "TOOL was restarted while this was running. Nothing is running now.";
+
+/// How many turns this gateway is running for each bot.
+static BOT_TURNS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Held while the state is written too, so a turn that ends cannot write
+/// over one that starts.
+fn bot_turns() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, usize>> {
+    BOT_TURNS.lock().unwrap_or_else(|held| held.into_inner())
+}
+
+/// The setting that says this gateway is running a turn for a bot.
+fn turn_key(bot_id: &str) -> String {
+    format!("bot_turn:{bot_id}")
+}
+
+fn write_bot_state(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    status: &str,
+    lifecycle: crate::durable::AgentLifecycleState,
+    detail: &str,
+) {
+    let _ = state.superbot.update_bot_config(id, None, None, None, None, Some(status));
+    state.durable.update_lifecycle(id, Some(name), lifecycle, detail, None);
+}
+
+fn set_turn_mark(state: &AppState, id: &str, running: bool) {
+    let _ = state.db.set_setting(&turn_key(id), &serde_json::Value::Bool(running), false);
+}
+
+/// The setting that says a bot paused for the owner and still waits: other
+/// work does not end the wait, the owner's next direct message does.
+fn waiting_key(bot_id: &str) -> String {
+    format!("bot_waiting:{bot_id}")
+}
+
+fn waits_for_owner(state: &AppState, id: &str) -> bool {
+    matches!(state.db.get_setting(&waiting_key(id)), Ok(Some((serde_json::Value::Bool(true), _))))
+}
+
+fn set_waiting(state: &AppState, id: &str, waiting: bool) {
+    let _ = state.db.set_setting(&waiting_key(id), &serde_json::Value::Bool(waiting), false);
+}
+
+/// At start: a turn this gateway was running ended with it. A "working" that
+/// something outside set may still be true, and is left alone.
+pub(crate) fn settle_turns_cut_off_by_restart(state: &AppState) {
+    for bot in state.superbot.list_bots().unwrap_or_default() {
+        if !matches!(state.db.get_setting(&turn_key(&bot.id)), Ok(Some((serde_json::Value::Bool(true), _)))) {
+            continue;
+        }
+        if bot.status == "working" && waits_for_owner(state, &bot.id) {
+            let blocked = crate::durable::AgentLifecycleState::Blocked;
+            write_bot_state(state, &bot.id, &bot.name, "blocked", blocked, WAITING_FOR_OWNER);
+        } else if bot.status == "working" {
+            let idle = crate::durable::AgentLifecycleState::Idle;
+            write_bot_state(state, &bot.id, &bot.name, "idle", idle, TURN_RESTARTED);
+        }
+        set_turn_mark(state, &bot.id, false);
+    }
+}
+
+/// Held while a bot's turn runs. If it is dropped without an outcome (the
+/// request was given up, or the turn crashed), the bot is not left "working".
+/// With several turns at once, the last one to end writes the state.
+/// A bot that waits for the owner shows that again when its turn has ended.
+struct BotTurn {
+    state: AppState,
+    id: String,
+    name: String,
+    settled: bool,
+}
+
+impl BotTurn {
+    fn start(state: &AppState, id: &str, name: &str) -> Self {
+        let mut turns = bot_turns();
+        *turns.entry(id.to_string()).or_default() += 1;
+        set_turn_mark(state, id, true);
+        let working = crate::durable::AgentLifecycleState::Working;
+        write_bot_state(state, id, name, "working", working, WRITING_REPLY);
+        Self { state: state.clone(), id: id.to_string(), name: name.to_string(), settled: false }
+    }
+
+    fn end(&mut self, status: &str, lifecycle: crate::durable::AgentLifecycleState, detail: &str) {
+        self.settled = true;
+        let mut turns = bot_turns();
+        if status == "blocked" {
+            set_waiting(&self.state, &self.id, true);
+        }
+        let running = turns.entry(self.id.clone()).or_default();
+        *running = running.saturating_sub(1);
+        if *running > 0 {
+            return;
+        }
+        turns.remove(&self.id);
+        let (status, lifecycle, detail) = if waits_for_owner(&self.state, &self.id) {
+            ("blocked", crate::durable::AgentLifecycleState::Blocked, WAITING_FOR_OWNER)
+        } else {
+            (status, lifecycle, detail)
+        };
+        // The state first: a stop in between leaves the mark for the next start.
+        write_bot_state(&self.state, &self.id, &self.name, status, lifecycle, detail);
+        set_turn_mark(&self.state, &self.id, false);
+    }
+}
+
+impl Drop for BotTurn {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.end("idle", crate::durable::AgentLifecycleState::Idle, TURN_UNFINISHED);
+        }
+    }
 }
 
 async fn send_bot_message_handler(
@@ -4048,45 +4440,24 @@ async fn send_bot_message_handler(
         }
     };
 
-    let _ = state.superbot.append_message(&id, "user", "You", &req.content, None, None, None);
-    let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("working"));
-    state.durable.update_lifecycle(
-        &id,
-        Some(&bot.name),
-        crate::durable::AgentLifecycleState::Working,
-        &format!("Handling: {}", &req.content[..req.content.len().min(60)]),
-        None,
-    );
-
-    // Check Optimus action reversibility guardrail
-    let action_class = crate::harness_engine::classify_action_reversibility(&req.content);
-    if action_class == crate::harness_engine::ActionReversibility::OwnerOnlySecret {
-        let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("blocked"));
+    if let Some(mut held) = hold_back(&[&bot], &req.content) {
+        // The owner's own message: the bot waits for them.
+        let blocked = crate::durable::AgentLifecycleState::Blocked;
+        BotTurn::start(&state, &id, &bot.name).end("blocked", blocked, WAITING_FOR_OWNER);
+        held["blocked"] = serde_json::json!(true);
         let msg = state
             .superbot
-            .append_message(
-                &id,
-                "bot",
-                &bot.name,
-                "Paused for your safety: I never type passwords, 2FA codes, or payment details. I created an **Owner Task** so you can complete that step directly.",
-                None,
-                Some(&bot.model),
-                Some(0.0),
-            )
+            .append_message(&id, "bot", &bot.name, &format!("{PAUSED} {HELD_BACK}"), None, None, Some(0.0))
             .ok();
-        return (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "blocked": true }))).into_response();
+        held["reply"] = serde_json::json!(msg);
+        return (StatusCode::OK, Json(held)).into_response();
     }
+    // The owner's own next message ends a wait.
+    set_waiting(&state, &id, false);
+    let _ = state.superbot.append_message(&id, "user", "You", &req.content, None, None, None);
 
     match execute_bot_turn(&state, &bot, &req.content, req.simulate_only.unwrap_or(false)).await {
-        Ok((reply_text, model_used, cost)) => {
-            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("done"));
-            state.durable.update_lifecycle(
-                &id,
-                Some(&bot.name),
-                crate::durable::AgentLifecycleState::Done,
-                "Replied cleanly",
-                None,
-            );
+        Ok((reply_text, model_used, cost, cut_off)) => {
             let msg = state
                 .superbot
                 .append_message(
@@ -4099,16 +4470,9 @@ async fn send_bot_message_handler(
                     Some(cost),
                 )
                 .ok();
-            (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost }))).into_response()
+            (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost, "cut_off": cut_off }))).into_response()
         }
-        Err(e) => {
-            let _ = state.superbot.update_bot_config(&id, None, None, None, None, Some("idle"));
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
-        }
+        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
 
@@ -4145,6 +4509,17 @@ async fn delegate_bot_handler(
         }
     };
 
+    if let Some(held) = hold_back(&[&target_bot], &req.task) {
+        // Both sides see that a task was held back, and whose it was.
+        for (log, other, line) in [
+            (&from_id, &target_bot, format!("Task for **{}** held back. {HELD_BACK}", target_bot.name)),
+            (&target_bot.id, &from_bot, format!("Task from **{}** held back. {HELD_BACK}", from_bot.name)),
+        ] {
+            let _ = state.superbot.append_message(log, "handoff", &from_bot.name, &line, Some(&other.id), None, None);
+        }
+        return (StatusCode::OK, Json(held)).into_response();
+    }
+
     let _ = state.superbot.append_message(
         &from_id,
         "handoff",
@@ -4165,7 +4540,7 @@ async fn delegate_bot_handler(
     );
 
     match execute_bot_turn(&state, &target_bot, &req.task, req.simulate_only.unwrap_or(false)).await {
-        Ok((reply_text, model_used, cost)) => {
+        Ok((reply_text, model_used, cost, cut_off)) => {
             let target_msg = state
                 .superbot
                 .append_message(
@@ -4197,16 +4572,13 @@ async fn delegate_bot_handler(
                     "to": target_bot.name,
                     "target_reply": target_msg,
                     "coordinator_update": summary_back,
-                    "cost_usd": cost
+                    "cost_usd": cost,
+                    "cut_off": cut_off
                 })),
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
 
@@ -4443,8 +4815,9 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
     let channels = state.superbot.list_channels().unwrap_or_default();
     let sessions = state.db.list_sessions().unwrap_or_default();
     let themes = crate::superbot::load_theme_palettes();
-    let or_spent = state.db.sum_provider_spend("openrouter").unwrap_or(0.0);
-    let gem_spent = state.db.sum_provider_spend("gemini").unwrap_or(0.0);
+    // null when the ledger cannot be read, never a made-up 0 (#71).
+    let or_spent = crate::spend::provider_spent(&state.db, "openrouter").ok();
+    let gem_spent = crate::spend::provider_spent(&state.db, "gemini").ok();
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -4660,6 +5033,26 @@ async fn post_channel_message_handler(
 ) -> impl IntoResponse {
     let sender = req.sender_handle.as_deref().unwrap_or("you");
     let kind = req.sender_kind.as_deref().unwrap_or("human");
+    // Held back only when it would start a bot; without one no model sees it.
+    let bots = state.superbot.list_bots().unwrap_or_default();
+    let named = crate::workspace_collab::parse_mentions(&req.content);
+    let started: Vec<_> = bots
+        .iter()
+        .filter(|b| named.iter().any(|h| b.id.eq_ignore_ascii_case(h) || b.name.eq_ignore_ascii_case(h)))
+        .collect();
+    if let Some(mut held) = hold_back(&started, &req.content) {
+        return match state.collab.append_channel_message(&channel_id, "tool", "agent", HELD_BACK, 0.0) {
+            Ok(line) => {
+                held["message"] = serde_json::json!(line);
+                (StatusCode::OK, Json(held)).into_response()
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        };
+    }
     let posted = match state
         .collab
         .append_channel_message(&channel_id, sender, kind, &req.content, 0.0)
@@ -4677,14 +5070,13 @@ async fn post_channel_message_handler(
     // Auto-dispatch any @mentioned Bots right inside the shared channel thread!
     let mut agent_replies = Vec::new();
     let mut agent_errors = Vec::new();
-    let bots = state.superbot.list_bots().unwrap_or_default();
     for handle in &posted.mentioned_handles {
         if let Some(bot) = bots
             .iter()
             .find(|b| b.id.eq_ignore_ascii_case(handle) || b.name.eq_ignore_ascii_case(handle))
         {
             match execute_bot_turn(&state, bot, &req.content, req.simulate_only.unwrap_or(false)).await {
-                Ok((reply_text, _model, cost)) => {
+                Ok((reply_text, _model, cost, _cut_off)) => {
                     let _ = state.collab.record_member_spend(&bot.id, cost);
                     if let Ok(bot_msg) = state.collab.append_channel_message(
                         &channel_id,
@@ -4698,7 +5090,7 @@ async fn post_channel_message_handler(
                 }
                 // Surface why a bot stayed silent (e.g. blocked by Local Only)
                 // instead of dropping the error.
-                Err(e) => agent_errors.push(serde_json::json!({ "bot": bot.id, "error": e })),
+                Err((_, e)) => agent_errors.push(serde_json::json!({ "bot": bot.id, "error": e })),
             }
         }
     }
@@ -4828,7 +5220,75 @@ mod security_tests {
             engine: crate::harness_engine::EngineRuntimeState::default(),
             ecosystem: crate::local_engines::EcosystemState::default(),
             inbox: crate::inbox::InboxState::open(&dir.join("test.db"), "test-token-0123456789abcdef0123456789").unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         }
+    }
+
+    /// A store that cannot keep a key, so that saving one logs a line.
+    struct Refusing;
+
+    impl crate::providers::keychain::KeychainBackend for Refusing {
+        fn label(&self) -> &'static str {
+            "refusing"
+        }
+        fn is_persistent(&self) -> bool {
+            false
+        }
+        fn set_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("refused"))
+        }
+        fn get_secret(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_key_is_in_no_log_line_answer_or_database() {
+        let logs = Lines::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // With a second dispatcher alive, a log line first reached by another
+        // test is not switched off for this one.
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        state.vault = SecretVault::with_backend(Arc::new(Refusing));
+        let key = ["zzmade-up-", "key-saved-by-the-page"].concat();
+        let req = ProviderKeyReq { provider: "deepseek".into(), api_key: key.clone() };
+        let res = set_provider_key(State(state.clone()), Json(req)).await.into_response();
+        let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&answer).contains(&key), "the answer holds the key");
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert!(answer["kept"] == false, "a refused key is said to be kept");
+        let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(logged.contains("Failed to persist key"), "nothing was logged");
+        assert!(!logged.contains(&key), "a log line holds the key");
+        let mut databases = 0;
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()), "a file holds the key");
+            if bytes.starts_with(b"SQLite format 3") {
+                databases += 1;
+            }
+        }
+        assert!(databases >= 1, "no database file was read");
     }
 
     #[tokio::test]
@@ -4885,8 +5345,7 @@ mod security_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // Bootstrap without custom header -> 403 (no ConnectInfo in oneshot
-        // means the extractor rejects first; either way it must not leak).
+        // Bootstrap is retired (410): it never hands out the token.
         let res = app
             .oneshot(Request::get("/api/auth/bootstrap").body(Body::empty()).unwrap())
             .await
@@ -5415,7 +5874,12 @@ mod security_tests {
         // Cascade solve
         let (_, body) = send(
             &app,
-            authed_json("POST", "/api/cascade/solve", serde_json::json!({ "prompt": "p", "test_code": "" })),
+            // No paid default any more (#71): name the paid draft model.
+            authed_json(
+                "POST",
+                "/api/cascade/solve",
+                serde_json::json!({ "prompt": "p", "test_code": "", "fast_provider": "gemini", "fast_model": "gemini-3.5-flash-lite" }),
+            ),
         )
         .await;
         assert!(is_local_only_block(&body), "cascade: {}", body);
@@ -5547,7 +6011,14 @@ mod security_tests {
             .unwrap();
         let ssrf_bytes = ssrf.into_body().collect().await.unwrap().to_bytes();
         let ssrf_str = String::from_utf8_lossy(&ssrf_bytes);
-        assert!(ssrf_str.contains("event: error"), "expected SSRF error event: {}", ssrf_str);
+        // A metadata host is not a free destination, so the spend gate refuses
+        // it before the stream starts (#101); either way nothing is streamed.
+        assert!(
+            ssrf_str.contains("event: error") || ssrf_str.contains("spend_refused"),
+            "expected SSRF refusal: {}",
+            ssrf_str
+        );
+        assert!(!ssrf_str.contains("event: delta"), "SSRF endpoint streamed: {}", ssrf_str);
 
         // Workspace canary token is blocked on streaming endpoint too
         let canary = app
@@ -5592,7 +6063,7 @@ mod security_tests {
         let request = Arc::new(std::sync::Mutex::new(String::new()));
         let (release_bg, closed_bg, request_bg) = (release.clone(), closed_early.clone(), request.clone());
         tokio::spawn(async move {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await else { return };
             let mut buf = vec![0u8; 16384];
             let n = sock.read(&mut buf).await.unwrap_or(0);
             *request_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -5764,6 +6235,64 @@ mod security_tests {
             .collect()
     }
 
+    /// The engine's own timings come with the end of a stream and are carried
+    /// by the reply's `done` event, beside TOOL's estimate (#145).
+    #[tokio::test]
+    async fn a_streamed_reply_carries_the_engines_timings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let parts = [
+                    r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+                    r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"cache_n":30,"prompt_n":6,"prompt_ms":30.0,"prompt_per_second":200.0,"predicted_n":35,"predicted_ms":700.0,"predicted_per_second":50.0}}"#,
+                    "[DONE]",
+                ];
+                let body: String = parts.iter().map(|p| format!("data: {p}\n\n")).collect();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let sid = new_ollama_session(&app).await;
+        let resp = app
+            .clone()
+            .oneshot(authed_json(
+                "POST",
+                &format!("/api/sessions/{}/messages/stream", sid),
+                serde_json::json!({
+                    "text": "hello",
+                    "provider": "ollama",
+                    "model_id": "llama3",
+                    "endpoint": format!("http://{}", addr),
+                    "privacy_class": "local_only"
+                }),
+            ))
+            .await
+            .unwrap();
+        let events = read_sse_to_end(&mut resp.into_body()).await;
+        let done = events.iter().find(|e| e.event == "done").expect("a done event");
+        let metrics = &done.data["metrics"];
+        // The figures are saved with the reply, like its other figures.
+        let saved = db.list_events_since(&sid, 0).unwrap().pop().unwrap();
+        assert_eq!(saved.actor_kind, "assistant");
+        assert_eq!(saved.payload["metrics"]["engine_timings"], metrics["engine_timings"]);
+        assert_eq!(metrics["engine_timings"]["source"], "engine_reported", "{metrics}");
+        assert_eq!(metrics["engine_timings"]["write_tok_per_sec"], 50.0);
+        assert_eq!(metrics["engine_timings"]["prompt_tokens_cached"], 30);
+        // TOOL counted the streamed tokens itself.
+        assert_eq!(metrics["tok_per_sec_source"], "estimated");
+    }
+
     /// Acceptance: "reattach after browser close".
     #[tokio::test]
     async fn reattach_after_browser_close_delivers_rest_exactly_once() {
@@ -5917,7 +6446,10 @@ mod security_tests {
         );
         assert_eq!(db.get_session(&sid).unwrap().unwrap().status, "cancelled");
         assert_eq!(run_status(&app, &sid).await["status"], "cancelled");
-        assert!(assistant_texts(&db, &sid).is_empty(), "a stopped reply is not saved as finished");
+        // What was written is kept once, marked as cut off, never as finished (#110).
+        assert_eq!(assistant_texts(&db, &sid), [format!("A\n\n{}", crate::chat_queue::CUT_OFF)]);
+        let last = db.list_events_since(&sid, 0).unwrap().pop().unwrap();
+        assert_eq!(last.payload["stopped_early"], true);
 
         let (_, again) = send(&app, authed_json("POST", &format!("/api/sessions/{}/cancel", sid), serde_json::json!({}))).await;
         assert_eq!(again["cancelled"], false);

@@ -1,5 +1,9 @@
+pub mod autotuner;
 pub mod fit;
+#[cfg(test)]
+mod probe_tests;
 
+use crate::providers::model_origin;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -143,12 +147,33 @@ pub struct SystemDiscoveryReport {
 }
 
 /// Run a sacrificial subprocess probe with a strict timeout so a bad GPU driver never crashes the daemon.
+///
+/// Every probe starts in a neutral folder with a scrubbed environment and is
+/// ended if it outlives its timeout.
 async fn run_isolated_probe(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
-    let mut cmd = Command::new(program);
+    // `vars_os`: a variable that is not valid Unicode is left out, not a panic.
+    let base: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    run_probe_with_env(program, args, timeout_ms, base).await
+}
+
+/// `run_isolated_probe` with the environment to scrub passed in.
+async fn run_probe_with_env(
+    program: &str,
+    args: &[&str],
+    timeout_ms: u64,
+    base: Vec<(String, String)>,
+) -> Option<String> {
+    let env = probe_env(program, base);
+    let mut std_cmd = std::process::Command::new(program);
+    std_cmd.current_dir(probe_dir(&env)).env_clear().envs(env);
+    let mut cmd = Command::from(std_cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     let child = cmd.spawn().ok()?;
     match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
@@ -157,6 +182,70 @@ async fn run_isolated_probe(program: &str, args: &[&str], timeout_ms: u64) -> Op
         }
         _ => None,
     }
+}
+
+/// Variables one probe needs on top of the toolchain allowlist, by exact name.
+fn probe_extra_env(program: &str) -> &'static [&'static str] {
+    match program {
+        // `ollama --version` asks the server it is configured to talk to.
+        "ollama" => &["OLLAMA_HOST"],
+        // Engines built against libraries (CUDA, ROCm) outside the loader's default folders.
+        "llama-server" | "basalt" | "magnitude" => &["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"],
+        _ => &[],
+    }
+}
+
+/// The environment a probe gets: the gateway's scrubbed host environment plus
+/// `probe_extra_env`. Search paths keep only absolute folders.
+fn probe_env(program: &str, base: Vec<(String, String)>) -> Vec<(String, String)> {
+    let extra: Vec<(String, String)> = base
+        .iter()
+        .filter(|(k, v)| {
+            probe_extra_env(program).iter().any(|name| k.eq_ignore_ascii_case(name))
+                // A host written as user:password@host carries a credential.
+                && !v.contains('@')
+        })
+        .cloned()
+        .collect();
+    let mut env = crate::sandbox::scrubbed_host_env(base);
+    env.extend(extra);
+    for (k, v) in env.iter_mut() {
+        if ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"].iter().any(|n| k.eq_ignore_ascii_case(n)) {
+            let absolute = std::env::split_paths(v.as_str()).filter(|p| p.is_absolute());
+            *v = std::env::join_paths(absolute)
+                .ok()
+                .and_then(|joined| joined.into_string().ok())
+                .unwrap_or_default();
+        }
+    }
+    env
+}
+
+/// A current folder for probes that ordinary users cannot write to.
+fn probe_dir(env: &[(String, String)]) -> PathBuf {
+    if !cfg!(windows) {
+        return PathBuf::from("/");
+    }
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SYSTEMROOT"))
+        .map(|(_, v)| PathBuf::from(v))
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// Exits 0 and prints `ok` when the module named by the first argument is
+/// installed. It looks the module up without importing it, after dropping empty
+/// and relative entries from the import path (using only the built-in `sys`).
+const MODULE_INSTALLED_SCRIPT: &str = r"import sys
+sys.path[:] = [p for p in sys.path if (p[1:3] in (':\\', ':/') or p.startswith('\\\\') if sys.platform == 'win32' else p.startswith('/'))]
+import importlib.util
+if importlib.util.find_spec(sys.argv[1]) is None:
+    sys.exit(1)
+print('ok')
+";
+
+fn module_probe_args(module: &str) -> [&str; 3] {
+    ["-c", MODULE_INSTALLED_SCRIPT, module]
 }
 
 pub async fn discover_system(
@@ -587,13 +676,25 @@ async fn detect_runtimes_and_models(
     model_dir: &Path,
     os: &OsInfo,
 ) -> (Vec<DetectedRuntime>, Vec<DetectedLocalModel>) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(500))
-        .build()
-        .unwrap_or_default();
-
     let mut runtimes = Vec::new();
     let mut models = Vec::new();
+
+    // No proxy, no redirects. If that client cannot be built, skip the
+    // engine probes: never fall back to a default client (it would follow
+    // redirects and use HTTP_PROXY).
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e.without_url(), "could not build the engine probe client; skipping engine probes");
+            scan_model_dirs(model_dir, &mut models);
+            return (runtimes, models);
+        }
+    };
 
     // 1. Ollama (127.0.0.1:11434)
     let ollama_ver = client
@@ -615,31 +716,10 @@ async fn detect_runtimes_and_models(
         });
         if let Ok(tags_resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
             if let Ok(tags_json) = tags_resp.json::<serde_json::Value>().await {
-                if let Some(arr) = tags_json["models"].as_array() {
-                    for m in arr {
-                        let name = m["name"].as_str().unwrap_or("unknown").to_string();
-                        let size_gb = m["size"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0);
-                        let quant = m["details"]["quantization_level"]
-                            .as_str()
-                            .unwrap_or("Q4_K_M")
-                            .to_string();
-                        let params_b = parse_params_b(
-                            m["details"]["parameter_size"].as_str().unwrap_or(&name),
-                            size_gb,
-                        );
-                        models.push(DetectedLocalModel {
-                            id: format!("ollama:{}", name),
-                            name: name.clone(),
-                            source_runtime: "ollama".into(),
-                            format: "Ollama/GGUF".into(),
-                            quant,
-                            size_gb: round2(size_gb),
-                            est_params_b: params_b,
-                            path_or_ref: name,
-                            license_hint: "Check model card".into(),
-                            endpoint: Some("http://127.0.0.1:11434/v1".into()),
-                        });
-                    }
+                let (found, elsewhere) = ollama_local_models(&tags_json);
+                models.extend(found);
+                if let (Some(note), Some(rt)) = (elsewhere_note(elsewhere), runtimes.last_mut()) {
+                    rt.note = format!("{} {}", rt.note, note);
                 }
             }
         }
@@ -796,7 +876,7 @@ async fn detect_runtimes_and_models(
 
     // 7. MLX on Apple Silicon
     if os.family == "macos" && os.arch == "aarch64" {
-        let mlx_ok = run_isolated_probe("python3", &["-c", "import mlx_lm; print('ok')"], 600)
+        let mlx_ok = run_isolated_probe("python3", &module_probe_args("mlx_lm"), 600)
             .await
             .is_some();
         runtimes.push(DetectedRuntime {
@@ -811,6 +891,56 @@ async fn detect_runtimes_and_models(
     }
 
     // 8. Scan local directories for GGUF and .basalt files (LM Studio cache, HF cache, ~/models, harness model_dir)
+    scan_model_dirs(model_dir, &mut models);
+
+    (runtimes, models)
+}
+
+/// The models in Ollama's `/api/tags` answer that run on this computer, and
+/// how many it lists that run elsewhere (those are not local models).
+fn ollama_local_models(tags: &serde_json::Value) -> (Vec<DetectedLocalModel>, usize) {
+    let mut models = Vec::new();
+    let mut elsewhere = 0;
+    for m in tags["models"].as_array().into_iter().flatten() {
+        let name = m["name"].as_str().unwrap_or("unknown").to_string();
+        if model_origin::names_a_remote(m) || model_origin::is_forwarded_name(&name) {
+            elsewhere += 1;
+            continue;
+        }
+        let size_gb = m["size"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0);
+        let quant = m["details"]["quantization_level"]
+            .as_str()
+            .unwrap_or("Q4_K_M")
+            .to_string();
+        let params_b = parse_params_b(
+            m["details"]["parameter_size"].as_str().unwrap_or(&name),
+            size_gb,
+        );
+        models.push(DetectedLocalModel {
+            id: format!("ollama:{}", name),
+            name: name.clone(),
+            source_runtime: "ollama".into(),
+            format: "Ollama/GGUF".into(),
+            quant,
+            size_gb: round2(size_gb),
+            est_params_b: params_b,
+            path_or_ref: name,
+            license_hint: "Check model card".into(),
+            endpoint: Some("http://127.0.0.1:11434/v1".into()),
+        });
+    }
+    (models, elsewhere)
+}
+
+fn elsewhere_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 Ollama model runs elsewhere and isn't listed as local.".into()),
+        n => Some(format!("{n} Ollama models run elsewhere and aren't listed as local.")),
+    }
+}
+
+fn scan_model_dirs(model_dir: &Path, models: &mut Vec<DetectedLocalModel>) {
     let mut scan_dirs: Vec<(PathBuf, &str)> = vec![(model_dir.to_path_buf(), "llamacpp_dir")];
     if let Some(home) = dirs::home_dir() {
         scan_dirs.push((home.join("models"), "llamacpp_dir"));
@@ -824,10 +954,8 @@ async fn detect_runtimes_and_models(
     }
 
     for (dir, source_tag) in scan_dirs {
-        scan_gguf_dir(&dir, source_tag, 0, &mut models);
+        scan_gguf_dir(&dir, source_tag, 0, models);
     }
-
-    (runtimes, models)
 }
 
 fn scan_gguf_dir(dir: &Path, source_tag: &str, depth: usize, out: &mut Vec<DetectedLocalModel>) {
@@ -959,4 +1087,26 @@ pub fn parse_params_b(name: &str, size_gb: f64) -> f64 {
 
 pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod ollama_tags_tests {
+    use super::*;
+
+    #[test]
+    fn models_that_run_elsewhere_are_not_listed_as_local() {
+        let tags = serde_json::json!({ "models": [
+            { "name": "llama3:8b", "size": 1024, "remote_host": "" },
+            { "name": "a:latest", "remote_model": "a" },
+            { "name": "b:latest", "remote_host": "https://cloud.invalid" },
+            { "name": "c:120b-cloud" },
+            { "name": "cloudy:7b" },
+        ]});
+        let (models, elsewhere) = ollama_local_models(&tags);
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["llama3:8b", "cloudy:7b"]);
+        assert_eq!(elsewhere, 3);
+        assert_eq!(elsewhere_note(0), None);
+        assert_eq!(elsewhere_note(3).unwrap(), "3 Ollama models run elsewhere and aren't listed as local.");
+    }
 }

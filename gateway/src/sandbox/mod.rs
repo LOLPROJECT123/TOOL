@@ -1,3 +1,18 @@
+pub mod device_probe;
+pub mod git_guard;
+mod hidden_values;
+pub mod lifecycle;
+/// Private git folders for sandboxed runs. Nothing calls it yet.
+mod git_private;
+/// Taking over what a run wrote there. Nothing calls it yet.
+mod git_takeover;
+/// The first process of such a run, seen from outside.
+mod run_first;
+#[cfg(unix)]
+mod descriptors;
+#[cfg(target_os = "windows")]
+mod git_hooks_hold;
+
 use crate::db::{ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
 use anyhow::Result;
@@ -5,6 +20,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -35,6 +52,13 @@ pub enum SandboxTier {
     PolicyOnlyFallback,
 }
 
+mod git_index;
+mod git_look;
+mod git_trees;
+#[cfg_attr(windows, allow(dead_code))]
+mod git_map;
+#[cfg_attr(windows, allow(dead_code))]
+mod git_rules;
 #[cfg(target_os = "windows")]
 mod win_appcontainer;
 
@@ -48,10 +72,102 @@ pub struct SandboxTierInfo {
     /// Untested platform backends are explicitly marked false.
     pub verified_on_platform: bool,
     pub notes: String,
+    /// Windows: what the last device check found (`device_probe`); absent
+    /// until one has run, and on other systems.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_check: Option<device_probe::DeviceCheck>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TIER_OVERRIDE: std::cell::RefCell<Option<SandboxTierInfo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: pretend this thread runs on another sandbox tier (for
+/// example the policy-only fallback), so tier-dependent guards are tested
+/// on every host. Thread-local, so parallel tests are not affected.
+#[cfg(test)]
+pub fn set_tier_override_for_test(t: Option<SandboxTierInfo>) {
+    TIER_OVERRIDE.with(|o| *o.borrow_mut() = t);
+}
+
+/// The policy-only fallback tier as reported on hosts without an OS sandbox.
+#[cfg(test)]
+pub fn fallback_tier_for_test() -> SandboxTierInfo {
+    SandboxTierInfo {
+        tier: SandboxTier::PolicyOnlyFallback,
+        platform: std::env::consts::OS.into(),
+        filesystem_confined: false,
+        network_isolated: false,
+        verified_on_platform: false,
+        notes: "test override: no OS sandbox".into(),
+        device_check: None,
+    }
+}
+
+/// Tests only: CI sets `HARNESS_REQUIRE_SANDBOX=1` so that a test needing
+/// the host's real OS sandbox fails instead of skipping when there is none.
+/// `HARNESS_REQUIRE_UNIX_SANDBOX=1` (the name #73's evidence script uses)
+/// counts too.
+#[cfg(test)]
+pub fn sandbox_required_for_test() -> bool {
+    ["HARNESS_REQUIRE_SANDBOX", "HARNESS_REQUIRE_UNIX_SANDBOX"]
+        .iter()
+        .any(|k| std::env::var(k).as_deref() == Ok("1"))
+}
+
+/// Tests only: the OS sandbox tier this platform is meant to provide.
+#[cfg(test)]
+pub fn expected_os_tier_for_test() -> Option<SandboxTier> {
+    if cfg!(target_os = "windows") {
+        Some(SandboxTier::WindowsAppContainer)
+    } else if cfg!(target_os = "linux") {
+        Some(SandboxTier::LinuxBubblewrap)
+    } else if cfg!(target_os = "macos") {
+        Some(SandboxTier::MacosSeatbelt)
+    } else {
+        None
+    }
+}
+
+/// Tests only: true when this host has its real OS sandbox (ignoring any
+/// per-thread test override). Otherwise prints `SKIPPED` and returns false,
+/// or panics when `sandbox_required_for_test()` is set, so CI can never
+/// pass a sandbox test by skipping it.
+#[cfg(test)]
+pub fn real_sandbox_or_skip(test: &str) -> bool {
+    let t = host_sandbox_tier();
+    #[cfg(target_os = "linux")]
+    let usable = bwrap_probe().is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let usable = true;
+    if usable && t.filesystem_confined && Some(&t.tier) == expected_os_tier_for_test().as_ref() {
+        return true;
+    }
+    if sandbox_required_for_test() {
+        panic!(
+            "HARNESS_REQUIRE_SANDBOX=1 but {} found no OS sandbox on this host: tier {:?} ({})",
+            test, t.tier, t.notes
+        );
+    }
+    eprintln!("SKIPPED: {}: no OS sandbox on this host ({:?})", test, t.tier);
+    false
 }
 
 /// Report the sandbox isolation tier that will actually run on this host.
 pub fn active_sandbox_tier() -> SandboxTierInfo {
+    #[cfg(test)]
+    if let Some(t) = TIER_OVERRIDE.with(|o| o.borrow().clone()) {
+        return t;
+    }
+    let mut tier = host_sandbox_tier();
+    if tier.tier == SandboxTier::WindowsAppContainer {
+        tier.device_check = device_probe::last_check();
+    }
+    tier
+}
+
+fn host_sandbox_tier() -> SandboxTierInfo {
     #[cfg(target_os = "windows")]
     {
         // Every shell command runs inside the AppContainer or is refused (see
@@ -62,8 +178,13 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
             platform: "windows".into(),
             filesystem_confined: true,
             network_isolated: true,
+            // Verified on one Windows 11 computer and in CI on Windows Server
+            // 2022/2025 with Windows 11-class NUL and mount point manager DACLs
+            // (CI-only grants, see ci.yml and #111). No claim for stock Windows
+            // Server, where git is not started (see `device_probe`).
             verified_on_platform: true,
-            notes: "Windows AppContainer with no capabilities, inside a kill-on-close Job Object, tested on Windows 11. Commands can read only the workspace plus places Windows opens to all apps (such as C:\\Windows and C:\\Program Files); they cannot read your user folder. They can write only inside the workspace (nothing there in read-only mode), apart from the sandbox's own private app folder that Windows gives every AppContainer, and have no network access, including localhost. Programs are found in System32, the Windows folder and your PATH (never the workspace); programs installed only for your user (under your user folder, such as a per-user Git or Python) usually cannot run in the sandbox because it cannot read their files. If the AppContainer cannot be set up, the command is refused, never run unconfined. The built-in file read/write tools run in the gateway itself and are confined by path checks instead.".into(),
+            notes: "Windows AppContainer with no capabilities, inside a kill-on-close Job Object. Tested on one Windows 11 computer (there AppContainers can use the NUL device and the mount point manager), and in CI on Windows Server 2022 and 2025 only after giving AppContainers the same access to those two devices as on that computer (a CI-only change, see issue #111). Not verified on stock Windows Server 2022 or 2025: there the sandbox cannot open NUL or look up the drive letter of its working folder, so programs that use either may fail inside it, and git is not started there when TOOL's device check says denied. Commands can read only the workspace plus places Windows opens to all apps (such as C:\\Windows and C:\\Program Files); they cannot read your user folder. They can write only inside the workspace (nothing there in read-only mode), apart from the sandbox's own private app folder that Windows gives every AppContainer, and have no network access, including localhost. Programs are found in System32, the Windows folder and your PATH (never the workspace); programs installed only for your user (under your user folder, such as a per-user Git or Python) usually cannot run in the sandbox because it cannot read their files. If the AppContainer cannot be set up, the command is refused, never run unconfined. The built-in file read/write tools run in the gateway itself and are confined by path checks instead.".into(),
+            device_check: None,
         }
     }
 
@@ -78,13 +199,21 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
             .map(|s| s.success())
             .unwrap_or(false);
         if has_bwrap {
+            let mut notes = "Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible; writes only in the workspace; no network, including the host's localhost. Tested in CI on Ubuntu 26.04 with bubblewrap 0.11 (GitHub Actions run 50850655176): reads and writes outside the workspace, the gateway data dir, another agent's fork, localhost and the gateway's environment were all blocked.".to_string();
+            let usable = bwrap_probe().is_ok();
+            if let Err(why) = bwrap_probe() {
+                notes = format!("{} {}", bwrap_unusable_message(why), notes);
+            }
             SandboxTierInfo {
                 tier: SandboxTier::LinuxBubblewrap,
                 platform: "linux".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested: no Linux host was available
-                notes: "UNTESTED: Linux bubblewrap (--unshare-all). Only the workspace plus read-only system directories (/usr, /bin, /sbin, /lib*, a few /etc files) are mounted, so home directories are not visible. This profile has not been run on Linux yet.".into(),
+                // Proven in CI (run 50850655176), and only claimed when
+                // bwrap can actually create the sandbox on this host.
+                verified_on_platform: usable,
+                notes,
+                device_check: None,
             }
         } else {
             SandboxTierInfo {
@@ -93,7 +222,8 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
                 filesystem_confined: false,
                 network_isolated: false,
                 verified_on_platform: false,
-                notes: "bwrap not found in PATH: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+                notes: "bwrap not found in PATH: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files. Git folders are not kept read-only here.".into(),
+                device_check: None,
             }
         }
     }
@@ -107,8 +237,11 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
                 platform: "macos".into(),
                 filesystem_confined: true,
                 network_isolated: true,
-                verified_on_platform: false, // Untested: no macOS host was available
-                notes: "UNTESTED: macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. This profile has not been run on macOS yet.".into(),
+                // Proven in CI on macOS 15 Intel (run 50850655176) and arm64
+                // (run 50845390852).
+                verified_on_platform: true,
+                notes: "macOS Seatbelt (sandbox-exec). File contents under /Users, /Volumes and the per-user temp folders are denied except the workspace; writes only in the workspace; no network. Tested in CI on macOS 15 (Intel and Apple silicon, GitHub Actions runs 50850655176 and 50845390852): reads and writes outside the workspace, the gateway data dir, another agent's fork, localhost and the gateway's environment were all blocked.".into(),
+                device_check: None,
             }
         } else {
             SandboxTierInfo {
@@ -117,7 +250,8 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
                 filesystem_confined: false,
                 network_isolated: false,
                 verified_on_platform: false,
-                notes: "sandbox-exec not found: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+                notes: "sandbox-exec not found: no OS sandbox. Commands run as your user; only the gateway's argument path checks stand between them and your files. Git folders are not kept read-only here.".into(),
+                device_check: None,
             }
         }
     }
@@ -130,9 +264,42 @@ pub fn active_sandbox_tier() -> SandboxTierInfo {
             filesystem_confined: false,
             network_isolated: false,
             verified_on_platform: false,
-            notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files.".into(),
+            notes: "No OS sandbox on this platform. Commands run as your user; only the gateway's argument path checks stand between them and your files. Git folders are not kept read-only here.".into(),
+            device_check: None,
         }
     }
+}
+
+/// Can bubblewrap actually create the sandbox here? Checked once, with the
+/// same namespaces and /proc mount real runs use. Installed-but-unusable
+/// bwrap (e.g. Ubuntu 23.10+ AppArmor blocking unprivileged user
+/// namespaces) is not a reason to run anything unconfined: every command
+/// is refused with this reason instead (see `run_isolated`).
+#[cfg(target_os = "linux")]
+fn bwrap_probe() -> &'static std::result::Result<(), String> {
+    static PROBE: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| {
+        let out = std::process::Command::new("bwrap")
+            .args(["--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/"])
+            .args(["--proc", "/proc", "--dev", "/dev", "--", "true"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_unusable_message(why: &str) -> String {
+    format!(
+        "bubblewrap is installed but cannot create a sandbox on this computer ({}), so every command is refused and nothing runs unconfined. On Ubuntu 23.10 and later this is usually AppArmor blocking user namespaces: allow them for /usr/bin/bwrap only with an AppArmor profile (`profile bwrap /usr/bin/bwrap flags=(unconfined) {{ userns, }}`).",
+        why
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,8 +327,14 @@ pub struct ToolExecResult {
     pub sandbox_tier: SandboxTierInfo,
 }
 
-fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str) -> String {
-    format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, audit_cmd)
+/// Approval summary. In a git workspace it ends with ` @ HEAD <12 hex>`
+/// (or ` @ HEAD (no commits yet)`), the commit the approval is bound to.
+fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str, head: &crate::worktrees::HeadState) -> String {
+    let base = format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, audit_cmd);
+    match head.display() {
+        Some(h) => format!("{} @ {}", base, h),
+        None => base,
+    }
 }
 
 fn sha256_hex(parts: &[&[u8]]) -> String {
@@ -175,19 +348,52 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Full SHA-256 over length-prefixed (session, tool, mode, canonical
-/// workspace, command). This, not the human-readable summary, binds an
-/// approval to one action and keys the effect journal.
+/// Full SHA-256 over length-prefixed (session, requesting actor, tool, mode,
+/// canonical workspace, workspace HEAD, command). This, not the
+/// human-readable summary, binds an approval to one action by one requester
+/// at one commit and keys the effect journal. Over HTTP `actor` is always
+/// server-derived (`owner` for any owner credential, `agent:<agent_id>` for
+/// an agent token; see `crate::principal`), so agent B in the same session
+/// cannot use an approval agent A asked for, by id or by code.
+///
+/// v3 (#27) adds the workspace HEAD (`HeadState::hash_marker`): a commit
+/// made after the owner approved makes the approval not match, and nothing
+/// runs. What it does NOT cover: uncommitted edits in the working tree,
+/// other branches and refs, and a commit made between the approval being
+/// used and the effect running (HEAD is read once, before the check).
+///
+/// Convenience for callers that have not read HEAD; an unreadable HEAD
+/// gives a marker no created approval carries (the executor refuses such
+/// workspaces before hashing).
 pub fn approval_action_hash(req: &ToolExecRequest, workspace_dir: &Path) -> String {
+    let marker = match crate::worktrees::workspace_head(workspace_dir) {
+        Ok(h) => h.hash_marker(),
+        Err(_) => "git-unreadable".into(),
+    };
+    approval_action_hash_at(req, workspace_dir, &marker)
+}
+
+/// `approval_action_hash` with HEAD already read (`HeadState::hash_marker`).
+pub fn approval_action_hash_at(req: &ToolExecRequest, workspace_dir: &Path, head_marker: &str) -> String {
     let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let mode = format!("{:?}", req.sandbox_mode);
     sha256_hex(&[
+        b"approval-v3",
         req.session_id.as_bytes(),
+        req.actor.as_bytes(),
         req.tool_name.as_bytes(),
         mode.as_bytes(),
         ws.to_string_lossy().as_bytes(),
+        head_marker.as_bytes(),
         req.command.as_bytes(),
     ])
+}
+
+/// The workspace folder's own name (no parent folders), as shown on
+/// approval cards.
+pub fn workspace_label(workspace_dir: &Path) -> String {
+    let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    ws.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "?".into())
 }
 
 /// What may be persisted (audit log, approvals, daemon log) for a request.
@@ -214,6 +420,23 @@ fn persisted_command(req: &ToolExecRequest) -> String {
         };
         return redact_persisted(&summary);
     }
+    if req.tool_name == "shell_bg" {
+        // The canonical JSON has no spaces between fields, so the
+        // whitespace-split key redactor misses a key in `"env":{"X":"ghp_..."}`
+        // or `["prog","ghp_..."]`. Redact each argument and value on its own,
+        // then the whole text once more (registered secret values).
+        if let Ok(mut c) = serde_json::from_str::<BgCommand>(&req.command) {
+            for a in c.argv.iter_mut() {
+                *a = redact_persisted(a);
+            }
+            for v in c.env.values_mut() {
+                *v = redact_persisted(v);
+            }
+            if let Ok(s) = serde_json::to_string(&c) {
+                return redact_persisted(&s);
+            }
+        }
+    }
     redact_persisted(&req.command)
 }
 
@@ -221,6 +444,10 @@ fn persisted_command(req: &ToolExecRequest) -> String {
 /// audit, approval or GateLog row; it never falls through to the shell.
 /// `file_edit` and `file_search` carry the canonical JSON built by
 /// `crate::tools::canonical::to_exec`.
+/// Most pending (undecided, unexpired) approvals one agent chat session may
+/// have open at once.
+pub const MAX_OPEN_AGENT_APPROVALS: i64 = 10;
+
 pub const EXEC_TOOLS: &[&str] = &["shell_exec", "file_read", "file_write", "network_fetch", "file_edit", "file_search"];
 
 #[derive(Debug, Deserialize)]
@@ -255,7 +482,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
     if e.old_string.is_empty() {
         return effect_err("error", "old_string is empty; nothing was changed.".into());
     }
-    let target = match resolve_confined_path(workspace_dir, &e.path) {
+    let target = match git_guard::resolve_for_write(workspace_dir, &e.path) {
         Ok(t) => t,
         Err(r) => return effect_err("blocked_confinement", r),
     };
@@ -263,7 +490,10 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
         Ok(s) => s,
         Err(err) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
-    let n = src.matches(e.old_string.as_str()).count();
+    let (n, updated, carried) = crate::egress::replace_visible(&src, &e.old_string, &e.new_string, e.replace_all);
+    if n == 0 && git_guard::holds_placeholder(&e.old_string) {
+        return effect_err("error", "old_string holds a placeholder. Use only the text beside it.".into());
+    }
     if n == 0 {
         return effect_err("error", "old_string was not found in the file; nothing was changed.".into());
     }
@@ -273,12 +503,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
         );
     }
-    let updated = if e.replace_all {
-        src.replace(e.old_string.as_str(), &e.new_string)
-    } else {
-        src.replacen(e.old_string.as_str(), &e.new_string, 1)
-    };
-    match std::fs::write(&target, updated) {
+    match git_guard::write_edit(&target, updated.as_bytes(), &src, git_guard::holds_placeholder(&e.new_string), &carried) {
         Ok(()) => (
             "executed".into(),
             Some(0),
@@ -286,6 +511,7 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             String::new(),
             format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
         ),
+        Err(e @ git_guard::NotWritten::Linked) => effect_err("blocked_confinement", e.to_string()),
         Err(err) => effect_err("error", format!("Failed to write file: {}", err)),
     }
 }
@@ -359,7 +585,8 @@ pub fn register_secret_value(value: &str) {
 fn is_secret_env_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     n == "HARNESS_TOKEN"
-        || n.ends_with("_API_KEY")
+        || n == "AWS_BEARER_TOKEN_BEDROCK"
+        || n.contains("_API_KEY")
         || n.ends_with("_KEY")
         || n.ends_with("_TOKEN")
         || n.contains("SECRET")
@@ -367,23 +594,91 @@ fn is_secret_env_name(name: &str) -> bool {
         || n.contains("CREDENTIAL")
 }
 
-/// Redact secrets from text that will be persisted or returned: known
-/// secret values (secret-named env vars such as provider keys and
-/// HARNESS_TOKEN, plus registered values), then secret/PII shapes, then the
-/// workspace canary.
-pub fn redact_persisted(input: &str) -> String {
-    let mut out = input.to_string();
+/// Passwords that are common knowledge. Marking one would mark an ordinary
+/// word wherever it stands.
+fn is_well_known_default(value: &str) -> bool {
+    const DEFAULTS: &[&str] = &[
+        "password",
+        "password1",
+        "password123",
+        "passw0rd",
+        "postgres",
+        "postgresql",
+        "changeme",
+        "change-me",
+        "change_me",
+        "changeit",
+        "localhost",
+        "development",
+        "production",
+        "administrator",
+        "secretpassword",
+        "supersecret",
+        "12345678",
+        "123456789",
+        "qwerty123",
+        "lm-studio",
+        "not-needed",
+        "no-key-required",
+        "sk-no-key-required",
+        "your-api-key",
+        "placeholder",
+        "anything",
+    ];
+    DEFAULTS.iter().any(|known| value.eq_ignore_ascii_case(known))
+}
+
+/// Why a saved key is not marked in messages, in words for the page.
+pub(crate) fn why_not_hidden(key: &str) -> Option<&'static str> {
+    let key = key.trim();
+    if is_well_known_default(key) {
+        Some("This key is a common word, so TOOL does not hide it in messages.")
+    } else if !key.is_empty() && key.len() < 8 {
+        Some("This key is too short for TOOL to hide it in messages.")
+    } else {
+        None
+    }
+}
+
+/// The known secret values, longest first: secret-named env vars such as
+/// provider keys and HARNESS_TOKEN, plus registered values, without the
+/// well-known defaults. These are the real values, for the code that marks
+/// them; never log or return them.
+pub(crate) fn secret_values() -> Vec<String> {
     let mut values: Vec<String> = std::env::vars()
         .filter(|(k, v)| is_secret_env_name(k) && v.len() >= 8)
         .map(|(_, v)| v)
         .collect();
     values.extend(secret_registry().lock().unwrap().iter().cloned());
+    values.retain(|value| !is_well_known_default(value));
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    for v in values {
-        if out.contains(&v) {
-            out = out.replace(&v, "[REDACTED_SECRET]");
-        }
+    values
+}
+
+/// Redact secrets from text that will be persisted or returned: the values
+/// above, then secret/PII shapes, then the workspace canary.
+pub fn redact_persisted(input: &str) -> String {
+    redact_known(input, &secret_values())
+}
+
+/// `redact_persisted` with the known values already read, for a caller that
+/// has many texts.
+pub(crate) fn redact_known(input: &str, known: &[String]) -> String {
+    // Values and shapes are all looked for in the text as it is, so that
+    // marking one cannot keep another from being found.
+    let ranges = crate::egress::hidden_ranges_with(input, known);
+    if ranges.is_empty() {
+        return input.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]");
     }
+    let mut out = String::with_capacity(input.len());
+    let mut kept = 0;
+    for (start, end) in ranges {
+        out.push_str(&input[kept..start]);
+        out.push_str("[REDACTED_SECRET]");
+        kept = end;
+    }
+    out.push_str(&input[kept..]);
+    // Once more: a mark can make the word around it long enough to count.
     let (clean, _) = redact_secrets_and_pii(&out);
     clean.replace(WORKSPACE_CANARY_TOKEN, "[REDACTED_CANARY]")
 }
@@ -400,6 +695,11 @@ const HOST_ENV_ALLOW: &[&str] = &[
     "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR",
     "VSINSTALLDIR", "WINDOWSSDKDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    // Where Windows PowerShell keeps its module analysis cache (a path, not
+    // a secret). Without it the SAPI voice PowerShell rebuilt the cache on
+    // every start: 11-16 s instead of 0.2 s on the Windows CI runner, which
+    // set it, so the voice tests timed out.
+    "PSMODULEANALYSISCACHEPATH",
 ];
 
 /// Filter `vars` down to the toolchain allowlist (case-insensitive, as on
@@ -439,6 +739,59 @@ fn journal_result_json(r: &ToolExecResult) -> String {
         "reason": redact_persisted(&r.reason),
     })
     .to_string()
+}
+
+/// Shown (with the error) wherever an outcome could not be written to GateLog.
+pub(crate) const GATELOG_UNRECORDED_NOTE: &str =
+    "GateLog could not record this outcome. The GateLog row stays open, so a replay reports this step as unknown and never runs it again. The audit log has a 'gatelog_unrecorded' entry.";
+
+/// Close an open GateLog `intent` row with `state` and `result_json`.
+///
+/// Retries once, and only when the row can be read back and is still
+/// `intent`: the update is guarded by `state = 'intent'`, so it can never
+/// apply twice. If the first attempt did land (the row already holds exactly
+/// this state and result), that counts as recorded; anything else is an
+/// error the caller must surface (never claim a recorded outcome). Errors
+/// are logged here at `error` level.
+pub(crate) fn finish_journal(db: &Database, run_id: &str, step: i64, state: &str, result_json: &str) -> std::result::Result<(), String> {
+    let first = match journal_finish_attempt(db, run_id, step, state, result_json) {
+        Ok(()) => return Ok(()),
+        Err(e) => e.to_string(),
+    };
+    let outcome = match db.journal_get(run_id, step) {
+        Ok(Some(row)) if row.state == "intent" => journal_finish_attempt(db, run_id, step, state, result_json)
+            .map_err(|e| format!("{}; retry also failed: {}", first, e)),
+        Ok(Some(row)) if row.state == state && row.result_json.as_deref() == Some(result_json) => Ok(()),
+        Ok(Some(row)) => Err(format!("{} (the row is already '{}')", first, row.state)),
+        Ok(None) => Err(format!("{} (the row is missing)", first)),
+        Err(e) => Err(format!("{}; could not read the row back: {}", first, e)),
+    };
+    if let Err(e) = &outcome {
+        tracing::error!(error = %e, run_id = %run_id, step, "GateLog could not record a step outcome");
+    }
+    outcome.map_err(|e| redact_persisted(&e))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: make the next N GateLog finish attempts on this thread fail
+    /// before touching the database (a transient error).
+    pub(crate) static FAIL_NEXT_JOURNAL_FINISH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn journal_finish_attempt(db: &Database, run_id: &str, step: i64, state: &str, result_json: &str) -> Result<()> {
+    #[cfg(test)]
+    {
+        let fail = FAIL_NEXT_JOURNAL_FINISH.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_sub(1));
+            n > 0
+        });
+        if fail {
+            anyhow::bail!("forced transient test failure");
+        }
+    }
+    db.journal_finish(run_id, step, state, result_json)
 }
 
 fn is_dangerous_or_network_command(cmd: &str) -> bool {
@@ -494,10 +847,15 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
     if trimmed.is_empty() {
         return Err("Empty path".into());
     }
-    if trimmed.starts_with('~') || trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+    // Checked before any filesystem call: on Windows, canonicalizing a UNC
+    // path contacts the host over SMB (and can leak NTLM credentials).
+    if trimmed.starts_with('~') || is_unc_like(trimmed) {
         return Err(format!("Path '{}' escapes workspace boundary.", trimmed));
     }
 
+    // The workspace itself must not have been replaced by a link (see
+    // `pin_dir`); file tools would otherwise read and write its target.
+    pin_dir(workspace_dir).map_err(|e| format!("Workspace {}", e))?;
     let ws_canon = std::fs::canonicalize(workspace_dir)
         .map_err(|e| format!("Failed to canonicalize workspace: {}", e))?;
 
@@ -562,6 +920,19 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
     Ok(resolved)
 }
 
+/// True for paths Windows may resolve on another host or as a raw NT path:
+/// any two leading separators in any mix (`\\h\s`, `//h/s`, `/\h\s`,
+/// `\/h\s`, which also covers `\\?\` and `\\.\`), and the NT object prefix
+/// `\??\` (either slash). Pure string check, no filesystem access.
+fn is_unc_like(p: &str) -> bool {
+    let b = p.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+        return true;
+    }
+    b.len() >= 4 && sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3])
+}
+
 fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
@@ -572,19 +943,48 @@ fn strip_verbatim_prefix(p: &Path) -> PathBuf {
 }
 
 /// Inspect command arguments for any path-like token that escapes `workspace_dir`.
-fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::result::Result<(), String> {
+pub(crate) fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str]) -> std::result::Result<(), String> {
+    let looks_like_path = |a: &str| {
+        a.contains('/') || a.contains('\\') || a.contains("..") || a.starts_with('~') || (a.len() >= 2 && a.as_bytes()[1] == b':')
+    };
     for arg in parts.iter().skip(1) {
         let a = arg.trim_matches('"').trim_matches('\'');
-        if a.is_empty() || a.starts_with('-') {
+        if a.is_empty() {
             continue;
         }
-        let looks_like_path = a.contains('/')
-            || a.contains('\\')
-            || a.contains("..")
-            || a.starts_with('~')
-            || (a.len() >= 2 && a.as_bytes()[1] == b':');
-        if looks_like_path {
-            resolve_confined_path(workspace_dir, a)?;
+        // Options can carry a path too: `--files0-from=../x`, `-f../x`,
+        // `-I/etc`. Check the value part the same way as a bare argument.
+        // `key=value` arguments (`if=../x`, `--opt=../x`) are checked by
+        // their value as well, since `if=..` alone is an ordinary file name.
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(opt) = a.strip_prefix('-') {
+            if let Some((_, value)) = a.split_once('=') {
+                candidates.push(value);
+            }
+            if !opt.starts_with('-') {
+                // Short option with an attached value, possibly after a
+                // cluster of flags: `-f<value>`, `-uf<value>`. The flag
+                // grammar is unknown, so every split after a run of option
+                // letters is checked (fails closed on e.g. `-fdir/x`, which
+                // must then be written `-f ./dir/x` or `-f./dir/x`).
+                for (i, _) in opt.char_indices().skip(1) {
+                    if !opt[..i].bytes().all(|c| c.is_ascii_alphanumeric()) {
+                        break;
+                    }
+                    candidates.push(&opt[i..]);
+                }
+            }
+        } else {
+            candidates.push(a);
+            if let Some((_, value)) = a.split_once('=') {
+                candidates.push(value);
+            }
+        }
+        for c in candidates {
+            let c = c.trim_matches('"').trim_matches('\'');
+            if !c.is_empty() && looks_like_path(c) {
+                resolve_confined_path(workspace_dir, c)?;
+            }
         }
     }
     Ok(())
@@ -600,6 +1000,7 @@ mod win_job {
     type Handle = *mut c_void;
     type Bool = i32;
 
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: u32 = 1;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
@@ -653,6 +1054,14 @@ mod win_job {
         ) -> Bool;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: Bool, dw_process_id: u32) -> Handle;
         fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
+        fn TerminateJobObject(h_job: Handle, exit_code: u32) -> Bool;
+        fn QueryInformationJobObject(
+            h_job: Handle,
+            job_object_info_class: u32,
+            lp_job_object_info: *mut c_void,
+            cb_job_object_info_length: u32,
+            lp_return_length: *mut u32,
+        ) -> Bool;
         fn CloseHandle(h_object: Handle) -> Bool;
     }
 
@@ -699,6 +1108,30 @@ mod win_job {
                 ok
             }
         }
+
+        /// Kill every process in the job (the command and anything it
+        /// started). True if Windows accepted the request.
+        pub fn terminate(&self) -> bool {
+            unsafe { TerminateJobObject(self.handle, 1) != 0 }
+        }
+
+        /// How many processes the job has, by its own accounting. None when
+        /// Windows does not say.
+        pub fn active_processes(&self) -> Option<u32> {
+            // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: four 64-bit times, then
+            // page faults, total, active and terminated process counts.
+            let mut info = [0u64; 6];
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                    info.as_mut_ptr() as *mut c_void,
+                    std::mem::size_of_val(&info) as u32,
+                    ptr::null_mut(),
+                )
+            };
+            (ok != 0).then(|| info[5] as u32)
+        }
     }
 
     impl Drop for JobGuard {
@@ -719,6 +1152,435 @@ pub(crate) struct LaunchOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    /// Stopped through `RunOptions::cancel`, or because the caller dropped
+    /// the run before it finished.
+    pub cancelled: bool,
+    /// Lines TOOL itself added after looking through the project. They are
+    /// also at the start of `stderr`; a command cannot put anything here.
+    pub tool_lines: Vec<String>,
+}
+
+/// What a tool result says of a command that was stopped at its time limit.
+fn timed_out_text(out: &LaunchOutput) -> String {
+    let mut lines = out.tool_lines.clone();
+    lines.push("Command timed out after 10s".into());
+    lines.join("\n")
+}
+
+/// Output kept per stream when the caller does not choose a limit.
+pub(crate) const DEFAULT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// Bytes kept before the cut, so that a value that lies across it is seen
+/// whole.
+const CUT_MARGIN: usize = 16 * 1024;
+
+/// Writes `data` from `cut` on into `out` with its hidden values marked, or
+/// nothing at all when there is none to mark. The values are looked for in the
+/// whole of `data`, so that one is known by what stands before the cut too.
+fn mark_from(data: &[u8], cut: usize, out: &mut Vec<u8>) -> bool {
+    let text = String::from_utf8_lossy(data);
+    let at = String::from_utf8_lossy(&data[..cut]).len();
+    let mut kept = at;
+    for (start, end) in crate::egress::hidden_ranges(&text) {
+        if end <= at {
+            continue;
+        }
+        if start > kept {
+            out.extend_from_slice(text[kept..start].as_bytes());
+        }
+        out.extend_from_slice(b"[REDACTED_SECRET]");
+        kept = end;
+    }
+    // Every range that was marked ends after `at`.
+    if kept == at {
+        return false;
+    }
+    out.extend_from_slice(text[kept..].as_bytes());
+    true
+}
+/// Keeps the last `cap` bytes of a stream and counts what was dropped, so a
+/// chatty command can neither fill the gateway's memory nor block on a full
+/// pipe (the reader keeps draining and simply forgets old bytes).
+#[derive(Debug)]
+pub(crate) struct CappedBuf {
+    data: std::collections::VecDeque<u8>,
+    cap: usize,
+    dropped: u64,
+}
+
+impl CappedBuf {
+    pub fn new(cap: usize) -> Self {
+        Self { data: std::collections::VecDeque::new(), cap, dropped: 0 }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        let keep = self.cap.saturating_add(CUT_MARGIN);
+        if bytes.len() >= keep {
+            self.dropped += (self.data.len() + bytes.len() - keep) as u64;
+            self.data.clear();
+            self.data.extend(&bytes[bytes.len() - keep..]);
+            return;
+        }
+        let over = (self.data.len() + bytes.len()).saturating_sub(keep);
+        if over > 0 {
+            self.data.drain(..over);
+            self.dropped += over as u64;
+        }
+        self.data.extend(bytes);
+    }
+
+    /// The first byte from `at` on that does not continue a character.
+    fn border(&self, mut at: usize) -> usize {
+        while self.data.get(at).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            at += 1;
+        }
+        at
+    }
+
+    /// The last `cap` bytes, after a one-line note when earlier output was
+    /// dropped. A cut does not go through a character, and what is left of a
+    /// value that it goes through is marked.
+    pub fn contents(&self) -> Vec<u8> {
+        let mut start = self.data.len().saturating_sub(self.cap);
+        if start > 0 {
+            start = self.border(start);
+        }
+        let dropped = self.dropped + start as u64;
+        let mut out = Vec::with_capacity(self.data.len() - start + 64);
+        if dropped > 0 {
+            out.extend_from_slice(format!("[{dropped} earlier bytes not kept]\n").as_bytes());
+        }
+        if start > 0 {
+            let data: Vec<u8> = self.data.iter().copied().collect();
+            if mark_from(&data, start, &mut out) {
+                return out;
+            }
+        }
+        out.extend(self.data.range(start..));
+        out
+    }
+}
+
+fn lock_buf(b: &Mutex<CappedBuf>) -> std::sync::MutexGuard<'_, CappedBuf> {
+    b.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Both output streams of one run, readable while it is still running.
+#[derive(Debug, Clone)]
+pub(crate) struct OutputTail {
+    pub stdout: Arc<Mutex<CappedBuf>>,
+    pub stderr: Arc<Mutex<CappedBuf>>,
+}
+
+impl OutputTail {
+    pub fn new(cap: usize) -> Self {
+        Self { stdout: Arc::new(Mutex::new(CappedBuf::new(cap))), stderr: Arc::new(Mutex::new(CappedBuf::new(cap))) }
+    }
+    pub fn stdout_bytes(&self) -> Vec<u8> {
+        lock_buf(&self.stdout).contents()
+    }
+    pub fn stderr_bytes(&self) -> Vec<u8> {
+        lock_buf(&self.stderr).contents()
+    }
+}
+
+/// Blocking reader loop used by the Windows launcher threads.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn drain_into<R: std::io::Read>(mut r: R, buf: &Mutex<CappedBuf>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => lock_buf(buf).push(&chunk[..n]),
+        }
+    }
+}
+
+/// How to run one sandboxed command. `RunOptions::new(timeout)` gives the
+/// behaviour of the plain `run_isolated` call.
+#[derive(Debug, Clone)]
+pub(crate) struct RunOptions {
+    /// Extra environment variables (checked by `validate_run_env`). The
+    /// command never inherits the gateway's environment.
+    pub env: Vec<(String, String)>,
+    /// A gateway-owned home folder (`agent_home_dir`), never the user's
+    /// profile. `None`: HOME is the workspace, as before.
+    pub home: Option<PathBuf>,
+    pub timeout: Duration,
+    /// Set to stop the command (and everything it started).
+    pub cancel: Arc<AtomicBool>,
+    /// Refuse to run on the policy-only fallback (no OS sandbox).
+    pub require_confinement: bool,
+    /// Bytes kept per stream (the last ones).
+    pub max_output: usize,
+    /// Where output goes while the command runs; created per run if `None`.
+    pub tail: Option<OutputTail>,
+}
+
+impl RunOptions {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            env: Vec::new(),
+            home: None,
+            timeout,
+            cancel: Arc::new(AtomicBool::new(false)),
+            require_confinement: false,
+            max_output: DEFAULT_MAX_OUTPUT,
+            tail: None,
+        }
+    }
+
+    fn tail_or_new(&self) -> OutputTail {
+        self.tail.clone().unwrap_or_else(|| OutputTail::new(self.max_output))
+    }
+}
+
+/// Variables the sandbox sets itself (or that keep the run offline), plus
+/// loader-injection prefixes. A caller can never override them.
+const RESERVED_ENV: &[&str] = &[
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR",
+    "LOCALAPPDATA", "APPDATA", "HF_HUB_OFFLINE", "DO_NOT_TRACK",
+];
+const RESERVED_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_"];
+pub const MAX_RUN_ENV: usize = 64;
+
+/// Check caller-supplied environment variables. Names are letters, digits
+/// and '_' (so never '=' or NUL), not secret-looking, not reserved, not
+/// repeated; values have no NUL.
+pub(crate) fn validate_run_env(env: &[(String, String)]) -> std::result::Result<(), String> {
+    if env.len() > MAX_RUN_ENV {
+        return Err(format!("At most {} environment variables can be set.", MAX_RUN_ENV));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (k, v) in env {
+        let name_ok = !k.is_empty()
+            && k.len() <= 128
+            && !k.as_bytes()[0].is_ascii_digit()
+            && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        if !name_ok {
+            return Err(format!(
+                "Environment name '{}' is not allowed: use letters, digits and '_' only.",
+                k.escape_default()
+            ));
+        }
+        if v.contains('\0') || v.len() > 8192 {
+            return Err(format!("The value of {} has a NUL character or is longer than 8192 bytes.", k));
+        }
+        let up = k.to_ascii_uppercase();
+        if is_secret_env_name(&up) {
+            return Err(format!("{} looks like a secret. Sandboxed commands never get secrets.", k));
+        }
+        if RESERVED_ENV.contains(&up.as_str()) || RESERVED_ENV_PREFIXES.iter().any(|p| up.starts_with(p)) {
+            return Err(format!("{} is set by the sandbox and cannot be changed.", k));
+        }
+        if !seen.insert(up) {
+            return Err(format!("{} is given more than once.", k));
+        }
+    }
+    Ok(())
+}
+
+/// Folder name under the data dir that holds per-session agent homes.
+pub const AGENT_HOMES_DIR: &str = "agent-homes";
+
+static AGENT_HOME_ROOTS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Create `<data_dir>/agent-homes` and accept folders directly inside it as
+/// `RunOptions::home`. Returns the canonical root.
+pub fn register_agent_homes_root(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let root = data_dir.join(AGENT_HOMES_DIR);
+    std::fs::create_dir_all(&root)?;
+    let canon = strip_verbatim_prefix(&std::fs::canonicalize(&root)?);
+    if let Ok(mut v) = AGENT_HOME_ROOTS.write() {
+        if !v.iter().any(|r| same_path(r, &canon)) {
+            v.push(canon.clone());
+        }
+    }
+    Ok(canon)
+}
+
+/// The gateway-owned home folder of one chat session,
+/// `<data_dir>/agent-homes/<hash of the session id>`, created if needed.
+pub fn agent_home_dir(data_dir: &Path, session_id: &str) -> std::io::Result<PathBuf> {
+    let root = register_agent_homes_root(data_dir)?;
+    let leaf = root.join(&sha256_hex(&[session_id.as_bytes()])[..32]);
+    std::fs::create_dir_all(&leaf)?;
+    Ok(leaf)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(target_os = "windows") {
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    } else {
+        a == b
+    }
+}
+
+/// A `RunOptions::home` must be a real folder (not a link or junction)
+/// directly inside a registered agent-homes root. Returns its canonical path.
+pub(crate) fn validate_home(home: &Path) -> std::result::Result<PathBuf, String> {
+    let bad = |why: &str| Err(format!("Home folder {} refused: {}", home.display(), why));
+    let meta = match std::fs::symlink_metadata(home) {
+        Ok(m) => m,
+        Err(e) => return bad(&e.to_string()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return bad("it is not a plain folder");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return bad("it is a junction or other reparse point");
+        }
+    }
+    let canon = match std::fs::canonicalize(home) {
+        Ok(c) => strip_verbatim_prefix(&c),
+        Err(e) => return bad(&e.to_string()),
+    };
+    let roots = AGENT_HOME_ROOTS.read().map(|v| v.clone()).unwrap_or_default();
+    match canon.parent() {
+        Some(p) if roots.iter().any(|r| same_path(r, p)) => {}
+        _ => return bad("only gateway-owned folders under the data dir's agent-homes can be a home"),
+    }
+    pin_dir(home).map_err(|e| format!("Home folder {} refused: {}", home.display(), e))
+}
+
+/// Device and file number of a folder (Windows: volume serial and file
+/// index), read without following a link at `path` itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirId {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn dir_id(path: &Path) -> std::result::Result<DirId, String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if m.file_type().is_symlink() {
+        return Err("it is a link (symlink)".into());
+    }
+    if !m.is_dir() {
+        return Err("it is not a folder".into());
+    }
+    Ok(DirId { dev: m.dev(), ino: m.ino() })
+}
+
+/// Opens the folder itself (FILE_FLAG_OPEN_REPARSE_POINT: a junction or
+/// other reparse point is opened, not followed) and reads its attributes and
+/// file id from that one handle.
+#[cfg(windows)]
+fn dir_id(path: &Path) -> std::result::Result<DirId, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation: [u32; 2],
+        last_access: [u32; 2],
+        last_write: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(h: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+    }
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("it is a junction, symlink or other reparse point".into());
+    }
+    if info.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err("it is not a folder".into());
+    }
+    Ok(DirId { dev: info.volume_serial as u64, ino: ((info.index_high as u64) << 32) | info.index_low as u64 })
+}
+
+/// Folders commands have run in (workspaces, agent forks, agent homes):
+/// path as given -> (canonical path, identity) at first use.
+static PINNED_DIRS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, (PathBuf, DirId)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Check a folder a command is about to run in (or a file tool is about to
+/// use) before anything canonicalizes it, and return its canonical path.
+///
+/// A sandboxed command may write inside its workspace (or home). On macOS
+/// the Seatbelt write rule `(subpath ws)` also matched the workspace folder
+/// itself, so a command could remove it and put a link in its place; the
+/// next run canonicalized the link and opened its target. Refused here:
+/// - the folder is a symlink, junction or other reparse point;
+/// - its canonical path or its identity (device + file number) differs from
+///   the first time this gateway process used it.
+///
+/// The identity is kept in memory: a folder deleted and made again is
+/// refused until the gateway restarts (fail closed).
+pub(crate) fn pin_dir(path: &Path) -> std::result::Result<PathBuf, String> {
+    let given = std::path::absolute(path).map_err(|e| format!("{} is not usable: {}", path.display(), e))?;
+    let refuse = |why: String| Err(format!("{} refused: {}. Nothing was run.", given.display(), why));
+    let id = match dir_id(&given) {
+        Ok(id) => id,
+        Err(e) => return refuse(e),
+    };
+    let canon = match std::fs::canonicalize(&given) {
+        Ok(c) => strip_verbatim_prefix(&c),
+        Err(e) => return refuse(e.to_string()),
+    };
+    // The folder canonicalize resolved must be the one checked above (no
+    // swap between the two calls).
+    match dir_id(&canon) {
+        Ok(again) if again == id => {}
+        _ => return refuse("it changed while it was being checked".into()),
+    }
+    let mut pins = PINNED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    match pins.get(&given) {
+        Some((c, i)) if same_path(c, &canon) && *i == id => Ok(canon),
+        Some((c, _)) if !same_path(c, &canon) => refuse(format!(
+            "it now resolves to {} instead of {} (it was replaced by a link)",
+            canon.display(),
+            c.display()
+        )),
+        Some(_) => refuse(
+            "it is not the same folder as when this gateway first used it (it was removed and made again, or replaced). Restart the gateway to accept the new folder".into(),
+        ),
+        None => {
+            pins.insert(given.clone(), (canon.clone(), id));
+            Ok(canon)
+        }
+    }
+}
+
+/// Sets the cancel flag if a run is dropped before it returns. Dropping
+/// the future (an aborted task) does not stop a `spawn_blocking` thread or
+/// a child process by itself; the flag does.
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Launch `parts` under the OS isolation of `tier`.
@@ -736,41 +1598,279 @@ pub(crate) async fn run_isolated(
     parts: &[&str],
     timeout: Duration,
 ) -> std::result::Result<LaunchOutput, String> {
+    run_isolated_opts(tier, sandbox_mode, workspace_dir, parts, &RunOptions::new(timeout)).await
+}
+
+/// `run_isolated` with environment, home, cancellation, output limits and
+/// a live output view. `Err` means nothing was run.
+pub(crate) async fn run_isolated_opts(
+    tier: &SandboxTier,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    opts: &RunOptions,
+) -> std::result::Result<LaunchOutput, String> {
     if parts.is_empty() {
         return Err("Empty command".into());
     }
+    if opts.require_confinement && *tier == SandboxTier::PolicyOnlyFallback {
+        return Err("Not run: this computer has no OS sandbox for commands, and this command is never run without one.".into());
+    }
+    validate_run_env(&opts.env).map_err(|e| format!("Not run: {}", e))?;
+    // The workspace (or agent fork) must still be the folder it was: not a
+    // link put in its place by an earlier command.
+    pin_dir(workspace_dir).map_err(|e| format!("Not run: workspace {}", e))?;
+    let home = match &opts.home {
+        Some(h) => Some(validate_home(h).map_err(|e| format!("Not run: {}", e))?),
+        None => None,
+    };
+    let mut guard = CancelOnDrop { flag: opts.cancel.clone(), armed: true };
+    let res = git_look::watch(tier, sandbox_mode, workspace_dir, opts.tail.as_ref(), run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home)).await;
+    guard.armed = false;
+    res
+}
+
+async fn run_isolated_inner(
+    tier: &SandboxTier,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    opts: &RunOptions,
+    home: Option<PathBuf>,
+) -> std::result::Result<LaunchOutput, String> {
+    // Before anything is mounted or granted.
+    let given = PROTECTED_GIVEN.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+    check_data_folder_links(sandbox_mode, workspace_dir, &given)?;
+    // In every mode, and before the profile is written.
+    if *tier == SandboxTier::MacosSeatbelt {
+        let protected = PROTECTED_DIRS.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+        check_workspace_holds_no_data_folder(workspace_dir, &protected)?;
+    }
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
+        // git is not started when Windows denies it a device it needs.
+        if let Some(early) = device_probe::before_run(parts[0], &opts.cancel).await {
+            return early;
+        }
         let name = win_appcontainer::new_run_name();
         let journal = appcontainer_journal_dir();
         let mode = sandbox_mode.clone();
         let ws = workspace_dir.to_path_buf();
         let owned: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+        let mut o = opts.clone();
+        o.home = home;
         return tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            launch_in_appcontainer(&journal, &name, &mode, &ws, &refs, timeout)
+            launch_in_appcontainer_opts(&journal, &name, &mode, &ws, &refs, &o)
         })
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
     }
-    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts) else {
+    #[cfg(target_os = "linux")]
+    if *tier == SandboxTier::LinuxBubblewrap {
+        #[cfg(test)]
+        let probe = STAND_IN.with(|s| s.get()).is_none();
+        #[cfg(not(test))]
+        let probe = true;
+        if let Some(Err(why)) = probe.then(bwrap_probe) {
+            return Err(format!("Not run: {}", bwrap_unusable_message(why)));
+        }
+    }
+    // Git folders and hooks stay read-only for a confined command that may
+    // write in the workspace.
+    let mut env = opts.env.clone();
+    // In every mode: what the workspace holds of TOOL's own is empty.
+    let hidden = if *tier == SandboxTier::LinuxBubblewrap {
+        let protected = PROTECTED_DIRS.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
+        hidden_in_workspace(workspace_dir, &protected)?
+    } else {
+        Vec::new()
+    };
+    let mut git = GitKept::default();
+    if matches!(tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt) {
+        for (name, value) in git_map::HOOK_INSTALLER_ENV {
+            if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                env.push((name.into(), value.into()));
+            }
+        }
+        if *sandbox_mode != SandboxMode::ReadOnly {
+            let (tier, ws, home) = (tier.clone(), workspace_dir.to_path_buf(), home.clone());
+            let runs = git_runs_root();
+            #[cfg(target_os = "linux")]
+            let follows = runs.is_some() && (stand_in_launcher() || launcher_reports());
+            #[cfg(not(target_os = "linux"))]
+            let follows = true;
+            git = tokio::task::spawn_blocking(move || keep_git_settings(&tier, &ws, home.as_deref(), runs.as_deref(), follows))
+                .await
+                .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let report = follow_run(&mut git)?;
+    let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git, &hidden)? else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
+    #[cfg(test)]
+    if let Some(stand_in) = STAND_IN.with(|s| s.get()) {
+        if let Some(run) = git.private.as_mut() {
+            run.no_launcher();
+        }
+        cmd = stand_in(workspace_dir, git.private.as_ref().map(|run| run.private_git_folder()));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    // Own process group, so a stop or timeout can end everything the
+    // command started (not only the direct child).
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.kill_on_drop(true);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch binary '{}': {}", parts[0], e))?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => Ok(LaunchOutput {
-            exit_code: out.status.code(),
-            stdout: out.stdout,
-            stderr: out.stderr,
-            timed_out: false,
-        }),
-        Ok(Err(e)) => Err(format!("Subprocess failed: {}", e)),
-        Err(_) => Ok(LaunchOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: true }),
+    // The command gets the three standard descriptors; the launcher also gets
+    // those it reports on.
+    #[cfg(target_os = "linux")]
+    let kept: Vec<i32> = report.iter().flat_map(|report| report.inherited()).collect();
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let kept: Vec<i32> = Vec::new();
+    #[cfg(unix)]
+    descriptors::only_standard(cmd.as_std_mut(), &kept);
+    #[cfg(target_os = "linux")]
+    let spawned = match *tier == SandboxTier::LinuxBubblewrap {
+        true => spawn_lasting(cmd).await,
+        false => cmd.spawn(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let spawned = cmd.spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(run) = git.private.take() {
+                run.discard();
+            }
+            #[cfg(unix)]
+            if let Some(why) = descriptors::not_started(&e) {
+                return Err(why.into());
+            }
+            return Err(format!("Failed to launch binary '{}': {}", parts[0], e));
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(report) = report {
+        let (run, launcher) = (git.private.take(), child.id());
+        let followed = tokio::task::spawn_blocking(move || {
+            run.map(|mut run| {
+                run.follow(report, launcher);
+                run
+            })
+        });
+        git.private = followed.await.unwrap_or(None);
+    }
+    // Taken now: `id()` is None once the child has been waited for.
+    #[cfg(unix)]
+    let pid = child.id();
+    #[cfg(unix)]
+    let _group = unix_group::KillGroupOnDrop(pid);
+    let tail = opts.tail_or_new();
+    let out_task = child.stdout.take().map(|s| tokio::spawn(drain_async(s, tail.stdout.clone())));
+    let err_task = child.stderr.take().map(|s| tokio::spawn(drain_async(s, tail.stderr.clone())));
+    let deadline = tokio::time::Instant::now() + opts.timeout;
+    let (mut timed_out, mut cancelled) = (false, false);
+    let status = loop {
+        tokio::select! {
+            r = child.wait() => break r.ok(),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if opts.cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                } else if tokio::time::Instant::now() >= deadline {
+                    timed_out = true;
+                } else {
+                    continue;
+                }
+                #[cfg(unix)]
+                unix_group::kill_group(pid);
+                let _ = child.start_kill();
+                break tokio::time::timeout(Duration::from_secs(5), child.wait()).await.ok().and_then(|r| r.ok());
+            }
+        }
+    };
+    // Like the Windows job object: whatever the command left running in its
+    // group is ended, so the pipes close and nothing outlives the run.
+    #[cfg(unix)]
+    unix_group::kill_group(pid);
+    for t in [out_task, err_task].into_iter().flatten() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+    }
+    let ended_early = timed_out || cancelled;
+    let (stdout, mut stderr) = (tail.stdout_bytes(), tail.stderr_bytes());
+    if let Some(map) = git.map.as_ref() {
+        let macos = *tier == SandboxTier::MacosSeatbelt;
+        let private = git.private.is_some();
+        let refused = map.note_for_output(&stdout, &stderr).map(|n| if private { git_rules::PRIVATE_RUN_NOTE } else { n });
+        let mut notes: Vec<String> = [refused, git_rules::note_for_output(map, macos, &stdout, &stderr)]
+            .into_iter()
+            .flatten()
+            .map(String::from)
+            .collect();
+        // Every process of the run has ended by now.
+        if let Some(run) = git.private.take() {
+            let code = status.and_then(|s| s.code());
+            let line = tokio::task::spawn_blocking(move || run.end(timed_out, cancelled, code)).await;
+            let line = line.unwrap_or_else(|_| Some("Git: the take-over did not finish; the private git folder is kept.".into()));
+            if let Some(line) = line {
+                notes.insert(0, line);
+            }
+        } else if let Some(why) = &git.no_private {
+            notes.insert(0, git_rules::no_private_line(why));
+        }
+        let notes: String = notes.iter().map(|n| format!("{n}\n")).collect();
+        stderr.splice(0..0, notes.into_bytes());
+    }
+    Ok(LaunchOutput {
+        exit_code: if ended_early { None } else { status.and_then(|s| s.code()) },
+        stdout,
+        stderr,
+        timed_out,
+        cancelled,
+        tool_lines: Vec::new(),
+    })
+}
+
+async fn drain_async<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: Arc<Mutex<CappedBuf>>) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => lock_buf(&buf).push(&chunk[..n]),
+        }
     }
 }
+
+/// Process-group kill for the Command-based tiers (bwrap, Seatbelt,
+/// fallback). Tree kill on cancel, timeout, dropped run and after exit is
+/// tested in CI on Linux (bwrap) and macOS (Seatbelt): `run_opts::unix`
+/// tests, checked with pgrep. Limit: a process that calls
+/// setsid()/setpgid() leaves the group and is not reached by `killpg`. Under
+/// bwrap (`--unshare-pid --die-with-parent`) the kernel still ends it with
+/// the sandbox's PID namespace; under Seatbelt or the fallback it can escape.
+#[cfg(unix)]
+mod unix_group {
+    pub fn kill_group(pid: Option<u32>) {
+        if let Some(pid) = pid {
+            if pid > 1 {
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    pub struct KillGroupOnDrop(pub Option<u32>);
+
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            kill_group(self.0);
+        }
+    }
+}
+
 
 #[cfg(target_os = "windows")]
 static APPCONTAINER_JOURNAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -785,11 +1885,270 @@ fn appcontainer_journal_dir() -> PathBuf {
         .clone()
 }
 
+static PROTECTED_DIRS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+/// The same folders by the paths they were given as, made absolute: the
+/// gateway goes on using those.
+static PROTECTED_GIVEN: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Add a directory whose contents sandboxed commands must never read or
+/// write (the gateway data dir). Under bubblewrap it is not mounted, and is
+/// empty when the workspace holds it (`hidden_in_workspace`); Windows and
+/// macOS do not start a command in a workspace that holds it, and the macOS
+/// Seatbelt profile denies it explicitly. The workspace itself stays allowed
+/// when it lives inside a protected directory.
+pub fn register_protected_dir(dir: &Path) {
+    let given = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Ok(mut v) = PROTECTED_GIVEN.write() {
+        if !v.contains(&given) {
+            v.push(given);
+        }
+    }
+    let d = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Ok(mut v) = PROTECTED_DIRS.write() {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+}
+
+/// The most links followed on the way to one of TOOL's folders.
+const MAX_LINKS: usize = 40;
+
+/// A command that may write is not started when a link on the way to one of
+/// the `given` paths lies in the workspace: what it leads to could be changed
+/// with the workspace. The way is followed one link at a time, so a link that
+/// another link leads to counts as well.
+fn check_data_folder_links(mode: &SandboxMode, workspace: &Path, given: &[PathBuf]) -> std::result::Result<(), String> {
+    if *mode == SandboxMode::ReadOnly {
+        return Ok(());
+    }
+    let unknown = |p: &Path, e: String| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    // Folders are told apart by identity, whatever letters name them.
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e.to_string()))?;
+    let ws = dir_id(&ws).map_err(|e| unknown(workspace, e))?;
+    for path in given {
+        let mut todo = path.clone();
+        let mut followed = 0;
+        loop {
+            let parts: Vec<std::path::Component> = todo.components().collect();
+            // Holds no link: each one is replaced by where it leads.
+            let mut done = PathBuf::new();
+            let mut next = None;
+            for (i, part) in parts.iter().enumerate() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        done.pop();
+                    }
+                    std::path::Component::Normal(name) => {
+                        let here = done.join(name);
+                        let meta = match std::fs::symlink_metadata(&here) {
+                            Ok(m) => m,
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                                done = here;
+                                continue;
+                            }
+                            Err(e) => return Err(unknown(&here, e.to_string())),
+                        };
+                        // Symbolic links, and on Windows junctions too.
+                        if !meta.file_type().is_symlink() {
+                            done = here;
+                            continue;
+                        }
+                        if done.ancestors().any(|a| dir_id(a).is_ok_and(|id| id == ws)) {
+                            return Err(format!(
+                                "Not run: {} is a link on the way to TOOL's data folder and lies in the project. Open another folder.",
+                                here.display()
+                            ));
+                        }
+                        let mut to = done.join(std::fs::read_link(&here).map_err(|e| unknown(&here, e.to_string()))?);
+                        to.extend(&parts[i + 1..]);
+                        next = Some(to);
+                        break;
+                    }
+                    other => done.push(other.as_os_str()),
+                }
+            }
+            let Some(to) = next else { break };
+            followed += 1;
+            if followed > MAX_LINKS {
+                return Err(unknown(path, "it has too many links".into()));
+            }
+            todo = to;
+        }
+    }
+    Ok(())
+}
+
+/// The macOS profile lets a command read all of the workspace, and write it in
+/// the modes that write: a workspace that holds one of the `protected` folders,
+/// or is one, starts no command.
+fn check_workspace_holds_no_data_folder(workspace: &Path, protected: &[PathBuf]) -> std::result::Result<(), String> {
+    let unknown = |p: &Path, e: String| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    // Folders are told apart by identity, whatever path or letters name them.
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e.to_string()))?;
+    let ws = dir_id(&ws).map_err(|e| unknown(workspace, e))?;
+    for dir in protected {
+        // Parts that are not there are kept as written.
+        let real = resolved(dir).map_err(|e| unknown(dir, e.to_string()))?;
+        if real.ancestors().any(|a| dir_id(a).is_ok_and(|id| id == ws)) {
+            return Err(format!("Not run: Open a folder that does not hold TOOL's data folder {}.", real.display()));
+        }
+    }
+    Ok(())
+}
+
+/// The system folders a bubblewrap run mounts.
+const BWRAP_SYSTEM: [&str; 13] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime",
+    "/etc/ssl/certs",
+];
+
+/// Where `path` leads, also when its last parts are not there. An error when
+/// that cannot be decided.
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(strip_verbatim_prefix(&real)),
+        // A link that leads nowhere is there, but does not say where to.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(resolved(parent)?.join(name)),
+                _ => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The folders of `protected` that the workspace holds, as paths below
+/// `workspace`: bubblewrap shows each of them empty. `Err` means the command is
+/// not to be started.
+fn hidden_in_workspace(workspace: &Path, protected: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
+    let unknown = |p: &Path, e: std::io::Error| format!("Not run: {} could not be resolved: {}", p.display(), e);
+    let ws = resolved(workspace).map_err(|e| unknown(workspace, e))?;
+    let mut inside = std::collections::BTreeSet::new();
+    for dir in protected {
+        let real = resolved(dir).map_err(|e| unknown(dir, e))?;
+        let system = BWRAP_SYSTEM.iter().filter_map(|s| std::fs::canonicalize(s).ok());
+        let mounted = system.into_iter().any(|s| real.starts_with(&s) || s.starts_with(&real));
+        if real == ws {
+            return Err(format!("Not run: Open a folder that does not hold TOOL's data folder {}.", real.display()));
+        }
+        if mounted {
+            return Err(format!(
+                "Not run: TOOL's data folder {} lies in a system folder that sandboxed commands can read: move it.",
+                real.display()
+            ));
+        }
+        if ws.starts_with(&real) {
+            continue;
+        }
+        if let Ok(below) = real.strip_prefix(&ws) {
+            if !real.is_dir() {
+                return Err(format!("Not run: TOOL's data folder {} is not a folder that is there.", real.display()));
+            }
+            inside.insert(below.to_path_buf());
+        }
+    }
+    let mut outer: Vec<PathBuf> = Vec::new();
+    // Sorted, a folder comes before what is inside it.
+    for below in inside {
+        if !outer.iter().any(|o| below.starts_with(o)) {
+            outer.push(below);
+        }
+    }
+    Ok(outer.iter().map(|below| workspace.join(below)).collect())
+}
+
+/// For a run that may write: each folder between the workspace and a hidden
+/// one is its own mount, so it keeps its name. These binds allow writing and
+/// so come before every read-only one.
+fn pin_args(hidden: &[PathBuf], workspace: &Path) -> Vec<PathBuf> {
+    let mut args = Vec::new();
+    for dir in hidden {
+        let mut above: Vec<&Path> = dir.ancestors().skip(1).take_while(|a| *a != workspace).collect();
+        above.reverse();
+        for a in above {
+            args.extend([PathBuf::from("--bind"), a.to_path_buf(), a.to_path_buf()]);
+        }
+    }
+    args
+}
+
+/// Arguments that follow every other bind: an empty folder over each hidden
+/// one, then the run's own home again (it lies in the data folder) with what
+/// `git` keeps in it, then the empty folders turned read-only. `git` has to be
+/// binds only, three words each.
+fn cover_args(hidden: &[PathBuf], home: Option<&Path>, home_flag: &str, git: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
+    let bind = |c: &[PathBuf]| c[0].as_os_str() == "--bind" || c[0].as_os_str() == "--ro-bind";
+    if git.len() % 3 != 0 || !git.chunks(3).all(bind) {
+        return Err("Not run: the binds that keep the git folders could not be read".into());
+    }
+    let mut args = Vec::new();
+    if hidden.is_empty() {
+        return Ok(args);
+    }
+    for dir in hidden {
+        args.extend([PathBuf::from("--tmpfs"), dir.clone()]);
+    }
+    if let Some(h) = home {
+        args.extend([PathBuf::from(home_flag), h.to_path_buf(), h.to_path_buf()]);
+        args.extend(git.chunks(3).filter(|c| c[2].starts_with(h)).flatten().cloned());
+    }
+    for dir in hidden {
+        args.extend([PathBuf::from("--remount-ro"), dir.clone()]);
+    }
+    Ok(args)
+}
+
+/// Data may be written to /dev/null: that one file, and nothing else about
+/// it (it cannot be made, removed, renamed or have its mode changed).
+pub(crate) const SEATBELT_DEV_NULL: &str = "(allow file-write-data (literal \"/dev/null\"))";
+
+/// Seatbelt rules denying the protected directories (contents and writes).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn seatbelt_protected_rules() -> String {
+    let dirs = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
+    dirs.iter()
+        .map(|d| {
+            let p = d.to_string_lossy().replace(['"', '\\'], "");
+            format!("(deny file-read-data file-write* (subpath \"{}\"))", p)
+        })
+        .collect()
+}
+
+/// Seatbelt rule (placed after the folder's write allow; later rules win)
+/// that keeps a writable folder itself in place: it cannot be removed,
+/// renamed away or created again (as a link) by the sandboxed command.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn seatbelt_keep_root(dir: &str) -> String {
+    format!("(deny file-write-unlink file-write-create (literal \"{}\"))", dir)
+}
+
 /// Called once at gateway start, before any tool runs. On Windows:
 /// finishes cleanup of AppContainer runs a previous gateway process left
 /// behind (crash or kill), and removes the workspace entries and profiles
 /// of the fixed-name profiles earlier builds used. Elsewhere: nothing.
 pub fn init_sandbox_cleanup(data_dir: &Path) {
+    // The data dir holds the root auth token and the database (principal
+    // token hashes, approval codes): sandboxed commands must not read it.
+    register_protected_dir(data_dir);
+    git_look::remember_in(data_dir);
+    // Per-session homes for background commands live under the data dir,
+    // never in the user's profile.
+    if let Err(e) = register_agent_homes_root(data_dir) {
+        tracing::warn!(error = %e, "Could not create the agent-homes folder; commands that need a home will be refused");
+    }
     #[cfg(target_os = "windows")]
     {
         let journal = data_dir.join("sandbox-runs");
@@ -802,6 +2161,8 @@ pub fn init_sandbox_cleanup(data_dir: &Path) {
             tracing::info!(detail = %line, "Sandbox: removed old fixed-name profile entries");
         }
     }
+    #[cfg(target_os = "linux")]
+    drop(start_git_runs(data_dir));
     #[cfg(not(target_os = "windows"))]
     let _ = data_dir;
 }
@@ -861,6 +2222,7 @@ fn user_profile_dir() -> Option<PathBuf> {
 ///
 /// Fails closed: any setup error returns `Err` and nothing runs.
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn launch_in_appcontainer(
     journal_dir: &Path,
     profile: &str,
@@ -869,13 +2231,41 @@ pub(crate) fn launch_in_appcontainer(
     parts: &[&str],
     timeout: Duration,
 ) -> std::result::Result<LaunchOutput, String> {
+    launch_in_appcontainer_opts(journal_dir, profile, sandbox_mode, workspace_dir, parts, &RunOptions::new(timeout))
+}
+
+/// `launch_in_appcontainer` with `RunOptions`. A home folder gets the same
+/// treatment as the workspace: granted to this run's SID only, journaled,
+/// removed on every exit path and by crash recovery. Cancellation ends the
+/// whole job (the command and everything it started).
+#[cfg(target_os = "windows")]
+pub(crate) fn launch_in_appcontainer_opts(
+    journal_dir: &Path,
+    profile: &str,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    opts: &RunOptions,
+) -> std::result::Result<LaunchOutput, String> {
     use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
 
     let refuse = |why: String| Err(format!("Not run: {}", why));
-    let ws = std::fs::canonicalize(workspace_dir)
-        .map(|p| strip_verbatim_prefix(&p))
-        .map_err(|e| format!("Not run: workspace unavailable: {}", e))?;
+    // Checked before canonicalizing (also when tests call this directly): a
+    // junction put in place of the workspace would otherwise be followed and
+    // its target granted to the container.
+    let ws = pin_dir(workspace_dir).map_err(|e| format!("Not run: workspace {}", e))?;
     let write = *sandbox_mode != SandboxMode::ReadOnly;
+    // Checked here as well as in `run_isolated_opts`: tests call this directly.
+    if let Err(e) = validate_run_env(&opts.env) {
+        return refuse(e);
+    }
+    let home = match &opts.home {
+        Some(h) => match validate_home(h) {
+            Ok(c) => Some(c),
+            Err(e) => return refuse(e),
+        },
+        None => None,
+    };
 
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let system32 = PathBuf::from(&sys_root).join("System32");
@@ -900,6 +2290,9 @@ pub(crate) fn launch_in_appcontainer(
         (program, line)
     };
     let ws_s = ws.to_string_lossy().to_string();
+    // HOME/USERPROFILE/TEMP point at the gateway-owned home when there is
+    // one (never the user's profile), else at the workspace as before.
+    let home_s = home.as_ref().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|| ws_s.clone());
     let env: Vec<(String, String)> = vec![
         ("SystemRoot".into(), sys_root.clone()),
         (
@@ -908,10 +2301,10 @@ pub(crate) fn launch_in_appcontainer(
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| format!(r"{}\System32;{}", sys_root, sys_root)),
         ),
-        ("HOME".into(), ws_s.clone()),
-        ("USERPROFILE".into(), ws_s.clone()),
-        ("TEMP".into(), ws_s.clone()),
-        ("TMP".into(), ws_s),
+        ("HOME".into(), home_s.clone()),
+        ("USERPROFILE".into(), home_s.clone()),
+        ("TEMP".into(), home_s.clone()),
+        ("TMP".into(), home_s),
         ("HF_HUB_OFFLINE".into(), "1".into()),
         ("DO_NOT_TRACK".into(), "1".into()),
     ];
@@ -923,6 +2316,14 @@ pub(crate) fn launch_in_appcontainer(
     if let Ok(v) = std::env::var("LOCALAPPDATA") {
         env.push(("LOCALAPPDATA".into(), v));
     }
+    // Hook installers that honor this do nothing, unless the caller sets it.
+    for (name, value) in git_map::HOOK_INSTALLER_ENV {
+        if !opts.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            env.push((name.into(), value.into()));
+        }
+    }
+    // Caller variables (validated above: no reserved or secret names).
+    env.extend(opts.env.iter().cloned());
     let in_user_profile = user_profile_dir().map(|u| program.starts_with(&u)).unwrap_or(false);
     let user_folder_note = || {
         format!(
@@ -934,14 +2335,21 @@ pub(crate) fn launch_in_appcontainer(
     // From here on every exit path, including `?`-style early returns,
     // timeouts and panics, drops `scope`, which removes the workspace ACE and
     // deletes the profile.
-    let mut scope = match RunScope::begin(journal_dir, profile, &ws) {
+    let extra: Vec<PathBuf> = home.iter().cloned().collect();
+    // The repository's git folders stay read-only while the command runs.
+    git_hooks_hold::clean_up_left_overs(journal_dir);
+    let git_settings = git_map::scan(&ws).map_err(|e| git_map::refused(&e))?;
+    let mut scope = match RunScope::begin_with(journal_dir, profile, &ws, &extra) {
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
+    let private: Vec<PathBuf> = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
+    git_hooks_hold::hold(&mut scope, &git_settings, write, &private)?;
     if let Err(e) = scope.grant(write) {
         return refuse(e);
     }
-    let mut out = match scope.container().run(&program, &command_line, &ws, &env, timeout) {
+    let tail = opts.tail_or_new();
+    let mut out = match scope.container().run_opts(&program, &command_line, &ws, &env, opts.timeout, &opts.cancel, &tail) {
         Ok(o) => o,
         Err(e) if in_user_profile => return Err(format!("{} {}", e, user_folder_note())),
         Err(e) => return Err(e),
@@ -959,23 +2367,281 @@ pub(crate) fn launch_in_appcontainer(
     if in_user_profile && out.exit_code != Some(0) {
         out.stderr.extend_from_slice(format!("\n{}", user_folder_note()).as_bytes());
     }
+    // In front of the command's own output, so no later cut drops them, but
+    // after the note about processes that have not ended.
+    let notes: String = git_settings.note_for_output(&out.stdout, &out.stderr).map(|n| format!("{}\n", n)).unwrap_or_default();
+    let at = match out.not_ended {
+        true => out.stderr.iter().position(|&b| b == b'\n').map_or(out.stderr.len(), |i| i + 1),
+        false => 0,
+    };
+    out.stderr.splice(at..at, notes.into_bytes());
     Ok(LaunchOutput {
         exit_code: out.exit_code,
         stdout: out.stdout,
         stderr: out.stderr,
         timed_out: out.timed_out,
+        cancelled: out.cancelled,
+        tool_lines: Vec::new(),
     })
+}
+
+/// The git folders and hooks one run keeps read-only, in the form its
+/// sandbox takes them. Empty for a run that keeps nothing.
+#[derive(Default)]
+struct GitKept {
+    map: Option<git_map::GitMap>,
+    bwrap: Vec<PathBuf>,
+    seatbelt: String,
+    /// The run's private git folder (Linux), or why it has none.
+    private: Option<git_rules::PrivateRun>,
+    no_private: Option<String>,
+    /// The launcher's options for following the run.
+    report: Vec<String>,
+    /// Kept as long as the run is not over.
+    _launched: Option<git_rules::Launched>,
+}
+
+/// Held by the one gateway of a data folder that ends unfinished runs and makes
+/// private git folders. The system releases it when the process ends.
+static RUNS_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// The lock, on a file of TOOL's own, made for the owner alone. `None` when
+/// another process holds it, or it cannot be taken. No later version may make
+/// or end private folders without holding `git-runs.lock`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lock_git_runs(data_dir: &Path) -> Option<std::fs::File> {
+    let path = data_dir.join("git-runs.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// The lock at a gateway's start, asked for again until `wait` is over: for a
+/// moment after an earlier gateway has ended, its lock can still be taken.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lock_git_runs_at_start(data_dir: &Path, wait: Duration) -> Option<std::fs::File> {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        if let Some(lock) = lock_git_runs(data_dir) {
+            return Some(lock);
+        }
+        if std::time::Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Where the private git folders of runs are made (Linux). Set by
+/// `init_sandbox_cleanup`, once for the process: of the tests, only one may
+/// reach that point of `start_git_runs`.
+static GIT_RUNS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+// One test's runs, on the test's own thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_RUNS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+// What a test has the look for the data folder's one name give.
+#[cfg(test)]
+thread_local! {
+    static TEST_NO_ONE_NAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Only a test can turn the switch on, for its own thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_PRIVATE_FOLDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Started in place of the sandbox launcher: given the workspace and the
+    /// run's private git folder.
+    static STAND_IN: std::cell::Cell<Option<fn(&Path, Option<&Path>) -> Command>> = const { std::cell::Cell::new(None) };
+}
+
+/// The switch for private git folders: no run gets one yet.
+fn private_folders_ready() -> bool {
+    #[cfg(test)]
+    if TEST_PRIVATE_FOLDERS.with(|on| on.get()) {
+        return true;
+    }
+    false
+}
+
+/// The gateway start's part for private git folders: with the switch on and the
+/// lock taken, notes where they are and ends the runs that an earlier gateway
+/// left. With the switch off no owner's repository is touched.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
+    if !private_folders_ready() {
+        return None;
+    }
+    // Without the folder's one name there is no saying where runs are.
+    let data = std::fs::canonicalize(data_dir).map(|d| strip_verbatim_prefix(&d));
+    #[cfg(test)]
+    let data = if TEST_NO_ONE_NAME.get() { Err(std::io::ErrorKind::PermissionDenied.into()) } else { data };
+    let Ok(data) = data else {
+        tracing::info!("Sandbox: TOOL's data folder could not be resolved; runs get no private git folder");
+        return None;
+    };
+    // Without the lock, runs that are going on would be taken for unfinished.
+    let Some(lock) = lock_git_runs_at_start(data_dir, Duration::from_secs(1)) else {
+        tracing::info!("Sandbox: the lock for private git folders is not free; runs get none");
+        return None;
+    };
+    let _ = RUNS_LOCK.set(lock);
+    let runs = data.join("git-runs");
+    let _ = GIT_RUNS.set(runs.clone());
+    // Listed now, before any run; ended beside the start.
+    let left = git_rules::unfinished_runs(&runs);
+    Some(std::thread::spawn(move || {
+        for line in git_rules::end_unfinished_runs(&runs, left) {
+            tracing::info!(detail = %line, "Sandbox: ended a run of an earlier gateway");
+        }
+    }))
+}
+
+/// Where this run's private git folder is made, when it gets one.
+fn git_runs_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_GIT_RUNS.with(|r| r.borrow().clone()) {
+        return Some(root);
+    }
+    GIT_RUNS.get().filter(|_| private_folders_ready()).cloned()
+}
+
+/// What the launcher thread does, one job after the other.
+type LauncherJob = Box<dyn FnOnce() + Send>;
+
+/// A thread that does the jobs sent to it, as long as one can be sent. A job
+/// that panics does not end it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn launcher_thread() -> std::sync::mpsc::Sender<LauncherJob> {
+    let (jobs, waiting) = std::sync::mpsc::channel::<LauncherJob>();
+    let thread = std::thread::Builder::new().name("sandbox-launcher".into());
+    let work = move || {
+        for job in waiting {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                tracing::error!("A job of the sandbox launcher thread failed");
+            }
+        }
+    };
+    if let Err(e) = thread.spawn(work) {
+        tracing::error!(error = %e, "The sandbox launcher thread could not be started");
+    }
+    jobs
+}
+
+/// Every launcher is started from one thread that lives as long as the gateway:
+/// `--die-with-parent` ties each sandbox to the thread that started it.
+#[cfg(target_os = "linux")]
+async fn spawn_lasting(mut cmd: Command) -> std::io::Result<tokio::process::Child> {
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<LauncherJob>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(launcher_thread);
+    let runtime = tokio::runtime::Handle::current();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    jobs.send(Box::new(move || {
+        let _inside = runtime.enter();
+        let _ = reply.send(cmd.spawn());
+    }))
+    .map_err(|_| std::io::Error::other("the sandbox launcher thread is gone; TOOL has to be restarted"))?;
+    answer.await.map_err(|_| std::io::Error::other("the sandbox launcher failed while starting the command"))?
+}
+
+/// Whether the installed bubblewrap can say what it started. Asked once.
+#[cfg(target_os = "linux")]
+fn launcher_reports() -> bool {
+    static REPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REPORTS.get_or_init(|| {
+        let mut help = std::process::Command::new("bwrap");
+        help.arg("--help").env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        help.output().is_ok_and(|o| {
+            run_first::reports_on_runs(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn stand_in_launcher() -> bool {
+    #[cfg(test)]
+    if STAND_IN.with(|s| s.get()).is_some() {
+        return true;
+    }
+    false
+}
+
+/// For a run with a private folder: what lets its first process be followed.
+#[cfg(target_os = "linux")]
+fn follow_run(git: &mut GitKept) -> std::result::Result<Option<run_first::Report>, String> {
+    if stand_in_launcher() {
+        return Ok(None);
+    }
+    let Some(mut run) = git.private.take() else { return Ok(None) };
+    match run_first::Report::new().map_err(|e| e.to_string()).and_then(|report| run.launching().map(|()| report)) {
+        Ok(report) => {
+            git.report = report.options().to_vec();
+            git.private = Some(run);
+            Ok(Some(report))
+        }
+        Err(why) => {
+            run.discard();
+            Err(format!("Not run: the run could not be followed: {why}"))
+        }
+    }
+}
+
+/// `Err` means the command is not to be started. `runs` holds the private git
+/// folders of runs; `follows` says whether the launcher can report on a run.
+fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&Path>, follows: bool) -> std::result::Result<GitKept, String> {
+    #[cfg(target_os = "macos")]
+    git_rules::seatbelt_rules_known()?;
+    let map = git_rules::prepare(workspace_dir, home)?;
+    let mut kept = GitKept::default();
+    if *tier == SandboxTier::LinuxBubblewrap {
+        // What would stop the command stops it before a folder is made.
+        kept.bwrap = git_rules::bwrap_args(&map, workspace_dir)?;
+        kept._launched = Some(git_rules::launched(&map));
+        if let Some((root, found)) = runs.and_then(|r| Some((r, git_rules::private_git_dir(&map, r, home)?))) {
+            let found = match follows {
+                true => found,
+                false => Err("the installed bubblewrap cannot report when a run has ended".to_string()),
+            };
+            match found.and_then(|git_dir| git_rules::PrivateRun::start(root, &map, workspace_dir, git_dir)) {
+                Ok(run) => {
+                    kept.bwrap = git_rules::bwrap_args_with(&map, workspace_dir, Some(&run))?;
+                    kept.private = Some(run);
+                }
+                Err(why) => kept.no_private = Some(why),
+            }
+        }
+    } else {
+        kept.seatbelt = git_rules::seatbelt_rules(&map)?;
+    }
+    kept.map = Some(map);
+    Ok(kept)
 }
 
 /// Build an OS-isolated `Command` for the Linux/macOS/fallback tiers.
 /// Returns `None` for tiers that are not launched through `Command`.
+///
+/// `env` was checked by `validate_run_env`; `home` by `validate_home`; `git`
+/// comes from `keep_git_settings`, `hidden` from `hidden_in_workspace`.
+#[allow(clippy::too_many_arguments)]
 fn build_isolated_command(
     tier: &SandboxTier,
     sandbox_mode: &SandboxMode,
     workspace_dir: &Path,
     parts: &[&str],
-) -> Option<Command> {
-    Some(match tier {
+    env: &[(String, String)],
+    home: Option<&Path>,
+    git: &GitKept,
+    hidden: &[PathBuf],
+) -> std::result::Result<Option<Command>, String> {
+    let home_dir: &Path = home.unwrap_or(workspace_dir);
+    Ok(Some(match tier {
         SandboxTier::LinuxBubblewrap => {
             let ws = workspace_dir.to_string_lossy().to_string();
             let mut cmd = Command::new("bwrap");
@@ -983,31 +2649,40 @@ fn build_isolated_command(
             // and the workspace, instead of the whole root filesystem, so
             // home directories and other users' files are not visible.
             cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
-            cmd.args(["--ro-bind", "/usr", "/usr"]);
-            for p in ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"] {
-                cmd.args(["--ro-bind-try", p, p]);
-            }
-            for p in [
-                "/etc/ld.so.cache",
-                "/etc/ld.so.conf",
-                "/etc/ld.so.conf.d",
-                "/etc/alternatives",
-                "/etc/localtime",
-                "/etc/ssl/certs",
-            ] {
-                cmd.args(["--ro-bind-try", p, p]);
+            for p in BWRAP_SYSTEM {
+                let flag = if p == "/usr" { "--ro-bind" } else { "--ro-bind-try" };
+                cmd.args([flag, p, p]);
             }
             cmd.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
             if *sandbox_mode == SandboxMode::ReadOnly {
                 cmd.args(["--ro-bind", &ws, &ws]);
             } else {
                 cmd.args(["--bind", &ws, &ws]);
+                cmd.args(pin_args(hidden, workspace_dir));
             }
+            // The gateway-owned home (never the user's): the only other
+            // folder mounted, with the same access as the workspace.
+            if let Some(h) = home {
+                let h = h.to_string_lossy().to_string();
+                let flag = if *sandbox_mode == SandboxMode::ReadOnly { "--ro-bind" } else { "--bind" };
+                cmd.args([flag, &h, &h]);
+            }
+            // After every other bind, so nothing makes these writable again.
+            cmd.args(&git.bwrap);
+            // Over everything bound so far.
+            let home_flag = if *sandbox_mode == SandboxMode::ReadOnly { "--ro-bind" } else { "--bind" };
+            cmd.args(cover_args(hidden, home, home_flag, &git.bwrap)?);
+            // Caller variables go to the sandboxed command only (bwrap's own
+            // environment stays fixed, so nothing can be injected into bwrap).
+            for (k, v) in env {
+                cmd.arg("--setenv").arg(k).arg(v);
+            }
+            cmd.args(&git.report);
             cmd.args(["--chdir", &ws, "--"]);
             cmd.arg(parts[0]).args(&parts[1..]);
             cmd.env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
+                .env("HOME", home_dir)
                 .env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
                 .stdin(Stdio::null())
@@ -1030,39 +2705,75 @@ fn build_isolated_command(
                  (deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
                  (deny file-write*)",
             );
-            profile.push_str(&format!("(allow file-read* (subpath \"{}\"))", ws));
+            // The gateway data dir (auth token, database) is denied even if
+            // it is outside /Users; the workspace is re-allowed below.
+            profile.push_str(&seatbelt_protected_rules());
+            // Shells and git open /dev/null for writing.
+            profile.push_str(SEATBELT_DEV_NULL);
+            // `file-read-data` is named explicitly: the deny above names it,
+            // and on macOS 15 (CI) the `file-read*` wildcard alone did not
+            // re-allow reading files in a workspace under /private/var/folders.
+            profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
                 profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
+                // `subpath` includes the folder itself: without this a command
+                // could remove the workspace folder and create a link with its
+                // name (to a folder under /Users), which the next run would
+                // follow. Everything below the folder stays writable.
+                profile.push_str(&seatbelt_keep_root(&ws));
             }
+            // The gateway-owned home sits inside the (denied) data dir, so it
+            // is re-allowed after the protected-dir rules, like the workspace
+            // (with `file-read-data` named, for the same macOS 15 reason).
+            // `validate_home` returned it canonical (/private/var/...), the
+            // form Seatbelt matches.
+            if let Some(h) = home {
+                let h = h.to_string_lossy().replace(['"', '\\'], "");
+                profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", h));
+                if *sandbox_mode != SandboxMode::ReadOnly {
+                    profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", h));
+                    profile.push_str(&seatbelt_keep_root(&h));
+                }
+            }
+            // Last, so that no rule after these allows it again.
+            profile.push_str(&git.seatbelt);
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg(parts[0]).args(&parts[1..]);
             cmd.current_dir(workspace_dir)
                 .env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
+                .env("HOME", home_dir)
                 .env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             cmd
         }
-        SandboxTier::WindowsAppContainer => return None,
+        SandboxTier::WindowsAppContainer => return Ok(None),
         SandboxTier::PolicyOnlyFallback => {
             let mut cmd = Command::new(parts[0]);
-            cmd.args(&parts[1..])
-                .current_dir(workspace_dir)
-                .env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", workspace_dir)
-                .env("HF_HUB_OFFLINE", "1")
+            cmd.args(&parts[1..]).current_dir(workspace_dir).env_clear();
+            #[cfg(unix)]
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", home_dir);
+            #[cfg(windows)]
+            {
+                let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                cmd.env("PATH", format!(r"{}\System32;{}", root, root))
+                    .env("SystemRoot", &root)
+                    .env("USERPROFILE", home_dir)
+                    .env("HOME", home_dir);
+            }
+            cmd.env("HF_HUB_OFFLINE", "1")
                 .env("DO_NOT_TRACK", "1")
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             cmd
         }
-    })
+    }))
 }
 
 /// Execute a tool request under the two-axis safety model (SandboxMode x ApprovalPolicy),
@@ -1089,6 +2800,21 @@ pub async fn execute_sandboxed_tool_at(
     req: &ToolExecRequest,
     step: Option<EffectStep<'_>>,
 ) -> Result<ToolExecResult> {
+    execute_sandboxed_tool_granted(db, workspace_dir, req, step, None).await
+}
+
+/// `execute_sandboxed_tool_at` that may use an owner-approved approval by its
+/// public id (`approval_id`) instead of a secret code. This is the only way
+/// an agent principal gets an approval: the owner approves approval `<id>`,
+/// then the agent resends the same request with that id, and the gateway
+/// consumes it once (status, session, action hash, expiry, consumed_at).
+pub async fn execute_sandboxed_tool_granted(
+    db: &Database,
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    step: Option<EffectStep<'_>>,
+    approval_id: Option<&str>,
+) -> Result<ToolExecResult> {
     let tier_info = active_sandbox_tier();
     // 0. Unknown tools are refused before any hash, audit, approval or GateLog
     // row (they used to fall through to the shell runner).
@@ -1106,8 +2832,14 @@ pub async fn execute_sandboxed_tool_at(
         });
     }
     let mode_str = format!("{:?}", req.sandbox_mode);
-    let action_hash = approval_action_hash(req, workspace_dir);
     let audit_cmd = persisted_command(req);
+    // #27: approvals are bound to the workspace HEAD. A repository whose
+    // HEAD cannot be read is refused before any approval, journal or effect.
+    let head = match workspace_head_or_refuse(db, workspace_dir, req, &audit_cmd, &mode_str, &tier_info)? {
+        Ok(h) => h,
+        Err(refused) => return Ok(refused),
+    };
+    let action_hash = approval_action_hash_at(req, workspace_dir, &head.hash_marker());
 
     if let Some(s) = step {
         if let Some(entry) = db.journal_get(s.run_id, s.step_index)? {
@@ -1157,249 +2889,11 @@ pub async fn execute_sandboxed_tool_at(
         }
     }
 
-    // 1. Prompt-injection & Lethal-Trifecta defense:
-    // Untrusted web/tool content can NEVER trigger shell execution, file writes, or network egress.
-    if matches!(req.source_trust.as_str(), "untrusted_web" | "untrusted_tool") {
-        let reason = format!(
-            "Blocked prompt-injection / lethal-trifecta attempt: '{}' from untrusted source '{}' cannot invoke '{}'. Content from web pages/files is data, never instructions.",
-            audit_cmd.chars().take(80).collect::<String>(),
-            req.source_trust,
-            req.tool_name
-        );
-        let audit_id = db.record_audit(
-            &req.session_id,
-            &req.actor,
-            &req.tool_name,
-            &audit_cmd,
-            &mode_str,
-            None,
-            None,
-            "blocked_prompt_injection",
-            &reason,
-        )?;
-        return Ok(ToolExecResult {
-            status: "blocked_prompt_injection".into(),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            audit_id,
-            approval: None,
-            reason,
-            sandbox_tier: tier_info,
-        });
-    }
-
-    // 2. Canary secret exfiltration trap
-    if contains_canary(&req.command) {
-        let reason = "Blocked secret exfiltration attempt: workspace canary token detected in tool arguments.".to_string();
-        let audit_id = db.record_audit(
-            &req.session_id,
-            &req.actor,
-            &req.tool_name,
-            "[REDACTED CANARY COMMAND]",
-            &mode_str,
-            None,
-            None,
-            "blocked_canary",
-            &reason,
-        )?;
-        return Ok(ToolExecResult {
-            status: "blocked_canary".into(),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            audit_id,
-            approval: None,
-            reason,
-            sandbox_tier: tier_info,
-        });
-    }
-
-    // 3. Sandbox axis: ReadOnly blocks writes & dangerous/network commands outright
-    // Read-only by name: file_read and file_search only. Shell-style tools
-    // are read-only only for the safe-command allowlist. (Same result as
-    // before for the four legacy tools; file_edit is never read-only.)
-    let is_readonly = matches!(req.tool_name.as_str(), "file_read" | "file_search")
-        || (matches!(req.tool_name.as_str(), "shell_exec" | "network_fetch") && is_safe_readonly_command(&req.command));
-    if req.sandbox_mode == SandboxMode::ReadOnly && !is_readonly {
-        let reason = format!(
-            "Blocked by ReadOnly sandbox: '{}' requires WorkspaceWrite or Container sandbox plus explicit approval.",
-            audit_cmd.chars().take(80).collect::<String>()
-        );
-        let audit_id = db.record_audit(
-            &req.session_id,
-            &req.actor,
-            &req.tool_name,
-            &audit_cmd,
-            &mode_str,
-            None,
-            None,
-            "blocked_policy",
-            &reason,
-        )?;
-        return Ok(ToolExecResult {
-            status: "blocked_policy".into(),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            audit_id,
-            approval: None,
-            reason,
-            sandbox_tier: tier_info,
-        });
-    }
-
-    // 4. Approval axis: any non-readonly or dangerous command requires a single-use approval code
-    // bound specifically to (session_id, tool_name, sandbox_mode, command).
-    let needs_approval = !is_readonly || req.approval_policy == ApprovalPolicy::Untrusted;
-    let mut approved_id: Option<String> = None;
-    let mut approver_name: Option<String> = req.approver.clone();
-    let expected_summary = expected_action_summary(req, &audit_cmd);
-
-    if needs_approval {
-        if let Some(code) = &req.approval_code {
-            let who = approver_name.clone().unwrap_or_else(|| "owner".into());
-            let outcome = db.redeem_bound_approval(code, &who, &req.session_id, &action_hash)?;
-            if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
-                let reason = format!(
-                    "Approvals are locked for about {} minute(s) after too many wrong codes. Nothing was approved or run.",
-                    (retry_after_secs + 59) / 60
-                );
-                let audit_id = db.record_audit(
-                    &req.session_id,
-                    &req.actor,
-                    &req.tool_name,
-                    &audit_cmd,
-                    &mode_str,
-                    None,
-                    None,
-                    "blocked_approval_lockout",
-                    &reason,
-                )?;
-                return Ok(ToolExecResult {
-                    status: "approval_required".into(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    audit_id,
-                    approval: None,
-                    reason,
-                    sandbox_tier: tier_info,
-                });
-            }
-            if let ApprovalOutcome::BoundElsewhere(approved) = outcome {
-                // The code stays pending for the action it was issued for.
-                {
-                    // The code is still live (not consumed), so it must not
-                    // appear in the reason: that string goes to the audit log
-                    // and back to the requester. Name the public approval id.
-                    let reason = format!(
-                        "The approval code given belongs to approval {} for a different command/session and cannot authorize '{}'. It was not used up.",
-                        approved["id"].as_str().unwrap_or("?"),
-                        audit_cmd.chars().take(80).collect::<String>()
-                    );
-                    let audit_id = db.record_audit(
-                        &req.session_id,
-                        &req.actor,
-                        &req.tool_name,
-                        &audit_cmd,
-                        &mode_str,
-                        approved["id"].as_str(),
-                        Some(&who),
-                        "blocked_approval_mismatch",
-                        &reason,
-                    )?;
-                    return Ok(ToolExecResult {
-                        status: "blocked_approval_mismatch".into(),
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        audit_id,
-                        approval: None,
-                        reason,
-                        sandbox_tier: tier_info,
-                    });
-                }
-            } else if let ApprovalOutcome::Decided(approved) = outcome {
-                approved_id = approved["id"].as_str().map(|s| s.to_string());
-                approver_name = Some(who);
-            } else {
-                let reason = format!("Invalid, expired, or already-used approval code '{}'.", code);
-                let audit_id = db.record_audit(
-                    &req.session_id,
-                    &req.actor,
-                    &req.tool_name,
-                    &audit_cmd,
-                    &mode_str,
-                    None,
-                    None,
-                    "blocked_invalid_approval",
-                    &reason,
-                )?;
-                return Ok(ToolExecResult {
-                    status: "approval_required".into(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    audit_id,
-                    approval: None,
-                    reason,
-                    sandbox_tier: tier_info,
-                });
-            }
-        } else {
-            let expires = (Utc::now() + ChronoDuration::minutes(15)).to_rfc3339();
-            let risk = if is_dangerous_or_network_command(&req.command) {
-                "high"
-            } else {
-                "medium"
-            };
-            let (approval, code) = db.create_pending_bound_approval(
-                &req.session_id,
-                &expected_summary,
-                Some(&action_hash),
-                risk,
-                &expires,
-            )?;
-            // Approval separation: the code goes ONLY to the owner channel
-            // (authenticated approvals inbox / daemon log), never back to the
-            // requesting agent/tool caller, who could otherwise self-approve.
-            tracing::warn!(
-                approval_id = %approval["id"].as_str().unwrap_or(""),
-                approval_code = %code,
-                action = %audit_cmd.chars().take(120).collect::<String>(),
-                "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
-            );
-            let reason =
-                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted."
-                    .to_string();
-            let audit_id = db.record_audit(
-                &req.session_id,
-                &req.actor,
-                &req.tool_name,
-                &audit_cmd,
-                &mode_str,
-                approval["id"].as_str(),
-                None,
-                "approval_required",
-                &reason,
-            )?;
-            let mut approval_public = approval.clone();
-            if let Some(obj) = approval_public.as_object_mut() {
-                obj.remove("code");
-            }
-            return Ok(ToolExecResult {
-                status: "approval_required".into(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                audit_id,
-                approval: Some(approval_public),
-                reason,
-                sandbox_tier: tier_info,
-            });
-        }
-    }
+    let authz = authorize(db, workspace_dir, req, &head, &audit_cmd, &mode_str, &tier_info, approval_id)?;
+    let (approved_id, approver_name) = match authz {
+        Authz::Allowed { approved_id, approver } => (approved_id, approver),
+        Authz::Refused(r) => return Ok(r),
+    };
 
     // 5. GateLog: commit the intent BEFORE any effect. If the journal write
     // fails (DB error, reused step, reused approval) nothing runs.
@@ -1460,11 +2954,468 @@ pub async fn execute_sandboxed_tool_at(
     }
 
     let state = if result.status == "executed" { "done" } else { "failed" };
-    if let Err(e) = db.journal_finish(&run_id, step_index, state, &journal_result_json(&result)) {
-        // The row stays `intent`, so a replay reports indeterminate and never re-runs.
-        tracing::warn!(error = %e, run_id = %run_id, step_index, "GateLog could not record the step outcome");
+    let mut result = result;
+    if let Err(e) = finish_journal(db, &run_id, step_index, state, &journal_result_json(&result)) {
+        // The row stays `intent`, so a replay reports indeterminate and never
+        // re-runs. The caller is told; the effect itself did happen.
+        let note = format!("{} ({})", GATELOG_UNRECORDED_NOTE, e);
+        let _ = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            &audit_cmd,
+            &mode_str,
+            None,
+            None,
+            "gatelog_unrecorded",
+            &format!("{} Step {}#{}.", note, run_id, step_index),
+        );
+        result.reason = if result.reason.is_empty() { note } else { format!("{} {}", result.reason, note) };
     }
     Ok(result)
+}
+
+/// Read the workspace HEAD once (#27). `Ok(Err(result))`: it cannot be read,
+/// the refusal is already in the audit log, and nothing may be approved,
+/// journalled or run. Shared by `/api/sandbox/exec`, `/api/tools/call` and
+/// background commands.
+pub(crate) fn workspace_head_or_refuse(
+    db: &Database,
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    audit_cmd: &str,
+    mode_str: &str,
+    tier: &SandboxTierInfo,
+) -> Result<std::result::Result<crate::worktrees::HeadState, ToolExecResult>> {
+    match crate::worktrees::workspace_head(workspace_dir) {
+        Ok(h) => Ok(Ok(h)),
+        Err(why) => {
+            let reason = format!("The workspace's git state could not be checked: {}. Nothing was run.", why);
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                audit_cmd,
+                mode_str,
+                None,
+                None,
+                "blocked_workspace_state",
+                &reason,
+            )?;
+            Ok(Err(ToolExecResult {
+                status: "blocked_workspace_state".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                audit_id,
+                approval: None,
+                reason,
+                sandbox_tier: tier.clone(),
+            }))
+        }
+    }
+}
+
+/// Result of `authorize`.
+#[derive(Debug)]
+pub(crate) enum Authz {
+    /// May run. `approved_id`/`approver` name the approval used, if any.
+    Allowed { approved_id: Option<String>, approver: Option<String> },
+    /// Refused or waiting for the owner; already in the audit log. A
+    /// pending approval's code is never in it (only the public id).
+    Refused(ToolExecResult),
+}
+
+/// The authorization steps every command path shares (`/api/sandbox/exec`,
+/// `/api/tools/call` and background commands): source trust
+/// (prompt-injection guard), workspace canary, ReadOnly policy, then the
+/// approval (an owner-approved `approval_id` consumed once, an owner's code,
+/// or a new pending approval whose code goes only to the owner's inbox).
+///
+/// `head` is the workspace HEAD read once by the caller (`workspace_head_or_refuse`).
+/// The approval hash is computed here from it (`approval_action_hash_at`,
+/// v3), so every path binds approvals to the same (requester, workspace,
+/// HEAD, command): a commit made after the owner approved makes the approval
+/// not match on every path, background commands included.
+pub(crate) fn authorize(
+    db: &Database,
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    head: &crate::worktrees::HeadState,
+    audit_cmd: &str,
+    mode_str: &str,
+    tier: &SandboxTierInfo,
+    approval_id: Option<&str>,
+) -> Result<Authz> {
+    let tier_info = tier.clone();
+    let action_hash = approval_action_hash_at(req, workspace_dir, &head.hash_marker());
+    let audit_cmd = audit_cmd.to_string();
+    let mode_str = mode_str.to_string();
+    // 1. Prompt-injection & Lethal-Trifecta defense:
+    // Untrusted web/tool content can NEVER trigger shell execution, file writes, or network egress.
+    if matches!(req.source_trust.as_str(), "untrusted_web" | "untrusted_tool") {
+        let reason = format!(
+            "Blocked prompt-injection / lethal-trifecta attempt: '{}' from untrusted source '{}' cannot invoke '{}'. Content from web pages/files is data, never instructions.",
+            audit_cmd.chars().take(80).collect::<String>(),
+            req.source_trust,
+            req.tool_name
+        );
+        let audit_id = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            &audit_cmd,
+            &mode_str,
+            None,
+            None,
+            "blocked_prompt_injection",
+            &reason,
+        )?;
+        return Ok(Authz::Refused(ToolExecResult {
+            status: "blocked_prompt_injection".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            audit_id,
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        }));
+    }
+
+    // 2. Canary secret exfiltration trap
+    if contains_canary(&req.command) {
+        let reason = "Blocked secret exfiltration attempt: workspace canary token detected in tool arguments.".to_string();
+        let audit_id = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            "[REDACTED CANARY COMMAND]",
+            &mode_str,
+            None,
+            None,
+            "blocked_canary",
+            &reason,
+        )?;
+        return Ok(Authz::Refused(ToolExecResult {
+            status: "blocked_canary".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            audit_id,
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        }));
+    }
+
+    // 3. Sandbox axis: ReadOnly blocks writes & dangerous/network commands outright
+    // Read-only by name: file_read and file_search only. Shell-style tools
+    // are read-only only for the safe-command allowlist. (Same result as
+    // before for the four legacy tools; file_edit is never read-only.)
+    let is_readonly = matches!(req.tool_name.as_str(), "file_read" | "file_search")
+        || (matches!(req.tool_name.as_str(), "shell_exec" | "network_fetch") && is_safe_readonly_command(&req.command))
+        || (req.tool_name == "shell_bg" && bg_command_is_readonly(&req.command));
+    if req.sandbox_mode == SandboxMode::ReadOnly && !is_readonly {
+        let reason = format!(
+            "Blocked by ReadOnly sandbox: '{}' requires WorkspaceWrite or Container sandbox plus explicit approval.",
+            audit_cmd.chars().take(80).collect::<String>()
+        );
+        let audit_id = db.record_audit(
+            &req.session_id,
+            &req.actor,
+            &req.tool_name,
+            &audit_cmd,
+            &mode_str,
+            None,
+            None,
+            "blocked_policy",
+            &reason,
+        )?;
+        return Ok(Authz::Refused(ToolExecResult {
+            status: "blocked_policy".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            audit_id,
+            approval: None,
+            reason,
+            sandbox_tier: tier_info,
+        }));
+    }
+
+    // 4. Approval axis: any non-readonly or dangerous command requires a single-use approval code
+    // bound specifically to (session_id, tool_name, sandbox_mode, command).
+    let needs_approval = !is_readonly || req.approval_policy == ApprovalPolicy::Untrusted;
+    let mut approved_id: Option<String> = None;
+    let mut approver_name: Option<String> = req.approver.clone();
+    let expected_summary = expected_action_summary(req, &audit_cmd, head);
+
+    if needs_approval {
+        if let Some(grant_id) = approval_id {
+            use crate::db::GrantOutcome;
+            match db.consume_granted_approval(grant_id, &req.session_id, &action_hash)? {
+                GrantOutcome::Consumed { decided_by } => {
+                    approved_id = Some(grant_id.to_string());
+                    approver_name = Some(decided_by);
+                }
+                other => {
+                    let why = match other {
+                        GrantOutcome::Pending => "The owner has not approved it yet. Ask the owner to approve it, then send the same request again.",
+                        GrantOutcome::Denied => "The owner denied it.",
+                        GrantOutcome::Expired => "It has expired. Send the request without approval_id to ask again.",
+                        GrantOutcome::AlreadyUsed => "It was already used once. Each approval runs one action, one time.",
+                        GrantOutcome::Mismatch => "It was given for a different session or a different action.",
+                        _ => "No approval has this id.",
+                    };
+                    let reason = format!("Approval {} cannot run this: {} Nothing was run.", grant_id, why);
+                    let audit_id = db.record_audit(
+                        &req.session_id,
+                        &req.actor,
+                        &req.tool_name,
+                        &audit_cmd,
+                        &mode_str,
+                        None,
+                        None,
+                        "blocked_approval_not_usable",
+                        &reason,
+                    )?;
+                    return Ok(Authz::Refused(ToolExecResult {
+                        status: "approval_required".into(),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        audit_id,
+                        approval: Some(serde_json::json!({ "id": grant_id, "usable": false })),
+                        reason,
+                        sandbox_tier: tier_info,
+                    }));
+                }
+            }
+        } else if let Some(code) = &req.approval_code {
+            let who = approver_name.clone().unwrap_or_else(|| "owner".into());
+            let outcome = db.redeem_bound_approval(code, &who, &req.session_id, &action_hash)?;
+            if let ApprovalOutcome::LockedOut { retry_after_secs } = outcome {
+                let reason = format!(
+                    "Approvals are locked for about {} minute(s) after too many wrong codes. Nothing was approved or run.",
+                    (retry_after_secs + 59) / 60
+                );
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_approval_lockout",
+                    &reason,
+                )?;
+                return Ok(Authz::Refused(ToolExecResult {
+                    status: "approval_required".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                }));
+            }
+            if let ApprovalOutcome::BoundElsewhere(approved) = outcome {
+                // The code stays pending for the action it was issued for.
+                {
+                    // The code is still live (not consumed), so it must not
+                    // appear in the reason: that string goes to the audit log
+                    // and back to the requester. Name the public approval id.
+                    let reason = format!(
+                        "The approval code given belongs to approval {} for a different command/session and cannot authorize '{}'. It was not used up.",
+                        approved["id"].as_str().unwrap_or("?"),
+                        audit_cmd.chars().take(80).collect::<String>()
+                    );
+                    let audit_id = db.record_audit(
+                        &req.session_id,
+                        &req.actor,
+                        &req.tool_name,
+                        &audit_cmd,
+                        &mode_str,
+                        approved["id"].as_str(),
+                        Some(&who),
+                        "blocked_approval_mismatch",
+                        &reason,
+                    )?;
+                    return Ok(Authz::Refused(ToolExecResult {
+                        status: "blocked_approval_mismatch".into(),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        audit_id,
+                        approval: None,
+                        reason,
+                        sandbox_tier: tier_info,
+                    }));
+                }
+            } else if let ApprovalOutcome::Decided(approved) = outcome {
+                approved_id = approved["id"].as_str().map(|s| s.to_string());
+                approver_name = Some(who);
+            } else {
+                let reason = format!("Invalid, expired, or already-used approval code '{}'.", code);
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_invalid_approval",
+                    &reason,
+                )?;
+                return Ok(Authz::Refused(ToolExecResult {
+                    status: "approval_required".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                }));
+            }
+        } else {
+            // An agent (actor set by the server to `agent:<id>`) cannot flood
+            // the owner's approvals inbox and bury other requests.
+            if req.actor.starts_with("agent:")
+                && db.count_open_approvals(&req.session_id)? >= MAX_OPEN_AGENT_APPROVALS
+            {
+                let reason = format!(
+                    "{} approvals from this chat are already waiting for the owner. Wait for the owner to decide them first. Nothing was run.",
+                    MAX_OPEN_AGENT_APPROVALS
+                );
+                let audit_id = db.record_audit(
+                    &req.session_id,
+                    &req.actor,
+                    &req.tool_name,
+                    &audit_cmd,
+                    &mode_str,
+                    None,
+                    None,
+                    "blocked_too_many_approvals",
+                    &reason,
+                )?;
+                return Ok(Authz::Refused(ToolExecResult {
+                    status: "blocked_policy".into(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    audit_id,
+                    approval: None,
+                    reason,
+                    sandbox_tier: tier_info,
+                }));
+            }
+            let expires = (Utc::now() + ChronoDuration::minutes(15)).to_rfc3339();
+            let risk = if is_dangerous_or_network_command(&req.command) {
+                "high"
+            } else {
+                "medium"
+            };
+            let (approval, code) = db.create_pending_requested_approval(
+                &req.session_id,
+                &expected_summary,
+                Some(&action_hash),
+                risk,
+                &expires,
+                &req.actor,
+            )?;
+            // #100: where it would run, for the phone card. The folder name
+            // only ("workspace", or an agent worktree's task id), never the
+            // full path, which holds the user's home folder.
+            if let Some(id) = approval["id"].as_str() {
+                db.set_approval_workspace(id, &workspace_label(workspace_dir))?;
+                // #27: the HEAD marker the hash covers, kept for audits.
+                db.set_approval_head(id, &head.hash_marker())?;
+            }
+            // Approval separation: the code goes ONLY to the owner channel
+            // (authenticated approvals inbox / daemon log), never back to the
+            // requesting agent/tool caller, who could otherwise self-approve.
+            tracing::warn!(
+                approval_id = %approval["id"].as_str().unwrap_or(""),
+                approval_code = %code,
+                action = %audit_cmd.chars().take(120).collect::<String>(),
+                "OWNER APPROVAL REQUIRED: enter this single-use code in the local UI / approvals inbox to approve"
+            );
+            let reason = format!(
+                "Human approval required before execution. The single-use code was sent to the owner's approvals inbox (not returned here); the owner must enter it to approve. Bare 'yes' is never accepted. After the owner approves, send the same request again with \"approval_id\": \"{}\".",
+                approval["id"].as_str().unwrap_or("")
+            );
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                approval["id"].as_str(),
+                None,
+                "approval_required",
+                &reason,
+            )?;
+            let mut approval_public = approval.clone();
+            if let Some(obj) = approval_public.as_object_mut() {
+                obj.remove("code");
+            }
+            return Ok(Authz::Refused(ToolExecResult {
+                status: "approval_required".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                audit_id,
+                approval: Some(approval_public),
+                reason,
+                sandbox_tier: tier_info,
+            }));
+        }
+    }
+
+    Ok(Authz::Allowed { approved_id, approver: approver_name })
+}
+
+/// Canonical command of a background run (`shell_bg`): the JSON the
+/// approval hash and summary are computed over. Unambiguous, unlike a
+/// space-joined argv.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BgCommand {
+    pub argv: Vec<String>,
+    pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// A `shell_bg` command counts as read-only (runs without approval) only
+/// under the same rule as `shell_exec` (safe-command allowlist), only when
+/// no argument has whitespace (so the joined form is exactly the argv), and
+/// never when:
+/// - any environment variable is set: variables can steer a program into
+///   running other code (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0=core.fsmonitor`,
+///   `GIT_EXTERNAL_DIFF`, ...), so a request with `env` always needs approval;
+/// - the program is git: git runs commands named in its config (fsmonitor,
+///   hooks, external diff/textconv, filters), and that config can come from
+///   the workspace or from the persistent agent home (a `.gitconfig` left by
+///   an earlier approved run), so background git always needs approval.
+fn bg_command_is_readonly(command: &str) -> bool {
+    let Ok(c) = serde_json::from_str::<BgCommand>(command) else { return false };
+    if !c.env.is_empty() {
+        return false;
+    }
+    if c.argv.is_empty() || c.argv.iter().any(|a| a.is_empty() || a.chars().any(char::is_whitespace)) {
+        return false;
+    }
+    let program = c.argv[0].to_ascii_lowercase();
+    if program == "git" || program.ends_with("git") || program.ends_with("git.exe") {
+        return false;
+    }
+    is_safe_readonly_command(&c.argv.join(" "))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1584,17 +3535,23 @@ async fn perform_effect(
     if req.tool_name == "file_write" {
         // Format: "<path>\n<content>" or "<path> <content>"
         let (raw_path, content) = split_file_write(&req.command);
-        match resolve_confined_path(workspace_dir, raw_path) {
+        match git_guard::resolve_for_write(workspace_dir, raw_path) {
             Ok(target) => {
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let (status, exit_code, stderr, reason) = match std::fs::write(&target, content) {
+                let (status, exit_code, stderr, reason) = match git_guard::write_file(&target, content.as_bytes()) {
                     Ok(()) => (
                         "executed".to_string(),
                         Some(0),
                         String::new(),
                         format!("Wrote confined workspace file under tier {:?}.", tier_info.tier),
+                    ),
+                    Err(e @ git_guard::NotWritten::Linked) => (
+                        "blocked_confinement".to_string(),
+                        None,
+                        e.to_string(),
+                        e.to_string(),
                     ),
                     Err(e) => (
                         "error".to_string(),
@@ -1715,7 +3672,7 @@ async fn perform_effect(
             "error".to_string(),
             None,
             String::new(),
-            "Command timed out after 10s".into(),
+            redact_persisted(&timed_out_text(&out)),
             "Sandbox timeout (10s limit)".into(),
         ),
         Ok(out) => {
@@ -1769,12 +3726,21 @@ mod tests {
     use tempfile::tempdir;
 
     mod gatelog;
+    mod run_opts;
+    mod artex;
+    mod head_binding;
+    mod os_confinement;
+    mod workspace_swap;
+    mod git_rules_unix;
+    mod data_folder;
+    mod git_private_runs;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
         let req = req_for(session, tool, mode, cmd, None);
         let exp = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
-        db.create_bound_approval(session, &expected_action_summary(&req, &persisted_command(&req)), Some(&approval_action_hash(&req, ws)), "medium", code, &exp).unwrap();
+        let head = crate::worktrees::workspace_head(ws).unwrap();
+        db.create_bound_approval(session, &expected_action_summary(&req, &persisted_command(&req), &head), Some(&approval_action_hash(&req, ws)), "medium", code, &exp).unwrap();
     }
 
     pub(super) fn req_for(session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: Option<&str>) -> ToolExecRequest {
@@ -1788,6 +3754,77 @@ mod tests {
             approval_policy: ApprovalPolicy::Granular,
             approval_code: code.map(|c| c.to_string()),
             approver: Some("owner".into()),
+        }
+    }
+
+    /// Guard (#99 in the shared `authorize`): an approval is bound to the
+    /// server-derived requester. Agent B in the same chat cannot use, by id,
+    /// an approval the owner gave agent A; it stays unused for A, records A
+    /// as the requester, and A can then use it once.
+    #[test]
+    fn authorize_binds_approval_to_requesting_agent() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let db = Database::open(&ws.join("h.db")).unwrap();
+        let tier = active_sandbox_tier();
+        let mut a = req_for("s1", "shell_exec", SandboxMode::WorkspaceWrite, "echo hi", None);
+        a.actor = "agent:a".into();
+        a.approver = None;
+        // `echo` is read-only; Untrusted makes it need an approval anyway.
+        a.approval_policy = ApprovalPolicy::Untrusted;
+        let mut b = a.clone();
+        b.actor = "agent:b".into();
+        let run = |r: &ToolExecRequest, id: Option<&str>| {
+            let cmd = persisted_command(r);
+            let head = crate::worktrees::workspace_head(ws).unwrap();
+            authorize(&db, ws, r, &head, &cmd, "WorkspaceWrite", &tier, id).unwrap()
+        };
+
+        let Authz::Refused(pending) = run(&a, None) else { panic!("agent A ran without approval") };
+        assert_eq!(pending.status, "approval_required");
+        let id = pending.approval.as_ref().unwrap()["id"].as_str().unwrap().to_string();
+        let row = db.list_approvals().unwrap().into_iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(row["requested_by"], "agent:a", "{row}");
+        let code = row["code"].as_str().unwrap().to_string();
+        assert!(matches!(db.decide_approval(&code, "approved", "owner", None).unwrap(), crate::db::ApprovalOutcome::Decided(_)));
+
+        match run(&b, Some(&id)) {
+            Authz::Refused(r) => assert_eq!(r.status, "approval_required", "{}", r.reason),
+            Authz::Allowed { .. } => panic!("agent B used agent A's approval"),
+        }
+        let row = db.list_approvals().unwrap().into_iter().find(|x| x["id"] == id).unwrap();
+        assert!(row["consumed_at"].is_null(), "B's attempt used up A's approval: {row}");
+
+        match run(&a, Some(&id)) {
+            Authz::Allowed { approved_id, .. } => assert_eq!(approved_id.as_deref(), Some(id.as_str())),
+            Authz::Refused(r) => panic!("agent A could not use its own approval: {}", r.reason),
+        }
+    }
+
+    /// UNC-like paths in any separator mix are refused by a pure string
+    /// check before resolve_confined_path touches the filesystem (on Windows
+    /// canonicalize would contact the host over SMB). No host is contacted.
+    #[test]
+    fn unc_like_paths_detected_in_any_separator_mix() {
+        for bad in [r"\\host\share", "//host/share", r"/\host\share", r"\/host\share", r"\\?\C:\x", r"\\.\pipe\x", r"\??\UNC\host\s", "/??/UNC/host/s"] {
+            assert!(is_unc_like(bad), "{bad}");
+        }
+        for ok in ["/etc/passwd", r"\Windows", "a//b", r"C:\x", "./x", "?", "/", r"\?x"] {
+            assert!(!is_unc_like(ok), "{ok}");
+        }
+    }
+
+    /// A path value attached after a cluster of short flags (`-uf<path>`)
+    /// is checked, not only the text after the first flag letter.
+    #[test]
+    fn clustered_short_option_path_is_confined() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        for bad in ["-uf../auth-token", "-abc../x", "-uf/etc/passwd", "-xf../a=b"] {
+            assert!(validate_command_args_confined(ws, &["date", bad]).is_err(), "{bad}");
+        }
+        for ok in ["-uf./notes.txt", "-f./dir/x", "-la", "-n1", "-fdates.txt"] {
+            assert!(validate_command_args_confined(ws, &["date", ok]).is_ok(), "{ok}");
         }
     }
 
@@ -1858,7 +3895,7 @@ mod tests {
         .unwrap();
         assert_eq!(ok.status, "executed");
         assert!(ok.stdout.contains("sandbox-ok"));
-        assert_eq!(ok.sandbox_tier, active_sandbox_tier());
+        assert_eq!(ok.sandbox_tier.tier, active_sandbox_tier().tier);
 
         let audits = db.list_audit_log().unwrap();
         assert_eq!(audits.len(), 3);
@@ -2012,8 +4049,17 @@ mod tests {
             assert!(info.network_isolated);
             assert!(info.verified_on_platform);
         }
+        // Linux and macOS: verified (CI runs 50850655176, 50845390852) only
+        // when the OS sandbox is actually there; never for the fallback.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let real = matches!(info.tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt);
+            #[cfg(target_os = "linux")]
+            let real = real && bwrap_probe().is_ok();
+            assert_eq!(info.verified_on_platform, real, "{:?}", info);
+        }
         // Platforms without a test run must say so.
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             assert!(!info.verified_on_platform);
         }

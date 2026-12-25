@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
 
 interface RouteDecision {
   id: string;
@@ -14,7 +15,15 @@ interface RouteDecision {
   escalation_path: string[];
   speculative_gate: { enabled: boolean; mode: string; reason: string };
   reason: string;
+  /** What picked the task type: step_role, keywords or decision_lane (#28). */
+  classified_by?: string;
 }
+
+const CLASSIFIED_BY: Record<string, string> = {
+  step_role: 'the step role you gave',
+  keywords: 'built-in word rules',
+  decision_lane: 'your local decision helper',
+};
 
 interface TeamParticipant {
   id: string;
@@ -67,37 +76,13 @@ interface TeamResult {
   token_multiplier_vs_solo: number;
 }
 
-interface BenchmarkRow {
-  task_type: string;
-  strategy: string;
-  accuracy: number;
-  verifier_passed: boolean;
-  total_tokens: number;
-  tok_per_sec: number;
-  wall_clock_ms: number;
-  cache_hit_rate: number;
-  est_cost_usd: number;
-  pareto_efficient: boolean;
-  notes: string;
-}
-
-interface BenchmarkReport {
-  id: string;
-  suite: string;
-  provider: string;
-  model_id: string;
-  matched_token_budget: number;
-  rows: BenchmarkRow[];
-  recommendation_plain_language: string;
-}
-
 export function TeamsAndRouterView() {
   // Auto-Router state
   const [routePrompt, setRoutePrompt] = useState(
     'Design a system architecture and migration strategy for our multi-region SQLite sync.'
   );
   const [routeMode, setRouteMode] = useState('Auto');
-  const [routePrivacy, setRoutePrivacy] = useState<'local_only' | 'api_ok'>('api_ok');
+  const [routePrivacy, setRoutePrivacy] = useState<'local_only' | 'api_ok'>('local_only');
   const [routeDecision, setRouteDecision] = useState<RouteDecision | null>(null);
   const [routing, setRouting] = useState(false);
 
@@ -106,7 +91,7 @@ export function TeamsAndRouterView() {
     'Design a rate-limited cache with deterministic eviction and privacy receipts.'
   );
   const [teamStrategy, setTeamStrategy] = useState('proposer_critic_revise');
-  const [teamPrivacy, setTeamPrivacy] = useState<'local_only' | 'api_ok'>('api_ok');
+  const [teamPrivacy, setTeamPrivacy] = useState<'local_only' | 'api_ok'>('local_only');
   const [steering, setSteering] = useState('');
   const [participants, setParticipants] = useState<TeamParticipant[]>([
     {
@@ -123,7 +108,8 @@ export function TeamsAndRouterView() {
       provider: 'claude',
       model_id: 'claude-sonnet-4-20250514',
       role: 'critic',
-      muted: false,
+      // Paid: on the team only once the owner unmutes it.
+      muted: true,
     },
     {
       id: 'p_gemini_plan',
@@ -131,12 +117,18 @@ export function TeamsAndRouterView() {
       provider: 'gemini',
       model_id: 'gemini-3.5-flash-lite',
       role: 'planner',
-      muted: false,
+      muted: true,
     },
   ]);
   const [teamResult, setTeamResult] = useState<TeamResult | null>(null);
   const [teamError, setTeamError] = useState<string | null>(null);
   const [runningTeam, setRunningTeam] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  // What a Stop did, or why it could not be confirmed.
+  const [stopNote, setStopNote] = useState<{ text: string; failed?: boolean } | null>(null);
+  // The team run a Stop would end.
+  const running = useRef<Run | null>(null);
+  const taskRef = useRef<HTMLInputElement>(null);
 
   const runRouter = async (overridePrompt?: string) => {
     setRouting(true);
@@ -183,13 +175,44 @@ export function TeamsAndRouterView() {
     ]);
   };
 
+  // A run needs at least one participant who is not muted.
+  const nobody = participants.every((p) => p.muted);
+  const paidOnTeam = participants.some((p) => !p.muted && p.provider !== 'local_builtin');
+
+  const release = () => {
+    running.current = null;
+    setRunningTeam(false);
+    setStopping(false);
+  };
+
+  const stop = async () => {
+    const run = running.current;
+    if (!run) return;
+    setStopNote(null);
+    taskRef.current?.focus();
+    const result = await run.stop(() => setStopping(true));
+    if (result === null || running.current !== run) return;
+    if (result === 'stopped') {
+      release();
+      setStopNote({ text: TEAM_STOPPED });
+      return;
+    }
+    setStopping(false);
+    if (result === 'failed') setStopNote({ text: BOT_STOP_FAILED, failed: true });
+  };
+
   const runTeam = async () => {
+    const run = new Run();
+    running.current = run;
     setRunningTeam(true);
     setTeamError(null);
+    // An earlier result is not shown as if it were this run's.
+    setTeamResult(null);
+    setStopNote(null);
     try {
       const res = await fetch('/api/teams/run', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...run.headers() },
         body: JSON.stringify({
           task: teamTask,
           strategy: teamStrategy,
@@ -201,14 +224,27 @@ export function TeamsAndRouterView() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) {
+      // Already stopped: nothing that comes now is shown.
+      if (run.over) return;
+      if (isStoppedReply(res.status, data)) {
+        setStopNote({ text: TEAM_STOPPED });
+      } else if (!data || (res.ok && !data.admission)) {
+        // An answer with nothing in it says no more than a lost one.
+        setTeamError(TEAM_LOST);
+      } else if (!res.ok) {
         setTeamError(data.error || 'Team run blocked');
-        setTeamResult(null);
       } else {
         setTeamResult(data);
       }
+    } catch {
+      if (!run.over) setTeamError(TEAM_LOST);
     } finally {
-      setRunningTeam(false);
+      run.finish();
+      if (running.current === run) {
+        release();
+        // The run is over: "could not confirm the stop" is no longer the news.
+        setStopNote((note) => (note?.failed ? null : note));
+      }
     }
   };
 
@@ -277,6 +313,11 @@ export function TeamsAndRouterView() {
                 <span className="mono">Est. ${routeDecision.est_cost_usd.toFixed(5)}</span>
               </div>
               <p style={{ margin: '0 0 6px', fontSize: 13.5 }}>{routeDecision.reason}</p>
+              {routeDecision.classified_by && (
+                <p style={{ margin: '0 0 6px', fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  Task type picked by {CLASSIFIED_BY[routeDecision.classified_by] || routeDecision.classified_by}.
+                </p>
+              )}
               <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)' }}>
                 Speculative gate: {routeDecision.speculative_gate.reason} · Escalation path:{' '}
                 {routeDecision.escalation_path.join(' -> ')}
@@ -316,6 +357,7 @@ export function TeamsAndRouterView() {
 
           <div className="input-row" style={{ marginBottom: 10 }}>
             <input
+              ref={taskRef}
               id="team-task-input"
               className="text-input"
               value={teamTask}
@@ -329,9 +371,42 @@ export function TeamsAndRouterView() {
               onChange={(e) => setSteering(e.target.value)}
               placeholder="Optional human steer/constraint…"
             />
-            <button id="run-team-btn" className="btn primary" onClick={runTeam} disabled={runningTeam}>
-              {runningTeam ? 'Running Team…' : 'Run Team Project'}
-            </button>
+            {runningTeam ? (
+              <button
+                key="stop"
+                type="button"
+                className="btn"
+                disabled={stopping}
+                style={{ minHeight: 44, minWidth: 44 }}
+                // The second click of a double click on Run lands here.
+                onClick={(e) => {
+                  if (e.detail < 2) void stop();
+                }}
+              >
+                {stopping ? 'Stopping…' : 'Stop'}
+              </button>
+            ) : (
+              <button key="run" id="run-team-btn" className="btn primary" onClick={runTeam} disabled={nobody} aria-describedby={nobody ? 'team-nobody' : undefined}>
+                Run Team Project
+              </button>
+            )}
+          </div>
+          {!runningTeam && paidOnTeam && teamPrivacy === 'local_only' && (
+            <p style={{ margin: '0 0 10px', fontSize: 13 }}>
+              A paid participant is on the team while the level is Local Only, so the team cannot run. To use it, choose
+              API Allowed (Mixed Team).
+            </p>
+          )}
+          {!runningTeam && nobody && (
+            <p id="team-nobody" style={{ margin: '0 0 10px', fontSize: 13 }}>
+              No one is on the team. Add a local helper, or unmute a participant, to run it.
+            </p>
+          )}
+          <div role="status" aria-live="polite" style={{ marginBottom: 10, overflowWrap: 'anywhere' }}>
+            {runningTeam && (stopping ? 'Stopping…' : 'Running Team…')}
+            {stopNote && (
+              <span style={stopNote.failed ? { color: 'var(--danger-text)' } : undefined}> {stopNote.text}</span>
+            )}
           </div>
 
           <table className="data-table" style={{ marginBottom: 14 }}>
@@ -373,7 +448,7 @@ export function TeamsAndRouterView() {
           </table>
 
           {teamError && (
-            <div className="badge warn" style={{ marginBottom: 12 }}>
+            <div className="badge warn" role="alert" style={{ marginBottom: 12, whiteSpace: 'normal' }}>
               {teamError}
             </div>
           )}
@@ -447,100 +522,6 @@ export function TeamsAndRouterView() {
             </div>
           )}
         </div>
-      </div>
-    </div>
-  );
-}
-
-export function EvalArenaView() {
-  const [report, setReport] = useState<BenchmarkReport | null>(null);
-  const [running, setRunning] = useState(false);
-
-  const runBenchmark = async () => {
-    setRunning(true);
-    try {
-      const res = await fetch('/api/benchmark/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: 'local_builtin',
-          model_id: 'qwen3-4b-local',
-          privacy_class: 'local_only',
-          matched_token_budget: 1200,
-        }),
-      });
-      if (res.ok) setReport(await res.json());
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  return (
-    <div className="content-scroll">
-      <div className="container-wide">
-        <section className="summary-banner">
-          <div>
-            <h2>Matched-Budget Eval Arena (Coding + Extraction)</h2>
-            <p>
-              Measures Solo, Vote (Self-Consistency), Debate (Proposer-Critic-Revise), and Cascade on your hardware with deterministic verifiers, reporting accuracy, tokens, tok/s, latency, cache hit %, and cost — so strategy defaults are backed by evidence, not assumptions.
-            </p>
-          </div>
-          <button id="run-bench-btn" className="btn primary" onClick={runBenchmark} disabled={running}>
-            {running ? 'Benchmarking…' : 'Run Matched-Budget Benchmark'}
-          </button>
-        </section>
-
-        {report && (
-          <div className="card">
-            <div className="card-header">
-              <h3 className="card-title">
-                Benchmark Results ({report.provider}:{report.model_id})
-              </h3>
-              <span className="badge local">Budget: {report.matched_token_budget} tok</span>
-            </div>
-            <p style={{ margin: '0 0 14px', fontSize: 13.5, color: 'var(--text-secondary)' }}>
-              {report.recommendation_plain_language}
-            </p>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Task</th>
-                  <th>Strategy</th>
-                  <th>Accuracy</th>
-                  <th>Verifier</th>
-                  <th>Tokens</th>
-                  <th>Speed</th>
-                  <th>Latency</th>
-                  <th>Cache %</th>
-                  <th>Pareto</th>
-                </tr>
-              </thead>
-              <tbody>
-                {report.rows.map((r, i) => (
-                  <tr key={i}>
-                    <td>{r.task_type}</td>
-                    <td className="mono">{r.strategy}</td>
-                    <td className="mono">{Math.round(r.accuracy * 100)}%</td>
-                    <td>
-                      <span className={`badge ${r.verifier_passed ? 'local' : 'warn'}`}>
-                        {r.verifier_passed ? 'PASS' : 'FAIL'}
-                      </span>
-                    </td>
-                    <td className="mono">{r.total_tokens}</td>
-                    <td className="mono">{r.tok_per_sec} tok/s</td>
-                    <td className="mono">{r.wall_clock_ms} ms</td>
-                    <td className="mono">{Math.round(r.cache_hit_rate * 100)}%</td>
-                    <td>
-                      <span className={`badge ${r.pareto_efficient ? 'local' : ''}`}>
-                        {r.pareto_efficient ? 'Optimal' : 'Dominated'}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
       </div>
     </div>
   );

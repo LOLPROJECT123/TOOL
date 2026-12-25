@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   EventRecord,
   RuntimeAdapterInfo,
@@ -9,12 +9,36 @@ import type {
 } from './types';
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
+import { ImprovePromptButton } from './components/ImprovePromptButton';
+import { cacheLabel, firstTokenLabel, prefixLabel, speedLabel } from './components/cacheMetrics';
 import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
-import { EvalArenaView, TeamsAndRouterView } from './components/Phase2Views';
+import { TeamsAndRouterView } from './components/Phase2Views';
+import { EvalArenaPanel } from './components/EvalArenaPanel';
+import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
+import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
+import { ContextPanel } from './components/ContextPanel';
+import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
+import { ALLOW_PAID_FIRST, decidePaid } from './components/startModel';
+import { DesktopMeter } from './components/DesktopMeter';
+import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
+import { TracePanel } from './components/TracePanel';
+import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
+import { VoiceSettingsPanel } from './components/VoiceSettingsPanel';
+import { OpenSpecPanel } from './components/OpenSpecPanel';
+import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
+import { SkillPacksPanel } from './components/SkillPacksPanel';
+import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
+import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from './components/EngineHostPanel';
+import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
+import { ContextTuckChip } from './components/ContextTuckChip';
+import { useSlashCommands, type BranchResult } from './components/CommandMenu';
+import { OwnCommandsCard } from './components/OwnCommandsCard';
+import { BtwPanel } from './components/BtwPanel';
+import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -30,6 +54,7 @@ type Tab =
   | 'metrics'
   | 'teams'
   | 'benchmark'
+  | 'context'
   | 'fleet'
   | 'blackboard'
   | 'packages'
@@ -59,6 +84,23 @@ const BUILTIN_MODELS = [
   { provider: 'databricks', model_id: 'databricks-llama-3-3-70b-instruct', label: 'Databricks Mosaic AI — Llama 3.3 70B (BYOK)', residency: 'Third-party API' },
   { provider: 'opencode', model_id: 'deepseek-v4.1-flash-free', label: 'OpenCode Zen — DeepSeek V4.1 Flash (BYOK)', residency: 'Third-party API' },
 ];
+
+/** The provider name the chat uses for a model found on this computer. */
+const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
+
+const LOCKED_NOTE = 'Local Only is locked for the gateway. Change it in the privacy menu under the message box.';
+const ENV_LOCKED_NOTE =
+  'Local Only is locked by HARNESS_LOCAL_ONLY where the gateway was started. Remove it there and restart TOOL to change this.';
+
+/** In an error that holds the only copy of the words; watching a reply keeps it. */
+const NOT_PUT_BACK = 'Could not check whether your message was saved, so it was not put back.';
+
+/** The chat's pinned model, or null. Throws when it cannot be read. */
+async function readPin(sessionId: string): Promise<Key | null> {
+  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
+  if (!res.ok) throw new Error('pin');
+  return (await res.json()).pin;
+}
 
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
@@ -97,25 +139,71 @@ export default function App() {
 
   // Composer controls
   const [prompt, setPrompt] = useState('');
-  const [selectedModelKey, setSelectedModelKey] = useState('gemini::gemini-3.5-flash-lite');
-  const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('api_ok');
+  // The model the owner chose, held as the object itself. A chat's pin goes
+  // over it; nothing else replaces it.
+  const [chosen, setChosen] = useState<Selected>({ provider: 'local_builtin', model_id: 'qwen3-4b-local' });
+  const [pinned, setPinned] = useState<{ sessionId: string; model: Key } | null>(null);
+  const [pinVersion, setPinVersion] = useState(0);
+  const [refused, setRefused] = useState<string | null>(null);
+  const [showPicker, setShowPicker] = useState(false);
+  const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('local_only');
   const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
+  // Set once the owner uses the privacy level or the lock: loading leaves them alone then.
+  const privacyTouched = useRef(false);
+  // The last change of the lock sent from this page.
+  const lockChange = useRef<Promise<void> | null>(null);
+  // Set once the owner sends, queues or opens a chat: nothing is selected after that.
+  const started = useRef(false);
+  const pinNow = useRef(false);
+  const [paidNote, setPaidNote] = useState(false);
+  const chosenNow = useRef(chosen);
+  chosenNow.current = chosen;
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
   const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
   const [sending, setSending] = useState(false);
+  // Send takes Stop's place when a reply ends, so it stays off for a second:
+  // a click meant for Stop must not send the draft. Enter in the box still does.
+  const [wasSending, setWasSending] = useState(sending);
+  const [sendHeld, setSendHeld] = useState(0);
+  if (wasSending !== sending) {
+    setWasSending(sending);
+    if (!sending) setSendHeld((n) => n + 1);
+  }
+  useEffect(() => {
+    if (!sendHeld) return;
+    const timer = window.setTimeout(() => setSendHeld(0), 1000);
+    return () => window.clearTimeout(timer);
+  }, [sendHeld]);
+  // Stop takes its focus with it when a reply ends. The frame round the message
+  // box gets it, so an Enter meant for Stop does not send the draft.
+  const stopFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (sending || !stopFocused.current) return;
+    stopFocused.current = false;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    document.querySelector<HTMLElement>('.composer-box')?.focus();
+  }, [sending]);
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [streamMetrics, setStreamMetrics] = useState<{
     tokPerSec: number | null;
     tokSource: 'measured' | 'reported' | 'estimated';
     ttftMs: number | null;
-    ttftSource: 'measured' | 'reported' | 'estimated';
+    ttftSource?: string;
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  /** Held by the call that is sending or queueing the draft, until it is taken. */
+  const takingDraft = useRef<object | null>(null);
   // Session whose reply this tab is currently watching, and the open chat.
   const runSessionRef = useRef<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
+  // An error that stays until the owner types, sends or closes it.
+  const keptError = useRef<string | null>(null);
+  // The chat a kept error is about, while its words do not name it.
+  const keptChat = useRef<string | null>(null);
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
+  // Side question panel (#110): the chat it was opened for and its first question.
+  const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
   const preloadTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -129,7 +217,17 @@ export default function App() {
     } catch { /* ignore */ }
   }, []);
 
-  const updatePrivacyPolicy = async (next: 'local_only' | 'api_ok') => {
+  const updatePrivacyPolicy = (next: 'local_only' | 'api_ok') => {
+    privacyTouched.current = true;
+    const earlier = lockChange.current;
+    lockChange.current = (async () => {
+      await earlier;
+      await sendLockChange(next);
+    })();
+  };
+
+  const sendLockChange = async (next: 'local_only' | 'api_ok') => {
+    privacyTouched.current = true;
     setChatError(null);
     try {
       const res = await fetch('/api/settings/local-only', {
@@ -159,6 +257,17 @@ export default function App() {
   };
 
   const loadInitial = async () => {
+    // The built-in and Local Only until more is known, also if the gateway
+    // cannot be asked. A model chosen by hand meanwhile stays.
+    const waiting: Selected = { provider: 'local_builtin', model_id: 'qwen3-4b-local' };
+    setChosen((now) => (now === chosen ? waiting : now));
+    setPrivacyClass('local_only');
+    const changeBefore = lockChange.current;
+    // A locked gateway always shows, whatever was picked while it was read.
+    const showLock = (lock: { enabled?: boolean; source?: string | null }) => {
+      setLocalOnlyLockSource(lock.source ?? null);
+      if (lock.enabled) setPrivacyClass('local_only');
+    };
     try {
       const [discRes, profRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
         fetch('/api/discovery'),
@@ -169,33 +278,64 @@ export default function App() {
         fetch('/api/usage'),
         fetch('/api/settings/local-only'),
       ]);
-      let gatewayLocked = false;
+      let gatewayOff = false;
       if (lockRes.ok) {
         const lockData = await lockRes.json();
-        gatewayLocked = Boolean(lockData?.enabled);
-        setLocalOnlyLockSource(lockData?.source ?? null);
-        if (gatewayLocked) {
-          setPrivacyClass('local_only');
-        }
+        gatewayOff = lockData?.enabled === false;
+        if (lockChange.current === changeBefore) showLock(lockData ?? {});
+      }
+      if (lockChange.current !== changeBefore) {
+        // Changed from here since it was read: read it again once that is done.
+        void (async () => {
+          let change: Promise<void> | null;
+          let now: { enabled?: boolean; source?: string | null } | null;
+          do {
+            change = lockChange.current;
+            await change;
+            now = await fetch('/api/settings/local-only', { signal: AbortSignal.timeout(10000) })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null);
+          } while (change !== lockChange.current);
+          // Unreadable: the stricter level is shown.
+          if (now) showLock(now);
+          else setPrivacyClass('local_only');
+        })();
       }
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
-        if (d.local_models && d.local_models.length > 0) {
-          const m = d.local_models[0];
-          const rt = m.source_runtime === 'basalt' ? 'basalt' : m.source_runtime === 'ollama' ? 'ollama' : 'magnitude';
-          setSelectedModelKey(`${rt}::${m.path_or_ref || m.name}`);
-          setPrivacyClass('local_only');
-        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'gemini' && p.configured)) {
-          setSelectedModelKey('gemini::gemini-3.5-flash-lite');
-          setPrivacyClass('api_ok');
-        } else if (!gatewayLocked && d.api_providers?.some((p) => p.provider === 'openrouter' && p.configured)) {
-          setSelectedModelKey('openrouter::openai/gpt-4.1-mini');
-          setPrivacyClass('api_ok');
-        } else {
-          setSelectedModelKey('local_builtin::qwen3-4b-local');
-          setPrivacyClass('local_only');
-        }
+        void (async () => {
+          try {
+            const res = await fetch('/api/model-picker/starting-model', { signal: AbortSignal.timeout(10000) });
+            if (!res.ok) return;
+            const start = await res.json();
+            const first = (provider: string, model_id: string) =>
+              setChosen((now) => (now === waiting ? { provider, model_id } : now));
+            if (start.model) {
+              first(chatProvider(start.model.source_runtime), start.model.model_id);
+            } else if (start.changed_only) {
+              setChatError('The models on this computer were changed so they refuse less. Choose one yourself to use it.');
+            } else {
+              // A paid model may start only where there is none on this computer,
+              // and only if the owner allows paid models.
+              const read = (url: string, init?: RequestInit) =>
+                fetch(url, { ...init, signal: AbortSignal.timeout(10000) })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .catch(() => null);
+              const chose = () =>
+                chosenNow.current !== waiting || privacyTouched.current || started.current;
+              const found = { start, scanFoundLocal: Boolean(d.local_models?.length), locked: !gatewayOff, providers: d.api_providers };
+              const answer = await decidePaid(found, read, chose);
+              if (answer.step === 'say' && !pinNow.current) setPaidNote(true);
+              if (answer.step === 'select') {
+                first(answer.paid.provider, answer.paid.model_id);
+                setPrivacyClass('api_ok');
+              }
+            }
+          } catch {
+            // The built-in stays.
+          }
+        })();
       }
       if (profRes.ok) {
         const p = await profRes.json();
@@ -221,10 +361,22 @@ export default function App() {
     loadInitial();
   }, []);
 
+  // The note about paid models goes once a model or privacy level is chosen.
+  useEffect(() => {
+    setPaidNote(false);
+  }, [chosen, pinned, privacyClass]);
 
-  const modelOptions = useMemo(() => {
+  // The llama.cpp server TOOL started (#118).
+  const hosted = useHostedModel();
+
+  const pinModel = pinned && pinned.sessionId === activeSessionId ? pinned.model : null;
+  pinNow.current = Boolean(pinModel);
+  const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
+  const wantedKey = modelKey(wanted);
+
+  const modelOptions = useMemo((): ChatOption[] => {
     const detected = (discovery?.local_models ?? []).map((m) => ({
-      provider: m.source_runtime === 'ollama' ? 'ollama' : m.source_runtime === 'lmstudio' ? 'lmstudio' : 'llamacpp',
+      provider: chatProvider(m.source_runtime),
       model_id: m.path_or_ref || m.name,
       label: `${m.name} (${m.source_runtime}, ${m.quant})`,
       residency: 'Local',
@@ -232,17 +384,74 @@ export default function App() {
     }));
     return [
       ...detected,
+      ...hostedModelEntries(hosted, wantedKey),
       ...BUILTIN_MODELS.map((b) => ({ ...b, endpoint: undefined as string | undefined })),
     ];
-  }, [discovery]);
+  }, [discovery, hosted, wantedKey]);
 
-  const selectedModel = useMemo(() => {
-    const [prov, mid] = selectedModelKey.split('::');
-    return (
-      modelOptions.find((m) => m.provider === prov && m.model_id === mid) ??
-      modelOptions[0]
-    );
-  }, [modelOptions, selectedModelKey]);
+  // Shown in the chat. New chats record the owner's choice, never another
+  // chat's pin.
+  const selection = resolveSelection(modelOptions, wanted, refused);
+  const selectedModel = selection.model;
+  const baseModel = resolveSelection(modelOptions, chosen, refused).model;
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    let stale = false;
+    readPin(activeSessionId)
+      .then((model) => {
+        if (!stale) setPinned(model ? { sessionId: activeSessionId, model } : null);
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [activeSessionId, pinVersion]);
+
+  const chooseFromPicker = (m: PickedModel) => {
+    if (pinModel) {
+      setChatError('This chat has a pinned model. Remove the pin to use another one here.');
+      return;
+    }
+    setRefused(null);
+    setChosen({ provider: m.provider, model_id: m.model_id, hosted: m.hosted, endpoint: m.endpoint ?? undefined, name: m.name, fromPicker: true });
+    setShowPicker(false);
+  };
+
+  /**
+   * The model to send to, checked for this chat. Its pin is read now, not
+   * from the screen. Returns a plain message when nothing may be sent.
+   */
+  const modelForSend = async (sid: string): Promise<{ model: ChatOption } | { error: string }> => {
+    let pin: Key | null;
+    try {
+      pin = await readPin(sid);
+    } catch {
+      return { error: "Could not check this chat's pinned model, so nothing was sent." };
+    }
+    // What is on screen changes only if this chat is still the one shown.
+    const shown = () => (activeSessionRef.current ?? sid) === sid;
+    if (shown()) setPinned(pin ? { sessionId: sid, model: pin } : null);
+    const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
+    const options = [...modelOptions, ...hostedModelEntries(hosted, modelKey(want))];
+    const found = resolveSelection(options, want, null);
+    if (found.problem === 'stopped') return { error: HOSTED_STOPPED_MESSAGE };
+    if (found.problem) return { error: UNAVAILABLE_MESSAGE };
+    // A choice from the picker is checked again, even if the chat lists it too.
+    if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
+    const answer = await askToUse({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id, hosted: want.hosted });
+    if ('unconfirmed' in answer) return { error: MODEL_NOT_CONFIRMED };
+    if ('why' in answer) {
+      if (shown()) setRefused(modelKey(want));
+      const why = answer.why || UNAVAILABLE_MESSAGE;
+      return { error: pin ? `${why} This chat's pinned model was not replaced.` : why };
+    }
+    if (shown()) setRefused(null);
+    const picked = answer.picked;
+    return {
+      model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: picked.endpoint ?? undefined },
+    };
+  };
 
   const handleRescan = async () => {
     setScanning(true);
@@ -272,13 +481,22 @@ export default function App() {
       body: JSON.stringify({ provider: keyProvider, api_key: apiKeyInput }),
     });
     if (res.ok) {
-      setKeyStatus(`Saved ${keyProvider} key in in-memory vault (never stored plaintext; re-enter after restart).`);
+      const answer: { kept?: boolean; notice?: string } | null = await res.json().catch(() => null);
+      const where =
+        answer?.kept === true
+          ? " in your system's key store. It stays after a restart."
+          : answer?.kept === false
+            ? ' in memory only. Enter it again after a restart.'
+            : '.';
+      const done = apiKeyInput.trim() ? `Saved the ${keyProvider} key${where}` : `Removed the ${keyProvider} key.`;
+      setKeyStatus(answer?.notice ? `${done} ${answer.notice}` : done);
       setApiKeyInput('');
       handleRescan();
     }
   };
 
   const ensureSession = async (): Promise<string> => {
+    started.current = true;
     if (activeSessionId) return activeSessionId;
     const res = await fetch('/api/sessions', {
       method: 'POST',
@@ -286,8 +504,8 @@ export default function App() {
       body: JSON.stringify({
         title: prompt.trim().slice(0, 42) || 'New Local Session',
         privacy_class: privacyClass,
-        provider: selectedModel.provider,
-        model_id: selectedModel.model_id,
+        provider: baseModel.provider,
+        model_id: baseModel.model_id,
         efficiency_mode: efficiencyMode,
         explanation_level: explanationLevel,
         runtime_adapter: 'native',
@@ -300,14 +518,15 @@ export default function App() {
   };
 
   const handleNewChat = async () => {
+    started.current = true;
     const res = await fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title: `Session ${sessions.length + 1}`,
         privacy_class: privacyClass,
-        provider: selectedModel.provider,
-        model_id: selectedModel.model_id,
+        provider: baseModel.provider,
+        model_id: baseModel.model_id,
         efficiency_mode: efficiencyMode,
         explanation_level: explanationLevel,
         runtime_adapter: 'native',
@@ -322,11 +541,18 @@ export default function App() {
     }
   };
 
-  // Predictive preload while typing (debounced)
+  // Only if the owner turned loading while typing on (debounced). Otherwise
+  // typing sends nothing.
+  const typingLoads = useTypingLoads();
+  const lockNote =
+    localOnlyLockSource === 'env' ? ENV_LOCKED_NOTE : localOnlyLockSource !== null ? LOCKED_NOTE : undefined;
   const handlePromptChange = (val: string) => {
+    // Someone who types at once stays on the built-in model.
+    started.current = true;
     setPrompt(val);
+    setChatError((e) => (e === keptError.current ? null : e));
     if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
-    if (val.trim().length > 8 && selectedModel) {
+    if (typingLoads && val.trim().length > 8 && selectedModel) {
       preloadTimer.current = window.setTimeout(() => {
         fetch('/api/warm-pool/preload', {
           method: 'POST',
@@ -335,9 +561,7 @@ export default function App() {
             provider: selectedModel.provider,
             model_id: selectedModel.model_id,
           }),
-        })
-          .then(() => fetch('/api/warm-pool').then((r) => r.json()).then(setWarmPool))
-          .catch(() => {});
+        }).catch(() => {});
       }, 450);
     }
   };
@@ -386,7 +610,12 @@ export default function App() {
   };
 
   /** Read one run's SSE stream (fresh send or re-attach) into the chat view. */
-  const consumeRunStream = async (res: Response, reqStart: number, reattached: boolean) => {
+  const consumeRunStream = async (
+    res: Response,
+    reqStart: number,
+    reattached: boolean,
+    onError?: (why: string) => void,
+  ) => {
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -429,12 +658,7 @@ export default function App() {
         accText += delta;
         setStreamingText(accText);
         const elapsedSec = Math.max((performance.now() - reqStart) / 1000, 0.05);
-        const ttftSource: 'measured' | 'reported' | 'estimated' =
-          payload.ttft_source === 'measured'
-            ? 'measured'
-            : payload.ttft_source === 'upper_bound_full_response'
-              ? 'reported'
-              : 'estimated';
+        const ttftSource = typeof payload.ttft_source === 'string' ? payload.ttft_source : undefined;
         const tokSource: 'measured' | 'reported' | 'estimated' =
           payload.tok_per_sec_source === 'measured'
             ? 'measured'
@@ -457,8 +681,16 @@ export default function App() {
       } else if (currentEvent === 'error') {
         outcome = 'error';
         setChatError(payload.error || 'Streaming error');
+        // A declined reply is not kept, so what was shown of it goes too.
+        if (payload.declined) setStreamingText(null);
+        onError?.(payload.error || '');
       } else if (currentEvent === 'cancelled') {
         outcome = 'cancelled';
+        if (payload.saved === false) {
+          // Keep the text on screen: it is the only copy.
+          outcome = 'error';
+          setChatError('The reply was stopped, but what was written could not be saved. Copy it now if you need it.');
+        }
       } else if (currentEvent === 'done') {
         outcome = 'done';
         if (payload.compaction?.snapshot_id) setLastCompactionId(payload.compaction.snapshot_id);
@@ -490,7 +722,7 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     runSessionRef.current = sid;
-    setChatError(null);
+    setChatError((e) => (e === keptError.current || e?.includes(NOT_PUT_BACK) ? e : null));
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
@@ -501,7 +733,8 @@ export default function App() {
       });
       if (!res.ok || !res.body) return;
       const outcome = await consumeRunStream(res, performance.now(), true);
-      if (outcome === 'done' && !controller.signal.aborted) {
+      // A stopped reply is saved with the chat, so the live copy goes too.
+      if ((outcome === 'done' || outcome === 'cancelled') && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
@@ -519,56 +752,270 @@ export default function App() {
     }
   };
 
-  const sendMessage = async (overrideText?: string, overrideLevel?: typeof explanationLevel) => {
+  /**
+   * Whether the gateway saved `text` as a message after event `after`, read
+   * from the chat itself. Null when the chat cannot be read.
+   */
+  const wasSaved = async (sid: string, text: string, after: number): Promise<boolean | null> => {
+    try {
+      const res = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
+      const list: EventRecord[] | null = res.ok ? await res.json() : null;
+      if (!Array.isArray(list)) return null;
+      if (sid === activeSessionRef.current) setEvents(list);
+      return list.some((e) => e.seq > after && e.actor_kind === 'user' && e.payload?.text === text);
+    } catch {
+      return null;
+    }
+  };
+
+  /** Take the sent words out of the box, keeping anything typed since. */
+  const removeSent = (sent: string) =>
+    setPrompt((draft) => (draft.startsWith(sent) ? draft.slice(sent.length).trimStart() : draft));
+
+  /** An error about chat `sid`: names it once another chat is open. */
+  const about = (sid: string, why: string) => {
+    if (!activeSessionRef.current || activeSessionRef.current === sid) return why;
+    const name = `the chat “${sessions.find((s) => s.id === sid)?.title ?? 'you were in'}”`;
+    return /this chat/i.test(why)
+      ? why.replace(/this chat/i, (found) => found[0] + name.slice(1))
+      : `In ${name}: ${why}`;
+  };
+
+  // `typed` is what the composer held, when the words came from it.
+  const sendMessage = async (
+    overrideText?: string,
+    overrideLevel?: typeof explanationLevel,
+    typed: string | undefined = overrideText === undefined ? prompt : undefined,
+  ) => {
     const text = (overrideText ?? prompt).trim();
-    if (!text || sending) return;
+    if (!text) return;
+    started.current = true;
+    setPaidNote(false);
+    // Words that were not taken go back before anything typed since, once.
+    const putBack = (words: string) =>
+      setPrompt((draft) => (draft && draft !== words ? `${words}\n\n${draft}` : words));
+    // Slash input has already cleared the box, so words not sent go back.
+    const giveBack = () => {
+      if (overrideText !== undefined && typed !== undefined) putBack(typed);
+    };
+    // A second Enter must not take the same draft again.
+    if (typed !== undefined && takingDraft.current) {
+      giveBack();
+      return;
+    }
+    // The command parser answered after another chat was opened. The words
+    // belong to the chat open at Enter: the gateway sends them from its queue,
+    // so nothing of that reply shows here.
+    if (activeSessionId && activeSessionRef.current !== activeSessionId) {
+      void queueDraft('queue', text).then((problem) => {
+        if (problem) giveBack();
+      });
+      return;
+    }
+    if (sending) {
+      // A typed message waits its turn; the other buttons do nothing meanwhile.
+      if (overrideText === undefined) void queueDraft('queue');
+      else giveBack();
+      return;
+    }
+    // With no chat yet there is no pin: check before making one.
+    if (!activeSessionId && selection.problem) {
+      setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
+      giveBack();
+      return;
+    }
     setChatError(null);
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
+    const mine = {};
+    if (typed !== undefined) takingDraft.current = mine;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const reqStart = performance.now();
+    // Set once the words are on their way to the gateway.
+    let posted = false;
+    // A chat whose running reply to watch once this send is done.
+    let watch: string | null = null;
     try {
       const sid = await ensureSession();
       runSessionRef.current = sid;
-      if (!overrideText) setPrompt('');
+      const target = await modelForSend(sid);
+      if (controller.signal.aborted) {
+        giveBack();
+        return;
+      }
+      if ('error' in target) {
+        setChatError(target.error);
+        setStreamingText(null);
+        giveBack();
+        return;
+      }
+      if (!overrideText && typed !== undefined) removeSent(typed);
+      // The draft is taken (slash input cleared the box already).
+      if (takingDraft.current === mine) takingDraft.current = null;
+      const lastSeq = events.reduce((n, e) => (e.session_id === sid ? Math.max(n, e.seq) : n), 0);
+      // After a failure the words go back only if the gateway did not save
+      // them, so they are never there twice.
+      const unsure = (why: string) =>
+        typed === undefined
+          ? why
+          : `${why} ${NOT_PUT_BACK} Your message: ${typed}`;
+      const failed = async (why: string, notSaved: boolean) => {
+        const saved = notSaved ? false : await wasSaved(sid, text, lastSeq);
+        if (saved === false && typed !== undefined) putBack(typed);
+        setChatError(saved === null ? unsure(about(sid, why)) : about(sid, why));
+        setStreamingText(null);
+      };
+      posted = true;
       const res = await fetch(`/api/sessions/${sid}/messages/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         signal: controller.signal,
         body: JSON.stringify({
           text,
-          provider: selectedModel.provider,
-          model_id: selectedModel.model_id,
-          endpoint: selectedModel.endpoint,
+          provider: target.model.provider,
+          model_id: target.model.model_id,
+          endpoint: target.model.endpoint,
           privacy_class: privacyClass,
           explanation_level: overrideLevel ?? explanationLevel,
         }),
+      }).catch(async (err: Error) => {
+        if (err.name !== 'AbortError') await failed(err.message || 'Failed to send message', false);
+        return null;
       });
+      if (!res) return;
       if (!res.ok || !res.body) {
         const errData = await res.json().catch(() => ({}));
-        setChatError(errData.error || `Failed to stream message (${res.status})`);
-        setStreamingText(null);
+        // Another reply got there first: keep the words by queueing them.
+        if (res.status === 409 && errData.status === 'working') {
+          // The reply may be to this very message: a request the browser
+          // sent again after a dropped connection finds it already saved.
+          const saved = await wasSaved(sid, text, lastSeq);
+          if (saved === true) {
+            watch = sid;
+          } else if (saved === null) {
+            setChatError(unsure(about(sid, errData.error || 'This chat is still working on a reply.')));
+          } else {
+            const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
+            // Not queued (a full queue, say): the words go back in the box.
+            if (problem && typed !== undefined) putBack(typed);
+            if (problem) {
+              keptChat.current = activeSessionRef.current === sid ? sid : null;
+              setChatError((keptError.current = about(sid, problem)));
+            }
+          }
+          setStreamingText(null);
+          return;
+        }
+        // These are refused before the message is stored. After any other
+        // answer it may have been stored, so the chat is read first.
+        const refused = [400, 401, 403, 404, 409, 413].includes(res.status);
+        await failed(errData.error || `Failed to stream message (${res.status})`, refused);
         return;
       }
 
-      const outcome = await consumeRunStream(res, reqStart, false);
-      if (outcome === 'done' && !controller.signal.aborted) {
+      let streamError: string | null = null;
+      const outcome = await consumeRunStream(res, reqStart, false, (why) => {
+        streamError = why;
+      });
+      // A stopped reply is saved with the chat, so the live copy goes too.
+      if ((outcome === 'done' || outcome === 'cancelled') && !controller.signal.aborted) {
         setStreamingText(null);
         setStreamMetrics(null);
       }
       await refreshAfterRun(sid);
+      // Words the chat does not hold come back. Stored ones can be copied there.
+      const why = streamError as string | null;
+      if (why !== null && typed !== undefined) {
+        const saved = await wasSaved(sid, text, lastSeq);
+        if (saved === false) putBack(typed);
+        else if (saved === null) setChatError(unsure(about(sid, why)));
+        else if (why.startsWith('Blocked by ')) {
+          setChatError(about(sid, `${why} Your message is in the chat. Nothing was sent to a model.`));
+        }
+      }
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
         setChatError((err as Error)?.message || 'Failed to send message');
+        if (!posted) giveBack();
       }
     } finally {
+      if (takingDraft.current === mine) takingDraft.current = null;
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
         runSessionRef.current = null;
         setSending(false);
       }
+      if (watch) void attachToRun(watch);
+    }
+  };
+
+  const queuedModel = (model: ChatOption, level?: typeof explanationLevel) => ({
+    provider: model.provider,
+    model_id: model.model_id,
+    endpoint: model.endpoint,
+    privacy_class: privacyClass,
+    explanation_level: level ?? explanationLevel,
+  });
+
+  const chatQueue = useChatQueue({
+    sessionId: activeSessionId,
+    watching: sending,
+    currentModel: selectedModel.model_id,
+    onSent: (sid) => {
+      fetch(`/api/sessions/${sid}/events?after_seq=0`)
+        .then((r) => r.json())
+        .then((data) => {
+          if (sid === activeSessionRef.current && Array.isArray(data)) setEvents(data);
+        })
+        .then(() => attachToRun(sid))
+        .catch(() => {});
+    },
+  });
+
+  /**
+   * Send the draft while a reply is being written. `parsed` is what the
+   * command parser read the draft as. A returned message says why it was not
+   * queued; the words then stay in the box.
+   */
+  const queueDraft = async (mode: SendMode, parsed?: string): Promise<string | null> => {
+    started.current = true;
+    const typed = prompt;
+    const text = parsed ?? typed.trim();
+    // The chat that was open at Enter, even if another one is open by now.
+    const sid = activeSessionId ?? runSessionRef.current;
+    const stays = 'Your words are still in the box.';
+    if (!text || !sid || takingDraft.current) return `This could not be queued. ${stays}`;
+    // A command is run, never sent to a model.
+    if (parsed === undefined && text.startsWith('/')) {
+      void slash.submit(mode);
+      return null;
+    }
+    // Names the chat when it is no longer the one on screen.
+    const notQueued = (why: string) => {
+      const elsewhere = activeSessionRef.current !== sid;
+      const title = sessions.find((s) => s.id === sid)?.title;
+      const where = elsewhere ? ` in the chat “${title ?? 'you were in'}”` : '';
+      keptChat.current = elsewhere ? null : sid;
+      setChatError((keptError.current = elsewhere ? `Not queued${where}: ${why}` : why));
+      return `This could not be queued${where}. ${stays}`;
+    };
+    setChatError(null);
+    const mine = {};
+    takingDraft.current = mine;
+    try {
+      const target = await modelForSend(sid);
+      if ('error' in target) return notQueued(target.error);
+      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
+      if (problem) return notQueued(problem);
+      removeSent(typed);
+      return null;
+    } catch {
+      // Thrown words must still come back, so this is an answer too.
+      return notQueued('The gateway could not be reached.');
+    } finally {
+      if (takingDraft.current === mine) takingDraft.current = null;
     }
   };
 
@@ -577,6 +1024,15 @@ export default function App() {
     activeSessionRef.current = activeSessionId;
     if (!activeSessionId) return;
     const sid = activeSessionId;
+    // A kept error that is now about another chat says which one.
+    const of = keptChat.current;
+    const was = keptError.current;
+    if (of && was && of !== sid) {
+      const named = about(of, was);
+      keptChat.current = null;
+      keptError.current = named;
+      setChatError((e) => (e === was ? named : e));
+    }
     fetch(`/api/sessions/${sid}/events?after_seq=0`)
       .then((r) => r.json())
       .then((data) => {
@@ -614,7 +1070,11 @@ export default function App() {
   const handleManualCompact = async () => {
     if (!activeSessionId) return;
     const res = await fetch(`/api/sessions/${activeSessionId}/compact`, { method: 'POST' });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      window.alert(`${data.error ?? `Could not tuck messages away (${res.status}).`}`);
+      return;
+    }
     if (data.ok && data.compaction?.snapshot_id) {
       setLastCompactionId(data.compaction.snapshot_id);
       const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
@@ -623,24 +1083,85 @@ export default function App() {
   };
 
   const handleUndoCompact = async (snapshotId: string) => {
-    const res = await fetch(`/api/compaction/${snapshotId}/undo`, { method: 'POST' });
-    if (res.ok && activeSessionId) {
+    const res = await fetch(`/api/compaction/${encodeURIComponent(snapshotId)}/undo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // A branch's copied summary belongs to its parent chat: the gateway refuses it here.
+      body: JSON.stringify(activeSessionId ? { session_id: activeSessionId } : {}),
+    });
+    if (!res.ok) {
+      // 409: a stored copy or the log failed its hash check; nothing changed.
+      const d = await res.json().catch(() => ({}));
+      throw new Error(d.error ?? `Could not put them back (${res.status}).`);
+    }
+    if (activeSessionId) {
       setLastCompactionId(null);
       const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
       if (r.ok) setEvents(await r.json());
     }
   };
 
-  const latestMetrics = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].payload?.metrics) return events[i].payload.metrics;
+  // `/branch`: copy the open chat and go on in the copy (#110).
+  const branchChat = async (name: string): Promise<BranchResult> => {
+    const from = activeSessionId;
+    if (!from) return { problem: 'Open or start a chat first.' };
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(from)}/branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(name ? { label: name } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.session) return { problem: data.error ?? `The chat could not be copied (${res.status}).` };
+      setSessions((prev) => [data.session as SessionRecord, ...prev]);
+      // Another chat opened meanwhile stays open.
+      const open = activeSessionRef.current === from;
+      if (open) {
+        started.current = true;
+        setActiveSessionId(data.branch_id);
+        setEvents([]);
+        setTab('chat');
+      }
+      const where = open ? 'Copied. You are in the copy.' : 'Copied. The copy is in your chat list.';
+      return { note: [where, ...(data.notes ?? [])].join(' ') };
+    } catch {
+      return { problem: 'Could not reach the gateway, so the chat may not have been copied. Look at your chat list.' };
     }
-    return null;
-  }, [events]);
+  };
 
-  const contextPct = latestMetrics
-    ? Math.min(100, Math.round((latestMetrics.context_used / Math.max(1, latestMetrics.context_limit)) * 100))
-    : 0;
+  const queueCommand = { queue: chatQueue.show };
+  // Slash commands (#110): each calls what its button calls.
+  const slash = useSlashCommands({
+    text: prompt,
+    setText: handlePromptChange,
+    sessionId: activeSessionId,
+    running: sending,
+    // Slash input hands over composer words (`//x`, a path), so they can be put back.
+    send: (text?: string) => sendMessage(text, undefined, prompt),
+    queue: (text, mode) => queueDraft(mode, text),
+    actions: {
+      new: handleNewChat,
+      sessions: () => {
+        setSidebarOpen(true);
+        window.setTimeout(() => document.querySelector<HTMLInputElement>('input[aria-label="Search chats"]')?.focus(), 0);
+      },
+      ...queueCommand,
+      compact: handleManualCompact,
+      branch: branchChat,
+      stop: stopGeneration,
+      model: () => document.getElementById('model-picker')?.focus(),
+      settings: () => setTab('settings'),
+      usage: () => setTab('metrics'),
+      approvals: () => setTab('terminal'),
+      skills: () => setTab('terminal'),
+      memory: () => setTab('terminal'),
+      agents: () => setTab('agents'),
+      eval: () => setTab('benchmark'),
+      btw: (question) => {
+        if (activeSessionId) setBtw({ sid: activeSessionId, question, n: Date.now() });
+      },
+    },
+  });
 
   return (
     <div className={`app-shell ${sidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`}>
@@ -683,6 +1204,7 @@ export default function App() {
           {([
             ['codex','⌘','IDE · Codex','Worktrees'],
             ['terminal','>_','Terminal','Sandbox'],
+            ['context','▥','Context','Chat'],
             ['benchmark','◈','Benchmark · Eval','Arena'],
             ['packages','▤','Packages','Audit'],
           ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
@@ -703,9 +1225,9 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <label className="local-only-toggle">
-          <span><strong>Local Only</strong><small>Block paid API calls · free local path</small></span>
-          <input type="checkbox" checked={privacyClass==='local_only'} onChange={(e)=>setPrivacyClass(e.target.checked?'local_only':'api_ok')} aria-label="Local Only mode" />
+        <label className="local-only-toggle" title={lockNote}>
+          <span><strong>Local Only</strong><small id="local-only-note">{lockNote ?? 'Block paid API calls · free local path'}</small></span>
+          <input type="checkbox" checked={privacyClass==='local_only' || localOnlyLockSource !== null} disabled={localOnlyLockSource !== null} onChange={(e)=>{privacyTouched.current=true;setPrivacyClass(e.target.checked?'local_only':'api_ok');}} aria-label="Local Only mode" aria-describedby="local-only-note" />
         </label>
 
         <div className="section-label">Recent</div>
@@ -720,6 +1242,7 @@ export default function App() {
                 key={s.id}
                 className={`session-item ${activeSessionId === s.id && tab === 'chat' ? 'active' : ''}`}
                 onClick={() => {
+                  started.current = true;
                   setActiveSessionId(s.id);
                   setTab('chat');
                 }}
@@ -895,9 +1418,9 @@ export default function App() {
                             <tr key={i}>
                               <td>{g.vendor}</td>
                               <td className="mono">{g.name}</td>
-                              <td className="mono">{g.vram_free_gb} / {g.vram_total_gb} GB</td>
+                              <td className="mono">{gpuMemory(g, discovery.gpus.source)}</td>
                               <td>{g.primary_backend} / {g.fallback_backend}</td>
-                              <td className="mono">{g.est_bandwidth_gbps} GB/s</td>
+                              <td className="mono">{gpuBandwidth(g)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -956,7 +1479,7 @@ export default function App() {
                           </div>
                           <p style={{ margin: '0 0 8px', fontSize: 13, color: 'var(--text-secondary)' }}>{p.description}</p>
                           <div className="mono" style={{ color: 'var(--text-muted)' }}>
-                            Quant: {p.quant_preference} · KV: {p.kv_cache_type} · Warm pool: {p.warm_pool_size} · SSD wear cap: {p.wear_budget_gb_per_day} GB/day
+                            Quant: {p.quant_preference} · KV: {p.kv_cache_type} · SSD wear cap: {p.wear_budget_gb_per_day} GB/day
                           </div>
                         </div>
                       );
@@ -1004,13 +1527,20 @@ export default function App() {
                       )}
                     </div>
 
+                    <ModelPicker
+                      sessionId={activeSessionId}
+                      privacyClass={privacyClass}
+                      onChoose={chooseFromPicker}
+                      onPinChange={() => setPinVersion((v) => v + 1)}
+                    />
+
                     <div className="card">
                       <div className="card-header">
                         <h3 className="card-title">BYOK API Providers (All Wired)</h3>
                         <span className="badge api">Third-party API</span>
                       </div>
                       <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys stay in memory only (OS keychain planned) and are hard-blocked on Local Only sessions.
+                        All major providers are wired behind one interface. Add any key you have (e.g., Claude &amp; Gemini) — keys are kept in your system&apos;s key store, or in memory only when it can&apos;t keep them, and are hard-blocked on Local Only sessions.
                       </p>
                       <div className="kv-list" style={{ marginBottom: 10 }}>
                         {discovery.api_providers.map((ap) => (
@@ -1068,6 +1598,7 @@ export default function App() {
                   </div>
                 </>
               )}
+              <EngineHostPanel />
             </div>
           </div>
         )}
@@ -1110,20 +1641,12 @@ export default function App() {
                 {events.map((ev) => (
                   <div key={ev.id} className={`msg ${ev.actor_kind}`}>
                     <div className="msg-bubble">
-                      {ev.actor_kind === 'assistant' ? (
+                      {ev.event_type === 'compaction_summary' && ev.payload?.snapshot_id && !ev.compacted ? (
+                        <ContextTuckChip event={ev} onPutBack={handleUndoCompact} />
+                      ) : ev.actor_kind === 'assistant' ? (
                         <MarkdownRenderer content={ev.payload?.text ?? ''} />
                       ) : (
                         ev.payload?.text ?? ''
-                      )}
-                      {ev.event_type === 'compaction_summary' && ev.payload?.snapshot_id && (
-                        <div style={{ marginTop: 8 }}>
-                          <button
-                            className="btn sm"
-                            onClick={() => handleUndoCompact(ev.payload.snapshot_id!)}
-                          >
-                            Undo Compaction
-                          </button>
-                        </div>
                       )}
                     </div>
                     <div className="msg-footer">
@@ -1157,12 +1680,16 @@ export default function App() {
                           </>
                         )}
                       </div>
+                      {(ev.payload as { stopped_early?: boolean } | undefined)?.stopped_early && (
+                        <span className="metrics-chip">Stopped early · tokens and cost not reported</span>
+                      )}
+                      {((ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off || (ev.payload as { cut_off?: boolean } | undefined)?.cut_off) && <span className="metrics-chip">Cut off · reached the length limit</span>}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
-                          {ev.payload.metrics.tok_per_sec} tok/s (reported) · TTFT {ev.payload.metrics.ttft_ms}ms (reported)
-                          {ev.payload.metrics.warm_start ? ' (warm)' : ` (cold +${ev.payload.metrics.cold_load_ms}ms)`}
-                          {' · '}cache {Math.round(ev.payload.metrics.cache_hit_rate * 100)}%
-                          {' · '}${ev.payload.metrics.est_cost_usd.toFixed(5)}
+                          {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source)} · {firstTokenLabel(ev.payload.metrics.ttft_ms, ev.payload.metrics.ttft_source)}
+                          {' · '}{cacheLabel(ev.payload.metrics)}
+                          {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
+                          {' · '}{replyCost(ev.payload.metrics)}
                         </span>
                       )}
                     </div>
@@ -1183,9 +1710,7 @@ export default function App() {
                             ? `${streamMetrics.tokPerSec} tok/s (${streamMetrics.tokSource})`
                             : '— tok/s'}
                           {' · '}
-                          {streamMetrics.ttftMs !== null
-                            ? `TTFT ${streamMetrics.ttftMs}ms (${streamMetrics.ttftSource})`
-                            : 'TTFT n/a'}
+                          {firstTokenLabel(streamMetrics.ttftMs, streamMetrics.ttftSource)}
                         </span>
                       </div>
                     )}
@@ -1195,42 +1720,92 @@ export default function App() {
             </div>
 
             <div className="composer-dock">
+              <div role="status">
+                {paidNote && (
+                  <div className="context-meter" style={{ marginBottom: 8 }}>
+                    <span>{ALLOW_PAID_FIRST}</span>
+                    <button type="button" className="btn sm" aria-label="Close this note" onClick={() => setPaidNote(false)}>
+                      Close
+                    </button>
+                  </div>
+                )}
+              </div>
               {chatError && (
-                <div className="context-meter" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
-                  <span>{chatError}</span>
+                <div className="context-meter chat-error" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
+                  <span tabIndex={0}>{chatError}</span>
+                  <button type="button" className="btn sm" aria-label="Close this message" onClick={() => setChatError(null)}>
+                    Close
+                  </button>
                 </div>
               )}
+              <DesktopMeter
+                chatId={activeSessionId}
+                selectedModel={selectedModel.model_id}
+                selectedProvider={selectedModel.provider}
+                sending={sending}
+                refreshKey={events.length}
+              />
               <div className="context-meter">
                 <div className="control-group">
-                  <span>
-                    Context: {latestMetrics ? `${latestMetrics.context_used} / ${latestMetrics.context_limit} tok (${contextPct}%)` : '0 / 16384 tok'}
-                  </span>
-                  <div className="meter-bar" aria-label="Context usage meter">
-                    <div className="meter-fill" style={{ width: `${contextPct}%` }} />
-                  </div>
-                </div>
-                <div className="control-group">
                   <button className="btn sm" onClick={handleManualCompact} disabled={!activeSessionId}>
-                    Compact Now
+                    Tuck away earlier messages
                   </button>
                   {lastCompactionId && (
-                    <button className="btn sm" onClick={() => handleUndoCompact(lastCompactionId)}>
-                      Undo Last Compaction
+                    <button
+                      className="btn sm"
+                      onClick={() =>
+                        handleUndoCompact(lastCompactionId).catch((e) =>
+                          window.alert(e instanceof Error ? `${e.message} Nothing was changed.` : String(e)),
+                        )
+                      }
+                    >
+                      Put back last tucked-away messages
                     </button>
                   )}
                 </div>
               </div>
 
-              <div className="composer-box">
+              {showPicker && (
+                <div style={{ maxHeight: '50vh', overflow: 'auto' }}>
+                  <ModelPicker
+                    sessionId={activeSessionId}
+                    privacyClass={privacyClass}
+                    prompt={prompt}
+                    current={{ provider: selectedModel.provider, model_id: selectedModel.model_id, hosted: selectedModel.hosted }}
+                    onChoose={chooseFromPicker}
+                    onPinChange={() => setPinVersion((v) => v + 1)}
+                  />
+                </div>
+              )}
+              {btw && btw.sid === activeSessionId && (
+                <BtwPanel
+                  key={btw.n}
+                  sessionId={btw.sid}
+                  question={btw.question}
+                  onAsked={() => setBtw((b) => b && { ...b, question: '' })}
+                  models={modelOptions}
+                  current={selectedModel}
+                  checkCurrent={modelForSend}
+                  privacyClass={privacyClass}
+                  onClose={() => setBtw(null)}
+                  onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
+                />
+              )}
+              {chatQueue.panel}
+              {slash.menu}
+              <div className="composer-box" tabIndex={-1}>
                 <textarea
                   id="chat-composer"
-                  placeholder="Ask anything… (typing preloads your selected model in the warm pool)"
+                  placeholder="Ask anything…"
                   value={prompt}
                   onChange={(e) => handlePromptChange(e.target.value)}
+                  {...slash.inputProps}
                   onKeyDown={(e) => {
+                    if (slash.onKeyDown(e)) return;
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      sendMessage();
+                      if (sending && sendModeOf(e) !== 'queue') void queueDraft(sendModeOf(e));
+                      else void slash.submit();
                     }
                   }}
                 />
@@ -1240,18 +1815,27 @@ export default function App() {
                       + Attach
                       <input type="file" accept=".txt,.md,.json,.csv,.rs,.ts,.tsx,.py" hidden onChange={async (e) => { const f=e.target.files?.[0]; if(f){ const t=await f.text(); handlePromptChange((prompt?prompt+'\n\n':'')+'File: '+f.name+'\n'+t.slice(0,20000)); } e.target.value=''; }} />
                     </label>
+                    <button type="button" className="btn sm" aria-expanded={showPicker} onClick={() => setShowPicker((v) => !v)}>
+                      {showPicker ? 'Close picker' : 'Model picker'}
+                    </button>
+                    <ImprovePromptButton text={prompt} sessionId={activeSessionId} onAccept={handlePromptChange} />
                     <select
                       id="model-picker"
                       className="select-pill"
                       aria-label="Select model"
-                      value={selectedModelKey}
+                      value={wantedKey}
+                      disabled={!!pinModel}
+                      title={pinModel ? 'This chat has a pinned model. Remove the pin in the model picker to change it.' : undefined}
                       onChange={(e) => {
                         const val = e.target.value;
-                        setSelectedModelKey(val);
+                        const next = modelOptions.find((m) => modelKey(m) === val);
+                        if (next) setChosen({ provider: next.provider, model_id: next.model_id, hosted: next.hosted });
+                        setRefused(null);
                       }}
                     >
+                      {!selection.listed && <option value={wantedKey}>{selectedModel.label}</option>}
                       {modelOptions.map((m) => (
-                        <option key={`${m.provider}::${m.model_id}`} value={`${m.provider}::${m.model_id}`}>
+                        <option key={modelKey(m)} value={modelKey(m)}>
                           {m.label}
                         </option>
                       ))}
@@ -1301,19 +1885,24 @@ export default function App() {
                     </select>
                   </div>
                   {sending ? (
+                    <>
+                    <SendChoices disabled={!prompt.trim()} onSend={(mode) => void queueDraft(mode)} />
                     <button
                       id="stop-btn"
+                      onFocus={() => (stopFocused.current = true)}
+                      onBlur={() => (stopFocused.current = false)}
                       className="btn danger"
                       onClick={stopGeneration}
                     >
                       Stop
                     </button>
+                    </>
                   ) : (
                     <button
                       id="send-btn"
                       className="btn primary"
-                      onClick={() => sendMessage()}
-                      disabled={!prompt.trim()}
+                      onClick={() => void slash.submit()}
+                      disabled={!prompt.trim() || sendHeld > 0}
                     >
                       Send
                     </button>
@@ -1351,12 +1940,13 @@ export default function App() {
 
                 <div className="card">
                   <div className="card-header">
-                    <h3 className="card-title">Warm Pool (Fast Model Startup)</h3>
-                    <span className="badge">{warmPool.length} warm</span>
+                    <h3 className="card-title">Models in memory</h3>
                   </div>
+                  <ModelsInMemory />
+                  <h4>Recent chat models</h4>
                   {warmPool.length === 0 ? (
                     <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-                      No models warmed yet. Start typing in Chat to trigger predictive preload.
+                      No reply has recorded a model since TOOL started.
                     </p>
                   ) : (
                     <table className="data-table">
@@ -1364,8 +1954,6 @@ export default function App() {
                         <tr>
                           <th>Provider</th>
                           <th>Model</th>
-                          <th>Cold Load</th>
-                          <th>Prefix KV</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1373,8 +1961,6 @@ export default function App() {
                           <tr key={idx}>
                             <td>{w.provider}</td>
                             <td className="mono">{w.model_id}</td>
-                            <td className="mono">{w.cold_load_ms} ms</td>
-                            <td>{w.prefix_kv_warm ? 'Warm' : 'Cold'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1390,7 +1976,7 @@ export default function App() {
                 </div>
                 {usage.length === 0 ? (
                   <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                    Send a message in Chat to populate tok/s, TTFT, cold-load, cache hit rate, and cost telemetry.
+                    Send a message in Chat to populate tok/s, TTFT, cache hit rate, and cost telemetry.
                   </p>
                 ) : (
                   <table className="data-table">
@@ -1399,8 +1985,9 @@ export default function App() {
                         <th>Model</th>
                         <th>Residency</th>
                         <th>In / Out / Cached</th>
+                        <th>Prompt cache</th>
                         <th>Speed</th>
-                        <th>TTFT / Cold</th>
+                        <th>Time to first token<div className="muted" style={{ textTransform: 'none' }}>TOOL did not store how these were timed.</div></th>
                         <th>Cost</th>
                       </tr>
                     </thead>
@@ -1409,14 +1996,22 @@ export default function App() {
                         <tr key={u.id}>
                           <td className="mono">{u.provider}:{u.model_id}</td>
                           <td>
-                            <span className={`badge ${u.residency === 'Local' ? 'local' : 'api'}`}>
-                              {u.residency}
+                            <span className={`badge ${u.residency === 'Local' || u.residency === 'Self-hosted' ? 'local' : 'api'}`}>
+                              {u.residency === 'Self-hosted' ? 'Self-hosted (your network)' : u.residency}
                             </span>
                           </td>
-                          <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cached_tokens}</td>
+                          <td className="mono">{u.input_tokens} / {u.output_tokens} / {u.cache_reported ? u.cached_tokens : 'not reported'}</td>
+                          <td>
+                            {cacheLabel(u)}
+                            {prefixLabel({ status: u.prefix_status, divergence_index: u.prefix_divergence_index, reason: u.prefix_divergence_reason }) && (
+                              <div className="muted">
+                                {prefixLabel({ status: u.prefix_status, divergence_index: u.prefix_divergence_index, reason: u.prefix_divergence_reason })}
+                              </div>
+                            )}
+                          </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
-                          <td className="mono">{u.ttft_ms}ms / {u.cold_load_ms}ms</td>
-                          <td className="mono">${u.est_cost_usd.toFixed(5)}</td>
+                          <td className="mono">{firstTokenLabel(u.ttft_ms)}</td>
+                          <td className="mono">{replyCost(u)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1459,9 +2054,8 @@ export default function App() {
                 {keyStatus && <p className="muted-sm">{keyStatus}</p>}
               </div>
             </div>
-            <div className="card"><div className="card-header"><h3 className="card-title">Active harness engine optimizations</h3><button className="btn sm" onClick={()=>setTab('metrics')}>See metrics &amp; pricing</button></div>
-              <div className="chip-wrap">{['hashline edits','verifier cascade','KV prefix guard','thinking preservation','quota reserve','context pruning','warm pool','Mika loop guard','coder breaker','secret scrub','context compaction','cost-per-ticket'].map(n=><span className="chip" key={n}>✓ {n}</span>)}</div>
-              <p className="muted-sm">Live status and pricing come from the gateway Metrics tab; chips here are the feature map from the combined workspace.</p>
+            <div className="card"><div className="card-header"><button className="btn sm" onClick={()=>setTab('metrics')}>See metrics &amp; pricing</button></div>
+              <p className="muted-sm">Live status and pricing come from the gateway Metrics tab.</p>
             </div>
           </div></div>
         )}
@@ -1469,6 +2063,8 @@ export default function App() {
         {tab === 'settings' && (
           <div className="content-scroll"><div className="container-narrow">
             <section className="summary-banner"><div><h2>Settings</h2><p>Plain controls for privacy, explanations, speed and appearance. Everything runs locally by default; paid models are optional.</p></div></section>
+            <VoiceSettingsPanel />
+            <OwnCommandsCard />
             <div className="card"><div className="kv-list">
               <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
               <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
@@ -1488,7 +2084,18 @@ export default function App() {
 
         {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} />}
         {tab === 'teams' && <TeamsAndRouterView />}
-        {tab === 'benchmark' && <EvalArenaView />}
+        {tab === 'benchmark' && (
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            <EvalArenaPanel />
+            <FailuresPanel />
+          </div>
+        )}
+        {tab === 'context' && (
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            <ContextPanel sessionId={activeSessionId} />
+            <TracePanel sessionId={activeSessionId} />
+          </div>
+        )}
         {tab === 'terminal' && (
           <div className="content-scroll">
             <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -1496,6 +2103,11 @@ export default function App() {
                 <CodexTerminalDrawer open={true} onClose={() => setTab('chat')} sessionId={activeSessionId} />
               </div>
               <TerminalAndSecurityView activeSessionId={activeSessionId} />
+              <OpenSpecPanel activeSessionId={activeSessionId} />
+              <CuratedMemoryPanel activeSessionId={activeSessionId} />
+              <SkillPacksPanel activeSessionId={activeSessionId} />
+              <LoraAdaptersPanel />
+              <AgentWorktreesPanel />
             </div>
           </div>
         )}

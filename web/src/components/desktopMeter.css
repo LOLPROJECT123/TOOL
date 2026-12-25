@@ -1,0 +1,71 @@
+.desktop-meter {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto 4px;
+}
+
+/* A very long model name stays inside the message box below the meter. */
+.composer-controls .control-group,
+.composer-controls select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Low windows: the meter and "Tuck away" share a row, and the message box
+   gets lower, so that Send stays on the page, also under a one-line error. */
+@media (max-height: 520px) {
+  .chat-wrap > :first-child {
+    min-height: 0;
+  }
+
+  .chat-wrap > .composer-dock {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    column-gap: 8px;
+    padding-top: 2px;
+    padding-bottom: 4px;
+  }
+
+  .composer-dock > * {
+    flex: 0 0 100%;
+    min-width: 0;
+  }
+
+  .composer-dock > .desktop-meter {
+    flex: 1 1 300px;
+    max-width: 580px;
+    margin: 0;
+  }
+
+  .composer-dock > .context-meter:not(.chat-error) {
+    flex: 0 0 auto;
+    margin: 0;
+  }
+
+  .composer-dock > .chat-error {
+    margin-bottom: 2px !important;
+  }
+
+  .composer-dock .um-strip {
+    min-height: 32px;
+    margin-bottom: 2px;
+  }
+
+  .composer-dock .composer-box {
+    padding-top: 6px;
+    padding-bottom: 6px;
+    gap: 4px;
+  }
+
+  .composer-dock .composer-box textarea {
+    min-height: 32px;
+    height: 32px;
+  }
+
+  .composer-dock .composer-controls,
+  .composer-dock .composer-controls .control-group {
+    gap: 4px;
+  }
+}

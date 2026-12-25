@@ -1,3 +1,5 @@
+pub mod pareto;
+
 use crate::providers::{approx_tokens, is_third_party_api};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -72,21 +74,51 @@ pub struct RouteDecision {
     pub speculative_gate: SpeculativeGate,
     pub reason: String,
     pub candidates: Vec<RouteCandidate>,
+    /// What decided `task_type`: `step_role`, `keywords` or `decision_lane`.
+    #[serde(default)]
+    pub classified_by: String,
 }
 
 /// Fast deterministic keyword + structure classifier (runs in microseconds; feeds predictive preload while typing).
 pub fn classify_task(prompt: &str, step_role: Option<&str>) -> TaskType {
-    if let Some(role) = step_role {
-        match role.to_lowercase().as_str() {
-            "extract" | "extraction" | "triage" | "classify" | "parse" => return TaskType::Extraction,
-            "format" | "formatting" | "summarize" => return TaskType::Formatting,
-            "plan" | "planner" | "architect" | "orchestrate" | "design" => return TaskType::Planning,
-            "code" | "coder" | "implement" | "implementer" | "debug" => return TaskType::Coding,
-            "research" | "researcher" => return TaskType::Research,
-            _ => {}
-        }
+    if let Some(t) = step_role.and_then(step_role_task) {
+        return t;
     }
+    keyword_task(prompt)
+}
 
+/// The task type an explicit per-step role names, if it names one.
+pub fn step_role_task(role: &str) -> Option<TaskType> {
+    Some(match role.to_lowercase().as_str() {
+        "extract" | "extraction" | "triage" | "classify" | "parse" => TaskType::Extraction,
+        "format" | "formatting" | "summarize" => TaskType::Formatting,
+        "plan" | "planner" | "architect" | "orchestrate" | "design" => TaskType::Planning,
+        "code" | "coder" | "implement" | "implementer" | "debug" => TaskType::Coding,
+        "research" | "researcher" => TaskType::Research,
+        _ => return None,
+    })
+}
+
+impl TaskType {
+    /// Every task type, by its snake_case name (the decision lane's labels).
+    pub const ALL: &'static [(&'static str, TaskType)] = &[
+        ("extraction", TaskType::Extraction),
+        ("formatting", TaskType::Formatting),
+        ("coding", TaskType::Coding),
+        ("planning", TaskType::Planning),
+        ("research", TaskType::Research),
+        ("writing", TaskType::Writing),
+        ("high_stakes", TaskType::HighStakes),
+        ("general", TaskType::General),
+    ];
+
+    pub fn from_label(label: &str) -> Option<TaskType> {
+        Self::ALL.iter().find(|(n, _)| *n == label).map(|(_, t)| t.clone())
+    }
+}
+
+/// The keyword classifier alone (no step role).
+pub fn keyword_task(prompt: &str) -> TaskType {
     let lower = prompt.to_lowercase();
     if lower.contains("medical")
         || lower.contains("diagnosis")
@@ -182,7 +214,13 @@ pub fn evaluate_speculative_gate(
 
 /// Core auto-router: route-first, cascade-on-doubt, hard privacy & budget guardrails, explainable reason.
 pub fn decide_route(req: &RouteRequest) -> RouteDecision {
-    let task_type = classify_task(&req.prompt, req.step_role.as_deref());
+    let by = if req.step_role.as_deref().and_then(step_role_task).is_some() { "step_role" } else { "keywords" };
+    decide_route_as(req, classify_task(&req.prompt, req.step_role.as_deref()), by)
+}
+
+/// `decide_route` with the task type already decided (by `classified_by`:
+/// `step_role`, `keywords` or `decision_lane`).
+pub fn decide_route_as(req: &RouteRequest, task_type: TaskType, classified_by: &str) -> RouteDecision {
     let est_in = approx_tokens(&req.prompt).max(64);
     let est_out = match task_type {
         TaskType::Extraction | TaskType::Formatting => 180,
@@ -385,6 +423,7 @@ pub fn decide_route(req: &RouteRequest) -> RouteDecision {
         speculative_gate: spec_gate,
         reason,
         candidates,
+        classified_by: classified_by.to_string(),
     }
 }
 

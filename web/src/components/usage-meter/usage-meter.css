@@ -1,0 +1,703 @@
+/* Composer metrics meter (strip, sheet, popover).
+   Uses shared CSS custom properties from index.css / mobile/theme.css with safe fallbacks. */
+
+.um-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.um-anchor {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 100%;
+  min-width: 0;
+}
+
+/* Hide the meter strip when the phone screen is too short (landscape / tiny
+   height), and, with little height, while a message needs the room. Only the
+   strip: the details hang beside it, and must not vanish while open, as when
+   the keyboard comes up for a balance. */
+.m-root[data-tiny] .um-strip,
+.m-root .m-home-dock[data-short]:has(> .m-problem) .um-strip,
+.m-root .m-home-dock[data-short] .um-anchor:has(> .um-warn-note) > .um-strip,
+/* Looking for models failed: with little height that message has the room. */
+.m-root .m-main:has(> .m-problem) .m-home-dock[data-short] .um-strip {
+  display: none;
+}
+
+/* While the notice about a failed save shows on a page too low for both, the
+   strip gives it its room. The page's own height decides (under 31 lines of
+   text, so it is measured); the strip is back after Dismiss. */
+.um-anchor[data-gives-room] > .um-strip {
+  display: none;
+}
+
+/* The notice about a failed save never pushes the message box off the page: it
+   shrinks and scrolls, and its button comes first, so that it is whole. */
+.um-anchor:has(> .um-warn-note) {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+.um-anchor > .um-warn-note {
+  flex: 0 1 auto;
+  min-height: 4rem;
+  max-height: 40dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.um-anchor > .um-warn-note > .um-btn {
+  order: -1;
+  flex: none;
+}
+
+/* With little height the chat, not the message box, makes room for the strip,
+   down to about a line. */
+.m-root .m-main:has(.m-home-dock[data-short] .um-strip):not(:has(.m-home-dock > .m-problem)) > .m-scroll {
+  min-height: 1.5rem;
+}
+
+/* While the notice about a failed save shows, the chat makes all the room it
+   can, as for a message. After the rule above, and heavier, so that it wins. */
+.m-root .m-main.m-main:has(.m-home-dock[data-short] .um-anchor > .um-warn-note) > .m-scroll {
+  min-height: 0;
+}
+
+/* The same on a page that does not count as short. */
+.m-root .m-main.m-main:has(.m-home-dock .um-anchor > .um-warn-note) > .m-scroll {
+  min-height: 0;
+}
+
+/* The model and privacy buttons make way too, as for the page's other
+   messages. The line about the computer's lock stays. */
+.m-root .m-main:has(.m-home-dock[data-short] .um-anchor > .um-warn-note) > .m-chips {
+  display: none;
+}
+
+.um-strip {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 4px 0.75rem;
+  margin-bottom: 0.25rem;
+  border: 1px solid var(--border, #dcdcdc);
+  border-radius: 999px;
+  background: var(--bg-surface-subtle, #f2f2f2);
+  color: var(--text-primary, #111111);
+  font-size: 0.8125rem;
+  line-height: 1.2;
+  text-align: start;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.um-strip:hover {
+  background: var(--bg-hover, #e8e8e8);
+}
+
+/* One line. A value that does not fit whole wraps below it, out of sight, with
+   all that follow it; the details have them all. */
+.um-strip-pills {
+  --um-line: calc(1.15rem + 2px);
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 0.375rem;
+  height: var(--um-line);
+  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+}
+
+/* Holds the first line, so that even the first value can wrap below it. */
+.um-strip-pills::before {
+  content: '';
+  height: var(--um-line);
+  margin-inline-end: -0.375rem;
+}
+
+.um-strip-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: var(--um-line);
+  white-space: nowrap;
+  padding: 0 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border, #dcdcdc);
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #111111);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.um-strip-pill-estimated {
+  border-style: dashed;
+  color: var(--text-secondary, #3d3d3d);
+}
+
+.um-strip-stale {
+  flex: none;
+  font-size: 0.75rem;
+  color: var(--warn-text, #7c4a03);
+}
+
+.um-strip-muted {
+  flex: none;
+  color: var(--text-muted, #585858);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+/* Progress ring */
+.um-ring {
+  flex: none;
+  display: block;
+}
+
+.um-ring-track {
+  stroke: var(--border-strong, #b8b8b8);
+  opacity: 0.45;
+}
+
+.um-ring-ok .um-ring-arc {
+  stroke: var(--accent-text, #0b4fb3);
+}
+
+.um-ring-warn .um-ring-arc {
+  stroke: var(--warn-text, #9a6700);
+}
+
+.um-ring-danger .um-ring-arc {
+  stroke: var(--danger-text, #a50e0e);
+}
+
+.um-ring-unknown .um-ring-track {
+  stroke: var(--text-muted, #6c727a);
+  opacity: 0.5;
+}
+
+/* Popover (desktop) */
+.um-popover {
+  position: absolute;
+  inset-inline-start: 0;
+  bottom: calc(100% + 0.5rem);
+  z-index: 40;
+  width: min(26rem, calc(100vw - 1.5rem));
+  max-height: min(36rem, 70dvh);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border, #dcdcdc);
+  border-radius: 1.25rem;
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #111111);
+  box-shadow: var(--shadow-md, 0 8px 28px rgba(0, 0, 0, 0.16));
+  overflow: hidden;
+}
+
+.um-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block: 0.5rem;
+  padding-inline: 1rem 0.5rem;
+  border-bottom: 1px solid var(--border, #dcdcdc);
+}
+
+.um-popover-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.um-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-primary, #111111);
+  cursor: pointer;
+}
+
+.um-close-btn:hover {
+  background: var(--bg-hover, #e8e8e8);
+}
+
+.um-popover-scroll,
+.um-sheet-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 0.75rem;
+}
+
+/* Details content */
+.um-details-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  font-size: 0.9375rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Wrap cleanly at 320px / 200% text so tabs never overlap. */
+.um-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border-radius: 1rem;
+  background: var(--bg-surface-subtle, #f2f2f2);
+}
+
+.um-tab {
+  flex: 1 1 7.5rem;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0.375rem 0.625rem;
+  border: none;
+  border-radius: 0.75rem;
+  background: transparent;
+  color: var(--text-secondary, #3d3d3d);
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-align: center;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.um-tab-active {
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #111111);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--border, #dcdcdc);
+}
+
+.um-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.um-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.um-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem 0.5rem;
+}
+
+.um-section-head h3 {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text-secondary, #3d3d3d);
+}
+
+.um-context-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border-radius: 1rem;
+  background: var(--bg-surface-subtle, #f2f2f2);
+}
+
+.um-context-summary {
+  min-width: 0;
+  flex: 1 1 8rem;
+}
+
+.um-context-percent {
+  font-size: 1.375rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.um-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(6rem, 100%), 1fr));
+  gap: 0.5rem;
+}
+
+.um-kv {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  padding: 0.5rem 0.625rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border, #dcdcdc);
+  background: var(--bg-surface, #ffffff);
+  min-width: 0;
+}
+
+.um-kv-label {
+  font-size: 0.75rem;
+  color: var(--text-muted, #585858);
+}
+
+.um-kv-value {
+  font-size: 0.875rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.um-card-stack,
+.um-money-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.um-row-card,
+.um-money-card,
+.um-state-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.75rem;
+  border-radius: 1rem;
+  border: 1px solid var(--border, #dcdcdc);
+  background: var(--bg-surface, #ffffff);
+  min-width: 0;
+}
+
+.um-state-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.um-alert-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+  gap: inherit;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.um-row-top,
+.um-money-head,
+.um-money-value-row,
+.um-detail-line,
+.um-money-sub,
+.um-breakdown-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.5rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.um-row-right {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.375rem;
+  min-width: 0;
+}
+
+.um-row-title,
+.um-money-label {
+  font-weight: 600;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.um-row-value,
+.um-money-value {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.um-detail-line,
+.um-money-sub {
+  font-size: 0.8125rem;
+  color: var(--text-secondary, #3d3d3d);
+}
+
+.um-breakdown {
+  list-style: none;
+  margin: 0.25rem 0 0;
+  padding: 0.375rem 0 0;
+  border-top: 1px solid var(--border, #dcdcdc);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+  color: var(--text-secondary, #3d3d3d);
+}
+
+.um-meta {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted, #585858);
+  overflow-wrap: anywhere;
+}
+
+.um-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+.um-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.um-badge-exact {
+  background: var(--bg-surface-subtle, #f2f2f2);
+  color: var(--text-primary, #111111);
+  border: 1px solid var(--border-strong, #8a8a8a);
+}
+
+.um-badge-estimated {
+  background: var(--warn-bg, #fef7e0);
+  color: var(--warn-text, #7c4a03);
+  border: 1px dashed var(--warn-border, #f5d88b);
+}
+
+.um-badge-unknown {
+  background: var(--bg-surface-subtle, #f2f2f2);
+  color: var(--text-muted, #585858);
+  border: 1px solid var(--border, #dcdcdc);
+}
+
+.um-warn-note {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.375rem;
+  margin: 0;
+  padding: 0.5rem 0.625rem;
+  border-radius: 0.75rem;
+  background: var(--warn-bg, #fef7e0);
+  color: var(--warn-text, #7c4a03);
+  border: 1px solid var(--warn-border, #f5d88b);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.um-warn-text {
+  margin: 0;
+}
+
+.um-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+  padding: 0.625rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--danger-text, #a50e0e);
+  background: var(--bg-surface-subtle, #f2f2f2);
+}
+
+.um-confirm-text {
+  margin: 0;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.um-inline-error {
+  margin: 0;
+  color: var(--danger-text, #a50e0e);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.um-empty {
+  margin: 0;
+  padding: 1rem 0.5rem;
+  text-align: center;
+  color: var(--text-muted, #585858);
+  font-size: 0.875rem;
+}
+
+/* Balance form */
+.um-balance-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  margin-top: 0.25rem;
+  padding-top: 0.625rem;
+  border-top: 1px solid var(--border, #dcdcdc);
+}
+
+.um-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(6.5rem, 100%), 1fr));
+  gap: 0.5rem;
+}
+
+.um-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--text-secondary, #3d3d3d);
+  min-width: 0;
+}
+
+.um-field-full {
+  grid-column: 1 / -1;
+}
+
+.um-field input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 0.75rem;
+  border: 1px solid var(--border, #dcdcdc);
+  border-radius: 0.75rem;
+  background: var(--bg-surface-subtle, #f2f2f2);
+  color: var(--text-primary, #111111);
+  font-size: max(1rem, 16px);
+}
+
+.um-balance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
+.um-btn {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  padding: 0.375rem 0.875rem;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border, #dcdcdc);
+  border-radius: 999px;
+  background: var(--bg-surface-subtle, #f2f2f2);
+  color: var(--text-primary, #111111);
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.um-btn:hover:not(:disabled) {
+  background: var(--bg-hover, #e8e8e8);
+}
+
+.um-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.um-btn-primary {
+  background: var(--accent, #111111);
+  border-color: var(--accent, #111111);
+  color: var(--m-on-accent, #ffffff);
+}
+
+.um-btn-danger {
+  color: var(--danger-text, #a50e0e);
+  border-color: var(--danger-text, #a50e0e);
+  background: transparent;
+}
+
+.um-btn-quiet {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary, #3d3d3d);
+}
+
+/* History list (wraps cleanly at 320px / 200% text without horizontal overflow) */
+.um-history-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.um-history-range {
+  padding: 0 0.25rem;
+}
+
+.um-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.um-history-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border, #dcdcdc);
+  border-radius: 0.875rem;
+  background: var(--bg-surface, #ffffff);
+  min-width: 0;
+}
+
+.um-history-empty {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.375rem 0.75rem;
+  background: var(--bg-surface-subtle, #f2f2f2);
+  border-color: transparent;
+  font-size: 0.8125rem;
+}
+
+.um-history-date {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .um-anchor *,
+  .um-popover * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
