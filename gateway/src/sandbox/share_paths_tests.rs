@@ -143,3 +143,131 @@ fn a_data_folder_on_a_share_gets_one_plain_sentence() {
         r"Not run: TOOL's data folder is in a network share or WSL folder (`\\nowhere.invalid\share\data`). Sandboxed commands need it on this computer's own disks: set HARNESS_DATA_DIR to a local folder, then restart TOOL."
     );
 }
+
+/// A volume by a number that no disk has.
+#[cfg(windows)]
+const VOLUME: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\";
+
+#[cfg(windows)]
+const REFUSED: &str = "goes through a link to a network or device place, or through too many links: the file tools work only on this computer's own disks.";
+
+#[cfg(windows)]
+#[test]
+fn a_links_text_tells_where_it_leads() {
+    use git_map::LinkText::{Elsewhere, Here, MountedVolume};
+    let _drive = git_map::RemoteDrive::new(b'Q');
+    let below = format!("{VOLUME}folder");
+    let nt = VOLUME.replacen(r"\\?\", r"\??\", 1);
+    for (text, says) in [
+        (r"\\nowhere.invalid\share", Elsewhere),
+        (r"\\?\UNC\nowhere.invalid\share", Elsewhere),
+        (r"\\.\pipe\x", Elsewhere),
+        (VOLUME, MountedVolume),
+        (nt.as_str(), MountedVolume),
+        (below.as_str(), Elsewhere),
+        (r"C:\folder", Here),
+        (r"\\?\C:\folder", Here),
+        (r"..\folder", Here),
+        (r"Q:\folder", Elsewhere),
+    ] {
+        assert_eq!(git_map::link_says(Path::new(text)), says, "{text}");
+    }
+}
+
+/// Makes `link` a junction to `target`, which need not be there.
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) {
+    let made = std::process::Command::new("cmd.exe").args(["/D", "/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+}
+
+#[cfg(windows)]
+fn plain_temp() -> (tempfile::TempDir, PathBuf) {
+    let folder = tempfile::tempdir().unwrap();
+    let real = strip_verbatim_prefix(&std::fs::canonicalize(folder.path()).unwrap());
+    (folder, real)
+}
+
+/// A symbolic link needs a right that a junction does not.
+#[cfg(windows)]
+#[test]
+fn a_link_to_a_share_is_not_looked_through() {
+    let (_folder, ws) = plain_temp();
+    if std::os::windows::fs::symlink_dir(r"\\nowhere.invalid\share", ws.join("away")).is_err() {
+        println!("SKIPPED a_link_to_a_share_is_not_looked_through: this account cannot make links here");
+        return;
+    }
+    assert!(git_map::link_leads_away(&ws.join("away").join("a.txt")));
+    for path in ["away", "away/a.txt"] {
+        assert_eq!(resolve_confined_path(&ws, path), Err(format!("Path '{path}' {REFUSED}")));
+    }
+    assert!(git_guard::pointed_to(&ws, "away/repo.git").is_err());
+}
+
+/// A link to a folder on this computer is followed as before.
+#[cfg(windows)]
+#[test]
+fn a_link_to_a_local_folder_is_followed() {
+    let (_folder, ws) = plain_temp();
+    std::fs::create_dir(ws.join("real")).unwrap();
+    std::fs::write(ws.join("real").join("a.txt"), "a").unwrap();
+    junction(&ws.join("near"), &ws.join("real"));
+    assert!(!git_map::link_leads_away(&ws.join("near").join("a.txt")));
+    assert!(resolve_confined_path(&ws, "near/a.txt").is_ok());
+}
+
+/// The text of a junction stands in for a mounted volume's: it is gone through,
+/// and where it ends up is still held against the workspace.
+#[cfg(windows)]
+#[test]
+fn a_mounted_volume_is_gone_through_and_still_held_to_the_workspace() {
+    let (_folder, base) = plain_temp();
+    let (ws, outside) = (base.join("ws"), base.join("outside"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("a.txt"), "a").unwrap();
+    junction(&ws.join("mnt"), &outside);
+    let _text = git_map::ToldText::new(ws.join("mnt"), VOLUME);
+    assert!(!git_map::link_leads_away(&ws.join("mnt").join("a.txt")));
+    let said = resolve_confined_path(&ws, "mnt/a.txt").unwrap_err();
+    assert!(said.starts_with("Blocked workspace escape"), "{said}");
+    // Also when a link leads to the mounted volume.
+    junction(&ws.join("to-mnt"), &ws.join("mnt"));
+    assert!(!git_map::link_leads_away(&ws.join("to-mnt").join("a.txt")));
+}
+
+/// Windows takes `..` out of the text, so the link before it is not gone
+/// through.
+#[cfg(windows)]
+#[test]
+fn a_step_back_over_a_link_stays_where_the_link_is() {
+    let (_folder, base) = plain_temp();
+    std::fs::create_dir_all(base.join("other").join("deep")).unwrap();
+    junction(&base.join("lnk"), &base.join("other").join("deep"));
+    assert_eq!(strip_verbatim_prefix(&git_guard::pointed_to(&base, "lnk/..").unwrap()), base);
+    let _text = git_map::ToldText::new(base.join("lnk"), r"\\nowhere.invalid\share");
+    assert!(git_map::link_leads_away(&base.join("lnk").join("a")));
+    // Nor does the check of a pointer file look through it.
+    assert!(git_guard::pointed_to(&base, "lnk/a").is_err());
+    assert!(!git_map::link_leads_away(&base.join("lnk").join("..").join("a")));
+}
+
+/// Linux and macOS go through the link first.
+#[cfg(unix)]
+#[test]
+fn a_step_back_over_a_link_leaves_from_where_it_leads() {
+    let folder = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(folder.path()).unwrap();
+    std::fs::create_dir_all(base.join("other").join("deep")).unwrap();
+    std::os::unix::fs::symlink(base.join("other").join("deep"), base.join("lnk")).unwrap();
+    assert_eq!(git_guard::pointed_to(&base, "lnk/..").unwrap(), base.join("other"));
+}
+
+#[cfg(windows)]
+#[test]
+fn links_that_name_each_other_are_refused() {
+    let (_folder, ws) = plain_temp();
+    junction(&ws.join("a"), &ws.join("b"));
+    junction(&ws.join("b"), &ws.join("a"));
+    assert_eq!(resolve_confined_path(&ws, "a/x.txt"), Err(format!("Path 'a/x.txt' {REFUSED}")));
+}

@@ -198,7 +198,11 @@ fn in_git_folder(target: &Path) -> io::Result<bool> {
         }
         let dot_git = dir.join(".git");
         let Some(meta) = found(std::fs::symlink_metadata(&dot_git))? else { continue };
-        // A link named `.git` must lead somewhere for this to be decided.
+        // A link named `.git` must lead somewhere for this to be decided, and
+        // one that names a network or device place is not looked through.
+        if !meta.is_dir() && super::git_map::link_leads_away(&dot_git) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let meta = if meta.is_dir() { meta } else { std::fs::metadata(&dot_git)? };
         if meta.is_dir() {
             continue;
@@ -268,13 +272,17 @@ fn read_pointer(file: &Path) -> io::Result<String> {
 
 /// The folder a pointer file names, relative to `base`, links followed for
 /// the part that exists.
-fn pointed_to(base: &Path, named: &str) -> io::Result<PathBuf> {
+pub(super) fn pointed_to(base: &Path, named: &str) -> io::Result<PathBuf> {
     let named = named.trim();
     // A network path is never contacted.
     if named.is_empty() || super::is_unc_like(named) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let joined = base.join(named);
+    // A link's own text is judged before the link is looked through.
+    if super::git_map::link_leads_away(&joined) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     if let Some(real) = found(std::fs::canonicalize(&joined))? {
         return Ok(real);
     }

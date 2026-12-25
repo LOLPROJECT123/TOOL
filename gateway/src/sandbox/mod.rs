@@ -884,6 +884,14 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
         }
     }
 
+    // Windows: a link is judged by its own text first.
+    if git_map::link_leads_away(&normalized) {
+        return Err(format!(
+            "Path '{}' goes through a link to a network or device place, or through too many links: the file tools work only on this computer's own disks.",
+            trimmed
+        ));
+    }
+
     // Canonicalize the deepest component that exists (as anything, including
     // a dangling link) and re-append the missing tail. This defeats links
     // pointing outside the workspace even when several directories of the
