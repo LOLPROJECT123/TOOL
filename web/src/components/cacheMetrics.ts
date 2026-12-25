@@ -22,6 +22,21 @@ const REASONS: Record<string, string> = {
   history_shortened: 'earlier messages were removed',
 };
 
+/**
+ * A saved reply's speed, with how the number is known. `source` is
+ * `tok_per_sec_source`, or `engine_reported` for an engine's own figure.
+ * Older replies do not say, so they get no label.
+ */
+export function speedLabel(tokPerSec: number, source?: string): string {
+  const how =
+    source === 'estimated'
+      ? ' (estimated)'
+      : source === 'whole_reply' || source === 'engine_reported'
+        ? ' (reported)'
+        : '';
+  return `${tokPerSec} tok/s${how}`;
+}
+
 export function prefixLabel(p?: {
   status?: PrefixReport['status'] | null;
   divergence_index?: number | null;

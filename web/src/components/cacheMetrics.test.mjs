@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { cacheLabel, prefixLabel } from './cacheMetrics.ts';
+import { cacheLabel, prefixLabel, speedLabel } from './cacheMetrics.ts';
+
+describe('speedLabel', () => {
+  it('shows the number and says how it is known', () => {
+    assert.equal(speedLabel(42.5, 'estimated'), '42.5 tok/s (estimated)');
+    assert.equal(speedLabel(42.5, 'whole_reply'), '42.5 tok/s (reported)');
+    assert.equal(speedLabel(50, 'engine_reported'), '50 tok/s (reported)');
+  });
+
+  it('gives no label when the source is missing or unknown', () => {
+    assert.equal(speedLabel(42.5), '42.5 tok/s');
+    assert.equal(speedLabel(42.5, ''), '42.5 tok/s');
+    assert.equal(speedLabel(42.5, 'something_else'), '42.5 tok/s');
+  });
+});
 
 describe('cacheLabel', () => {
   it('returns "cache not reported" when cache_reported is false or omitted', () => {
