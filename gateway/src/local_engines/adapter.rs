@@ -373,14 +373,17 @@ impl EngineAdapter for HermesAdapter {
 }
 
 fn find_in_path(bin: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-    None
+    find_in(&std::env::var_os("PATH")?, bin)
+}
+
+/// Only the absolute folders of `path`: nothing is looked for relative to the
+/// current folder.
+fn find_in(path: &std::ffi::OsStr, bin: &str) -> Option<String> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(bin))
+        .find(|candidate| crate::detect::is_program(candidate))
+        .map(|found| found.to_string_lossy().into_owned())
 }
 
 /// Blocking: probes every adapter (each `--version` bounded by `VERSION_PROBE_TIMEOUT`).
@@ -470,6 +473,28 @@ mod tests {
         assert_eq!(live.declared_ctx, Some(131072));
         assert_eq!(live.proxy_base_url.as_deref(), Some(format!("http://{}/v1", addr).as_str()));
         assert_eq!(live.capabilities, CapabilityMatrix::unprobed());
+    }
+
+    #[test]
+    fn engine_programs_are_looked_for_in_absolute_path_folders_only() {
+        // Cargo runs tests in the crate's folder, so this folder can be named
+        // both ways.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let name = dir.path().file_name().unwrap();
+        crate::detect::probe_tests::put(dir.path(), "strata");
+        assert_eq!(find_in(name, "strata"), None);
+        let absolute = std::env::current_dir().unwrap().join(name);
+        assert!(find_in(absolute.as_os_str(), "strata").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_executed_does_not_hide_an_engine_later_in_the_path() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(first.path().join("strata"), "").unwrap();
+        let program = crate::detect::probe_tests::put(second.path(), "strata");
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(find_in(&path, "strata"), Some(program.to_string_lossy().into_owned()));
     }
 
     #[test]
