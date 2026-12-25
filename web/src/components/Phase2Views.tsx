@@ -82,7 +82,7 @@ export function TeamsAndRouterView() {
     'Design a system architecture and migration strategy for our multi-region SQLite sync.'
   );
   const [routeMode, setRouteMode] = useState('Auto');
-  const [routePrivacy, setRoutePrivacy] = useState<'local_only' | 'api_ok'>('api_ok');
+  const [routePrivacy, setRoutePrivacy] = useState<'local_only' | 'api_ok'>('local_only');
   const [routeDecision, setRouteDecision] = useState<RouteDecision | null>(null);
   const [routing, setRouting] = useState(false);
 
@@ -91,7 +91,7 @@ export function TeamsAndRouterView() {
     'Design a rate-limited cache with deterministic eviction and privacy receipts.'
   );
   const [teamStrategy, setTeamStrategy] = useState('proposer_critic_revise');
-  const [teamPrivacy, setTeamPrivacy] = useState<'local_only' | 'api_ok'>('api_ok');
+  const [teamPrivacy, setTeamPrivacy] = useState<'local_only' | 'api_ok'>('local_only');
   const [steering, setSteering] = useState('');
   const [participants, setParticipants] = useState<TeamParticipant[]>([
     {
@@ -108,7 +108,8 @@ export function TeamsAndRouterView() {
       provider: 'claude',
       model_id: 'claude-sonnet-4-20250514',
       role: 'critic',
-      muted: false,
+      // Paid: on the team only once the owner unmutes it.
+      muted: true,
     },
     {
       id: 'p_gemini_plan',
@@ -116,7 +117,7 @@ export function TeamsAndRouterView() {
       provider: 'gemini',
       model_id: 'gemini-3.5-flash-lite',
       role: 'planner',
-      muted: false,
+      muted: true,
     },
   ]);
   const [teamResult, setTeamResult] = useState<TeamResult | null>(null);
@@ -173,6 +174,10 @@ export function TeamsAndRouterView() {
       },
     ]);
   };
+
+  // A run needs at least one participant who is not muted.
+  const nobody = participants.every((p) => p.muted);
+  const paidOnTeam = participants.some((p) => !p.muted && p.provider !== 'local_builtin');
 
   const release = () => {
     running.current = null;
@@ -381,11 +386,22 @@ export function TeamsAndRouterView() {
                 {stopping ? 'Stopping…' : 'Stop'}
               </button>
             ) : (
-              <button key="run" id="run-team-btn" className="btn primary" onClick={runTeam}>
+              <button key="run" id="run-team-btn" className="btn primary" onClick={runTeam} disabled={nobody} aria-describedby={nobody ? 'team-nobody' : undefined}>
                 Run Team Project
               </button>
             )}
           </div>
+          {!runningTeam && paidOnTeam && teamPrivacy === 'local_only' && (
+            <p style={{ margin: '0 0 10px', fontSize: 13 }}>
+              A paid participant is on the team while the level is Local Only, so the team cannot run. To use it, choose
+              API Allowed (Mixed Team).
+            </p>
+          )}
+          {!runningTeam && nobody && (
+            <p id="team-nobody" style={{ margin: '0 0 10px', fontSize: 13 }}>
+              No one is on the team. Add a local helper, or unmute a participant, to run it.
+            </p>
+          )}
           <div role="status" aria-live="polite" style={{ marginBottom: 10, overflowWrap: 'anywhere' }}>
             {runningTeam && (stopping ? 'Stopping…' : 'Running Team…')}
             {stopNote && (
