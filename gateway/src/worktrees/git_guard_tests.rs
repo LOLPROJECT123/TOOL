@@ -382,7 +382,9 @@ fn the_copy_the_refusal_describes_is_complete_and_leaves_the_original() {
     for how in [&["--shared"][..], &["--reference", "src"][..]] {
         let root = tempfile::tempdir().unwrap();
         let (src, borrowing) = borrowing_clone(root.path(), how);
-        let commit = ["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-q", "-m", "more"];
+        // No upkeep in the background: the folder is compared below.
+        let upkeep_off = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+        let commit = [&upkeep_off[..], &["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-q", "-m", "more"]].concat();
         git(&borrowing, &["checkout", "-q", "-b", "side"]);
         std::fs::write(borrowing.join("side.txt"), "side\n").unwrap();
         git(&borrowing, &["add", "."]);
