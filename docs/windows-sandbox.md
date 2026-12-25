@@ -6,14 +6,35 @@ git also needs two Windows devices:
 - the **NUL device**, which git opens when it starts;
 - the **mount point manager**, which tells git the drive letter of its folder.
 
-Windows 11 (24H2 and later) allows sandboxed programs to use both. Windows
-Server 2022 and 2025, as installed, do not.
+Some Windows systems let sandboxed programs use both, and some do not.
+
+## What was tested
+
+The check decides on your computer. This is only what has been seen.
+
+| Windows | NUL device and mount point manager | git in the sandbox |
+| --- | --- | --- |
+| Windows Server 2022 and 2025, as GitHub's test machines have them | Both denied (Windows error 5) | Not started |
+| The one Windows 11 computer tested | Both allowed | Not refused by the check |
+| Other Windows versions | Not tested | Not tested |
+
+On those Windows Server machines, the two other programs tried that discard
+output through NUL failed there too: `cmd.exe` writing to `NUL` got "Access is
+denied.", and Python writing to `os.devnull` got a `PermissionError`.
+
+The tests use Git for Windows 2.56.1. Older versions were not tested, and TOOL
+does not require a version.
+
+On the Windows Server test machines, with both devices allowed, git could not
+start a shell in the sandbox, so git hooks, `!` aliases and helper scripts did
+not run there. This was not tested on Windows 11.
 
 ## What the app does
 
-Before the first git command in the sandbox, it runs a short check inside the
-same kind of sandbox: a copy of the gateway, in a temporary folder of its own,
-tries the two devices and exits. The copy and the folder are removed afterwards.
+Before the first git command in the sandbox (not when TOOL starts), it runs a
+short check inside the same kind of sandbox: a copy of the gateway, in a
+temporary folder of its own, tries the two devices and exits. The copy and the
+folder are removed afterwards.
 
 | Result | What happens |
 | --- | --- |
@@ -34,13 +55,25 @@ The check changes nothing on your computer: no device, file or profile
 permissions, and no administrator prompt. Nothing is ever run outside the
 sandbox because a check failed.
 
-The result is kept until the gateway stops. **Terminal & Sandbox > Sandbox
-health > Check again** (owner only) repeats it and also reports whether git and
-Python can start in the sandbox.
+"Works" and "denied" are kept until the gateway stops or you check again. A
+check that could not be done is tried again by a later git command: 5 minutes
+after the first check at the earliest, then 30 minutes after the next, three
+checks in all. After that only you can have it checked again.
+
+**Terminal & Sandbox > Sandbox health > Check again** (owner only) repeats the
+check and also reports whether git and Python can start in the sandbox. If it
+cannot check while the kept answer is "denied", that answer stays, and you are
+told.
 
 Programs installed only for your user, or in a folder that sandboxed programs
 cannot read, do not start in the sandbox. Install them for all users (under
 `C:\Program Files`).
+
+## If the check says denied
+
+TOOL offers no setup for this and changes nothing in Windows. It never runs the
+command without the sandbox instead. Use git in a normal terminal. **Check
+again** repeats the check, for example after a Windows update.
 
 ## Git in sandboxed commands
 
