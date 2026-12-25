@@ -16,6 +16,9 @@
 //! number, or the database cannot be read.
 
 pub mod account_notes;
+pub mod month_cap;
+#[cfg(test)]
+mod month_cap_tests;
 pub mod prices;
 pub mod routes;
 pub mod slots;
@@ -44,6 +47,10 @@ pub enum SpendError {
     ProviderCap { provider: String, spent: f64, cap: f64, estimate: f64, no_row: Option<String> },
     RunCap { spent: f64, cap: f64, estimate: f64, no_row: Option<String> },
     StepCap { steps: i64, max: u32 },
+    /// A bot's monthly limit (`month_cap`).
+    MonthCap { name: String, limit: f64, used: f64, estimate: f64 },
+    /// The bot's monthly limit could not be read, so it cannot be kept.
+    MonthLimitUnreadable { name: String, detail: String },
     /// `local_label_host`: set when a local-engine label (ollama, …) points at
     /// a host that is not recognised as local, so it counted as paid. Holds
     /// the host only (never a path or credentials), or `None` if unparseable.
@@ -152,6 +159,14 @@ impl std::fmt::Display for SpendError {
             SpendError::StepCap { steps, max } => {
                 write!(f, "This run already made {} of its {} model calls. Start a new run.", steps, max)
             }
+            SpendError::MonthCap { name, limit, used, estimate } => {
+                f.write_str(&month_cap::refusal(&short(name), *limit, *used, *estimate))
+            }
+            SpendError::MonthLimitUnreadable { name, detail } => write!(
+                f,
+                "The monthly limit of {} could not be read ({}), so the call was not sent. Set it again in Team Channels.",
+                short(name), detail
+            ),
             SpendError::NoPrice { provider, model, local_label_host: Some(host), in_the_way } => write!(
                 f,
                 "'{}' is a local engine, but its address {} is not recognised as this computer or your local network, so it counts as a paid service. No price is on file for {} / {}, so nothing was sent. Plain names like 'ollama', 'host.docker.internal' or Tailscale names are not recognised; use localhost, a .local name, or the machine's IP address on your network.{} {}",
@@ -187,6 +202,8 @@ impl SpendError {
             SpendError::ProviderCap { .. } => "provider_cap",
             SpendError::RunCap { .. } => "run_cap",
             SpendError::StepCap { .. } => "step_cap",
+            SpendError::MonthCap { .. } => "month_cap",
+            SpendError::MonthLimitUnreadable { .. } => "month_limit_unreadable",
             SpendError::NoPrice { .. } => "no_price",
             SpendError::PriceExpired { .. } => "price_expired",
             SpendError::PricesUnreadable(_) => "prices_unreadable",
@@ -197,7 +214,9 @@ impl SpendError {
 
     pub fn status(&self) -> StatusCode {
         match self {
-            SpendError::Db(_) | SpendError::PricesUnreadable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            SpendError::Db(_) | SpendError::PricesUnreadable(_) | SpendError::MonthLimitUnreadable { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             _ => StatusCode::PAYMENT_REQUIRED,
         }
     }
@@ -292,12 +311,21 @@ pub struct Run {
     id: String,
     principal: String,
     limits: RunLimits,
+    /// Set for a bot's turn.
+    month: Option<month_cap::MonthCap>,
 }
 
 impl Run {
     pub fn start(principal: &str, limits: RunLimits) -> Run {
-        Run { id: format!("run_{}", uuid::Uuid::new_v4().simple()), principal: principal.to_string(), limits }
+        Run { id: format!("run_{}", uuid::Uuid::new_v4().simple()), principal: principal.to_string(), limits, month: None }
     }
+
+    /// Also hold the run's paid calls to a bot's monthly limit.
+    pub fn with_month_cap(mut self, month: month_cap::MonthCap) -> Run {
+        self.month = Some(month);
+        self
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -474,6 +502,11 @@ pub(crate) fn reserve_ask(
                         }
                         Err(BudgetMiss::Db(e)) => return Ok(Err(SpendError::Db(e))),
                         Err(BudgetMiss::Bad(d)) => return Ok(Err(SpendError::BadEstimate { detail: d })),
+                    }
+                    if let Some(month) = &run.month {
+                        if let Err(e) = month.check(conn, &run.principal, now, estimate) {
+                            return Ok(Err(e));
+                        }
                     }
                     (estimate, Some(price))
                 }
