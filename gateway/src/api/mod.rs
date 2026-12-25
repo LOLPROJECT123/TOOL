@@ -277,8 +277,8 @@ pub fn build_router(state: AppState) -> Router {
         // SuperBot (Open-source Grok Bot teammates, memory, routines, bot-to-bot delegation)
         .route("/bots", get(list_bots_handler).post(create_bot_handler))
         .route("/bots/{id}/config", post(update_bot_config_handler))
-        .route("/bots/{id}/messages", get(list_bot_messages_handler).post(send_bot_message_handler))
-        .route("/bots/{id}/delegate", post(delegate_bot_handler))
+        .route("/bots/{id}/messages", post(send_bot_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_bot_messages_handler))
+        .route("/bots/{id}/delegate", post(delegate_bot_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/bots/{id}/memory", get(list_bot_memory_handler).post(add_bot_memory_handler))
         .route("/bots/{id}/routines", get(list_bot_routines_handler).post(add_bot_routine_handler))
         .route("/bots/{id}/routines/{routine_id}", delete(delete_bot_routine_handler))
@@ -304,7 +304,7 @@ pub fn build_router(state: AppState) -> Router {
         // Buzz / OpenAgents / Paperclip: Shared Usage Pool, @mention Channel Routing & Goal/Ticket Board
         .route("/workspace/members", get(list_workspace_members_handler).post(add_workspace_member_handler))
         .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
-        .route("/channels/{id}/messages", get(list_channel_messages_handler).post(post_channel_message_handler))
+        .route("/channels/{id}/messages", post(post_channel_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_channel_messages_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
         .route("/tickets/{id}/update", post(update_ticket_handler));
 

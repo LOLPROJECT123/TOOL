@@ -16,6 +16,20 @@ export function stoppedNote(paid: boolean): string {
     : 'Stopped. TOOL ended the request. The local model may need a moment to stop.';
 }
 
+/** For a notice that already speaks of the bill. */
+export const STILL_RUNNING = 'It may still be running.';
+
+/** Said with a lost connection: the gateway may have gone on. */
+export const MAY_STILL_RUN = 'It may still be running, and a paid model may still bill its call.';
+
+/** For bots and channels, where the page does not know which model answers. */
+export const BOT_STOP_FAILED = `${STOP_FAILED} A paid model may still bill its call.`;
+
+const COUNTED = 'What was already used stays counted.';
+export const BOT_STOPPED = `Stopped. Your message was sent; this bot did not reply. ${COUNTED}`;
+export const HANDOFF_STOPPED = `Stopped. The task was handed off; the bot did not reply. ${COUNTED}`;
+export const CHANNEL_STOPPED = `Stopped. Your message was posted. Replies already shown stay; no other bot will reply. ${COUNTED}`;
+
 /** The reply of a request that was stopped. */
 export const isStoppedReply = (status: number, data: unknown): boolean =>
   status === 409 && (data as { stopped?: unknown } | null)?.stopped === true;
