@@ -1847,7 +1847,7 @@ i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
         for other in ["/proc", "/sys", "/no/such/folder"] {
             assert!(why_not_local(Path::new(other)).is_some(), "{other}");
         }
-        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=file-system");
+        println!("SANDBOX_EVIDENCE_PRIVATE_RUN os=linux case=file-system temp=local shm=local proc=not-local sys=not-local missing=not-local");
     }
 
     /// One project whose run gets a private folder and one whose run gets none.
