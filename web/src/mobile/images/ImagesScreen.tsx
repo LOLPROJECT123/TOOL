@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { Sheet } from '../shell/Sheet';
-import { changeBoard, followDraft, getJson, messageOf, NO_CHANGES, postJson, shortName, stillRunning } from '../shell/reach';
+import { changeBoard, failuresFor, followDraft, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning, type ListCheck } from '../shell/reach';
 import {
   ASPECT_OPTIONS,
   NO_IMAGE_MODEL_NOTE,
@@ -34,6 +34,39 @@ const isImageRecord = (v: unknown): v is ImageRecord =>
       typeof (v as ImageRecord).svg === 'string',
   );
 
+/** The words and choices of a pattern form. */
+interface Words {
+  prompt: string;
+  aspect: ImageAspect;
+  style: ImageStyle;
+}
+
+/** A pattern's words and shape, as sent and as listed. */
+const patternContent = (p: { prompt: string; aspect: string; style: string }) =>
+  JSON.stringify([p.prompt, p.aspect, p.style]);
+
+async function readPatterns(readMs?: number): Promise<ImageRecord[]> {
+  const data = await getJson<ImagesResponse>('/api/images', 'Could not read patterns.', undefined, readMs);
+  if (!Array.isArray(data?.images) || !data.images.every(isImageRecord)) throw new Error('unreadable patterns');
+  return data.images;
+}
+
+/** Variations are the new patterns made from this one. */
+const variationsCheck = (name: string, id: string): ListCheck => ({
+  content: id,
+  read: async (readMs) => (await readPatterns(readMs)).map((image) => ({ id: image.id, content: image.parent_id ?? '' })),
+  found: (count) =>
+    count === 1 ? `A new variation of “${name}” is in the list now.` : `${count} new variations of “${name}” are in the list now.`,
+  present: `Variations of “${name}” are already in the list.`,
+  missing: `No variations of “${name}” are in the list. You can try again.`,
+  unread: `Could not confirm that variations of “${name}” were made. Check the list before you try again.`,
+  ask: `Make them anyway? The list could not be read, so there may be variations of “${name}” already. Press the button again to send it.`,
+});
+
+// Changes in flight and failed, by pattern ('new' is the one being made).
+// It lives as long as the page, not the screen.
+const board = changeBoard<Words>();
+
 export default function ImagesScreen({ itemId }: ScreenProps) {
   const [tab, setTab] = useState<ViewTab>('yours');
   const [images, setImages] = useState<ImageRecord[]>([]);
@@ -55,9 +88,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const [style, setStyle] = useState<ImageStyle>('minimal');
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // Changes in flight and failed, by pattern ('new' is the one being made).
-  const [changes, setChanges] = useState(NO_CHANGES);
-  const [board] = useState(() => changeBoard(setChanges));
+  const changes = useSyncExternalStore(board.subscribe, board.get);
   const createChange = changes.running.new;
   const createBusy = createChange !== undefined && !createChange.left;
 
@@ -75,7 +106,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       if (before) board.leave(before);
     }
     selectedIdRef.current = selectedId;
-  }, [selectedId, board]);
+  }, [selectedId]);
 
   const loadGallery = useCallback(async () => {
     const seq = gallerySeqRef.current + 1;
@@ -139,6 +170,14 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     };
   }, [loadGallery, loadTemplates]);
 
+  useEffect(() => {
+    const unwatch = board.watch(() => void loadGallery());
+    return () => {
+      unwatch();
+      board.leaveScreen();
+    };
+  }, [loadGallery]);
+
   const [prevItemId, setPrevItemId] = useState<string | null>(itemId);
   if (itemId !== prevItemId) {
     setPrevItemId(itemId);
@@ -154,6 +193,9 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   const [prevSelectedKey, setPrevSelectedKey] = useState<string | null>(null);
   // What the edit fields were filled with, so later typing is told apart.
   const [filled, setFilled] = useState<{ id: string; prompt: string; aspect: ImageAspect; style: ImageStyle } | null>(null);
+  // The viewer shows kept words, so closing it gives them up like other unsaved words.
+  const [fromKept, setFromKept] = useState(false);
+  const createFromKeptRef = useRef(false);
   if (selectedKey !== prevSelectedKey) {
     setPrevSelectedKey(selectedKey);
     if (selected) {
@@ -164,7 +206,10 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         style: (STYLE_OPTIONS.includes(selected.style as ImageStyle) ? selected.style : 'minimal') as ImageStyle,
       };
       const typed = { id: selected.id, prompt: editPrompt, aspect: editAspect, style: editStyle };
-      const next = followDraft(typed, filled?.id === selected.id ? filled : null, saved);
+      // A newly opened viewer gets the words kept from a failed save.
+      const next =
+        filled?.id === selected.id ? followDraft(typed, filled, saved) : { ...saved, ...board.draft(selected.id) };
+      if (filled?.id !== selected.id) setFromKept(board.draft(selected.id) !== undefined);
       setFilled(saved);
       setEditPrompt(next.prompt);
       setEditAspect(next.aspect);
@@ -180,11 +225,15 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
 
   const [leftCol, rightCol] = useMemo(() => splitMasonry(images), [images]);
 
-  function openCreateWith(nextPrompt = '', nextAspect: ImageAspect = '1:1', nextStyle: ImageStyle = 'minimal') {
+  function openCreateWith(starter?: Words) {
     createGenRef.current += 1;
-    setPrompt(nextPrompt);
-    setAspect(nextAspect);
-    setStyle(nextStyle);
+    board.seen('new');
+    const kept = starter ? undefined : board.draft('new');
+    createFromKeptRef.current = kept !== undefined;
+    const next: Words = starter ?? kept ?? { prompt: '', aspect: '1:1', style: 'minimal' };
+    setPrompt(next.prompt);
+    setAspect(next.aspect);
+    setStyle(next.style);
     setCreateError(null);
     setCreateOpen(true);
   }
@@ -192,6 +241,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
   function closeCreate() {
     createGenRef.current += 1;
     board.leave('new');
+    if (createFromKeptRef.current) board.forget('new');
     setCreateError(null);
     setCreateOpen(false);
   }
@@ -205,6 +255,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
 
   function closeViewer() {
     viewerGenRef.current += 1;
+    if (fromKept && selectedId) board.forget(selectedId);
     setViewerError(null);
     setConfirmDelete(false);
     setSelectedId(null);
@@ -222,7 +273,18 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     const failed = `Could not make pattern "${name}"`;
     await board.run(
       'new',
-      { running: stillRunning('making', name), failed, fresh: true },
+      {
+        running: stillRunning('making', name),
+        failed,
+        action: 'create',
+        same: prompt.trim(),
+        check: listCheck(name, 'the list', patternContent({ prompt: prompt.trim(), aspect, style }), async (readMs) =>
+          (await readPatterns(readMs)).map((image) => ({ id: image.id, content: patternContent(image) })),
+        ),
+        lost: () => {
+          if (createGenRef.current === gen) setCreateOpen(false);
+        },
+      },
       async () => {
         const res = await getJson<{ image: ImageRecord }>(
           '/api/images/create',
@@ -231,6 +293,8 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         );
         if (!isImageRecord(res?.image)) throw new Error('unreadable pattern');
         setImages((prev) => [res.image, ...prev]);
+        // Read again: a list asked for earlier and answered later would drop it.
+        void loadGallery();
         if (createGenRef.current === gen) {
           setCreateOpen(false);
           setTab('yours');
@@ -238,6 +302,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         }
       },
       () => (createGenRef.current === gen ? setCreateError : null),
+      { prompt, aspect, style },
     );
   }
 
@@ -247,6 +312,9 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     doing: string,
     what: string,
     send: (failed: string, here: () => boolean) => Promise<void>,
+    words?: Words,
+    /** For a change that makes new patterns: how to find them after a lost answer. */
+    check?: (name: string, id: string) => ListCheck,
   ) {
     const gen = viewerGenRef.current;
     const here = () => viewerGenRef.current === gen && selectedIdRef.current === target.id;
@@ -255,9 +323,10 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
     setViewerError(null);
     await board.run(
       target.id,
-      { running: stillRunning(doing, name), failed },
+      { running: stillRunning(doing, name), failed, action: what, check: check?.(name, target.id) },
       () => send(failed, here),
       () => (here() ? setViewerError : null),
+      words,
     );
   }
 
@@ -277,7 +346,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       );
       if (!isImageRecord(res?.image)) throw new Error('unreadable pattern');
       setImages((prev) => [res.image, ...prev.filter((img) => img.id !== res.image.id)]);
-    });
+    }, { prompt: editPrompt, aspect: editAspect, style: editStyle });
   }
 
   async function handleVariations() {
@@ -294,7 +363,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       }
       setImages((prev) => [...res.variations, ...prev]);
       if (res.variations[0] && here()) openViewer(res.variations[0].id);
-    });
+    }, undefined, variationsCheck);
   }
 
   async function handleRegenerate() {
@@ -400,17 +469,13 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
         </button>
       </div>
 
-      {Object.entries(changes.running).map(
-        ([key, change]) =>
-          change.left && (
-            <p key={key} className="m-note" role="status" style={{ overflowWrap: 'anywhere' }}>
-              {change.text}
-            </p>
-          ),
-      )}
+      {/* Always here, so that a screen reader hears its words change. */}
+      <p className="m-note" role="status" style={{ minHeight: 0, margin: 0, overflowWrap: 'anywhere' }}>
+        {statusText(changes)}
+      </p>
       {Object.entries(changes.failed).map(([key, text]) => (
         <div key={key} className="m-strip">
-          <span className="m-problem" role="alert">{text}</span>
+          <span className="m-problem" role={board.role(key)}>{text}</span>
           <button type="button" className="m-pill" aria-label={`Dismiss: ${text}`} onClick={() => board.dismiss(key)}>
             Dismiss
           </button>
@@ -475,7 +540,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
                   type="button"
                   className="m-row"
                   style={{ border: '1px solid var(--border)', background: 'var(--bg-surface)' }}
-                  onClick={() => openCreateWith(tpl.prompt, tpl.aspect, tpl.style)}
+                  onClick={() => openCreateWith({ prompt: tpl.prompt, aspect: tpl.aspect, style: tpl.style })}
                 >
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', minWidth: 0, flex: 1 }}>
                     <strong style={{ fontSize: '0.95rem' }}>{tpl.title}</strong>
@@ -559,9 +624,12 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
             </div>
 
             {createError && <p className="m-problem" role="alert">{createError}</p>}
-            {createChange?.left && (
-              <p className="m-note" role="status" style={{ overflowWrap: 'anywhere' }}>{createChange.text}</p>
-            )}
+            {failuresFor(changes, 'new').map(([key, text]) => (
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
+            ))}
+            <p className="m-note" role="status" style={{ minHeight: 0, margin: 0, overflowWrap: 'anywhere' }}>
+              {createChange?.left ? createChange.text : ''}
+            </p>
 
             <button
               type="button"
@@ -659,9 +727,12 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
             </div>
 
             {viewerError && <p className="m-problem" role="alert">{viewerError}</p>}
-            {viewerChange?.left && (
-              <p className="m-note" role="status" style={{ overflowWrap: 'anywhere' }}>{viewerChange.text}</p>
-            )}
+            {failuresFor(changes, selected.id).map(([key, text]) => (
+              <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
+            ))}
+            <p className="m-note" role="status" style={{ minHeight: 0, margin: 0, overflowWrap: 'anywhere' }}>
+              {viewerChange?.left ? viewerChange.text : ''}
+            </p>
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
               <button

@@ -9,6 +9,7 @@ import {
   formatUtcAndLocalTime,
   scheduleSummary,
   STATUS_LABELS,
+  taskContent,
 } from './model.ts';
 
 const baseTask = {
@@ -29,6 +30,34 @@ const baseTask = {
 };
 
 describe('scheduled model', () => {
+  it('knows a saved task by its content and schedule, as the gateway writes them', () => {
+    const sent = { title: 'T', prompt: 'P', notify_channel: 'inbox' };
+    const listed = { ...sent, run_at: null, interval: null, cron_expr: null, event_trigger: null };
+    for (const [payload, saved, others] of [
+      [
+        { schedule_kind: 'one_time', run_at: '2030-01-02T03:04:00.000Z' },
+        { run_at: '2030-01-02T03:04:00+00:00' },
+        [{ run_at: '2030-01-02T03:05:00+00:00' }, { notify_channel: 'app' }, { title: 'U' }, { prompt: 'Q' }],
+      ],
+      [
+        { schedule_kind: 'recurring', interval: 'daily' },
+        { interval: 'daily', cron_expr: '0 9 * * *' },
+        [{ interval: 'weekly' }, { interval: null }],
+      ],
+      [{ schedule_kind: 'recurring', cron_expr: '5 4 * * *' }, { cron_expr: '5 4 * * *' }, [{ cron_expr: '6 4 * * *' }]],
+      [
+        { schedule_kind: 'event', event_trigger: 'on_session_complete' },
+        { event_trigger: 'on_session_complete' },
+        [{ event_trigger: 'on_approval_needed' }, { schedule_kind: 'recurring' }],
+      ],
+    ]) {
+      const want = taskContent({ ...sent, ...payload });
+      const task = { ...listed, schedule_kind: payload.schedule_kind, ...saved };
+      assert.equal(taskContent(task), want, JSON.stringify(payload));
+      for (const other of others) assert.notEqual(taskContent({ ...task, ...other }), want, JSON.stringify(other));
+    }
+  });
+
   it('validates required title and instructions', () => {
     const d = emptyDraft();
     assert.deepEqual(buildTaskPayload(d), { ok: false, error: 'Title is required.' });
