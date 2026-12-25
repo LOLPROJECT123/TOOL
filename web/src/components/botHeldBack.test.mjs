@@ -265,10 +265,12 @@ const asMessage = (body) => ({ sender: 'user', content: body.content });
 const asHandOff = (body) => ({ sender: 'handoff', content: `Handed off to **Beta**: ${body.task}` });
 const asPost = (body) => ({ sender_kind: 'human', content: body.content });
 const noModel = () => json(422, { error: 'No model.' });
+const cannotTell = (reason) =>
+  `Could not confirm that your message was sent. It may be in the chat without being shown here. The gateway said: ${reason}`;
 
 for (const [how, reply, said] of [
   ['refused', noModel, 'Your message is in the chat, but Alpha did not reply: No model.'],
-  ['lost', lost, 'Your message is in the chat, but it could not be confirmed that Alpha replied.'],
+  ['lost', lost, 'Your message is in the chat, but the answer was lost. Alpha may have replied or may still be working. A paid model may still bill it.'],
 ]) {
   test(`a bot's chat: a stored message whose answer is ${how} is not put back to be sent twice`, async () => {
     const { view } = await chat({ post: reply, stores: asMessage });
@@ -302,13 +304,92 @@ for (const [how, unreadable] of [['refuses', () => json(500, {})], ['does not an
     await type(view, 'my words');
     await submit(view, 'Send');
     assert.equal(box(view).props.value, 'my words');
-    assert.deepEqual(alerts(view), ['Could not send: No model.']);
+    assert.deepEqual(alerts(view), [cannotTell('No model.')]);
   });
 }
 
+// More lines than the gateway lists: it gives the oldest 200.
+const full = () => json(200, { messages: Array.from({ length: 200 }, (_, i) => line(`old-${i}`, `old ${i}`)) });
+
+test("a bot's chat: 200 lines without the message cannot be told from a stored one", async () => {
+  const send = async (view) => {
+    await type(view, 'my words');
+    await submit(view, 'Send');
+  };
+  const handOff = async (view) => {
+    botButton(view, 'Beta', true).props.onClick();
+    await view.settle();
+  };
+  for (const [go, left] of [[send, 'my words'], [handOff, '']]) {
+    const { view } = await chat({ post: noModel, unreadable: full });
+    await go(view);
+    assert.equal(box(view).props.value, left);
+    assert.deepEqual(alerts(view), [cannotTell('No model.')]);
+  }
+});
+
+test('an answer given before anything is stored is still "Could not send"', async () => {
+  for (const status of [400, 401, 403, 404, 413, 415]) {
+    const { view } = await chat({ post: () => json(status, { error: 'No.' }), unreadable: lost });
+    await type(view, 'my words');
+    await submit(view, 'Send');
+    assert.deepEqual(alerts(view), ['Could not send: No.'], String(status));
+  }
+});
+
+test('known lines are not kept past a send', async () => {
+  let posts = 0;
+  const { view } = await chat({
+    post: () => (posts++ ? noModel() : json(200, { id: 'm' })),
+    stores: (body) => (posts ? { sender: 'bot', content: 'other' } : asMessage(body)),
+    // The read after the first send fails; the next one shows its line.
+    unreadable: () =>
+      posts === 1 ? json(500, {}) : json(200, { messages: [{ ...line('first', 'again'), sender: 'user' }] }),
+  });
+  await type(view, 'again');
+  await submit(view, 'Send');
+  await type(view, 'again');
+  await submit(view, 'Send');
+  assert.equal(box(view).props.value, 'again');
+  assert.deepEqual(alerts(view), [cannotTell('No model.')]);
+});
+
+test('the notice names the bot the message was for', async () => {
+  const { view } = await chat({ post: noModel, stores: asMessage });
+  await open(view, 'Beta');
+  await type(view, 'my words');
+  await submit(view, 'Send');
+  assert.deepEqual(alerts(view), ['Your message is in the chat, but Beta did not reply: No model.']);
+});
+
+test('a new line that is not the hand-off does not count as it', async () => {
+  const { view } = await chat({ post: noModel, stores: () => ({ sender: 'bot', content: 'something else' }) });
+  botButton(view, 'Beta', true).props.onClick();
+  await view.settle();
+  assert.deepEqual(alerts(view), ['Could not send: No model.']);
+});
+
+test('a channel just made has no lines, so a lost first post is found in it', async () => {
+  const stored = [];
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'POST') {
+      if (url === '/api/channels') return json(201, { id: 'c9' });
+      stored.push({ ...line('new', JSON.parse(init.body).content), sender_kind: 'human' });
+      return lost();
+    }
+    return json(200, url.endsWith('/messages') ? { messages: stored } : {});
+  };
+  const view = mount(TeamWorkspacePanel);
+  await view.settle();
+  await type(view, 'my post');
+  await submit(view, 'Post to Channel');
+  assert.equal(box(view).props.value, '');
+  assert.match(alerts(view).join(), /^Your post is in the channel, but the answer was lost/);
+});
+
 for (const [how, reply, said] of [
   ['refused', noModel, 'The task was handed off, but no result came back: No model.'],
-  ['lost', lost, 'The task was handed off, but no result came back.'],
+  ['lost', lost, 'The task was handed off, but the answer was lost. The other bot may have replied or may still be working. A paid model may still bill it.'],
 ]) {
   test(`a hand-off that was stored and is ${how} is said as handed off`, async () => {
     const { view } = await chat({ post: reply, stores: asHandOff });
@@ -337,7 +418,7 @@ test('a channel: a stored post whose answer is lost empties the box', async () =
   await type(view, 'my post');
   await submit(view, 'Post to Channel');
   assert.equal(box(view).props.value, '');
-  assert.deepEqual(alerts(view), ['Your post is in the channel, but it could not be confirmed that any bot replied.']);
+  assert.deepEqual(alerts(view), ['Your post is in the channel, but the answer was lost. Bots you named may have replied or may still be working. A paid model may still bill it.']);
 });
 
 test('a channel: the bots that did not reply are named', async () => {

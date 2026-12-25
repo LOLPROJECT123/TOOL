@@ -180,7 +180,7 @@ export const TeamWorkspacePanel: React.FC = () => {
           (m) => m.sender_kind === 'human' && m.content.trim() === sentText.trim(),
         ));
       if (result.sent || there) setMsgInput((prev) => clearAcceptedInput(prev, sentText));
-      if (there) setNotice(cid, 'Your post is in the channel, but it could not be confirmed that any bot replied.');
+      if (there) setNotice(cid, 'Your post is in the channel, but the answer was lost. Bots you named may have replied or may still be working. A paid model may still bill it.');
       else if (!result.sent) setNotice(cid, result.notice);
       else setNotice(cid, silentBots(result.data?.agent_errors));
       await Promise.all([loadMessages(cid), loadAll()]);

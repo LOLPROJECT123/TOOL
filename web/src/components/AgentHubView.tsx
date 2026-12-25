@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
-import { arrived, postMessage, restoreWords } from './botSend';
+import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords } from './botSend';
 
 interface BotProfile {
   id: string;
@@ -261,10 +261,10 @@ export const AgentHubView: React.FC = () => {
         setNotice(
           botId,
           !there
-            ? result.notice
+            ? notTaken(result, there)
             : result.reason
               ? `Your message is in the chat, but ${name} did not reply: ${result.reason}`
-              : `Your message is in the chat, but it could not be confirmed that ${name} replied.`,
+              : `Your message is in the chat, but the answer was lost. ${name} ${MAY_STILL_WORK}`,
         );
       }
       await reread(botId);
@@ -294,9 +294,11 @@ export const AgentHubView: React.FC = () => {
           ));
         setNotice(
           botId,
-          there
-            ? `The task was handed off, but no result came back${result.reason ? `: ${result.reason}` : '.'}`
-            : result.notice,
+          !there
+            ? notTaken(result, there)
+            : result.reason
+              ? `The task was handed off, but no result came back: ${result.reason}`
+              : `The task was handed off, but the answer was lost. The other bot ${MAY_STILL_WORK}`,
         );
       }
       await reread(botId);

@@ -47,19 +47,41 @@ export async function postMessage(url: string, body: unknown, headers: Record<st
 /**
  * The gateway stores a message before the bot runs, so an error or a lost
  * answer can leave it in the chat. True when the list at `url` has a matching
- * line that is not in `known`, the ids read before the send. False when that
- * cannot be told.
+ * line that is not in `known`, the ids read before the send. Null when that
+ * cannot be told: the earlier lines are unknown, the read fails, or the list is
+ * so long that the gateway may have left the new line out.
  */
-export async function arrived(url: string, known: Set<string> | null, matches: (line: any) => boolean): Promise<boolean> {
-  if (!known) return false;
+export async function arrived(
+  url: string,
+  known: Set<string> | null,
+  matches: (line: any) => boolean,
+): Promise<boolean | null> {
+  if (!known) return null;
   try {
     const res = await fetch(url);
     const list = res.ok ? (await res.json()).messages : null;
-    return Array.isArray(list) && list.some((line) => !known.has(line.id) && matches(line));
+    if (!Array.isArray(list)) return null;
+    if (list.some((line) => !known.has(line.id) && matches(line))) return true;
+    // The gateway lists the oldest 200 lines at most.
+    return list.length >= 200 ? null : false;
   } catch {
-    return false;
+    return null;
   }
 }
+
+/** Answers the gateway gives before anything is stored. Not 422: a provider can refuse after. */
+const STORES_NOTHING = [400, 401, 403, 404, 413, 415];
+
+/** The notice for words that are given back. `there`: what `arrived` said. */
+export function notTaken(result: SendResult, there: boolean | null): string {
+  if (there === false || !result.reason || result.data?.held_back === true || STORES_NOTHING.includes(result.status)) {
+    return result.notice;
+  }
+  return `Could not confirm that your message was sent. It may be in the chat without being shown here. The gateway said: ${result.reason}`;
+}
+
+/** Said of a paid reply that the page did not get. */
+export const MAY_STILL_WORK = 'may have replied or may still be working. A paid model may still bill it.';
 
 /** What to say of a channel post that not every bot replied to; '' if all did. */
 export function silentBots(errors: unknown): string {
